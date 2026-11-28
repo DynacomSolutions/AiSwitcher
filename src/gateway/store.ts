@@ -257,7 +257,7 @@ export class MemoryGatewayStore implements GatewayStore {
         a.estCostUsd += priced.cost;
         a.unpricedRequests += priced.unpriced;
       }
-      if (!a.client && r.client) a.client = r.client;
+      if (r.client && (!a.client || r.client > a.client)) a.client = r.client;
       if (t < Date.parse(a.firstTs)) a.firstTs = r.ts;
       if (t > Date.parse(a.lastTs)) a.lastTs = r.ts;
     }

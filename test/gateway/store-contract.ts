@@ -197,6 +197,18 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(await s.usageByModel(new Date("2027-01-01T00:00:00.000Z"))).toEqual([]);
   });
 
+  test("usageBySession keeps the largest client name when one session uses two clients on two models", async () => {
+    const s = await makeStore();
+    const sid = "7dd18d34-5612-43dc-8fd7-4d25e975320f";
+    await s.appendUsage([
+      { ...row("a", "2026-11-02T01:00:00.000Z", 1, 1), identity: "m1", sessionKey: sid, client: "client-a", model: "mx" },
+      { ...row("a", "2026-11-02T02:00:00.000Z", 1, 1), identity: "m1", sessionKey: sid, client: "client-b", model: "my" },
+    ]);
+    const got = await s.usageBySession(new Date("2026-11-02T00:00:00.000Z"));
+    expect(got).toHaveLength(1);
+    expect(got[0]!.client).toBe("client-b");
+  });
+
   test("usageBySession splits a session over accounts, leaves out rows without a key and the '-' identity, and counts rejected rows in failedRequests", async () => {
     const s = await makeStore();
     const sid = "6cc07c23-4501-42cb-ba6e-3c14d864219e";

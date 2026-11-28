@@ -451,7 +451,7 @@ export class PgGatewayStore implements GatewayStore {
       a.toolCalls += Number(r.tool_calls);
       a.toolErrors += Number(r.tool_errors);
       if (r.model !== null && r.model !== undefined && String(r.model) !== "") models.get(key)!.add(String(r.model));
-      if (a.client === null && r.client !== null && r.client !== undefined) a.client = String(r.client);
+      if (r.client != null && (a.client === null || String(r.client) > a.client)) a.client = String(r.client);
       const first = iso(r.first_ts);
       const last = iso(r.last_ts);
       if (a.firstTs === "" || Date.parse(first) < Date.parse(a.firstTs)) a.firstTs = first;
