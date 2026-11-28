@@ -84,7 +84,8 @@ describe("session cost report", () => {
     const totals = { byProvider: [{ provider: "claude", sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 }], all: { sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 } };
     const cut = buildSessionCost(mapGatewaySessions(body).slice(0, 1), totals);
     const text = formatSessionCost(cut, { limit: 50, task: false, truncated: true });
-    expect(text).toContain("row cap");
+    expect(text).toContain("newest 1 session(s)");
+    expect(text).toContain("session cap");
     expect(text).toContain("total claude: 40 session(s), 400 request(s)");
     expect(text).toContain("12.5000");
   });
@@ -157,7 +158,7 @@ describe("ais gateway usage sessions", () => {
     const totals = { byProvider: [{ provider: "claude", sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 }], all: { sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 } };
     respond = () => Response.json({ sessions: body.sessions.slice(0, 1), truncated: true, totals });
     await run("gateway usage sessions");
-    expect(out.join("\n")).toContain("row cap");
+    expect(out.join("\n")).toContain("session cap");
     expect(out.join("\n")).toContain("total claude: 40 session(s)");
     out = [];
     await run("gateway usage sessions --json");
@@ -168,7 +169,7 @@ describe("ais gateway usage sessions", () => {
     out = [];
     respond = () => Response.json(body);
     await run("gateway usage sessions");
-    expect(out.join("\n")).not.toContain("row cap");
+    expect(out.join("\n")).not.toContain("session cap");
     expect(out.join("\n")).toContain("total claude: 2 session(s)");
   });
 

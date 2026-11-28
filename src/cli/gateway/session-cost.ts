@@ -182,7 +182,8 @@ export function formatSessionCost(report: SessionCostReport, opts: { limit: numb
       shown.map((r) => [r.provider, r.identity, r.sessionKey, r.models.join(",") || "-", num(r.requests), num(r.failedRequests), num(r.tokens), cost(r.estCostUsd, r.unpricedRequests), num(r.toolCalls), num(r.toolErrors), when(r.firstTs), when(r.lastTs)]),
     ),
   ];
-  if (opts.truncated) lines.push(`the gateway lists only the newest ${report.rows.length} rows of a larger result (its row cap); the totals below come from the gateway and cover every session. Narrow it with --prefix, --session, --provider, --app or --days.`);
+  const sessionCount = new Set(report.rows.map((r) => `${r.provider}\u0000${r.sessionKey}`)).size;
+  if (opts.truncated) lines.push(`the gateway lists only the newest ${sessionCount} session(s) of a larger result (its session cap); the totals below come from the gateway and cover every session. Narrow it with --prefix, --session, --provider, --app or --days.`);
   if (shown.length < report.rows.length) lines.push(`showing ${shown.length} of ${report.rows.length} rows (--limit=N); totals cover every row`);
   const totalLine = (label: string, t: CostTotal): string => `${label}: ${t.sessions} session(s), ${num(t.requests)} request(s), ${num(t.failedRequests)} failed, ${num(t.tokens)} tokens, est. cost USD ${cost(t.estCostUsd, t.unpricedRequests)}, ${num(t.toolCalls)} tool call(s), ${num(t.toolErrors)} tool error(s)`;
   lines.push("");
