@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createAlerter } from "../../src/gateway/alerts.ts";
-import { createGatewayApp, FULL_POOL_PROBE_IN_FLIGHT_MS, styleForPath } from "../../src/gateway/app.ts";
+import { createGatewayApp, styleForPath } from "../../src/gateway/app.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { codexAutoResetPools, instrumentRefresh, keepAliveOnce, trackedHeartbeatWrite, recoverOnSuccess, startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
 import { MemoryResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
@@ -15,6 +15,7 @@ import { MemoryUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import type { GatewayApp, UsageRow } from "../../src/gateway/types.ts";
+import { watchFollowers } from "./follower-watch.ts";
 
 const ADMIN = "adm-test-value-0001-0123456789abcdef";
 const enc = new TextEncoder();
@@ -2226,6 +2227,11 @@ describe("automatic Codex reset integration", () => {
     resetStepMs?: number;
     /** Runs on each cached usage read. */
     onUsage?: (reads: number) => Promise<void> | void;
+    /**
+     * Holds the first replay after the renewal at the provider: `headers` sends no answer, `stream` sends an event stream that has no
+     * event. A test then ends the leader's client and reads `held`.
+     */
+    holdReplay?: "headers" | "stream";
   }
 
   async function setup(scenario: Scenario, advanceVersion?: () => void, options: SetupOptions = {}) {
@@ -2268,6 +2274,8 @@ describe("automatic Codex reset integration", () => {
     let inventories = 0;
     let ordinaryFresh = 0;
     const requests: Array<Record<string, string>> = [];
+    const held = { reached: Promise.withResolvers<void>(), upstreamAborted: false, streamCancelled: Promise.withResolvers<void>() };
+    let replayHeld = false;
     const g = await boot({
       now: () => new Date(clock),
       autoReset: { store: auto, pools: async () => [{ name: pool, members: [scenario === "other-pool" ? "fixture-elsewhere" : identity] }] },
@@ -2345,6 +2353,15 @@ describe("automatic Codex reset integration", () => {
           });
         }
         if (++inferences === 2) followerQuota.resolve();
+        if (options.holdReplay && served && !replayHeld) {
+          replayHeld = true;
+          held.reached.resolve();
+          init?.signal?.addEventListener("abort", () => { held.upstreamAborted = true; }, { once: true });
+          if (options.holdReplay === "headers") {
+            return await new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true }));
+          }
+          return new Response(new ReadableStream({ cancel: () => held.streamCancelled.resolve() }), { headers: { "content-type": "text/event-stream" } });
+        }
         return served ? Response.json({ accepted: true })
           : new Response(quota, { status: 429, headers: { "retry-after": "81" } });
       }) as typeof fetch,
@@ -2354,7 +2371,7 @@ describe("automatic Codex reset integration", () => {
       headers: { authorization: `Bearer ${t.token}` },
     });
     return {
-      g, token: t.token, auto, call, entered, releasePost, followerQuota, requests, readings, invalidations, lock,
+      g, token: t.token, auto, call, entered, releasePost, followerQuota, held, requests, readings, invalidations, lock,
       counts: () => ({ posts, inferences, inventories, ordinaryFresh }),
     };
   }
@@ -2418,27 +2435,6 @@ describe("automatic Codex reset integration", () => {
     await answer.arrayBuffer();
     expect(state.counts()).toMatchObject({ posts: 0, inferences: 0, inventories: 0 });
   });
-
-  /**
-   * Counts the requests that wait for a running renewal. Each one sets the timer that bounds its wait (`FULL_POOL_PROBE_IN_FLIGHT_MS`),
-   * so the test needs no fixed sleep: `until(n)` resolves when `n` requests wait.
-   */
-  function watchFollowers() {
-    const original = globalThis.setTimeout;
-    let waiting = 0;
-    const wake: Array<{ n: number; resolve: () => void }> = [];
-    const spy = spyOn(globalThis, "setTimeout").mockImplementation(((...[fn, delay, ...args]: Parameters<typeof original>) => {
-      if (delay === FULL_POOL_PROBE_IN_FLIGHT_MS) {
-        waiting++;
-        for (const w of wake.filter((x) => x.n <= waiting)) w.resolve();
-      }
-      return original(fn, delay, ...args);
-    }) as typeof setTimeout);
-    return {
-      until: (n: number) => waiting >= n ? Promise.resolve() : new Promise<void>((resolve) => { wake.push({ n, resolve }); }),
-      restore: () => spy.mockRestore(),
-    };
-  }
 
   test("a follower on the same replica waits for the first request to renew, then runs without a second probe or spend", async () => {
     const state = await setup("success");
@@ -2542,6 +2538,37 @@ describe("automatic Codex reset integration", () => {
       expect(later.status).toBe(200);
       expect(await later.json()).toEqual({ accepted: true });
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 3 });
+    } finally {
+      followers.restore();
+      state.releasePost.resolve();
+    }
+  });
+
+  test.each(["headers", "stream"] as const)("a leader client that leaves while its replay waits at the provider (%s) stops the replay and still serves the followers", async (holdReplay) => {
+    const state = await setup("success", undefined, { holdReplay });
+    const followers = watchFollowers();
+    const leaderGone = new AbortController();
+    const leader = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
+      method: "POST", body: '{"model":"fixture","stream":false}',
+      headers: { authorization: `Bearer ${state.token}` }, signal: leaderGone.signal,
+    });
+    try {
+      await state.entered.promise;
+      const follower = state.call();
+      await followers.until(1);
+      state.releasePost.resolve();
+      // The spend is done and the replay waits at the provider: the leader's client leaves now.
+      await state.held.reached.promise;
+      leaderGone.abort();
+      await expect(leader).rejects.toThrow();
+      await waitFor(async () => state.held.upstreamAborted);
+      if (holdReplay === "stream") await state.held.streamCancelled.promise;
+      const answer = await follower;
+      expect(answer.status).toBe(200);
+      expect(await answer.json()).toEqual({ accepted: true });
+      // One spend. The abandoned replay (call 2) was never answered, and the follower sent its own request (call 3).
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 3 });
+      expect(await state.auto.lastMemberClaim("codex", identity)).toMatchObject({ status: "reset", creditId, creditedId: creditId });
     } finally {
       followers.restore();
       state.releasePost.resolve();

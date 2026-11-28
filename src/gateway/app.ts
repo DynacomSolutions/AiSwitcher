@@ -1634,33 +1634,41 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // The pool has room again, also when the client has left: no member stays held and no wait starts.
         releaseHolds(name);
         if (ctrl.signal.aborted) return { identity: restored, name };
-        const credential = await deps.creds.get(app.provider, restored);
-        signal.throwIfAborted();
-        const res = await send(credential, signal);
-        if (signal.aborted) {
-          void discard(res);
-          return undefined;
-        }
-        unused = res;
-        if (!res.ok) return undefined;
-        if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
-          // Codex events need the renewal reader. Other providers use the general first-event check.
-          const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, signal, app.provider === "codex");
-          if (signal.aborted) {
-            void discard(peeked.res);
-            return undefined;
+        // The renewal is done and client-proof. The replay is for the client, so it stops when the client leaves.
+        const replay = AbortSignal.any([own, ctrl.signal]);
+        // A client that left after the renewal: the pool is restored and nobody waits for the replay.
+        const gone = (): { identity: string; name: string } | undefined => (ctrl.signal.aborted ? { identity: restored, name } : undefined);
+        try {
+          const credential = await deps.creds.get(app.provider, restored);
+          replay.throwIfAborted();
+          const res = await send(credential, replay);
+          if (replay.aborted) {
+            void discard(res);
+            return gone();
           }
-          unused = peeked.res;
-          if (peeked.first.state !== "pass") return undefined;
-        } else if (res.body) {
-          const peeked = await peek(res, REPLAY_LIMIT_BYTES, signal);
-          unused = peeked.res;
-          if (!peeked.whole) return undefined;
+          unused = res;
+          if (!res.ok) return undefined;
+          if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
+            // Codex events need the renewal reader. Other providers use the general first-event check.
+            const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, replay, app.provider === "codex");
+            unused = peeked.res;
+            if (replay.aborted) return gone();
+            if (peeked.first.state !== "pass") return undefined;
+          } else if (res.body) {
+            const peeked = await peek(res, REPLAY_LIMIT_BYTES, replay);
+            unused = peeked.res;
+            if (replay.aborted) return gone();
+            if (!peeked.whole) return undefined;
+          }
+          if (performance.now() >= deadlineAt) return undefined;
+          const accepted = unused;
+          unused = undefined;
+          return { res: accepted, identity: restored, name };
+        } catch (err) {
+          // A replay that the client's leaving broke is no failed renewal. The `finally` below discards `unused`.
+          if (ctrl.signal.aborted) return gone();
+          throw err;
         }
-        if (signal.aborted || performance.now() >= deadlineAt) return undefined;
-        const accepted = unused;
-        unused = undefined;
-        return { res: accepted, identity: restored, name };
       });
     } catch {
       return undefined;
@@ -1882,6 +1890,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // A failed recovery starts the wait, also when the client left. A restored pool has no wait.
         if (restored) clearFullPoolProbe();
         else holdFullPoolProbe();
+        if (ctrl.signal.aborted && restored?.res) void discard(restored.res);
         ctrl.signal.throwIfAborted();
         cur = restored?.res ?? new Response(original.bytes, { status: 429, statusText: original.statusText, headers: original.headers });
         servedBy = restored?.name ?? original.name;
@@ -1890,9 +1899,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         quota = restored === undefined && app.provider === "claude";
       } else {
         releaseAutoReset?.();
-        // A probe that the provider refused without a recovery (a model window, a missing receipt) starts the wait at once.
+        // A probe that the provider refused for quota without a recovery (a model window, a missing receipt) starts the wait at once.
         // Followers then select again now, not when this request ends (its answer may stream for a long time).
-        if (cachedQuotaProbe && (quota || cur.status >= 400)) holdFullPoolProbe();
+        // Any other 400+ answer waits for the end of the request: a repaired media answer below 400 must still end the wait.
+        if (cachedQuotaProbe && quota) holdFullPoolProbe();
       }
       firstQuota = undefined;
       if (quota) {

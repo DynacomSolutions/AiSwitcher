@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
-import { createGatewayApp, FULL_POOL_PROBE_IN_FLIGHT_MS, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
 import { createAutoResetRecovery, type AutoResetRecovery } from "../../src/gateway/auto-reset.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
@@ -13,6 +13,7 @@ import { eligibleMembers, pickIdentity } from "../../src/gateway/select.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken, hashSecret, parseToken } from "../../src/gateway/tokens.ts";
 import type { GatewayApp, UsageRow } from "../../src/gateway/types.ts";
+import { watchFollowers } from "./follower-watch.ts";
 
 class CapturingStore extends MemoryGatewayStore {
   readonly written: UsageRow[] = [];
@@ -130,27 +131,6 @@ afterEach(async () => {
   await upstream.stop(true);
   await ledger.close();
 });
-
-/**
- * Counts the requests that wait for a running renewal. Each one sets the timer that bounds its wait (`FULL_POOL_PROBE_IN_FLIGHT_MS`),
- * so a test needs no fixed sleep: `until(n)` resolves when `n` requests wait. Call `restore` when the test ends.
- */
-function watchFollowers() {
-  const original = globalThis.setTimeout;
-  let waiting = 0;
-  const wake: Array<{ n: number; resolve: () => void }> = [];
-  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((...[fn, delay, ...args]: Parameters<typeof original>) => {
-    if (delay === FULL_POOL_PROBE_IN_FLIGHT_MS) {
-      waiting++;
-      for (const w of wake.filter((x) => x.n <= waiting)) w.resolve();
-    }
-    return original(fn, delay, ...args);
-  }) as typeof setTimeout);
-  return {
-    until: (n: number) => waiting >= n ? Promise.resolve() : new Promise<void>((resolve) => { wake.push({ n, resolve }); }),
-    restore: () => spy.mockRestore(),
-  };
-}
 
 const rows = async (): Promise<UsageRow[]> => {
   await ledger.flush();
@@ -2287,6 +2267,20 @@ describe("automatic Codex pool reset proxy", () => {
       const request = await setup(async () => { recoveries++; return undefined; });
       handler = () => new Response("{}", { status: 503 });
       await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      await (await request()).arrayBuffer();
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(0);
+    });
+
+    test("a non-quota 400 probe answer starts the wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      handler = () => new Response("{}", { status: 400 });
+      const first = await request();
+      expect(first.status).toBe(400);
+      await first.arrayBuffer();
       expect(seen).toHaveLength(1);
       await (await request()).arrayBuffer();
       await (await request()).arrayBuffer();
