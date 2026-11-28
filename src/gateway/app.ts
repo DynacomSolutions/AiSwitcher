@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
-import { exhaustedWeeklyReset, type AutoResetRecovery } from "./auto-reset.ts";
-import { isAutoResetProvider } from "./auto-reset-view.ts";
+import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
+import { isAutoResetProvider, type AutoResetProvider } from "./auto-reset-view.ts";
 import { extractToken } from "./auth.ts";
 import { BodyBudget } from "./body-budget.ts";
 import type { BrowserHub } from "./browser/hub.ts";
@@ -766,6 +766,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let releaseBody: (() => void) | undefined;
   let releaseAutoReset: (() => void) | undefined;
   let releaseCodexProbe: (() => void) | undefined;
+  /** The full-pool probe this request claimed. Its wait is set in `finally` unless the probe settled it first. */
+  let fullPoolProbeKey: string | undefined;
+  const clearFullPoolProbe = (): void => {
+    if (fullPoolProbeKey !== undefined) probes.delete(fullPoolProbeKey);
+    fullPoolProbeKey = undefined;
+  };
+  const holdFullPoolProbe = (): void => {
+    if (fullPoolProbeKey !== undefined) probes.set(fullPoolProbeKey, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS);
+    fullPoolProbeKey = undefined;
+  };
   try {
     return await run();
   } catch {
@@ -778,6 +788,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     record(identity, "error", 500, undefined, false, undefined, model);
     return providerError(style, 500, "internal error while handling the request", "internal_error");
   } finally {
+    // Any end without a settled probe (a refusal, a 5xx answer, a timeout, a client that left) starts the wait.
+    holdFullPoolProbe();
     releaseAutoReset?.();
     releaseCodexProbe?.();
     releaseBody?.();
@@ -1247,8 +1259,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     ? deps.autoResets?.[app.provider] ?? (app.provider === "codex" ? deps.autoReset : undefined) : undefined;
   const autoResetSignal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
   let cachedQuotaProbe = false;
-  let fullPoolProbeKey: string | undefined;
-  let holdFullPoolProbe = () => {};
   let rulesEnabled: Promise<boolean> | undefined;
   const enabled = () => rulesEnabled ??= Promise.resolve().then(() => autoReset?.enabled() ?? false);
   type QuotaReceipt = { deadlineAt: number; provider429At: number };
@@ -1299,7 +1309,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   if (autoReset && "reject" in picked && picked.reject === "no-headroom" && !autoResetSignal.aborted) {
     // The cached full-pool probe (any age) is one provider call per interval and pool state, like a quota-hold probe.
-    // The claim key holds each member's reading time, so a newer reading ends the wait before the interval does.
+    // The claim key holds each member's weekly reset time, so a changed reset time ends the wait before the interval does.
+    // The reading's capture time stays out of the key: Codex usage is re-read often and would give a new key each time.
     const fullCandidate = async (claim = false): Promise<string | undefined> => {
       const members = await eligibleMembers(app, deps);
       const candidate = members.find((name) => !holds.has(exKey(name)));
@@ -1308,18 +1319,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const readings = await Promise.all(configured.map((name) => deps.usageFor(app.provider, name)));
       // Any age: selection refused this request on the same cached figure. The provider's 429 and the fresh reads in recovery decide the spend.
       const checkedAt = deps.now().getTime();
-      if (!readings.every((reading) => isAutoResetProvider(app.provider) && exhaustedWeeklyReset(reading, checkedAt, app.provider, Infinity) !== undefined)) return undefined;
-      const key = `${FULL_POOL_PROBE_PREFIX}${app.provider}:${configured.map((name, i) => `${name}@${readings[i]?.capturedAt ?? ""}`).join(",")}`;
+      if (!isAutoResetProvider(app.provider)) return undefined;
+      const resets = readings.map((reading) => exhaustedWeeklyReset(reading, checkedAt, app.provider as AutoResetProvider, Infinity));
+      if (resets.some((reset) => reset === undefined)) return undefined;
+      const key = `${FULL_POOL_PROBE_PREFIX}${app.provider}:${configured.map((name, i) => `${name}@${resets[i]}`).join(",")}`;
       if ((probes.get(key) ?? 0) > checkedAt) return undefined;
       if (claim) {
-        // The wait starts when the probe fails (see below), so a request that joins a probe in flight is not blocked.
+        // Claim at once (no await after the check). The key stays in flight for the longest probe and recovery, so a
+        // request that arrives meanwhile does not probe too. A failed probe lengthens it to the interval; success clears it.
         for (const [k, until] of probes) if (k.startsWith(FULL_POOL_PROBE_PREFIX) && until <= checkedAt) probes.delete(k);
+        probes.set(key, checkedAt + FULL_POOL_PROBE_IN_FLIGHT_MS);
         fullPoolProbeKey = key;
       }
       return candidate;
-    };
-    holdFullPoolProbe = () => {
-      if (fullPoolProbeKey !== undefined) probes.set(fullPoolProbeKey, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS);
     };
     // Only a pool with auto-reset on may probe. Another pool of the provider that is on does not count.
     const poolEnabled = async (): Promise<boolean> => {
@@ -1336,6 +1348,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           cachedQuotaProbe = true;
           picked = { identity: probe };
         } else {
+          clearFullPoolProbe(); // Claimed but not sent: no wait.
           releaseCodexProbe();
           releaseCodexProbe = undefined;
           picked = await pickIdentity(app, deps, await exhaustedNames(), model);
@@ -1665,6 +1678,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           releaseCodexProbe?.();
           releaseCodexProbe = undefined;
         }
+
       } else {
         first = await attempt(identity);
       }
@@ -1817,9 +1831,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         void discard(cur);
         const restored = await recover(recoverySignal, original);
         releaseAutoReset?.();
+        // A failed recovery starts the wait, also when the client left. A restored pool has no wait.
+        if (restored) clearFullPoolProbe();
+        else holdFullPoolProbe();
         ctrl.signal.throwIfAborted();
-        // A failed recovery starts the wait. A renewed pool has new readings, so its key changes anyway.
-        if (!restored) holdFullPoolProbe();
         cur = restored?.res ?? new Response(original.bytes, { status: 429, statusText: original.statusText, headers: original.headers });
         servedBy = restored?.name ?? original.name;
         identity = restored?.identity ?? original.identity;
@@ -1827,8 +1842,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         quota = restored === undefined && app.provider === "claude";
       } else {
         releaseAutoReset?.();
-        // A probe that the provider refused without a recovery (a model window, a missing receipt) also starts the wait.
-        if (quota) holdFullPoolProbe();
+        // A probe that the provider refused without a recovery (a model window, a missing receipt) also starts the wait: the `finally` of the request sets it.
       }
       firstQuota = undefined;
       if (quota) {
@@ -1857,7 +1871,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // The repair could not run (lookup or resend failed): the provider's refusal stands.
       }
     }
-    if (app.target.kind === "pool" && !side && up.status < 400) releaseHolds(servedBy);
+    if (app.target.kind === "pool" && !side && up.status < 400) {
+      releaseHolds(servedBy);
+      clearFullPoolProbe(); // The provider accepted the request: the pool has room, so no wait.
+    }
   } catch (err) {
     req.signal.removeEventListener("abort", onAbort);
     if (ctrl.signal.aborted) {
@@ -2014,6 +2031,8 @@ const BURST_HOLD_DEFAULT_MS = 15_000;
 /** How often (per member, per replica) one request may probe a member held for quota while the pool has no headroom. */
 const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
 const FULL_POOL_PROBE_PREFIX = "full-pool:";
+/** A claimed full-pool probe is in flight at most this long: the probe wait (5 s) plus one recovery, with a margin. */
+const FULL_POOL_PROBE_IN_FLIGHT_MS = RECOVERY_MS + 10_000;
 /** Longest a request waits in total for short member holds to end before the client gets the 429. */
 /** The full-pool hold of one replica, and the way it sends a buffered request through the proxy again. */
 interface HoldCtl {

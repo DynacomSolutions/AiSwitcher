@@ -14,7 +14,7 @@ import { reserveUtilisationOf, usageForModel } from "./select.ts";
 
 export type { AutoResetClaimSummary } from "./auto-reset-store.ts";
 
-const RECOVERY_MS = 25_000;
+export const RECOVERY_MS = 25_000;
 const READING_MAX_AGE_MS = 45_000;
 export const MIN_WEEKLY_REMAINING_MS = 5 * 60_000;
 const NATURAL_RESET_WAIT_MS = 8_000;
@@ -55,7 +55,7 @@ interface RecoverInput {
 export interface AutoResetRecovery {
   enabled(): Promise<boolean>;
   /** True when a pool with auto-reset on holds at least one of these members. */
-  enabledFor?(members: string[]): Promise<boolean>;
+  enabledFor(members: string[]): Promise<boolean>;
   recover(input: RecoverInput): Promise<string | undefined>;
 }
 

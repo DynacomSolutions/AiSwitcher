@@ -140,6 +140,14 @@ describe("Codex renewal recovery", () => {
     expect(h.spends).toEqual([]);
   });
 
+  test("enabledFor follows the pool that holds the members, not the provider", async () => {
+    const h = harness();
+    expect(await h.recovery.enabledFor(["alpha"])).toBeFalse();
+    await h.store.setEnabled("codex", "renewal", true);
+    expect(await h.recovery.enabledFor(["alpha"])).toBeTrue();
+    expect(await h.recovery.enabledFor(["elsewhere"])).toBeFalse();
+  });
+
   test("a disable after credit selection blocks the claim and spend", async () => {
     const h = harness();
     await allow(h.store);

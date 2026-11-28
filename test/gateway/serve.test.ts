@@ -2217,7 +2217,7 @@ describe("automatic Codex reset integration", () => {
     ] }, [identity])).toEqual([{ name: pool, members: [identity] }]);
   });
 
-  type Scenario = "success" | "expired" | "missing" | "logged-out" | "preflight" | "version" | "wrong-type" | "wrong-type-recheck" | "model-blocked" | "manual-race" | "generation-unavailable" | "ambiguous" | "credit-mismatch" | 401 | 422;
+  type Scenario = "success" | "expired" | "missing" | "logged-out" | "preflight" | "version" | "wrong-type" | "wrong-type-recheck" | "model-blocked" | "manual-race" | "generation-unavailable" | "ambiguous" | "credit-mismatch" | "other-pool" | 401 | 422;
 
   async function setup(scenario: Scenario, advanceVersion?: () => void) {
     let clock = Date.now();
@@ -2258,7 +2258,7 @@ describe("automatic Codex reset integration", () => {
     const requests: Array<Record<string, string>> = [];
     const g = await boot({
       now: () => new Date(clock),
-      autoReset: { store: auto, pools: async () => [{ name: pool, members: [identity] }] },
+      autoReset: { store: auto, pools: async () => [{ name: pool, members: [scenario === "other-pool" ? "fixture-elsewhere" : identity] }] },
       usageReadings: readings,
       refreshBackend: lock,
       resetCreditInvalidations: generations,
@@ -2395,18 +2395,27 @@ describe("automatic Codex reset integration", () => {
     expect(await state.auto.lastMemberClaim("codex", identity)).toMatchObject({ spendPending: true });
   });
 
-  test("a follower on a locally held member gets a real 429 and joins one durable spend", async () => {
+  test("a pool that holds other members does not probe, through the real recovery wrapper", async () => {
+    const state = await setup("other-pool");
+    const answer = await state.call();
+    expect(answer.status).toBe(429);
+    await answer.arrayBuffer();
+    expect(state.counts()).toMatchObject({ posts: 0, inferences: 0, inventories: 0 });
+  });
+
+  test("a follower on the same replica makes no probe while the first request renews, and one durable spend runs", async () => {
     const state = await setup("success");
     const first = state.call();
     try {
       await state.entered.promise;
-      const second = state.call();
-      await state.followerQuota.promise;
-      expect(state.counts()).toMatchObject({ posts: 1, inferences: 2 });
+      const second = await state.call();
+      // The probe of the first request is in flight: the follower gets the pool's own answer and asks no provider.
+      expect(second.status).toBe(429);
+      await second.arrayBuffer();
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
       state.releasePost.resolve();
       expect(await (await first).json()).toEqual({ accepted: true });
-      expect(await (await second).json()).toEqual({ accepted: true });
-      expect(state.counts()).toMatchObject({ posts: 1, inferences: 4, inventories: 2 });
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 2, inventories: 2 });
       const claim = await state.auto.lastMemberClaim("codex", identity);
       expect(claim).toMatchObject({ status: "reset", creditId, creditedId: creditId });
       expect(state.requests).toEqual([{ credit_id: creditId, redeem_request_id: expect.stringMatching(/^[0-9a-f-]{36}$/) }]);

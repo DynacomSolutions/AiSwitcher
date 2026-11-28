@@ -586,9 +586,12 @@ The gateway spends a reset only when all of these are true:
   Before 28 Nov 2026 (row 21.405), a reading older than 45 s made the gateway answer a local limit and never renew.
   The 429 and the fresh reads below still decide the spend.
 - The pool check acts only when a pool that holds a member of the app has the setting on. A pool that is off never probes.
-- The pool check makes one provider call per 5 min per replica (`QUOTA_PROBE_INTERVAL_MS`) for one set of readings.
-  Inside that time, or after a failed recovery, the client gets the gateway's own full-pool answer.
-  A newer reading, or an answer of 200 from the provider, allows a new probe at once.
+- The pool check makes one provider call per 5 min per replica (`QUOTA_PROBE_INTERVAL_MS`) for one set of weekly reset times (one per member).
+  The wait key holds `member@reset time`, never a capture time: Codex usage is read again every 45 s and would give a new key each time.
+  A request that arrives while a probe and its recovery run (up to 35 s) does not probe too.
+  A probe that ends without a provider answer below 400 starts the 5 min wait. This covers a refusal, a failed recovery, a 5xx answer, the 5 s timeout and a client that left.
+  Inside the wait, the client gets the gateway's own full-pool answer.
+  A changed reset time, or a provider answer below 400, ends the wait at once.
 - A live usage read of every routed member proves a full weekly window with no paid headroom. Codex names it `week` and Claude names it `seven-day`.
 - A live grant or credit read lists a usable credit. For Claude only a `full` grant counts, with an absolute expiry. A grant read again just before the POST must still match.
 - One durable claim wins the race in PostgreSQL. Only one claim spends at a time, across all gateway replicas.
