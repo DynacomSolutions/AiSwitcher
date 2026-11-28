@@ -23,7 +23,7 @@ import { loadIdentitiesFile } from "../identities/store.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { isOperationalPath, publicHostsFromEnv, viaPublicHost } from "./public-host.ts";
 import { aliSessionOnce, aliSetupSelfTest, listAliAccounts, type AliSetupDeps } from "./ali-session.ts";
-import { createAutoResetRecovery, type AutoResetPool, type AutoResetUsage } from "./auto-reset.ts";
+import { createAutoResetRecovery, type AutoResetPool, type AutoResetRecovery, type AutoResetUsage } from "./auto-reset.ts";
 import type { AutoResetProvider } from "./auto-reset-view.ts";
 import { consumeClaudeResetForIdentity, fetchGatewayClaudeState } from "./claude-reset.ts";
 import { checkCodexRedemptionFence, codexResetRelieved, confirmPoolReset, PgPoolResetJournal, PoolResetReservationCleanup, poolResetReview, poolUtilisation, type NamedGatewayPool } from "./pool-reset.ts";
@@ -1099,9 +1099,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     return publishingRecovery("claude", recovery);
   })();
 
-  function publishingRecovery(provider: GatewayProvider, recovery: ReturnType<typeof createAutoResetRecovery>) {
+  function publishingRecovery(provider: GatewayProvider, recovery: ReturnType<typeof createAutoResetRecovery>): AutoResetRecovery {
     return {
       enabled: recovery.enabled,
+      enabledFor: recovery.enabledFor,
       async recover(input: Parameters<typeof recovery.recover>[0]) {
         const confirmed = new Map<string, AutoResetUsage>();
         const identity = await recovery.recover({ ...input, onConfirmed: (name, reading) => confirmed.set(name, reading) });

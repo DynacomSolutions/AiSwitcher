@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
-import { createAutoResetRecovery } from "../../src/gateway/auto-reset.ts";
+import { createAutoResetRecovery, type AutoResetRecovery } from "../../src/gateway/auto-reset.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
 import { checkCaps, dayStartIct } from "../../src/gateway/caps.ts";
@@ -2062,6 +2062,12 @@ describe("errors inside a 200 stream", () => {
   });
 });
 
+/** A recovery double whose pool rule follows `enabled`, like a provider with one pool that holds every member. */
+function recovery(parts: { enabled: () => Promise<boolean>; recover: AutoResetRecovery["recover"] }): AutoResetRecovery {
+  const out: AutoResetRecovery = { ...parts, enabledFor: () => out.enabled() };
+  return out;
+}
+
 describe("automatic Codex pool reset proxy", () => {
   const first429 = ' { "error" : { "type" : "usage_limit_reached", "message": "Weekly limit é" } }\n';
   const body = JSON.stringify({ model: "example", stream: true, input: "fixture" });
@@ -2081,7 +2087,7 @@ describe("automatic Codex pool reset proxy", () => {
 
   async function start(recover: NonNullable<GatewayDeps["autoReset"]>["recover"], enabled = true) {
     const token = await addCodex();
-    deps.autoReset = { enabled: async () => enabled, recover };
+    deps.autoReset = recovery({ enabled: async () => enabled, recover });
     const gateway = createGatewayApp(deps);
     return async (init: RequestInit = {}, path = "/auto/v1/responses") => gateway.request(`http://gw.test${path}`, {
       method: "POST", body, headers: { authorization: `Bearer ${token}` }, ...init,
@@ -2104,6 +2110,234 @@ describe("automatic Codex pool reset proxy", () => {
     expect(provider.headers.get("x-ais-gateway-upstream")).toBeNull();
     await provider.arrayBuffer();
     expect(seen).toHaveLength(2);
+    expect(recoveries).toBe(0);
+  });
+
+  // Selection trusts a cached reading until the usage source replaces it (it serves the old figure while it refreshes).
+  // The renewal pre-check must trust the same figure, or a pool that the cache calls full is refused with no renewal.
+  const aged = (reading: PoolUsage, ageMs: number): PoolUsage => ({ ...reading, capturedAt: new Date(NOW.getTime() - ageMs).toISOString() });
+
+  test.each([60_000, 600_000])("renews a pool that a %i ms old cached reading calls full, then replays the request", async (ageMs) => {
+    let recoveries = 0;
+    const request = await start(async (input) => {
+      recoveries++;
+      expect(seen).toHaveLength(1);
+      expect(input.members).toEqual(["a", "b"]);
+      return "b";
+    });
+    usage.a = aged(fullWeek(), ageMs);
+    usage.b = aged(fullWeek(), ageMs);
+    handler = () => seen.length < 2 ? refusal() : new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(accepted);
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    expect(new TextDecoder().decode(seen[1].body)).toBe(body);
+  });
+
+  test("off keeps the ordinary full-pool answer for a cached reading of any age", async () => {
+    let recoveries = 0;
+    const request = await start(async () => { recoveries++; return "b"; }, false);
+    usage.a = aged(fullWeek(), 600_000);
+    usage.b = aged(fullWeek(), 600_000);
+    handler = () => refusal();
+    const response = await request();
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
+    await response.arrayBuffer();
+    expect(seen).toHaveLength(0);
+    expect(recoveries).toBe(0);
+  });
+
+  test("on passes a provider 429 through unchanged when recovery finds nothing to renew", async () => {
+    const request = await start(async () => undefined);
+    usage.a = aged(fullWeek(), 600_000);
+    usage.b = aged(fullWeek(), 600_000);
+    handler = () => refusal();
+    const response = await request();
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("89");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(enc.encode(first429));
+    expect(seen).toHaveLength(1);
+  });
+
+  describe("backoff after a failed cached full-pool recovery", () => {
+    const setup = async (recover: NonNullable<GatewayDeps["autoReset"]>["recover"]) => {
+      const request = await start(recover);
+      usage.a = aged(fullWeek(), 600_000);
+      usage.b = aged(fullWeek(), 600_000);
+      handler = () => refusal();
+      return request;
+    };
+
+    test("a second request inside the interval makes no provider call and no recovery", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      const probe = await request();
+      expect(probe.status).toBe(429);
+      await probe.arrayBuffer();
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(1);
+      for (let i = 0; i < 4; i++) {
+        const next = await request();
+        expect(next.status).toBe(429);
+        expect(next.headers.get("x-ais-gateway-upstream")).toBeNull();
+        await next.arrayBuffer();
+      }
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(1);
+    });
+
+    test("one probe is allowed again after the interval", async () => {
+      let recoveries = 0;
+      let clock = NOW.getTime();
+      deps.now = () => new Date(clock);
+      const request = await setup(async () => { recoveries++; return undefined; });
+      await (await request()).arrayBuffer();
+      clock += 4 * 60_000;
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      clock += 61_000;
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(2);
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(2);
+    });
+
+    const resetAt = (reading: PoolUsage, iso: string): PoolUsage => ({ ...reading, windows: [{ label: "week", utilization: 100, resetsAt: iso }] });
+
+    test("a changed reset time allows one probe again before the interval ends", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      await (await request()).arrayBuffer();
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      usage.a = resetAt(aged(fullWeek(), 300_000), "2026-11-07T10:00:00.000Z");
+      usage.b = resetAt(aged(fullWeek(), 300_000), "2026-11-07T10:00:00.000Z");
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(2);
+    });
+
+    test("a younger reading with the same reset time does not probe again", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      await (await request()).arrayBuffer();
+      for (const age of [300_000, 45_000, 1_000]) {
+        usage.a = aged(fullWeek(), age);
+        usage.b = aged(fullWeek(), age);
+        const next = await request();
+        expect(next.status).toBe(429);
+        await next.arrayBuffer();
+      }
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(1);
+    });
+
+    test("a probe that times out starts the wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      const original = globalThis.setTimeout;
+      const timer = spyOn(globalThis, "setTimeout").mockImplementation(((...[fn, delay, ...args]: Parameters<typeof original>) =>
+        original(fn, delay === 5_000 ? 20 : delay, ...args)) as typeof setTimeout);
+      try {
+        deps.fetch = ((_input: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+          seen.push({} as Seen);
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        })) as unknown as typeof fetch;
+        const first = await request();
+        expect(first.status).toBeGreaterThanOrEqual(429);
+        await first.arrayBuffer();
+        expect(seen).toHaveLength(1);
+        expect(recoveries).toBe(0);
+        const next = await request();
+        await next.arrayBuffer();
+        expect(seen).toHaveLength(1);
+      } finally {
+        timer.mockRestore();
+      }
+    });
+
+    test("a 5xx probe answer starts the wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      handler = () => new Response("{}", { status: 503 });
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      await (await request()).arrayBuffer();
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(0);
+    });
+
+    test("a client that leaves during the recovery still starts the wait", async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const controller = new AbortController();
+      const request = await setup(async () => { started.resolve(); await release.promise; return undefined; });
+      const pending = request({ signal: controller.signal }).catch(() => undefined);
+      await started.promise;
+      controller.abort();
+      release.resolve();
+      await pending;
+      await Bun.sleep(20);
+      const next = await request();
+      await next.arrayBuffer();
+      expect(seen).toHaveLength(1);
+    });
+
+    test("a restored pool leaves no wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      handler = () => seen.length === 1 ? refusal() : new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+      expect((await request()).status).toBe(200);
+      expect(recoveries).toBe(1);
+      handler = () => refusal();
+      await (await request()).arrayBuffer();
+      expect(seen.length).toBeGreaterThanOrEqual(3);
+      expect(recoveries).toBe(2);
+    });
+
+    test("requests that arrive during a running recovery make one probe and one recovery", async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; started.resolve(); await release.promise; return undefined; });
+      const first = request();
+      await started.promise;
+      const others = await Promise.all([request(), request(), request()]);
+      for (const other of others) {
+        expect(other.status).toBe(429);
+        await other.arrayBuffer();
+      }
+      expect(seen).toHaveLength(1);
+      release.resolve();
+      await (await first).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(1);
+    });
+  });
+
+  test("a pool that is off does not probe while another pool of the provider is on", async () => {
+    let recoveries = 0;
+    const token = await addCodex();
+    deps.autoReset = {
+      enabled: async () => true,
+      enabledFor: async (members) => members.includes("elsewhere"),
+      recover: async () => { recoveries++; return "b"; },
+    };
+    const gateway = createGatewayApp(deps);
+    usage.a = aged(fullWeek(), 600_000);
+    usage.b = aged(fullWeek(), 600_000);
+    handler = () => refusal();
+    const response = await gateway.request("http://gw.test/auto/v1/responses", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
+    await response.arrayBuffer();
+    expect(seen).toHaveLength(0);
     expect(recoveries).toBe(0);
   });
 
@@ -2296,7 +2530,8 @@ describe("automatic Codex pool reset proxy", () => {
     expect(spends).toBe(0);
   });
 
-  test.each(["one replica", "two replicas"] as const)("%s joins the durable claim after each request gets a real 429", async (where) => {
+  // One replica does not probe twice while its probe runs (see the backoff tests), so only a second replica joins the claim.
+  test("a second replica joins the durable claim after each request gets a real 429", async () => {
     const token = await addCodex();
     const account = "a";
     const pool = "synthetic-pool";
@@ -2339,6 +2574,7 @@ describe("automatic Codex pool reset proxy", () => {
       });
       return createGatewayApp({ ...deps, autoReset: {
         enabled: recovery.enabled,
+        enabledFor: recovery.enabledFor,
         recover: (input) => {
           receipts.push({ wall: input.provider429At, deadline: input.deadlineAt });
           return recovery.recover(input);
@@ -2349,7 +2585,7 @@ describe("automatic Codex pool reset proxy", () => {
       }) as unknown as typeof fetch });
     };
     const firstReplica = makeReplica();
-    const secondReplica = where === "one replica" ? firstReplica : makeReplica();
+    const secondReplica = makeReplica();
     const infer = (gateway: ReturnType<typeof makeReplica>) => gateway.request("http://gw.test/auto/v1/responses", {
       method: "POST", body, headers: { authorization: `Bearer ${token}` },
     });
@@ -2374,10 +2610,10 @@ describe("automatic Codex pool reset proxy", () => {
 
   test("never probes a reserve-only, short-window-only or stale cached refusal", async () => {
     const token = await addCodex({ reservePercent: 80 });
-    deps.autoReset = {
+    deps.autoReset = recovery({
       enabled: async () => { throw new Error("unexpected eligibility read"); },
       recover: async () => { throw new Error("unexpected recovery"); },
-    };
+    });
     const send = async () => call("/auto/v1/responses", token, { method: "POST", body });
     usage.a = fullWeek(90);
     usage.b = fullWeek();
@@ -2394,7 +2630,7 @@ describe("automatic Codex pool reset proxy", () => {
     const token = await addCodex();
     const pin = await addCodex({ name: "auto-pin", target: { kind: "pin", identity: "a" } });
     let checks = 0;
-    deps.autoReset = { enabled: async () => { checks++; return true; }, recover: async () => undefined };
+    deps.autoReset = recovery({ enabled: async () => { checks++; return true; }, recover: async () => undefined });
     handler = () => refusal();
     const scripts = [
       call("/auto-pin/v1/responses", pin, { method: "POST", body }),
@@ -2682,9 +2918,9 @@ describe("automatic Claude pool reset proxy", () => {
     const token = await addClaudePool();
     const asked: string[][] = [];
     let codex = 0;
-    deps.autoReset = { enabled: async () => true, recover: async () => { codex++; return undefined; } };
+    deps.autoReset = recovery({ enabled: async () => true, recover: async () => { codex++; return undefined; } });
     deps.autoResets = {
-      claude: { enabled: async () => true, recover: async (input) => { asked.push(input.members); return "b"; } },
+      claude: recovery({ enabled: async () => true, recover: async (input) => { asked.push(input.members); return "b"; } }),
     };
     usage.a = fullWeek();
     usage.b = fullWeek();
@@ -2701,7 +2937,7 @@ describe("automatic Claude pool reset proxy", () => {
   test("a Codex-only recovery never runs for a Claude pool", async () => {
     const token = await addClaudePool();
     let recoveries = 0;
-    deps.autoReset = { enabled: async () => true, recover: async () => { recoveries++; return "b"; } };
+    deps.autoReset = recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } });
     usage.a = live(10);
     usage.b = live(10);
     handler = () => exhausted();
@@ -2714,7 +2950,7 @@ describe("automatic Claude pool reset proxy", () => {
   test("a rejection of one model window is not a reset case", async () => {
     const token = await addClaudePool();
     let recoveries = 0;
-    deps.autoResets = { claude: { enabled: async () => true, recover: async () => { recoveries++; return "b"; } } };
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
     usage.a = live(10);
     usage.b = live(10);
     handler = () => exhausted("7d_oi");
@@ -2725,7 +2961,7 @@ describe("automatic Claude pool reset proxy", () => {
   test("with every rule off the Claude 429 follows the ordinary path", async () => {
     const token = await addClaudePool();
     let recoveries = 0;
-    deps.autoResets = { claude: { enabled: async () => false, recover: async () => { recoveries++; return "b"; } } };
+    deps.autoResets = { claude: recovery({ enabled: async () => false, recover: async () => { recoveries++; return "b"; } }) };
     usage.a = live(10);
     usage.b = live(10);
     handler = () => exhausted();
@@ -2739,7 +2975,7 @@ describe("automatic Claude pool reset proxy", () => {
     const token = await addClaudePool();
     let recoveries = 0;
     deps.autoResets = {
-      claude: { enabled: async () => { throw new Error("rule store unavailable"); }, recover: async () => { recoveries++; return "b"; } },
+      claude: recovery({ enabled: async () => { throw new Error("rule store unavailable"); }, recover: async () => { recoveries++; return "b"; } }),
     };
     usage.a = live(10);
     usage.b = live(10);
@@ -2754,7 +2990,7 @@ describe("automatic Claude pool reset proxy", () => {
 
   test("a failed recovery keeps the pool's own out-of-capacity answer", async () => {
     const token = await addClaudePool();
-    deps.autoResets = { claude: { enabled: async () => true, recover: async () => undefined } };
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => undefined }) };
     usage.a = live(10);
     usage.b = live(10);
     handler = () => exhausted();
