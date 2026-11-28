@@ -10,7 +10,7 @@ import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/sto
 import { CLAUDE_CONFIG, CODEX_CONFIG } from "../identities/tool-configs.ts";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { chatNameResolver, type ChatTool } from "./chat-name.ts";
-import { sessionName } from "./session-label.ts";
+import { agentSessionId, sessionName } from "./session-label.ts";
 import { stableChatId } from "./chat-id.ts";
 import { BROWSER_TOOLS, SESSION_END_TOOL, type CallResult } from "./protocol.ts";
 import { mcpTools } from "./tool-schemas.ts";
@@ -262,10 +262,13 @@ export function contextFromEnv(env: NodeJS.ProcessEnv = process.env, opts: ShimO
   const id = claudeId || env.CODEX_SESSION_ID || `agent-${process.ppid}`;
   const identity = opts.identity || env.AI_PROFILE_SWITCHER_SESSION || "agent";
   const tool: ChatTool | undefined = claudeId ? "claude" : env.CODEX_SESSION_ID || opts.tool === "codex" ? "codex" : opts.tool === "claude" ? "claude" : undefined;
+  // The plugin MCP server gets no session id in its env: a Claude agent process holds `--session-id=<uuid>` on its command line. Only a Claude session looks there.
+  const cmdId = !claudeId && tool === "claude" && env === process.env ? agentSessionId() : undefined;
   const codexHome = env.CODEX_HOME || join(homedir(), ".codex");
   const configDirs = [...new Set([opts.configDir, tool === "codex" ? codexHome : env.CLAUDE_CONFIG_DIR].filter((d): d is string => !!d))];
   // The session key stays `agent-<ppid>` for Codex without an id in the env; only the NAME lookup finds the thread.
-  const lookup = tool === "claude" && claudeId ? claudeId : tool === "codex" ? (env.CODEX_SESSION_ID || (() => findCodexThreadId(configDirs[0] ?? codexHome, process.ppid, process.cwd()))) : undefined;
+  const claudeLookupId = claudeId || cmdId;
+  const lookup = tool === "claude" && claudeLookupId ? claudeLookupId : tool === "codex" ? (env.CODEX_SESSION_ID || (() => findCodexThreadId(configDirs[0] ?? codexHome, process.ppid, process.cwd()))) : undefined;
   return contextFromSpec({
     id,
     identity,

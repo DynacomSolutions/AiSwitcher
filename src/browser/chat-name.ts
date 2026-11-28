@@ -1,6 +1,6 @@
 import { claudeSessionTitle } from "../cli/sessions/claude.ts";
 import { codexSessionTitle } from "../cli/sessions/codex.ts";
-import { cleanLabel as clean, fallbackLabel } from "./session-label.ts";
+import { cleanLabel as clean, envSessionId, fallbackLabel } from "./session-label.ts";
 import { t3ThreadTitle } from "./t3-thread-title.ts";
 
 export const CHAT_NAME_TTL_MS = 30_000;
@@ -12,7 +12,7 @@ export interface ChatNameSource {
   configDirs: string[];
   /** The session id, or a lookup for it (Codex: derived from the parent process; undefined until the thread exists). */
   id?: string | (() => Promise<string | undefined>);
-  /** Folder for the `<Tool> in <folder>` fallback; defaults to the working directory. */
+  /** Folder for the `<Tool> in <folder>` fallback; defaults to the agent's folder (never a plugin folder). */
   cwd?: string;
   /** Test hook: path of the T3 database. */
   t3DbPath?: string;
@@ -31,7 +31,7 @@ export function chatNameResolver(src: ChatNameSource, env: NodeJS.ProcessEnv = p
   let threadId: string | undefined;
   let cached: { at: number; name: string } | undefined;
   let lastT3: string | undefined;
-  const fallback = () => clean(env.AIS_SESSION_NAME) || fallbackLabel(src.tool, src.cwd);
+  const fallback = () => clean(env.AIS_SESSION_NAME) || fallbackLabel(src.tool, src.cwd, (typeof src.id === "string" ? src.id : undefined) ?? envSessionId(env, src.tool), env);
   let inflight: Promise<string> | undefined;
   return () => {
     if (cached && now() - cached.at < ttl) return Promise.resolve(cached.name);
