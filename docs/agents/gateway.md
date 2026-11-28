@@ -601,6 +601,38 @@ Codex pool rules stay in `codex_auto_reset_settings`. The new table `auto_reset_
 The migration `0022_auto_reset_every_pool` copies and rewrites no stored rule. Old identity rows stay in `codex_auto_reset_settings`.
 No query reads them, so they have no effect and never become pool settings.
 
+### Reset log (`src/gateway/reset-log.ts`, table `reset_log`, migration 0024)
+
+Every reset attempt that goes through the gateway writes one row, on every path: manual Claude (`POST /limits/claude/:identity/resets/:grant`), manual Codex (`POST /limits/codex/:identity/resets/use`),
+the Codex pool route (`confirmPoolReset`), the resets that an app sends through the proxy (`account.ts`) and the automatic engine for Claude and Codex (`createAutoResetRecovery`, option `resetLog`).
+Only gateway paths log. The local console with no gateway admin configured spends a reset on the host and writes no row. `GET /api/logs/resets` then answers `configured: false`.
+The row is written in the same code path as the reset. No path can skip it. The table is append-only and never pruned. Nothing else in the gateway deletes from it.
+Only a row with outcome `reset` is updated, once, to fill `after` and `after_at` from the first stored usage reading that is newer than the row (`createUsageSource` option `onReading`).
+A row of any other outcome keeps `after` null for good, because no window changed.
+The write is never awaited on a response path. `finish` counts the attempt in the metric at once, then writes in the background. The logger keeps each write in a set, and `drain()` (called by `stop()`) waits for them.
+A failed write is tried three times (waits of 250 ms and 1 s). At drain, the waits are skipped and each try starts at once. At most 1000 writes may wait. A write over that limit is dropped.
+The logger makes one `attempt_id` (a UUID) in `begin`. Every try of the write sends it. The column is unique and the insert uses `ON CONFLICT (attempt_id) DO NOTHING`.
+A try that timed out may still land later, so a retry never adds a second row. A write that fails every try, and a dropped write, count in
+`ais_gateway_reset_log_write_failures_total{provider}` and log one short line with no secret. A failed write never blocks or fails a reset.
+`ais_gateway_resets_total{provider,trigger,outcome}` counts every attempt, also when the write fails.
+Each row has `at` (the attempt ended, the row was made) and `started_at` (the attempt started, null for an old row).
+The list order is `at` descending, then `id` descending. `nextBefore` and `before` are one opaque cursor (base64url of the `at` and `id` of the last row), not a row ID.
+The list of distinct identities is cached for 60 seconds. A new identity joins the list at once only on the replica that wrote it. Other replicas show it within 60 seconds.
+`before` holds every window of the latest cached reading before the reset (the decision reading for the pool route and the automatic engine).
+Free text goes through `redactText`. `grant_id` is a credit or grant ID only.
+
+| Path | actor | outcome mapping |
+| --- | --- | --- |
+| Manual Claude (admin route) | `user`, or `user:<name>` from the `X-AIS-Actor` header (the console sends `console`) | `reset`, `no_credit`, `already_redeemed` by the answer. `nothing_to_reset` and a refusal before the POST (400, 403, 404, 409, 429; the profile endpoint unreachable or without an organisation; `postAttempted: false`) are `rejected`. A lost or unclear answer is `error`. |
+| Manual Codex (admin route) | same | the same mapping |
+| Claude reset from an app (`POST /api/organizations/<org>/reset_rate_limits` through the proxy, `account.ts`) | `app:<app name>` | the relayed answer goes through `claudeManualOutcome`. A refusal status (400, 403, 404, 409, 429) is `rejected`. Another status or an unreadable answer is `error`. A missing organisation or login, a client that left before the POST, a 401 and a reset that finds no pool member (message "no pool member owns this grant", identity `pool:<app name>` for a pool app) are `rejected`. |
+| Codex consume from an app (`POST .../rate-limit-reset-credits/consume` through the proxy, `account.ts`) | `app:<app name>` | the relayed `code` goes through `codexResultOutcome`. A status or a thrown error goes through `failureOutcome`. A fence or a missing login is `rejected`. |
+| Codex pool route | `pool-route`, or `pool-route:<name>` | POST answered `reset` is `reset`, also while the relief check is pending. `already_attempted` is `already_redeemed`: the message says "repeat confirmation of an earlier attempt (local journal)" when the local journal holds the attempt (for example one that ended as `pending`), and says that the provider reported it when the provider answered `already_redeemed`. An error before the POST is `rejected`. A declined or changed pool is `no_credit` or `rejected`. A sent POST with no recorded answer is `error`. |
+| Automatic Claude and Codex | `auto-reset-worker` | claim `reset` is `reset`. Provider `no_credit` or `already_redeemed` keep their names. A claim `rejected` is `rejected`. A claim `unknown` is `error`. |
+
+`account` is set only where the credential is in hand (the pool route). It is `null` on the other paths. `pool` is set for automatic and pool-route rows.
+`GET /reset-log` on the gateway admin API reads the log (same admin token as the other routes). The console serves it as `GET /api/logs/resets`. See `docs/API.md`.
+
 ### Codex reset outcomes that need reconciliation
 
 Before a pool or automatic reset POST, the gateway commits an account guard in PostgreSQL under the shared redemption lock.
@@ -1366,6 +1398,47 @@ adds five nullable columns to `gateway_usage` with no index (the same reason as 
   `status = ok` requests feed these metrics (the ledger row keeps the values of every request), so error bodies and
   client retries do not skew them or use up model labels.
 - Do not add a content field here, and do not add a per-session or per-tool-name metric label (cardinality and privacy).
+
+## Runaway session alert (`src/gateway/runaway.ts`)
+
+Board row 23.408. The gateway flags one agent session that burns requests or tokens far above normal, or whose tool
+results fail many times in a row. It is detection only: `RunawayTracker.observe` runs after the request ends (in
+`record()`), is synchronous and never throws. It never blocks, slows, throttles or refuses a request.
+
+- Per session: a sliding window of 10 buckets (window divided by 10) holding request and token counts, plus a streak of
+  consecutive served requests that each report a tool error. Memory is fixed for each session. The map holds at most
+  `maxSessions` entries: the least recently seen one is evicted first, and a session idle for longer than the window
+  is dropped. A request with no session key (no Claude Code or Codex session header or body id) is not tracked.
+- A session is "running away" while any limit is met inside the window. It counts as one event when it starts (an edge).
+  It leaves the gauge when every figure falls under 80% of its limit (the tool error streak: under its limit), or when it
+  ages out. This gap stops a session that hovers at a limit from firing once for each bucket turn. Falling clear and going
+  over again is a new event.
+- Tokens are input, output and cache write. Cache reads are left out: a normal long session re-reads its whole context
+  on each turn, so they would trip a token limit on healthy work. Tool errors come from the same `toolErrors` figure as
+  the ledger, so they exist for Anthropic-style apps only. A request that cannot tell leaves the streak unchanged.
+- One tracker for each replica. A session whose requests reach several replicas (pool apps) is counted on each one
+  separately, so the real figure can be higher than a replica shows. Sizes below are per replica and per window.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AIS_GATEWAY_RUNAWAY` | on | `off`, `0` or `false` turns the tracker off. |
+| `AIS_GATEWAY_RUNAWAY_WINDOW_S` | `600` | Window in seconds. |
+| `AIS_GATEWAY_RUNAWAY_REQUESTS` | `600` | Requests from one session inside the window (60 a minute). `0` turns the check off. Claude Code subagents and fan-outs may share the parent's session id, so the default leaves room for them. |
+| `AIS_GATEWAY_RUNAWAY_TOKENS` | `3000000` | Input, output and cache write tokens inside the window. `0` turns the check off. |
+| `AIS_GATEWAY_RUNAWAY_TOOL_ERROR_STREAK` | `20` | Consecutive served requests that each carry a tool error. `0` turns the check off. |
+| `AIS_GATEWAY_RUNAWAY_MAX_SESSIONS` | `5000` | Sessions tracked at once. |
+
+A bad or negative value falls back to its default.
+
+- Metrics (no session, app, identity or model label): `ais_gateway_runaway_sessions` (gauge, sessions over a limit now),
+  `ais_gateway_runaway_events_total{provider}` (counter, one for each start), `ais_gateway_runaway_tracked_sessions`
+  (gauge) and `ais_gateway_runaway_evicted_total` (counter, a full tracker dropped a live session).
+- Log: one JSON line `{"event":"runaway_session","session","app","provider","identity","reasons","requests","tokens",
+  "toolErrorStreak","windowSeconds"}` when a session starts to run away. It has the session key and the identity, never
+  content. Read it to find which session to stop.
+- Alert: `ais-gateway-runaway-session` in the .cluster watchdog values (`watchdog/k8s/values.yaml`), next to
+  `ais-gateway-ledger-dropped`. It reads the events counter, not the gauge, so a short loop that ends is still reported.
+- Do not add a per-session metric label, and do not turn this into throttling without a new owner decision.
 
 ## Session store enrichment (`src/gateway/sessions/enrich*.ts`)
 
