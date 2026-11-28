@@ -485,6 +485,22 @@ describe("Codex renewal recovery", () => {
     });
   });
 
+  test("tells the caller when the provider spend starts, and not before", async () => {
+    const h = harness();
+    await allow(h.store);
+    const events: string[] = [];
+    const recovery = createAutoResetRecovery({ ...h.options, spend: async (...args) => {
+      const [identity, , , , evidence] = args;
+      events.push("before post");
+      evidence.postAttempted(false);
+      evidence.postAttempted(true);
+      h.recovered.add(identity);
+      return { result: "reset", creditId: alphaCredit };
+    } });
+    expect(await recovery.recover({ ...input(), onSpendStarted: () => events.push("spend started") })).toBe("alpha");
+    expect(events).toEqual(["before post", "spend started"]);
+  });
+
   test("requires fresh evidence below the app reserve for the requested model", async () => {
     const h = harness();
     await allow(h.store);

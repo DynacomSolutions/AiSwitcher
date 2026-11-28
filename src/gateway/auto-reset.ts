@@ -50,6 +50,8 @@ interface RecoverInput {
   /** Gateway wall-clock milliseconds at receipt of this request's confirmed provider 429 headers. */
   provider429At?: number;
   onConfirmed?(identity: string, reading: AutoResetUsage): void;
+  /** Called when the provider spend POST starts. From then on the caller must not stop the renewal: the credit is spent. */
+  onSpendStarted?(): void;
 }
 
 export interface AutoResetRecovery {
@@ -398,7 +400,10 @@ export function createAutoResetRecovery({
         const posting = spend(identity, creditId, redeemRequestId, signal, {
           endsAt: iso(creditExpiresAt),
           stillCurrent,
-          postAttempted: (attempted) => { postAttempted = attempted; },
+          postAttempted: (attempted) => {
+            postAttempted = attempted;
+            if (attempted) input.onSpendStarted?.();
+          },
         });
         const spent = await withSignal(posting, signal).catch((error) => {
           // The caller can leave while we record an answer to a POST already sent.

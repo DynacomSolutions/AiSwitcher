@@ -1278,18 +1278,22 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const quotaReceipts = new WeakMap<Response, QuotaReceipt>();
   let firstQuota: (QuotaReceipt & { identity: string; name: string; bytes: Uint8Array; headers: Headers; statusText: string }) | undefined;
   let recoverySignal: AbortSignal | undefined;
+  /** The recovery signal without the client: the deadline and the drain only. A renewal that has sent its spend outlives the client. */
+  let recoveryOwnSignal: AbortSignal | undefined;
   const startRecovery = (deadlineAt: number): AbortSignal => {
     const controller = new AbortController();
     const stop = () => controller.abort();
     const remaining = deadlineAt - performance.now();
     const timer = setTimeout(stop, Math.max(0, remaining));
-    autoResetSignal.addEventListener("abort", stop, { once: true });
-    if (autoResetSignal.aborted || remaining <= 0) stop();
+    // Only the drain ends the own signal: the client leaving is added by the combined signal below.
+    deps.drainSignal?.addEventListener("abort", stop, { once: true });
+    if (deps.drainSignal?.aborted || remaining <= 0) stop();
     releaseAutoReset = () => {
       clearTimeout(timer);
-      autoResetSignal.removeEventListener("abort", stop);
+      deps.drainSignal?.removeEventListener("abort", stop);
       releaseAutoReset = undefined;
     };
+    recoveryOwnSignal = controller.signal;
     return AbortSignal.any([ctrl.signal, controller.signal]);
   };
 
@@ -1594,10 +1598,20 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
   };
 
-  /** Recovery uses the member that supplied fresh headroom and sends one replay. */
-  const recover = async (signal: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res: Response; identity: string; name: string } | undefined> => {
+  /**
+   * Recovery uses the member that supplied fresh headroom and sends one replay. `own` has the deadline and the drain but not the
+   * client. A client that leaves stops the renewal until its spend is sent. After that the renewal runs on, because the credit is
+   * spent and followers wait for the result. A restored pool then loses its holds, and `res` is absent as nobody waits for it.
+   */
+  const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string } | undefined> => {
     if (!autoReset) return undefined;
     let unused: Response | undefined;
+    let spendSent = false;
+    const early = new AbortController();
+    const leave = () => { if (!spendSent) early.abort(ctrl.signal.reason); };
+    ctrl.signal.addEventListener("abort", leave, { once: true });
+    if (ctrl.signal.aborted) leave();
+    const signal = AbortSignal.any([own, early.signal]);
     try {
       return await untilStopped(signal, async () => {
         const members = await allowedMembers(app, deps);
@@ -1610,44 +1624,56 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           signal,
           deadlineAt,
           provider429At,
+          onSpendStarted: () => { spendSent = true; },
         };
         const restored = await autoReset.recover(input);
         if (restored === undefined) return undefined;
         const name = names.get(restored);
         if (name === undefined) return undefined;
         signal.throwIfAborted();
+        // The pool has room again, also when the client has left: no member stays held and no wait starts.
         releaseHolds(name);
-        const credential = await deps.creds.get(app.provider, restored);
-        signal.throwIfAborted();
-        const res = await send(credential, signal);
-        if (signal.aborted) {
-          void discard(res);
-          return undefined;
-        }
-        unused = res;
-        if (!res.ok) return undefined;
-        if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
-          // Codex events need the renewal reader. Other providers use the general first-event check.
-          const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, signal, app.provider === "codex");
-          if (signal.aborted) {
-            void discard(peeked.res);
-            return undefined;
+        if (ctrl.signal.aborted) return { identity: restored, name };
+        // The renewal is done and client-proof. The replay is for the client, so it stops when the client leaves.
+        const replay = AbortSignal.any([own, ctrl.signal]);
+        // A client that left after the renewal: the pool is restored and nobody waits for the replay.
+        const gone = (): { identity: string; name: string } | undefined => (ctrl.signal.aborted ? { identity: restored, name } : undefined);
+        try {
+          const credential = await deps.creds.get(app.provider, restored);
+          replay.throwIfAborted();
+          const res = await send(credential, replay);
+          if (replay.aborted) {
+            void discard(res);
+            return gone();
           }
-          unused = peeked.res;
-          if (peeked.first.state !== "pass") return undefined;
-        } else if (res.body) {
-          const peeked = await peek(res, REPLAY_LIMIT_BYTES, signal);
-          unused = peeked.res;
-          if (!peeked.whole) return undefined;
+          unused = res;
+          if (!res.ok) return undefined;
+          if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
+            // Codex events need the renewal reader. Other providers use the general first-event check.
+            const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, replay, app.provider === "codex");
+            unused = peeked.res;
+            if (replay.aborted) return gone();
+            if (peeked.first.state !== "pass") return undefined;
+          } else if (res.body) {
+            const peeked = await peek(res, REPLAY_LIMIT_BYTES, replay);
+            unused = peeked.res;
+            if (replay.aborted) return gone();
+            if (!peeked.whole) return undefined;
+          }
+          if (performance.now() >= deadlineAt) return undefined;
+          const accepted = unused;
+          unused = undefined;
+          return { res: accepted, identity: restored, name };
+        } catch (err) {
+          // A replay that the client's leaving broke is no failed renewal. The `finally` below discards `unused`.
+          if (ctrl.signal.aborted) return gone();
+          throw err;
         }
-        if (signal.aborted || performance.now() >= deadlineAt) return undefined;
-        const accepted = unused;
-        unused = undefined;
-        return { res: accepted, identity: restored, name };
       });
     } catch {
       return undefined;
     } finally {
+      ctrl.signal.removeEventListener("abort", leave);
       if (unused) void discard(unused);
     }
   };
@@ -1859,11 +1885,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (quota && firstQuota && recoverySignal) {
         const original = firstQuota;
         void discard(cur);
-        const restored = await recover(recoverySignal, original);
+        const restored = await recover(recoveryOwnSignal ?? recoverySignal, original);
         releaseAutoReset?.();
         // A failed recovery starts the wait, also when the client left. A restored pool has no wait.
         if (restored) clearFullPoolProbe();
         else holdFullPoolProbe();
+        if (ctrl.signal.aborted && restored?.res) void discard(restored.res);
         ctrl.signal.throwIfAborted();
         cur = restored?.res ?? new Response(original.bytes, { status: 429, statusText: original.statusText, headers: original.headers });
         servedBy = restored?.name ?? original.name;
@@ -1872,7 +1899,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         quota = restored === undefined && app.provider === "claude";
       } else {
         releaseAutoReset?.();
-        // A probe that the provider refused without a recovery (a model window, a missing receipt) also starts the wait: the `finally` of the request sets it.
+        // A probe that the provider refused for quota without a recovery (a model window, a missing receipt) starts the wait at once.
+        // Followers then select again now, not when this request ends (its answer may stream for a long time).
+        // Any other 400+ answer waits for the end of the request: a repaired media answer below 400 must still end the wait.
+        if (cachedQuotaProbe && quota) holdFullPoolProbe();
       }
       firstQuota = undefined;
       if (quota) {
@@ -2062,7 +2092,7 @@ const BURST_HOLD_DEFAULT_MS = 15_000;
 const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
 const FULL_POOL_PROBE_PREFIX = "full-pool:";
 /** A claimed full-pool probe is in flight at most this long: the probe wait (5 s) plus one recovery, with a margin. */
-const FULL_POOL_PROBE_IN_FLIGHT_MS = RECOVERY_MS + 10_000;
+export const FULL_POOL_PROBE_IN_FLIGHT_MS = RECOVERY_MS + 10_000;
 /** One claimed full-pool probe that runs on this replica. `settle` wakes the followers and is safe to call twice. */
 interface FullPoolFlight {
   key: string;

@@ -588,8 +588,14 @@ The gateway spends a reset only when all of these are true:
 - The pool check acts only when a pool that holds a member of the app has the setting on. A pool that is off never probes.
 - The pool check makes one provider call per 5 min per replica (`QUOTA_PROBE_INTERVAL_MS`) for one set of weekly reset times (one per member).
   The wait key holds `member@reset time`, never a capture time: Codex usage is read again every 45 s and would give a new key each time.
+  Each reset time counts in whole minutes (rounded down), because a reset time without its own `reset_at` moves by about 1 s per read.
   A request that arrives while a probe and its recovery run (up to 35 s) does not probe too.
+  It waits for the running renewal for up to 35 s (`FULL_POOL_PROBE_IN_FLIGHT_MS`) and then selects a member again. A restored pool has room for it. A client that leaves stops its own wait only.
   A probe that ends without a provider answer below 400 starts the 5 min wait. This covers a refusal, a failed recovery, a 5xx answer, the 5 s timeout and a client that left.
+  A quota refusal without a recovery starts the wait, and wakes the waiting requests, as soon as it is known. They do not wait for the end of the leader's request. Any other 400+ answer starts it when the request ends, so a repaired media answer below 400 can still end it.
+  A client that leaves before the spend POST starts stops the renewal. After the POST starts the renewal runs on (`onSpendStarted` in `RecoverInput`), because the credit is spent.
+  The waiting requests then wake with the result. A restored pool loses its member holds and starts no wait, also when the leader's client has left.
+  The replay after the renewal is for the client: it stops when the client leaves (also at the provider, with its stream), and an unused answer is discarded. Followers stay served.
   Inside the wait, the client gets the gateway's own full-pool answer.
   A changed reset time, or a provider answer below 400, ends the wait at once.
 - A live usage read of every routed member proves a full weekly window with no paid headroom. Codex names it `week` and Claude names it `seven-day`.
