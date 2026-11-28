@@ -99,13 +99,13 @@ function absoluteTime(value: string | undefined): number {
     ? Date.parse(value) : Number.NaN;
 }
 
-function currentReading(time: string | undefined, now: number): boolean {
+function currentReading(time: string | undefined, now: number, maxAgeMs = READING_MAX_AGE_MS): boolean {
   const age = now - absoluteTime(time);
-  return age >= 0 && age <= READING_MAX_AGE_MS;
+  return age >= 0 && age <= maxAgeMs;
 }
 
-export function weeklyWindow(usage: PoolUsage | undefined, now: number, provider: AutoResetProvider = "codex") {
-  if (!usage || usage.stale || usage.noPlan || usage.status === "unavailable" || !currentReading(usage.capturedAt, now)) return undefined;
+export function weeklyWindow(usage: PoolUsage | undefined, now: number, provider: AutoResetProvider = "codex", maxAgeMs = READING_MAX_AGE_MS) {
+  if (!usage || usage.stale || usage.noPlan || usage.status === "unavailable" || !currentReading(usage.capturedAt, now, maxAgeMs)) return undefined;
   const windows = usage.windows?.filter((w) => w.model === undefined && WEEKLY_LABEL[provider].test(w.label.trim()));
   if (windows?.length !== 1) return undefined;
   const [{ utilization, resetsAt }] = windows;
@@ -114,17 +114,22 @@ export function weeklyWindow(usage: PoolUsage | undefined, now: number, provider
   return { utilization, reset };
 }
 
-function exhaustedWeeklyWindow(usage: AutoResetUsage | undefined, now: number, provider: AutoResetProvider = "codex") {
+function exhaustedWeeklyWindow(usage: AutoResetUsage | undefined, now: number, provider: AutoResetProvider = "codex", maxAgeMs = READING_MAX_AGE_MS) {
   if (usage?.codexRateLimitAllowed === true) return undefined;
   const extra = usage?.extraUsage;
   if (extra?.available || (extra?.enabled && extra.stale)) return undefined;
-  const window = weeklyWindow(usage, now, provider);
+  const window = weeklyWindow(usage, now, provider, maxAgeMs);
   return window && window.utilization >= 100 ? window : undefined;
 }
 
-/** Proof of an account-wide weekly limit for the cached probe and fresh recovery paths. */
-export function exhaustedWeeklyReset(usage: AutoResetUsage | undefined, now: number, provider: AutoResetProvider = "codex"): number | undefined {
-  return exhaustedWeeklyWindow(usage, now, provider)?.reset;
+/**
+ * Proof of an account-wide weekly limit for the cached probe and fresh recovery paths.
+ * `maxAgeMs` limits the age of the reading. Fresh recovery keeps the default. The cached probe passes `Infinity`:
+ * pool selection trusts a cached reading that is not stale, whatever its age, so the probe must trust the same figure.
+ * The probe only decides to ask the provider. The fresh reads in `recover` still prove the limit before any spend.
+ */
+export function exhaustedWeeklyReset(usage: AutoResetUsage | undefined, now: number, provider: AutoResetProvider = "codex", maxAgeMs = READING_MAX_AGE_MS): number | undefined {
+  return exhaustedWeeklyWindow(usage, now, provider, maxAgeMs)?.reset;
 }
 
 /** Keep only provider-listed credits with a usable ID and an absolute future expiry. */

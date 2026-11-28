@@ -1302,8 +1302,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (candidate === undefined) return undefined;
       const configured = await allowedMembers(app, deps);
       const readings = await Promise.all(configured.map((name) => deps.usageFor(app.provider, name)));
+      // Any age: selection refused this request on the same cached figure. The provider's 429 and the fresh reads in recovery decide the spend.
       const checkedAt = deps.now().getTime();
-      return readings.every((reading) => isAutoResetProvider(app.provider) && exhaustedWeeklyReset(reading, checkedAt, app.provider) !== undefined) ? candidate : undefined;
+      return readings.every((reading) => isAutoResetProvider(app.provider) && exhaustedWeeklyReset(reading, checkedAt, app.provider, Infinity) !== undefined) ? candidate : undefined;
     };
     const canProbe = await untilStopped(autoResetSignal, async () =>
       await fullCandidate() !== undefined && await enabled()).catch(() => false);
