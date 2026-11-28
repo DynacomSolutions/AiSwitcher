@@ -2107,6 +2107,55 @@ describe("automatic Codex pool reset proxy", () => {
     expect(recoveries).toBe(0);
   });
 
+  // Selection trusts a cached reading until the usage source replaces it (it serves the old figure while it refreshes).
+  // The renewal pre-check must trust the same figure, or a pool that the cache calls full is refused with no renewal.
+  const aged = (reading: PoolUsage, ageMs: number): PoolUsage => ({ ...reading, capturedAt: new Date(NOW.getTime() - ageMs).toISOString() });
+
+  test.each([60_000, 600_000])("renews a pool that a %i ms old cached reading calls full, then replays the request", async (ageMs) => {
+    let recoveries = 0;
+    const request = await start(async (input) => {
+      recoveries++;
+      expect(seen).toHaveLength(1);
+      expect(input.members).toEqual(["a", "b"]);
+      return "b";
+    });
+    usage.a = aged(fullWeek(), ageMs);
+    usage.b = aged(fullWeek(), ageMs);
+    handler = () => seen.length < 2 ? refusal() : new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(accepted);
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    expect(new TextDecoder().decode(seen[1].body)).toBe(body);
+  });
+
+  test("off keeps the ordinary full-pool answer for a cached reading of any age", async () => {
+    let recoveries = 0;
+    const request = await start(async () => { recoveries++; return "b"; }, false);
+    usage.a = aged(fullWeek(), 600_000);
+    usage.b = aged(fullWeek(), 600_000);
+    handler = () => refusal();
+    const response = await request();
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
+    await response.arrayBuffer();
+    expect(seen).toHaveLength(0);
+    expect(recoveries).toBe(0);
+  });
+
+  test("on passes a provider 429 through unchanged when recovery finds nothing to renew", async () => {
+    const request = await start(async () => undefined);
+    usage.a = aged(fullWeek(), 600_000);
+    usage.b = aged(fullWeek(), 600_000);
+    handler = () => refusal();
+    const response = await request();
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("89");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(enc.encode(first429));
+    expect(seen).toHaveLength(1);
+  });
+
   test("failed recovery returns the first 429 bytes and headers", async () => {
     const request = await start(async (input) => {
       const { members, reservePercent, model, deadlineAt } = input;

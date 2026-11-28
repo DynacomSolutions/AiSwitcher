@@ -32,6 +32,15 @@ describe("weekly window per provider", () => {
     expect(weeklyWindow(claudeUsage(60), NOW, "claude")).toEqual({ utilization: 60, reset: RESET });
   });
 
+  test("a reading older than the proof age counts only when the caller allows any age", () => {
+    const old = { ...codexUsage(), capturedAt: iso(NOW - 600_000) };
+    expect(exhaustedWeeklyReset(old, NOW, "codex")).toBeUndefined();
+    expect(exhaustedWeeklyReset(old, NOW, "codex", Infinity)).toBe(RESET);
+    // A stale or future reading never counts, whatever the age limit.
+    expect(exhaustedWeeklyReset({ ...old, stale: true }, NOW, "codex", Infinity)).toBeUndefined();
+    expect(exhaustedWeeklyReset({ ...codexUsage(), capturedAt: iso(NOW + 1_000) }, NOW, "codex", Infinity)).toBeUndefined();
+  });
+
   test("a full five-hour window alone is not a weekly limit", () => {
     const fiveHourOnly: PoolUsage = { ...claudeUsage(100), windows: [claudeUsage().windows![0]!, { label: "seven-day", utilization: 40, resetsAt: iso(RESET) }] };
     expect(exhaustedWeeklyReset(fiveHourOnly, NOW, "claude")).toBeUndefined();

@@ -581,6 +581,7 @@ The console has the control on each pool card of the Limits page. `ais limits` s
 The gateway spends a reset only when all of these are true:
 - The pool setting is on for the provider of the request.
 - The provider sent a subscription 429 for the whole account (Claude: a rejected `5h`, `7d` or unified status header, not a rejection of one model window).
+- Before it contacts the provider, the pool check accepts a cached full weekly reading of any age that is not stale, because pool selection refuses the request on the same figure (fixed 28 Nov 2026, row 21.405: a reading older than 45 s made the gateway answer a local limit and never renew). The 429 and the fresh reads below still decide the spend.
 - A live usage read of every routed member proves a full weekly window with no paid headroom. Codex names it `week` and Claude names it `seven-day`.
 - A live grant or credit read lists a usable credit. For Claude only a `full` grant counts, with an absolute expiry. A grant read again just before the POST must still match.
 - One durable claim wins the race in PostgreSQL. Only one claim spends at a time, across all gateway replicas.
