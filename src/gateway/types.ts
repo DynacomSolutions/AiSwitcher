@@ -124,6 +124,23 @@ export interface SessionUsage {
   lastTs: string;
 }
 
+/** Totals of a set of sessions (admin `GET /usage/sessions` `totals`). The cost is an ESTIMATE, never a bill. */
+export interface SessionUsageTotal {
+  sessions: number;
+  requests: number;
+  failedRequests: number;
+  tokens: number;
+  estCostUsd: number;
+  unpricedRequests: number;
+  toolCalls: number;
+  toolErrors: number;
+}
+
+export interface SessionUsageTotals {
+  byProvider: Array<{ provider: string } & SessionUsageTotal>;
+  all: SessionUsageTotal;
+}
+
 /** Ledger totals for one day, provider, identity and model (the admin `GET /usage/models/daily` row). Apps are summed. */
 export interface ModelDailyUsageRow {
   /** Calendar day "YYYY-MM-DD" in the zone the request named. */

@@ -176,6 +176,30 @@ describe("admin GET /usage/sessions", () => {
     expect((await call(`/usage/sessions?days=1&prefix=${"x".repeat(129)}`)).status).toBe(400);
   });
 
+  test("a control character in the prefix or in a session id is a 400, also DEL", async () => {
+    for (const bad of ["%00", "%1f", "%0a", "%7f"]) {
+      expect((await call(`/usage/sessions?days=1&prefix=ab${bad}cd`)).status).toBe(400);
+      expect((await call(`/usage/sessions?days=1&session=ab${bad}cd`)).status).toBe(400);
+      expect((await call(`/usage/sessions?days=1&session=${SID},ab${bad}cd`)).status).toBe(400);
+    }
+    expect((await call(`/usage/sessions?days=1&session=${"x".repeat(129)}`)).status).toBe(400);
+    expect((await call(`/usage/sessions?days=1&session=${"x".repeat(128)}`)).status).toBe(200);
+  });
+
+  test("a row cap lists the newest sessions, sets truncated and keeps server totals over every session", async () => {
+    const capped = createAdminApp({ store, adminToken: ADMIN, now: () => now, maxSessionRows: 1 });
+    const get = async (a: typeof capped) => (await (await a.request("http://admin.test/usage/sessions?days=1", { headers: { authorization: `Bearer ${ADMIN}` } })).json()) as any;
+    const cut = await get(capped);
+    expect(cut.truncated).toBe(true);
+    expect(cut.sessions.map((s: any) => s.sessionKey)).toEqual([CODEX_SID]);
+    expect(cut.totals.all).toMatchObject({ sessions: 2, requests: 3, tokens: 19 });
+    expect(cut.totals.byProvider.map((p: any) => [p.provider, p.sessions, p.requests])).toEqual([["claude", 1, 2], ["codex", 1, 1]]);
+    const whole = await get(admin);
+    expect(whole.truncated).toBe(false);
+    expect(whole.sessions).toHaveLength(2);
+    expect(whole.totals).toEqual(cut.totals);
+  });
+
   test("filters by provider and by session id", async () => {
     const byProvider = (await (await call("/usage/sessions?days=1&provider=codex")).json()) as any;
     expect(byProvider.sessions.map((s: any) => s.sessionKey)).toEqual([CODEX_SID]);

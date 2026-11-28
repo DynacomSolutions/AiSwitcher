@@ -1369,7 +1369,16 @@ The same route also answers the cost view. No new route, table or query path exi
 - Optional filter `prefix=<text>` (at most 128 characters, no control character) keeps the sessions whose key starts
   with the text. It is a plain prefix test (`starts_with`), never a pattern, so `%` and `_` match only themselves.
   The answer echoes `prefix`. The CLI refuses an answer without the echo or without `estCostUsd` (an older gateway), because
-  it would print a wrong task total or zero costs. The Postgres store reads its three queries in one read-only snapshot.
+  it would print a wrong task total or zero costs. The Postgres store reads the window with ONE grouped scan (by session, provider,
+  app, identity and model, with `FILTER` aggregates for served, failed and unpriced rows) and folds the model level in code.
+  It holds no transaction. A served row with no stored cost counts as unpriced only when it carries tokens, as in the memory store.
+- Each `session` id and the `prefix` are at most 128 characters with no control character (`\u0000` to `\u001f` and `\u007f`);
+  the admin answers 400 otherwise, and the CLI checks `--session`, `--prefix`, `--days` and `--limit` before it connects.
+- Row cap: the route lists at most 1000 sessions (newest first). It always sends `truncated` and `totals` (`byProvider` and
+  `all`, computed on the server over every session of the window). When `truncated` is true, the CLI shows a note and uses
+  these totals, never the sum of the cut list. An older gateway sends neither field and the CLI uses the rows. The console
+  reader (`fetchGatewaySessions`) shows the newest 1000 sessions only.
+- The CLI shows times as Bangkok time (ICT, UTC+07:00) first, with the UK time alongside (Europe/London, GMT or BST by date).
 - `session_key` is the client's own session id (see above). The ledger holds no task id and no T3 thread id, and the
   keys are UUIDs, so a prefix has no meaning of its own. A "task" is therefore a set of sessions that the caller chooses:
   `--session=<id,id>` (ids from the agent's transcript or `ais sessions`) or `--prefix=<text>` for ids that share a

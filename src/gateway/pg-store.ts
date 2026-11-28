@@ -399,99 +399,87 @@ export class PgGatewayStore implements GatewayStore {
     const keys = filter.sessionKeys && filter.sessionKeys.length > 0 ? filter.sessionKeys : null;
     const prefix = filter.sessionPrefix ? filter.sessionPrefix : null;
     const from = since.toISOString();
-    // One bounded read of the ledger window; starts_with is a plain prefix test, so a prefix never acts as a pattern.
-    // One snapshot for the three reads, so a row that lands between them never sits in cost without its tokens.
-    const [rows, nulls, fails] = await this.sql.begin("isolation level repeatable read read only", async (tx) => {
-    const rows = await tx`
-      SELECT session_key, provider, app, identity, max(client) AS client,
-        COUNT(*) AS turns,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-        COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
-        COALESCE(SUM(tool_calls), 0) AS tool_calls,
-        COALESCE(SUM(tool_errors), 0) AS tool_errors,
-        COALESCE(array_agg(DISTINCT model) FILTER (WHERE model IS NOT NULL AND model <> ''), '{}') AS models,
-        MIN(ts) AS first_ts,
-        MAX(ts) AS last_ts
+    // ONE scan of the ledger window, grouped to the model level, so no pool connection is held over several reads and no row can land
+    // between two reads (served, priced-at-read and failed figures all come from the same rows). starts_with is a plain prefix test,
+    // so a prefix never acts as a pattern. The model level is folded away in JS below.
+    const rows = await this.sql`
+      SELECT session_key, provider, app, identity, model,
+        max(client) FILTER (WHERE status = 'ok') AS client,
+        COUNT(*) FILTER (WHERE status = 'ok') AS turns,
+        COUNT(*) FILTER (WHERE status <> 'ok') AS failed,
+        COALESCE(SUM(input_tokens) FILTER (WHERE status = 'ok'), 0) AS input_tokens,
+        COALESCE(SUM(output_tokens) FILTER (WHERE status = 'ok'), 0) AS output_tokens,
+        COALESCE(SUM(cache_read_tokens) FILTER (WHERE status = 'ok'), 0) AS cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens) FILTER (WHERE status = 'ok'), 0) AS cache_write_tokens,
+        COALESCE(SUM(est_cost_usd) FILTER (WHERE status = 'ok'), 0) AS est_cost_usd,
+        COALESCE(SUM(tool_calls) FILTER (WHERE status = 'ok'), 0) AS tool_calls,
+        COALESCE(SUM(tool_errors) FILTER (WHERE status = 'ok'), 0) AS tool_errors,
+        COALESCE(SUM(input_tokens) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL), 0) AS null_input_tokens,
+        COALESCE(SUM(output_tokens) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL), 0) AS null_output_tokens,
+        COALESCE(SUM(cache_read_tokens) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL), 0) AS null_cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL), 0) AS null_cache_write_tokens,
+        COUNT(*) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL AND input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0) AS null_requests,
+        MIN(ts) FILTER (WHERE status = 'ok') AS first_ts,
+        MAX(ts) FILTER (WHERE status = 'ok') AS last_ts
       FROM gateway_usage
       WHERE ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
-        AND session_key IS NOT NULL AND status = 'ok' AND identity <> '-'
-        AND (${filter.provider ?? null}::text IS NULL OR provider = ${filter.provider ?? null}::text)
-        AND (${filter.app ?? null}::text IS NULL OR app = ${filter.app ?? null}::text)
-        AND (${keys}::text[] IS NULL OR session_key = ANY(${keys}::text[]))
-        AND (${prefix}::text IS NULL OR starts_with(session_key, ${prefix}::text))
-      GROUP BY session_key, provider, app, identity ORDER BY session_key, provider, app, identity`;
-    // Served rows stored without a cost are priced from tokens and model at read time, like usageByModel does.
-    const nulls = await tx`
-      SELECT session_key, provider, app, identity, model,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-        COUNT(*) AS requests
-      FROM gateway_usage
-      WHERE est_cost_usd IS NULL AND ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
-        AND session_key IS NOT NULL AND status = 'ok' AND identity <> '-'
-        AND (${filter.provider ?? null}::text IS NULL OR provider = ${filter.provider ?? null}::text)
-        AND (${filter.app ?? null}::text IS NULL OR app = ${filter.app ?? null}::text)
-        AND (${keys}::text[] IS NULL OR session_key = ANY(${keys}::text[]))
-        AND (${prefix}::text IS NULL OR starts_with(session_key, ${prefix}::text))
-      GROUP BY session_key, provider, app, identity, model`;
-    const fails = await tx`
-      SELECT session_key, provider, app, identity, COUNT(*) AS failed
-      FROM gateway_usage
-      WHERE status <> 'ok' AND ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
         AND session_key IS NOT NULL AND identity <> '-'
         AND (${filter.provider ?? null}::text IS NULL OR provider = ${filter.provider ?? null}::text)
         AND (${filter.app ?? null}::text IS NULL OR app = ${filter.app ?? null}::text)
         AND (${keys}::text[] IS NULL OR session_key = ANY(${keys}::text[]))
         AND (${prefix}::text IS NULL OR starts_with(session_key, ${prefix}::text))
-      GROUP BY session_key, provider, app, identity`;
-    return [rows, nulls, fails] as const;
-    });
-    const gkey = (r: Row): string => `${String(r.session_key)}\u0000${String(r.provider)}\u0000${String(r.app)}\u0000${String(r.identity)}`;
-    const extra = new Map<string, { cost: number; unpriced: number }>();
-    for (const n of nulls as Row[]) {
+      GROUP BY session_key, provider, app, identity, model`;
+    const by = new Map<string, SessionIdentityUsageRow>();
+    const models = new Map<string, Set<string>>();
+    for (const r of rows as Row[]) {
+      const key = `${String(r.session_key)}\u0000${String(r.provider)}\u0000${String(r.app)}\u0000${String(r.identity)}`;
+      let a = by.get(key);
+      if (!a) {
+        a = { sessionKey: String(r.session_key), provider: String(r.provider), app: String(r.app), client: null, identity: String(r.identity), turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: [], firstTs: "", lastTs: "" };
+        by.set(key, a);
+        models.set(key, new Set());
+      }
+      a.failedRequests += Number(r.failed);
+      const turns = Number(r.turns);
+      if (turns === 0) continue;
+      a.turns += turns;
+      a.inputTokens += Number(r.input_tokens);
+      a.outputTokens += Number(r.output_tokens);
+      a.cacheReadTokens += Number(r.cache_read_tokens);
+      a.cacheWriteTokens += Number(r.cache_write_tokens);
+      a.estCostUsd += Number(r.est_cost_usd);
+      a.toolCalls += Number(r.tool_calls);
+      a.toolErrors += Number(r.tool_errors);
+      if (r.model !== null && r.model !== undefined && String(r.model) !== "") models.get(key)!.add(String(r.model));
+      if (a.client === null && r.client !== null && r.client !== undefined) a.client = String(r.client);
+      const first = iso(r.first_ts);
+      const last = iso(r.last_ts);
+      if (a.firstTs === "" || Date.parse(first) < Date.parse(a.firstTs)) a.firstTs = first;
+      if (a.lastTs === "" || Date.parse(last) > Date.parse(a.lastTs)) a.lastTs = last;
+      // Served rows stored without a cost are priced from tokens and model at read time, like usageByModel does.
       const priced = priceNullCostGroup({
-        provider: String(n.provider) as GatewayProvider,
-        identity: String(n.identity),
-        app: String(n.app),
-        model: n.model === null || n.model === undefined ? null : String(n.model),
-        inputTokens: Number(n.input_tokens),
-        outputTokens: Number(n.output_tokens),
-        cacheReadTokens: Number(n.cache_read_tokens),
-        cacheWriteTokens: Number(n.cache_write_tokens),
-        requests: Number(n.requests),
+        provider: String(r.provider) as GatewayProvider,
+        identity: String(r.identity),
+        app: String(r.app),
+        model: r.model === null || r.model === undefined ? null : String(r.model),
+        inputTokens: Number(r.null_input_tokens),
+        outputTokens: Number(r.null_output_tokens),
+        cacheReadTokens: Number(r.null_cache_read_tokens),
+        cacheWriteTokens: Number(r.null_cache_write_tokens),
+        requests: Number(r.null_requests),
       });
-      const e = extra.get(gkey(n)) ?? { cost: 0, unpriced: 0 };
-      e.cost += priced.cost;
-      e.unpriced += priced.unpriced;
-      extra.set(gkey(n), e);
+      a.estCostUsd += priced.cost;
+      a.unpricedRequests += priced.unpriced;
     }
-    const failed = new Map<string, number>();
-    for (const f of fails as Row[]) failed.set(gkey(f), Number(f.failed));
-    return rows.map((r: Row) => ({
-      sessionKey: String(r.session_key),
-      provider: String(r.provider),
-      app: String(r.app),
-      client: r.client === null || r.client === undefined ? null : String(r.client),
-      identity: String(r.identity),
-      turns: Number(r.turns),
-      inputTokens: Number(r.input_tokens),
-      outputTokens: Number(r.output_tokens),
-      cacheReadTokens: Number(r.cache_read_tokens),
-      cacheWriteTokens: Number(r.cache_write_tokens),
-      estCostUsd: Number(r.est_cost_usd) + (extra.get(gkey(r))?.cost ?? 0),
-      unpricedRequests: extra.get(gkey(r))?.unpriced ?? 0,
-      failedRequests: failed.get(gkey(r)) ?? 0,
-      toolCalls: Number(r.tool_calls),
-      toolErrors: Number(r.tool_errors),
-      models: (Array.isArray(r.models) ? (r.models as unknown[]).map(String) : []).sort(),
-      firstTs: iso(r.first_ts),
-      lastTs: iso(r.last_ts),
-    }));
+    // A group with no served request is not listed: it has no cost or tokens to show. Failures count only inside a listed group.
+    const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0);
+    const out: SessionIdentityUsageRow[] = [];
+    for (const [key, a] of by) {
+      if (a.turns === 0) continue;
+      a.models = [...models.get(key)!].sort();
+      out.push(a);
+    }
+    return out.sort((x, y) => cmp(x.sessionKey, y.sessionKey) || cmp(x.provider, y.provider) || cmp(x.app, y.app) || cmp(x.identity, y.identity));
   }
 
   async usageSince(app: string, since: Date): Promise<number> {
