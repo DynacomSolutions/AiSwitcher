@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createAlerter } from "../../src/gateway/alerts.ts";
-import { createGatewayApp, styleForPath } from "../../src/gateway/app.ts";
+import { createGatewayApp, FULL_POOL_PROBE_IN_FLIGHT_MS, styleForPath } from "../../src/gateway/app.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { codexAutoResetPools, instrumentRefresh, keepAliveOnce, trackedHeartbeatWrite, recoverOnSuccess, startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
 import { MemoryResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
@@ -2419,13 +2419,35 @@ describe("automatic Codex reset integration", () => {
     expect(state.counts()).toMatchObject({ posts: 0, inferences: 0, inventories: 0 });
   });
 
+  /**
+   * Counts the requests that wait for a running renewal. Each one sets the timer that bounds its wait (`FULL_POOL_PROBE_IN_FLIGHT_MS`),
+   * so the test needs no fixed sleep: `until(n)` resolves when `n` requests wait.
+   */
+  function watchFollowers() {
+    const original = globalThis.setTimeout;
+    let waiting = 0;
+    const wake: Array<{ n: number; resolve: () => void }> = [];
+    const spy = spyOn(globalThis, "setTimeout").mockImplementation(((...[fn, delay, ...args]: Parameters<typeof original>) => {
+      if (delay === FULL_POOL_PROBE_IN_FLIGHT_MS) {
+        waiting++;
+        for (const w of wake.filter((x) => x.n <= waiting)) w.resolve();
+      }
+      return original(fn, delay, ...args);
+    }) as typeof setTimeout);
+    return {
+      until: (n: number) => waiting >= n ? Promise.resolve() : new Promise<void>((resolve) => { wake.push({ n, resolve }); }),
+      restore: () => spy.mockRestore(),
+    };
+  }
+
   test("a follower on the same replica waits for the first request to renew, then runs without a second probe or spend", async () => {
     const state = await setup("success");
+    const followers = watchFollowers();
     const first = state.call();
     try {
       await state.entered.promise;
       const second = state.call();
-      await Bun.sleep(100);
+      await followers.until(1);
       // The probe of the first request is in flight: the follower asks no provider and waits for it.
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
       state.releasePost.resolve();
@@ -2441,17 +2463,19 @@ describe("automatic Codex reset integration", () => {
       await waitFor(async () => (await state.readings.load("codex", identity))?.reading.maxUtilization === 10);
       expect(state.counts().ordinaryFresh).toBe(0);
     } finally {
+      followers.restore();
       state.releasePost.resolve();
     }
   });
 
   test("a follower gets the pool's own answer when the renewal it waits for fails", async () => {
     const state = await setup(422, undefined, { gate: true });
+    const followers = watchFollowers();
     const first = state.call();
     try {
       await state.entered.promise;
       const second = state.call();
-      await Bun.sleep(100);
+      await followers.until(1);
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
       state.releasePost.resolve();
       const firstAnswer = await first;
@@ -2463,12 +2487,14 @@ describe("automatic Codex reset integration", () => {
       // The follower probed nothing and spent nothing.
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
     } finally {
+      followers.restore();
       state.releasePost.resolve();
     }
   });
 
   test("a follower whose client leaves while it waits makes no provider call and leaves the renewal alone", async () => {
     const state = await setup("success");
+    const followers = watchFollowers();
     const first = state.call();
     try {
       await state.entered.promise;
@@ -2477,15 +2503,47 @@ describe("automatic Codex reset integration", () => {
         method: "POST", body: '{"model":"fixture","stream":false}',
         headers: { authorization: `Bearer ${state.token}` }, signal: gone.signal,
       });
-      await Bun.sleep(100);
+      await followers.until(1);
       gone.abort();
       await expect(second).rejects.toThrow();
-      await Bun.sleep(100);
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
       state.releasePost.resolve();
       expect(await (await first).json()).toEqual({ accepted: true });
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 2, inventories: 2 });
     } finally {
+      followers.restore();
+      state.releasePost.resolve();
+    }
+  });
+
+  test("a leader client that leaves while the spend runs does not end the renewal for its followers", async () => {
+    const state = await setup("success");
+    const followers = watchFollowers();
+    const leaderGone = new AbortController();
+    const leader = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
+      method: "POST", body: '{"model":"fixture","stream":false}',
+      headers: { authorization: `Bearer ${state.token}` }, signal: leaderGone.signal,
+    });
+    try {
+      await state.entered.promise;
+      const follower = state.call();
+      await followers.until(1);
+      leaderGone.abort();
+      await expect(leader).rejects.toThrow();
+      // The spend is sent: the follower keeps waiting and no second spend starts.
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
+      state.releasePost.resolve();
+      const answer = await follower;
+      expect(answer.status).toBe(200);
+      expect(await answer.json()).toEqual({ accepted: true });
+      expect(await state.auto.lastMemberClaim("codex", identity)).toMatchObject({ status: "reset", creditId, creditedId: creditId });
+      // The pool is restored: no member hold and no 5 min wait stand in the way of a later request.
+      const later = await state.call();
+      expect(later.status).toBe(200);
+      expect(await later.json()).toEqual({ accepted: true });
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 3 });
+    } finally {
+      followers.restore();
       state.releasePost.resolve();
     }
   });
@@ -2503,16 +2561,15 @@ describe("automatic Codex reset integration", () => {
     expect(state.counts()).toMatchObject({ posts: 0, inferences: 1, inventories: 2 });
   });
 
-  test("a client that leaves while the probe claim is being made leaves no claim behind", async () => {
+  // The client leaves during one of the cached usage reads of its request, whichever one is the claim pass. The socket close needs
+  // a moment to reach the gateway and the test has no signal for it, so the read waits a short bounded time.
+  test.each([1, 2, 3])("a client that leaves during cached usage read %i leaves no claim behind", async (leaveAt) => {
     const gone = new AbortController();
-    let reads = 0;
     const state = await setup("success", undefined, {
-      onUsage: async () => {
-        // The claim pass is the third cached read of the first request: the client leaves during it.
-        if (++reads === 3) {
-          gone.abort();
-          await Bun.sleep(100);
-        }
+      onUsage: async (reads) => {
+        if (reads !== leaveAt) return;
+        gone.abort();
+        await Bun.sleep(100);
       },
     });
     const first = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
@@ -2520,7 +2577,7 @@ describe("automatic Codex reset integration", () => {
       headers: { authorization: `Bearer ${state.token}` }, signal: gone.signal,
     });
     await expect(first).rejects.toThrow();
-    await Bun.sleep(200);
+    await Bun.sleep(100);
     expect(state.counts().posts).toBe(0);
     // A later request probes at once: no claim stands in its way.
     state.releasePost.resolve();

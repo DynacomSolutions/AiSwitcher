@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
-import { createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, FULL_POOL_PROBE_IN_FLIGHT_MS, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
 import { createAutoResetRecovery, type AutoResetRecovery } from "../../src/gateway/auto-reset.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
@@ -130,6 +130,27 @@ afterEach(async () => {
   await upstream.stop(true);
   await ledger.close();
 });
+
+/**
+ * Counts the requests that wait for a running renewal. Each one sets the timer that bounds its wait (`FULL_POOL_PROBE_IN_FLIGHT_MS`),
+ * so a test needs no fixed sleep: `until(n)` resolves when `n` requests wait. Call `restore` when the test ends.
+ */
+function watchFollowers() {
+  const original = globalThis.setTimeout;
+  let waiting = 0;
+  const wake: Array<{ n: number; resolve: () => void }> = [];
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((...[fn, delay, ...args]: Parameters<typeof original>) => {
+    if (delay === FULL_POOL_PROBE_IN_FLIGHT_MS) {
+      waiting++;
+      for (const w of wake.filter((x) => x.n <= waiting)) w.resolve();
+    }
+    return original(fn, delay, ...args);
+  }) as typeof setTimeout);
+  return {
+    until: (n: number) => waiting >= n ? Promise.resolve() : new Promise<void>((resolve) => { wake.push({ n, resolve }); }),
+    restore: () => spy.mockRestore(),
+  };
+}
 
 const rows = async (): Promise<UsageRow[]> => {
   await ledger.flush();
@@ -2306,21 +2327,72 @@ describe("automatic Codex pool reset proxy", () => {
       const release = Promise.withResolvers<void>();
       let recoveries = 0;
       const request = await setup(async () => { recoveries++; started.resolve(); await release.promise; return undefined; });
-      const first = request();
-      await started.promise;
-      const others = [request(), request(), request()];
-      await Bun.sleep(50);
-      // The followers wait for the running recovery and ask no provider meanwhile.
-      expect(seen).toHaveLength(1);
-      release.resolve();
-      await (await first).arrayBuffer();
-      // The recovery failed: each follower gets the pool's own full-pool answer, with no probe of its own.
-      for (const other of await Promise.all(others)) {
-        expect(other.status).toBe(429);
-        await other.arrayBuffer();
+      const followers = watchFollowers();
+      try {
+        const first = request();
+        await started.promise;
+        const others = [request(), request(), request()];
+        await followers.until(3);
+        // The followers wait for the running recovery and ask no provider meanwhile.
+        expect(seen).toHaveLength(1);
+        release.resolve();
+        await (await first).arrayBuffer();
+        // The recovery failed: each follower gets the pool's own full-pool answer, with no probe of its own.
+        for (const other of await Promise.all(others)) {
+          expect(other.status).toBe(429);
+          await other.arrayBuffer();
+        }
+        expect(seen).toHaveLength(1);
+        expect(recoveries).toBe(1);
+      } finally {
+        followers.restore();
+        release.resolve();
       }
-      expect(seen).toHaveLength(1);
-      expect(recoveries).toBe(1);
+    });
+
+    test("a leader client that leaves while the renewal spends does not end it for the followers", async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const controller = new AbortController();
+      let recoveries = 0;
+      let engineSignal: AbortSignal | undefined;
+      const request = await setup(async (input) => {
+        recoveries++;
+        engineSignal = input.signal;
+        // The spend is sent: from here the client leaving must not stop the renewal.
+        input.onSpendStarted?.();
+        started.resolve();
+        // The renewal runs on after the client has left, then the pool has room.
+        await release.promise;
+        usage.b = live(10);
+        return "b";
+      });
+      handler = () => seen.length === 1 ? refusal() : new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+      const followers = watchFollowers();
+      try {
+        const leader = request({ signal: controller.signal }).catch(() => undefined);
+        await started.promise;
+        const follower = request();
+        await followers.until(1);
+        controller.abort();
+        // The client has left, but the renewal signal stays open and the follower still waits.
+        expect(engineSignal?.aborted).toBe(false);
+        expect(seen).toHaveLength(1);
+        release.resolve();
+        await leader;
+        const answer = await follower;
+        expect(answer.status).toBe(200);
+        expect(await answer.text()).toBe(accepted);
+        // No wait stands: a later request is served at once, with no second renewal.
+        const later = await request();
+        expect(later.status).toBe(200);
+        await later.arrayBuffer();
+        expect(recoveries).toBe(1);
+        expect(seen).toHaveLength(3);
+      } finally {
+        followers.restore();
+        release.resolve();
+      }
     });
   });
 
@@ -2989,6 +3061,59 @@ describe("automatic Claude pool reset proxy", () => {
     expect(await response.text()).toBe(anthropicJson);
     expect(sent).toBe(2);
     expect(recoveries).toBe(0);
+  });
+
+  test("a refused probe without a recovery releases the followers when the refusal is known, not when the leader ends", async () => {
+    const token = await addClaudePool();
+    const answerProbe = Promise.withResolvers<void>();
+    const probeSent = Promise.withResolvers<void>();
+    const thirdCall = Promise.withResolvers<void>();
+    const endReplay = Promise.withResolvers<void>();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    // A reading in the marginal age band makes the leader read its proof again after the refusal. The read finds room, so the
+    // leader sends the request once more and its replay stays open (the gate below): the leader's request does not end.
+    const marginal = (): PoolUsage => ({ ...fullWeek(), capturedAt: new Date(NOW.getTime() - 60_000).toISOString() });
+    usage.a = marginal();
+    usage.b = marginal();
+    deps.refreshUsage = async (_provider, id) => { usage[id] = live(10); };
+    let calls = 0;
+    handler = async () => {
+      const n = ++calls;
+      if (n === 1) {
+        // A refusal of one model window is no reset case: no recovery runs for it.
+        probeSent.resolve();
+        await answerProbe.promise;
+        return exhausted("7d_oi");
+      }
+      if (n === 2) await endReplay.promise;
+      else thirdCall.resolve();
+      return new Response(anthropicJson, { headers: { "content-type": "application/json" } });
+    };
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const followers = watchFollowers();
+    try {
+      const leader = call();
+      await probeSent.promise;
+      const follower = call();
+      await followers.until(1);
+      expect(seen).toHaveLength(1);
+      answerProbe.resolve();
+      // One replay is held open at the provider. The other request must reach the provider while it is: the follower is
+      // released when the refusal is known, not when the leader's request ends.
+      await thirdCall.promise;
+      endReplay.resolve();
+      for (const answer of await Promise.all([leader, follower])) {
+        expect(answer.status).toBe(200);
+        await answer.arrayBuffer();
+      }
+      expect(recoveries).toBe(0);
+    } finally {
+      followers.restore();
+      answerProbe.resolve();
+      endReplay.resolve();
+    }
   });
 
   test("a failed recovery keeps the pool's own out-of-capacity answer", async () => {
