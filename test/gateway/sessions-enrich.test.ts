@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { Encrypter } from "age-encryption";
 import { SessionEnricher, type EnricherOptions } from "../../src/gateway/sessions/enrich.ts";
-import { sessionsEnrichConfigFromEnv } from "../../src/gateway/sessions/enrich-config.ts";
+import { sessionsEnrichConfigFromEnv, sessionsObjectConfigFromEnv } from "../../src/gateway/sessions/enrich-config.ts";
 import { SessionsEnrichMetrics } from "../../src/gateway/sessions/enrich-metrics.ts";
 import { PartReadError, S3PartSource, decodePart } from "../../src/gateway/sessions/part-reader.ts";
 import { FakeObjects, FakeStore, RecordingMetrics, claudeLines, makeKeys, sha, storeParts, wholePass, type Keys } from "./sessions-enrich-kit.ts";
@@ -375,6 +375,21 @@ describe("settings from the environment", () => {
       const env: Record<string, string | undefined> = { ...base, [name]: "  " };
       expect(() => sessionsEnrichConfigFromEnv(env)).toThrow(`${name} is not set`);
     }
+  });
+});
+
+describe("object store settings for the restore routes", () => {
+  const env = {
+    AIS_SESSIONS_S3_ENDPOINT: "http://objects.example.test:8080",
+    AIS_SESSIONS_S3_BUCKET: "sessions-bucket",
+    AIS_SESSIONS_S3_ACCESS_KEY_ID: "AKIDEXAMPLE0000000",
+    AIS_SESSIONS_S3_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_secret",
+    AIS_SESSIONS_AGE_IDENTITY: "SYNTHETIC_FIXTURE_identity",
+  };
+
+  test("needs no enrichment flag, and names a missing variable without a value", () => {
+    expect(sessionsObjectConfigFromEnv(env)).toMatchObject({ bucket: "sessions-bucket", prefix: "", region: "auto", ageIdentity: "SYNTHETIC_FIXTURE_identity" });
+    for (const name of Object.keys(env)) expect(() => sessionsObjectConfigFromEnv({ ...env, [name]: undefined })).toThrow(`${name} is not set`);
   });
 });
 

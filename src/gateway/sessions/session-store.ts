@@ -203,6 +203,27 @@ export interface SessionHolderRow extends SessionPath {
   lastSeenAt: number;
 }
 
+/** The current generation of a stored session, as the restore route reads it. */
+export interface SessionRestoreFile {
+  generation: number;
+  committedBytes: number;
+  committedLines: number;
+  headSha256: string;
+  updatedAt: number | null;
+  /** In byte order. */
+  parts: SessionPartRow[];
+  /** Every path that held the session, first seen first, each path once. */
+  paths: SessionPath[];
+}
+
+/** What the restore routes need of SessionStore. A test replaces it. */
+export interface SessionsRestoreStore {
+  /** The current generation of a session with its parts and paths. null: the session is unknown. */
+  restoreFile(kind: string, sessionRef: string): Promise<SessionRestoreFile | null>;
+  /** The part of one stored generation that starts at `startOffset`. null: there is none. */
+  restorePart(kind: string, sessionRef: string, generation: number, startOffset: number): Promise<SessionPartRow | null>;
+}
+
 export interface SessionPartRow {
   startOffset: number;
   endOffset: number;
@@ -619,6 +640,48 @@ export class SessionStore {
       firstSeenAt: msOrNull(r.first_seen_at) ?? 0,
       lastSeenAt: msOrNull(r.last_seen_at) ?? 0,
     }));
+  }
+
+  /** The newest generation of a session with its parts and paths, for the restore route. null: the session is unknown. */
+  async restoreFile(kind: string, sessionRef: string): Promise<SessionRestoreFile | null> {
+    const f = (
+      await this.sql.unsafe(
+        `SELECT id, generation, committed_bytes, committed_lines, head_sha256, updated_at
+           FROM ais_session_file WHERE kind = $1 AND session_ref = $2 ORDER BY generation DESC LIMIT 1`,
+        [kind, sessionRef],
+      )
+    )[0] as Row | undefined;
+    if (!f) return null;
+    const parts = await this.sql.unsafe(`SELECT * FROM ais_session_part WHERE file_id = $1 ORDER BY start_offset`, [num(f.id)]);
+    const seen = new Set<string>();
+    const paths: SessionPath[] = [];
+    for (const p of await this.paths(kind, sessionRef)) {
+      const key = JSON.stringify([p.node, p.root, p.relPath]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      paths.push({ node: p.node, root: p.root, relPath: p.relPath });
+    }
+    return {
+      generation: num(f.generation),
+      committedBytes: num(f.committed_bytes),
+      committedLines: num(f.committed_lines),
+      headSha256: String(f.head_sha256),
+      updatedAt: msOrNull(f.updated_at),
+      parts: parts.map(partRowOf),
+      paths,
+    };
+  }
+
+  /** The part of one generation of a session that starts at `startOffset`. null: there is none. */
+  async restorePart(kind: string, sessionRef: string, generation: number, startOffset: number): Promise<SessionPartRow | null> {
+    const r = (
+      await this.sql.unsafe(
+        `SELECT p.* FROM ais_session_part p JOIN ais_session_file f ON f.id = p.file_id
+          WHERE f.kind = $1 AND f.session_ref = $2 AND f.generation = $3 AND p.start_offset = $4`,
+        [kind, sessionRef, generation, startOffset],
+      )
+    )[0] as Row | undefined;
+    return r ? partRowOf(r) : null;
   }
 
   /** The children of a node (subagents), newest first. */

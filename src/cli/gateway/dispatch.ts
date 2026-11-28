@@ -107,13 +107,15 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
   if (credentialStore) console.info(`gateway: logins from the PostgreSQL credential store${credentialStore.fileStore ? " (this replica's HOME is the host file store: write-back on)" : ""}`);
   const sessions = sessionsFromEnv(process.env);
   const instances = instancesFromEnv(process.env);
+  const sessionsRestore = sessionsRestoreFromEnv(process.env);
+  if (sessionsRestore) console.info("gateway: session restore routes on");
   if (sessions) {
     console.info(`gateway: session ingest routes on (flush gap ${sessions.flushGapSeconds ?? SESSIONS_DEFAULT_FLUSH_GAP_SECONDS} s)`);
     // No object store client with a read key exists in the gateway config yet (board row 20.306), so the hook that checks a
     // part object before its row is committed (spec 4.2) is not wired. The shipper's upload-first order is the only guard.
     console.warn("gateway: session ingest does not check part objects in the object store (no read-capable client is configured; board row 20.306)");
   }
-  const gateway = await startGateway({ port, adminPort, databaseUrl, adminToken, handleSignals: true, ...(connect ? { connect } : {}), ...(credentialStore ? { credentialStore } : {}), ...(replicaUrl ? { replicaUrl } : {}), ...(sessions ? { sessions } : {}), ...(instances ? { instances } : {}) });
+  const gateway = await startGateway({ port, adminPort, databaseUrl, adminToken, handleSignals: true, ...(connect ? { connect } : {}), ...(credentialStore ? { credentialStore } : {}), ...(replicaUrl ? { replicaUrl } : {}), ...(sessions ? { sessions } : {}), ...(sessionsRestore ? { sessionsRestore } : {}), ...(instances ? { instances } : {}) });
   console.info(`gateway: proxy on :${gateway.port}, admin on :${gateway.adminPort}; warming up`);
   // Runs until SIGTERM or SIGINT, whose handler drains and exits the process.
   await new Promise<void>(() => {});
@@ -208,6 +210,17 @@ export function sessionsFromEnv(env: Record<string, string | undefined>): { toke
   const gap = Number(gapRaw);
   if (!Number.isInteger(gap) || gap < 1 || gap > 3600) throw new CliUsageError(`${SESSIONS_FLUSH_GAP_ENV} must be a whole number of seconds from 1 to 3600`);
   return { token, flushGapSeconds: gap };
+}
+
+export const SESSIONS_RESTORE_TOKEN_ENV = "AIS_GATEWAY_SESSIONS_RESTORE_TOKEN";
+
+/**
+ * The session restore settings. The routes are off (undefined) while `AIS_GATEWAY_SESSIONS_RESTORE_TOKEN` is unset. The token
+ * opens the two restore GET routes and nothing else. It needs the object store settings too (`AIS_SESSIONS_S3_*`).
+ */
+export function sessionsRestoreFromEnv(env: Record<string, string | undefined>): { token: string } | undefined {
+  const token = env[SESSIONS_RESTORE_TOKEN_ENV]?.trim();
+  return token ? { token } : undefined;
 }
 
 export const INSTANCES_NAMESPACES_ENV = "AIS_GATEWAY_INSTANCES_NAMESPACES";

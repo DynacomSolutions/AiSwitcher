@@ -5,6 +5,7 @@ import { registerBrowserAdmin } from "./browser/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
+import { registerSessionsRestore, type SessionsRestoreDeps } from "./admin-sessions-restore.ts";
 import { favouritesToken } from "./favourites-token.ts";
 import { instanceAppToken, instanceTokenExpiry, instanceTokenWindow, instancesToken } from "./instances-token.ts";
 import { instanceIdsForApp } from "../t3/instances/plan.ts";
@@ -67,7 +68,7 @@ export interface AdminDeps {
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
   favourites?(): FavouritesService | undefined;
-  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError">;
+  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest">;
   /**
    * The t3-instances scope (instances-token.ts): a derived read-only token that lists apps in a reduced view and hands out one
    * derived app token per active app. `namespaces` limits which apps get a token. Absent: the scope is off. `log` gets one JSON line per token read.
@@ -78,6 +79,11 @@ export interface AdminDeps {
    * `token` is the ingest token (AIS_GATEWAY_SESSIONS_TOKEN). It opens these routes and no other.
    */
   sessions?: SessionsAdminDeps & { token: string };
+  /**
+   * The session restore routes (admin-sessions-restore.ts, `GET /sessions/v1/restore` and `/sessions/v1/restore/part`). Absent: the
+   * routes answer 404. `token` is the restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN). It opens these two routes and no other.
+   */
+  sessionsRestore?: SessionsRestoreDeps & { token: string };
   /** One identity's cached subscription usage (GET /limits); absent when the gateway has no usage source. */
   usageFor?(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined>;
   /**
@@ -310,6 +316,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
   const favouritesBearer = deps.adminToken ? favouritesToken(deps.adminToken) : undefined;
   // The ingest token opens `/sessions/v1/*` and nothing else, and only while the feature is on.
   const sessionsBearer = deps.sessions?.token || undefined;
+  // The restore token opens the two session restore GET routes and nothing else, and only while the feature is on.
+  const restoreBearer = deps.sessionsRestore?.token || undefined;
+  const restoreRoute = (c: { req: { path: string; method: string } }): "manifest" | "part" | undefined => {
+    if (c.req.method !== "GET") return undefined;
+    if (c.req.path === "/sessions/v1/restore") return "manifest";
+    if (c.req.path === "/sessions/v1/restore/part") return "part";
+    return undefined;
+  };
   // The t3-instances token opens GET /apps (reduced view) and POST /apps/:name/instance-token and nothing else.
   const instancesBearer = deps.instances && deps.adminToken ? instancesToken(deps.adminToken) : undefined;
   const instancesRoute = (c: { req: { path: string; method: string } }): "list" | "token" | undefined => {
@@ -325,8 +339,12 @@ export function createAdminApp(deps: AdminDeps): Hono {
       return next();
     }
     if (favouritesBearer && c.req.path === "/favourites" && (c.req.method === "GET" || c.req.method === "POST") && sameSecret(given, favouritesBearer)) return next();
-    if (sessionsBearer && c.req.path.startsWith("/sessions/v1/") && sameSecret(given, sessionsBearer)) return next();
-    if (c.req.path.startsWith("/sessions/v1/")) deps.metrics?.sessionsError?.("auth");
+    const restoring = c.req.path === "/sessions/v1/restore" || c.req.path.startsWith("/sessions/v1/restore/");
+    if (restoreBearer && restoreRoute(c) && sameSecret(given, restoreBearer)) return next();
+    // The ingest token never opens the restore routes.
+    if (sessionsBearer && !restoring && c.req.path.startsWith("/sessions/v1/") && sameSecret(given, sessionsBearer)) return next();
+    if (restoring) deps.metrics?.sessionsRestoreRequest?.(c.req.path === "/sessions/v1/restore/part" ? "part" : "manifest", "auth");
+    else if (c.req.path.startsWith("/sessions/v1/")) deps.metrics?.sessionsError?.("auth");
     return err(401, "admin token required");
   });
   hono.onError(() => err(503, "store unavailable"));
@@ -335,6 +353,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
+  registerSessionsRestore(hono, deps.sessionsRestore);
   registerSessionsAdmin(hono, deps.sessions, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
 
   // Renewal state of every login the gateway keeps alive: journal (last refresh, last error) plus the stored login (expiry).

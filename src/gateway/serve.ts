@@ -12,7 +12,6 @@ import { HomeMirror } from "./home-mirror.ts";
 import { importHome, STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
-import { sessionsEnrichEnabled } from "./sessions/enrich-config.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
 import { getGatewaySql, releaseGatewaySql } from "./pg-pool.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
@@ -31,8 +30,10 @@ import { checkCodexRedemptionFence, codexResetRelieved, confirmPoolReset, PgPool
 import { POOL_THRESHOLDS_PATH, validPoolRoute, type PoolThreshold } from "./pool-reset-view.ts";
 import { PgAutoResetStore, type AutoResetStore } from "./auto-reset-store.ts";
 import { withStoreWaitTimeout } from "./admin-store.ts";
-import { SessionStore } from "./sessions/session-store.ts";
+import { SessionStore, type SessionsRestoreStore } from "./sessions/session-store.ts";
 import type { SessionsIngestStore } from "./admin-sessions.ts";
+import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv } from "./sessions/enrich-config.ts";
+import { S3PartSource, type PartSource } from "./sessions/part-reader.ts";
 import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState } from "./admin.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
@@ -107,6 +108,12 @@ export interface GatewayOptions {
    * `token`: the ingest token, AIS_GATEWAY_SESSIONS_TOKEN. `flushGapSeconds`: AIS_GATEWAY_SESSIONS_FLUSH_GAP_SECONDS (default 120).
    */
   sessions?: { token: string; flushGapSeconds?: number };
+  /**
+   * The session restore routes (`GET /sessions/v1/restore` and `/restore/part`, admin-sessions-restore.ts). Off when absent: the routes
+   * answer 404. `token`: the restore token, AIS_GATEWAY_SESSIONS_RESTORE_TOKEN. It also needs the object store and age settings
+   * (`AIS_SESSIONS_S3_*`, `AIS_SESSIONS_AGE_IDENTITY`); without them the routes stay off and a warning names the missing variable.
+   */
+  sessionsRestore?: { token: string };
   /**
    * The t3-instances scope (instances-token.ts): the namespaces whose apps may hand a token to a T3 instance.
    * Off when absent. AIS_GATEWAY_INSTANCES_NAMESPACES sets it in the CLI (default `dev`).
@@ -219,6 +226,8 @@ export interface GatewayHooks {
   sessionStore?: SessionsIngestStore;
   /** Tests and the object store check: whether a part object exists. Absent: the gateway does not check. */
   sessionObjectExists?(key: string): Promise<boolean>;
+  /** Tests: the index, the object source and the age identity behind the restore routes (default: the gateway database and the `AIS_SESSIONS_*` settings). */
+  sessionRestore?: { store: SessionsRestoreStore; source: PartSource; identity: string };
 }
 
 /** What `AIS_GATEWAY_CHAT_*` configures. */
@@ -692,6 +701,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     if (opts.sessions.token.length < MIN_ADMIN_TOKEN_LENGTH) throw new Error(`gateway: the session ingest token (AIS_GATEWAY_SESSIONS_TOKEN) must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters`);
     if (opts.sessions.token === opts.adminToken) throw new Error("gateway: the session ingest token (AIS_GATEWAY_SESSIONS_TOKEN) must differ from the admin token");
   }
+  if (opts.sessionsRestore) {
+    const t = opts.sessionsRestore.token;
+    if (t.length < MIN_ADMIN_TOKEN_LENGTH) throw new Error(`gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters`);
+    if (t === opts.adminToken) throw new Error("gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must differ from the admin token");
+    if (opts.sessions && t === opts.sessions.token) throw new Error("gateway: the session restore token (AIS_GATEWAY_SESSIONS_RESTORE_TOKEN) must differ from the ingest token");
+  }
   startModelPriceRefresh();
   enableMemberStore(); // read each account's login from the gateway member store, not the local identity folders
   markGatewayOwnerProcess(); // this process alone refreshes gateway-managed logins
@@ -724,6 +739,19 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // The modules load only when the flag is on: every `ais` process reads its imports at start.
   const sessionsEnrich = hooks.openStore || !sessionsEnrichEnabled(process.env) ? undefined : (await import("./sessions/enrich-setup.ts")).createSessionsEnrichment({ env: process.env, sql: sharedSql, isLeader: () => !leader || leader.isLeader() });
   if (sessionsEnrich) metrics.sections.push(sessionsEnrich.render);
+  // Session restore (off unless AIS_GATEWAY_SESSIONS_RESTORE_TOKEN is set): the same read-only object key and age identity as the enrichment.
+  let restoreDeps: { store: SessionsRestoreStore; source: PartSource; identity: string } | undefined;
+  if (opts.sessionsRestore) {
+    if (hooks.sessionRestore) restoreDeps = hooks.sessionRestore;
+    else {
+      try {
+        const cfg = sessionsObjectConfigFromEnv(process.env);
+        restoreDeps = { store: new SessionStore(opts.databaseUrl, { sql: sharedSql }), source: new S3PartSource(cfg), identity: cfg.ageIdentity };
+      } catch (err) {
+        console.warn(`gateway: session restore stays off: ${(err as Error).message}`);
+      }
+    }
+  }
   if (mirror) setLocalWriteHook(async (abs, kind, account) => mirror.push([abs], account, kind));
   const grantPaths = (tool: RefreshableTool, identity: Identity): Promise<string[]> => effectiveGrantPaths(tool, identity).catch(() => [] as string[]);
   const inflightRefreshes = new Set<Promise<unknown>>();
@@ -1420,6 +1448,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           },
         }
       : {}),
+    ...(opts.sessionsRestore && restoreDeps ? { sessionsRestore: { token: opts.sessionsRestore.token, ...restoreDeps, metrics } } : {}),
     metrics,
     onBindingRevoked: async (binding, before) => {
       await chatBroker?.closeBinding(binding, before === undefined ? {} : { before }).catch(() => metrics.chatError("close_binding"));

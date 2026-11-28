@@ -1322,6 +1322,17 @@ Who may write a session (one copy per session). A path holds a session when its 
 
 Known gap: the gateway does not check that a part object exists before it commits the row (spec 4.2, `hooks.sessionObjectExists`). No object store client with a read key is configured yet (board row 20.306, blocked). The gateway logs a warning at start while the routes are on. The shipper sends the object first, so the index names no missing object while the shipper behaves. Wire the hook when the read key exists.
 
+## Session store restore
+
+The store is readable for restore: a pod fetches a session file before a provider resumes it. Wire contract: `docs/API.md`, "Session restore". Code: `src/gateway/admin-sessions-restore.ts`, with `SessionStore.restoreFile` and `restorePart`.
+
+- Token: `AIS_GATEWAY_SESSIONS_RESTORE_TOKEN` (at least 32 characters, different from the admin and ingest tokens; `startGateway` checks). Optional: unset means the routes answer 404 (admin token) or 401 (anyone else). The token opens only `GET /sessions/v1/restore` and `/restore/part`. The admin middleware in `admin.ts` keeps the ingest token away from them, and the restore token away from every other route. It is separate from the ingest flag: restore works with ingest off.
+- Object access: the same read-only `AIS_SESSIONS_S3_*` key and `AIS_SESSIONS_AGE_IDENTITY` as the enrichment, read with `sessionsObjectConfigFromEnv`. No new crypto: the part route uses `S3PartSource` and `decodePartBytes` (age, gunzip, length and SHA-256 against the index row). With a setting missing, a warning names the variable and the routes stay off.
+- Never send unverified bytes. The part route holds the whole decrypted part in memory (at most 64 MiB), checks it, then sends it. A failed check is a 502 and counts in `ais_sessions_restore_errors_total{kind}`. Do not stream before the check, and do not add a path that skips `decodePartBytes`.
+- Read only. The routes never write, delete or rewrite an object or an index row. Ingest behaviour is unchanged.
+- Manifest rule: the current generation only, parts contiguous from 0, `totalBytes` equal to the last `endOffset`. A gap is a 502 `index_inconsistent`, not a guess. The part route accepts any stored generation, so a client that holds an older manifest still reads its parts.
+- Deployment: add the token to the gateway Secret and to the Secret of the pods that restore, make sure the `AIS_SESSIONS_*` settings are present on the gateway, roll the gateways. Alert on a rise of `ais_sessions_restore_errors_total{kind="checksum"}` and `{kind="decrypt"}`: they mean damaged data or a wrong key.
+
 ## Session ledger: which account served which session
 
 Each ledger row of a model request carries the client's own session id (`session_key`) and the tool family from its user
