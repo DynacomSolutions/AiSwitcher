@@ -41,13 +41,13 @@ test("two sessions in the same project differ by session id", () => {
 });
 
 test("a plugin cwd is never the project folder", () => {
-  expect(isPluginPath("/home/u/.claude/plugins/cache/x/skills-shared/1.0")).toBe(true);
+  expect(isPluginPath("/home/user/.claude/plugins/cache/x/skills-shared/1.0")).toBe(true);
   expect(isPluginPath("/opt/p/sub", { CLAUDE_PLUGIN_ROOT: "/opt/p" })).toBe(true);
   expect(isPluginPath("/work/AiSwitcher")).toBe(false);
   // With no safe folder the label has no folder part.
   expect(fallbackLabel("claude", plugin, A, {})).not.toContain("skills-shared");
   expect(agentProjectDir({}, plugin, 0)).toBeUndefined();
-  expect(agentProjectDir({ CLAUDE_PROJECT_DIR: "/home/u/.claude/plugins/cache/x" }, plugin, 0)).toBeUndefined();
+  expect(agentProjectDir({ CLAUDE_PROJECT_DIR: "/home/user/.claude/plugins/cache/x" }, plugin, 0)).toBeUndefined();
 });
 
 test("the project folder comes from the parent process when CLAUDE_PROJECT_DIR is unset", () => {
