@@ -1,4 +1,7 @@
-import type { SessionIdentityUsageRow, SessionUsage } from "./types.ts";
+import type { SessionIdentityUsageRow, SessionUsage, SessionUsageTotal, SessionUsageTotals } from "./types.ts";
+
+/** A session id or prefix is valid when it has at most 128 characters and no control character (C0 range and DEL). */
+export const validSessionText = (v: string): boolean => v.length <= 128 && !/[\u0000-\u001f\u007f]/.test(v);
 
 /**
  * Folds the per-account rows of the store into one record per session: the account that served the latest request is the
@@ -41,4 +44,28 @@ export function foldSessionUsage(rows: SessionIdentityUsageRow[]): SessionUsage[
     s.activeIdentity = s.identities[0]!.identity;
   }
   return [...by.values()].sort((a, b) => Date.parse(b.lastTs) - Date.parse(a.lastTs) || a.sessionKey.localeCompare(b.sessionKey));
+}
+
+/** Totals over a set of sessions. `estCostUsd` is an ESTIMATE; `unpricedRequests` above zero makes it a floor. */
+export function sessionUsageTotal(sessions: SessionUsage[]): SessionUsageTotal {
+  const t: SessionUsageTotal = { sessions: sessions.length, requests: 0, failedRequests: 0, tokens: 0, estCostUsd: 0, unpricedRequests: 0, toolCalls: 0, toolErrors: 0 };
+  for (const s of sessions) {
+    t.requests += s.turns;
+    t.failedRequests += s.failedRequests;
+    t.tokens += s.inputTokens + s.outputTokens + s.cacheReadTokens + s.cacheWriteTokens;
+    t.estCostUsd += s.estCostUsd;
+    t.unpricedRequests += s.unpricedRequests;
+    t.toolCalls += s.toolCalls;
+    t.toolErrors += s.toolErrors;
+  }
+  return t;
+}
+
+/** One total for each provider (in provider order) and one over all sessions, for the whole window, whatever the row cap hides. */
+export function sessionUsageTotals(sessions: SessionUsage[]): SessionUsageTotals {
+  const providers = [...new Set(sessions.map((s) => s.provider))].sort();
+  return {
+    byProvider: providers.map((provider) => ({ provider, ...sessionUsageTotal(sessions.filter((s) => s.provider === provider)) })),
+    all: sessionUsageTotal(sessions),
+  };
 }

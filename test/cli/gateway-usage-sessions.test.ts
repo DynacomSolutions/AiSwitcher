@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "../../src/cli/args.ts";
 import { runGatewayCommand } from "../../src/cli/gateway/dispatch.ts";
-import { buildSessionCost, cost, formatSessionCost } from "../../src/cli/gateway/session-cost.ts";
+import { buildSessionCost, cost, formatSessionCost, when } from "../../src/cli/gateway/session-cost.ts";
 import { mapGatewaySessions } from "../../src/gateway/usage-view.ts";
 
 const SCRATCH = process.env.AIS_TEST_SCRATCH_DIR ? join(process.env.AIS_TEST_SCRATCH_DIR, "gw-usage-sessions") : join(import.meta.dir, "..", "gateway", ".tmp", "gw-usage-sessions");
@@ -70,6 +70,25 @@ describe("session cost report", () => {
     expect(formatSessionCost(buildSessionCost([]), { limit: 5, task: false })).toBe("no sessions with a session id in this window");
   });
 
+  test("times show ICT first with the UK time alongside, GMT or BST by date", () => {
+    expect(when("2026-11-20T01:30:00.000Z")).toBe("2026-11-20 08:30 ICT (UK 01:30 GMT)");
+    expect(when("2026-07-20T01:30:00.000Z")).toBe("2026-07-20 08:30 ICT (UK 02:30 BST)");
+    // 20:00 UTC is already the next day in Bangkok, so the UK date is named.
+    expect(when("2026-11-20T20:00:00.000Z")).toBe("2026-11-21 03:00 ICT (UK 2026-11-20 20:00 GMT)");
+    const text = formatSessionCost(report, { limit: 50, task: false });
+    expect(text).toContain("2026-11-20 08:00 ICT (UK 01:00 GMT)");
+    expect(text).not.toContain("(UTC)");
+  });
+
+  test("a cut list shows a note and the totals of the gateway, not the sum of the rows", () => {
+    const totals = { byProvider: [{ provider: "claude", sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 }], all: { sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 } };
+    const cut = buildSessionCost(mapGatewaySessions(body).slice(0, 1), totals);
+    const text = formatSessionCost(cut, { limit: 50, task: false, truncated: true });
+    expect(text).toContain("row cap");
+    expect(text).toContain("total claude: 40 session(s), 400 request(s)");
+    expect(text).toContain("12.5000");
+  });
+
   test("cost format", () => {
     expect(cost(0.5, 0)).toBe("0.5000");
     expect(cost(0.5, 2)).toBe("0.5000+");
@@ -134,6 +153,25 @@ describe("ais gateway usage sessions", () => {
     await expect(run("gateway usage sessions")).rejects.toThrow(/no cost fields/);
   });
 
+  test("a truncated answer uses the server totals and says so; an older gateway without the field still works", async () => {
+    const totals = { byProvider: [{ provider: "claude", sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 }], all: { sessions: 40, requests: 400, failedRequests: 1, tokens: 9000, estCostUsd: 12.5, unpricedRequests: 0, toolCalls: 5, toolErrors: 0 } };
+    respond = () => Response.json({ sessions: body.sessions.slice(0, 1), truncated: true, totals });
+    await run("gateway usage sessions");
+    expect(out.join("\n")).toContain("row cap");
+    expect(out.join("\n")).toContain("total claude: 40 session(s)");
+    out = [];
+    await run("gateway usage sessions --json");
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ truncated: true, all: { sessions: 40 } });
+    out = [];
+    respond = () => Response.json({ sessions: body.sessions.slice(0, 1), truncated: true });
+    await expect(run("gateway usage sessions")).rejects.toThrow(/no usable totals/);
+    out = [];
+    respond = () => Response.json(body);
+    await run("gateway usage sessions");
+    expect(out.join("\n")).not.toContain("row cap");
+    expect(out.join("\n")).toContain("total claude: 2 session(s)");
+  });
+
   test("json output keeps the estimate label and the raw sessions", async () => {
     await run("gateway usage sessions --json");
     const j = JSON.parse(out.join("\n"));
@@ -145,6 +183,19 @@ describe("ais gateway usage sessions", () => {
   test("an admin failure is an error, not an empty table", async () => {
     respond = () => Response.json({ error: "boom" }, { status: 503 });
     await expect(run("gateway usage sessions")).rejects.toThrow(/failed \(503\)/);
+  });
+
+  test("flags are checked before any connection", async () => {
+    urls = [];
+    await expect(run("gateway usage sessions --prefix=ab\u0001cd")).rejects.toThrow(/--prefix/);
+    await expect(run(`gateway usage sessions --prefix=${"x".repeat(129)}`)).rejects.toThrow(/--prefix/);
+    await expect(run("gateway usage sessions --session=ab\u007fcd")).rejects.toThrow(/--session/);
+    await expect(run("gateway usage sessions --days=0")).rejects.toThrow(/--days/);
+    await expect(run("gateway usage sessions --limit=0")).rejects.toThrow(/--limit/);
+    expect(urls).toEqual([]);
+    // No admin settings at all: the flag error still wins over the missing login.
+    writeFileSync(secrets, "", { mode: 0o600 });
+    await expect(run("gateway usage sessions --limit=0")).rejects.toThrow(/--limit/);
   });
 
   test("a bad limit or an unknown word is a usage error", async () => {

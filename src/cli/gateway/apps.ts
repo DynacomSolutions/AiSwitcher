@@ -5,9 +5,10 @@ import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../../identities/
 import { boolFlag, listFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
 import { refreshRegisteredCodexHomes } from "../../identities/codex-gateway-home.ts";
-import type { SessionUsage } from "../../gateway/types.ts";
+import type { SessionUsage, SessionUsageTotals } from "../../gateway/types.ts";
+import { validSessionText } from "../../gateway/session-usage.ts";
 import { mapGatewaySessions } from "../../gateway/usage-view.ts";
-import { buildSessionCost, formatSessionCost } from "./session-cost.ts";
+import { buildSessionCost, formatSessionCost, mergeTotals, parseTotals } from "./session-cost.ts";
 import { writeAppSecret, type KubectlRunner } from "./kube-secret.ts";
 import { appTokenKey, appendSecretsFile, readSecretsKey } from "./secrets-file.ts";
 
@@ -337,21 +338,28 @@ export async function runUsageCommand(flags: Flags, deps: GatewayCliDeps, positi
 
 /** `ais gateway usage sessions`: cost per session from the ledger (admin `GET /usage/sessions`). See session-cost.ts for the session and task rules. */
 async function runSessionCostCommand(flags: Flags, deps: GatewayCliDeps): Promise<void> {
+  // Check every flag before any connection, so a bad flag never costs a round trip or hides behind a missing login.
+  const days = intFlag(flags, "days") ?? 7;
+  if (!Number.isInteger(days) || days < 1 || days > 90) throw new CliUsageError("--days must be a whole number from 1 to 90");
+  const prefix = stringFlag(flags, "prefix");
+  if (prefix === "") throw new CliUsageError("--prefix must not be empty");
+  if (prefix !== undefined && !validSessionText(prefix)) throw new CliUsageError("--prefix must be at most 128 characters with no control character");
+  // A repeated id would count its session twice when the list splits into several calls.
+  const sessionIds = [...new Set((stringFlag(flags, "session") ?? "").split(",").map((v) => v.trim()).filter((v) => v !== ""))];
+  if (sessionIds.some((id) => !validSessionText(id))) throw new CliUsageError("each --session id must be at most 128 characters with no control character");
+  const limit = intFlag(flags, "limit") ?? 50;
+  if (!Number.isInteger(limit) || limit < 1) throw new CliUsageError("--limit must be a whole number of at least 1");
   const { admin } = await connect(deps);
   const q = new URLSearchParams();
-  q.set("days", String(intFlag(flags, "days") ?? 7));
+  q.set("days", String(days));
   for (const name of ["app", "provider", "prefix"] as const) {
     const v = stringFlag(flags, name);
     if (v !== undefined) q.set(name, v);
   }
-  const prefix = stringFlag(flags, "prefix");
-  if (prefix === "") throw new CliUsageError("--prefix must not be empty");
-  // A repeated id would count its session twice when the list splits into several calls.
-  const sessionIds = [...new Set((stringFlag(flags, "session") ?? "").split(",").map((v) => v.trim()).filter((v) => v !== ""))];
-  const limit = intFlag(flags, "limit") ?? 50;
-  if (!Number.isInteger(limit) || limit < 1) throw new CliUsageError("--limit must be a whole number of at least 1");
   // The admin takes at most 500 ids a call; a longer list goes in several calls and the answers are joined.
   const sessions: SessionUsage[] = [];
+  const totals: SessionUsageTotals[] = [];
+  let truncated = false;
   for (let at = 0; at === 0 || at < sessionIds.length; at += 500) {
     const p = new URLSearchParams(q);
     for (const id of sessionIds.slice(at, at + 500)) p.append("session", id);
@@ -360,11 +368,19 @@ async function runSessionCostCommand(flags: Flags, deps: GatewayCliDeps): Promis
     if (prefix !== undefined && json.prefix !== prefix) throw new Error("gateway admin is older than this CLI: it ignores --prefix. Update the gateway or use --session");
     const list = Array.isArray(json.sessions) ? (json.sessions as Array<{ identities?: Array<Record<string, unknown>> }>) : [];
     if (list.some((s) => (s.identities ?? []).some((i) => typeof i.estCostUsd !== "number"))) throw new Error("gateway admin is older than this CLI: it sends no cost fields. Update the gateway");
-    sessions.push(...mapGatewaySessions(json));
+    const mapped = mapGatewaySessions(json);
+    sessions.push(...mapped);
+    // An older gateway sends no `truncated` and no `totals`: it never cuts the list, so the rows are the whole answer.
+    const serverTotals = json.truncated === true ? parseTotals(json.totals) : undefined;
+    if (json.truncated === true) {
+      if (!serverTotals) throw new Error("gateway admin cut the session list but sent no usable totals. Update the gateway");
+      truncated = true;
+    }
+    totals.push(serverTotals ?? buildSessionCost(mapped));
   }
-  const report = buildSessionCost(sessions);
-  if (boolFlag(flags, "json")) return deps.out(JSON.stringify({ estimate: true, costUnit: "USD", sessions, ...report }, null, 2));
-  deps.out(formatSessionCost(report, { limit, task: sessionIds.length > 0 || prefix !== undefined }));
+  const report = buildSessionCost(sessions, truncated ? mergeTotals(totals) : undefined);
+  if (boolFlag(flags, "json")) return deps.out(JSON.stringify({ estimate: true, costUnit: "USD", truncated, sessions, ...report }, null, 2));
+  deps.out(formatSessionCost(report, { limit, task: sessionIds.length > 0 || prefix !== undefined, truncated }));
 }
 
 const str = (v: unknown): string => (v === undefined || v === null ? "" : String(v));

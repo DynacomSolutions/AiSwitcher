@@ -14,7 +14,7 @@ import type { GatewayMetrics } from "./metrics.ts";
 import type { LoginRenewal } from "./renewal.ts";
 import { adapterFor } from "./providers/index.ts";
 import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
-import { foldSessionUsage } from "./session-usage.ts";
+import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider, TokenRecord, UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
@@ -32,6 +32,8 @@ import {
 export const DEFAULT_OVERLAP_MS = 24 * 3600_000;
 const MAX_OVERLAP_HOURS = 24 * 30;
 const MAX_USAGE_DAYS = 90;
+/** Sessions that `GET /usage/sessions` lists at most (newest first); `truncated` and `totals` tell a client about the rest. */
+const MAX_SESSION_ROWS = 1000;
 
 const PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"];
 /** Managed providers checked by GET /limits. Providers without a usage reader do not replace host data. */
@@ -54,6 +56,8 @@ export interface AdminDeps {
   readStore?: GatewayStore;
   adminToken: string;
   now(): Date;
+  /** Most sessions `GET /usage/sessions` lists (default 1000). Tests lower it. */
+  maxSessionRows?: number;
   overlapMs?: number;
   /** Looks an identity up in the AIS registry. When absent, identities are not checked. */
   identityState?(provider: GatewayProvider, identity: string): Promise<IdentityState>;
@@ -751,7 +755,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // Client sessions with the split of their served requests over accounts: the account of the latest request is `activeIdentity`,
   // `identities` lists each account the session used with its turns, tokens by type and first and last time. Only requests that carry
   // a session id count. Same window rules as /usage/models. `session` (repeatable or comma separated, at most 500) limits it to those sessions;
-  // `prefix` keeps the sessions whose id starts with that text (the answer echoes it, so a client can tell an older gateway that ignores it). Each account entry and each session also carry the ESTIMATED cost
+  // `prefix` keeps the sessions whose id starts with that text (the answer echoes it, so a client can tell an older gateway that ignores it). Each id and the prefix are at most 128 characters with no control character (400 otherwise).
+  // At most MAX_SESSION_ROWS sessions are listed, newest first. Then `truncated` is true and `totals` (per provider and all) still cover every session of the window. Each account entry and each session also carry the ESTIMATED cost
   // (never a bill), `unpricedRequests`, `failedRequests` (not ok, not counted in turns, tokens or cost), tool-call and tool-error counts, and `models`.
   hono.get("/usage/sessions", async (c) => {
     const win = usageWindow((n) => c.req.query(n), deps.now());
@@ -760,11 +765,16 @@ export function createAdminApp(deps: AdminDeps): Hono {
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
     const sessionKeys = c.req.queries("session")?.flatMap((v) => v.split(",")).map((v) => v.trim()).filter((v) => v !== "");
     if (sessionKeys && sessionKeys.length > 500) return err(400, "session takes at most 500 ids");
+    if (sessionKeys?.some((v) => !validSessionText(v))) return err(400, "each session id must be at most 128 characters with no control character");
     const app = c.req.query("app");
     const prefix = c.req.query("prefix");
-    if (prefix !== undefined && (prefix.length > 128 || /[\u0000-\u001f]/.test(prefix))) return err(400, "prefix must be at most 128 characters with no control character");
+    if (prefix !== undefined && !validSessionText(prefix)) return err(400, "prefix must be at most 128 characters with no control character");
     const rows = await store.usageBySession(win.since, win.until, { ...(provider ? { provider } : {}), ...(app ? { app } : {}), ...(prefix ? { sessionPrefix: prefix } : {}), ...(sessionKeys && sessionKeys.length > 0 ? { sessionKeys } : {}) });
-    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), sessions: foldSessionUsage(rows), ...(prefix ? { prefix } : {}) });
+    const all = foldSessionUsage(rows);
+    // The cap keeps the newest sessions. The totals always cover every session of the window, so a client never adds up a cut list.
+    const cap = deps.maxSessionRows ?? MAX_SESSION_ROWS;
+    const truncated = all.length > cap;
+    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), sessions: truncated ? all.slice(0, cap) : all, truncated, totals: sessionUsageTotals(all), ...(prefix ? { prefix } : {}) });
   });
 
   // Per-day split of the same ledger (apps summed), bucketed in the IANA zone `tz` (default UTC), so the console can chart days.
