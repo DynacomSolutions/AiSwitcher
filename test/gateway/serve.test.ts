@@ -2219,8 +2219,20 @@ describe("automatic Codex reset integration", () => {
 
   type Scenario = "success" | "expired" | "missing" | "logged-out" | "preflight" | "version" | "wrong-type" | "wrong-type-recheck" | "model-blocked" | "manual-race" | "generation-unavailable" | "ambiguous" | "credit-mismatch" | "other-pool" | 401 | 422;
 
-  async function setup(scenario: Scenario, advanceVersion?: () => void) {
+  interface SetupOptions {
+    /** Holds every provider spend (any scenario) until `releasePost` resolves. */
+    gate?: boolean;
+    /** Moves the cached weekly reset time by this many milliseconds on each read. */
+    resetStepMs?: number;
+    /** Runs on each cached usage read. */
+    onUsage?: (reads: number) => Promise<void> | void;
+  }
+
+  async function setup(scenario: Scenario, advanceVersion?: () => void, options: SetupOptions = {}) {
     let clock = Date.now();
+    // A whole minute plus 10 s: a step of a few seconds stays in the same minute.
+    const cachedResetMs = Math.ceil((clock + 3_600_000) / 60_000) * 60_000 + 10_000;
+    let usageReads = 0;
     const resetAt = Math.floor((clock + 3_600_000) / 1000);
     const expiry = new Date(clock + 600_000).toISOString();
     const lock = new MemoryRefreshBackend();
@@ -2263,11 +2275,15 @@ describe("automatic Codex reset integration", () => {
       refreshBackend: lock,
       resetCreditInvalidations: generations,
       keepAliveAccounts: async () => [],
-      usageFor: async () => ({
-        status: served ? "live" : "rate-limited",
-        capturedAt: new Date(clock).toISOString(),
-        windows: [{ label: "week", utilization: served ? 10 : 100, resetsAt: new Date(resetAt * 1000).toISOString() }],
-      }),
+      usageFor: async () => {
+        usageReads++;
+        await options.onUsage?.(usageReads);
+        return {
+          status: served ? "live" : "rate-limited",
+          capturedAt: new Date(clock).toISOString(),
+          windows: [{ label: "week", utilization: served ? 10 : 100, resetsAt: new Date(options.resetStepMs === undefined ? resetAt * 1000 : cachedResetMs + (usageReads - 1) * options.resetStepMs).toISOString() }],
+        };
+      },
       fetchUsage: async (_provider, _identity, opts) => {
         if (opts?.fresh) ordinaryFresh++;
         return undefined;
@@ -2320,7 +2336,7 @@ describe("automatic Codex reset integration", () => {
           posts++;
           requests.push(JSON.parse(String(init?.body)));
           entered.resolve();
-          if (scenario === "success") await releasePost.promise;
+          if (scenario === "success" || options.gate) await releasePost.promise;
           if (typeof scenario === "number") return new Response(null, { status: scenario });
           if (scenario === "ambiguous") throw new Error("synthetic connection reset");
           served = true;
@@ -2338,7 +2354,7 @@ describe("automatic Codex reset integration", () => {
       headers: { authorization: `Bearer ${t.token}` },
     });
     return {
-      auto, call, entered, releasePost, followerQuota, requests, readings, invalidations, lock,
+      g, token: t.token, auto, call, entered, releasePost, followerQuota, requests, readings, invalidations, lock,
       counts: () => ({ posts, inferences, inventories, ordinaryFresh }),
     };
   }
@@ -2403,19 +2419,22 @@ describe("automatic Codex reset integration", () => {
     expect(state.counts()).toMatchObject({ posts: 0, inferences: 0, inventories: 0 });
   });
 
-  test("a follower on the same replica makes no probe while the first request renews, and one durable spend runs", async () => {
+  test("a follower on the same replica waits for the first request to renew, then runs without a second probe or spend", async () => {
     const state = await setup("success");
     const first = state.call();
     try {
       await state.entered.promise;
-      const second = await state.call();
-      // The probe of the first request is in flight: the follower gets the pool's own answer and asks no provider.
-      expect(second.status).toBe(429);
-      await second.arrayBuffer();
+      const second = state.call();
+      await Bun.sleep(100);
+      // The probe of the first request is in flight: the follower asks no provider and waits for it.
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
       state.releasePost.resolve();
       expect(await (await first).json()).toEqual({ accepted: true });
-      expect(state.counts()).toMatchObject({ posts: 1, inferences: 2, inventories: 2 });
+      const answer = await second;
+      expect(answer.status).toBe(200);
+      expect(await answer.json()).toEqual({ accepted: true });
+      // One provider probe (the first request's 429), one spend, and one answered replay for each of the two requests.
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 3, inventories: 2 });
       const claim = await state.auto.lastMemberClaim("codex", identity);
       expect(claim).toMatchObject({ status: "reset", creditId, creditedId: creditId });
       expect(state.requests).toEqual([{ credit_id: creditId, redeem_request_id: expect.stringMatching(/^[0-9a-f-]{36}$/) }]);
@@ -2424,6 +2443,90 @@ describe("automatic Codex reset integration", () => {
     } finally {
       state.releasePost.resolve();
     }
+  });
+
+  test("a follower gets the pool's own answer when the renewal it waits for fails", async () => {
+    const state = await setup(422, undefined, { gate: true });
+    const first = state.call();
+    try {
+      await state.entered.promise;
+      const second = state.call();
+      await Bun.sleep(100);
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
+      state.releasePost.resolve();
+      const firstAnswer = await first;
+      expect(firstAnswer.status).toBe(429);
+      await firstAnswer.arrayBuffer();
+      const answer = await second;
+      expect(answer.status).toBe(429);
+      await answer.arrayBuffer();
+      // The follower probed nothing and spent nothing.
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
+    } finally {
+      state.releasePost.resolve();
+    }
+  });
+
+  test("a follower whose client leaves while it waits makes no provider call and leaves the renewal alone", async () => {
+    const state = await setup("success");
+    const first = state.call();
+    try {
+      await state.entered.promise;
+      const gone = new AbortController();
+      const second = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
+        method: "POST", body: '{"model":"fixture","stream":false}',
+        headers: { authorization: `Bearer ${state.token}` }, signal: gone.signal,
+      });
+      await Bun.sleep(100);
+      gone.abort();
+      await expect(second).rejects.toThrow();
+      await Bun.sleep(100);
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
+      state.releasePost.resolve();
+      expect(await (await first).json()).toEqual({ accepted: true });
+      expect(state.counts()).toMatchObject({ posts: 1, inferences: 2, inventories: 2 });
+    } finally {
+      state.releasePost.resolve();
+    }
+  });
+
+  test("reset times one second apart share one backoff key", async () => {
+    const state = await setup("expired", undefined, { resetStepMs: 1_000 });
+    const firstAnswer = await state.call();
+    expect(firstAnswer.status).toBe(429);
+    await firstAnswer.arrayBuffer();
+    expect(state.counts()).toMatchObject({ posts: 0, inferences: 1, inventories: 2 });
+    const secondAnswer = await state.call();
+    expect(secondAnswer.status).toBe(429);
+    await secondAnswer.arrayBuffer();
+    // The cached reset time moved by seconds only: the failed probe still holds, so no second provider call runs.
+    expect(state.counts()).toMatchObject({ posts: 0, inferences: 1, inventories: 2 });
+  });
+
+  test("a client that leaves while the probe claim is being made leaves no claim behind", async () => {
+    const gone = new AbortController();
+    let reads = 0;
+    const state = await setup("success", undefined, {
+      onUsage: async () => {
+        // The claim pass is the third cached read of the first request: the client leaves during it.
+        if (++reads === 3) {
+          gone.abort();
+          await Bun.sleep(100);
+        }
+      },
+    });
+    const first = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
+      method: "POST", body: '{"model":"fixture","stream":false}',
+      headers: { authorization: `Bearer ${state.token}` }, signal: gone.signal,
+    });
+    await expect(first).rejects.toThrow();
+    await Bun.sleep(200);
+    expect(state.counts().posts).toBe(0);
+    // A later request probes at once: no claim stands in its way.
+    state.releasePost.resolve();
+    const later = await state.call();
+    expect(later.status).toBe(200);
+    expect(state.counts().posts).toBe(1);
   });
 
   test.each(["expired", "missing", "preflight", 401, 422] as const)("returns the original 429 when the spend fails (%p)", async (scenario) => {

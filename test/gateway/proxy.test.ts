@@ -2308,14 +2308,17 @@ describe("automatic Codex pool reset proxy", () => {
       const request = await setup(async () => { recoveries++; started.resolve(); await release.promise; return undefined; });
       const first = request();
       await started.promise;
-      const others = await Promise.all([request(), request(), request()]);
-      for (const other of others) {
-        expect(other.status).toBe(429);
-        await other.arrayBuffer();
-      }
+      const others = [request(), request(), request()];
+      await Bun.sleep(50);
+      // The followers wait for the running recovery and ask no provider meanwhile.
       expect(seen).toHaveLength(1);
       release.resolve();
       await (await first).arrayBuffer();
+      // The recovery failed: each follower gets the pool's own full-pool answer, with no probe of its own.
+      for (const other of await Promise.all(others)) {
+        expect(other.status).toBe(429);
+        await other.arrayBuffer();
+      }
       expect(seen).toHaveLength(1);
       expect(recoveries).toBe(1);
     });
