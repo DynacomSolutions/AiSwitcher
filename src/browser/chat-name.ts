@@ -31,7 +31,7 @@ export function chatNameResolver(src: ChatNameSource, env: NodeJS.ProcessEnv = p
   let threadId: string | undefined;
   let cached: { at: number; name: string } | undefined;
   let lastT3: string | undefined;
-  const fallback = () => clean(env.AIS_SESSION_NAME) || fallbackLabel(src.tool, src.cwd, (typeof src.id === "string" ? src.id : undefined) ?? envSessionId(env), env);
+  const fallback = () => clean(env.AIS_SESSION_NAME) || fallbackLabel(src.tool, src.cwd, (typeof src.id === "string" ? src.id : undefined) ?? envSessionId(env, src.tool), env);
   let inflight: Promise<string> | undefined;
   return () => {
     if (cached && now() - cached.at < ttl) return Promise.resolve(cached.name);

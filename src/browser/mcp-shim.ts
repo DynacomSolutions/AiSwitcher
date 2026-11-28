@@ -261,10 +261,9 @@ export function contextFromEnv(env: NodeJS.ProcessEnv = process.env, opts: ShimO
   const claudeId = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID;
   const id = claudeId || env.CODEX_SESSION_ID || `agent-${process.ppid}`;
   const identity = opts.identity || env.AI_PROFILE_SWITCHER_SESSION || "agent";
-  const explicit: ChatTool | undefined = claudeId ? "claude" : env.CODEX_SESSION_ID || opts.tool === "codex" ? "codex" : opts.tool === "claude" ? "claude" : undefined;
-  // The plugin MCP server gets no session id in its env: a Claude agent process holds `--session-id=<uuid>` on its command line.
-  const cmdId = !claudeId && explicit !== "codex" && env === process.env ? agentSessionId() : undefined;
-  const tool: ChatTool | undefined = explicit ?? (cmdId ? "claude" : undefined);
+  const tool: ChatTool | undefined = claudeId ? "claude" : env.CODEX_SESSION_ID || opts.tool === "codex" ? "codex" : opts.tool === "claude" ? "claude" : undefined;
+  // The plugin MCP server gets no session id in its env: a Claude agent process holds `--session-id=<uuid>` on its command line. Only a Claude session looks there.
+  const cmdId = !claudeId && tool === "claude" && env === process.env ? agentSessionId() : undefined;
   const codexHome = env.CODEX_HOME || join(homedir(), ".codex");
   const configDirs = [...new Set([opts.configDir, tool === "codex" ? codexHome : env.CLAUDE_CONFIG_DIR].filter((d): d is string => !!d))];
   // The session key stays `agent-<ppid>` for Codex without an id in the env; only the NAME lookup finds the thread.
