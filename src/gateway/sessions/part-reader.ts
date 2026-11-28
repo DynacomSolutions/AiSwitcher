@@ -53,8 +53,8 @@ export class S3PartSource implements PartSource {
   }
 }
 
-/** Decrypts one part: age, then gunzip, then the checks against the part row. Returns the plain text of the byte range. */
-export async function decodePart(stored: Uint8Array, part: SessionPartRow, identity: string): Promise<string> {
+/** Decrypts one part: age, then gunzip, then the checks against the part row. Returns the plain bytes of the byte range. */
+export async function decodePartBytes(stored: Uint8Array, part: Pick<SessionPartRow, "plainBytes" | "plainSha256">, identity: string): Promise<Uint8Array> {
   let gz: Uint8Array;
   try {
     // Loaded on first use: every `ais` process reads its imports at start, and only a gateway with the enrichment on needs age.
@@ -73,5 +73,10 @@ export async function decodePart(stored: Uint8Array, part: SessionPartRow, ident
   }
   if (plain.byteLength !== part.plainBytes) throw new PartReadError("integrity", "the part has the wrong length");
   if (createHash("sha256").update(plain).digest("hex") !== part.plainSha256) throw new PartReadError("integrity", "the part hash differs from the index");
-  return new TextDecoder().decode(plain);
+  return plain;
+}
+
+/** Decrypts one part (see `decodePartBytes`) and returns its plain text. */
+export async function decodePart(stored: Uint8Array, part: SessionPartRow, identity: string): Promise<string> {
+  return new TextDecoder().decode(await decodePartBytes(stored, part, identity));
 }

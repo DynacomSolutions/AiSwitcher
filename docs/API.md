@@ -1063,6 +1063,51 @@ Metrics (gateway `/metrics`): `ais_sessions_ingest_requests_total{route,outcome}
 `ais_sessions_ingest_errors_total{kind}` (`store`, `auth`, `body`, `object_check`) and `ais_sessions_ingest_lag_seconds`
 (host modification time to commit). No label holds a path, a session id or a token.
 
+### Session restore (gateway admin API)
+
+These two GET routes read a stored session back, so a pod can fetch a session file before a provider resumes it. They belong
+to the gateway admin API, next to the ingest routes. They are off unless `AIS_GATEWAY_SESSIONS_RESTORE_TOKEN` is set. While it is unset,
+every `/sessions/v1/restore*` path answers `404` to the admin token and `401` to any other caller.
+
+Settings of the gateway:
+
+- `AIS_GATEWAY_SESSIONS_RESTORE_TOKEN`: the restore token. At least 32 characters. It must differ from the admin token and the ingest token. The gateway refuses to start otherwise.
+- `AIS_SESSIONS_S3_ENDPOINT`, `AIS_SESSIONS_S3_BUCKET`, `AIS_SESSIONS_S3_ACCESS_KEY_ID`, `AIS_SESSIONS_S3_SECRET_ACCESS_KEY`, `AIS_SESSIONS_AGE_IDENTITY` (and optional `AIS_SESSIONS_S3_PREFIX`, `AIS_SESSIONS_S3_REGION`): the same read-only object store key and age identity that the enrichment loop uses. When one is missing, the gateway logs a warning that names the variable and keeps the routes off (`404`).
+
+Auth: `Authorization: Bearer <token>`. The restore token opens these two routes and nothing else (every other route answers `401` to it). The ingest token does not open them. The admin token opens them too. Wrong or missing token: `401`.
+
+`GET /sessions/v1/restore?kind=<claude|codex>&ref=<sessionRef>` returns the manifest of the CURRENT generation:
+
+```json
+{
+  "kind": "claude",
+  "sessionRef": "<sessionRef>",
+  "generation": 0,
+  "totalBytes": 8388608,
+  "totalLines": 1200,
+  "headSha256": "<hex>",
+  "updatedAt": "2026-11-28T10:00:00.000Z",
+  "parts": [{ "startOffset": 0, "endOffset": 4194304, "plainBytes": 4194304, "plainSha256": "<hex>" }],
+  "paths": [{ "node": "<node>", "root": "<root>", "relPath": "projects/<slug>/<id>.jsonl" }]
+}
+```
+
+Parts are in byte order and contiguous from 0. `totalBytes` equals the `endOffset` of the last part. `paths` lists every path that held the
+session, as the shipper recorded it. The client writes the file at one of these `relPath` values. A sub-agent session has the ref `<session>/<agentId>`. The manifest holds no object key.
+Answers: `200`; `400` (`kind` is not `claude` or `codex`, or `ref` is missing or has control characters); `404` `{"error":"unknown_session"}`;
+`502` `{"error":"index_inconsistent"}` (the stored parts have a gap or do not end at the committed size); `503` with `Retry-After: 5` (database down).
+
+`GET /sessions/v1/restore/part?kind=&ref=&generation=<n>&start=<startOffset>` returns the plain bytes of the one part that starts at `start` in that generation
+(`application/octet-stream`). The gateway reads the object, decrypts it with the age identity, unzips it, and checks the length and the SHA-256 against the
+index BEFORE it sends any byte. The headers are `X-Plain-Sha256` (the checked hash) and `Content-Length`. A part is at most 64 MiB. The client should check the
+hash again and write the file in manifest order.
+Answers: `200`; `400` (a parameter is missing or not a whole number); `404` `{"error":"unknown_part"}`; `502` `{"error":"part_unavailable","reason":"store|decrypt|checksum"}`
+(the object is missing or unreadable, cannot be decrypted, or fails the length or hash check; no content byte is sent); `503` with `Retry-After: 5` (database down).
+Nothing is ever stored, deleted or rewritten by these routes.
+
+Metrics (gateway `/metrics`): `ais_sessions_restore_requests_total{route="manifest|part",outcome="ok|unknown|auth|bad_request|error"}`, `ais_sessions_restore_seconds`,
+`ais_sessions_restore_bytes_total` (plain bytes sent) and `ais_sessions_restore_errors_total{kind="store|decrypt|checksum"}`. No label holds a path, a session id or a token.
+
 ### Auth
 
 `GET /api/auth`

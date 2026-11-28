@@ -16,6 +16,10 @@ export const SESSIONS_ROUTES = ["ping", "cursors", "ingest"] as const;
 export const SESSIONS_REQUEST_OUTCOMES = ["ok", "bad_request", "too_large", "unavailable", "error"] as const;
 export const SESSIONS_RECORD_OUTCOMES = ["committed", "duplicate", "conflict", "invalid", "object_missing"] as const;
 export const SESSIONS_ERROR_KINDS = ["store", "auth", "body", "object_check"] as const;
+/** Fixed label sets of the session restore metrics (admin-sessions-restore.ts). `other` is the overflow label. */
+export const SESSIONS_RESTORE_ROUTES = ["manifest", "part"] as const;
+export const SESSIONS_RESTORE_OUTCOMES = ["ok", "unknown", "auth", "bad_request", "error"] as const;
+export const SESSIONS_RESTORE_ERROR_KINDS = ["store", "decrypt", "checksum"] as const;
 /** Counters the proxy reports. `PrometheusMetrics` is the production implementation. */
 export interface GatewayMetrics {
   request(e: {
@@ -69,6 +73,12 @@ export interface GatewayMetrics {
   sessionsLag?(seconds: number): void;
   /** An ingest error that is not a refusal of the writer (SESSIONS_ERROR_KINDS). */
   sessionsError?(kind: string): void;
+  /** One request to a session restore route (SESSIONS_RESTORE_ROUTES, SESSIONS_RESTORE_OUTCOMES). */
+  sessionsRestoreRequest?(route: string, outcome: string, seconds?: number): void;
+  /** Plain bytes sent by the restore part route. */
+  sessionsRestoreBytes?(bytes: number): void;
+  /** A restore failure inside the gateway (SESSIONS_RESTORE_ERROR_KINDS). */
+  sessionsRestoreError?(kind: string): void;
   /** Media parts replaced by a text note because the provider refused the file they name (media-recovery.ts). */
   mediaRemoved?(app: string, parts: number): void;
   /** An error event inside a response that began with HTTP 200 (stream or body). Labels are bounded by the implementation. */
@@ -225,6 +235,10 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly sessionsPartsTotal = new Counter("ais_sessions_ingest_parts_total", "Session parts stored.");
   private readonly sessionsBytes = new Counter("ais_sessions_ingest_bytes_total", "Bytes of stored session parts, by kind (plain or object).");
   private readonly sessionsErrors = new Counter("ais_sessions_ingest_errors_total", "Session ingest errors by kind (store, auth, body, object_check).");
+  private readonly sessionsRestoreRequests = new Counter("ais_sessions_restore_requests_total", "Session restore requests by route and outcome.");
+  private readonly sessionsRestoreBytesTotal = new Counter("ais_sessions_restore_bytes_total", "Plain bytes sent by the session restore part route.");
+  private readonly sessionsRestoreErrors = new Counter("ais_sessions_restore_errors_total", "Session restore errors by kind (store, decrypt, checksum).");
+  private readonly sessionsRestoreSeconds = new Histogram("ais_sessions_restore_seconds", "Time to answer a session restore request.", BUCKETS);
   private readonly sessionsSeconds = new Histogram("ais_sessions_ingest_seconds", "Time to answer a session ingest request.", BUCKETS);
   private readonly sessionsLagSeconds = new Histogram("ais_sessions_ingest_lag_seconds", "Seconds from the host modification time of a session file to the commit of its new parts.", LAG_BUCKETS);
   private readonly podBucketCounts = BUCKETS.map(() => 0);
@@ -396,6 +410,22 @@ export class PrometheusMetrics implements GatewayMetrics {
     this.sessionsErrors.inc({ kind: (SESSIONS_ERROR_KINDS as readonly string[]).includes(kind) ? kind : "other" });
   }
 
+  sessionsRestoreRequest(route: string, outcome: string, seconds?: number): void {
+    this.sessionsRestoreRequests.inc({
+      route: (SESSIONS_RESTORE_ROUTES as readonly string[]).includes(route) ? route : "other",
+      outcome: (SESSIONS_RESTORE_OUTCOMES as readonly string[]).includes(outcome) ? outcome : "other",
+    });
+    if (seconds !== undefined) this.sessionsRestoreSeconds.observe(seconds);
+  }
+
+  sessionsRestoreBytes(bytes: number): void {
+    this.sessionsRestoreBytesTotal.inc({}, bytes);
+  }
+
+  sessionsRestoreError(kind: string): void {
+    this.sessionsRestoreErrors.inc({ kind: (SESSIONS_RESTORE_ERROR_KINDS as readonly string[]).includes(kind) ? kind : "other" });
+  }
+
   chatPodStart(seconds: number): void {
     this.podCount += 1;
     this.podSum += seconds;
@@ -503,9 +533,9 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
-    out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render());
+    out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
     for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge]) out.push(...g.render());
     out.push("# HELP ais_gateway_upstream_seconds Time from request to completion of the response.", "# TYPE ais_gateway_upstream_seconds histogram");
     BUCKETS.forEach((b, i) => out.push(`ais_gateway_upstream_seconds_bucket{le="${b}"} ${this.bucketCounts[i]}`));

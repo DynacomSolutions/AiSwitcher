@@ -655,6 +655,46 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  describe("restore reads", () => {
+    test("an unknown session has no file and no part", async () => {
+      const s = make();
+      expect(await s.restoreFile("claude", "nope")).toBeNull();
+      expect(await s.restorePart("claude", "nope", 0, 0)).toBeNull();
+    });
+
+    test("restoreFile answers the newest generation with its parts in order and each path once", async () => {
+      const s = make();
+      await s.ingest(req([part(0, 100), part(100, 50)], { mtimeMs: Date.parse("2026-11-01T00:00:00Z") }));
+      // A copy on another node joins with the anchor of the last stored part.
+      await s.hold(req([], { node: "node-b", root: "/home/agent", relPath: "projects/p/copy.jsonl", anchor: anchorOf(100, 50) }));
+      const g0 = await s.restoreFile("claude", "s1");
+      expect(g0).toMatchObject({ generation: 0, committedBytes: 150, headSha256: sha("head") });
+      expect(g0!.parts.map((p) => [p.startOffset, p.endOffset])).toEqual([[0, 100], [100, 150]]);
+      expect(g0!.paths).toEqual([
+        { node: "node-a", root: "/data/pool", relPath: "projects/p/s1.jsonl" },
+        { node: "node-b", root: "/home/agent", relPath: "projects/p/copy.jsonl" },
+      ]);
+      // The holder rewrites the file: generation 1 is current, and the old path is listed once.
+      await s.ingest(req([part(0, 60, "b")], { generation: 1 }));
+      const g1 = await s.restoreFile("claude", "s1");
+      expect(g1).toMatchObject({ generation: 1, committedBytes: 60 });
+      expect(g1!.parts).toHaveLength(1);
+      expect(g1!.paths.filter((p) => p.node === "node-a")).toHaveLength(1);
+      expect(g1!.updatedAt).not.toBeNull();
+    });
+
+    test("restorePart finds the part of the named generation and offset only", async () => {
+      const s = make();
+      await s.ingest(req([part(0, 100), part(100, 50)]));
+      await s.ingest(req([part(0, 60, "b")], { generation: 1 }));
+      expect(await s.restorePart("claude", "s1", 0, 100)).toMatchObject({ startOffset: 100, endOffset: 150, plainBytes: 50 });
+      expect(await s.restorePart("claude", "s1", 1, 0)).toMatchObject({ endOffset: 60, plainSha256: part(0, 60, "b").plainSha256 });
+      expect(await s.restorePart("claude", "s1", 1, 100)).toBeNull();
+      expect(await s.restorePart("claude", "s1", 0, 50)).toBeNull();
+      expect(await s.restorePart("codex", "s1", 0, 0)).toBeNull();
+    });
+  });
+
   describe("tree view and queries", () => {
     const at = (iso: string) => Date.parse(iso);
 
