@@ -9,13 +9,17 @@ import { identityForConfigDir } from "../shared/browser-wiring.ts";
 import { launchHeaders } from "./mcp-launch.ts";
 import { stableChatId } from "./chat-id.ts";
 import { readTokenFile, resolvePoolAuth } from "./mcp-shim.ts";
-import { launchSessionLabel } from "./session-label.ts";
+import { claudeSessionTitle } from "../cli/sessions/claude.ts";
+import { codexSessionTitle } from "../cli/sessions/codex.ts";
+import { agentSessionId, launchSessionLabel, cleanLabel } from "./session-label.ts";
+import { t3ThreadTitle } from "./t3-thread-title.ts";
 
 export type BrowserTool = "claude" | "codex";
 
 export interface HeadersInput {
   env: NodeJS.ProcessEnv;
-  cwd: string;
+  /** The agent's folder for the `<Tool> in <folder>` label, or undefined to look it up (never the helper's own folder when that is a plugin folder). */
+  cwd?: string | undefined;
   /** Tool override (`--tool`). `claude` never reads CODEX_HOME and `codex` never reads CLAUDE_CONFIG_DIR. Default: Claude when CLAUDE_CONFIG_DIR is set, else Codex when CODEX_HOME is set. */
   tool?: BrowserTool | undefined;
   /** Folder override (`--config-dir`). Codex runs the helper without CODEX_HOME, so its config entry names the folder. */
@@ -73,11 +77,26 @@ export async function browserHeaders(i: HeadersInput): Promise<Record<string, st
     const pool = fromRegistry?.pool;
     if (!fromRegistry && i.env[BROWSER_TOKEN_FILE_ENV]) token = await (i.readTokenPath ?? readTrimmed)(i.env[BROWSER_TOKEN_FILE_ENV]!);
     if (!token) return {};
-    const label = await (i.label ?? launchSessionLabel)(i.env, tool, i.cwd).catch(() => "");
+    const label = await (i.label ?? launchSessionLabel)(i.env, tool, i.cwd, headerTitle(tool, configDir)).catch(() => "");
     return { Authorization: `Bearer ${token}`, ...launchHeaders({ label, pool, chatId: stableChatId(i.env) }) };
   } catch {
     return {};
   }
+}
+
+/**
+ * The chat title for the headers helper: the T3 title, else the transcript title of the session the agent names in its env
+ * (`CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID` or `CODEX_SESSION_ID`), else for Claude the id on the agent's command line. Never the T3 thread id.
+ */
+function headerTitle(tool: BrowserTool, configDir: string): (env: NodeJS.ProcessEnv) => Promise<string | undefined> {
+  return async (env) => {
+    const t3 = t3ThreadTitle(env);
+    if (t3) return t3;
+    const id = tool === "codex" ? env.CODEX_SESSION_ID : env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || (env === process.env ? agentSessionId() : undefined);
+    if (!id) return undefined;
+    const dir = resolve(expandPath(configDir));
+    return cleanLabel(tool === "codex" ? await codexSessionTitle(dir, id) : await claudeSessionTitle(dir, id)) || undefined;
+  };
 }
 
 /**

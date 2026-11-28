@@ -23,7 +23,7 @@ export async function runBrowserCommand(positionals: string[], flags: ParsedArgs
     const tool = flags.tool === "claude" || flags.tool === "codex" ? flags.tool : undefined;
     const configDir = typeof flags["config-dir"] === "string" ? flags["config-dir"] : undefined;
     // Helper form (--tool=<name>) and --reveal print real values: Claude and Codex read stdout as JSON headers. Plain output masks secrets.
-    const headers = await browserHeaders({ env: process.env, cwd: process.cwd(), tool, configDir });
+    const headers = await browserHeaders({ env: process.env, tool, configDir });
     (deps.out ?? ((l: string) => process.stdout.write(`${l}\n`)))(JSON.stringify(flags.reveal === true || tool !== undefined ? headers : maskHeaders(headers)));
     return;
   }

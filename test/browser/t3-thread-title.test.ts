@@ -73,7 +73,7 @@ test("deleted thread and missing DB fall back to AIS_SESSION_NAME, then the read
   const named = chatNameResolver({ tool: "claude", configDirs: [dir], id: ID, cwd: "/work/example", t3DbPath: dbPath }, env({ AIS_SESSION_NAME: "Launcher name" }));
   expect(await named()).toBe("Launcher name");
   const bare = chatNameResolver({ tool: "claude", configDirs: [dir], id: ID, cwd: "/work/example", t3DbPath: join(dir, "missing.sqlite") }, env());
-  expect(await bare()).toBe("Claude in example");
+  expect(await bare()).toBe("Claude in example (0a1b2c)");
 });
 
 test("no session id and no T3 env: readable label, never an id", async () => {
