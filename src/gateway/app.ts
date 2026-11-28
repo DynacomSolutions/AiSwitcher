@@ -632,11 +632,13 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const holds = new Map<string, Hold>();
   /** Quota holds (proven exhaustion, model-scoped): the time from which one request may probe the member again, by hold key. */
   const probes = new Map<string, number>();
+  /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
+  const fullPoolFlights = new Map<string, FullPoolFlight>();
   const knownBad = new KnownBadFiles();
   const holdGate = new PoolHoldGate({ ...poolHoldFromEnv(), ...deps.poolHold });
   const hold: HoldCtl = { gate: holdGate, replay: (r) => handle(r) };
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold).catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
+    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold).catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
   const browserDeps = { store: deps.store, now: deps.now, metrics: deps.metrics, ...(deps.browserPoolMembers ? { browserPoolMembers: deps.browserPoolMembers } : {}), ...(deps.browserIdentityExists ? { browserIdentityExists: deps.browserIdentityExists } : {}) };
   const chatDeps = deps.chat ? { chat: deps.chat } : {};
@@ -650,7 +652,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl): Promise<Response> {
   const started = performance.now();
   const url = new URL(req.url);
   const slash = url.pathname.indexOf("/", 1);
@@ -768,13 +770,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let releaseCodexProbe: (() => void) | undefined;
   /** The full-pool probe this request claimed. Its wait is set in `finally` unless the probe settled it first. */
   let fullPoolProbeKey: string | undefined;
+  let fullPoolFlight: FullPoolFlight | undefined;
+  /** Ends the probe's flight: a follower that waits on it selects again. Leaves a newer flight of the same key alone. */
+  const settleFullPoolFlight = (): void => {
+    const flight = fullPoolFlight;
+    fullPoolFlight = undefined;
+    if (flight === undefined) return;
+    if (fullPoolFlights.get(flight.key) === flight) fullPoolFlights.delete(flight.key);
+    flight.settle();
+  };
   const clearFullPoolProbe = (): void => {
     if (fullPoolProbeKey !== undefined) probes.delete(fullPoolProbeKey);
     fullPoolProbeKey = undefined;
+    settleFullPoolFlight();
   };
   const holdFullPoolProbe = (): void => {
     if (fullPoolProbeKey !== undefined) probes.set(fullPoolProbeKey, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS);
     fullPoolProbeKey = undefined;
+    settleFullPoolFlight();
   };
   try {
     return await run();
@@ -1311,6 +1324,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // The cached full-pool probe (any age) is one provider call per interval and pool state, like a quota-hold probe.
     // The claim key holds each member's weekly reset time, so a changed reset time ends the wait before the interval does.
     // The reading's capture time stays out of the key: Codex usage is re-read often and would give a new key each time.
+    /** The flight of a probe that another request of this replica runs now: this request may wait for it. */
+    let followed: FullPoolFlight | undefined;
     const fullCandidate = async (claim = false): Promise<string | undefined> => {
       const members = await eligibleMembers(app, deps);
       const candidate = members.find((name) => !holds.has(exKey(name)));
@@ -1322,14 +1337,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (!isAutoResetProvider(app.provider)) return undefined;
       const resets = readings.map((reading) => exhaustedWeeklyReset(reading, checkedAt, app.provider as AutoResetProvider, Infinity));
       if (resets.some((reset) => reset === undefined)) return undefined;
-      const key = `${FULL_POOL_PROBE_PREFIX}${app.provider}:${configured.map((name, i) => `${name}@${resets[i]}`).join(",")}`;
-      if ((probes.get(key) ?? 0) > checkedAt) return undefined;
+      // A reset time without its own `reset_at` is `now + seconds left` and moves about 1 s per read: the key uses whole minutes.
+      const key = `${FULL_POOL_PROBE_PREFIX}${app.provider}:${configured.map((name, i) => `${name}@${Math.floor((resets[i] as number) / 60_000)}`).join(",")}`;
+      if ((probes.get(key) ?? 0) > checkedAt) {
+        if (!claim) followed = fullPoolFlights.get(key);
+        return undefined;
+      }
       if (claim) {
+        // A client that left while this check ran claims nothing: the abort path has already cleared the claim state.
+        if (autoResetSignal.aborted) return undefined;
         // Claim at once (no await after the check). The key stays in flight for the longest probe and recovery, so a
         // request that arrives meanwhile does not probe too. A failed probe lengthens it to the interval; success clears it.
         for (const [k, until] of probes) if (k.startsWith(FULL_POOL_PROBE_PREFIX) && until <= checkedAt) probes.delete(k);
         probes.set(key, checkedAt + FULL_POOL_PROBE_IN_FLIGHT_MS);
         fullPoolProbeKey = key;
+        settleFullPoolFlight();
+        fullPoolFlight = newFullPoolFlight(key);
+        fullPoolFlights.set(key, fullPoolFlight);
       }
       return candidate;
     };
@@ -1340,6 +1364,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     };
     const canProbe = await untilStopped(autoResetSignal, async () =>
       await fullCandidate() !== undefined && await poolEnabled()).catch(() => false);
+    if (!canProbe && followed !== undefined && !autoResetSignal.aborted) {
+      // Another request of this replica renews the pool now. Codex clients do not hold a refused request, so this one waits for
+      // the renewal (at most its probe and recovery), then selects again: a restored pool has published readings with room.
+      await waitForFlight(followed, autoResetSignal);
+      if (!autoResetSignal.aborted) picked = await pickIdentity(app, deps, await exhaustedNames(), model);
+    }
     if (canProbe) {
       releaseCodexProbe = await codexProbeGate.acquire(MARGINAL_QUOTA_REFRESH_BUDGET_MS, autoResetSignal);
       if (releaseCodexProbe) {
@@ -2033,6 +2063,25 @@ const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
 const FULL_POOL_PROBE_PREFIX = "full-pool:";
 /** A claimed full-pool probe is in flight at most this long: the probe wait (5 s) plus one recovery, with a margin. */
 const FULL_POOL_PROBE_IN_FLIGHT_MS = RECOVERY_MS + 10_000;
+/** One claimed full-pool probe that runs on this replica. `settle` wakes the followers and is safe to call twice. */
+interface FullPoolFlight {
+  key: string;
+  done: Promise<void>;
+  settle(): void;
+}
+function newFullPoolFlight(key: string): FullPoolFlight {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  return { key, done: promise, settle: resolve };
+}
+/** Waits until the flight settles, the client leaves or the longest probe and recovery has passed. Never rejects. */
+async function waitForFlight(flight: FullPoolFlight, signal: AbortSignal): Promise<void> {
+  const stop = new AbortController();
+  try {
+    await Promise.race([flight.done, defaultSleep(FULL_POOL_PROBE_IN_FLIGHT_MS, AbortSignal.any([signal, stop.signal]))]);
+  } finally {
+    stop.abort();
+  }
+}
 /** Longest a request waits in total for short member holds to end before the client gets the 429. */
 /** The full-pool hold of one replica, and the way it sends a buffered request through the proxy again. */
 interface HoldCtl {
