@@ -39,7 +39,7 @@ test("claude: auto title, then /rename title wins", async () => {
 
 test("claude: first prompt when no title; readable fallback while there is no transcript", async () => {
   const get = chatNameResolver({ tool: "claude", configDirs: [dir], id: ID, cwd: "/work/example", now: () => 0, ttlMs: 0 });
-  expect(await get()).toBe("Claude in example");
+  expect(await get()).toBe("Claude in example (0a1b2c)");
   await claudeFile(userRow);
   expect(await get()).toBe("please look at example.com login");
 });
@@ -48,7 +48,7 @@ test("codex: thread name from the index, else first prompt, else readable fallba
   const day = join(dir, "sessions", "2026", "11", "08");
   await mkdir(day, { recursive: true });
   const get = chatNameResolver({ tool: "codex", configDirs: [dir], id: ID, cwd: "/work/example", now: () => 0, ttlMs: 0 });
-  expect(await get()).toBe("Codex in example");
+  expect(await get()).toBe("Codex in example (0a1b2c)");
   await writeFile(join(day, `rollout-2026-11-08T10-00-00-${ID}.jsonl`), jl(
     { type: "session_meta", payload: { id: ID, cwd: "/work/example", timestamp: "2026-11-08T10:00:00Z" } },
     { type: "event_msg", payload: { type: "user_message", message: "fix the example.com checkout" } },

@@ -211,8 +211,8 @@ test("pool mode resolves the active member per call, stable session id, clear mi
   await go();
   expect(seen.map((s) => s.auth)).toEqual(["Bearer tok-a", "Bearer tok-b"]);
   expect(seen.map((s) => s.body.session)).toEqual([
-    { id: "sess-123456", identity: "a", label: `Claude in ${basename(process.cwd())}` },
-    { id: "sess-123456", identity: "b", label: `Claude in ${basename(process.cwd())}` },
+    { id: "sess-123456", identity: "a", label: `Claude in ${basename(process.cwd())} (sess-123456)` },
+    { id: "sess-123456", identity: "b", label: `Claude in ${basename(process.cwd())} (sess-123456)` },
   ]);
   write("c");
   const r = await go();
@@ -243,9 +243,9 @@ test("session label is readable and never the session id", async () => {
   const { contextFromEnv } = await import("../../src/browser/mcp-shim.ts");
   const dirName = basename(process.cwd());
   const uuid = "3f2a9c1e-1111-4222-8333-444455556666";
-  expect(contextFromEnv({ CLAUDE_SESSION_ID: uuid }, { identity: "work" }).session.label).toBe(`Claude in ${dirName}`);
-  expect(contextFromEnv({ CLAUDE_SESSION_ID: "live-proof" }, { identity: "work" }).session.label).toBe(`Claude in ${dirName}`);
-  expect(contextFromEnv({ CODEX_SESSION_ID: "live-proof" }, { identity: "work" }).session.label).toBe(`Codex in ${dirName}`);
+  expect(contextFromEnv({ CLAUDE_SESSION_ID: uuid }, { identity: "work" }).session.label).toBe(`Claude in ${dirName} (3f2a9c)`);
+  expect(contextFromEnv({ CLAUDE_SESSION_ID: "live-proof" }, { identity: "work" }).session.label).toBe(`Claude in ${dirName} (live-proof)`);
+  expect(contextFromEnv({ CODEX_SESSION_ID: "live-proof" }, { identity: "work" }).session.label).toBe(`Codex in ${dirName} (live-proof)`);
   expect(contextFromEnv({ CLAUDE_SESSION_ID: uuid, AIS_SESSION_NAME: "My chat" }, { identity: "work" }).session.label).toBe("My chat");
 });
 
