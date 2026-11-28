@@ -2156,6 +2156,85 @@ describe("automatic Codex pool reset proxy", () => {
     expect(seen).toHaveLength(1);
   });
 
+  describe("backoff after a failed cached full-pool recovery", () => {
+    const setup = async (recover: NonNullable<GatewayDeps["autoReset"]>["recover"]) => {
+      const request = await start(recover);
+      usage.a = aged(fullWeek(), 600_000);
+      usage.b = aged(fullWeek(), 600_000);
+      handler = () => refusal();
+      return request;
+    };
+
+    test("a second request inside the interval makes no provider call and no recovery", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      const probe = await request();
+      expect(probe.status).toBe(429);
+      await probe.arrayBuffer();
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(1);
+      for (let i = 0; i < 4; i++) {
+        const next = await request();
+        expect(next.status).toBe(429);
+        expect(next.headers.get("x-ais-gateway-upstream")).toBeNull();
+        await next.arrayBuffer();
+      }
+      expect(seen).toHaveLength(1);
+      expect(recoveries).toBe(1);
+    });
+
+    test("one probe is allowed again after the interval", async () => {
+      let recoveries = 0;
+      let clock = NOW.getTime();
+      deps.now = () => new Date(clock);
+      const request = await setup(async () => { recoveries++; return undefined; });
+      await (await request()).arrayBuffer();
+      clock += 4 * 60_000;
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      clock += 61_000;
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(2);
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(2);
+    });
+
+    test("a newer reading allows one probe again before the interval ends", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return undefined; });
+      await (await request()).arrayBuffer();
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(1);
+      usage.a = aged(fullWeek(), 300_000);
+      usage.b = aged(fullWeek(), 300_000);
+      await (await request()).arrayBuffer();
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(2);
+    });
+  });
+
+  test("a pool that is off does not probe while another pool of the provider is on", async () => {
+    let recoveries = 0;
+    const token = await addCodex();
+    deps.autoReset = {
+      enabled: async () => true,
+      enabledFor: async (members) => members.includes("elsewhere"),
+      recover: async () => { recoveries++; return "b"; },
+    };
+    const gateway = createGatewayApp(deps);
+    usage.a = aged(fullWeek(), 600_000);
+    usage.b = aged(fullWeek(), 600_000);
+    handler = () => refusal();
+    const response = await gateway.request("http://gw.test/auto/v1/responses", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
+    await response.arrayBuffer();
+    expect(seen).toHaveLength(0);
+    expect(recoveries).toBe(0);
+  });
+
   test("failed recovery returns the first 429 bytes and headers", async () => {
     const request = await start(async (input) => {
       const { members, reservePercent, model, deadlineAt } = input;

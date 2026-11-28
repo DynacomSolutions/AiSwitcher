@@ -54,6 +54,8 @@ interface RecoverInput {
 
 export interface AutoResetRecovery {
   enabled(): Promise<boolean>;
+  /** True when a pool with auto-reset on holds at least one of these members. */
+  enabledFor?(members: string[]): Promise<boolean>;
   recover(input: RecoverInput): Promise<string | undefined>;
 }
 
@@ -450,6 +452,8 @@ export function createAutoResetRecovery({
 
   return {
     enabled: () => bounded(enabledPools(), 1_500, `${PROVIDER_LABEL[provider]} auto-reset rules`).then((rules) => rules.length > 0),
+    enabledFor: (members) => bounded(enabledPools(), 1_500, `${PROVIDER_LABEL[provider]} auto-reset rules`)
+      .then((rules) => rules.some((pool) => pool.members.some((name) => members.includes(name)))),
     recover(input) {
       const started = performance.now();
       const deadline = Math.min(input.deadlineAt ?? Infinity, started + RECOVERY_MS);
