@@ -480,23 +480,24 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
 - **Limits and resets (row 24.424).** Route is the owner's choice against Google's terms (29 Nov). All of it is real data from Google,
   never an estimate (`model-pricing.ts` has no Gemini entry on purpose: the Ultra plan is flat and Google publishes no per-token
   price for this route, so a token cost would be invented).
-  - *Windows shown (owner rule, 29 Nov).* The Gemini web app shows two limits, so the reading holds at most two windows: the 5-hour
-    limit (`gemini-5h`, scope Gemini) and a monthly limit when Google gives one. Weekly, third-party (`3p-*`), Argon and per-model
-    windows are NOT windows any more (the per-model `fetchAvailableModels` quota is no longer read for the reading). Facts behind it,
-    all from public source (row 24.444): the Gemini web app usage view (`gemini.google.com/usage`) is a cookie-authenticated GraphQL
-    `UsagePageQuery`; its `getUsageInfo.pools` carry `GXU_FIVE_HOURLY` and `GXU_WEEKLY` only (CodexBar `gemini-web.ts` lines 86 to
-    87 and `docs/gemini.md`; the same two pool types in three more public clients). No public source, and no call AIS can make with
-    an OAuth grant, names a monthly pool or bucket. The reader still maps a bucket whose window name says monthly (`monthly`, `30d`,
-    `month`) as the second window, so a monthly figure shows the day Google sends one. Until then the reading carries the note
-    `Google gave no monthly limit (its answer names: 5-hour, weekly); only the 5-hour limit is shown`. A monthly figure is never
-    invented. With no Gemini 5-hour figure the reading is an `unavailable` row with the reasons, not a per-model fallback.
+  - *Windows shown (owner fact, 29 Nov 2026).* A one-time read of the real Gemini web usage page for the PsychoZone Ultra account
+    shows exactly two limits: "Current usage" (the 5-hour pool, resets in hours) and "Weekly limit" (resets on 6 Dec). There is NO monthly
+    limit. So the reading holds at most two windows: the 5-hour window (`gemini-5h`, label `five-hour`) and the weekly window
+    (`gemini-weekly`, label `seven-day`), both scope Gemini (`SHOWN_WINDOWS` in `gemini-quota.ts`). The console shows them as "Current usage
+    (5 hours)" and "Weekly limit" (`windowDisplay` in `gateway-limits-reader.ts`). Monthly, third-party (`3p-*`), Argon and per-model windows
+    are NOT windows (the per-model `fetchAvailableModels` quota is not read for the reading). Facts behind it (row 24.444): the web
+    usage view (`gemini.google.com/usage`) is a cookie-authenticated GraphQL `UsagePageQuery`; its `getUsageInfo.pools` carry
+    `GXU_FIVE_HOURLY` and `GXU_WEEKLY` only (CodexBar `gemini-web.ts` lines 86 to 87 and `docs/gemini.md`). No call AIS can make with an
+    OAuth grant is needed for more. When Google sends no weekly figure the reading carries the note `Google gave no weekly limit (its
+    answer names: 5-hour); only the 5-hour limit is shown`. A weekly figure is never invented. With no Gemini 5-hour figure the reading is
+    an `unavailable` row with the reasons (and the verification step when Google asked for it), not a per-model fallback.
   - *CLI call first.* `fetchGeminiUsage` first posts `retrieveUserQuota {"project"}` to the production host with the Gemini CLI headers
     (`User-Agent: GeminiCLI/<version>/<model> (<platform>; <arch>; <surface>)`, bearer, JSON; `AIS_GATEWAY_GEMINI_CLI_USER_AGENT`
     replaces the default). It is the call behind `/stats` in `@google/gemini-cli` v0.67.0 (`core/src/config/config.ts` `refreshUserQuota`,
     `core/src/code_assist/server.ts` `retrieveUserQuota`). Its answer is `buckets[]` of `{modelId, tokenType, remainingFraction,
     remainingAmount, resetTime}` (`core/src/code_assist/types.ts` `BucketInfo`): per model, with NO 5-hour or monthly window name. So
     it gives a window only when a bucket's own words name one (`parseCliQuota`), and the summary is read unless the CLI answer
-    already names the 5-hour window. CodexBar notes that Google stopped Gemini CLI OAuth for consumer Ultra accounts on 2026-06-18
+    already names both the 5-hour and the weekly window. CodexBar notes that Google stopped Gemini CLI OAuth for consumer Ultra accounts on 2026-06-18
     (`retrieveUserQuota` then answers 403 `SUBSCRIPTION_REQUIRED`); the summary stays the real source of the 5-hour figure.
     `retrieveUserQuotaSummary` is NOT in gemini-cli; it is an Antigravity method (cortexkit antigravity-auth, cq, sub2api).
   - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
@@ -510,7 +511,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     object that could be a figure under another name. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
     `utilisationOf`, the pick or a hold) and appears only as a `note` line, `<scope> <window>: unknown, resets at <ICT> (<UK>)`. The
     per-model `quotaInfo` follows the same rule. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
-    never a substring; a display name (`Fable`) still matches by containment. Only the Gemini 5-hour and monthly buckets become windows (see "Windows shown"). A summary that is not read (HTTP error,
+    never a substring; a display name (`Fable`) still matches by containment. Only the Gemini 5-hour and weekly buckets become windows (see "Windows shown"). A summary that is not read (HTTP error,
     unknown shape, no usable bucket) makes the reading `unavailable` with the reasons (the usage source keeps the last good figure as stale); an answer with no usable bucket logs one `gemini-quota-summary-shape` line for each gateway usage fetcher with key
     paths only (never values; a key that is not a plain identifier shows as `<key>`). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
     source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
@@ -531,12 +532,30 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts after
     a good read, and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
     (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
+    `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
+    `fetchAvailableModels` still worked) means Google wants the account owner to verify the account. One rule detects it everywhere
+    (`googleErrorDetail` and `geminiValidationRequired`): an `ErrorInfo` detail with the reason `VALIDATION_REQUIRED`. The words of the
+    message alone never count. The note then adds "Google wants the account
+    verified: open <url> while signed in as this account, then the 5h and weekly buckets show". The link comes from, in order, a metadata key
+    of an `error.details[]` entry (`validation_url`; also `verify_url`, `verification_url` and `appeal_url`, in any case, with `_`, `-` or
+    no separator, so `appealUrl` counts), a `links[].url` of a Help detail, or the first link in the message (cortexkit antigravity-auth and
+    OmniRoute read the same places). Only `https` links on `accounts.google.com` or `support.google.com` pass
+    (`googleVerificationUrl`: no credentials, no port, at most 2048 characters; every query key, and every `key=value` fragment part, that names a secret is dropped before the link is stored or shown: `access_token`, `id_token`, `refresh_token`, `token`, `key`, `password`, `code`, `secret` and any `*_token`, `*_key`, `*_secret`). Every other host fails, `www.google.com/url` (an open
+    redirector) and `sites.google.com` (user content) included, and is never shown. With no link the note says to open the
+    Antigravity or Gemini app as this account once. The link can carry account ids. It appears in the note, in the `error` of an
+    `unavailable` reading and in the stored failure text that the Limits page shows (`lastFailure`; `redactKeepingVerificationLinks` in `usage-source.ts` keeps a verified link whole, while other text goes through `redactText`). It never reaches a log line.
+    The `gemini-quota-summary-refused` line has `validationRequired` and `validationUrlHost` (host only). The `usage-read` line and the
+    request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
+    the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
+    link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
+    `upstream_validation_required`; the member is not held, blocked or retried (reporting only). The console Auth page shows the stored grant state
+    only, so the Limits page note is where the owner sees this.
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` (the only scope shown now). `Third-party`
     (3p-*) and `Argon` windows are no longer read; the scope code stays for model matching. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Limits page has a "google" tab with the same rows. Rows show the windows (`session (5h, Gemini)`, `month (Gemini)` when Google sends one),
+    The console Limits page has a "google" tab with the same rows. Rows show the windows (`Current usage (5 hours)` and `Weekly limit`),
     the credit balance and the holds. A failed read, a blocked login or a dead login is an honest error row.
   - *Credits (the reset analogue).* Purchased GOOGLE_ONE_AI credits are drawn by Google only when the request envelope carries
     `enabledCreditTypes: ["GOOGLE_ONE_AI"]`. That is an owner setting, OFF by default: on a host the file is
@@ -564,7 +583,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
     only". Sharing holds across replicas is not built.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
-    `model_capacity:backoff`, `upstream_suspended`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
+    `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).

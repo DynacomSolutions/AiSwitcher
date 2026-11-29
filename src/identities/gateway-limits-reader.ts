@@ -62,13 +62,12 @@ function windowDisplay(provider: string, label: string, model?: string): { label
     return { label, category: categorizeByLabel(label) };
   }
   if (provider === "gemini") {
-    // Each window limits one family of models: the scope (Gemini, Third-party, Argon) rides in `model`. A per-model quota keeps its own label.
-    if (label === "monthly") return { label: `month (${model ?? "all"})`, category: "month", ...(model ? { model } : {}) };
-    const span = label === "five-hour" ? "session (5h" : label === "seven-day" ? "week (" : undefined;
-    if (span !== undefined) {
-      const text = label === "five-hour" ? `${span}${model ? `, ${model}` : ""})` : `${span}${model ?? "all"})`;
-      return { label: text, category: label === "five-hour" ? "session" : "week", ...(model ? { model } : {}) };
-    }
+    // The Gemini web usage page shows two limits, "Current usage" (5 hours) and "Weekly limit"; the console uses its words. The scope
+    // (Gemini) rides in `model` for model matching. Any other label keeps its own text.
+    // An older reading may still carry another scope (Third-party, Argon): that scope stays in the label so two rows never look alike.
+    const scope = model && model !== "Gemini" ? ` (${model})` : "";
+    if (label === "five-hour") return { label: `Current usage (5 hours)${scope}`, category: "session", ...(model ? { model } : {}) };
+    if (label === "seven-day") return { label: `Weekly limit${scope}`, category: "week", ...(model ? { model } : {}) };
     return { label: model ? `${label} (${model})` : label, category: categorizeByLabel(label), ...(model ? { model } : {}) };
   }
   const approx = /^~(\d+)([dh])$/.exec(label);

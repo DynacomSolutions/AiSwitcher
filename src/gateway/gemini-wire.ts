@@ -351,6 +351,94 @@ export interface GoogleErrorDetail {
   status?: string;
   reason?: string;
   message?: string;
+  /** True when Google asks the account owner to verify the account (`ErrorInfo.reason` `VALIDATION_REQUIRED`). */
+  validationRequired?: true;
+  /** The verification link of that answer. Only `accounts.google.com` and `support.google.com` pass. It can carry account ids: show it in a note, never log it. */
+  validationUrl?: string;
+}
+
+const MAX_VALIDATION_URL_CHARS = 2048;
+
+/** The only hosts a verification link may name. A wider rule (every `*.google.com`) would pass open redirectors such as `www.google.com/url` and user-content hosts. */
+const VERIFICATION_HOSTS: ReadonlySet<string> = new Set(["accounts.google.com", "support.google.com"]);
+
+/** A query or fragment key that names a secret (`access_token`, `id_token`, `refresh_token`, `token`, `key`, `password`, `code`, `secret`, or any `*_token`, `*_key`, `*_secret`). Case and `-` do not matter, and `accessToken` counts as `access_token`. */
+const SECRET_PARAM_KEY = /^(?:token|key|password|passwd|code|secret)$|_(?:token|key|secret|password)$/;
+const isSecretParam = (name: string): boolean => SECRET_PARAM_KEY.test(name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase());
+
+/** Removes every query key (and every `key=value` fragment part) that names a secret, so a kept link never stores or shows one. */
+function dropSecretParams(url: URL): void {
+  for (const name of [...new Set([...url.searchParams.keys()])]) if (isSecretParam(name)) url.searchParams.delete(name);
+  if (url.search === "?") url.search = "";
+  if (url.hash.includes("=")) {
+    const kept = url.hash.slice(1).split("&").filter((part) => !isSecretParam(decodeURIComponent(part.split("=")[0] ?? "").trim()));
+    url.hash = kept.join("&");
+  }
+}
+
+/**
+ * The link as an absolute URL when it is a plain `https` link on `accounts.google.com` or `support.google.com`, else undefined. No
+ * credentials in the link, no port, no control characters or spaces. Any other host is never shown, because the text comes from an
+ * upstream answer.
+ */
+export function googleVerificationUrl(candidate: unknown): string | undefined {
+  if (typeof candidate !== "string") return undefined;
+  const text = candidate.replace(/\\\//g, "/").trim();
+  if (text.length === 0 || text.length > MAX_VALIDATION_URL_CHARS || /[\s\u0000-\u001f\u007f"'<>\\]/.test(text)) return undefined;
+  try {
+    const url = new URL(text);
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") return undefined;
+    if (!VERIFICATION_HOSTS.has(host)) return undefined;
+    dropSecretParams(url);
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The host of a verification link (never the path or query, which can carry account ids). */
+export function validationUrlHost(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Metadata keys that can hold the link (`validation_url` as the open-source Antigravity clients read it; the others are variants). Case and `_` or `-` do not matter, so `appealUrl` and `appeal_url` both match. */
+const VALIDATION_URL_KEY = /^(?:validation|verify|verification|appeal)[_-]?url$/i;
+
+/** The one rule for a `VALIDATION_REQUIRED` answer: an `ErrorInfo` detail with this reason. Text in the message is never read. */
+const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALIDATION_REQUIRED";
+
+/**
+ * The verification link of a `VALIDATION_REQUIRED` answer. In order: a metadata key of an `error.details[]` entry
+ * (`validation_url`, as cortexkit antigravity-auth and OmniRoute read it), the `links[].url` of a Help detail, then the first Google
+ * link inside the message text. Undefined when none passes `googleVerificationUrl`.
+ */
+function findValidationUrl(err: Json): string | undefined {
+  const details = (Array.isArray(err.details) ? err.details : []).filter(isObj);
+  for (const d of details) {
+    const meta = isObj(d.metadata) ? d.metadata : undefined;
+    for (const [key, value] of Object.entries(meta ?? {})) {
+      const url = VALIDATION_URL_KEY.test(key) ? googleVerificationUrl(value) : undefined;
+      if (url) return url;
+    }
+  }
+  for (const d of details) {
+    for (const link of Array.isArray(d.links) ? d.links : []) {
+      const url = isObj(link) ? googleVerificationUrl(link.url) : undefined;
+      if (url) return url;
+    }
+  }
+  const text = typeof err.message === "string" ? err.message : "";
+  for (const match of text.matchAll(/https:\/\/[^\s"'<>)\]]{1,2048}/gi)) {
+    const url = googleVerificationUrl(match[0].replace(/[.,;:!?]+$/, ""));
+    if (url) return url;
+  }
+  return undefined;
 }
 
 /**
@@ -363,9 +451,12 @@ export function cleanGoogleMessage(text: string, projectId?: string): string {
   return scrubGoogleText(text, projectId).slice(0, 200);
 }
 
-/** `cleanGoogleMessage` without the length cut: tokens, addresses, project references and long ids removed, on one line. */
+/**
+ * `cleanGoogleMessage` without the length cut: tokens, addresses, project references and long ids removed, on one line. A link in a
+ * message can carry an account id or a project id: it never stays (a verification link has its own field).
+ */
 function scrubGoogleText(text: string, projectId?: string): string {
-  let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ");
+  let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
   return out
@@ -397,7 +488,9 @@ export function googleErrorDetail(text: string, projectId?: string): GoogleError
     const reason = info ? word(info.reason) : undefined;
     const message = typeof err.message === "string" ? cleanGoogleMessage(err.message, projectId) : "";
     if (!status && !reason && !message) return undefined;
-    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}) };
+    const validationRequired = (Array.isArray(err.details) ? err.details : []).some(isValidationInfo);
+    const validationUrl = validationRequired ? findValidationUrl(err) : undefined;
+    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}), ...(validationRequired ? { validationRequired: true as const } : {}), ...(validationUrl ? { validationUrl } : {}) };
   } catch {
     return undefined;
   }
@@ -406,6 +499,20 @@ export function googleErrorDetail(text: string, projectId?: string): GoogleError
 /** True when a refused call says the token lacks a scope: only a new sign-in helps. */
 export function missingScope(d: GoogleErrorDetail | undefined): boolean {
   return d !== undefined && (d.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || /insufficient (?:authentication )?scopes?/i.test(d.message ?? ""));
+}
+
+/** True when a Google error body is `VALIDATION_REQUIRED`: the account owner has to verify the account. Not a quota or a ban answer. */
+export function geminiValidationRequired(bytes: Uint8Array): boolean {
+  return errorInfos(bytes).some(isValidationInfo);
+}
+
+/**
+ * The owner's next step for a `VALIDATION_REQUIRED` answer. With a Google link it names the link; without one it names the apps that
+ * can do the check. The link can carry account ids, so only a note for the owner may hold it, never a log line.
+ */
+export function validationRequiredText(url: string | undefined): string {
+  const step = url ? `open ${url} while signed in as this account` : "open the Antigravity or Gemini app as this account once to verify it";
+  return `Google wants the account verified: ${step}, then the 5h and weekly buckets show`;
 }
 
 /** True for the long quota refusal (ErrorInfo reason `QUOTA_EXHAUSTED`). A short `RetryInfo` rate limit is not one. */
