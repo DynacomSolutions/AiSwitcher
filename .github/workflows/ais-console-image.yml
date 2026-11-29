@@ -293,14 +293,23 @@ jobs:
 
           # Never move the release channel back: the revision of the current image must be an ancestor
           # of this commit. Only an explicit manual promote may skip this (a rollback or a first publish).
+          # Check every tag before any push or move: an immutable tag (sha, vX.Y.Z) that points to another
+          # digest must fail the run before the release channel moves.
           for tag in $TAGS; do
+            if [ "$tag" != "release" ]; then
+              existing="$(remote_digest "docker://$IMAGE:$tag")"
+              if [ "$existing" != "absent" ] && [ "$existing" != "$effective" ]; then
+                echo "::error::The immutable tag $tag points to $existing, expected $effective. It is not overwritten. Nothing was pushed."
+                exit 1
+              fi
+            fi
             if [ "$tag" = "release" ] && [ "$MANUAL_PROMOTE" != "true" ]; then
               current="$(remote_digest "docker://$IMAGE:release")"
               if [ "$current" != "absent" ] && [ "$current" != "$effective" ]; then
                 revision="$(skopeo inspect --authfile "$auth" --config "docker://$IMAGE:release" \
                   | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
                 if ! [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || ! git merge-base --is-ancestor "$revision" "$GITHUB_SHA"; then
-                  echo "::error::The release channel is at revision \"$revision\", which is not an ancestor of $GITHUB_SHA. The channel does not move backwards. Run the workflow by hand with promote to force it."
+                  echo "::error::The release channel is at revision \"$revision\", which is not an ancestor of $GITHUB_SHA. The release channel is newer and does not move backwards. Do not run with promote: it would move the channel back. Push the version tag by hand instead: skopeo copy --preserve-digests docker://$IMAGE:<sha-tag> docker://$IMAGE:<vX.Y.Z>"
                   exit 1
                 fi
               fi

@@ -141,6 +141,10 @@ Tag safety rules in the publish job:
   current `release` image. That commit must be an ancestor of the commit that moves it.
   Otherwise the job fails. Only a manual run with `promote` skips this check (a rollback
   or a first publish).
+- Editing a prerelease into a stable release sends `released`, not `published`. The
+  channel then does not move until you run the workflow by hand with `promote`.
+- The job checks every existing immutable tag against the image before it pushes or moves
+  anything. A mismatch fails the run with no change.
 - An existing sha tag or version tag is never overwritten. If the sha tag exists with
   another digest than this run built (a repeat run builds a different image), the job
   keeps that digest, copies it to `release` and the version tag, and pushes no new digest.
