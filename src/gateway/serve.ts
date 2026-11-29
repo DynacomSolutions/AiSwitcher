@@ -61,7 +61,7 @@ import type { ChatStore } from "./chat/types.ts";
 import { createModelsCheckCache, runModelsCheck } from "./models-check.ts";
 import { listAppModels } from "./models-union.ts";
 import { CachedGatewayStore } from "./cache-store.ts";
-import { CredentialCache, GatewayCredentialError, loadRegistryFor, loginCommand, type RefreshFn } from "./credentials.ts";
+import { CredentialCache, GatewayCredentialError, geminiPoolMemberNames, loadRegistryFor, loginCommand, type RefreshFn } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, providerError } from "./errors.ts";
 import { errorTag, LedgerBuffer } from "./ledger-buffer.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
@@ -438,6 +438,7 @@ export async function onlyManaged(provider: string, names: string[], isManaged: 
 }
 
 async function defaultPoolMembers(provider: GatewayProvider): Promise<string[]> {
+  if (provider === "gemini") return geminiPoolMemberNames();
   return appPoolMemberNames(await loadRegistryFor(provider));
 }
 

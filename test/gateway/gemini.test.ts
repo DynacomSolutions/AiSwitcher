@@ -20,10 +20,10 @@ import {
   wrapCountTokens,
   wrapGenerate,
 } from "../../src/gateway/gemini-wire.ts";
-import { CredentialCache, GatewayCredentialError, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
+import { CredentialCache, GatewayCredentialError, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
 import { memberDir } from "../../src/identities/gateway-members.ts";
 import { GeminiLoginError, type GeminiClient } from "../../src/identities/gemini-oauth.ts";
-import { geminiFingerprint, geminiGrantPath, readGeminiGrant, readGeminiRevoked, writeGeminiGrant, type GeminiGrant } from "../../src/identities/gemini-grant.ts";
+import { geminiFingerprint, geminiGrantPath, readGeminiBlocked, readGeminiGrant, readGeminiRevoked, writeGeminiGrant, type GeminiGrant } from "../../src/identities/gemini-grant.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { runModelsCheck } from "../../src/gateway/models-check.ts";
@@ -646,6 +646,61 @@ describe("Gemini grant: the login store of the console sign-in is the one source
     expect(res.status).toBeGreaterThanOrEqual(400);
     expect(await res.text()).toContain("console Auth page");
     expect(r.calls.filter((c) => c.url.includes(":streamGenerateContent"))).toHaveLength(0);
+  });
+
+  const TOS = JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "raw", details: [{ reason: "TOS_VIOLATION" }] } });
+
+  test("Google blocks the account on a refresh: login-blocked, a marker, and no later token request or upstream call for it", async () => {
+    await writeGeminiGrant("work", grant({ expiresAt: Date.now() - 1000 }), root);
+    tokenAnswer = () => json(403, { error: "access_denied", error_description: "TOS_VIOLATION" });
+    const err = await cache.get("gemini", "work").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GatewayCredentialError);
+    expect((err as GatewayCredentialError).code).toBe("login-blocked");
+    expect((err as GatewayCredentialError).loggedOut).toBe(true);
+    expect((err as GatewayCredentialError).clientMessage).toContain("blocked by Google");
+    expect((err as GatewayCredentialError).clientMessage).toContain("console Auth page");
+    expect(await readGeminiBlocked("work", root)).toMatchObject({ code: "tos_violation" });
+    expect(await cache.loggedOut("gemini", "work")).toBe(true);
+    await expect(cache.get("gemini", "work")).rejects.toMatchObject({ code: "login-blocked" });
+    await expect(cache.refreshAfter401("gemini", "work", "access-old-SYNTHETIC_FIXTURE")).rejects.toMatchObject({ code: "login-blocked" });
+    expect(tokenCalls).toBe(1);
+  });
+
+  test("a suspension answer to a model call marks the member: the pool skips it at once and sends nothing more to it", async () => {
+    await writeGeminiGrant("a", grant(), root);
+    await writeGeminiGrant("b", grant({ accessToken: "access-b-SYNTHETIC_FIXTURE", refreshToken: "refresh-b-SYNTHETIC_FIXTURE" }), root);
+    const auth: string[] = [];
+    const r = await rig(
+      (c) => {
+        auth.push(c.headers.get("authorization") ?? "");
+        return c.headers.get("authorization") === "Bearer access-old-SYNTHETIC_FIXTURE" ? new Response(TOS, { status: 403, headers: { "content-type": "application/json" } }) : new Response('{"response":{"candidates":[]}}', { headers: { "content-type": "application/json" } });
+      },
+      { members: ["a", "b"], creds: cache as unknown as GatewayDeps["creds"] },
+    );
+    const first = await r.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(first.headers.get("x-ais-gateway-error")).toBe("upstream_suspended");
+    expect(r.calls).toHaveLength(1);
+    expect(await readGeminiBlocked("a", root)).toMatchObject({ code: "tos_violation", httpStatus: 403 });
+    expect(await cache.loggedOut("gemini", "a")).toBe(true);
+    expect(await cache.loggedOut("gemini", "b")).toBe(false);
+    for (let i = 0; i < 4; i++) await r.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(auth.filter((a) => a === "Bearer access-old-SYNTHETIC_FIXTURE")).toHaveLength(1);
+    expect(auth.filter((a) => a === "Bearer access-b-SYNTHETIC_FIXTURE").length).toBeGreaterThanOrEqual(1);
+    // A later sign-in (a grant minted after the marker) ends the block.
+    await writeGeminiGrant("a", grant({ mintedAt: Date.now() + 10_000 }), root);
+    expect(await cache.loggedOut("gemini", "a")).toBe(false);
+  });
+
+  test("the pool lists the members that signed in, not retired in a registry and not blocked", async () => {
+    for (const n of ["a", "b", "c"]) await writeGeminiGrant(n, grant(), root);
+    const reg = join(root, "tool-registry.json");
+    await Bun.write(reg, JSON.stringify({ version: 1, identities: [{ name: "b", label: "b", configDir: "/x/b", retired: true }, { name: "a", label: "a", configDir: "/x/a" }, { name: "c", label: "c", configDir: "/x/c" }] }));
+    expect(await geminiPoolMemberNames(root, [reg])).toEqual(["a", "c"]);
+    await Bun.write(join(root, "gemini", "c", "login-blocked.json"), JSON.stringify({ at: new Date().toISOString(), code: "tos_violation", suspended: true }));
+    expect(await geminiPoolMemberNames(root, [reg])).toEqual(["a"]);
+    const file = await loadRegistryFor("gemini", root, [reg]);
+    expect(file.identities.find((i) => i.name === "b")?.retired).toBe(true);
+    await expect(make(NO_NETWORK).get("gemini", "c")).rejects.toMatchObject({ code: "login-blocked" });
   });
 
   test("a missing or incomplete grant is a logged-out member", async () => {

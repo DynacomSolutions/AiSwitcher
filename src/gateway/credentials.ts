@@ -13,8 +13,23 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { readOpencodeAuth, readOpencodeV2Credentials } from "../cli/limits/opencode-limits.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
-import { GEMINI_GRANT_FILE, GEMINI_PROVIDER, GEMINI_REVOKED_FILE, ensureFreshGeminiGrant, listGeminiIdentities, readGeminiGrant, readGeminiRevoked, type EnsureOptions, type GeminiGrant } from "../identities/gemini-grant.ts";
-import { GeminiLoginError } from "../identities/gemini-oauth.ts";
+import { isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
+import {
+  GEMINI_BLOCKED_FILE,
+  GEMINI_GRANT_FILE,
+  GEMINI_PROVIDER,
+  GEMINI_REVOKED_FILE,
+  ensureFreshGeminiGrant,
+  listGeminiBlockedIdentities,
+  listGeminiIdentities,
+  readGeminiBlocked,
+  readGeminiGrant,
+  readGeminiRevoked,
+  writeGeminiBlocked,
+  type EnsureOptions,
+  type GeminiGrant,
+} from "../identities/gemini-grant.ts";
+import { GeminiLoginError, isGoogleBlock } from "../identities/gemini-oauth.ts";
 import {
   ALI_CONFIG,
   CLAUDE_CONFIG,
@@ -50,6 +65,8 @@ export interface CredentialCacheDeps {
   refresh?: RefreshFn;
   /** Gemini refreshes through ensureFreshGeminiGrant (its own lock). Tests pass a fake token endpoint and client here. */
   gemini?: Pick<EnsureOptions, "client" | "fetchImpl" | "renewBeforeMs">;
+  /** Test hook: registry files that decide whether a Gemini name is retired (default: the registry of every tool). */
+  geminiRegistryPaths?: readonly string[];
   /** Counts a request-time Gemini refresh (outcome: refreshed, shared, dead, failed). */
   onRefresh?: (provider: GatewayProvider, outcome: string) => void;
 }
@@ -104,19 +121,20 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
 
 /** Generic credential failure; `code` is a stable reason, the message never carries paths or token values. */
 export class GatewayCredentialError extends Error {
-  constructor(readonly code: "refresh-failed" | "refresh-lock-timeout" | "token-unchanged" | "no-credential" | "unknown-identity" | "retired" | "login-dead" | "unmanaged-login", readonly provider: GatewayProvider, readonly identity: string, cause?: unknown) {
+  constructor(readonly code: "refresh-failed" | "login-blocked" | "refresh-lock-timeout" | "token-unchanged" | "no-credential" | "unknown-identity" | "retired" | "login-dead" | "unmanaged-login", readonly provider: GatewayProvider, readonly identity: string, cause?: unknown) {
     super(`gateway: ${provider} identity "${identity}" credential unavailable (${code})`, cause === undefined ? undefined : { cause });
     this.name = "GatewayCredentialError";
   }
 
   /** True when only a person can fix it: the login is gone or revoked. */
   get loggedOut(): boolean {
-    return this.code === "login-dead";
+    return this.code === "login-dead" || this.code === "login-blocked";
   }
 
   /** Text for the client: plain about a dead login, a bare reason code otherwise. */
   get clientMessage(): string {
     if (this.code === "unmanaged-login") return `${this.provider} identity "${this.identity}" is not managed by the gateway, so the gateway does not use or renew its login. Route the identity through the gateway first (ais identities route-all-via-gateway), or use another identity`;
+    if (this.code === "login-blocked") return `${this.provider} identity "${this.identity}" is blocked by Google (account suspended or terms of service refusal). The gateway makes no further call for it. Check the Google account, then sign in again on the console Auth page`;
     if (this.loggedOut) return `${this.provider} identity "${this.identity}" is logged out (its saved login cannot be refreshed). Log back in with: ${loginCommand(this.provider, this.identity)}`;
     return `upstream credential unavailable (${this.code})`;
   }
@@ -140,10 +158,35 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
  * `<member store>/gemini/<identity>/`. So the Gemini members are the folders that hold a grant, and this view is built from
  * them (one source: the folders the login writes). It holds no swap pool and no alias.
  */
-export async function loadRegistryFor(provider: GatewayProvider, root: string = memberStoreRoot()): Promise<IdentitiesFile> {
+export async function loadRegistryFor(provider: GatewayProvider, root: string = memberStoreRoot(), registryPaths?: readonly string[]): Promise<IdentitiesFile> {
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const names = await listGeminiIdentities(root);
-  return { version: 1, identities: names.map((name) => ({ name, label: name, configDir: memberDir(GEMINI_PROVIDER, name, root) })) };
+  const identities = await Promise.all(
+    names.map(async (name): Promise<Identity> => {
+      const base: Identity = { name, label: name, configDir: memberDir(GEMINI_PROVIDER, name, root) };
+      // The eligibility rule of the sign-in and the keep-alive: retired (or only a pool) in every registry that holds the name is retired here.
+      return (await geminiExcluded(name, registryPaths)) ? { ...base, retired: true } : base;
+    }),
+  );
+  return { version: 1, identities };
+}
+
+const ELIGIBILITY_TTL_MS = 30_000;
+const eligibilityCache = new Map<string, { excluded: boolean; at: number }>();
+/** The eligibility rule over the registries, cached for a short time (it reads every registry file); explicit test paths bypass the cache. */
+async function geminiExcluded(name: string, paths?: readonly string[]): Promise<boolean> {
+  if (paths) return isGeminiIdentityExcluded(name, paths).catch(() => false);
+  const hit = eligibilityCache.get(name);
+  if (hit && Date.now() - hit.at < ELIGIBILITY_TTL_MS) return hit.excluded;
+  const excluded = await isGeminiIdentityExcluded(name).catch(() => false);
+  eligibilityCache.set(name, { excluded, at: Date.now() });
+  return excluded;
+}
+
+/** The members a Gemini pool may offer: signed in, not retired and not blocked by Google (a blocked login is never sent a call). */
+export async function geminiPoolMemberNames(root: string = memberStoreRoot(), registryPaths?: readonly string[]): Promise<string[]> {
+  const [file, blocked] = await Promise.all([loadRegistryFor(GEMINI_PROVIDER, root, registryPaths), listGeminiBlockedIdentities(root)]);
+  return file.identities.filter((i) => !isRetired(i) && !blocked.includes(i.name)).map((i) => i.name);
 }
 
 /** Where a Gemini identity's grant lives: its folder is `<root>/gemini/<identity>`, so the root is two levels up. */
@@ -156,7 +199,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
     const base = join(dir, "data", "opencode");
     return [join(base, "opencode.db"), join(base, "opencode.db-wal"), join(base, "auth.json"), join(base, "ais-gateway-key.json")];
   }
-  if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE)];
+  if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE), join(dir, GEMINI_BLOCKED_FILE)];
   return [primaryFile(provider, dir)];
 }
 
@@ -305,7 +348,7 @@ export class CredentialCache {
     // The durable marker (any gateway replica writes it) applies to the store copy's current refresh token only.
     if (memberStoreEnabled() && isMemberStoreTool(provider) && readLoginRevoked(provider, id.name) !== undefined) return true;
     // A Gemini login whose refresh token Google rejected carries a revoked marker for that very token (a new sign-in ends it).
-    if (provider === "gemini" && (await readGeminiRevoked(id.name, geminiRoot(id)))) return true;
+    if (provider === "gemini" && ((await readGeminiRevoked(id.name, geminiRoot(id))) || (await readGeminiBlocked(id.name, geminiRoot(id))))) return true;
     // A plain identity with no credential is logged out. A second read confirms it (a store mid-rewrite is not dead).
     const hit = this.liveness.get(key);
     if (hit && hit.signature === signature) return hit.dead;
@@ -374,6 +417,8 @@ export class CredentialCache {
   private async geminiFresh(id: Identity, rejected?: string): Promise<ProviderCredential> {
     const root = geminiRoot(id);
     const now = this.deps.now ?? Date.now;
+    // Google blocked this account: no refresh and no upstream call for it, until a later sign-in ends the marker.
+    if (await readGeminiBlocked(id.name, root)) throw this.geminiError(id, new GeminiLoginError("tos_violation", "blocked"));
     try {
       const grant = await ensureFreshGeminiGrant(id.name, { root, now, ...this.deps.gemini, ...(rejected !== undefined ? { rejectedAccessToken: rejected } : {}) });
       return geminiCred(id, grant);
@@ -390,9 +435,26 @@ export class CredentialCache {
 
   /** A dead login (no file, revoked, invalid_grant) needs a person: login-dead. A failed or unreachable refresh is transient. */
   private geminiError(id: Identity, err: unknown): GatewayCredentialError {
+    const blocked = isGoogleBlock(err);
     const dead = err instanceof GeminiLoginError && (err.code === "no_login" || err.code === "login_dead" || err.code === "invalid_grant");
-    this.deps.onRefresh?.(GEMINI_PROVIDER, dead ? "dead" : "failed");
-    return new GatewayCredentialError(dead ? "login-dead" : "refresh-failed", GEMINI_PROVIDER, id.name, err);
+    this.deps.onRefresh?.(GEMINI_PROVIDER, blocked ? "blocked" : dead ? "dead" : "failed");
+    return new GatewayCredentialError(blocked ? "login-blocked" : dead ? "login-dead" : "refresh-failed", GEMINI_PROVIDER, id.name, err);
+  }
+
+  /**
+   * Records Google's refusal of a member (403 TOS_VIOLATION or 412) that a model call met: the marker stops every later call for it
+   * (this cache, other replicas through the store, and the keep-alive). Best effort; only Gemini has such a marker.
+   */
+  async markBlocked(provider: GatewayProvider, identity: string, status: number): Promise<void> {
+    if (provider !== GEMINI_PROVIDER) return;
+    try {
+      const id = await this.resolve(provider, identity);
+      const err = new GeminiLoginError(status === 412 ? "precondition_failed" : "tos_violation", "Google suspended the account (terms of service)", status);
+      await writeGeminiBlocked(id.name, err, () => new Date((this.deps.now ?? Date.now)()), geminiRoot(id));
+      this.deps.onRefresh?.(GEMINI_PROVIDER, "blocked");
+    } catch {
+      // The answer stands; the next call meets the same refusal.
+    }
   }
 
   private async refreshGemini(id: Identity, staleToken: string): Promise<ProviderCredential> {

@@ -334,10 +334,17 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   claude and codex `refreshIdentityOAuthGrant` path, so a refresh token never forks. The leader keep-alive (`gemini-renewal.ts`) is the
   only other caller. A refresh that fails while the old token still has over 30 seconds left serves the old token. A missing grant
   or `invalid_grant` (`login_dead`, the revoked marker) is `login-dead`: the client gets a 502 that says to sign in again on the
-  console Auth page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, failed).
+  console Auth page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, blocked, failed).
+- **Google block (hard stop).** A refresh answered 403 TOS_VIOLATION or 412 (`ensureFreshGeminiGrant` writes `login-blocked.json` first), or
+  a model call answered with a suspension (`x-ais-gateway-error: upstream_suspended`, then `CredentialCache.markBlocked` writes the same
+  marker), makes the member `login-blocked`: no retry, no refresh, no later upstream call for it, and the pool skips it at once
+  (`loggedOut` is true, so `select.ts`, `models-union.ts` and the hold code treat it like a dead login). Other replicas and the
+  keep-alive see the marker through the store. A later sign-in (a grant minted after the marker) ends it.
 - **Members.** Gemini has no CLI and no registry file. `loadRegistryFor("gemini")` lists the folders under
   `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. The console
-  checks the name against the AIS registries at sign-in. A Gemini app can pin one member or use all of them (`--pool`); a swap pool
+  checks the name against the AIS registries at sign-in, and the pool member list uses the same eligibility rule
+  (`src/identities/gemini-eligibility.ts`): a name retired (or only a pool) in every registry that holds it is retired here, and a
+  blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
   of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
   `GatewayProvider` and `ApiStyle` have `gemini`. `MEMBER_STORE_TOOLS` stays `claude` and `codex` on purpose: it means "a wrapped CLI
   whose login moves into the store" (`MEMBER_FILES`, `hasMemberCopy`, the sync guard), and Gemini has none of that.

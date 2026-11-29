@@ -468,7 +468,7 @@ function wantsResets(search: string): boolean {
   return v !== null && v !== "" && v !== "0" && v.toLowerCase() !== "false";
 }
 
-const NO_LOGIN_CODES: ReadonlySet<string> = new Set(["no-credential", "unknown-identity", "retired", "login-dead", "unmanaged-login"]);
+const NO_LOGIN_CODES: ReadonlySet<string> = new Set(["no-credential", "unknown-identity", "retired", "login-dead", "login-blocked", "unmanaged-login"]);
 
 /** Forwards one account request. Never throws except for a client that has left. */
 export async function forwardAccount(r: AccountRequest): Promise<AccountResult> {

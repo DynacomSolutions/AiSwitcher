@@ -41,7 +41,7 @@ import { countToolErrors } from "./request-meta.ts";
 export interface GatewayDeps {
   store: GatewayStore;
   ledger: LedgerBuffer;
-  creds: Pick<CredentialCache, "get" | "refreshAfter401"> & Partial<Pick<CredentialCache, "signature" | "loggedOut">>;
+  creds: Pick<CredentialCache, "get" | "refreshAfter401"> & Partial<Pick<CredentialCache, "signature" | "loggedOut" | "markBlocked">>;
   usageFor(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined>;
   /** Reads one member's usage from the source now and waits (single-flight); `usageFor` answers with it afterwards. */
   refreshUsage?(provider: GatewayProvider, identity: string): Promise<void>;
@@ -2074,6 +2074,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // The provider's answer is rewritten for the client (Gemini: the envelope is removed, a suspension gets a plain message)
   // after every quota and failover decision, so the tap and the client see the same bytes.
   if (adapter.transformResponse) up = await adapter.transformResponse(up);
+  // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
+  if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended") await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
   const headers = new Headers(up.headers);
   headers.delete(SUBSCRIPTION_EXHAUSTED_HEADER);
   headers.delete(SUBSCRIPTION_RESET_HEADER);
