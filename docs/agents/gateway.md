@@ -555,7 +555,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
     only". Sharing holds across replicas is not built.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
-    `model_capacity:backoff`, `upstream_suspended`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
+    `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
