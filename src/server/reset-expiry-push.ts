@@ -138,10 +138,15 @@ async function saveState(path: string, state: object): Promise<void> {
 
 interface PoolEpisode {
   startedAt: number;
+  /** Set only once an alert was started. Older files have none: they also held pools that never had a reset. */
+  alerted: 1;
   recovered?: true;
 }
 
-function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below" | "verified", canReset = false): PushMessage {
+/** How long a "no reset available" review answer holds before the gateway is asked again. */
+export const POOL_REVIEW_RECHECK_MS = 30 * 60_000;
+
+function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below" | "verified"): PushMessage {
   const percent = row.percent;
   const usage = percent !== undefined && Number.isFinite(percent)
     ? `${percent >= POOL_RESET_THRESHOLD ? Math.round(percent) : Math.floor(percent)}% used`
@@ -153,15 +158,17 @@ function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below"
     body: `${providerLabel(row.tool, row.tool)} · ${row.pool} · ${detail}`,
     tag: `pool-threshold:${url}`,
     url: crossing ? `${url}?reset=1` : url,
-    ...(crossing ? { poolAlert: canReset ? "review" : "dismiss" } : {}),
+    ...(crossing ? { poolAlert: "review" as const } : {}),
   };
 }
 
 async function loadPoolEpisodes(path: string): Promise<Record<string, PoolEpisode>> {
   try {
-    const episodes = JSON.parse(await readFile(path, "utf8")) as Record<string, PoolEpisode>;
+    const episodes = JSON.parse(await readFile(path, "utf8")) as Record<string, Partial<PoolEpisode>>;
     if (!episodes || typeof episodes !== "object" || Array.isArray(episodes)) throw new Error("Invalid pool push state.");
-    return episodes;
+    // An episode without the marker came from code that saved every crossing, even a pool with no
+    // reset. Its follow-up would be the very alert the owner does not want, so drop it, send nothing.
+    return Object.fromEntries(Object.entries(episodes).filter(([, episode]) => episode?.alerted === 1)) as Record<string, PoolEpisode>;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw error;
@@ -198,6 +205,8 @@ export class ResetExpiryNotifier {
   private poolBootTimer: ReturnType<typeof setTimeout> | undefined;
   private ticking = false;
   private checkingPools = false;
+  /** Pool path -> time before which a "not available" review answer stands. Never holds `available`. */
+  private readonly noResetUntil = new Map<string, number>();
   private lastCheckAt: string | null = null;
   private lastError: string | null = null;
   private lastSent = 0;
@@ -312,6 +321,7 @@ export class ResetExpiryNotifier {
         const url = poolLimitsPath(row.tool, row.pool);
         const episode = episodes[url];
         const below = row.complete && observed && percent < POOL_RESET_THRESHOLD;
+        if (below) this.noResetUntil.delete(url);
         if (episode) {
           const verified = (row.verifiedResetAt ?? 0) > episode.startedAt;
           if (!below && (!verified || episode.recovered)) continue;
@@ -320,13 +330,24 @@ export class ResetExpiryNotifier {
           await saveState(path, episodes);
           if (!episode.recovered && (await send(poolMessage(row, url, verified ? "verified" : "below"))).sent > 0) sent++;
         } else if (observed && percent >= POOL_RESET_THRESHOLD) {
-          const review = row.tool === "codex" && this.deps.reviewPoolReset
+          // A crossing is worth an alert only when a reset is really available. Without one, no
+          // episode starts and nothing is sent, so a reset that appears later in the same stay
+          // above the threshold still gets its one alert.
+          // The review makes live provider calls, so a "not available" answer stands for 30 minutes.
+          const now = (this.deps.now ?? Date.now)();
+          if ((this.noResetUntil.get(url) ?? 0) > now) continue;
+          const review = this.deps.reviewPoolReset
             ? await this.deps.reviewPoolReset(row.tool, row.pool).catch(() => undefined)
             : undefined;
-          if (review?.availability === "below_threshold") continue;
-          episodes[url] = { startedAt: row.observedAt };
+          if (review?.availability !== "available") {
+            // A failed or missing review is retried on the next tick: only a real answer is held.
+            if (review) this.noResetUntil.set(url, now + POOL_REVIEW_RECHECK_MS);
+            continue;
+          }
+          this.noResetUntil.delete(url);
+          episodes[url] = { startedAt: row.observedAt, alerted: 1 };
           await saveState(path, episodes);
-          if ((await send(poolMessage(row, url, "crossing", review?.availability === "available"))).sent > 0) sent++;
+          if ((await send(poolMessage(row, url, "crossing"))).sent > 0) sent++;
         }
       }
       return sent;

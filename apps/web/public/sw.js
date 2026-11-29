@@ -34,8 +34,9 @@ self.addEventListener("push", (event) => {
   }
   const title = typeof data.title === "string" && data.title ? data.title : "AIS Console";
   const actions = [];
-  if (data.poolAlert === "review") actions.push({ action: "review-reset", title: "Use reset" });
-  if (data.poolAlert === "review" || data.poolAlert === "dismiss") actions.push({ action: "dismiss", title: "Dismiss" });
+  if (data.poolAlert === "review") {
+    actions.push({ action: "review-reset", title: "Use reset" }, { action: "dismiss", title: "Dismiss" });
+  }
   event.waitUntil(
     self.registration.showNotification(title, {
       body: typeof data.body === "string" ? data.body : "",

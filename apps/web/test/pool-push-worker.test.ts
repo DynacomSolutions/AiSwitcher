@@ -36,7 +36,7 @@ function worker(hasClient = true) {
   };
 }
 
-test("adds review and dismiss actions only when the alert offers a reset", async () => {
+test("adds review and dismiss actions only to a review alert", async () => {
   const { push, calls } = worker();
   await push("review");
   await push("dismiss");
@@ -44,7 +44,7 @@ test("adds review and dismiss actions only when the alert offers a reset", async
   expect(calls[0][1]).toMatchObject({ tag: "stable", actions: [
     { action: "review-reset", title: "Use reset" }, { action: "dismiss", title: "Dismiss" },
   ] });
-  expect(calls[1][1]).toMatchObject({ actions: [{ action: "dismiss", title: "Dismiss" }] });
+  expect(calls[1][1]).not.toHaveProperty("actions");
   expect(calls[2][1]).not.toHaveProperty("actions");
 });
 
