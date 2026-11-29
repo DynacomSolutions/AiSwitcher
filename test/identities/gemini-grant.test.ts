@@ -10,10 +10,13 @@ import {
   geminiGrantPath,
   geminiLoginStatus,
   geminiRevokedPath,
+  listGeminiBlockedIdentities,
   listGeminiIdentities,
   parseGeminiGrant,
+  readGeminiBlocked,
   readGeminiGrant,
   readGeminiRevoked,
+  writeGeminiBlocked,
   writeGeminiGrant,
   type GeminiGrant,
 } from "../../src/identities/gemini-grant.ts";
@@ -182,4 +185,96 @@ describe("refresh", () => {
   test("no stored login is no_login", async () => {
     expect(((await ensureFreshGeminiGrant("none", { root, now: () => NOW, client: CLIENT }).catch((e: unknown) => e)) as GeminiLoginError).code).toBe("no_login");
   });
+});
+
+describe("the refresh lock", () => {
+  const lockOf = (lostSeq: boolean[]) => async <T>(_dir: string, fn: (h: { isLost(): boolean }) => Promise<T>): Promise<T> => {
+    let i = 0;
+    return fn({ isLost: () => lostSeq[Math.min(i++, lostSeq.length - 1)]! });
+  };
+
+  test("a lock lost before the token request sends nothing and keeps the file", async () => {
+    await writeGeminiGrant("a", grant({ expiresAt: NOW }), root);
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls++;
+      return json(200, { access_token: "access-new-SYNTHETIC_FIXTURE", expires_in: 3600 });
+    };
+    const err = await ensureFreshGeminiGrant("a", { root, now: () => NOW, fetchImpl, client: CLIENT, withLock: lockOf([true]) }).catch((e: unknown) => e);
+    expect((err as GeminiLoginError).code).toBe("exchange_failed");
+    expect((err as Error).message).toContain("lock");
+    expect(calls).toBe(0);
+    expect((await readGeminiGrant("a", root))?.accessToken).toBe("access-old-SYNTHETIC_FIXTURE");
+  });
+
+  test("a lock lost during the request does not overwrite a newer file, unless the answer rotated the refresh token", async () => {
+    await writeGeminiGrant("a", grant({ expiresAt: NOW }), root);
+    const newer = grant({ accessToken: "access-other-SYNTHETIC_FIXTURE", refreshToken: "refresh-other-SYNTHETIC_FIXTURE" });
+    const fetchImpl = async () => {
+      await writeFile(geminiGrantPath("a", root), JSON.stringify(newer), "utf8");
+      return json(200, { access_token: "access-new-SYNTHETIC_FIXTURE", expires_in: 3600 });
+    };
+    // isLost is false at the first check (before the request) and true after it.
+    const kept = await ensureFreshGeminiGrant("a", { root, now: () => NOW, fetchImpl, client: CLIENT, withLock: lockOf([false, true]) });
+    expect(kept.accessToken).toBe("access-other-SYNTHETIC_FIXTURE");
+    expect((await readGeminiGrant("a", root))?.refreshToken).toBe("refresh-other-SYNTHETIC_FIXTURE");
+
+    await writeGeminiGrant("b", grant({ expiresAt: NOW }), root);
+    const rotating = async () => {
+      await writeFile(geminiGrantPath("b", root), JSON.stringify(newer), "utf8");
+      return json(200, { access_token: "access-new-SYNTHETIC_FIXTURE", refresh_token: "refresh-rotated-SYNTHETIC_FIXTURE", expires_in: 3600 });
+    };
+    const rotated = await ensureFreshGeminiGrant("b", { root, now: () => NOW, fetchImpl: rotating, client: CLIENT, withLock: lockOf([false, true]) });
+    expect(rotated.refreshToken).toBe("refresh-rotated-SYNTHETIC_FIXTURE");
+    expect((await readGeminiGrant("b", root))?.refreshToken).toBe("refresh-rotated-SYNTHETIC_FIXTURE");
+  });
+});
+
+describe("a Google block", () => {
+  const tos = (msg = "Google blocked the account (TOS_VIOLATION)") => new GeminiLoginError("tos_violation", msg, 403);
+
+  test("the marker holds no token, stands until a sign-in newer than it, and also stands with no login stored", async () => {
+    const markers: string[] = [];
+    setLocalWriteHook(async (p, kind, account) => void markers.push(`${kind} ${account} ${p.split("/").pop()}`));
+    await writeGeminiGrant("a", grant({ mintedAt: NOW - 10_000 }), root);
+    markers.length = 0;
+    await writeGeminiBlocked("a", tos("Google has suspended Antigravity access for this account"), () => new Date(NOW), root);
+    expect(markers).toEqual(["marker gemini/a login-blocked.json"]);
+    expect(await readFile(join(root, "gemini", "a", "login-blocked.json"), "utf8")).not.toContain("SYNTHETIC_FIXTURE");
+    expect(await readGeminiBlocked("a", root)).toMatchObject({ code: "tos_violation", httpStatus: 403, suspended: true, at: new Date(NOW).toISOString() });
+    expect((await geminiLoginStatus("a", root, NOW))?.state).toBe("blocked");
+    expect(await listGeminiBlockedIdentities(root)).toEqual(["a"]);
+    // A sign-in after the marker ends it.
+    await writeGeminiGrant("a", grant({ mintedAt: NOW + 1 }), root);
+    expect(await readGeminiBlocked("a", root)).toBeUndefined();
+    expect((await geminiLoginStatus("a", root, NOW))?.state).toBe("ok");
+    // With no login stored the marker stands.
+    await writeGeminiBlocked("fresh", new GeminiLoginError("precondition_failed", "Google refused the account (FAILED_PRECONDITION)", 412), () => new Date(NOW), root);
+    expect(await readGeminiBlocked("fresh", root)).toMatchObject({ code: "precondition_failed", suspended: false });
+    expect(await geminiLoginStatus("fresh", root, NOW)).toBeUndefined();
+    expect(await listGeminiBlockedIdentities(root)).toEqual(["fresh"]);
+  });
+
+  test("a refresh answered with 403 TOS_VIOLATION or 412 writes the marker and rethrows; a plain 403 does not", async () => {
+    await writeGeminiGrant("a", grant({ expiresAt: NOW }), root);
+    const denied = async () => json(403, { error: "access_denied", error_description: "TOS_VIOLATION" });
+    const err = await ensureFreshGeminiGrant("a", { root, now: () => NOW, fetchImpl: denied, client: CLIENT }).catch((e: unknown) => e);
+    expect((err as GeminiLoginError).code).toBe("tos_violation");
+    expect((err as Error).message).not.toContain("SYNTHETIC_FIXTURE");
+    expect(await readGeminiBlocked("a", root)).toMatchObject({ code: "tos_violation", httpStatus: 403 });
+    await writeGeminiGrant("b", grant({ expiresAt: NOW }), root);
+    const plain = async () => json(403, { error: "access_denied" });
+    expect(((await ensureFreshGeminiGrant("b", { root, now: () => NOW, fetchImpl: plain, client: CLIENT }).catch((e: unknown) => e)) as GeminiLoginError).code).toBe("exchange_failed");
+    expect(await readGeminiBlocked("b", root)).toBeUndefined();
+    await writeGeminiGrant("c", grant({ expiresAt: NOW }), root);
+    const pre = async () => json(412, {});
+    expect(((await ensureFreshGeminiGrant("c", { root, now: () => NOW, fetchImpl: pre, client: CLIENT }).catch((e: unknown) => e)) as GeminiLoginError).code).toBe("precondition_failed");
+    expect(await readGeminiBlocked("c", root)).toMatchObject({ code: "precondition_failed", httpStatus: 412 });
+  });
+});
+
+test("the status reads expired once the access token is past its expiry", async () => {
+  await writeGeminiGrant("a", grant({ expiresAt: NOW - 1 }), root);
+  expect((await geminiLoginStatus("a", root, NOW))?.state).toBe("expired");
+  expect((await geminiLoginStatus("a", root, NOW - 10))?.state).toBe("ok");
 });

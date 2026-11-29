@@ -28,7 +28,8 @@ src/
     gemini-oauth.ts         Google One AI (Antigravity) OAuth: PKCE URL, paste-back parser, token
                              exchange/refresh, loadCodeAssist (fetch injectable; no client secret in the repo)
     gemini-grant.ts         the stored gemini grant (`<member store>/gemini/<identity>/antigravity.json`),
-                             ensureFreshGeminiGrant (lock, 401 rule, invalid_grant marker); see provider-first.md
+                             ensureFreshGeminiGrant (lock, 401 rule, invalid_grant and blocked markers); see provider-first.md
+    gemini-eligibility.ts   which names may hold a gemini login (live in a registry; retired or pool excluded)
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
     tool-configs.ts          CLAUDE_CONFIG/CODEX_CONFIG/GROK_CONFIG/KIMI_CONFIG/ZAI_CONFIG/
                              ALI_CONFIG/PI_CONFIG, the one source of truth for each tool's

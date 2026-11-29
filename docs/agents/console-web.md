@@ -123,8 +123,16 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   a 412 is a hard stop: the flow fails with that `errorCode`, nothing is stored and no other host is tried. The grant is
   written to `<member store>/gemini/<identity>/antigravity.json` (0600) and pushed to the credential store (account
   `gemini/<identity>`, kind login, `pushLoginFile`). If the push fails the flow still completes, with `gateway.outcome`
-  "error" and a `note`. `GET /api/auth` appends one `gemini` row per stored login (expired plus a sign-in action when the
-  login is dead). Logs, DTOs and errors carry the 16 hex digit refresh-token fingerprint only.
+  "error" and a `note`. The old refresh token's fingerprint goes into `login-replaced.json` (same file as claude and codex
+  adopt, `recordLoginReplaced`) before the new grant is written, and the marker is pushed to the store before the grant, so a
+  sync never puts the old account's token back. A 403 TOS_VIOLATION or 412 at sign-in writes `login-blocked.json` (see
+  provider-first.md) and pushes it. `GET /api/auth` appends one `gemini` row per stored login, and per blocked identity with no
+  login. A dead login, a login past its expiry and a blocked account read "expired" with a sign-in action and the reason in
+  `detail`. Retired identities and swap pools are not listed (`gemini-eligibility.ts`). The status is read from THIS host's
+  member-store copy (no gateway admin API call): it is as current as the store sync, so a stale copy can read "expired" while
+  the gateway renews. A past-expiry row means: check `AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET` (or
+  `~/.ais/config/gemini-oauth.json`) on the GATEWAY pods too, not only on the console host: the keep-alive cannot renew without
+  them. Logs, DTOs and errors carry the 16 hex digit refresh-token fingerprint only.
 
 ## Console image
 

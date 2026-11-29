@@ -1216,7 +1216,7 @@ works on a headless machine. Per tool:
   handoff instead.
 - **zai / ali** — no login flow by design: use the api-key / ali-cookie
   actions.
-- **gemini** (Google One AI, Antigravity) — run by the console itself, no CLI.
+- **gemini** (Google One AI, Antigravity): run by the console itself, no CLI.
   `POST /api/auth/login {"tool":"gemini","identity":"<name>"}` answers
   `kind: "managed"` with a flow whose `toolName` is `"gemini"`, `mode` is
   `"oauth"` and `authUrl` is a PKCE (S256) Google URL. The browser lands on
@@ -1235,8 +1235,14 @@ works on a headless machine. Per tool:
   pool, or a flow that already runs for the identity. A completed flow sets
   `gateway.outcome` "adopted" (the store holds the login) or "error" (signed in
   but the store push failed; `note` says why). `GET /api/auth` adds one row per
-  stored login with `toolName: "gemini"`, `kind: "oauth"`, `fixable: ["login"]`
-  and `state: "expired"` when Google rejected the saved login (`invalid_grant`).
+  stored login with `toolName: "gemini"`, `kind: "oauth"` and `fixable: ["login"]`.
+  `state` is `"ok"`, or `"expired"` with the reason in `detail` when Google
+  rejected the saved login (`invalid_grant`), when the access token is past its
+  expiry (the gateway keep-alive is not renewing it), or when Google blocked the
+  account (403 TOS_VIOLATION or 412, shown as "blocked by Google" with the time,
+  also when no login is stored). Retired identities and swap pools have no row.
+  The rows come from the console host's copy of the member store: they are as
+  current as the store sync that brings the gateway's renewals to that host.
   The response holds no token, code or client secret, only a 16 hex digit
   fingerprint of the refresh token.
 
