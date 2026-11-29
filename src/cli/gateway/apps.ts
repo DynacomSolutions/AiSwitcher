@@ -155,14 +155,14 @@ function buildNew(flags: Flags): AppBody {
   return body;
 }
 
-const proxyUrl = async (deps: GatewayCliDeps, flags: Flags, app: string): Promise<string> => {
+export const proxyUrl = async (deps: GatewayCliDeps, flags: Flags, app: string): Promise<string> => {
   const base = stringFlag(flags, "url") ?? (await readSecretsKey("AIS_GATEWAY_PROXY_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_PROXY_URL;
   if (!base) throw new CliUsageError("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets or pass --url=<base>");
   return `${base.replace(/\/+$/, "")}/${app}`;
 };
 
 /** Delivers a freshly minted token: kube Secret, then the local secrets file, then the one printed copy. */
-async function deliverToken(deps: GatewayCliDeps, app: string, namespace: string, url: string, token: string): Promise<void> {
+export async function deliverToken(deps: GatewayCliDeps, app: string, namespace: string, url: string, token: string): Promise<void> {
   const redact = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split(token).join("[redacted]");
   let kubeError: unknown;
   let fileError: unknown;
@@ -198,7 +198,7 @@ async function deliverToken(deps: GatewayCliDeps, app: string, namespace: string
   throw new Error(`${parts.join("; ")} (the token was minted; ${hint})`);
 }
 
-function mintedToken(json: Record<string, unknown>): string {
+export function mintedToken(json: Record<string, unknown>): string {
   if (typeof json.token !== "string" || json.token === "") throw new Error("gateway admin returned no token; nothing was written");
   return json.token;
 }

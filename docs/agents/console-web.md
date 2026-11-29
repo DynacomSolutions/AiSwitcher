@@ -138,5 +138,9 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 
 - The image builds in `.github/workflows/ais-console-image.yml` and publishes to `ghcr.io/dynacomsolutions/ais-console`. Read `release.md` ("AIS console image") first.
 - The image holds no secret, credential, private host or private config. Its environment is `HOME`, `AIS_WEB_HOST`, `AIS_WEB_PORT` and `AIS_WEB_DIST` only. The audit gate fails the build on any other variable.
+- Automatic gateway apps (owner rule 29 Nov; `src/server/gateway-ensure.ts`, design in `docs/agents/gateway.md`): the console
+  creates the pin and pool apps that are missing. It runs after a console sign-in (`onSignedIn` of `LoginFlowManager` and
+  `GeminiLoginManager`), after a pool member is added, at start-up, every 10 minutes and on `POST /api/gateway/apps/ensure`.
+  `serve.ts` owns one `GatewayAppsEnsurer`; a failure shows as `ensureError` on `GET /api/gateway/apps`.
 - Any new setting for the console or the gateway comes from the deployment (chart values or a Secret). Never add an `ENV`, a `COPY` of config or a build argument that carries a value to the Dockerfile.
 - When you add a `COPY` line, update the `git archive` list in the workflow and `IMAGE_PREFIXES` in `scripts/ci/affected.ts`. `test/ci/console-image.test.ts` fails until the three agree.
