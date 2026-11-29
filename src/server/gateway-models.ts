@@ -21,6 +21,10 @@ export interface ModelsIndexRow {
   upstreamCount: number;
   /** The stage where the upstream read stopped, when it failed. */
   upstreamFailedStage?: string;
+  /** HTTP status of the failed provider request, when it had one. */
+  upstreamFailedStatus?: number;
+  /** A short cause for the page. The gateway already removed tokens, links and ids from it. */
+  upstreamFailedDetail?: string;
   apps: number;
   mismatches: number;
 }
@@ -49,7 +53,7 @@ export function indexRow(e: ModelsCheckEntry): ModelsIndexRow {
     ...(e.members ? { members: e.members } : {}),
     upstreamOk: e.upstream.ok,
     upstreamCount: e.upstream.models.length,
-    ...(failed ? { upstreamFailedStage: failed.stage } : {}),
+    ...(failed ? { upstreamFailedStage: failed.stage, ...(failed.status !== undefined ? { upstreamFailedStatus: failed.status } : {}), upstreamFailedDetail: failed.detail.slice(0, 300) } : {}),
     apps: e.apps.length,
     mismatches: e.mismatches,
   };
