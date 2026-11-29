@@ -1604,6 +1604,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * spent and followers wait for the result. A restored pool then loses its holds, and `res` is absent as nobody waits for it.
    * `res` is absent too when the pool is restored but the replay gives no answer for the client (the deadline, a replay that is
    * not ok, not whole or not passing, an error). The member still returns, so the caller starts no wait on a pool that has room.
+   * A replay that is itself a quota refusal (a 429 or 402, or a usage-limit event) is the exception: the member is held again and
+   * `recover` returns nothing, so the wait starts as after a failed renewal.
    */
   const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string } | undefined> => {
     if (!autoReset) return undefined;
@@ -1634,10 +1636,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (restored === undefined) return undefined;
         const name = names.get(restored);
         if (name === undefined) return undefined;
-        signal.throwIfAborted();
-        // The pool has room again, also when the client has left: no member stays held and no wait starts.
+        // The pool has room again, also when the client has left or a stop follows at once: no member stays held and no wait starts.
+        // The member is kept before any stop check, so a drain or the deadline here cannot start a wait.
         kept = { identity: restored, name };
         releaseHolds(name);
+        signal.throwIfAborted();
         if (ctrl.signal.aborted) return kept;
         // The renewal is done and client-proof. The replay is for the client, so it stops when the client leaves.
         const replay = AbortSignal.any([own, ctrl.signal]);
@@ -1651,12 +1654,36 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             return kept;
           }
           unused = res;
-          if (!res.ok) return kept;
+          if (!res.ok) {
+            // A quota refusal of the replay means the member has no room after all: hold it and keep the wait (no `kept`).
+            if (res.status === 429 || res.status === 402) {
+              holdQuota(name, res);
+              return undefined;
+            }
+            return kept;
+          }
           if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
             // Codex events need the renewal reader. Other providers use the general first-event check.
             const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, replay, app.provider === "codex");
             unused = peeked.res;
             if (replay.aborted) return kept;
+            if (peeked.first.state === "error") {
+              let fields: FirstEvent = peeked.first;
+              if (app.provider === "codex") {
+                // The Codex renewal reader names no error fields. The general reader finds them in the bytes it has already read.
+                const again = await peekFirstEvent(peeked.res, ERROR_PEEK_BYTES, replay);
+                unused = again.res;
+                if (replay.aborted) return kept;
+                fields = again.first;
+              }
+              if (fields.state === "error" && isSubscriptionUsageError(fields.errorType, fields.errorCode, fields.errorMessage)) {
+                // A usage-limit event in the replay stream is a quota refusal too: hold the member and keep the wait.
+                const headers = new Headers(peeked.res.headers);
+                headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
+                holdQuota(name, new Response(null, { status: res.status, headers }));
+                return undefined;
+              }
+            }
             if (peeked.first.state !== "pass") return kept;
           } else if (res.body) {
             const peeked = await peek(res, REPLAY_LIMIT_BYTES, replay);
@@ -1674,7 +1701,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
       });
     } catch {
-      // A stop after the restore (the deadline, the drain) keeps the restored member. Before it, nothing is restored.
+      // A stop after the restore (the deadline, the drain, also at once after it) keeps the restored member: `kept` is set before
+      // any stop check. A stop before the restore leaves nothing restored.
       return kept;
     } finally {
       ctrl.signal.removeEventListener("abort", leave);

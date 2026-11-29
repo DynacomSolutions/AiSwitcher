@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
-import { createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
+import { REPLAY_LIMIT_BYTES, createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
 import { createAutoResetRecovery, type AutoResetRecovery } from "../../src/gateway/auto-reset.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
@@ -2443,6 +2443,101 @@ describe("automatic Codex pool reset proxy", () => {
           followers.restore();
           release.resolve();
         }
+      });
+    });
+
+    // The next request probes again only when no wait stands. Each case below runs one leader, then one more request.
+    const secondRequestProbes = async (request: (init?: RequestInit) => Promise<Response>, probesBefore: number): Promise<boolean> => {
+      handler = () => refusal();
+      await (await request()).arrayBuffer();
+      return seen.length > probesBefore;
+    };
+
+    test("a client that leaves just after the restore keeps the restored member and starts no wait", async () => {
+      const controller = new AbortController();
+      let recoveries = 0;
+      const request = await setup(async () => {
+        recoveries++;
+        // The client leaves before the spend is sent: the recovery signal stops, and the engine still returns a restored member.
+        controller.abort();
+        usage.b = live(10);
+        return "b";
+      });
+      await (await request({ signal: controller.signal }).catch(() => new Response())).arrayBuffer();
+      expect(recoveries).toBe(1);
+      const probesBefore = seen.length;
+      expect(await secondRequestProbes(request, probesBefore)).toBe(true);
+      expect(recoveries).toBe(2);
+    });
+
+    describe("a replay that is a quota refusal holds the member and keeps the wait", () => {
+      const refusals: Array<[string, () => Response]> = [
+        ["a 429", () => refusal()],
+        ["a usage-limit error event", () => new Response('event: error\ndata: {"type":"error","error":{"type":"usage_limit_reached","message":"Weekly limit"}}\n\n', { headers: { "content-type": "text/event-stream" } })],
+      ];
+
+      test.each(refusals)("%s: a later request makes no recovery and no provider call", async (_name, replay) => {
+        let recoveries = 0;
+        const request = await setup(async () => { recoveries++; return "b"; });
+        handler = () => seen.length === 1 ? refusal() : replay();
+        const leader = await request();
+        await leader.arrayBuffer();
+        expect(recoveries).toBe(1);
+        expect(seen).toHaveLength(2);
+        for (let i = 0; i < 3; i++) {
+          const next = await request();
+          expect(next.status).toBe(429);
+          await next.arrayBuffer();
+        }
+        expect(recoveries).toBe(1);
+        expect(seen).toHaveLength(2);
+      });
+    });
+
+    test("a replay body that is not whole keeps the restored member and starts no wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      // A non-stream answer past the replay limit cannot be held back: the leader gets the 429, and no wait starts.
+      handler = () => seen.length === 1 ? refusal() : new Response(new Uint8Array(REPLAY_LIMIT_BYTES + 1), { headers: { "content-type": "application/json" } });
+      const leader = await request();
+      expect(leader.status).toBe(429);
+      expect(new Uint8Array(await leader.arrayBuffer())).toEqual(enc.encode(first429));
+      expect(recoveries).toBe(1);
+      expect(await secondRequestProbes(request, seen.length)).toBe(true);
+      expect(recoveries).toBe(2);
+    });
+
+    describe("an error after the replay starts keeps the restored member and starts no wait", () => {
+      test("the credential read fails", async () => {
+        let restored = false;
+        const get = deps.creds.get.bind(deps.creds);
+        deps.creds = { ...deps.creds, get: async (p: GatewayApp["provider"], id: string) => { if (restored && id === "b") throw new Error("credential store unavailable"); return get(p, id); } } as GatewayDeps["creds"];
+        let recoveries = 0;
+        const request = await setup(async () => { recoveries++; restored = true; return "b"; });
+        const leader = await request();
+        expect(leader.status).toBe(429);
+        expect(new Uint8Array(await leader.arrayBuffer())).toEqual(enc.encode(first429));
+        expect(recoveries).toBe(1);
+        restored = false;
+        expect(await secondRequestProbes(request, seen.length)).toBe(true);
+        expect(recoveries).toBe(2);
+      });
+
+      test("the send fails", async () => {
+        let recoveries = 0;
+        const request = await setup(async () => { recoveries++; return "b"; });
+        const send = deps.fetch;
+        let calls = 0;
+        deps.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+          if (++calls === 2) return Promise.reject(new Error("connection reset"));
+          return send(input, init);
+        }) as typeof fetch;
+        const leader = await request();
+        expect(leader.status).toBe(429);
+        expect(new Uint8Array(await leader.arrayBuffer())).toEqual(enc.encode(first429));
+        expect(recoveries).toBe(1);
+        expect(await secondRequestProbes(request, seen.length)).toBe(true);
+        expect(recoveries).toBe(2);
       });
     });
   });

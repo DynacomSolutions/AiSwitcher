@@ -597,6 +597,8 @@ The gateway spends a reset only when all of these are true:
   The waiting requests then wake with the result. A restored pool loses its member holds and starts no wait, also when the leader's client has left.
   The replay after the renewal is for the client: it stops when the client leaves (also at the provider, with its stream), and an unused answer is discarded. Followers stay served.
   A restored pool starts no wait when the replay gives the leader no answer (the deadline, a replay that is not ok, not whole or not a passing stream, or an error). `recover` returns the restored member without a response. The leader then gets the same error answer as after a failed renewal, and the caller clears the probe (row 21.414).
+  The member is kept and its holds are released before any stop check, so a drain or the deadline right after the restore starts no wait.
+  A replay that is a quota refusal (a 429 or 402, or a usage-limit event in a passing stream) is the exception: the gateway holds that member again, `recover` returns nothing, and the 5 min wait starts as after a failed renewal. Otherwise each request could cost a send, usage reads and a replay until a hold formed.
   Media repair cannot change this probe. Only kimi is `mediaAware`, and kimi has no auto-reset, so no test can reach that path.
   Inside the wait, the client gets the gateway's own full-pool answer.
   A changed reset time, or a provider answer below 400, ends the wait at once.
