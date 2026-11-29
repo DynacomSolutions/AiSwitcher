@@ -26,7 +26,7 @@ import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
 import { poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiFamilyOf, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
@@ -2181,6 +2181,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
     else if (limit.kind === "quota") geminiReason = "provider_quota";
     else if (limit.kind === "rate") geminiReason = "provider_rate_limit";
+    // Google asks the owner to verify the account (403 VALIDATION_REQUIRED). Only reported: the answer passes through as it is, the
+    // member is not held or blocked, and no call is repeated.
+    else if (up.status === 403 && p.whole && geminiValidationRequired(p.bytes)) geminiReason = "upstream_validation_required";
   }
   if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()) });
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.

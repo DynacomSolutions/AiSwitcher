@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ErrorPeek, ERROR_MESSAGE_MAX, failureName, redactText, summariseUpstreamError } from "../../src/gateway/upstream-error.ts";
+import { ErrorPeek, ERROR_MESSAGE_MAX, failureName, redactLinks, redactText, summariseUpstreamError } from "../../src/gateway/upstream-error.ts";
 
 const enc = new TextEncoder();
 const of = (v: unknown) => summariseUpstreamError(enc.encode(typeof v === "string" ? v : JSON.stringify(v)));
@@ -88,4 +88,16 @@ test("redactText removes id.secret keys and the value after a secret-looking nam
   expect(redactText('{"error":{"message":"bad token:x","type":"auth_error","code":401}}')).toBe('{"error":{"message":"bad token:x","type":"auth_error","code":401}}');
   // plain words are not changed
   expect(redactText("max_tokens exceeded, token limit reached")).toBe("max_tokens exceeded, token limit reached");
+});
+
+describe("links in an upstream message", () => {
+  const link = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt&sarp=1";
+  test("the summary message shows <link> in place of a link, in JSON and in plain text", () => {
+    expect(of({ error: { code: 403, message: `Verify your account: ${link} now` } })?.message).toBe("Verify your account: <link> now");
+    expect(of(`<html><body>Open ${link} now</body></html>`)?.message).toBe("Open <link> now");
+  });
+  test("redactLinks replaces http and https links only", () => {
+    expect(redactLinks(`a ${link} b http://x.example.org/p?q=1 c`)).toBe("a <link> b <link> c");
+    expect(redactLinks("no link here")).toBe("no link here");
+  });
 });
