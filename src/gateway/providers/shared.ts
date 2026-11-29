@@ -30,6 +30,11 @@ export interface ProviderAdapter {
   upstreamBase(style: ApiStyle): string;
   /** Final credential header values for the upstream call. `incoming` is the client request's headers, so an adapter can merge rather than clobber. */
   authHeaders(cred: ProviderCredential, incoming: Headers): Record<string, string>;
+  /**
+   * True: the upstream call carries only the headers `authHeaders` returns (plus `accept-encoding: identity`). Nothing of the client's
+   * request is forwarded. A provider that wants this (Gemini) lists every header it sends, so a client header never reaches Google.
+   */
+  ownHeadersOnly?: boolean;
   /** Lower-case request headers removed before the upstream call (gateway auth and anything the adapter sets). */
   stripRequestHeaders: string[];
   refreshable: boolean;
@@ -44,7 +49,7 @@ export interface ProviderAdapter {
    */
   prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined }): PreparedRequest | RequestRefusal | undefined;
   /** Rewrites the provider's answer for the client (Gemini: unwraps `response`, clears a suspension message). Runs after quota and failover decisions. */
-  transformResponse?(res: Response): Promise<Response>;
+  transformResponse?(res: Response, ctx?: { log: (line: string) => void }): Promise<Response>;
   /**
    * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for
    * every provider with a plain list.

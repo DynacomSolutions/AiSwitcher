@@ -254,7 +254,7 @@ export function stripHopByHop(headers: Headers): void {
 
 /** The request headers for the provider: hop-by-hop and gateway-auth headers removed, the adapter's credential headers set. */
 export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers): Headers {
-  const headers = new Headers(incoming);
+  const headers = new Headers(adapter.ownHeadersOnly ? undefined : incoming);
   stripHopByHop(headers);
   for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding"]) headers.delete(h);
   // Cloudflare (tunnel, Access) adds its own headers, including Access JWTs and client ids/secrets: none of them goes to a provider.
@@ -894,7 +894,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return out.res;
     }
     if (modelsList) {
-      const listed = await poolModels({ app, deps, style, url: modelsList.url + url.search, incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
+      const listed = await poolModels({ app, deps, style, url: app.provider === "gemini" ? modelsList.url : modelsList.url + url.search, incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
       req.signal.removeEventListener("abort", onAbort);
       if (listed.status < 400) {
         record(identityForRow, "ok", listed.status, undefined, false);
@@ -1432,6 +1432,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
   }
 
+  /** Answers that the adapter's `prepare` refused (slug as value): not sent upstream, so never an upstream error. */
+  const refusals = new WeakMap<Response, string>();
+  const refusal = (res: Response, slug: string): Response => {
+    refusals.set(res, slug);
+    return res;
+  };
   const send = (cred: ProviderCredential, signal = ctrl.signal): Promise<Response> => {
     // A client that is already gone gets no upstream call.
     if (req.signal.aborted || signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
@@ -1447,8 +1453,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (adapter.prepare && route === undefined) {
       // The provider rewrites the client's call (Gemini: the v1internal envelope, its own URL and its fallback host).
       const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined });
-      if (!prepared) return Promise.resolve(providerError(style, 404, "this path is not available through the gateway", "path_denied"));
-      if ("refuse" in prepared) return Promise.resolve(providerError(style, prepared.refuse.status, prepared.refuse.message, prepared.refuse.slug));
+      // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
+      if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
+      if ("refuse" in prepared) return Promise.resolve(refusal(providerError(style, prepared.refuse.status, prepared.refuse.message, prepared.refuse.slug), prepared.refuse.slug));
       target = prepared.url;
       fallback = prepared.fallbackUrl;
       init.body = prepared.body;
@@ -2073,7 +2080,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   releaseBody?.();
   // The provider's answer is rewritten for the client (Gemini: the envelope is removed, a suspension gets a plain message)
   // after every quota and failover decision, so the tap and the client see the same bytes.
-  if (adapter.transformResponse) up = await adapter.transformResponse(up);
+  const refused = refusals.get(up);
+  if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log });
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
   if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended") await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
   const headers = new Headers(up.headers);
@@ -2090,7 +2098,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const contentType = up.headers.get("content-type") ?? "";
   const tap = new UsageTap(adapter.usageStyle(style), contentType);
   const httpStatus = up.status;
-  const okStatus = httpStatus >= 400 ? "upstream_error" : "ok";
+  const okStatus = refused ? "rejected" : httpStatus >= 400 ? "upstream_error" : "ok";
   /** The provider's own words for a refusal, for the request log: the first bytes of the error body as it streams to the client. */
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {
@@ -2111,7 +2119,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const tapStatus = tap.status();
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, mediaRemoved > 0 ? "media_removed" : undefined, errorPeek?.summary(), meta);
+    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, mediaRemoved > 0 ? "media_removed" : refused, errorPeek?.summary(), meta);
   };
 
   if (!up.body) {
