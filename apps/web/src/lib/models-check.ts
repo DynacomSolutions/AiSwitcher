@@ -109,6 +109,27 @@ export function listSummary(list: ModelsList): string {
   return `${STAGE_LABELS[bad.stage]}: ${code}${(bad.errorClass ?? "failed").replace(/_/g, " ")}`;
 }
 
+/**
+ * The text for a list that could not be read: "Not available: app route failed (403)". A column that holds this text is unknown, not empty,
+ * so it never reads as "None" and never counts as a match. Undefined when the list was read.
+ */
+export function unavailableNote(list: ModelsList): string | undefined {
+  const bad = failedStage(list);
+  if (list.ok && !bad) return undefined;
+  if (!bad) return "Not available: the list was not read";
+  const why = bad.status !== undefined ? ` (${bad.status})` : bad.errorClass ? ` (${bad.errorClass.replace(/_/g, " ")})` : "";
+  return `Not available: ${STAGE_FAILED_LABELS[bad.stage].toLowerCase()}${why}`;
+}
+
+/** What each column of one app card shows. Undefined means the list is known (it may be empty). */
+export function appColumnNotes(app: ModelsCheckApp, upstream: ModelsList): { provider?: string; gateway?: string; missing?: string } {
+  const provider = unavailableNote(upstream);
+  const gateway = app.verdict === "revoked" ? undefined : unavailableNote(app.list);
+  // The missing list needs both sides. The note names the side that failed; the app route comes first, as it is the one this card is about.
+  const missing = gateway ?? provider;
+  return { ...(provider ? { provider } : {}), ...(gateway ? { gateway } : {}), ...(missing ? { missing } : {}) };
+}
+
 export const entryHasProblem = (e: ModelsCheckEntry): boolean => e.mismatches > 0 || !e.upstream.ok;
 
 /** Model list reads go to the providers: the page asks once a minute, as the gateway keeps its own 30 second cache. */

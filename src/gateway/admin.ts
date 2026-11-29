@@ -582,7 +582,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
     const id = c.req.query("id");
     if (id !== undefined && !isEntryId(id)) return err(400, "invalid entry id");
-    const report = await deps.modelsCheck({ ...(provider ? { provider: provider as GatewayProvider } : {}), ...(id ? { id } : {}) }, c.req.raw.signal);
+    let report: ModelsCheckReport;
+    try {
+      report = await deps.modelsCheck({ ...(provider ? { provider: provider as GatewayProvider } : {}), ...(id ? { id } : {}) }, c.req.raw.signal);
+    } catch (e) {
+      // Only the gateway drain stops a run with an abort (a slow run shows timeout stages instead), so this is a restart, not a store fault.
+      if (e instanceof DOMException && e.name === "AbortError") return err(503, "the gateway is stopping, so the model list check was cancelled");
+      throw e;
+    }
     return c.json(report, 200, { "cache-control": "no-store" });
   });
 

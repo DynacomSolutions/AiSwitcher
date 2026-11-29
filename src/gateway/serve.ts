@@ -1415,8 +1415,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       return modelsCheckCache(key, async () => {
         const apps = await inner.listApps();
         const identities = (await Promise.all(LIMITS_PROVIDERS.filter((p) => filter.provider === undefined || p === filter.provider).map(async (provider) => (await limitsIdentities({ poolMembers, canonical }, apps, provider)).map((identity) => ({ provider, identity }))))).flat();
-        // One run serves every caller of the cache window, so it stops on the gateway's drain or its own limit, never on one caller's abort.
-        return runModelsCheck({ deps: appDeps, apps, identities, filter, signal: AbortSignal.any([drainCtrl.signal, AbortSignal.timeout(60_000)]) });
+        // One run serves every caller of the cache window, so it stops on the gateway's drain, never on one caller's abort. Its own 60 s limit
+        // does not throw: the reads that are not done show a timeout stage and the finished ones stay (models-check.ts).
+        return runModelsCheck({ deps: appDeps, apps, identities, filter, signal: drainCtrl.signal });
       });
     },
     // The member's stored credential spends the grant; never refreshed here (the keep-alive owns rotation).

@@ -21,8 +21,10 @@ import {
   modelsPath,
   needsCanonicalModelsSearch,
   readModelsFilters,
+  appColumnNotes,
   STAGE_FAILED_LABELS,
   STAGE_LABELS,
+  unavailableNote,
   VERDICT_LABELS,
   withModelsFilter,
 } from "@/lib/models-check";
@@ -98,7 +100,7 @@ function ModelsIndex() {
           </div>
           {query.isPending ? (
             <p className="text-sm text-muted-foreground">Reading the model lists. This can take up to a minute.</p>
-          ) : rows.length === 0 ? (
+          ) : !data ? null : rows.length === 0 ? (
             <EmptyState title="Nothing to show" description={hasModelsFilters(filters) ? "No identity or pool matches the filters." : "The gateway lists no identity or pool."} />
           ) : (
             <div className="overflow-x-auto rounded-lg border">
@@ -164,13 +166,16 @@ function StageTable({ stages }: { stages: ModelsStage[] }) {
   );
 }
 
-function ModelList({ title, models, tone }: { title: string; models: string[]; tone?: "missing" | "extra" }) {
+/** `unavailable` is set when the list could not be read: the column then says so, and shows no count and no "None". */
+function ModelList({ title, models, tone, unavailable }: { title: string; models: string[]; tone?: "missing" | "extra"; unavailable?: string | undefined }) {
   return (
-    <div className="min-w-0 space-y-1.5" data-column={title}>
+    <div className="min-w-0 space-y-1.5" data-column={title} {...(unavailable ? { "data-unavailable": "true" } : {})}>
       <h4 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-        {title} <span className="tabular-nums">({models.length})</span>
+        {title} <span className="tabular-nums">({unavailable ? "unknown" : models.length})</span>
       </h4>
-      {models.length === 0 ? (
+      {unavailable ? (
+        <p className="text-xs text-red-600 dark:text-red-400">{unavailable}</p>
+      ) : models.length === 0 ? (
         <p className="text-xs text-muted-foreground">None</p>
       ) : (
         <ul className="space-y-0.5 font-mono text-xs">
@@ -188,6 +193,7 @@ function ModelList({ title, models, tone }: { title: string; models: string[]; t
 const verdictVariant = (v: ModelsCheckApp["verdict"]) => (v === "match" ? "success" : v === "revoked" ? "muted" : v === "diff" ? "warning" : "destructive");
 
 function AppCard({ app, upstream }: { app: ModelsCheckApp; upstream: ModelsList }) {
+  const notes = appColumnNotes(app, upstream);
   return (
     <Card className="gap-3 py-4" data-app={app.app}>
       <CardHeader className="gap-1">
@@ -206,9 +212,9 @@ function AppCard({ app, upstream }: { app: ModelsCheckApp; upstream: ModelsList 
           <>
             <StageTable stages={app.list.stages} />
             <div className="grid gap-4 sm:grid-cols-3">
-              <ModelList title="Provider" models={upstream.models} />
-              <ModelList title="Gateway" models={app.list.models} />
-              <ModelList title="Missing from gateway" models={app.missing} tone="missing" />
+              <ModelList title="Provider" models={upstream.models} unavailable={notes.provider} />
+              <ModelList title="Gateway" models={app.list.models} unavailable={notes.gateway} />
+              <ModelList title="Missing from gateway" models={app.missing} tone="missing" unavailable={notes.missing} />
             </div>
             {app.extra.length > 0 ? <ModelList title="Extra on gateway" models={app.extra} tone="extra" /> : null}
             {app.verdict === "upstream_error" ? <p className="text-xs text-muted-foreground">The provider list failed, so the two lists cannot be compared.</p> : null}
@@ -255,7 +261,7 @@ function ModelsDetail({ id }: { id: string }) {
             </CardHeader>
             <CardContent className="space-y-3">
               <StageTable stages={entry.upstream.stages} />
-              <ModelList title="Provider" models={entry.upstream.models} />
+              <ModelList title="Provider" models={entry.upstream.models} unavailable={unavailableNote(entry.upstream)} />
             </CardContent>
           </Card>
           <div className="flex flex-wrap items-center gap-3">

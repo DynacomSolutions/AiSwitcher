@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createAdminApp } from "../../src/gateway/admin.ts";
+import { instancesToken } from "../../src/gateway/instances-token.ts";
 import type { GatewayDeps } from "../../src/gateway/app.ts";
 import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { createModelsCheckCache, isEntryId, runModelsCheck, type ModelsCheckEntry } from "../../src/gateway/models-check.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import type { GatewayApp, GatewayProvider } from "../../src/gateway/types.ts";
+import type { GatewayApp, GatewayProvider, UsageRow } from "../../src/gateway/types.ts";
 import { createApp } from "../../src/server/app.ts";
 
 const ADMIN = "admin-SYNTHETIC_FIXTURE";
@@ -45,6 +46,7 @@ function fixture(): Fixture {
     return new Response("{}", { status: 404 });
   };
   out.deps = {
+    store: new MemoryGatewayStore(),
     poolMembers: async (p: GatewayProvider) => (p === "claude" ? ["alpha", "beta"] : []),
     creds: {
       get: async (provider: string, identity: string) => {
@@ -205,6 +207,143 @@ describe("model list check", () => {
   });
 });
 
+const usageRow = (appName: string, tokens: number): UsageRow => ({
+  ts: NOW.toISOString(), app: appName, provider: "claude", identity: "alpha", inputTokens: tokens, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+  status: "ok", httpStatus: 200, latencyMs: 1, streamed: false,
+});
+
+describe("what the real route answers before it lists models", () => {
+  test("an app over its daily token cap shows a 429 route stage, not a match, and spends no side count", async () => {
+    const f = fixture();
+    await f.deps.store.appendUsage([usageRow("claude-alpha", 600), usageRow("claude-alpha", 500)]);
+    const capped = app("claude-alpha", "claude", { kind: "pin", identity: "alpha" }, { dailyTokens: 1000 });
+    const fine = app("claude-pool", "claude", { kind: "pool" }, { dailyTokens: 1_000_000 });
+    let bumps = 0;
+    const bump = f.deps.store.bumpSideCount.bind(f.deps.store);
+    f.deps.store.bumpSideCount = async (...a) => (bumps++, bump(...a));
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: [capped, fine], identities: IDENTITIES.slice(0, 1) });
+    const row = entryOf(entries, "claude.alpha").apps[0]!;
+    expect(row.verdict).toBe("app_error");
+    expect(row.list.ok).toBe(false);
+    expect(row.list.stages).toEqual([expect.objectContaining({ stage: "route", ok: false, status: 429, errorClass: "rate_limited" })]);
+    expect(row.list.stages[0]!.detail).toContain("daily token cap");
+    expect(row.list.stages[0]!.detail).toContain("1100 of 1000");
+    expect(entryOf(entries, "claude.alpha").mismatches).toBe(1);
+    // The provider side of the same entry is still read, and the app under its cap is a match.
+    expect(entryOf(entries, "claude.alpha").upstream.ok).toBe(true);
+    expect(entryOf(entries, "pool.claude").apps[0]).toMatchObject({ verdict: "match" });
+    expect(bumps).toBe(0);
+  });
+
+  test("the cap counts today only and stops at the cap, as the real route does", async () => {
+    const f = fixture();
+    await f.deps.store.appendUsage([{ ...usageRow("claude-alpha", 5000), ts: "2026-11-28T10:00:00.000Z" }, usageRow("claude-alpha", 999)]);
+    const a = app("claude-alpha", "claude", { kind: "pin", identity: "alpha" }, { dailyTokens: 1000 });
+    const under = (await runModelsCheck({ deps: f.deps, apps: [a], identities: IDENTITIES.slice(0, 1) })).entries[0]!.apps[0]!;
+    expect(under.verdict).toBe("match");
+    await f.deps.store.appendUsage([usageRow("claude-alpha", 1)]);
+    const at = (await runModelsCheck({ deps: f.deps, apps: [a], identities: IDENTITIES.slice(0, 1) })).entries[0]!.apps[0]!;
+    expect(at.list.stages[0]).toMatchObject({ stage: "route", status: 429 });
+  });
+
+  test("an unreadable usage ledger lets the check go on, like the real route", async () => {
+    const f = fixture();
+    f.deps.store.usageSince = async () => {
+      throw new Error("store down");
+    };
+    const a = app("claude-alpha", "claude", { kind: "pin", identity: "alpha" }, { dailyTokens: 10 });
+    const row = (await runModelsCheck({ deps: f.deps, apps: [a], identities: IDENTITIES.slice(0, 1) })).entries[0]!.apps[0]!;
+    expect(row.verdict).toBe("match");
+  });
+});
+
+describe("a run that runs out of time", () => {
+  /** alpha answers at once; every other login never answers until its read is aborted. */
+  const hang = (f: Fixture): GatewayDeps => ({
+    ...f.deps,
+    fetch: ((url: string, init: RequestInit) => {
+      if ((new Headers(init.headers).get("authorization") ?? "").includes("tok-alpha-")) return Promise.resolve(Response.json(ids("model-a", "model-b")));
+      return new Promise((_res, rej) => init.signal?.addEventListener("abort", () => rej(new Error("secret transport text"))));
+    }) as unknown as typeof fetch,
+  });
+
+  test("the deadline does not throw: finished reads stay and the others show a timeout stage", async () => {
+    const f = fixture();
+    const report = await runModelsCheck({ deps: hang(f), apps: APPS, identities: IDENTITIES, deadlineMs: 60, readTimeoutMs: 10_000 });
+    const alpha = entryOf(report.entries, "claude.alpha");
+    expect(alpha.upstream).toMatchObject({ ok: true, models: ["model-a", "model-b"] });
+    expect(alpha.apps[0]).toMatchObject({ verdict: "match" });
+    const beta = entryOf(report.entries, "claude.beta");
+    expect(beta.upstream.ok).toBe(false);
+    expect(beta.upstream.stages.at(-1)).toMatchObject({ stage: "upstream", ok: false, errorClass: "timeout" });
+    expect(beta.upstream.stages.at(-1)!.detail).toContain("ran out of time");
+    expect(beta.apps[0]).toMatchObject({ verdict: "app_error" });
+    expect(beta.apps[0]!.list.stages.at(-1)).toMatchObject({ errorClass: "timeout" });
+    expect(entryOf(report.entries, "zai.delta").upstream.stages.at(-1)).toMatchObject({ errorClass: "timeout" });
+    expect(JSON.stringify(report)).not.toContain("secret transport text");
+  });
+
+  test("the drain of the gateway still stops the run with an abort", async () => {
+    const f = fixture();
+    const ctrl = new AbortController();
+    const run = runModelsCheck({ deps: hang(f), apps: APPS, identities: IDENTITIES, signal: ctrl.signal, readTimeoutMs: 10_000 });
+    setTimeout(() => ctrl.abort(), 30);
+    await expect(run).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  test("GET /models-check answers 200 with the timeout stages, and 503 with an honest text only for a drain", async () => {
+    const f = fixture();
+    const a = createAdminApp({ store: new MemoryGatewayStore(), adminToken: ADMIN, now: () => NOW, modelsCheck: (filter) => runModelsCheck({ deps: hang(f), apps: APPS, identities: IDENTITIES, filter, deadlineMs: 60, readTimeoutMs: 10_000 }) });
+    const res = await a.request("http://admin.test/models-check", { headers: { authorization: `Bearer ${ADMIN}` } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { entries: ModelsCheckEntry[] };
+    expect(entryOf(body.entries, "claude.beta").upstream.stages.at(-1)).toMatchObject({ errorClass: "timeout" });
+    const drained = createAdminApp({ store: new MemoryGatewayStore(), adminToken: ADMIN, now: () => NOW, modelsCheck: async () => { throw new DOMException("aborted", "AbortError"); } });
+    const stop = await drained.request("http://admin.test/models-check", { headers: { authorization: `Bearer ${ADMIN}` } });
+    expect(stop.status).toBe(503);
+    expect(((await stop.json()) as { error: string }).error).toContain("stopping");
+  });
+});
+
+describe("the check cache", () => {
+  const report = { generatedAt: "x", entries: [] };
+
+  test("a second request while a run is still going shares it, even after the cache age has passed", async () => {
+    let t = 0;
+    let n = 0;
+    let finish!: () => void;
+    const cached = createModelsCheckCache(1000, () => t);
+    const run = () => new Promise<typeof report>((resolve) => { n++; finish = () => resolve(report); });
+    const first = cached("k", run);
+    t = 5000;
+    const second = cached("k", run);
+    expect(n).toBe(1);
+    t = 6000;
+    finish();
+    await Promise.all([first, second]);
+    // The age counts from the end of the run (t = 6000), so the result is still fresh at 6500 and old at 7001.
+    t = 6500;
+    await cached("k", run);
+    expect(n).toBe(1);
+    t = 7001;
+    const third = cached("k", run);
+    expect(n).toBe(2);
+    finish();
+    await third;
+  });
+
+  test("a failed run leaves the cache, so the next request runs again", async () => {
+    let t = 0;
+    let n = 0;
+    const cached = createModelsCheckCache(1000, () => t);
+    await expect(cached("k", async () => { n++; throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(await cached("k", async () => (n++, report))).toBe(report);
+    expect(n).toBe(2);
+    expect(await cached("k", async () => (n++, report))).toBe(report);
+    expect(n).toBe(2);
+  });
+});
+
 describe("admin and console routes", () => {
   const admin = (withCheck: boolean) => {
     const f = fixture();
@@ -212,6 +351,7 @@ describe("admin and console routes", () => {
       store: new MemoryGatewayStore(),
       adminToken: ADMIN,
       now: () => NOW,
+      instances: { namespaces: ["ns"], log() {} },
       ...(withCheck ? { modelsCheck: (filter) => runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter }) } : {}),
     });
     return adminApp;
@@ -221,6 +361,7 @@ describe("admin and console routes", () => {
   test("GET /models-check needs the admin token, validates the query and is 404 when off", async () => {
     const a = admin(true);
     expect((await call(a, "/models-check", null)).status).toBe(401);
+    expect((await call(a, "/models-check", instancesToken(ADMIN))).status).toBe(401);
     expect((await call(a, "/models-check?provider=nope")).status).toBe(400);
     expect((await call(a, "/models-check?id=../x")).status).toBe(400);
     expect((await call(admin(false), "/models-check")).status).toBe(404);

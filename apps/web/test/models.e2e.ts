@@ -70,6 +70,8 @@ const indexOf = (): ModelsIndexResponse => ({
 });
 
 const requests: string[] = [];
+/** While true, GET /api/models answers 500, to show a first load that fails. */
+let failIndex = false;
 let server: ReturnType<typeof Bun.serve> | undefined;
 let runDir = "";
 let shortTmp = "";
@@ -85,7 +87,7 @@ async function serve(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === "/api/models") {
     requests.push(url.pathname);
-    return json(indexOf());
+    return failIndex ? json({ error: "gateway admin unreachable" }, 502) : json(indexOf());
   }
   const detail = /^\/api\/models\/([^/]+)$/.exec(url.pathname);
   if (detail) {
@@ -193,7 +195,7 @@ describe("Models page", () => {
     expect(rows.find((r) => r.includes("kimi pool"))).toContain("2 models");
     expect(rows.find((r) => r.includes("synthetic-c"))).toContain("No usable login");
     expect(rows.find((r) => r.includes("synthetic-d"))).toMatch(/2 models\s+1\s+0$/);
-    await shot("models-1-index.png");
+    await shot("r2-models-1-index.png");
   }, 60_000);
 
   test("a provider filter and only-mismatches write the URL with history replace and the URL alone rebuilds them", async () => {
@@ -218,7 +220,7 @@ describe("Models page", () => {
     const text = await mainText();
     for (const part of ["Login fingerprint 0123456789ab", "glm-5.3-flash", "t3-zai-synthetic-claude", "App error", "403", "forbidden", "Provider request", "Models parsed"]) expect(text, part).toContain(part);
     expect(text).not.toContain("glm-5.4");
-    await shot("models-2-detail-zai.png");
+    await shot("r2-models-2-detail-zai.png");
   }, 60_000);
 
   test("a pool diff shows the models missing from the gateway and the extra ones, and the app filter lives in the URL", async () => {
@@ -230,16 +232,57 @@ describe("Models page", () => {
     expect(card.toLowerCase()).toContain("extra on gateway");
     expect(card).toContain("kimi-code");
     expect(card).toContain("default");
-    await shot("models-3-detail-kimi-pool.png");
+    await shot("r2-models-3-detail-kimi-pool.png");
     await open("/models/zai.synthetic-a?diff=1&app=t3-zai-synthetic-claude", async () => (await appCards()).length === 1);
     expect(await appCards()).toEqual(["t3-zai-synthetic-claude"]);
     await open("/models/zai.synthetic-a?diff=1", async () => (await appCards()).length === 1);
     await choose("App", "All apps");
     await waitFor("the URL to drop app", 5_000, async () => (await search()) === "?diff=1");
     await open("/models/opencode.synthetic-b", async () => (await appCards()).length === 1);
-    expect(await page.eval<string>(`document.querySelector('main [data-app]').innerText`)).toContain("403");
-    await shot("models-4-detail-opencode-403.png");
+    const card403 = await page.eval<string>(`document.querySelector('main [data-app]').innerText`);
+    expect(card403).toContain("403");
+    // The gateway list is unknown, not empty: both columns say so, and neither shows a count of 0 or "None".
+    expect(card403.match(/Not available: app route failed \(403\)/g)).toHaveLength(2);
+    expect(card403.toLowerCase()).toContain("gateway (unknown)");
+    expect(card403.toLowerCase()).toContain("missing from gateway (unknown)");
+    expect(card403).not.toContain("None");
+    expect(card403).not.toContain("(0)");
+    await shot("r2-models-4-detail-opencode-403-unknown.png");
   }, 60_000);
+
+  test("the index and the details fit a phone screen without sideways scroll of the page", async () => {
+    const overflow = () => page.eval<number>("document.documentElement.scrollWidth - document.documentElement.clientWidth");
+    try {
+      for (const width of [360, 390]) {
+        await page.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: true });
+        await open("/models", async () => (await tableRows()).length === 5);
+        expect(await overflow(), `index at ${width}`).toBeLessThanOrEqual(0);
+        for (const id of ["zai.synthetic-a", "opencode.synthetic-b", "pool.kimi"]) {
+          await open(`/models/${id}`, async () => (await appCards()).length >= 1);
+          expect(await overflow(), `${id} at ${width}`).toBeLessThanOrEqual(0);
+        }
+        if (width === 360) {
+          await open("/models/opencode.synthetic-b", async () => (await appCards()).length === 1);
+          await shot("r2-models-6-detail-opencode-403-360px.png");
+        }
+      }
+    } finally {
+      await page.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+  }, 120_000);
+
+  test("a first load that fails shows the error and not the empty state", async () => {
+    failIndex = true;
+    try {
+      await open("/models", async () => (await mainText()).includes("gateway admin unreachable"));
+      const text = await mainText();
+      expect(text).not.toContain("The gateway lists no identity or pool");
+      expect(text).not.toContain("Nothing to show");
+      await shot("r2-models-5-index-failed-load.png");
+    } finally {
+      failIndex = false;
+    }
+  }, 90_000);
 
   test("an unknown entry shows the error and the page still has its way back", async () => {
     await open("/models/zai.nobody", async () => (await mainText()).includes("no such identity or pool"));

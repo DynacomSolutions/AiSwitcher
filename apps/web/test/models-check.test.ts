@@ -7,8 +7,10 @@ import {
   listSummary,
   modelsPath,
   modelsSearch,
+  appColumnNotes,
   needsCanonicalModelsSearch,
   readModelsFilters,
+  unavailableNote,
   withModelsFilter,
 } from "../src/lib/models-check.ts";
 import type { ModelsCheckApp, ModelsIndexRow, ModelsList } from "../src/types/api.ts";
@@ -67,5 +69,39 @@ describe("models filtering", () => {
     expect(listSummary(ok)).toBe("1 model");
     const bad: ModelsList = { ok: false, models: [], stages: [{ stage: "credential", ok: true, detail: "" }, { stage: "route", ok: false, detail: "", status: 403, errorClass: "forbidden" }] };
     expect(listSummary(bad)).toBe("App route: 403 forbidden");
+  });
+});
+
+describe("a list that could not be read is unknown, not empty", () => {
+  const known: ModelsList = { ok: true, models: ["a"], stages: [{ stage: "parse", ok: true, detail: "" }] };
+  const noRoute: ModelsList = { ok: false, models: [], stages: [{ stage: "credential", ok: true, detail: "" }, { stage: "route", ok: false, detail: "", status: 403, errorClass: "forbidden" }] };
+  const timedOut: ModelsList = { ok: false, models: [], stages: [{ stage: "upstream", ok: false, detail: "", errorClass: "timeout" }] };
+
+  test("the note names the stage and the status, and a read list has none", () => {
+    expect(unavailableNote(noRoute)).toBe("Not available: app route failed (403)");
+    expect(unavailableNote(timedOut)).toBe("Not available: provider request failed (timeout)");
+    expect(unavailableNote(known)).toBeUndefined();
+    // An empty list that was read is a list: no note.
+    expect(unavailableNote({ ok: true, models: [], stages: [] })).toBeUndefined();
+  });
+
+  test("a failed app route marks the gateway and the missing columns, and leaves the provider column known", () => {
+    const app = appRow({ app: "x", verdict: "app_error", list: noRoute });
+    expect(appColumnNotes(app, known)).toEqual({ gateway: "Not available: app route failed (403)", missing: "Not available: app route failed (403)" });
+  });
+
+  test("a failed provider list marks the provider and the missing columns", () => {
+    const app = appRow({ app: "x", verdict: "upstream_error", list: known });
+    expect(appColumnNotes(app, timedOut)).toEqual({ provider: "Not available: provider request failed (timeout)", missing: "Not available: provider request failed (timeout)" });
+  });
+
+  test("a match and a revoked app have no note, and a real empty difference stays a list", () => {
+    expect(appColumnNotes(appRow({ list: known }), known)).toEqual({});
+    expect(appColumnNotes(appRow({ verdict: "revoked", list: { ok: false, models: [], stages: [] } }), known)).toEqual({});
+  });
+
+  test("an app that failed counts as a problem in the index filter", () => {
+    expect(filterIndexRows([row({ mismatches: 1 })], { provider: "", diff: true, app: "" })).toHaveLength(1);
+    expect(filterApps([appRow({ verdict: "app_error", list: noRoute })], { provider: "", diff: true, app: "" })).toHaveLength(1);
   });
 });

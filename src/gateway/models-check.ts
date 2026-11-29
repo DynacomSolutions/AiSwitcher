@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { ALI_MODELS } from "../identities/ali-auth.ts";
 import type { GatewayDeps } from "./app.ts";
 import { upstreamHeaders } from "./app.ts";
+import { dayStartIct } from "./caps.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { entryName, LIST_HEADERS, listOf, mergeModelLists, poolModels, visibilityRank } from "./models-union.ts";
 import { adapterFor } from "./providers/index.ts";
+import { bounded } from "./refresh-guard.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
@@ -89,7 +91,10 @@ export interface ModelsCheckInput {
   /** The managed identities, as GET /limits lists them. */
   identities: ReadonlyArray<{ provider: GatewayProvider; identity: string }>;
   filter?: ModelsCheckFilter;
+  /** Stops the run and makes it throw an `AbortError` (the gateway drain). A run that only runs out of time never throws: see `deadlineMs`. */
   signal?: AbortSignal;
+  /** Longest the whole run may take (default 60 s). Reads that have not finished then show a `timeout` stage; the finished ones stay. */
+  deadlineMs?: number;
   /** Longest one provider read may take (default 8 s). */
   readTimeoutMs?: number;
   /** Provider reads at once across the run (default 6). One login is never read twice at once. */
@@ -99,6 +104,8 @@ export interface ModelsCheckInput {
 /** The style that an identity's own list is read in: what the provider speaks natively. */
 const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", ali: "anthropic" };
 const READ_TIMEOUT_MS = 8_000;
+const RUN_DEADLINE_MS = 60_000;
+const CAP_READ_MS = 3_000;
 const READ_CONCURRENCY = 6;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_MODEL_IDS = 500;
@@ -146,14 +153,15 @@ const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
  * A `fetch` for one run: each (URL, authorisation) pair goes upstream once, with a timeout, behind a global gate and a
  * gate of one per login. Later callers get a copy of the same answer. Only GET is allowed.
  */
-function sharedFetch(inner: typeof fetch, opts: { timeoutMs: number; concurrency: number; signal?: AbortSignal }): typeof fetch {
+function sharedFetch(inner: typeof fetch, opts: { timeoutMs: number; concurrency: number; signal?: AbortSignal; deadline: AbortSignal }): typeof fetch {
   const global = new Gate(opts.concurrency);
   const perLogin = new Map<string, Gate>();
   const memo = new Map<string, Promise<Snapshot>>();
   const read = async (url: string, init: RequestInit): Promise<Snapshot> => {
     const timeout = AbortSignal.timeout(opts.timeoutMs);
-    const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+    const signal = AbortSignal.any([...(opts.signal ? [opts.signal] : []), opts.deadline, timeout]);
     try {
+      if (signal.aborted) throw new Error("stopped before the request");
       const res = await inner(url, { ...init, signal, redirect: "manual" });
       const reader = res.body?.getReader();
       const chunks: Uint8Array[] = [];
@@ -179,7 +187,7 @@ function sharedFetch(inner: typeof fetch, opts: { timeoutMs: number; concurrency
       return { status: res.status, statusText: res.statusText, contentType: res.headers.get("content-type"), text: new TextDecoder().decode(bytes), truncated };
     } catch {
       if (opts.signal?.aborted) throw new DOMException("aborted", "AbortError");
-      throw new ReadError(timeout.aborted ? "timeout" : "network");
+      throw new ReadError(timeout.aborted || opts.deadline.aborted ? "timeout" : "network");
     }
   };
   return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -252,7 +260,9 @@ const failStage = (stage: ModelsStageId, detail: string, extra: Partial<ModelsSt
 
 export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsCheckReport> {
   const { apps, filter } = input;
-  const memoFetch = sharedFetch(input.deps.fetch, { timeoutMs: input.readTimeoutMs ?? READ_TIMEOUT_MS, concurrency: input.concurrency ?? READ_CONCURRENCY, ...(input.signal ? { signal: input.signal } : {}) });
+  // The whole-run deadline is not an abort of the caller: reads that it stops become `timeout` stages and the run still returns its report.
+  const deadline = AbortSignal.timeout(input.deadlineMs ?? RUN_DEADLINE_MS);
+  const memoFetch = sharedFetch(input.deps.fetch, { timeoutMs: input.readTimeoutMs ?? READ_TIMEOUT_MS, concurrency: input.concurrency ?? READ_CONCURRENCY, deadline, ...(input.signal ? { signal: input.signal } : {}) });
   const deps: GatewayDeps = { ...input.deps, fetch: memoFetch };
   const signal = input.signal ?? new AbortController().signal;
   const reads = new Map<string, Promise<MemberRead>>();
@@ -301,7 +311,7 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
       const cls = err instanceof ReadError ? err.errorClass : "network";
-      stages.push(failStage("upstream", cls === "timeout" ? "the provider did not answer in time" : "the provider could not be reached", { errorClass: cls }));
+      stages.push(failStage("upstream", cls === "timeout" ? (deadline.aborted ? "the check ran out of time before the provider answered" : "the provider did not answer in time") : "the provider could not be reached", { errorClass: cls }));
       return { list: { ok: false, models: [], stages }, fingerprint };
     }
     const text = await res.text();
@@ -330,6 +340,16 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
   async function readApp(app: GatewayApp): Promise<{ list: ModelsList; members: string[] }> {
     const stages: ModelsStage[] = [];
     let members: string[] = [];
+    // The real route applies the daily token cap before it reads any member, so an app over its cap answers 429 and nothing else.
+    // This is a read of the ledger; it never counts a call. The daily count of list, search and speech calls has no read-only reader in the store
+    // (only `bumpSideCount`, which counts), so that cap is not checked here. Like the real route, an unreadable ledger lets the check go on.
+    if (app.dailyTokens !== undefined) {
+      const used = await bounded((async () => deps.store.usageSince(app.name, dayStartIct(deps.now())))(), CAP_READ_MS, "daily token cap check").catch(() => undefined);
+      if (used !== undefined && used >= app.dailyTokens) {
+        stages.push(failStage("route", `the daily token cap of this app is reached (${used} of ${app.dailyTokens} tokens today), so the gateway answers 429`, { status: 429, errorClass: "rate_limited" }));
+        return { list: { ok: false, models: [], stages }, members };
+      }
+    }
     try {
       members = await allowedMembers(app, deps);
     } catch {
@@ -359,7 +379,9 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
     const res = await poolModels({ app, deps, style: app.style, url: route.url, incoming: new Headers(LIST_HEADERS[app.style]), signal, single: false });
     const text = await res.text().catch(() => "");
     if (!res.ok) {
-      stages.push(failStage("route", errorText(text), { status: res.status, errorClass: classOfStatus(res.status) }));
+      // A request that the run deadline stopped reaches the route code as a failed read, which it answers with a 5xx.
+      if (deadline.aborted && res.status >= 500) stages.push(failStage("route", "the check ran out of time before the provider answered", { errorClass: "timeout" }));
+      else stages.push(failStage("route", errorText(text), { status: res.status, errorClass: classOfStatus(res.status) }));
       return { list: { ok: false, models: [], stages }, members };
     }
     let json: unknown;
@@ -441,16 +463,36 @@ export function isEntryId(v: string): boolean {
   return /^(?:pool\.(?:claude|codex|kimi|grok|zai|ali|opencode)|(?:claude|codex|kimi|grok|zai|ali|opencode)\.[a-z0-9][a-z0-9-]*)$/.test(v);
 }
 
-/** Single-flight and short cache around `runModelsCheck`, so a busy page never makes the providers answer the same question again. */
+/**
+ * Single-flight and short cache around `runModelsCheck`, so a busy page never makes the providers answer the same question again.
+ * A second request for a key whose run is still going shares that run, however long it takes. The age of a result counts from the end of its
+ * run, so a slow run is not served as stale the moment it ends. A failed run leaves the cache, and only the run that failed removes its own entry.
+ */
 export function createModelsCheckCache(ttlMs = 30_000, now: () => number = Date.now): (key: string, run: () => Promise<ModelsCheckReport>) => Promise<ModelsCheckReport> {
-  const cache = new Map<string, { at: number; value: Promise<ModelsCheckReport> }>();
+  interface Slot {
+    at: number;
+    settled: boolean;
+    value: Promise<ModelsCheckReport>;
+  }
+  const cache = new Map<string, Slot>();
   return (key, run) => {
     const hit = cache.get(key);
-    if (hit && now() - hit.at < ttlMs) return hit.value;
-    const value = run();
-    cache.set(key, { at: now(), value });
-    value.catch(() => cache.delete(key));
-    if (cache.size > 64) for (const [k, v] of cache) if (now() - v.at >= ttlMs) cache.delete(k);
+    if (hit && (!hit.settled || now() - hit.at < ttlMs)) return hit.value;
+    const slot: Slot = { at: now(), settled: false, value: undefined as unknown as Promise<ModelsCheckReport> };
+    const value = (async () => run())().then(
+      (report) => {
+        slot.at = now();
+        slot.settled = true;
+        return report;
+      },
+      (err: unknown) => {
+        if (cache.get(key)?.value === value) cache.delete(key);
+        throw err;
+      },
+    );
+    slot.value = value;
+    cache.set(key, slot);
+    if (cache.size > 64) for (const [k, v] of cache) if (v.settled && now() - v.at >= ttlMs) cache.delete(k);
     return value;
   };
 }
