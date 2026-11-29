@@ -2181,12 +2181,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const counts = plainCall ? undefined : tap.result();
     // An error inside a 200 answer: the status line said success, the body said otherwise. It is logged and counted, and
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
+    // A Gemini line carries no upstream message: Google's message can name the member's project.
     const inBody = httpStatus < 400 && !recorded ? tap.streamError() : undefined;
     if (inBody) {
       try {
         const requestId = inBody.requestId ?? upstreamRequestId(up.headers);
         deps.metrics.streamError?.({ app: app.name, provider: app.provider, event: inBody.event, errorType: inBody.type });
-        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: adapter.usageStyle(style), ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
+        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: adapter.usageStyle(style), ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message && app.provider !== "gemini" ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
       } catch {
         // Observation must never affect the response.
       }

@@ -351,6 +351,20 @@ describe("usage tap: gemini", () => {
     expect(tap.streamError()?.message).toBe("overloaded");
   });
 
+  test("the stream_error log line of a Gemini call holds no upstream message and no project id", async () => {
+    const wire = event({ error: { code: 503, message: `The model is overloaded for project ${projectOf("a")}; retry later`, status: "UNAVAILABLE" } });
+    const r = await rig(() => sse(wire));
+    const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    // The client gets Google's answer as it came; the log line names the code only.
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(wire);
+    const lines = r.logs.filter((l) => l.event === "stream_error");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ upstream: "gemini", http: 200, type: "error", code: "503" });
+    expect(lines[0]).not.toHaveProperty("message");
+    expect(JSON.stringify(r.logs)).not.toContain(projectOf("a"));
+  });
+
   test("a Code Assist answer is read inside its envelope: a JSON body and SSE data lines give the same counts", () => {
     const response = { candidates: [{ finishReason: "STOP", content: { parts: [{ functionCall: { name: "read_file", args: { path: "x" } } }, { text: "t" }] } }], usageMetadata: usage, modelVersion: "gemini-synthetic-1" };
     const json = new UsageTap("gemini", "application/json");
