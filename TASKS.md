@@ -580,3 +580,14 @@ ETA: 2026-11-30 12:00 ICT
 |---|---|---|---|---|---|---|---|
 | 422 | Sign in to Google One AI (Antigravity) from the console and keep the login renewed | done | claude | gateway-gemini-login | | | Route is the owner's choice against Google's terms (29 Nov).<br>https://github.com/DynacomSolutions/AiSwitcher/pull/960 merged 29 Nov, ships in v0.5.136.<br>The OAuth client id and secret come from the deployment, never from the repository. |
 | 423 | Gemini provider in the gateway: v1internal envelope, answer unwrap, usage tap, model lists, errors | done | claude | gateway-gemini-provider | 24.422 | | https://github.com/DynacomSolutions/AiSwitcher/pull/961 merged 29 Nov, ships in v0.5.136.<br>Route is the owner's choice against Google's terms (29 Nov).<br>Two Opus reviews, all findings fixed. Limits and holds follow in step 4. |
+
+## 25. Provider completeness: CLI, gateway apps and T3 entries
+ETA: 2026-12-01 12:00 ICT
+Owner rules of 29 Nov 2026: every provider ships with its CLI, every identity and pool gets its gateway apps, and T3 lists everything the gateway serves.
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 430 | Every provider ships with its CLI: install, pin, update and upgrade in AIS and the same pin in the pod images | todo | claude | | | 2026-11-30 18:00 ICT | Owner rule 29 Nov: "Just like zcode, when we add a provider in AIS it MUST include the support for its CLI".<br>Applies now to gemini (Gemini CLI) and zcode.<br>A provider with no CLI support must fail a test. |
+| 431 | Adding an identity or pool creates its gateway apps in the same step | in_progress | claude | gateway-apps-ensure | | 2026-11-29 19:15 ICT | Owner rule 29 Nov: create the required apps for each new identity and pool, via the gateway.<br>Work is row 21.434. |
+| 432 | Audit: every T3 provider instance goes through the gateway with its gateway token | in_progress | claude | | 25.431 | 2026-11-29 20:30 ICT | Owner rule 29 Nov: "absolutely no provider in T3 goes direct".<br>By code every planned instance needs a gateway app token; the live table needs `ais gateway t3-instances --audit` on each T3 pod. |
+| 433 | T3 provider entries are generated from the gateway: every provider, identity, pool and model | todo | claude | | 25.430 | 2026-11-30 18:00 ICT | Owner rule 29 Nov: "the provider entries MUST be dynamic for T3 ... EVERYTHING in the AIS Gateway. ALWAYS."<br>Replaces the fixed kinds in plan.ts and sync.ts with a protocol driver table and one provider registry.<br>Removes the duplicate Grok and OpenCode entries (.cluster 194.1011). Starts after Google. |
