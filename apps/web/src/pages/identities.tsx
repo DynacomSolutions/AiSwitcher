@@ -538,7 +538,8 @@ function AddGatewayIdentityDialog({
   registry: RegistryDto;
   onClose: () => void;
 }) {
-  const tool = registry.toolName;
+  // Only a wrapped tool reaches this dialog (the page offers no add action on a read-only registry).
+  const tool = registry.toolName as ToolName;
   const navigate = useNavigate();
   const invalidate = useInvalidateIdentities();
   const poolsQuery = usePoolsUsageQuery();
@@ -678,13 +679,16 @@ function AddGatewayIdentityDialog({
 }
 
 function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: (tool: string, identity: string) => AuthEntry | undefined }) {
+  // A read-only registry (a gateway-only provider such as gemini) offers no wrapper action, so the handlers below only run for a wrapped tool.
+  const readOnly = registry.readOnly === true;
+  const wrappedTool = registry.toolName as ToolName;
   const [editing, setEditing] = useState<IdentityRef | null>(null);
   const [managing, setManaging] = useState<{ ref: IdentityRef; kind: "directories" | "aliases" } | null>(null);
   const [deleting, setDeleting] = useState<IdentityRef | null>(null);
   const [retiring, setRetiring] = useState<IdentityRef | null>(null);
   const invalidate = useInvalidateIdentities();
   const unretire = useMutation({
-    mutationFn: (identity: IdentityDto) => api.unretireIdentity(registry.toolName, identity.name),
+    mutationFn: (identity: IdentityDto) => api.unretireIdentity(wrappedTool, identity.name),
     onSuccess: (_data, identity) => {
       invalidate();
       toast.success("Identity unretired", {
@@ -699,7 +703,9 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
   if (registry.identities.length === 0) {
     return (
       <p className="rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
-        No identities in this registry yet. Use "New identity" to add one.
+        {readOnly
+          ? `No ${registry.toolName} logins yet. Sign one in on the Auth page.`
+          : 'No identities in this registry yet. Use "New identity" to add one.'}
       </p>
     );
   }
@@ -743,7 +749,15 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                   {identity.label}
                 </TableCell>
                 <TableCell>
-                  <IdentityColourPicker tool={registry.toolName} identity={identity}>
+                  {readOnly ? (
+                    <span
+                      aria-label={`Colour of ${identity.name}`}
+                      title={`Session colour: auto (effective ${identity.effectiveColour})`}
+                      className="flex size-6 items-center justify-center rounded-full border border-border"
+                      style={{ backgroundColor: identity.effectiveColour }}
+                    />
+                  ) : (
+                  <IdentityColourPicker tool={wrappedTool} identity={identity}>
                     <button
                       type="button"
                       aria-label={`Change colour of ${identity.name}`}
@@ -756,6 +770,7 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                       ) : null}
                     </button>
                   </IdentityColourPicker>
+                  )}
                 </TableCell>
                 <TableCell>
                   {auth ? (
@@ -802,6 +817,7 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                   </div>
                 </TableCell>
                 <TableCell>
+                  {readOnly ? null : (
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="ghost" size="icon-sm" aria-label={`Actions for ${identity.name}`}>
@@ -809,19 +825,19 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      <DropdownMenuItem onSelect={() => setEditing({ tool: registry.toolName, identity })}>
+                      <DropdownMenuItem onSelect={() => setEditing({ tool: wrappedTool, identity })}>
                         Edit details
                       </DropdownMenuItem>
                       <DropdownMenuItem
                         onSelect={() =>
-                          setManaging({ ref: { tool: registry.toolName, identity }, kind: "directories" })
+                          setManaging({ ref: { tool: wrappedTool, identity }, kind: "directories" })
                         }
                       >
                         Directory patterns...
                       </DropdownMenuItem>
                       <DropdownMenuItem
                         onSelect={() =>
-                          setManaging({ ref: { tool: registry.toolName, identity }, kind: "aliases" })
+                          setManaging({ ref: { tool: wrappedTool, identity }, kind: "aliases" })
                         }
                       >
                         Aliases...
@@ -834,19 +850,20 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                       ) : (
                         <DropdownMenuItem
                           variant="destructive"
-                          onSelect={() => setRetiring({ tool: registry.toolName, identity })}
+                          onSelect={() => setRetiring({ tool: wrappedTool, identity })}
                         >
                           Retire identity...
                         </DropdownMenuItem>
                       )}
                       <DropdownMenuItem
                         variant="destructive"
-                        onSelect={() => setDeleting({ tool: registry.toolName, identity })}
+                        onSelect={() => setDeleting({ tool: wrappedTool, identity })}
                       >
                         Delete identity...
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
+                  )}
                 </TableCell>
               </TableRow>
               );
@@ -899,7 +916,7 @@ export function IdentitiesPage() {
         updatedAt={query.dataUpdatedAt}
         actions={
           <div className="flex items-center gap-2">
-            {active && canAddGatewayIdentity(active.toolName) ? (
+            {active && !active.readOnly && canAddGatewayIdentity(active.toolName) ? (
               <Button size="sm" onClick={() => setAddingFor(active)}>
                 <Plus aria-hidden />
                 Add identity
@@ -908,7 +925,8 @@ export function IdentitiesPage() {
             <Button
               size="sm"
               variant={active && canAddGatewayIdentity(active.toolName) ? "outline" : "default"}
-              disabled={!active}
+              disabled={!active || active.readOnly === true}
+              title={active?.readOnly ? "This provider has no wrapper: sign an identity in on the Auth page." : undefined}
               onClick={() => active && setCreatingFor(active)}
             >
               <Plus aria-hidden />
@@ -948,13 +966,18 @@ export function IdentitiesPage() {
           <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]" title={active.path}>
             {active.path}
           </p>
+          {active.readOnly ? (
+            <p className="text-xs text-muted-foreground" data-slot="read-only-registry">
+              Read-only: {active.toolName} is a gateway provider with no wrapper, so its logins come from the gateway member store. Sign in and manage them on the Auth page.
+            </p>
+          ) : null}
           <RegistryTable key={active.toolName} registry={active} authFor={authFor} />
         </div>
       ) : null}
 
       {addingFor ? <AddGatewayIdentityDialog registry={addingFor} onClose={() => setAddingFor(null)} /> : null}
       {creatingFor ? (
-        <CreateIdentityDialog tool={creatingFor.toolName} onClose={() => setCreatingFor(null)} />
+        <CreateIdentityDialog tool={creatingFor.toolName as ToolName} onClose={() => setCreatingFor(null)} />
       ) : null}
     </div>
   );

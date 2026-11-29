@@ -327,6 +327,11 @@ highlight source for `aistui --overview`; at most one pane carries it.
 }
 ```
 
+The list holds one registry per wrapped tool, then one per gateway-only provider (a provider in `GATEWAY_PROVIDERS` with no tool
+config, today `gemini`). A gateway-only registry has `"readOnly": true`, a `path` of the gateway member store folder and one identity
+per stored login (`configDir` is its member folder). No mutation below applies to it: the routes answer 404 for tool `gemini`.
+Sign-in is `POST /api/auth/login` with tool `gemini`.
+
 Mutations (all return the updated registry entry; body is JSON):
 
 | Route | Body |

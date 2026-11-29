@@ -434,11 +434,11 @@ class Rig {
   }
 }
 
-async function rig(answer: (call: Call, who: string) => Response, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined; rejections?: string[] } = {}): Promise<Rig> {
+async function rig(answer: (call: Call, who: string) => Response, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined; rejections?: string[]; app?: Partial<GatewayApp> } = {}): Promise<Rig> {
   const r = new Rig();
   const store = new MemoryGatewayStore();
   r.ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
   await store.putApp(app);
   const t = generateToken();
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: new Date(T0).toISOString() });
@@ -854,6 +854,25 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     r.readings.set("a", full(false));
     expect((await r.call("gemini-4-neon")).status).toBe(429);
     expect(r.calls).toHaveLength(1);
+  });
+
+  test("credits are drawn only for a FULL window: a member over the reserve but under 100% stays refused, on the pin path and the pool path", async () => {
+    const partial = (util: number): PoolUsage => ({ ...full(true), status: "live", windows: [{ label: "five-hour", utilization: util, resetsAt: new Date(T0 + 3_600_000).toISOString(), model: "Gemini" }] });
+    creditsOn();
+    const pin = await rig(() => ok("paid"), { members: ["a"], app: { target: { kind: "pin", identity: "a" }, reservePercent: 80 } });
+    pin.readings.set("a", partial(85));
+    expect((await pin.call("gemini-4-neon")).status).toBe(429);
+    expect(pin.calls).toHaveLength(0);
+    pin.readings.set("a", partial(100));
+    expect((await pin.call("gemini-4-neon")).status).toBe(200);
+    expect(pin.calls).toHaveLength(1);
+    const pool = await rig(() => ok("paid"), { members: ["a"], app: { reservePercent: 80 } });
+    pool.readings.set("a", partial(85));
+    expect((await pool.call("gemini-4-neon")).status).toBe(429);
+    expect(pool.calls).toHaveLength(0);
+    pool.readings.set("a", partial(100));
+    expect((await pool.call("gemini-4-neon")).status).toBe(200);
+    expect(pool.calls).toHaveLength(1);
   });
 
   test("a false 429 is decided on the request's family only: a full third-party window does not hide room for Gemini", async () => {

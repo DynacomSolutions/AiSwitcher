@@ -209,7 +209,9 @@ src/
     agent-session.ts       session id of a running agent (tool session file, open files)
     registries.ts          registry listing + all mutations via cli/identities/actions.ts's
                             pure functions + store.ts atomic save; optional apiKey at create
-                            time forwarded to writeZaiAuthFile/writeAliAuthFile
+                            time forwarded to writeZaiAuthFile/writeAliAuthFile;
+                            GATEWAY_ONLY_READERS adds a read-only row per gateway provider with
+                            no tool config (gemini), typed so a new one must add a reader
     auth.ts                per-identity auth health probes (file presence + shape +
                             expiry reads, never secret values) and fix actions: zai/ali
                             key writes, ali console-cookie paste, kimi token refresh

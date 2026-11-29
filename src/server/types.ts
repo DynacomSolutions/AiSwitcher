@@ -1,5 +1,9 @@
 import type { AccountWithShared } from "../identities/account-info.ts";
+import type { GatewayProvider } from "../gateway/types.ts";
 import type { ToolConfig } from "../identities/types.ts";
+
+/** A provider the gateway serves that is no wrapped tool (today: gemini). Derived, so a new gateway provider without a tool config appears here and in the registry table at once. */
+export type GatewayOnlyProvider = Exclude<GatewayProvider, ToolConfig["toolName"]>;
 
 /** Shared response/body types for the console API. docs/API.md is the
  * human-readable contract; this is the implementation-side mirror. The two
@@ -113,7 +117,10 @@ export interface IdentityDto {
 }
 
 export interface RegistryDto {
-  toolName: ToolConfig["toolName"];
+  /** A gateway-only provider (gemini) has no wrapper and no tool config: its row is read-only (`readOnly`). */
+  toolName: ToolConfig["toolName"] | GatewayOnlyProvider;
+  /** True for a gateway-only provider: the identities come from the gateway member store, so wrapper actions (edit, directories, aliases, retire, delete) do not apply. Sign in on the Auth page. */
+  readOnly?: true;
   path: string;
   identities: IdentityDto[];
   chromeProfileOverrides?: Array<{ directories: string[]; targetIdentity: string; label?: string }>;

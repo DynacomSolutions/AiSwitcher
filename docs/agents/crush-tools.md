@@ -557,6 +557,18 @@ unknown.
   surfacing a read as a genuine failure — not a blind "retry everything"
   policy, just this specific, observed transient-open failure class.
 
+#### zai gateway addendum (2026-11-29): the gateway routes by path family
+
+Z.ai serves OpenAI chat completions (`https://api.z.ai/api/coding/paas/v4`) and Anthropic messages
+(`https://api.z.ai/api/anthropic`) with the same key. The gateway therefore picks the upstream family from the
+request path, not only from the app's style (`effectiveStyle` in `src/gateway/routes.ts`): a POST of
+`/chat/completions` or `/v1/chat/completions` goes to the OpenAI base, and a POST of `/v1/messages` or
+`/v1/messages/count_tokens` goes to the Anthropic base. The usage tap, the error shape and the caps follow that
+family. Other paths keep the app's style. Reason: the T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI
+chat client) uses the Anthropic-style pool app `agents-zai`. Its chat request reached `.../api/anthropic/chat/completions`
+and the turn failed with `Incomplete model stream: no supported terminal reason`. No gateway app was changed for the fix.
+Tests: `test/gateway/zai-path-family.test.ts`.
+
 ### ali case study (2026-08-07): Alibaba Cloud Model Studio's Token plan, the second crush-backed tool
 
 `ali` is the sixth wrapped tool and the second fake proxy identity for the

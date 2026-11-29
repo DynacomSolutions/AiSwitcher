@@ -97,10 +97,12 @@ export async function memberUsages(
 
 /**
  * True when a full member can still serve a request: Google draws purchased credits past the plan windows, the owner setting sends
- * `enabledCreditTypes`, and the member has a credit balance. Without the setting a full Gemini member stays refused.
+ * `enabledCreditTypes`, and the member has a credit balance. Credits are drawn only for a FULL window (100% or more), never
+ * for a member that is merely over the app's reserve. Without the setting a full Gemini member stays refused.
  */
 export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undefined): boolean {
-  return app.provider === "gemini" && usage?.extraUsage?.available === true && geminiCreditTypes().length > 0;
+  const util = reserveUtilisationOf(usage);
+  return app.provider === "gemini" && util !== undefined && util >= 100 && usage?.extraUsage?.available === true && geminiCreditTypes().length > 0;
 }
 
 /**

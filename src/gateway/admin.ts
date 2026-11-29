@@ -16,7 +16,7 @@ import { adapterFor } from "./providers/index.ts";
 import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
-import type { ApiStyle, GatewayApp, GatewayProvider, TokenRecord, UsageHistoryRow } from "./types.ts";
+import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -36,7 +36,7 @@ const MAX_USAGE_DAYS = 90;
 /** Sessions that `GET /usage/sessions` lists at most (newest first); `truncated` and `totals` tell a client about the rest. */
 const MAX_SESSION_ROWS = 1000;
 
-const PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
+const PROVIDERS: readonly GatewayProvider[] = GATEWAY_PROVIDERS;
 /** Managed providers checked by GET /limits. Providers without a usage reader do not replace host data. Gemini reads its quota summary from Google. */
 export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
 /** Providers with a Gateway usage reader. Other providers must not replace host-derived rows with empty Gateway data. */
