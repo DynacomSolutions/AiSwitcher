@@ -808,6 +808,8 @@ export class TabManager {
       s.adopted = new Set(ids.filter(id => o.adopted.has(id)));
       const approved = ids.filter(id => o.approved?.has(id));
       if (approved.length > 0) s.approved = new Set(approved); else delete s.approved;
+      // refreshAgents skips a session without a label, so it cannot move the record to the caller: do it here, or the dead old holder stays on the record and a later session of the chat takes the group from the live caller.
+      for (const r of this.agents.values()) if (r.groupId === o.groupId && r.holder === oid) r.holder = ref.id;
       this.sessions.delete(oid);
       this.lastSeen.delete(oid);
       this.lastCall.delete(oid);
@@ -1180,7 +1182,7 @@ export class TabManager {
   /**
    * adopt_tab on a tab that another session of the same identity owns, when that session is dead: not live (no call for HOLDER_LIVE_MS,
    * none running), not a chat panel, holding no grant. The tab leaves the old session so the caller can take it. A live holder keeps it.
-   * The approved flag goes with the tab, and the chat record stops counting it as owned, so the old chat cannot take it back later.
+   * The tab joins the caller's session at once, with the approved flag, and the chat record stops counting it as owned, so the old chat cannot take it back later.
    * Returns false when the tab stays with its holder.
    */
   releaseDeadHolder(ref: SessionRef, tabId: number): boolean {
@@ -1189,10 +1191,13 @@ export class TabManager {
     const o = this.sessions.get(oid)!;
     // The same session id under another identity is another session: never given up.
     if (oid === ref.id || o.identity !== ref.identity || o.chat === true || this.holderLive(oid) || this.queues.has(oid) || this.grantedGroups(oid).length > 0) return false;
+    // The tab moves to the caller in this same synchronous step: addToSession runs later in the queue of the caller, and a tab without an owner in between could be adopted by a session of another identity.
+    const s = this.session(ref);
     o.tabIds.delete(tabId);
     o.adopted.delete(tabId);
+    s.tabIds.add(tabId);
+    s.adopted.add(tabId);
     if (o.approved?.delete(tabId)) {
-      const s = this.session(ref);
       s.approved ??= new Set();
       s.approved.add(tabId);
     }

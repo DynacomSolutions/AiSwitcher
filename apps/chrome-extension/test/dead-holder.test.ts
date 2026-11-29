@@ -166,6 +166,66 @@ describe("a session without a label", () => {
   });
 });
 
+describe("a session without a label that reclaims by chat id", () => {
+  test("becomes the holder of the record: a later session with the label cannot take the group from it", async () => {
+    const t = setup();
+    const NOLABEL = { id: "sess-n", identity: "alice", label: "", chatId: "thread-1" };
+    const LATER = { id: "sess-m", identity: "alice", label: A.label, chatId: "thread-1" };
+    const id = await t.create(A, "https://app.example.com/1");
+    await t.tabs.refreshAgents();
+    clock += HOLDER_LIVE_MS + 1000; // A is not live
+    expect(t.json(await t.call("tabs_context", {}, NOLABEL)).sessionTabs.map((x: { tabId: number }) => x.tabId)).toEqual([id]);
+    clock += 60_000;
+    await t.call("tabs_context", {}, NOLABEL); // NOLABEL is live
+    expect(t.json(await t.call("tabs_context", {}, LATER)).sessionTabs).toEqual([]);
+    expect(t.tabs.owns("sess-n", id, "alice")).toBe(true);
+    expect(t.tabs.owns("sess-m", id, "alice")).toBe(false);
+    expect([...(t.tabs as unknown as { agents: Map<string, { holder: string }> }).agents.values()].map(r => r.holder)).toEqual(["sess-n"]);
+  });
+});
+
+describe("adopt_tab hand-over is atomic", () => {
+  test("a session of another identity cannot adopt the tab while the caller's own queue is busy", async () => {
+    const t = setup();
+    const id = await t.create(A, "https://app.example.com/1");
+    clock += HOLDER_LIVE_MS + 1000;
+    // Queued work of B: it holds the queue of B after the release, so addToSession of B has not run yet.
+    let open!: () => void;
+    const gate = new Promise<void>(r => { open = r; });
+    let released!: () => void;
+    const afterRelease = new Promise<void>(r => { released = r; });
+    const serial = (t.tabs as unknown as { serial: (id: string, w: () => Promise<void>) => Promise<void> }).serial.bind(t.tabs);
+    const original = t.tabs.releaseDeadHolder.bind(t.tabs);
+    t.tabs.releaseDeadHolder = (ref, tabId) => {
+      const ok = original(ref, tabId);
+      void serial(ref.id, () => gate);
+      released();
+      return ok;
+    };
+    const adopting = t.call("adopt_tab", { tabId: id }, B);
+    await afterRelease;
+    expect(t.tabs.owns("sess-b", id, "alice")).toBe(true); // already B's, before addToSession runs
+    expect(await t.call("adopt_tab", { tabId: id }, EVIL)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(t.tabs.owns("sess-e", id, "bob")).toBe(false);
+    open();
+    expect((await adopting).ok).toBe(true);
+    expect(t.tabs.owns("sess-b", id, "alice")).toBe(true);
+    expect(t.tabs.owns("sess-e", id, "bob")).toBe(false);
+  });
+
+  test("a holder with queued work keeps its tab", async () => {
+    const t = setup();
+    const id = await t.create(A, "https://app.example.com/1");
+    clock += HOLDER_LIVE_MS + 1000;
+    let open!: () => void;
+    const gate = new Promise<void>(r => { open = r; });
+    void (t.tabs as unknown as { serial: (id: string, w: () => Promise<void>) => Promise<void> }).serial("sess-a", () => gate);
+    expect(await t.call("adopt_tab", { tabId: id }, B)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(t.tabs.owns("sess-a", id, "alice")).toBe(true);
+    open();
+  });
+});
+
 describe("a later session of the same chat id regains its tabs", () => {
   test("the label changed (a thread title arrived): the new session owns the old tabs and can close them", async () => {
     const t = setup();
