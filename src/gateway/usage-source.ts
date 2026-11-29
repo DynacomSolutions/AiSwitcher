@@ -14,7 +14,8 @@ import { usageFromLimits } from "../identities/pool/grant-file-adapter.ts";
 import type { GatewayProvider } from "./types.ts";
 import { bounded } from "./refresh-guard.ts";
 import type { SharedReading, UsageReadings } from "./usage-readings.ts";
-import { redactText } from "./upstream-error.ts";
+import { redactLinks, redactText } from "./upstream-error.ts";
+import { googleVerificationUrl } from "./gemini-wire.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
 
 export const USAGE_TTL_MS = 45_000;
@@ -332,6 +333,23 @@ interface Entry {
 }
 
 /**
+ * `redactText` for the stored failure text, except that a Google account verification link (see `googleVerificationUrl`) stays whole:
+ * the Limits page must show it, and the token rules of `redactText` would cut or hide its long query values. Any other link goes
+ * through `redactText` as before.
+ */
+function redactKeepingVerificationLinks(text: string): string {
+  const kept: string[] = [];
+  const masked = text.replace(/https:\/\/[^\s"'<>)\]]{1,2048}/gi, (match) => {
+    const trimmed = match.replace(/[.,;:!?]+$/, "");
+    const url = googleVerificationUrl(trimmed);
+    if (!url) return match;
+    kept.push(url);
+    return `KEPTLINK${kept.length - 1}X${match.slice(trimmed.length)}`;
+  });
+  return redactText(masked).replace(/KEPTLINK(\d+)X/g, (_all, i: string) => kept[Number(i)] ?? "<link>");
+}
+
+/**
  * Usage figures cached per provider and identity. A request never waits on the
  * usage API: a cold miss answers "no figure" and fills in the background, a
  * stale entry is served while one refresh (single-flight) runs. "unavailable"
@@ -382,14 +400,16 @@ export function createUsageSource(opts: {
   const setState = (provider: GatewayProvider, identity: string, state: "ok" | "failed", error?: string): void => {
     const key = keyOf(provider, identity);
     // The text is redacted before it is stored or logged: a parse error can repeat part of the input (a token header, for example).
-    if (error !== undefined) error = redactText(error);
+    const stored = error === undefined ? undefined : redactKeepingVerificationLinks(error);
+    // A link (a Google verification link, for example) can carry account ids: the stored text keeps it for the Limits page, the log never does.
+    const logged = error === undefined ? undefined : redactText(redactLinks(error));
     // The newest failure text stays for the Limits page, which shows why a card is cached. A good read clears it.
-    if (state === "failed") lastFailure.set(key, { error: error ?? "no reading", at: new Date(now()).toISOString() });
+    if (state === "failed") lastFailure.set(key, { error: stored ?? "no reading", at: new Date(now()).toISOString() });
     else lastFailure.delete(key);
     const before = lastState.get(key);
     if (before === state || (before === undefined && state === "ok")) return;
     lastState.set(key, state);
-    log(JSON.stringify({ event: "usage-read", provider, identity, outcome: state === "failed" ? "failed" : "recovered", ...(state === "failed" ? { error } : {}) }));
+    log(JSON.stringify({ event: "usage-read", provider, identity, outcome: state === "failed" ? "failed" : "recovered", ...(state === "failed" ? { error: logged } : {}) }));
   };
   /** Notes one upstream read. A provider with no usage reader has no source, so it never counts as a failure. */
   const noteOutcome = (provider: GatewayProvider, identity: string, u: PoolUsage | undefined, backoff: boolean): void => {

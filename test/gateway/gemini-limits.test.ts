@@ -920,8 +920,25 @@ describe("gemini limits: errors reach the client and the console, never silently
       expect(viaMessage.note).toContain("(Verify your account to continue: <link>)");
     });
 
+    test("appeal_url and appealUrl keys are read too, under the same host rule", async () => {
+      for (const key of ["appeal_url", "appealUrl", "verification_url", "verifyUrl"]) {
+        const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { [key]: VERIFY_URL })])), () => T0);
+        expect(usage.note).toContain(`open ${VERIFY_URL} while`);
+      }
+      const bad = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { appeal_url: "https://www.google.com/url?q=x" })])), () => T0);
+      expect(bad.note).not.toContain("www.google.com");
+      expect(bad.note).toContain("open the Antigravity or Gemini app");
+    });
+
+    test("only the ErrorInfo reason marks VALIDATION_REQUIRED: the words of the message alone do not", () => {
+      const d = googleErrorDetail(refusalBody([INFO("SERVICE_DISABLED")], `Verify your account to continue: ${VERIFY_URL}`));
+      expect(d?.validationRequired).toBeUndefined();
+      expect(d?.validationUrl).toBeUndefined();
+      expect(geminiValidationRequired(new TextEncoder().encode(refusalBody([], "Verify your account to continue.")))).toBe(false);
+    });
+
     test("a link on another host is never shown: the note names the apps instead", async () => {
-      for (const url of ["https://evil.example.com/verify", "https://accounts.google.com.example.com/x", "http://accounts.google.com/x", "https://user@accounts.google.com/x", "https://accounts.google.com:8443/x", "javascript:alert(1)"]) {
+      for (const url of ["https://evil.example.com/verify", "https://accounts.google.com.example.com/x", "http://accounts.google.com/x", "https://user@accounts.google.com/x", "https://accounts.google.com:8443/x", "javascript:alert(1)", "https://www.google.com/url?q=https://evil.example.com", "https://sites.google.com/view/x", "https://mail.google.com/x", "https://google.com/verify"]) {
         const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: url })])), () => T0);
         expect(usage.note).not.toContain("example.com");
         expect(usage.note).not.toContain("javascript");
@@ -957,7 +974,7 @@ describe("gemini limits: errors reach the client and the console, never silently
       expect(googleVerificationUrl(VERIFY_URL)).toBe(VERIFY_URL);
       expect(googleVerificationUrl("https://support.google.com/accounts/answer/1")).toBe("https://support.google.com/accounts/answer/1");
       expect(googleVerificationUrl("https:\\/\\/accounts.google.com\\/signin")).toBe("https://accounts.google.com/signin");
-      for (const bad of ["https://google.com.example.com/x", "https://example.com/?u=accounts.google.com", "https://accounts.google.com/a b", "ftp://accounts.google.com/x", "", 5, undefined, `https://accounts.google.com/${"a".repeat(2100)}`]) {
+      for (const bad of ["https://www.google.com/url?q=https://evil.example.com", "https://sites.google.com/view/x", "https://google.com/x", "https://google.com.example.com/x", "https://example.com/?u=accounts.google.com", "https://accounts.google.com/a b", "ftp://accounts.google.com/x", "", 5, undefined, `https://accounts.google.com/${"a".repeat(2100)}`]) {
         expect(googleVerificationUrl(bad)).toBeUndefined();
       }
     });
@@ -982,6 +999,15 @@ describe("gemini limits: errors reach the client and the console, never silently
       expect(r.blocked).toEqual([]);
       expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
       expect(JSON.stringify(requestLog(r).at(-1))).not.toContain("SYNTHETIC_FIXTURE-plt");
+      // The message of Google's refusal can hold the link: the request log shows `<link>` instead.
+      const withLink = await rig(() => new Response(errBody(403, "PERMISSION_DENIED", [INFO("VALIDATION_REQUIRED")], `Verify your account to continue: ${VERIFY_URL}`), { status: 403, headers: { "content-type": "application/json" } }), { members: ["a"] });
+      const second = await withLink.call();
+      expect(second.status).toBe(403);
+      const line = JSON.stringify(requestLog(withLink).at(-1));
+      expect(line).toContain("upstream_validation_required");
+      expect(line).toContain("<link>");
+      expect(line).not.toContain("SYNTHETIC_FIXTURE-plt");
+      expect(line).not.toContain("accounts.google.com");
       // Not a hold: the next call reaches Google again.
       await r.call();
       expect(r.calls).toHaveLength(2);

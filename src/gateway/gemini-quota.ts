@@ -178,7 +178,8 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   } else {
     why = summary.error;
     if (summary.http !== undefined) {
-      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true, ...(hostOf(summary.detail) ? { validationUrlHost: hostOf(summary.detail) } : {}) } : {}) }));
+      const urlHost = hostOf(summary.detail);
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true, ...(urlHost ? { validationUrlHost: urlHost } : {}) } : {}) }));
     }
   }
   const models = await postJson(cred, GEMINI_LIST_METHOD, availableModelsRequest(cred.projectId).body, doFetch, signal);

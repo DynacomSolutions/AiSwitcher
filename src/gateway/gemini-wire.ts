@@ -353,16 +353,19 @@ export interface GoogleErrorDetail {
   message?: string;
   /** True when Google asks the account owner to verify the account (`ErrorInfo.reason` `VALIDATION_REQUIRED`). */
   validationRequired?: true;
-  /** The verification link of that answer. Only a Google host passes. It can carry account ids: show it in a note, never log it. */
+  /** The verification link of that answer. Only `accounts.google.com` and `support.google.com` pass. It can carry account ids: show it in a note, never log it. */
   validationUrl?: string;
 }
 
 const MAX_VALIDATION_URL_CHARS = 2048;
 
+/** The only hosts a verification link may name. A wider rule (every `*.google.com`) would pass open redirectors such as `www.google.com/url` and user-content hosts. */
+const VERIFICATION_HOSTS: ReadonlySet<string> = new Set(["accounts.google.com", "support.google.com"]);
+
 /**
- * The link as an absolute URL when it is a plain `https` link on a Google host (`google.com` or a subdomain such as
- * `accounts.google.com`), else undefined. No credentials in the link, no port, no control characters or spaces. Any other host is
- * never shown, because the text comes from an upstream answer.
+ * The link as an absolute URL when it is a plain `https` link on `accounts.google.com` or `support.google.com`, else undefined. No
+ * credentials in the link, no port, no control characters or spaces. Any other host is never shown, because the text comes from an
+ * upstream answer.
  */
 export function googleVerificationUrl(candidate: unknown): string | undefined {
   if (typeof candidate !== "string") return undefined;
@@ -372,7 +375,7 @@ export function googleVerificationUrl(candidate: unknown): string | undefined {
     const url = new URL(text);
     const host = url.hostname.toLowerCase();
     if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") return undefined;
-    if (host !== "google.com" && !host.endsWith(".google.com")) return undefined;
+    if (!VERIFICATION_HOSTS.has(host)) return undefined;
     return url.href;
   } catch {
     return undefined;
@@ -389,8 +392,11 @@ export function validationUrlHost(url: string | undefined): string | undefined {
   }
 }
 
-/** Metadata keys under which the open-source Antigravity clients found the link (`validation_url`; the others are spelling variants). */
-const VALIDATION_URL_KEY = /^(?:validation|verify|verification)[_-]?url$/i;
+/** Metadata keys that can hold the link (`validation_url` as the open-source Antigravity clients read it; the others are variants). Case and `_` or `-` do not matter, so `appealUrl` and `appeal_url` both match. */
+const VALIDATION_URL_KEY = /^(?:validation|verify|verification|appeal)[_-]?url$/i;
+
+/** The one rule for a `VALIDATION_REQUIRED` answer: an `ErrorInfo` detail with this reason. Text in the message is never read. */
+const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALIDATION_REQUIRED";
 
 /**
  * The verification link of a `VALIDATION_REQUIRED` answer. In order: a metadata key of an `error.details[]` entry
@@ -461,7 +467,7 @@ export function googleErrorDetail(text: string, projectId?: string): GoogleError
     const reason = info ? word(info.reason) : undefined;
     const message = typeof err.message === "string" ? cleanGoogleMessage(err.message, projectId) : "";
     if (!status && !reason && !message) return undefined;
-    const validationRequired = (Array.isArray(err.details) ? err.details : []).some((d) => isObj(d) && d.reason === "VALIDATION_REQUIRED") || /verify your account/i.test(typeof err.message === "string" ? err.message : "");
+    const validationRequired = (Array.isArray(err.details) ? err.details : []).some(isValidationInfo);
     const validationUrl = validationRequired ? findValidationUrl(err) : undefined;
     return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}), ...(validationRequired ? { validationRequired: true as const } : {}), ...(validationUrl ? { validationUrl } : {}) };
   } catch {
@@ -476,7 +482,7 @@ export function missingScope(d: GoogleErrorDetail | undefined): boolean {
 
 /** True when a Google error body is `VALIDATION_REQUIRED`: the account owner has to verify the account. Not a quota or a ban answer. */
 export function geminiValidationRequired(bytes: Uint8Array): boolean {
-  return errorInfos(bytes).some((d) => d.reason === "VALIDATION_REQUIRED");
+  return errorInfos(bytes).some(isValidationInfo);
 }
 
 /**

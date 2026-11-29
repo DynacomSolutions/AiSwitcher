@@ -35,6 +35,11 @@ function looksSecret(value: string): boolean {
   return value.length >= 12 || (value.length >= 5 && /[A-Za-z]/.test(value) && /\d/.test(value));
 }
 
+/** `s` with every `http(s)` link replaced by `<link>`. A link in a provider message can carry an account id, a sign-in state or a project id. */
+export function redactLinks(s: string): string {
+  return s.replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
+}
+
 /** `s` with credential-shaped text removed, control characters and runs of spaces collapsed, cut to `max` characters. */
 export function redactText(s: string, max = ERROR_MESSAGE_MAX): string {
   let out = s.replace(/[\u0000-\u001f\u007f]+/g, " ");
@@ -79,7 +84,7 @@ export function summariseUpstreamError(bytes: Uint8Array): UpstreamErrorSummary 
   const top = record(parseBody(raw));
   if (top) return summariseErrorJson(top);
   // Not JSON: an edge's HTML page or plain text. Tags go, the words stay.
-  const plain = redactText(raw.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " "));
+  const plain = redactText(redactLinks(raw.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " ")));
   return plain ? { message: plain } : undefined;
 }
 
@@ -92,7 +97,7 @@ export function summariseErrorJson(top: Record<string, unknown>): UpstreamErrorS
   const message = text(err.message) ?? text(top.message) ?? text(top.error) ?? text(top.detail) ?? text(top.error_description) ?? text(err.detail);
   if (type) out.type = redactText(type, ERROR_FIELD_MAX);
   if (code) out.code = redactText(code, ERROR_FIELD_MAX);
-  if (message) out.message = redactText(message);
+  if (message) out.message = redactText(redactLinks(message));
   return out.type || out.code || out.message ? out : undefined;
 }
 
