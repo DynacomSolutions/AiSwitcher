@@ -150,7 +150,8 @@ export type AuthKind = "oauth" | "apikey" | "cookie" | "none";
 export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | "retired" | "gateway";
 
 export interface AuthEntryDto {
-  toolName: ToolConfig["toolName"];
+  /** "gemini" rows come from the Google One AI logins in the gateway member store (src/server/gemini-login.ts). */
+  toolName: ToolConfig["toolName"] | "gemini";
   identity: string;
   kind: AuthKind;
   state: AuthState;
@@ -191,12 +192,14 @@ export type LoginFlowStatus =
  * user types them into the provider's web UI. */
 export interface LoginFlowDto {
   flowId: string;
-  toolName: ToolConfig["toolName"];
+  /** "gemini" is the Google One AI sign-in, run in this process (src/server/gemini-login.ts); it has no tool config. */
+  toolName: ToolConfig["toolName"] | "gemini";
   identity: string;
   status: LoginFlowStatus;
   /** "pty" = script-allocated pseudo-terminal (TUI login), "pipes" = plain
-   * piped stdio. Flows only exist for tools with a managed spec. */
-  mode: "pty" | "pipes";
+   * piped stdio. Flows only exist for tools with a managed spec. "oauth" =
+   * an OAuth paste-back flow that the console itself runs (gemini). */
+  mode: "pty" | "pipes" | "oauth";
   /** The authorize/device URL parsed from the CLI's output, when seen. */
   authUrl?: string;
   /** One-time device code parsed from the CLI's output, when seen. */
@@ -206,6 +209,8 @@ export interface LoginFlowDto {
   /** Whether POST /flows/:id/submit can inject a pasted code/URL. */
   acceptsPaste: boolean;
   error?: string;
+  /** Stable reason code of a failed sign-in (gemini: state_mismatch, expired_code, invalid_grant, tos_violation, ...). */
+  errorCode?: string;
   /** A completed sign-in that needs the owner to know something (for example it could not be handed to the gateway). */
   note?: string;
   /** What handing the sign-in to the gateway came to (routed identities only). "adopted": the gateway uses the new login (accountChange set when the account changed). "attention": it does, but read the message. "error": a step failed. */

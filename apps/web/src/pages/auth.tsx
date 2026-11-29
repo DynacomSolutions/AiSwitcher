@@ -124,8 +124,9 @@ function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: () => v
             Log in to {flow?.toolName ?? "..."}/{flow?.identity ?? "..."}
           </DialogTitle>
           <DialogDescription>
-            The daemon is running this tool's own login flow. Your browser is not on this machine, so
-            open the link on any device that is.
+            {flow?.toolName === "gemini"
+              ? "Google One AI (Antigravity) sign-in. Your browser is not on this machine, so open the link on any device that is, then paste the address it lands on."
+              : "The daemon is running this tool's own login flow. Your browser is not on this machine, so open the link on any device that is."}
           </DialogDescription>
         </DialogHeader>
 
@@ -180,7 +181,7 @@ function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: () => v
                 <Input
                   className="font-mono text-xs"
                   placeholder={
-                    flow.toolName === "codex"
+                    flow.toolName === "codex" || flow.toolName === "gemini"
                       ? "Paste the full http://localhost address here"
                       : "Paste the code (or the full redirect URL) here"
                   }
@@ -209,8 +210,9 @@ function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: () => v
             ) : null}
 
             {flow.error ? (
-              <p className="break-words rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
+              <p className="break-words rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive" role="alert">
                 {flow.error}
+                {flow.errorCode ? <span className="ml-1 font-mono text-[11px] opacity-70">({flow.errorCode})</span> : null}
               </p>
             ) : null}
           </div>
@@ -647,6 +649,43 @@ function AuthList({ onFlow }: { onFlow: (flowId: string) => void }) {
   );
 }
 
+/** Starts the Google One AI (Antigravity) sign-in for one identity. The identity list is every identity the auth probe knows. */
+function GeminiSignIn({ onFlow }: { onFlow: (flowId: string) => void }) {
+  const query = useAuthQuery();
+  const [identity, setIdentity] = useState("");
+  const names = [...new Set((query.data?.entries ?? []).map((e) => e.identity))].sort();
+  const start = useMutation({
+    mutationFn: () => api.startLogin("gemini", identity),
+    onSuccess: (result) => {
+      if (result.kind === "managed") onFlow(result.flow.flowId);
+    },
+    onError: (error) => toast.error("Could not start the Google One AI sign-in", { description: error.message }),
+  });
+  return (
+    <section className="flex flex-wrap items-center gap-2 rounded-xl border p-3" aria-label="Google One AI sign-in">
+      <div className="min-w-0 flex-1 text-xs">
+        <p className="text-sm font-medium">Google One AI (Antigravity)</p>
+        <p className="text-muted-foreground">Signs an identity in to the gateway provider "gemini". Google's terms do not allow this use; it is the owner's choice.</p>
+      </div>
+      <Select value={identity} onValueChange={setIdentity}>
+        <SelectTrigger className="w-48" aria-label="Identity for the Google One AI sign-in">
+          <SelectValue placeholder="Choose identity" />
+        </SelectTrigger>
+        <SelectContent>
+          {names.map((name) => (
+            <SelectItem key={name} value={name}>
+              {name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Button variant="outline" size="sm" disabled={!identity || start.isPending} onClick={() => start.mutate()}>
+        Sign in
+      </Button>
+    </section>
+  );
+}
+
 export function AuthPage() {
   const query = useAuthQuery();
   const [activeFlowId, setActiveFlowId] = useState<string | null>(null);
@@ -658,6 +697,8 @@ export function AuthPage() {
         description="Credential health and scheduled renewal for every identity across every registry. Logins run the real CLI's own flow right here, so no terminal is needed."
         updatedAt={query.dataUpdatedAt}
       />
+
+      <GeminiSignIn onFlow={setActiveFlowId} />
 
       <AuthList onFlow={setActiveFlowId} />
 

@@ -739,7 +739,7 @@ export class LoginFlowManager {
     this.clearTimers(record);
     let result: AdoptResult | undefined;
     try {
-      result = await this.adoptLogin(record.dto.toolName, record.dto.identity, record.configDir, record.gatewayKey);
+      result = await this.adoptLogin(record.dto.toolName as ToolConfig["toolName"], record.dto.identity, record.configDir, record.gatewayKey);
     } catch {
       result = { outcome: "error", message: "signed in, but handing the new login to the gateway failed" };
     }

@@ -24,6 +24,7 @@ import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
 import type { LoginFlowManagerLike } from "./types.ts";
+import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import * as authApi from "./auth.ts";
 import { accountKey, collectAccounts } from "../identities/account-info.ts";
 import { invalidateLimitsCache, runScanIsolated, scanTimeoutAboveTokscale } from "./workers.ts";
@@ -94,6 +95,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   claudeSwap?: { status(): Promise<ClaudeSwapStatusDto | PoolSwapStatusDto> };
   /** Daemon-managed per-identity login flows; absent in bare-app tests. */
   loginFlows?: LoginFlowManagerLike;
+  /** Console-run Google One AI (Antigravity) sign-in; shares the /api/auth/login and /api/auth/flows routes under tool "gemini". Absent in bare-app tests. */
+  geminiLogins?: GeminiLoginManagerLike;
   /** Test seam for GET /api/local-models; defaults to the real discovery and probe. */
   localModels?: () => Promise<LocalModelsDto>;
   /** Test seam for GET /api/gateway/usage; defaults to the gateway admin API. */
@@ -581,9 +584,12 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   /* ---------------------------------- auth --------------------------------- */
 
-  app.get("/api/auth", async (c) =>
-    c.json(await authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal)),
-  );
+  app.get("/api/auth", async (c) => {
+    const status = await authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal);
+    // Google One AI logins are not a tool config: their rows come from the member store. A read problem leaves them out.
+    const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
+    return c.json({ ...status, entries: [...status.entries, ...gemini] });
+  });
 
   app.post("/api/auth/zai-key", async (c) => {
     const body = await c.req.json();
@@ -608,26 +614,33 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.post("/api/auth/login", async (c) => {
     const body = await c.req.json();
     const toolName = requireString(body.tool, "tool");
+    if (toolName === "gemini") {
+      if (!deps.geminiLogins) throw new HttpError(503, "Google One AI sign-in is not running");
+      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity")) });
+    }
     if (!(toolName in TOOL_CONFIGS)) throw new HttpError(404, `unknown tool "${toolName}"`);
     return c.json(
       await authApi.startLogin(toolName as ToolConfig["toolName"], requireString(body.identity, "identity"), deps.loginFlows),
     );
   });
 
-  app.get("/api/auth/flows", (c) => c.json({ flows: deps.loginFlows?.list() ?? [] }));
+  app.get("/api/auth/flows", (c) => c.json({ flows: [...(deps.loginFlows?.list() ?? []), ...(deps.geminiLogins?.list() ?? [])] }));
 
   app.get("/api/auth/flows/:id", (c) => {
+    if (deps.geminiLogins?.has(c.req.param("id"))) return c.json(deps.geminiLogins.get(c.req.param("id")));
     if (!deps.loginFlows) throw new HttpError(503, "login flows are not running");
     return c.json(deps.loginFlows.get(c.req.param("id")));
   });
 
   app.post("/api/auth/flows/:id/submit", async (c) => {
-    if (!deps.loginFlows) throw new HttpError(503, "login flows are not running");
     const body = await c.req.json();
+    if (deps.geminiLogins?.has(c.req.param("id"))) return c.json(await deps.geminiLogins.submit(c.req.param("id"), requireString(body.code, "code")));
+    if (!deps.loginFlows) throw new HttpError(503, "login flows are not running");
     return c.json(await deps.loginFlows.submit(c.req.param("id"), requireString(body.code, "code")));
   });
 
   app.post("/api/auth/flows/:id/cancel", (c) => {
+    if (deps.geminiLogins?.has(c.req.param("id"))) return c.json(deps.geminiLogins.cancel(c.req.param("id")));
     if (!deps.loginFlows) throw new HttpError(503, "login flows are not running");
     return c.json(deps.loginFlows.cancel(c.req.param("id")));
   });

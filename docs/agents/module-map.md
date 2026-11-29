@@ -25,6 +25,10 @@ src/
     store.ts             load/validate/atomic-persist identities.json
     match.ts              directory-pattern grammar + specificity-scored matching,
                          isValidIdentityKey() (name/alias grammar)
+    gemini-oauth.ts         Google One AI (Antigravity) OAuth: PKCE URL, paste-back parser, token
+                             exchange/refresh, loadCodeAssist (fetch injectable; no client secret in the repo)
+    gemini-grant.ts         the stored gemini grant (`<member store>/gemini/<identity>/antigravity.json`),
+                             ensureFreshGeminiGrant (lock, 401 rule, invalid_grant marker); see provider-first.md
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
     tool-configs.ts          CLAUDE_CONFIG/CODEX_CONFIG/GROK_CONFIG/KIMI_CONFIG/ZAI_CONFIG/
                              ALI_CONFIG/PI_CONFIG, the one source of truth for each tool's
@@ -223,6 +227,9 @@ src/
                             daily keep-alive; claude: 1h window, no keep-alive), loud failures with escalation, skip/revoked
                             state persisted under the console state dir, and
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
+    gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
+                            paste-back flow (PKCE, single use, 15 min), stores the grant
+                            and pushes it to the credential store; Auth page rows
     login-flows.ts         LoginFlowManager: daemon-managed per-identity logins — spawns
                             the REAL CLI's own flow (resolveRealBinary, never the shim)
                             with piped stdio or a script-allocated PTY, surfaces the
