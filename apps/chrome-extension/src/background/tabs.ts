@@ -625,8 +625,8 @@ export class TabManager {
     return key;
   }
 
-  private chatRecords(identity: string, label: string): AgentGroup[] {
-    return [...this.agents.values()].filter(r => r.identity === identity && r.label === label);
+  private chatRecords(identity: string, label: string, chatId?: string): AgentGroup[] {
+    return [...this.agents.values()].filter(r => r.identity === identity && ((label !== "" && r.label === label) || (chatId !== undefined && r.chatId === chatId)));
   }
 
   /** True when the session made a call within HOLDER_LIVE_MS. A session that is unknown (after a reload), ended or expired is not live. */
@@ -746,9 +746,9 @@ export class TabManager {
   private async reclaimNow(ref: SessionRef): Promise<boolean> {
     {
       this.markCall(ref.id);
-      if (ref.label === "" || ref.chat === true) return false;
+      if ((ref.label === "" && ref.chatId === undefined) || ref.chat === true) return false;
       if (await this.reclaimSession(ref)) return true;
-      for (const r of this.chatRecords(ref.identity, ref.label)) if (await this.reclaimRecord(ref, r)) return true;
+      for (const r of this.chatRecords(ref.identity, ref.label, ref.chatId)) if (await this.reclaimRecord(ref, r)) return true;
       return this.reclaimSaved(ref);
     }
   }
@@ -773,7 +773,9 @@ export class TabManager {
     // A session that already has a live own group (made after a compaction) still takes the tabs of an earlier dead session of its chat: they join its tab set, the group id stays.
     const hasGroup = s.groupId !== -1 && s.tabIds.size > 0 && await this.api.tabGroups.get(s.groupId) !== undefined;
     for (const [oid, o] of [...this.sessions]) {
-      if (oid === ref.id || o.chat || o.identity !== ref.identity || o.label !== ref.label || o.groupId === -1 || o.tabIds.size === 0) continue;
+      // The same chat id is the same chat, also when the label changed between runs (a thread title that arrived after the first call).
+      const sameChat = (ref.label !== "" && o.label === ref.label) || (o.chatId !== undefined && o.chatId === ref.chatId);
+      if (oid === ref.id || o.chat || o.identity !== ref.identity || !sameChat || o.groupId === -1 || o.tabIds.size === 0) continue;
       // Two chats can share a label. Two different chat ids never hand over. Only the same chat id moves tabs into an own group; without ids (an older shim) the label alone keeps its earlier rule.
       if (o.chatId !== undefined && ref.chatId !== undefined && o.chatId !== ref.chatId) continue;
       if (hasGroup && (o.chatId === undefined || o.chatId !== ref.chatId)) continue;
@@ -806,6 +808,8 @@ export class TabManager {
       s.adopted = new Set(ids.filter(id => o.adopted.has(id)));
       const approved = ids.filter(id => o.approved?.has(id));
       if (approved.length > 0) s.approved = new Set(approved); else delete s.approved;
+      // refreshAgents skips a session without a label, so it cannot move the record to the caller: do it here, or the dead old holder stays on the record and a later session of the chat takes the group from the live caller.
+      for (const r of this.agents.values()) if (r.groupId === o.groupId && r.holder === oid) r.holder = ref.id;
       this.sessions.delete(oid);
       this.lastSeen.delete(oid);
       this.lastCall.delete(oid);
@@ -1173,6 +1177,35 @@ export class TabManager {
   inSavedGroup(tabId: number): boolean {
     for (const g of this.saved.values()) if (g.groupId !== -1 && g.tabIds.includes(tabId)) return true;
     return false;
+  }
+
+  /**
+   * adopt_tab on a tab that another session of the same identity owns, when that session is dead: not live (no call for HOLDER_LIVE_MS,
+   * none running), not a chat panel, holding no grant. The tab leaves the old session so the caller can take it. A live holder keeps it.
+   * The tab joins the caller's session at once, with the approved flag, and the chat record stops counting it as owned, so the old chat cannot take it back later.
+   * Returns false when the tab stays with its holder.
+   */
+  releaseDeadHolder(ref: SessionRef, tabId: number): boolean {
+    const oid = this.ownerOf(tabId);
+    if (oid === undefined) return true;
+    const o = this.sessions.get(oid)!;
+    // The same session id under another identity is another session: never given up.
+    if (oid === ref.id || o.identity !== ref.identity || o.chat === true || this.holderLive(oid) || this.queues.has(oid) || this.grantedGroups(oid).length > 0) return false;
+    // The tab moves to the caller in this same synchronous step: addToSession runs later in the queue of the caller, and a tab without an owner in between could be adopted by a session of another identity.
+    const s = this.session(ref);
+    o.tabIds.delete(tabId);
+    o.adopted.delete(tabId);
+    s.tabIds.add(tabId);
+    s.adopted.add(tabId);
+    if (o.approved?.delete(tabId)) {
+      s.approved ??= new Set();
+      s.approved.add(tabId);
+    }
+    let touched = false;
+    for (const r of this.agents.values()) for (const x of r.tabs) if (x.id === tabId && x.owned) { x.owned = false; touched = true; }
+    if (touched) void this.persistAgents();
+    this.persist();
+    return true;
   }
 
   ownerOf(tabId: number): string | undefined {
