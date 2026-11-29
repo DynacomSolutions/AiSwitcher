@@ -463,6 +463,14 @@ export function isEntryId(v: string): boolean {
   return /^(?:pool\.(?:claude|codex|kimi|grok|zai|ali|opencode)|(?:claude|codex|kimi|grok|zai|ali|opencode)\.[a-z0-9][a-z0-9-]*)$/.test(v);
 }
 
+/** A run that did not settle within the run limit. The admin route answers it with 504 and this text, not with a store fault. */
+export class ModelsCheckTimeoutError extends Error {
+  constructor(seconds: number) {
+    super(`the models check did not finish in ${seconds} seconds`);
+    this.name = "ModelsCheckTimeoutError";
+  }
+}
+
 /**
  * Single-flight and short cache around `runModelsCheck`, so a busy page never makes the providers answer the same question again.
  * A second request for a key whose run is still going shares that run, however long it takes. The age of a result counts from the end of its
@@ -483,7 +491,7 @@ export function createModelsCheckCache(ttlMs = 30_000, now: () => number = Date.
     const slot: Slot = { at: now(), settled: false, value: undefined as unknown as Promise<ModelsCheckReport> };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const limit = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`the models check did not finish in ${Math.round(maxRunMs / 1000)} seconds`)), maxRunMs);
+      timer = setTimeout(() => reject(new ModelsCheckTimeoutError(Math.round(maxRunMs / 1000))), maxRunMs);
     });
     const value = Promise.race([(async () => run())(), limit]).then(
       (report) => {

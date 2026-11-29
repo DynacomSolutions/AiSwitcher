@@ -386,6 +386,34 @@ describe("admin and console routes", () => {
     expect(((await ok.json()) as { entries: Array<{ id: string }> }).entries.map((e) => e.id)).toEqual(["zai.eps"]);
   });
 
+  test("a run that hangs past the run limit answers 504 with the honest text, and the console shows that text", async () => {
+    const f = fixture();
+    f.deps.creds.get = () => new Promise<never>(() => undefined);
+    const cached = createModelsCheckCache(30_000, Date.now, 40);
+    const a = createAdminApp({
+      store: new MemoryGatewayStore(),
+      adminToken: ADMIN,
+      now: () => NOW,
+      modelsCheck: (filter) => cached("k", () => runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter })),
+    });
+    const res = await call(a, "/models-check");
+    expect(res.status).toBe(504);
+    expect(((await res.json()) as { error: string }).error).toBe("the models check did not finish in 0 seconds");
+    const consoleApp = createApp({
+      port: 47129, startedAt: Date.now(), token: CONSOLE,
+      gatewayModels: {
+        adminConfig: async () => ({ url: "http://admin.test", token: ADMIN }),
+        fetch: (async (url: string, init: RequestInit) => {
+          const { pathname, search } = new URL(url);
+          return a.request(`http://admin.test${pathname}${search}`, init);
+        }) as typeof fetch,
+      },
+    });
+    const shown = await consoleApp.request("/api/models", { headers: { Host: "localhost", authorization: `Bearer ${CONSOLE}` } });
+    expect(shown.status).toBe(504);
+    expect(JSON.stringify(await shown.json())).toContain("did not finish");
+  });
+
   test("the console index counts mismatches and the detail returns one entry; no gateway admin means configured false", async () => {
     const a = admin(true);
     const consoleApp = createApp({

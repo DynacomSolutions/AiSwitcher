@@ -22,7 +22,7 @@ import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
 import type { AutoResetStore } from "./auto-reset-store.ts";
 import type { AutoResetPool } from "./auto-reset.ts";
-import { isEntryId, type ModelsCheckFilter, type ModelsCheckReport } from "./models-check.ts";
+import { isEntryId, ModelsCheckTimeoutError, type ModelsCheckFilter, type ModelsCheckReport } from "./models-check.ts";
 import { claudeManualOutcome, codexResultOutcome, failureOutcome, parseResetLogQuery, resetActor, type ResetLogger, type ResetLogStore } from "./reset-log.ts";
 import {
   AUTO_RESET_PATH, AUTO_RESET_PROVIDERS, AUTO_RESET_UNSUPPORTED, AUTO_RESET_UNSUPPORTED_REASON, isAutoResetProvider,
@@ -317,7 +317,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   const { store } = deps;
   const read = deps.readStore ?? store;
   const hono = new Hono();
-  const err = (status: 400 | 401 | 404 | 409 | 410 | 422 | 429 | 500 | 503, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "5" } } : {}) });
+  const err = (status: 400 | 401 | 404 | 409 | 410 | 422 | 429 | 500 | 503 | 504, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "5" } } : {}) });
 
   // The favourites token (derived from the admin token) opens GET and POST /favourites and nothing else.
   const favouritesBearer = deps.adminToken ? favouritesToken(deps.adminToken) : undefined;
@@ -588,6 +588,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     } catch (e) {
       // Only the gateway drain stops a run with an abort (a slow run shows timeout stages instead), so this is a restart, not a store fault.
       if (e instanceof DOMException && e.name === "AbortError") return err(503, "the gateway is stopping, so the model list check was cancelled");
+      if (e instanceof ModelsCheckTimeoutError) return err(504, e.message);
       throw e;
     }
     return c.json(report, 200, { "cache-control": "no-store" });

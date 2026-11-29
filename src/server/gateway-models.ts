@@ -75,7 +75,7 @@ export function registerGatewayModels(app: Hono, deps: GatewayModelsDeps = {}): 
     }
     const body = (await response.json().catch(() => undefined)) as (Partial<ModelsCheckReport> & { error?: unknown }) | undefined;
     if (!response.ok) {
-      const status = [400, 404, 503].includes(response.status) ? response.status : 502;
+      const status = [400, 404, 503, 504].includes(response.status) ? response.status : 502;
       throw new HttpError(status, typeof body?.error === "string" ? body.error.slice(0, 300) : `gateway admin answered ${response.status}`);
     }
     if (!body || !Array.isArray(body.entries) || typeof body.generatedAt !== "string") throw new HttpError(502, "the gateway model check answer was invalid");
