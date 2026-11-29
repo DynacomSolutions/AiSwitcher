@@ -7,12 +7,13 @@ import {
   type KimiBoosterWalletWire,
   type KimiUsagesResponseWire,
 } from "../../../src/cli/limits/kimi-limits.ts";
+import { formatResetLabel } from "../../../src/shared/limit-times.ts";
 
 /** Same formatting the adapter itself applies, recomputed here so the
  * assertions pin the ISO->display-string mapping without hardcoding one
  * machine's locale output. */
 function expectedResetsAt(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return formatResetLabel(Date.parse(iso));
 }
 
 describe("windowsFromUsagesResponse", () => {

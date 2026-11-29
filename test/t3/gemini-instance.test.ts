@@ -72,11 +72,48 @@ describe("gemini sync", () => {
     expect(await readFile(join(folder, ".gemini", ".env"), "utf8")).toBe(`GOOGLE_GEMINI_BASE_URL=${ROOT}/agents-gemini\nGEMINI_API_KEY=${APP_KEY}\nGOOGLE_GENAI_USE_VERTEXAI=false\n`);
     await expect(readFile(join(folder, ".gemini", "oauth_creds.json"), "utf8")).rejects.toThrow();
   });
+  test("a pod writes no .gemini/.env and removes a stale one, a host keeps it", async () => {
+    const folder = join(home, ".t3", "gateway", "t3-gemini-org-acp");
+    const envFile = join(folder, ".gemini", ".env");
+    await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" });
+    await expect(readFile(envFile, "utf8")).rejects.toThrow();
+    // A stale file of an earlier sync (plaintext token) goes away on the next pod sync.
+    await mkdir(join(folder, ".gemini"), { recursive: true });
+    await writeFile(envFile, `GEMINI_API_KEY=${APP_KEY}\n`, { mode: 0o600 });
+    const check = await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic", check: true });
+    expect(check[0]!.status).toBe("updated");
+    expect(await readFile(envFile, "utf8")).toContain(APP_KEY);
+    const items = await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" });
+    expect(items[0]!.status).toBe("updated");
+    await expect(readFile(envFile, "utf8")).rejects.toThrow();
+    expect((await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" }))[0]!.status).toBe("current");
+    await run([PIN]);
+    expect(await readFile(envFile, "utf8")).toContain(`GEMINI_API_KEY=${APP_KEY}`);
+  });
   test("a pod gets no key in the instance environment and uses the pod binary", async () => {
     await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" });
     const entry = (await settings()).providerInstances["t3-gemini-org-acp"];
     expect(entry.config.commandPath).toBe("/opt/synthetic/gemini");
     expect(entry.environment.some((e: { name: string }) => e.name === "GEMINI_API_KEY")).toBe(false);
+  });
+  test("a pod moves off a model the gateway stops serving on every sync, and keeps one it serves", async () => {
+    const file = join(home, ".t3", "gateway", "t3-gemini-org-acp", ".gemini", "settings.json");
+    const pod = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
+    await run([PIN], pod);
+    await writeFile(file, JSON.stringify({ model: { name: "gemini-synthetic-retired" } }), { mode: 0o600 });
+    await run([PIN], pod);
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-pro");
+    // A served model stays, even when it is not the first.
+    await writeFile(file, JSON.stringify({ model: { name: "gemini-synthetic-flash" } }), { mode: 0o600 });
+    await run([PIN], pod);
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-flash");
+    // A failed model read keeps the current model.
+    await run([PIN], { ...pod, geminiModels: async () => { throw new Error("offline"); } });
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-flash");
+    // A host leaves a set model to the model sync.
+    await writeFile(file, JSON.stringify({ model: { name: "gemini-synthetic-retired" } }), { mode: 0o600 });
+    await run([PIN]);
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-retired");
   });
   test("a pod instance yields GEMINI_API_KEY in the launched process (adapter contract), never in settings or argv", async () => {
     // Model of the .cluster t3-agent-adapter for an ACP tool (`instance_app` + `_token_of`): the gateway app is the last path segment of the

@@ -90,13 +90,51 @@ describe("GET /api/identities", () => {
     expect((await appWith({ registries, peerAddress: "203.0.113.9" }).request("/api/identities", { headers })).status).toBe(401);
   });
 
-  test("wrapper mutations answer 404 for gemini (it has no registry file)", async () => {
-    const res = await appWith({ registries: async () => ({ registries: [] }) }).request("/api/identities/gemini/sample-account/retire", {
-      method: "POST",
-      headers: { ...headers, "X-AIS-Console": "1", "content-type": "application/json" },
-      body: "{}",
+  test("every wrapper mutation route answers 404 for gemini (it has no registry file)", async () => {
+    const mutations: Array<[string, string, string]> = [
+      ["POST", "/api/identities/gemini", JSON.stringify({ name: "sample-account", label: "Sample" })],
+      ["PATCH", "/api/identities/gemini/sample-account", JSON.stringify({ label: "Other" })],
+      ["DELETE", "/api/identities/gemini/sample-account", ""],
+      ["POST", "/api/identities/gemini/sample-account/retire", "{}"],
+      ["POST", "/api/identities/gemini/sample-account/unretire", "{}"],
+      ["POST", "/api/identities/gemini/sample-account/directories", JSON.stringify({ pattern: "/srv/sample" })],
+      ["DELETE", "/api/identities/gemini/sample-account/directories", JSON.stringify({ pattern: "/srv/sample" })],
+      ["POST", "/api/identities/gemini/sample-account/aliases", JSON.stringify({ alias: "sample-alias" })],
+      ["DELETE", "/api/identities/gemini/sample-account/aliases", JSON.stringify({ alias: "sample-alias" })],
+    ];
+    const app = appWith({ registries: async () => ({ registries: [] }) });
+    for (const [method, path, body] of mutations) {
+      const res = await app.request(path, { method, headers: { ...headers, "X-AIS-Console": "1", "content-type": "application/json" }, ...(body ? { body } : {}) });
+      expect([method, path, res.status]).toEqual([method, path, 404]);
+    }
+  });
+
+  test("an excluded gemini login says why: retired, pool, unknown or unreadable (only a real retirement sets retired)", async () => {
+    const identity = (name: string) => ({ name, label: name, configDir: join(root, "gemini", name), retired: true as const });
+    const reasons: Record<string, "retired" | "pool" | "unknown" | "unreadable"> = { "a-retired": "retired", "a-pool": "pool", "a-unknown": "unknown", "a-unreadable": "unreadable" };
+    const listed = await listRegistries(emptyWrapped(), {
+      gatewayOnly: { gemini: async () => ({ path: join(root, "gemini"), file: { version: 1, identities: [...Object.keys(reasons).map(identity), { name: "a-live", label: "a-live", configDir: join(root, "gemini", "a-live") }] } }) },
+      exclusionReason: async (_provider, name) => reasons[name]!,
     });
-    expect(res.status).toBe(404);
+    const by = Object.fromEntries(listed.registries.find((r) => r.toolName === "gemini")!.identities.map((i) => [i.name, i]));
+    expect(by["a-retired"]).toMatchObject({ retired: true, excluded: "retired" });
+    for (const name of ["a-pool", "a-unknown", "a-unreadable"]) {
+      expect(by[name]!.retired).toBeUndefined();
+      expect(by[name]!.excluded).toBe(reasons[name]!);
+    }
+    expect(by["a-live"]!.excluded).toBeUndefined();
+    expect(by["a-live"]!.retired).toBeUndefined();
+  });
+
+  test("the reason reader maps a registry verdict, and a failed or contradicting read is unreadable, never retired", async () => {
+    const { exclusionReaderOver } = await import("../../src/server/registries.ts");
+    const reader = (verdict: "live" | "retired" | "pool" | "unknown" | "throw") =>
+      exclusionReaderOver(async () => {
+        if (verdict === "throw") throw new Error("registry unreadable");
+        return verdict === "live" ? { verdict, name: "sample-account" } : { verdict };
+      });
+    const got = await Promise.all((["retired", "pool", "unknown", "live", "throw"] as const).map((v) => reader(v)("gemini", "sample-account")));
+    expect(got).toEqual(["retired", "pool", "unknown", "unreadable", "unreadable"]);
   });
 });
 
@@ -138,8 +176,8 @@ describe("gateway usage", () => {
         cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 1,
       }],
     });
-    // The provider key is the ledger's own name until a usage provider mapping exists; the row must be there either way.
+    // The provider key is the ledger's own name until a usage provider mapping exists.
     expect(results.map((r) => r.identity.name)).toEqual(["sample-account"]);
-    expect(results[0]!.provider.length).toBeGreaterThan(0);
+    expect(results[0]!.provider).toBe("gemini");
   });
 });

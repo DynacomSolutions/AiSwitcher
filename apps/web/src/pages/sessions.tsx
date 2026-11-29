@@ -25,6 +25,7 @@ import { useIdentitiesQuery, useSessionTreeQuery } from "@/hooks/queries";
 import { autoIdentityColour } from "@/lib/colour";
 import { shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { isLeftOut } from "@/lib/exclusion";
 import type { SessionTreeNode, ToolSessionTree } from "@/types/api";
 
 const DAY_OPTIONS = [1, 7, 30, 90] as const;
@@ -362,7 +363,7 @@ export function SessionsPage() {
     for (const registry of effectiveColours) {
       if (tool && registry.toolName !== tool) continue;
       // Retired identities cannot be launched or resumed: not offered as a filter.
-      for (const item of registry.identities) if (!item.retired) names.add(item.name);
+      for (const item of registry.identities) if (!isLeftOut(item)) names.add(item.name);
     }
     for (const slice of slices) {
       if (tool && slice.tool !== tool) continue;

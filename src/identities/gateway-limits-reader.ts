@@ -4,6 +4,7 @@ import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolN
 import { providerForTool } from "../cli/usage/providers.ts";
 import { claudePlanLabel, resetGrantKind } from "./claude-usage-api.ts";
 import type { Identity } from "./types.ts";
+import { formatResetLabel } from "../shared/limit-times.ts";
 
 /**
  * The cluster gateway is the source of truth for the subscription limits of the identities it manages.
@@ -78,7 +79,7 @@ function windowDisplay(provider: string, label: string, model?: string): { label
 function humanReset(iso: string | undefined): { resetsAt?: string; resetsAtMs?: number } {
   const ms = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
   if (!Number.isFinite(ms)) return {};
-  return { resetsAt: new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), resetsAtMs: ms };
+  return { resetsAt: formatResetLabel(ms), resetsAtMs: ms };
 }
 
 /** Defensive read of the usage source's extra-usage block. */

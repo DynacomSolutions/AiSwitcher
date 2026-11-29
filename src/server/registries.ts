@@ -25,8 +25,9 @@ import { isCodexLoginMethod, type ToolConfig } from "../identities/types.ts";
 import { loadRegistryFor } from "../gateway/credentials.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { memberStoreRoot } from "../identities/gateway-members.ts";
+import { classifyGeminiIdentity, type GeminiEligibility } from "../identities/gemini-eligibility.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
-import { HttpError, type GatewayOnlyProvider, type IdentityDto, type RegistryDto, type RegistriesDto } from "./types.ts";
+import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
 
 async function dirExists(path: string): Promise<boolean> {
   try {
@@ -79,20 +80,43 @@ export function gatewayOnlyProviders(): GatewayOnlyProvider[] {
   return GATEWAY_PROVIDERS.filter((p): p is GatewayOnlyProvider => !(p in TOOL_CONFIGS));
 }
 
-async function gatewayOnlyRegistries(readers: GatewayOnlyReaders, providers: readonly GatewayOnlyProvider[]): Promise<RegistryDto[]> {
+/** Why a gateway-only login is excluded. Asked only for a name that the reader marked excluded. */
+export type ExclusionReader = (provider: GatewayOnlyProvider, name: string) => Promise<IdentityExclusion>;
+
+/**
+ * The reason for a Gemini exclusion, from the same registry rule the exclusion used. A read that fails, or an answer that now says
+ * "live" (the exclusion came from an earlier failed read), is "unreadable": it must never show as a retirement.
+ */
+export const exclusionReaderOver = (classify: (name: string) => Promise<GeminiEligibility>): ExclusionReader => async (_provider, name) => {
+  try {
+    const v = await classify(name);
+    return v.verdict === "retired" ? "retired" : v.verdict === "pool" ? "pool" : v.verdict === "unknown" ? "unknown" : "unreadable";
+  } catch {
+    return "unreadable";
+  }
+};
+
+export const defaultExclusionReader: ExclusionReader = exclusionReaderOver((name) => classifyGeminiIdentity(name));
+
+async function gatewayOnlyRegistries(readers: GatewayOnlyReaders, providers: readonly GatewayOnlyProvider[], reason: ExclusionReader): Promise<RegistryDto[]> {
   return Promise.all(
     providers.map(async (toolName): Promise<RegistryDto> => {
       // A store that cannot be read is an empty row, never a missing provider: the page must still list it.
       const read = await readers[toolName]().catch(() => undefined);
       const identities = await Promise.all(
-        (read?.file.identities ?? []).map(async (identity): Promise<IdentityDto> => ({
-          name: identity.name,
-          label: identity.label,
-          configDir: identity.configDir,
-          configDirExists: await dirExists(identity.configDir),
-          effectiveColour: effectiveIdentityColour(toolName, identity.name, identity.colour),
-          ...(isRetired(identity) ? { retired: true as const } : {}),
-        })),
+        (read?.file.identities ?? []).map(async (identity): Promise<IdentityDto> => {
+          // The reader marks every excluded login `retired`; the DTO says why. Only a real retirement sets `retired`.
+          const why: IdentityExclusion | undefined = isRetired(identity) ? await reason(toolName, identity.name).catch((): IdentityExclusion => "unreadable") : undefined;
+          return {
+            name: identity.name,
+            label: identity.label,
+            configDir: identity.configDir,
+            configDirExists: await dirExists(identity.configDir),
+            effectiveColour: effectiveIdentityColour(toolName, identity.name, identity.colour),
+            ...(why === "retired" ? { retired: true as const } : {}),
+            ...(why !== undefined ? { excluded: why } : {}),
+          };
+        }),
       );
       return { toolName, readOnly: true, path: read?.path ?? "", identities };
     }),
@@ -102,6 +126,8 @@ async function gatewayOnlyRegistries(readers: GatewayOnlyReaders, providers: rea
 export interface ListRegistriesOptions {
   /** Readers for the gateway-only providers. Tests inject synthetic ones. */
   gatewayOnly?: GatewayOnlyReaders;
+  /** Why a login of a gateway-only provider is excluded. With injected readers and no reason reader, every excluded login is "retired" (no live registry is read). */
+  exclusionReason?: ExclusionReader;
 }
 
 /** `configs` follows the repo's test-injection convention (same as
@@ -125,7 +151,7 @@ export async function listRegistries(configs?: ToolConfig[], options: ListRegist
       return dto;
     }),
   );
-  const gatewayOnly = readers ? await gatewayOnlyRegistries(readers, gatewayOnlyProviders()) : [];
+  const gatewayOnly = readers ? await gatewayOnlyRegistries(readers, gatewayOnlyProviders(), options.exclusionReason ?? (options.gatewayOnly ? async () => "retired" : defaultExclusionReader)) : [];
   return { registries: [...registries, ...gatewayOnly] };
 }
 

@@ -15,6 +15,7 @@ import {
   type RateLimitResetCreditsWire,
   type RateLimitSnapshotWire,
 } from "../../../src/cli/limits/codex-limits.ts";
+import { formatResetLabel } from "../../../src/shared/limit-times.ts";
 
 describe("codexPlanLabel", () => {
   test("maps the known ChatGPT plan types to short display labels", () => {
@@ -263,12 +264,7 @@ describe("manualResetFromWire", () => {
     expect(manualResetFromWire(fixtureGrant)).toEqual({
       availableCount: 1,
       label: "Full reset (Weekly + 5 hr)",
-      expiresAt: new Date(1702592000 * 1000).toLocaleString(undefined, {
-        month: "short",
-        day: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      }),
+      expiresAt: formatResetLabel(1702592000 * 1000),
       creditExpiries: [
         { id: "RateLimitResetCredit_SYNTHETIC_FIXTURE_001", label: "Full reset (Weekly + 5 hr)", endsAt: new Date(1702592000 * 1000).toISOString() },
       ],

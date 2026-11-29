@@ -36,3 +36,17 @@ export function formatLimitTimes(ms: number, zones: string[] = limitTimeZonesFro
   const rounded = Math.ceil(ms / 60_000) * 60_000;
   return zones.map((z) => formatInZone(rounded, z)).join(", ");
 }
+
+/**
+ * The reset label that a limits window carries as `resetsAt` (API and console): Bangkok time first, the UK time in brackets.
+ * "17:16 ICT Sun 29 Nov (10:16 GMT)". The UK part carries its date only when that date differs. The zone never depends on the
+ * server's own time zone, so a UTC pod and a host show the same text.
+ */
+export function formatResetLabel(ms: number): string {
+  const rounded = Math.ceil(ms / 60_000) * 60_000;
+  const ict = formatInZone(rounded, "Asia/Bangkok");
+  const uk = formatInZone(rounded, "Europe/London");
+  const dateOf = (s: string): string => s.split(" ").slice(2).join(" ");
+  const ukText = dateOf(uk) === dateOf(ict) ? uk.split(" ").slice(0, 2).join(" ") : uk;
+  return `${ict} (${ukText})`;
+}

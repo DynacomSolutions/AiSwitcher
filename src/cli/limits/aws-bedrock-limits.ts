@@ -3,6 +3,7 @@ import { fromIni } from "@aws-sdk/credential-providers";
 import type { Identity } from "../../identities/types.ts";
 import { resolveAwsProfileForIdentity, type AwsProfileDeps } from "../../identities/aws-profile.ts";
 import type { LimitWindow, OverageInfo, ToolLimitResult } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 /**
  * AWS Bedrock limits, sourced from AWS Budgets — the ONLY AWS-native notion
@@ -123,7 +124,7 @@ export async function fetchAccountBudgetWires(
 }
 
 function formatResetsAt(date: Date): string {
-  return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return formatResetLabel(date.getTime());
 }
 
 /** The next boundary of the period CONTAINING `now`, per the budget's own

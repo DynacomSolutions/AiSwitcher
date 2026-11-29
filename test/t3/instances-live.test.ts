@@ -74,3 +74,13 @@ test("a stale token file of a removed app is deleted, and a 5xx on one app keeps
   expect((await readFile(join(tokenDir, "t3-kimi-pool"), "utf8")).trim()).toBe("aisg_fromgw");
   expect(items.some((i) => i.id === "t3-zai-pool" && i.status === "failed")).toBe(true);
 });
+
+test("one secrets file serves the sync and the audit: opts.secretsPath wins over deps.secretsPath", async () => {
+  const chosen = join(home, "chosen-secrets");
+  await writeFile(chosen, `AIS_GATEWAY_ADMIN_URL=https://admin.example\nAIS_GATEWAY_ADMIN_TOKEN=adm\nAIS_GATEWAY_PROXY_URL=https://gw.example/gateway\nAIS_GATEWAY_APP_T3_KIMI_POOL_TOKEN=aisg_SYNTHETIC_FIXTURE_chosen\n`);
+  await writeFile(secrets, "");
+  const rows: { id: string; tokenSource: string }[] = [];
+  const items = await syncT3InstancesLive(deps(), { home, env: {}, secretsPath: chosen, onAudit: (r) => rows.push(...r) });
+  expect(items.find((i) => i.id === "t3-kimi-pool-acp")?.status).toBe("created");
+  expect(rows.find((r) => r.id === "t3-kimi-pool-acp")?.tokenSource).toBe("gateway app t3-kimi-pool");
+});

@@ -4,6 +4,7 @@ import { expandPath } from "../../identities/match.ts";
 import { lastRefreshFailure, type RefreshFailureSummary } from "../../server/auth-refresh.ts";
 import { fetchWithRetry } from "./http.ts";
 import type { LimitCategory, LimitWindow, FetchedLimitResult } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 /**
  * Alibaba Cloud Model Studio's Token plan has NO quota/usage endpoint that
@@ -86,7 +87,7 @@ function extractCsrf(cookieHeader: string): string | undefined {
 
 function formatResetsAt(ms: number | undefined): string | undefined {
   if (ms === undefined || Number.isNaN(new Date(ms).getTime())) return undefined;
-  return new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return formatResetLabel(ms);
 }
 
 /** Pure mapping from the FULL gateway envelope to display windows, exported

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatLimitTimes, limitTimeZonesFromEnv } from "../../src/shared/limit-times.ts";
+import { formatLimitTimes, formatResetLabel, limitTimeZonesFromEnv } from "../../src/shared/limit-times.ts";
 import { formatResetTimes } from "../../apps/web/src/lib/reset-time.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
 
@@ -37,5 +37,23 @@ describe("limit times", () => {
     expect(msg).toBe("You've hit your 5-hour limit (OpenCode Go usage limit reached (5-hour, resets in 1h 55m); resets 01:36 ICT Fri 20 Nov, 18:36 GMT Thu 19 Nov). Resets at 2026-11-19T18:35:52.000Z.");
     expect(msg).toMatch(/^You've hit your .* limit/);
     expect(msg).toMatch(/\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/);
+  });
+});
+
+describe("formatResetLabel (the resetsAt label of a limits window)", () => {
+  test("shows ICT first and the UK time in brackets, whatever the server zone is", () => {
+    const saved = process.env.TZ;
+    try {
+      for (const tz of ["UTC", "America/New_York"]) {
+        process.env.TZ = tz;
+        // The live console showed "Nov 29, 5:16 PM" for 17:16 UTC.
+        expect(formatResetLabel(Date.parse("2026-11-29T17:16:00.000Z"))).toBe("00:16 ICT Mon 30 Nov (17:16 GMT Sun 29 Nov)");
+        expect(formatResetLabel(Date.parse("2026-11-29T10:16:00.000Z"))).toBe("17:16 ICT Sun 29 Nov (10:16 GMT)");
+        expect(formatResetLabel(Date.parse("2026-07-15T10:30:00.000Z"))).toBe("17:30 ICT Wed 15 Jul (11:30 BST)");
+      }
+    } finally {
+      if (saved === undefined) delete process.env.TZ;
+      else process.env.TZ = saved;
+    }
   });
 });

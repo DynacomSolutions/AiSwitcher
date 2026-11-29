@@ -202,7 +202,8 @@ export function BreakdownPage() {
   // breakdown scan: selecting a pair is what triggers the fetch.
   const pairs = useMemo(
     () =>
-      (registries.data?.registries ?? []).flatMap((registry) =>
+      // A read-only registry (a gateway-only provider such as gemini) has no breakdown source: the query would only fail.
+      (registries.data?.registries ?? []).filter((registry) => !registry.readOnly).flatMap((registry) =>
         registry.identities.map((identity) => ({
           tool: registry.toolName,
           identity: identity.name,

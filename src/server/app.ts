@@ -435,7 +435,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const view = await (deps.gatewayApps?.list ?? (() => gatewayApps.loadGatewayApps()))();
     // The last automatic-app run, so a failed create shows on the console instead of staying in a log.
     const ensure = deps.gatewayEnsure?.status();
-    return c.json(ensure && (ensure.error || ensure.pendingDelivery.length > 0) ? { ...view, ensureError: ensure.error ?? `token not delivered for: ${ensure.pendingDelivery.join(", ")}` } : view);
+    const withError = ensure && (ensure.error || ensure.pendingDelivery.length > 0) ? { ...view, ensureError: ensure.error ?? `token not delivered for: ${ensure.pendingDelivery.join(", ")}` } : view;
+    // Info notes (for example "no kube access in this pod") are not errors: they go in their own field.
+    return c.json(ensure?.notes && ensure.notes.length > 0 ? { ...withError, ensureNotes: ensure.notes } : withError);
   });
   // Creates the identity and pool apps that are missing (no token in the answer). Safe to repeat.
   app.post("/api/gateway/apps/ensure", async (c) => {

@@ -8,6 +8,7 @@ import {
   type BudgetWire,
 } from "../../../src/cli/limits/aws-bedrock-limits.ts";
 import type { Identity } from "../../../src/identities/types.ts";
+import { formatResetLabel } from "../../../src/shared/limit-times.ts";
 
 function identity(name = "acme-bedrock"): Identity {
   return { name, label: name, configDir: `/tmp/does-not-exist/${name}` };
@@ -44,7 +45,7 @@ describe("windowFromBudget", () => {
       label: "budget: monthly-bedrock",
       category: "month",
       usedPercent: 25,
-      resetsAt: new Date(2026, 9, 1).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
+      resetsAt: formatResetLabel(new Date(2026, 9, 1).getTime()),
       resetsAtMs: new Date(2026, 9, 1).getTime(),
       note: undefined,
     });
