@@ -95,7 +95,7 @@ describe("ais gateway app add", () => {
     await run(ADD);
     expect(out.join("\n").split(TOKEN)).toHaveLength(2);
     expect(kube[0]!.args.join(" ")).not.toContain(TOKEN);
-    expect(kube[0]!.args).toEqual(["apply", "--server-side", "--field-manager=ais-gateway", "--force-conflicts", "-f", "-"]);
+    expect(kube[0]!.args).toEqual(["apply", "--server-side", "--field-manager=ais-gateway", "--force-conflicts", "--request-timeout=10s", "-f", "-"]);
   });
 
   test("pin and pool flags are mutually exclusive", async () => {
@@ -386,5 +386,21 @@ describe("claude-preload", () => {
   });
   test("needs --print or --install", async () => {
     await expect(run("gateway claude-preload")).rejects.toThrow("Usage: ais gateway claude-preload");
+  });
+});
+
+describe("runKubectlWith process limit", () => {
+  test("a hung binary is killed at the limit and reported as a timeout, not awaited forever", async () => {
+    const { runKubectlWith } = await import("../../src/cli/gateway/kube-secret.ts");
+    const started = Date.now();
+    const res = await runKubectlWith("sleep", ["30"], "", 300);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toContain("timed out");
+  });
+
+  test("a quick binary returns its exit code and stderr unchanged", async () => {
+    const { runKubectlWith } = await import("../../src/cli/gateway/kube-secret.ts");
+    expect(await runKubectlWith("true", [], "", 5000)).toEqual({ code: 0, stderr: "" });
   });
 });

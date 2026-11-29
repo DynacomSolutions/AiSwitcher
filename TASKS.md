@@ -555,6 +555,7 @@ ETA: 2026-12-03 18:00 ICT
 | 434 | Create identity and pool gateway apps automatically | done | claude | gateway-apps-ensure | | | Owner rule 29 Nov: identity and pool apps are created automatically.<br>PR: https://github.com/DynacomSolutions/AiSwitcher/pull/967 |
 | 429 | Route zai requests by path family so T3 pool ACP chat works | done | claude | zai-route-by-path | | | https://github.com/DynacomSolutions/AiSwitcher/pull/964<br>Fixes the Incomplete model stream failure of t3-zai-pool-acp. No gateway app changed (owner rule 29 Nov). |
 | 439 | Follow-ups from the Gemini release reviews | in_review | claude | review-followups-gemini | | | https://github.com/DynacomSolutions/AiSwitcher/pull/974<br>13 non-blocking findings of the reviews of #967, #970 and #971.<br>Ensure: empty app mint, lost mint answer, revoke stops retries, pool rule.<br>T3: no pod `.gemini/.env`, one key file. Console: exclusion reason. |
+| 441 | Ensurer kube hardening | in_review | claude | ensure-kube-hardening | | | https://github.com/DynacomSolutions/AiSwitcher/pull/978<br>Fixes from the Opus review of #974.<br>A Forbidden apply on a host is a real failure; only a pod skips the Secret.<br>`--request-timeout=10s` on every ensurer kubectl call, 20 s process limit in `runKubectl`.<br>A non-finite reset time gives no label instead of a RangeError (Codex limits). |
 
 ## 22. T3 question cards for ZCode threads
 - ZCode questions must show their options as buttons in T3, and every answer must reach the agent.
