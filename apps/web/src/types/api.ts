@@ -1166,6 +1166,8 @@ export interface ModelsIndexRow {
   upstreamOk: boolean;
   upstreamCount: number;
   upstreamFailedStage?: ModelsStageId;
+  upstreamFailedStatus?: number;
+  upstreamFailedDetail?: string;
   apps: number;
   mismatches: number;
 }

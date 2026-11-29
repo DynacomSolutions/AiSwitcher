@@ -24,7 +24,7 @@ import { claudeCompatibilityLimitMessage, fullWindowReset, genericLimitResponse,
 import { bounded } from "./refresh-guard.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
-import { poolModels } from "./models-union.ts";
+import { listUrl, poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
@@ -901,7 +901,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return out.res;
     }
     if (modelsList) {
-      const listed = await poolModels({ app, deps, style, url: app.provider === "gemini" ? modelsList.url : modelsList.url + url.search, incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
+      const listed = await poolModels({ app, deps, style, url: app.provider === "gemini" ? modelsList.url : listUrl(app.provider, modelsList.url, url.search), incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
       req.signal.removeEventListener("abort", onAbort);
       if (listed.status < 400) {
         record(identityForRow, "ok", listed.status, undefined, false);

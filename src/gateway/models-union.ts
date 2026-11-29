@@ -3,6 +3,7 @@ import { stripHopByHop, upstreamHeaders } from "./app.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
+import { CODEX_LIST_CLIENT_VERSION } from "./providers/codex.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
@@ -19,6 +20,15 @@ import type { ApiStyle, GatewayApp } from "./types.ts";
  * that has that visibility. A member that fails or answers something that is not a model list is left out; when no
  * member answers with a list, the first member's own answer is passed through.
  */
+
+/**
+ * The upstream URL of a model list for a request whose own query is `search` (with its `?`, or ""). Codex needs `client_version`:
+ * a client that sent one keeps it, and every other caller gets the default one. Other providers get `search` unchanged.
+ */
+export function listUrl(provider: string, url: string, search = ""): string {
+  if (provider !== "codex" || new URLSearchParams(search).has("client_version")) return url + search;
+  return `${url}${search ? `${search}&` : "?"}client_version=${CODEX_LIST_CLIENT_VERSION}`;
+}
 
 /** Request headers that would let the provider answer 304 (no body to merge). */
 const CONDITIONAL = ["if-none-match", "if-modified-since"];
@@ -168,7 +178,7 @@ const NAME_FIELDS = ["display_name", "displayName", "name"] as const;
 export async function listAppModels(app: GatewayApp, deps: GatewayDeps, signal: AbortSignal): Promise<Array<{ id: string; name: string }>> {
   const route = routeFor(app.provider, app.style, "GET", "/models");
   if (route?.kind !== "upstream" || route.models === undefined) throw new Error("this provider has no model list");
-  const res = await poolModels({ app, deps, style: app.style, url: route.url, incoming: new Headers(LIST_HEADERS[app.style]), signal, single: false });
+  const res = await poolModels({ app, deps, style: app.style, url: listUrl(app.provider, route.url), incoming: new Headers(LIST_HEADERS[app.style]), signal, single: false });
   if (!res.ok) {
     await res.body?.cancel().catch(() => undefined);
     throw new Error(`model list failed with status ${res.status}`);
