@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { planUpgrades, UPGRADE_SPECS } from "../../src/cli/upgrade.ts";
 import { syncT3GatewayModels } from "../../src/identities/t3-gateway-models.ts";
 import { isRelayAgent } from "../../src/identities/t3-acp-relay.ts";
+import { AGY_PROXY_USER as GATEWAY_AGY_PROXY_USER } from "../../src/gateway/usage-proxy.ts";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { AGY_PLACEHOLDER_REFRESH, agyPlaceholderLoginText } from "../../src/t3/instances/agy.ts";
+import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyPlaceholderLoginText } from "../../src/t3/instances/agy.ts";
 import { hasGeminiT3Instance } from "../../src/t3/instances/present.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
@@ -91,6 +92,13 @@ describe("agy login file", () => {
       id_token_email: "agy@ais-gateway.invalid",
     });
     expect(agyPlaceholderLoginText(APP_KEY).endsWith("\n")).toBe(true);
+  });
+});
+
+describe("agy proxy user", () => {
+  test("the gateway CONNECT proxy blocks the Google hosts only for this user, so both values are equal", () => {
+    expect(AGY_PROXY_USER).toBe(GATEWAY_AGY_PROXY_USER);
+    expect(AGY_PROXY_USER).toBe("agy");
   });
 });
 
