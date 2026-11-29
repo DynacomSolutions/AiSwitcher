@@ -584,6 +584,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     the run fails, the real identity stays. One log line `gemini-ua-calibrated` (chosen string, model count, the status of each call; no
     token or project). `AIS_GATEWAY_GEMINI_USER_AGENT` always wins and switches the calibration off. No string outside the candidate
     list is ever sent (`test/gateway/gemini-ua.test.ts`, `gemini.test.ts`). The choice is one string for all calls, not one for each endpoint.
+    *Generation retry (`send()` in `src/gateway/app.ts`).* A generation call that answers 403 for the real client string is sent once more, with the same body to the same host and `antigravity/1.0`, before any byte goes to the client. The retry runs only when `AIS_GATEWAY_GEMINI_USER_AGENT` is unset, and never for a suspension (`TOS_VIOLATION`) or a `VALIDATION_REQUIRED` answer. It logs `gemini-ua-retry` (path and status only). A 2xx retry pins `antigravity/1.0` for the process (`pinGeminiUserAgent`); a second 403 is returned and pins nothing.
   - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
     (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
     written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the

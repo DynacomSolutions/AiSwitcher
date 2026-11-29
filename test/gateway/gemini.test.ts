@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
-import { ANTIGRAVITY_CLIENT_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
+import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
+import { geminiUserAgent, resetGeminiUserAgentCalibration } from "../../src/gateway/gemini-ua.ts";
 import {
   geminiQuotaExhausted,
   geminiQuotaResetAt,
@@ -440,9 +441,17 @@ describe("gateway: Gemini model call", () => {
     await refused.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
     expect(refused.calls).toHaveLength(2);
 
-    const forbidden = await rig(() => new Response(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "no" } }), { status: 403 }));
-    await forbidden.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
-    expect(forbidden.calls).toHaveLength(1);
+    // The override variable switches the User-Agent retry off, so this checks the host fallback alone.
+    const saved = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = ANTIGRAVITY_USER_AGENT;
+    try {
+      const forbidden = await rig(() => new Response(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "no" } }), { status: 403 }));
+      await forbidden.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+      expect(forbidden.calls).toHaveLength(1);
+    } finally {
+      if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+      else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = saved;
+    }
   });
 
   test("a suspension (403 TOS_VIOLATION, 412) is a hard error: one call, no retry, no next member, a clear message", async () => {
@@ -955,6 +964,53 @@ describe("gateway: Gemini review fixes", () => {
     expect(await geminiExcluded("a", ["/x"], async () => false, (l) => warns.push(l))).toBe(false);
     expect(await geminiExcluded("a", ["/x"], async () => true, (l) => warns.push(l))).toBe(true);
     expect(warns).toHaveLength(1);
+  });
+});
+
+describe("gateway: Gemini generation retry on a 403", () => {
+  const refuse = (): Response => Response.json({ error: { code: 403, message: "SYNTHETIC_FIXTURE refusal", status: "PERMISSION_DENIED" } }, { status: 403 });
+  const okAnswer = (): Response => sse(wrapped({ ...chunk("a", { finishReason: "STOP" }), usageMetadata: usage }));
+  let saved: string | undefined;
+  beforeEach(() => {
+    saved = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    resetGeminiUserAgentCalibration();
+  });
+  afterEach(() => {
+    if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = saved;
+    resetGeminiUserAgentCalibration();
+  });
+
+  test("a 403 for the CLI string is retried once with antigravity/1.0 and the string is pinned", async () => {
+    const r = await rig((c) => (c.headers.get("user-agent") === ANTIGRAVITY_CLIENT_USER_AGENT ? refuse() : okAnswer()));
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(200);
+    expect(r.calls).toHaveLength(2);
+    expect(r.calls[0]!.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
+    expect(r.calls[1]!.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
+    expect(r.calls[1]!.url).toBe(r.calls[0]!.url);
+    expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
+    expect(geminiUserAgent()).toBe(ANTIGRAVITY_USER_AGENT);
+    await r.call(GEN, { method: "POST", body: REQ });
+    expect(r.calls).toHaveLength(3);
+    expect(r.calls[2]!.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
+  });
+
+  test("a 403 for both strings returns the 403 after exactly two calls and pins nothing", async () => {
+    const r = await rig(() => refuse());
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(403);
+    expect(r.calls).toHaveLength(2);
+    expect(geminiUserAgent()).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
+  });
+
+  test("with the override variable set a 403 is not retried", async () => {
+    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = ANTIGRAVITY_USER_AGENT;
+    const r = await rig(() => refuse());
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(403);
+    expect(r.calls).toHaveLength(1);
   });
 });
 

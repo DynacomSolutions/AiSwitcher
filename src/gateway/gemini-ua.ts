@@ -40,6 +40,11 @@ export function calibratedGeminiUserAgent(): string | undefined {
   return chosen;
 }
 
+/** Pins the string for the rest of this process, after a generation retry showed that Google accepts it where it refused the default. */
+export function pinGeminiUserAgent(ua: string): void {
+  chosen = ua;
+}
+
 /** Tests only: forget the calibration so the next start runs it again. */
 export function resetGeminiUserAgentCalibration(): void {
   chosen = undefined;
