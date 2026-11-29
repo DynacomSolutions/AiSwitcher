@@ -4,6 +4,7 @@ import type { GatewayDeps } from "./app.ts";
 import { dayStartIct } from "./caps.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GEMINI_LIST_METHOD } from "./gemini-wire.ts";
+import { modelQuotaRows, type GeminiModelQuotaRow } from "./gemini-wire.ts";
 import { entryName, fetchMemberList, LIST_HEADERS, listOf, listUrl, mergeModelLists, poolModels, visibilityRank } from "./models-union.ts";
 import { adapterFor } from "./providers/index.ts";
 import { bounded } from "./refresh-guard.ts";
@@ -41,6 +42,8 @@ export interface ModelsList {
   ok: boolean;
   models: string[];
   stages: ModelsStage[];
+  /** Gemini identity only: the quota of each model that has a `quotaInfo` (`remainingFraction`, `resetTime`), read from the same answer. */
+  quota?: GeminiModelQuotaRow[];
 }
 
 export type ModelsVerdict = "match" | "diff" | "app_error" | "upstream_error" | "revoked";
@@ -339,7 +342,8 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
     }
     const { ids, hidden, unnamed } = idsOf(shape);
     stages.push({ stage: "parse", ok: true, detail: `${shape.entries.length} entries, ${hidden} hidden, ${unnamed} without a name`, count: ids.length });
-    return { list: { ok: true, models: ids, stages }, json, fingerprint };
+    const quota = provider === "gemini" ? modelQuotaRows(json) : [];
+    return { list: { ok: true, models: ids, stages, ...(quota.length > 0 ? { quota } : {}) }, json, fingerprint };
   }
 
   /** The list that one app serves, read through the code of the real route. */

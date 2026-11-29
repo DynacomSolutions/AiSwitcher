@@ -34,3 +34,10 @@ export function pinGeminiUserAgent(ua: string): void {
 export function resetGeminiUserAgentPin(): void {
   pinned = undefined;
 }
+
+/** The kind of a User-Agent string for the request log: `client-1.5.20`, `antigravity-1.0` or `override` (any other string). Never the string itself. */
+export function geminiUaKind(ua: string | null | undefined): "client-1.5.20" | "antigravity-1.0" | "override" | undefined {
+  if (!ua) return undefined;
+  if (process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim()) return "override";
+  return ua === ANTIGRAVITY_CLIENT_USER_AGENT ? "client-1.5.20" : ua === ANTIGRAVITY_USER_AGENT ? "antigravity-1.0" : "override";
+}

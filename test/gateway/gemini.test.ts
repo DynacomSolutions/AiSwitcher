@@ -7,6 +7,9 @@ import { extractToken } from "../../src/gateway/auth.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import { geminiUserAgent, pinGeminiUserAgent, resetGeminiUserAgentPin } from "../../src/gateway/gemini-ua.ts";
 import {
+  geminiRefusalLog,
+  geminiCapacityRetrySecs,
+  modelQuotaRows,
   geminiQuotaExhausted,
   geminiQuotaResetAt,
   isGeminiSuspension,
@@ -253,11 +256,12 @@ describe("gemini wire: errors", () => {
 });
 
 describe("gemini wire: model list", () => {
-  test("fetchAvailableModels becomes the public list shape without quota figures", () => {
+  test("fetchAvailableModels becomes the public list shape; a model's quota rides as aisQuota", () => {
     const out = mapAvailableModels({ models: { "gemini-a": { displayName: "Model A", quotaInfo: { remainingFraction: 0.5 } }, other: { modelName: "model-b" }, bad: 3 } });
     expect(out?.models.map((m) => m.name)).toEqual(["models/gemini-a", "models/model-b"]);
     expect(out?.models[0]).toMatchObject({ displayName: "Model A", supportedGenerationMethods: expect.arrayContaining(["streamGenerateContent"]) });
-    expect(JSON.stringify(out)).not.toContain("quota");
+    expect(out?.models[0]).toMatchObject({ aisQuota: { remainingFraction: 0.5 } });
+    expect(out?.models[1]).not.toHaveProperty("aisQuota");
     expect(mapAvailableModels({ nothing: true })).toBeUndefined();
   });
 
@@ -329,7 +333,7 @@ interface Rig {
   rows(): Promise<UsageRow[]>;
 }
 
-async function rig(answer: (call: Call, n: number) => Response | Promise<Response>, over: { members?: string[]; app?: Partial<GatewayApp>; project?: string | undefined; creds?: GatewayDeps["creds"] } = {}): Promise<Rig> {
+async function rig(answer: (call: Call, n: number) => Response | Promise<Response>, over: { members?: string[]; app?: Partial<GatewayApp>; project?: string | undefined; creds?: GatewayDeps["creds"]; log?: (line: string) => void } = {}): Promise<Rig> {
   const calls: Call[] = [];
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
@@ -360,7 +364,7 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
     }) as unknown as typeof fetch,
     now: () => NOW,
     metrics: noopMetrics,
-    log: () => undefined,
+    log: over.log ?? (() => undefined),
     sleep: async () => {},
   };
   const gw = createGatewayApp(deps);
@@ -1062,5 +1066,122 @@ describe("the one Antigravity User-Agent", () => {
       // The two constants: antigravity/1.0 and the CLI string.
       expect(literals).toEqual(f === "src/identities/gemini-oauth.ts" ? ['"antigravity/1.0"', `"${ANTIGRAVITY_CLIENT_USER_AGENT}"`] : []);
     }
+  });
+});
+
+const UP_ERR = (details: unknown[], message = "Resource has been exhausted (e.g. check quota).", code = 429, status = "RESOURCE_EXHAUSTED"): string => JSON.stringify({ error: { code, message, status, details } });
+const RESET = "2099-12-01T03:00:00.000Z";
+const MODEL = "gemini-synthetic-1";
+const LIST_ZERO = { models: { [MODEL]: { displayName: "Synthetic One", quotaInfo: { remainingFraction: 0, resetTime: RESET } }, other: { displayName: "Other", quotaInfo: { remainingFraction: 0.5, resetTime: RESET } } } };
+
+describe("gemini wire: refusal log and capacity retry", () => {
+  const body = UP_ERR([
+    { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "RATE_LIMIT_EXCEEDED", domain: "cloudcode-pa.googleapis.com", metadata: { model: MODEL, quotaResetDelay: "3.5s", quotaResetTimeStamp: "2099-12-01T03:00:00Z", consumer: `projects/${PROJECT}`, project_id: PROJECT, uiMessage: `quota of ${PROJECT} at https://example.com/x?token=SYNTHETIC_FIXTURE-t` } },
+    { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "4s" },
+    { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ subject: `project:${PROJECT}`, description: `limit for ${PROJECT}`, quotaMetric: "metric.example/requests" }] },
+  ]);
+
+  test("reason, timings, retry delay and violations are kept; private keys, project ids and links are not", () => {
+    const log = geminiRefusalLog(enc.encode(body), PROJECT)!;
+    expect(log).toMatchObject({ status: "RESOURCE_EXHAUSTED", reason: "RATE_LIMIT_EXCEEDED", retryDelaySecs: 4 });
+    expect(log.metadata).toMatchObject({ model: MODEL, quotaResetDelay: "3.5s", quotaResetTimeStamp: "2099-12-01T03:00:00Z" });
+    expect(log.metadata).not.toHaveProperty("consumer");
+    expect(log.metadata).not.toHaveProperty("project_id");
+    expect(log.violations).toEqual([{ subject: "project:<redacted>", description: "limit for <project>", quotaMetric: "metric.example/requests" }]);
+    const text = JSON.stringify(log);
+    expect(text).not.toContain(PROJECT);
+    expect(text).not.toContain("SYNTHETIC_FIXTURE-t");
+    expect(text).not.toContain("https://");
+    expect(geminiRefusalLog(enc.encode("<html>"), PROJECT)).toBeUndefined();
+  });
+
+  test("only a capacity refusal with a delay under 10 s is retried", () => {
+    const cap = (delay: string | undefined, reason = "MODEL_CAPACITY_EXHAUSTED") => enc.encode(UP_ERR([{ reason }, ...(delay ? [{ retryDelay: delay }] : [])]));
+    expect(geminiCapacityRetrySecs(429, cap("2s"))).toBe(2);
+    expect(geminiCapacityRetrySecs(503, cap("0.5s"))).toBe(0.5);
+    expect(geminiCapacityRetrySecs(429, cap("10s"))).toBeUndefined();
+    expect(geminiCapacityRetrySecs(429, cap(undefined))).toBeUndefined();
+    expect(geminiCapacityRetrySecs(429, cap("2s", "QUOTA_EXHAUSTED"))).toBeUndefined();
+    expect(geminiCapacityRetrySecs(500, cap("2s"))).toBeUndefined();
+  });
+
+  test("the per-model quota rows come from the mapped list, with any model name", () => {
+    expect(modelQuotaRows(mapAvailableModels(LIST_ZERO))).toEqual([
+      { model: MODEL, displayName: "Synthetic One", remainingFraction: 0, resetTime: RESET },
+      { model: "other", displayName: "Other", remainingFraction: 0.5, resetTime: RESET },
+    ]);
+  });
+});
+
+describe("gateway: Gemini 429 details and per-model quota", () => {
+  const isList = (c: Call): boolean => c.url.endsWith(":fetchAvailableModels");
+  const PIN = { app: { name: "gem", target: { kind: "pin", identity: "a" } } as Partial<GatewayApp> };
+
+  test("a 429 for a model with no quota left says so, with the reset time; the log line names the model, the UA kind, the host and Google's reason", async () => {
+    const out: string[] = [];
+    const r = await rig((c) => (isList(c) ? Response.json(LIST_ZERO) : new Response(UP_ERR([{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "RATE_LIMIT_EXCEEDED", metadata: { quotaResetDelay: "9000s", project_id: PROJECT } }]), { status: 429 })), { ...PIN, log: (l) => void out.push(l) });
+    const res = await r.call(`/gem/v1beta/models/${MODEL}:generateContent`, { method: "POST", body: REQ });
+    expect(res.status).toBe(429);
+    const err = ((await res.json()) as { error: { message: string; status: string; details: Array<{ reason: string; metadata: Record<string, string> }> } }).error;
+    expect(err.message).toMatch(new RegExp(`^AIS gateway: ${MODEL} quota used up until \\d+ \\w+ \\d\\d:\\d\\d ICT \\(`));
+    expect(err.details[0]).toMatchObject({ reason: "QUOTA_EXHAUSTED", metadata: { model: MODEL } });
+    // The call went once to the model, never again on the same account.
+    expect(r.calls.filter((c) => !isList(c))).toHaveLength(1);
+    const row = out.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "request")!;
+    expect(row).toMatchObject({ provider: "gemini", model: MODEL, ua: "antigravity-1.0", host: "daily", http: 429, reason: "model_quota_exhausted", google: { status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", metadata: { quotaResetDelay: "9000s" } } });
+    const all = out.join("\n");
+    expect(all).not.toContain(PROJECT);
+    expect(all).not.toContain("tok-a-SYNTHETIC_FIXTURE");
+  });
+
+  test("a 429 for a model that still has quota passes through unchanged, with Google's reason in the log", async () => {
+    const out: string[] = [];
+    const r = await rig((c) => (isList(c) ? Response.json({ models: { [MODEL]: { quotaInfo: { remainingFraction: 0.4, resetTime: RESET } } } }) : new Response(UP_ERR([{ reason: "RATE_LIMIT_EXCEEDED" }, { retryDelay: "30s" }]), { status: 429 })), { ...PIN, log: (l) => void out.push(l) });
+    const res = await r.call(`/gem/v1beta/models/${MODEL}:generateContent`, { method: "POST", body: REQ });
+    expect(res.status).toBe(429);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toBe("Resource has been exhausted (e.g. check quota).");
+    const row = out.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "request")!;
+    expect(row).toMatchObject({ reason: "provider_rate_limit", google: { reason: "RATE_LIMIT_EXCEEDED", retryDelaySecs: 30 } });
+  });
+
+  test("a capacity refusal with a short delay is tried once more before the client gets a byte", async () => {
+    const waits: number[] = [];
+    const cap = UP_ERR([{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "MODEL_CAPACITY_EXHAUSTED" }, { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2s" }]);
+    const r = await rig((_c, n) => (n === 1 ? new Response(cap, { status: 429 }) : Response.json({ response: chunk("after retry") })), PIN);
+    r.deps.sleep = async (ms) => void waits.push(ms);
+    const res = await r.call(`/gem/v1beta/models/${MODEL}:generateContent`, { method: "POST", body: REQ });
+    expect(res.status).toBe(200);
+    expect(waits).toEqual([2000]);
+    expect(r.calls).toHaveLength(2);
+    expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
+    expect(r.calls[1]!.url).toBe(r.calls[0]!.url);
+  });
+
+  test("a capacity refusal is retried once only; a long delay or a quota refusal is not retried", async () => {
+    const cap = (delay: string, reason = "MODEL_CAPACITY_EXHAUSTED") => UP_ERR([{ reason }, { retryDelay: delay }], "busy", 503, "UNAVAILABLE");
+    const twice = await rig(() => new Response(cap("1s"), { status: 503 }), PIN);
+    const a = await twice.call(`/gem/v1beta/models/${MODEL}:generateContent`, { method: "POST", body: REQ });
+    expect(a.status).toBe(503);
+    expect(twice.calls).toHaveLength(2);
+    const long = await rig(() => new Response(cap("30s"), { status: 503 }), PIN);
+    await long.call(`/gem/v1beta/models/${MODEL}:generateContent`, { method: "POST", body: REQ });
+    expect(long.calls).toHaveLength(1);
+    const quota = await rig((c) => (isList(c) ? Response.json({}) : new Response(cap("1s", "QUOTA_EXHAUSTED"), { status: 429 })), PIN);
+    await quota.call(`/gem/v1beta/models/${MODEL}:generateContent`, { method: "POST", body: REQ });
+    expect(quota.calls.filter((c) => !isList(c))).toHaveLength(1);
+  });
+
+  test("the model check shows each model's quota; the list that a client gets never carries it", async () => {
+    const r = await rig((c) => (isList(c) ? Response.json(LIST_ZERO) : new Response("{}", { status: 404 })), { members: ["a"], app: { name: "gem-pin", target: { kind: "pin", identity: "a" } } });
+    const report = await runModelsCheck({ deps: r.deps, apps: await r.store.listApps(), identities: [{ provider: "gemini", identity: "a" }] });
+    const entry = report.entries.find((e) => e.id === "gemini.a")!;
+    expect(entry.upstream.quota).toEqual([
+      { model: MODEL, displayName: "Synthetic One", remainingFraction: 0, resetTime: RESET },
+      { model: "other", displayName: "Other", remainingFraction: 0.5, resetTime: RESET },
+    ]);
+    const list = await r.call("/gem/v1beta/models");
+    expect(await list.text()).not.toContain("aisQuota");
+    const one = await r.call(`/gem/v1beta/models/${MODEL}`);
+    expect(await one.text()).not.toContain("aisQuota");
   });
 });

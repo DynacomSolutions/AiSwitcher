@@ -467,6 +467,24 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(JSON.parse(lines[0]!)).toMatchObject({ action: "sign-in-again" });
   });
 
+  test("each model that has a quotaInfo with a share below 1 or a reset is one window, labelled by its display name; the status stays on the account windows", async () => {
+    const summaryOk = { quotaSummary: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5, resetTime: "2026-11-29T10:00:00Z" }] } };
+    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } }, "model-full": { displayName: "Model Full", quotaInfo: { remainingFraction: 1 } }, "model-none": { displayName: "No Quota" } } };
+    const fake = (async (input: string | URL | Request) => (String(input).endsWith(":fetchAvailableModels") ? json(list) : json(summaryOk))) as unknown as typeof fetch;
+    const fetcher = withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, fake, () => T0, () => undefined);
+    const usage = (await fetcher("gemini", "a"))!;
+    expect(usage.status).toBe("live");
+    expect(usage.windows?.filter((w) => w.model?.startsWith("model-"))).toEqual([
+      { label: "Model Zero", utilization: 100, resetsAt: "2026-11-30T03:00:00.000Z", model: "model-zero" },
+      { label: "Model Half", utilization: 50, model: "model-half" },
+    ]);
+    expect(usage.windows?.find((w) => w.label === "five-hour")).toBeDefined();
+    // A refused model list leaves the reading as it was.
+    const refused = (async (input: string | URL | Request) => (String(input).endsWith(":fetchAvailableModels") ? new Response("{}", { status: 403 }) : json(summaryOk))) as unknown as typeof fetch;
+    const plain = (await withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, refused, () => T0, () => undefined)("gemini", "a"))!;
+    expect(plain.windows?.some((w) => w.model?.startsWith("model-"))).toBe(false);
+  });
+
   test("the usage fetcher logs a repeated refusal once for each identity, however many polls", async () => {
     const fake = route(() => new Response(refusal(), { status: 403 }));
     const logged: string[] = [];

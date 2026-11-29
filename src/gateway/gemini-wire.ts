@@ -290,7 +290,7 @@ export function mapGeminiError(status: number, bytes: Uint8Array): { body: strin
 }
 
 /** One entry of `fetchAvailableModels` in the public list shape. */
-function listEntry(id: string, info: Json): Json {
+function listEntry(id: string, info: Json, fieldProved = false, now: number = Date.now()): Json {
   const name = typeof info.displayName === "string" && info.displayName ? info.displayName : id;
   return {
     name: `models/${id}`,
@@ -298,7 +298,21 @@ function listEntry(id: string, info: Json): Json {
     displayName: name,
     description: `${name} through the Antigravity route`,
     supportedGenerationMethods: ["generateContent", "streamGenerateContent", "countTokens"],
+    ...quotaOf(info, fieldProved, now),
   };
+}
+
+/**
+ * The model's own `quotaInfo` as `aisQuota: { remainingFraction?, resetTime? }` (the figure follows `inferRemaining`: stated, or a proved zero).
+ * Nothing when the model has none. The console reads it for the per-model quota rows.
+ */
+function quotaOf(info: Json, fieldProved: boolean, now: number): { aisQuota?: { remainingFraction?: number; resetTime?: string } } {
+  if (!isObj(info.quotaInfo)) return {};
+  const resetTime = instantOf(info.quotaInfo.resetTime ?? info.quotaInfo.reset_time);
+  // The same zero rule as the summary: proto3 JSON leaves out a zero, so a reset with no figure is 0 only when another model states its figure.
+  const remaining = inferRemaining(info.quotaInfo, resetTime, fieldProved, now);
+  if (!Number.isFinite(remaining) && resetTime === undefined) return {};
+  return { aisQuota: { ...(Number.isFinite(remaining) ? { remainingFraction: clamp01(remaining) } : {}), ...(resetTime ? { resetTime } : {}) } };
 }
 
 /** A model id as a catalogue names it: a plain token, never a sentence or a path. */
@@ -307,7 +321,7 @@ const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 /**
  * `fetchAvailableModels` (`{ models: { <key>: { displayName, modelName, quotaInfo } } }`) as the public list
  * (`{ models: [{ name: "models/<id>", displayName, supportedGenerationMethods }] }`). Undefined when the body names no model.
- * Quota figures are left out: this list names models only.
+ * A model's `quotaInfo` rides on its entry as `aisQuota` (remainingFraction, resetTime) for the console; no other quota key is kept.
  *
  * Every model key of the answer is read, not only `models` (row 24.447, 30 Nov 2026: the catalogue differs by client version): the
  * `models` map, any other top-level map of model objects (an entry with a `displayName` or `modelName`), the `agentModelSorts` groups
@@ -318,10 +332,13 @@ export function mapAvailableModels(body: unknown): { models: Json[] } | undefine
   if (!isObj(body)) return undefined;
   const out: Json[] = [];
   const seen = new Set<string>();
+  const now = Date.now();
+  // The field name is proved when any model of the answer states its figure (see `inferRemaining`).
+  const fieldProved = Object.values(body).some((m) => isObj(m) && Object.values(m).some((e) => isObj(e) && isObj(e.quotaInfo) && Number.isFinite(statedRemaining(e.quotaInfo))));
   const add = (id: string, info: Json): void => {
     if (!id || seen.has(id)) return;
     seen.add(id);
-    out.push(listEntry(id, info));
+    out.push(listEntry(id, info, fieldProved, now));
   };
   const readMap = (map: Json): void => {
     for (const [key, value] of Object.entries(map)) {
@@ -841,6 +858,8 @@ export function jsonShape(body: unknown): string[] {
 /** One model's quota window from `fetchAvailableModels`. `remaining` is absent when the share is unknown (display only, never a figure). */
 export interface GeminiModelQuota {
   model: string;
+  /** The model's display name in the answer, when it differs from the id. */
+  displayName?: string;
   remaining?: number;
   resetsAt?: string;
 }
@@ -863,7 +882,8 @@ export function parseModelQuota(body: unknown, now: number = Date.now()): Gemini
     const known = Number.isFinite(frac);
     if (!known && resetsAt === undefined) continue;
     const model = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
-    out.push({ model, ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) });
+    const displayName = typeof value.displayName === "string" && value.displayName.trim() !== "" && value.displayName !== model ? value.displayName.trim().slice(0, 80) : undefined;
+    out.push({ model, ...(displayName ? { displayName } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) });
   }
   return out;
 }
@@ -909,4 +929,113 @@ export function redactedErrorDetails(text: string, projectId?: string): unknown[
     }
   }
   return out;
+}
+
+/** A plain duration (`3.5s`) or an ISO instant: the only metadata values of a refusal that keep their digits in the log. */
+const TIMING_VALUE = /^(?:\d{1,9}(?:\.\d{1,9})?(?:ms|s|m|h)|\d{4}-\d{2}-\d{2}T[\d:.]{5,16}(?:Z|[+-]\d{2}:\d{2}))$/;
+/** A metadata key that names an account, a project or a credential: never logged. */
+const PRIVATE_METADATA_KEY = /project|consumer|container|account|email|user|token|key|passw|secret|credential|principal|resource/i;
+/** A violation subject that names an account or a project: cut to its kind. */
+const PRIVATE_SUBJECT = /^(project|projects|user|users|account|organization|organizations|folder|folders|serviceaccount)[:/]/i;
+
+/** What Google said in a refused model call, cleaned for the request log. Never a project id, a token or a link. */
+export interface GeminiRefusalLog {
+  status?: string;
+  reason?: string;
+  domain?: string;
+  /** `ErrorInfo.metadata` entries whose key is not private, each value cleaned (timings such as `quotaResetDelay` keep their digits). */
+  metadata?: Record<string, string>;
+  retryDelaySecs?: number;
+  violations?: Array<{ subject?: string; description?: string; quotaMetric?: string; quotaId?: string }>;
+}
+
+const cleanLogText = (v: unknown, projectId: string | undefined, max: number): string | undefined => (typeof v === "string" && v !== "" ? scrubGoogleText(linksToHost(v), projectId).slice(0, max) : undefined);
+
+/**
+ * The refusal of a Google error body for the log: `error.status`, the first `ErrorInfo` (reason, domain, metadata without private keys),
+ * `RetryInfo.retryDelay` and the `QuotaFailure` violations (the subject is cut to its kind when it names a project or an account).
+ * `projectId` (the login's own) is removed from every text. Undefined when the body is not a Google error with any of these.
+ */
+export function geminiRefusalLog(bytes: Uint8Array, projectId?: string): GeminiRefusalLog | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  } catch {
+    return undefined;
+  }
+  if (!isObj(parsed) || !isObj(parsed.error)) return undefined;
+  const out: GeminiRefusalLog = {};
+  const status = parsed.error.status;
+  if (typeof status === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(status)) out.status = status;
+  const details = Array.isArray(parsed.error.details) ? parsed.error.details.filter(isObj).slice(0, 20) : [];
+  for (const d of details) {
+    if (typeof d.reason === "string" && out.reason === undefined && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
+      out.reason = d.reason;
+      const domain = cleanLogText(d.domain, projectId, 80);
+      if (domain) out.domain = domain;
+      if (isObj(d.metadata)) {
+        const meta: Record<string, string> = {};
+        for (const [k, v] of Object.entries(d.metadata).slice(0, 20)) {
+          if (!SAFE_DETAIL_KEY.test(k) || PRIVATE_METADATA_KEY.test(k) || typeof v !== "string") continue;
+          const text = TIMING_VALUE.test(v) ? v : cleanLogText(v, projectId, 120);
+          if (text) meta[k] = text;
+        }
+        if (Object.keys(meta).length > 0) out.metadata = meta;
+      }
+    }
+    const retry = parseGoogleDuration(d.retryDelay);
+    if (retry !== undefined && retry >= 0 && out.retryDelaySecs === undefined) out.retryDelaySecs = retry;
+    if (Array.isArray(d.violations)) {
+      const list = out.violations ?? [];
+      for (const v of d.violations.filter(isObj).slice(0, 10)) {
+        const subjectRaw = typeof v.subject === "string" ? v.subject : undefined;
+        const subject = subjectRaw === undefined ? undefined : PRIVATE_SUBJECT.test(subjectRaw) ? `${subjectRaw.split(/[:/]/)[0]!.toLowerCase()}:<redacted>` : cleanLogText(subjectRaw, projectId, 80);
+        const description = cleanLogText(v.description, projectId, 200);
+        const quotaMetric = cleanLogText(v.quotaMetric, projectId, 120);
+        const quotaId = cleanLogText(v.quotaId, projectId, 120);
+        if (subject || description || quotaMetric || quotaId) list.push({ ...(subject ? { subject } : {}), ...(description ? { description } : {}), ...(quotaMetric ? { quotaMetric } : {}), ...(quotaId ? { quotaId } : {}) });
+      }
+      if (list.length > 0) out.violations = list.slice(0, 10);
+    }
+  }
+  return out.status || out.reason || out.retryDelaySecs !== undefined || out.violations ? out : undefined;
+}
+
+/**
+ * The wait before the ONE retry of a capacity refusal: a 429 or 503 whose `ErrorInfo.reason` is `MODEL_CAPACITY_EXHAUSTED` (the model
+ * has no room; it is not the member's quota) and whose `RetryInfo.retryDelay` is under 10 seconds. Undefined for any other answer,
+ * also for a capacity answer with no delay or a long one.
+ */
+export function geminiCapacityRetrySecs(status: number, bytes: Uint8Array): number | undefined {
+  if (status !== 429 && status !== 503) return undefined;
+  if (!errorInfos(bytes).some((d) => d.reason === "MODEL_CAPACITY_EXHAUSTED")) return undefined;
+  const secs = geminiRetryDelaySecs(bytes);
+  return secs !== undefined && secs < 10 ? secs : undefined;
+}
+
+/** One model's quota as the console shows it (`fetchAvailableModels` `quotaInfo`). */
+export interface GeminiModelQuotaRow {
+  model: string;
+  displayName?: string;
+  remainingFraction?: number;
+  resetTime?: string;
+}
+
+/**
+ * The per-model quota of a mapped model list (`mapAvailableModels` puts `aisQuota` on an entry that had a `quotaInfo`). Every entry is
+ * read, no fixed names. An entry with no figure and no reset is left out.
+ */
+export function modelQuotaRows(list: unknown): GeminiModelQuotaRow[] {
+  const entries = isObj(list) && Array.isArray(list.models) ? list.models : [];
+  const rows: GeminiModelQuotaRow[] = [];
+  for (const e of entries) {
+    if (!isObj(e) || !isObj(e.aisQuota) || typeof e.name !== "string") continue;
+    const q = e.aisQuota;
+    const id = e.name.replace(/^models\//, "");
+    const remainingFraction = typeof q.remainingFraction === "number" ? q.remainingFraction : undefined;
+    const resetTime = typeof q.resetTime === "string" ? q.resetTime : undefined;
+    if (remainingFraction === undefined && resetTime === undefined) continue;
+    rows.push({ model: id, ...(typeof e.displayName === "string" && e.displayName !== id ? { displayName: e.displayName } : {}), ...(remainingFraction !== undefined ? { remainingFraction } : {}), ...(resetTime ? { resetTime } : {}) });
+  }
+  return rows;
 }

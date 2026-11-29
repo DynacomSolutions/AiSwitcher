@@ -453,10 +453,18 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   Google has suspended this Antigravity login ..." and `x-ais-gateway-error: upstream_suspended`. The gateway does not retry it
   and does not try the second host. The block marker and the pool skip are done (see "Google block"). Any other 412 (for example "This model is
   disabled for your project tier") passes through as an honest error with no block marker. Quota holds come in step 4 of the board epic.
+  **Refusal details (30 Nov 2026).** The Gemini `request` log line also holds `model`, `ua` (`client-1.5.20`, `antigravity-1.0` or `override`),
+  `host` (`prod` or `daily`) and, for a non-2xx answer, `google`: `status`, `reason`, `domain`, `ErrorInfo.metadata` (keys that name a project,
+  consumer, account or key are dropped; timings such as `quotaResetDelay` stay), `retryDelaySecs` and the `QuotaFailure` violations (a
+  project or account subject shows as `project:<redacted>`). A 429 that a pool answers with the next member writes a `gemini_refusal` line. The
+  project id and the token never reach a log. A 429 for a model whose own quota (read once from the model list) has `remainingFraction` 0 is
+  answered as `<model> quota used up until <ICT time>` with `QUOTA_EXHAUSTED` (reason `model_quota_exhausted` in the log); the call is never
+  repeated on the same account. A 429 or 503 with `MODEL_CAPACITY_EXHAUSTED` and a `RetryInfo` delay under 10 s is sent once more after that
+  delay, before any byte goes to the client (one retry for each request). A pool whose members are all held still answers with its own held answer.
   A request the adapter refuses before the call (no project 502, body not a JSON object 400, path 404, stream without `alt=sse` 400) is the
   gateway's own answer: it is logged as `rejected`, never as `upstream_error`, and it starts no failover.
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota), mapped to
-  `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}` (quota figures are left out). The pool list is the union by id
+  `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota` (`remainingFraction`, `resetTime`) inside the gateway only; `withoutAisQuota` removes it before any client answer. The console reads it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota) and `/api/limits` for gemini adds one window for each model with a share below 1 or a reset (label is the model's display name, `model` is the id; the account status ignores them). The pool list is the union by id
   (`mergeModelLists`). The model list check (`models-check.ts`) has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the
   same way; its fetch allows this one POST and memoises it by URL, login and body.
 - **Grant.** There is one grant store and one refresh path, both owned by the console sign-in (`provider-first.md`, "Google One AI
