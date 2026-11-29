@@ -171,3 +171,28 @@ empirically on this machine, 2026-07-17:
   (`identities/kimi-pool-config.ts`; see the 2026-10-25
   section of `docs/agents/claude-swap-pools.md`).
 
+
+### grok 1.0.79 upstream capture (2026-11-30, partial, unfinished)
+
+Row 25.457. Method: the real `grok` binary ran in a sandbox (own `HOME` and
+`GROK_HOME`), with synthetic `XAI_API_KEY` and two local capture servers, one
+per base URL variable. No live call. Result for API-key mode:
+
+| Base URL variable | Meant for | Paths seen |
+| --- | --- | --- |
+| `GROK_CLI_CHAT_PROXY_BASE_URL` (default `cli-chat-proxy.grok.com/v1`) | CLI chat proxy | `POST /responses` (title generation) |
+| `GROK_XAI_API_BASE_URL` (default `api.x.ai/v1`) | xAI API | `GET /`, `GET /api-key`, `GET /models`, `POST /chat/completions` |
+
+- Every call sends `Authorization: Bearer`. Chat calls also send `x-grok-client-version`
+  and other `x-grok-*` headers.
+- T3 sets both variables to the same gateway app URL (`src/t3/instances/sync.ts`).
+  The gateway then sends every path it has no special route for to
+  `cli-chat-proxy.grok.com/v1` (`grokAdapter.upstreamBase`). So `GET /api-key` and
+  `GET /` reach the proxy host, where nginx answers 404. This is the cause of the
+  `upstream_error` 404 rows. `/responses`, `/chat/completions` and `/models` reach
+  a host that serves them.
+- Not done: sign-in (OAuth) mode capture (the sandbox `auth.json` was not accepted), the
+  gateway fix, tests, and the removal of `GROK_UPSTREAM_BASE_UNPROVEN`.
+- Open design point: both variables carry one URL, so the gateway cannot tell which base
+  a request used. A fix must route by path, or give the two variables different path
+  prefixes.
