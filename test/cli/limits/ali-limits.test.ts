@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { aliExpiredMessage, windowsFromAliUsage, type AliUsageWire } from "../../../src/cli/limits/ali-limits.ts";
 import type { RefreshFailureSummary } from "../../../src/server/auth-refresh.ts";
+import { formatResetLabel } from "../../../src/shared/limit-times.ts";
 
 /** Same formatting the adapter itself applies, recomputed here so the
  * assertions pin the epoch-ms->display-string mapping without hardcoding
  * one machine's locale output. */
 function expectedResetsAt(ms: number): string {
-  return new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return formatResetLabel(ms);
 }
 
 describe("windowsFromAliUsage", () => {

@@ -15,6 +15,7 @@ import type { GatewayProvider } from "./types.ts";
 import { bounded } from "./refresh-guard.ts";
 import type { SharedReading, UsageReadings } from "./usage-readings.ts";
 import { redactText } from "./upstream-error.ts";
+import { formatResetLabel } from "../shared/limit-times.ts";
 
 export const USAGE_TTL_MS = 45_000;
 /** A manual refresh keeps the reading of an upstream read younger than this. */
@@ -101,7 +102,7 @@ export function codexResetInventory(raw: unknown, now: number, purpose: "manual"
     availableCount,
     readAt: new Date(now).toISOString(),
     ...(typeof available[0]?.title === "string" ? { label: available[0].title } : {}),
-    ...(creditExpiries[0] ? { expiresAt: new Date(creditExpiries[0].endsAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) } : {}),
+    ...(creditExpiries[0] ? { expiresAt: formatResetLabel(Date.parse(creditExpiries[0].endsAt)) } : {}),
     ...(creditExpiries.length ? { creditExpiries } : {}),
   };
 }

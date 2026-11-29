@@ -5,6 +5,7 @@ import { canonicalUsageProvider } from "../usage/providers.ts";
 import { fetchWithRetry } from "./http.ts";
 import { fetchZaiQuotaForKey } from "./zai-limits.ts";
 import type { LimitCategory, LimitWindow, ToolLimitResult } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 /** OpenCode keeps one credential per upstream provider in
  * `<configDir>/data/opencode/auth.json` (its XDG data root, redirected into
@@ -177,7 +178,7 @@ function windowFrom(
     category,
     usedPercent: Math.min(100, Math.max(0, window.percent)),
     resetsAt: resetsAt && !Number.isNaN(resetsAt.getTime())
-      ? resetsAt.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+      ? formatResetLabel(resetsAt.getTime())
       : undefined,
     ...(resetsAt && !Number.isNaN(resetsAt.getTime()) ? { resetsAtMs: resetsAt.getTime() } : {}),
     ...(window.status && window.status !== "ok" ? { note: window.status } : {}),

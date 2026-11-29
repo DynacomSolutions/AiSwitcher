@@ -2,6 +2,7 @@ import type { Identity } from "../../identities/types.ts";
 import { readZaiApiKey } from "../../identities/zai-auth.ts";
 import { fetchWithRetry } from "./http.ts";
 import type { LimitCategory, LimitWindow, FetchedLimitResult } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 const QUOTA_URL = "https://api.z.ai/api/monitor/usage/quota/limit";
 const FETCH_TIMEOUT_MS = 10_000;
@@ -79,7 +80,7 @@ function formatResetsAt(nextResetTime: number | undefined): string | undefined {
   if (nextResetTime === undefined) return undefined;
   const parsed = new Date(nextResetTime);
   if (Number.isNaN(parsed.getTime())) return undefined;
-  return parsed.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return formatResetLabel(parsed.getTime());
 }
 
 /** Pure mapping from the wire shape to display windows, exported so tests can

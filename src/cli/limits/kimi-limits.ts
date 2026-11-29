@@ -7,6 +7,7 @@ import { fetchWithRetry } from "./http.ts";
 import { withOauthRefreshLock } from "../../identities/claude-swap-lock.ts";
 import { kimiRefreshContext, persistKimiCredentials, readFreshestKimiCredentials } from "./kimi-store.ts";
 import type { LimitCategory, LimitWindow, OverageInfo, FetchedLimitResult } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 const USAGES_URL = "https://api.kimi.com/coding/v1/usages";
 const TOKEN_URL = "https://auth.kimi.com/api/oauth/token";
@@ -191,7 +192,7 @@ function formatResetsAt(resetTime: string | undefined): string | undefined {
   if (!resetTime) return undefined;
   const parsed = new Date(resetTime);
   if (Number.isNaN(parsed.getTime())) return undefined;
-  return parsed.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return formatResetLabel(parsed.getTime());
 }
 
 /** The exact reset instant, or nothing when unparseable. */

@@ -11,6 +11,7 @@ import { resolveRealBinary } from "../../shared/resolve-binary.ts";
 import { acquireProbeLock, type ProbeLockDeps } from "./probe-lock.ts";
 import { categorizeByLabel } from "./bucket.ts";
 import type { LimitWindow, OverageInfo, FetchedLimitResult, ResetGrantKind } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 const AUTH_STATUS_TIMEOUT_MS = 10_000;
 // Was 30s — bumped after real hangs at 30s turned out to just need more time
@@ -74,7 +75,7 @@ function str(v: unknown): string | undefined {
 function humanReset(iso: unknown): { resetsAt?: string; resetsAtMs?: number } {
   const ms = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
   if (!Number.isFinite(ms)) return {};
-  const resetsAt = new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const resetsAt = formatResetLabel(ms);
   return { resetsAt, resetsAtMs: ms };
 }
 
