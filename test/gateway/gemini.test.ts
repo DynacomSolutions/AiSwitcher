@@ -633,7 +633,7 @@ describe("gateway: Gemini pass-through", () => {
       expect(res.status).toBe(404);
       expect(res.headers.get("x-ais-gateway-error")).toBe("path_denied");
     }
-    const wrong = await createGatewayApp(r.deps).request(`http://gw.test${GEN}`, { method: "POST", body: envelope(), headers: { authorization: "Bearer aisg_wrong" } });
+    const wrong = await createGatewayApp(r.deps).request(`http://gw.test${GEN}`, { method: "POST", body: envelope(), headers: { authorization: "Bearer aisg_wrong_SYNTHETIC_FIXTURE" } });
     expect(wrong.status).toBe(401);
     expect(((await wrong.json()) as { error: { status: string } }).error.status).toBe("UNAUTHENTICATED");
     expect(r.calls).toHaveLength(0);
