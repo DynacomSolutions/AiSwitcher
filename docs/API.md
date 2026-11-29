@@ -713,7 +713,7 @@ admin or store key missing.
 the models each gateway app lists on `GET /<app>/models` (gateway list), and the difference. Both routes are read-only.
 The console asks the gateway admin API (`GET /models-check`, query `provider` and `id`); the gateway computes the lists with the code of the real route.
 It calls model list endpoints only, so it spends nothing. Each provider read has an 8 second limit, one read runs at a time per login, and the gateway keeps a run for 30 seconds.
-A whole run stops after 60 seconds: reads that are not done show a `timeout` stage and the finished reads stay. An app over its daily token cap shows a 429 `route` stage, as the real route answers.
+After 60 seconds the provider reads that are not done show a `timeout` stage and the finished reads stay. Other work in a run (login, pool and store calls) has no own limit, so the gateway fails a run that is not done after 90 seconds with an error, drops it from its cache, and the next request starts a new run. An app over its daily token cap shows a 429 `route` stage, as the real route answers.
 Without a gateway admin, both routes answer `{ "configured": false }`.
 
 `id` is `<provider>.<identity>` for an identity and `pool.<provider>` for the pool of a provider that has a pool app. An identity key has no dot.

@@ -467,8 +467,10 @@ export function isEntryId(v: string): boolean {
  * Single-flight and short cache around `runModelsCheck`, so a busy page never makes the providers answer the same question again.
  * A second request for a key whose run is still going shares that run, however long it takes. The age of a result counts from the end of its
  * run, so a slow run is not served as stale the moment it ends. A failed run leaves the cache, and only the run that failed removes its own entry.
+ * The run deadline cannot stop work outside the provider reads (credential, pool and store calls), so a run that is still not settled after
+ * `maxRunMs` fails with a timeout error and leaves the cache. Later requests then start a new run and do not join a hung one.
  */
-export function createModelsCheckCache(ttlMs = 30_000, now: () => number = Date.now): (key: string, run: () => Promise<ModelsCheckReport>) => Promise<ModelsCheckReport> {
+export function createModelsCheckCache(ttlMs = 30_000, now: () => number = Date.now, maxRunMs = RUN_DEADLINE_MS + 30_000): (key: string, run: () => Promise<ModelsCheckReport>) => Promise<ModelsCheckReport> {
   interface Slot {
     at: number;
     settled: boolean;
@@ -479,13 +481,19 @@ export function createModelsCheckCache(ttlMs = 30_000, now: () => number = Date.
     const hit = cache.get(key);
     if (hit && (!hit.settled || now() - hit.at < ttlMs)) return hit.value;
     const slot: Slot = { at: now(), settled: false, value: undefined as unknown as Promise<ModelsCheckReport> };
-    const value = (async () => run())().then(
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`the models check did not finish in ${Math.round(maxRunMs / 1000)} seconds`)), maxRunMs);
+    });
+    const value = Promise.race([(async () => run())(), limit]).then(
       (report) => {
+        clearTimeout(timer);
         slot.at = now();
         slot.settled = true;
         return report;
       },
       (err: unknown) => {
+        clearTimeout(timer);
         if (cache.get(key)?.value === value) cache.delete(key);
         throw err;
       },

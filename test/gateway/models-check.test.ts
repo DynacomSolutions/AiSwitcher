@@ -308,6 +308,21 @@ describe("a run that runs out of time", () => {
 describe("the check cache", () => {
   const report = { generatedAt: "x", entries: [] };
 
+  test("a run that hangs outside the provider reads fails at the limit, leaves the cache, and the next request starts a new run", async () => {
+    const f = fixture();
+    let hang = true;
+    const get = f.deps.creds.get.bind(f.deps.creds);
+    f.deps.creds.get = (...a) => (hang ? new Promise<never>(() => undefined) : get(...a));
+    const cached = createModelsCheckCache(30_000, Date.now, 40);
+    const run = () => runModelsCheck({ deps: f.deps, apps: [app("claude-alpha", "claude", { kind: "pin", identity: "alpha" })], identities: IDENTITIES.slice(0, 1) });
+    const first = cached("k", run);
+    const joined = cached("k", run);
+    await expect(first).rejects.toThrow("did not finish");
+    await expect(joined).rejects.toThrow("did not finish");
+    hang = false;
+    expect((await cached("k", run)).entries.length).toBeGreaterThan(0);
+  });
+
   test("a second request while a run is still going shares it, even after the cache age has passed", async () => {
     let t = 0;
     let n = 0;
