@@ -2388,6 +2388,63 @@ describe("automatic Codex pool reset proxy", () => {
         release.resolve();
       }
     });
+
+    // The renewal restored the pool, but the replay gives the leader no answer. The pool has room, so no wait may start (row 21.414).
+    describe("a restored pool whose replay gives no answer starts no wait", () => {
+      const replays: Array<[string, (clock: { skew: number }) => Response]> = [
+        ["the deadline passed", (clock) => { clock.skew = 60_000; return new Response(accepted, { headers: { "content-type": "text/event-stream" } }); }],
+        ["the replay is not ok", () => new Response("{}", { status: 500 })],
+        ["the replay stream starts with an error event", () => new Response('event: error\ndata: {"type":"error","code":"server_error","message":"The model failed"}\n\n', { headers: { "content-type": "text/event-stream" } })],
+      ];
+
+      test.each(replays)("%s: followers are served, the leader gets the provider 429 and a later request probes again", async (_name, replay) => {
+        const clock = { skew: 0 };
+        const real = performance.now.bind(performance);
+        const timer = spyOn(performance, "now").mockImplementation(() => real() + clock.skew);
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let recoveries = 0;
+        const request = await setup(async () => {
+          recoveries++;
+          started.resolve();
+          await release.promise;
+          usage.b = live(10);
+          return "b";
+        });
+        handler = () => {
+          if (seen.length === 1) return refusal();
+          if (seen.length === 2) return replay(clock);
+          clock.skew = 0;
+          return new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+        };
+        const followers = watchFollowers();
+        try {
+          const leader = request();
+          await started.promise;
+          const others = [request(), request()];
+          await followers.until(2);
+          release.resolve();
+          const answer = await leader;
+          clock.skew = 0;
+          expect(answer.status).toBe(429);
+          expect(new Uint8Array(await answer.arrayBuffer())).toEqual(enc.encode(first429));
+          for (const other of await Promise.all(others)) {
+            expect(other.status).toBe(200);
+            expect(await other.text()).toBe(accepted);
+          }
+          // No wait stands: the pool is full again on the same reset times, and the next request probes at once.
+          usage.a = aged(fullWeek(), 600_000);
+          usage.b = aged(fullWeek(), 600_000);
+          handler = () => refusal();
+          await (await request()).arrayBuffer();
+          expect(recoveries).toBe(2);
+        } finally {
+          timer.mockRestore();
+          followers.restore();
+          release.resolve();
+        }
+      });
+    });
   });
 
   test("a pool that is off does not probe while another pool of the provider is on", async () => {

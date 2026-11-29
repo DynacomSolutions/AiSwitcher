@@ -1602,6 +1602,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * Recovery uses the member that supplied fresh headroom and sends one replay. `own` has the deadline and the drain but not the
    * client. A client that leaves stops the renewal until its spend is sent. After that the renewal runs on, because the credit is
    * spent and followers wait for the result. A restored pool then loses its holds, and `res` is absent as nobody waits for it.
+   * `res` is absent too when the pool is restored but the replay gives no answer for the client (the deadline, a replay that is
+   * not ok, not whole or not passing, an error). The member still returns, so the caller starts no wait on a pool that has room.
    */
   const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string } | undefined> => {
     if (!autoReset) return undefined;
@@ -1612,6 +1614,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     ctrl.signal.addEventListener("abort", leave, { once: true });
     if (ctrl.signal.aborted) leave();
     const signal = AbortSignal.any([own, early.signal]);
+    /** Set once the pool is restored. Any later failure keeps it: the pool has room, so no wait may start. */
+    let kept: { identity: string; name: string } | undefined;
     try {
       return await untilStopped(signal, async () => {
         const members = await allowedMembers(app, deps);
@@ -1632,46 +1636,46 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (name === undefined) return undefined;
         signal.throwIfAborted();
         // The pool has room again, also when the client has left: no member stays held and no wait starts.
+        kept = { identity: restored, name };
         releaseHolds(name);
-        if (ctrl.signal.aborted) return { identity: restored, name };
+        if (ctrl.signal.aborted) return kept;
         // The renewal is done and client-proof. The replay is for the client, so it stops when the client leaves.
         const replay = AbortSignal.any([own, ctrl.signal]);
         // A client that left after the renewal: the pool is restored and nobody waits for the replay.
-        const gone = (): { identity: string; name: string } | undefined => (ctrl.signal.aborted ? { identity: restored, name } : undefined);
         try {
           const credential = await deps.creds.get(app.provider, restored);
           replay.throwIfAborted();
           const res = await send(credential, replay);
           if (replay.aborted) {
             void discard(res);
-            return gone();
+            return kept;
           }
           unused = res;
-          if (!res.ok) return undefined;
+          if (!res.ok) return kept;
           if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
             // Codex events need the renewal reader. Other providers use the general first-event check.
             const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, replay, app.provider === "codex");
             unused = peeked.res;
-            if (replay.aborted) return gone();
-            if (peeked.first.state !== "pass") return undefined;
+            if (replay.aborted) return kept;
+            if (peeked.first.state !== "pass") return kept;
           } else if (res.body) {
             const peeked = await peek(res, REPLAY_LIMIT_BYTES, replay);
             unused = peeked.res;
-            if (replay.aborted) return gone();
-            if (!peeked.whole) return undefined;
+            if (replay.aborted) return kept;
+            if (!peeked.whole) return kept;
           }
-          if (performance.now() >= deadlineAt) return undefined;
+          if (performance.now() >= deadlineAt) return kept;
           const accepted = unused;
           unused = undefined;
           return { res: accepted, identity: restored, name };
-        } catch (err) {
-          // A replay that the client's leaving broke is no failed renewal. The `finally` below discards `unused`.
-          if (ctrl.signal.aborted) return gone();
-          throw err;
+        } catch {
+          // A replay that broke (the client left, the deadline, a send error) is no failed renewal. The `finally` below discards `unused`.
+          return kept;
         }
       });
     } catch {
-      return undefined;
+      // A stop after the restore (the deadline, the drain) keeps the restored member. Before it, nothing is restored.
+      return kept;
     } finally {
       ctrl.signal.removeEventListener("abort", leave);
       if (unused) void discard(unused);
@@ -1892,11 +1896,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         else holdFullPoolProbe();
         if (ctrl.signal.aborted && restored?.res) void discard(restored.res);
         ctrl.signal.throwIfAborted();
+        // A restored pool without a replay answer (the deadline, a failed replay) gives the client the same error as a failed renewal.
         cur = restored?.res ?? new Response(original.bytes, { status: 429, statusText: original.statusText, headers: original.headers });
-        servedBy = restored?.name ?? original.name;
-        identity = restored?.identity ?? original.identity;
+        servedBy = restored?.res ? restored.name : original.name;
+        identity = restored?.res ? restored.identity : original.identity;
         // A Codex client gets the provider's own 429. A Claude client keeps the pool's out-of-capacity answer, with its reset times.
-        quota = restored === undefined && app.provider === "claude";
+        quota = restored?.res === undefined && app.provider === "claude";
       } else {
         releaseAutoReset?.();
         // A probe that the provider refused for quota without a recovery (a model window, a missing receipt) starts the wait at once.
