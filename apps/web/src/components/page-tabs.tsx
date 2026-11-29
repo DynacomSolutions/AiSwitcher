@@ -86,7 +86,7 @@ export function PageTabs({
       <nav
         ref={scroller}
         aria-label="Page sections"
-        className="snap-x snap-proximity overflow-x-auto rounded-lg [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="relative snap-x snap-proximity scroll-px-10 overflow-x-auto rounded-lg [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         <div
           data-slot="tabs-list"

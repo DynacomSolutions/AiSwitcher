@@ -207,6 +207,12 @@ function ChartTooltip({ x, y, children }: { x: number; y: number; children: Reac
 function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; providers: string[]; metric: ChartMetric }) {
   const formatValue = metric === "cost" ? formatMoney : formatTokens;
   const [hover, setHover] = useState<ChartHover | null>(null);
+  // New data can remove the hovered bar without a mouseleave, so a data change clears the tooltip.
+  const [hoverData, setHoverData] = useState(buckets);
+  if (hoverData !== buckets) {
+    setHoverData(buckets);
+    setHover(null);
+  }
   // The tooltip is fixed to the viewport, so a scroll would leave it behind its bar.
   useEffect(() => {
     if (!hover) return;
