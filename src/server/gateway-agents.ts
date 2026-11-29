@@ -1,4 +1,5 @@
 import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../gateway/usage-view.ts";
+import type { ModelUsageRow } from "../gateway/types.ts";
 import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
 
 /**
@@ -11,7 +12,8 @@ import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto, Ga
  *      an id from Claude Code, Codex and OpenCode requests (`gateway/session-key.ts`). Other tools send none it can read.
  *      A session is running when the gateway served a request of it in the last `AGENT_ACTIVE_WINDOW_MS`.
  *   2. The request ledger (admin `GET /usage/models`: one row per provider, account, app and model, each with the time of
- *      its newest request). It holds every request, with or without a session id. Requests of a group (app, provider,
+ *      its newest request). It holds every request, with or without a session id, and also the account, model list and probe
+ *      calls (rows with no model and no tokens). Only the MODEL requests are read (`isModelRequestRow`). Requests of a group (app, provider,
  *      account) that no listed session explains come from clients with no session id. The gateway cannot tell several
  *      such agents of one app and account apart, so the group counts as AT LEAST ONE agent. It is a floor, and the
  *      payload labels it `noSessionId`.
@@ -31,7 +33,7 @@ export const AGENT_ACTIVE_WINDOW_MS = 10 * 60_000;
 export const AGENT_ACTIVE_SESSION_RULE = `gateway sessions active in the last ${AGENT_ACTIVE_WINDOW_MS / 60_000} min`;
 
 /** The rule of the agent count as text, for the console page and the widget summary. */
-export const AGENT_ACTIVE_RULE = `${AGENT_ACTIVE_SESSION_RULE}, plus one per app and account with requests but no session id`;
+export const AGENT_ACTIVE_RULE = `${AGENT_ACTIVE_SESSION_RULE}, plus one per app and account with model requests but no session id`;
 
 /** The ledger read is shared by every caller inside this time (the console and the widget). */
 export const SOURCE_CACHE_MS = 10_000;
@@ -55,6 +57,19 @@ function failureReason(view: GatewaySessionsView): string | undefined {
 function requestFailureReason(view: GatewayRecentUsageView): string | undefined {
   if (!view.configured) return "gateway admin is not configured";
   return view.error === undefined ? undefined : `request ledger: ${view.error}`;
+}
+
+/**
+ * True when a ledger row of `/usage/models` holds model requests (a served or failed generation). The gateway also writes a row
+ * for each account call (usage, limits, billing, profile), each model list and each served pool answer. Such a row has no model
+ * and no tokens (`gateway/app.ts` `record` is called with no counts and no model). A health probe of a dashboard (for example
+ * one call per app in each poll) is that kind of row. It is no agent, so it must not start an agent with no session id.
+ * A row with a model, or with any token, is a model request. A refusal that names no model (for example a daily cap hit before
+ * the body is read) has no model and no tokens too: it cannot be told from a probe and is not counted.
+ * A row is a group of requests. When it holds both kinds (no model, some tokens), its request count and last time include the probes.
+ */
+export function isModelRequestRow(r: Pick<ModelUsageRow, "model" | "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): boolean {
+  return r.model !== null || r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0;
 }
 
 const groupKey = (app: string, provider: string, identity: string): string => `${app}\u0000${provider}\u0000${identity}`;
@@ -106,7 +121,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   // account was chosen) is left out, as the session ledger leaves it out.
   const folded = new Map<string, { app: string; provider: string; identity: string; requests: number; firstAt: number; firstTs: string; lastAt: number; lastTs: string }>();
   for (const r of requests.rows) {
-    if (r.identity === "" || r.identity === "-" || !(r.requests > 0)) continue;
+    if (r.identity === "" || r.identity === "-" || !(r.requests > 0) || !isModelRequestRow(r)) continue;
     const last = Date.parse(r.lastTs ?? "");
     if (!Number.isFinite(last) || last < since) continue;
     const first = Date.parse(r.firstTs ?? "");

@@ -129,7 +129,7 @@ export interface GatewayAgentGroup {
 /** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
 export interface GatewayAgents {
   source: "gateway-sessions";
-  /** The rule as text, for example "gateway sessions active in the last 10 min, plus one per app and account with requests but no session id". */
+  /** The rule as text, for example "gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id". */
   rule: string;
   windowMinutes: number;
   total: number | null;

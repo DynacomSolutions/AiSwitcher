@@ -58,7 +58,7 @@ const LEDGER = [
 describe("running agents from the gateway session ledger", () => {
   test("the rule: a session counts when its newest request is inside the window", () => {
     expect(AGENT_ACTIVE_WINDOW_MS).toBe(10 * 60_000);
-    expect(AGENT_ACTIVE_RULE).toBe("gateway sessions active in the last 10 min, plus one per app and account with requests but no session id");
+    expect(AGENT_ACTIVE_RULE).toBe("gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id");
     const dto = summariseGatewayAgents(view(LEDGER), NOW, NO_REQUESTS);
     expect(dto.total).toBe(5);
     expect(dto.error).toBeNull();
@@ -190,7 +190,58 @@ describe("agents with no session id", () => {
     expect(carol).toMatchObject({ sessionId: null, noSessionId: true, app: "t3-codex-a", provider: "codex", requests: 47, startedAt: ago(9), lastRequestAt: ago(0) });
     // A session with an id has no such flag.
     expect(dto.sessions.find((s) => s.sessionId === "sess-c001-synthetic")).not.toHaveProperty("noSessionId");
-    expect(dto.rule).toContain("plus one per app and account with requests but no session id");
+    expect(dto.rule).toContain("plus one per app and account with model requests but no session id");
+  });
+
+  // An account call (usage, limits, billing, profile), a model list and a served pool answer write a ledger row with no model and no tokens.
+  const probeRow = (app: string, provider: string, identity: string, requests: number, lastAgo: number): ModelUsageRow => ({
+    ...reqRow(app, provider, identity, requests, lastAgo + 1, lastAgo, null),
+    inputTokens: 0,
+    outputTokens: 0,
+  });
+
+  test("probe-only apps are not agents; an app with model requests counts once; claude sessions are unchanged", () => {
+    const rows = reqView([
+      // Claude sessions with ids: the same rows as above.
+      reqRow("agents-claude", "claude", "personal", 5, 6, 1, "synthetic-model-a"),
+      reqRow("agents-claude", "claude", "personal", 3, 6, 2, "synthetic-model-b"),
+      // Probes of the same claude app and account (no model, no tokens) must not look like a client with no id.
+      probeRow("agents-claude", "claude", "personal", 4, 1),
+      // Probe-only apps: one request each, no model turn.
+      probeRow("probe-agent-claude-a", "claude", "alice", 1, 2),
+      probeRow("probe-agent-codex-a", "codex", "carol", 1, 3),
+      probeRow("probe-agent-grok-a", "grok", "erin", 2, 3),
+      probeRow("probe-agent-kimi-a", "kimi", "frank", 1, 4),
+      // An app with model turns and probes: one agent with no session id.
+      reqRow("t3-codex-a", "codex", "carol", 4, 9, 0),
+      probeRow("t3-codex-a", "codex", "carol", 6, 0),
+    ]);
+    const dto = summariseGatewayAgents(sessions, NOW, rows);
+    expect(dto.error).toBeNull();
+    expect(dto.total).toBe(3);
+    expect(dto.noSessionId).toBe(1);
+    expect(dto.sessions.map((s) => s.app).sort()).toEqual(["agents-claude", "agents-claude", "t3-codex-a"]);
+    const codex = dto.sessions.find((s) => s.app === "t3-codex-a")!;
+    expect(codex).toMatchObject({ sessionId: null, noSessionId: true, requests: 4 });
+    expect(dto.groups.some((g) => g.app.startsWith("probe-agent"))).toBe(false);
+  });
+
+  test("a row with tokens but no model, and a failed model request, still count", () => {
+    const rows = reqView([
+      reqRow("t3-tokens-only", "grok", "erin", 3, 5, 1, null),
+      { ...probeRow("t3-failed-turn", "codex", "carol", 2, 1), model: "synthetic-model-a" },
+      probeRow("t3-probe-only", "kimi", "frank", 9, 1),
+    ]);
+    const dto = summariseGatewayAgents(view([]), NOW, rows);
+    expect(dto.total).toBe(2);
+    expect(dto.sessions.map((s) => s.app).sort()).toEqual(["t3-failed-turn", "t3-tokens-only"]);
+  });
+
+  test("a probe-only window is no agent, and an unreadable request ledger is still an error, never 0", () => {
+    const probes = summariseGatewayAgents(view([]), NOW, reqView([probeRow("probe-agent-opencode-a", "opencode", "ivan", 1, 1)]));
+    expect(probes).toMatchObject({ total: 0, noSessionId: 0, error: null });
+    const down = summariseGatewayAgents(view([]), NOW, { configured: true, rows: [], error: "admin answered 503" });
+    expect(down.total).toBeNull();
   });
 
   test("requests that carry a session id never count a second time", () => {

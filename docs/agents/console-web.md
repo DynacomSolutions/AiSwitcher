@@ -95,6 +95,9 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   in the same window. Requests of one (app, provider, account) that no listed session explains count as ONE agent with no session
   id (`noSessionId`, a floor: the gateway cannot split several agents of one app and account). A failed read of either ledger is an
   error, never a smaller count. The sessions page lists sessions with an id only.
+  Only MODEL requests count (owner rule: a probe is no agent; fault 30 Nov, 38 of 60 groups were apps of a monitoring agent that sent one
+  request every 10 minutes). The gateway also writes a ledger row for each account call, model list and served pool answer. Such a row has no model
+  and no tokens (`isModelRequestRow` in `src/server/gateway-agents.ts` skips it). A refusal that names no model looks the same and is not counted.
   The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
