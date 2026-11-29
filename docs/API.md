@@ -507,7 +507,7 @@ filters apply to both sources.
 
 `tool: "gemini"` (Google One AI Ultra, provider `google`) has no wrapper and no
 host registry: its rows come from the gateway only. Each window is a real reading
-of Google's `retrieveUserQuotaSummary` (the 5h and weekly buckets), followed by the per-model quota as detail
+of Google's `retrieveUserQuotaSummary` (the 5h and weekly buckets, read from the production host, which sends the reset time; each window carries `resetsAt` and `resetsAtMs`), followed by the per-model quota as detail
 (`model quota (<model>)`; alone, with a `note` that says why, when the summary is not read) and limits one family of models: `session (5h, Gemini)`, `week (Third-party)`.
 `extraUsage.label` carries the Google One AI credit balance from the last answers.
 `holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.

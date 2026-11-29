@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
+import { ANTIGRAVITY_CLIENT_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import {
   geminiQuotaExhausted,
   geminiQuotaResetAt,
@@ -258,6 +259,18 @@ describe("gemini wire: model list", () => {
     expect(JSON.stringify(out)).not.toContain("quota");
     expect(mapAvailableModels({ nothing: true })).toBeUndefined();
   });
+
+  test("every model key of the answer is read, not only `models`", () => {
+    const out = mapAvailableModels({
+      models: { "model-a": { displayName: "Model A" } },
+      extraModels: { "model-b": { displayName: "Model B" }, "model-a": { displayName: "again" } },
+      agentModelSorts: [{ groups: [{ modelIds: ["model-c", "model-a", "not a model id"] }] }],
+      defaultAgentModelId: "model-d",
+      tabModelIds: ["tab-only-model"],
+      imageGenerationModelIds: ["image-only-model"],
+    });
+    expect((out!.models as Array<{ name: string }>).map((m) => m.name)).toEqual(["models/model-a", "models/model-b", "models/model-c", "models/model-d"]);
+  });
 });
 
 describe("usage tap: gemini", () => {
@@ -382,7 +395,7 @@ describe("gateway: Gemini model call", () => {
     expect(c.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
     expect(c.method).toBe("POST");
     expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
-    expect(c.headers.get("user-agent")).toBe("antigravity/1.0");
+    expect(c.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
     expect(c.headers.get("x-goog-api-key")).toBeNull();
     expect(c.headers.get("x-goog-api-client")).toBeNull();
     expect(c.headers.get("accept")).toBeNull();
@@ -807,7 +820,7 @@ describe("gateway: Gemini review fixes", () => {
       expect(c.headers.get("accept-encoding")).toBe("identity");
       expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
       expect(c.headers.get("content-type")).toBe("application/json");
-      expect(c.headers.get("user-agent")).toBe("antigravity/1.0");
+      expect(c.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
     }
   });
 
@@ -953,7 +966,8 @@ describe("the one Antigravity User-Agent", () => {
       const text = readFileSync(new URL(`../../${f}`, import.meta.url), "utf8");
       // A string literal that looks like a client name and version is allowed only in the definition of the constant.
       const literals = [...text.matchAll(/["'](?:antigravity|GeminiCLI|google-api-nodejs-client|Antigravity)\/[^"']*["']/g)].map((m) => m[0]);
-      expect(literals).toEqual(f === "src/identities/gemini-oauth.ts" ? ['"antigravity/1.0"'] : []);
+      // The fallback constant, the real client identity and the one other calibration candidate.
+      expect(literals).toEqual(f === "src/identities/gemini-oauth.ts" ? ['"antigravity/1.0"', `"${ANTIGRAVITY_CLIENT_USER_AGENT}"`, '"antigravity/1.5.20 linux/amd64"'] : []);
     }
   });
 });
