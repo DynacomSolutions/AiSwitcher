@@ -14,6 +14,7 @@ import { importHome, STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
+import { calibrateGeminiUserAgent } from "./gemini-ua.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
 import { getGatewaySql, releaseGatewaySql } from "./pg-pool.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
@@ -178,6 +179,8 @@ export interface GatewayHooks {
   geminiKeepAliveMs?: number;
   /** Tests: the Google One AI keep-alive pass (default geminiKeepAliveOnce). */
   geminiKeepAlive?: typeof geminiKeepAliveOnce;
+  /** Tests: the start-up User-Agent calibration for Google One AI (default calibrateGeminiUserAgent). */
+  geminiUserAgentCalibration?: typeof calibrateGeminiUserAgent;
   /** Tests: the wait before kimi is renewed again after the guard was busy (default one minute). */
   kimiRetryMs?: number;
   keepAliveAccounts?(tool: string): Promise<Identity[]>;
@@ -1940,6 +1943,17 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       });
   }, hooks.geminiKeepAliveMs ?? GEMINI_KEEP_ALIVE_TICK_MS);
   geminiKeepAliveTimer.unref?.();
+  // Google One AI User-Agent: chosen once per process from a short fixed list with the first working login (gemini-ua.ts). It runs in the
+  // background, never blocks start, never retries, and any failure leaves the proved default.
+  void (async () => {
+    const names = await geminiPoolMemberNames().catch(() => [] as string[]);
+    for (const name of names) {
+      const credential = await creds.get("gemini", name).catch(() => undefined);
+      if (!credential?.projectId) continue;
+      await (hooks.geminiUserAgentCalibration ?? calibrateGeminiUserAgent)({ credential, fetch: hooks.fetch ?? fetch, log: (line) => console.info(line) });
+      return;
+    }
+  })().catch(() => undefined);
   // Side-panel chat: broker, frames, catalogue. Built after the server, because a test's MCP URL needs the bound port.
   let chat: { broker: ChatBroker; frames: ChatFrames; store: ChatStore } | undefined;
   if (chatOn) {

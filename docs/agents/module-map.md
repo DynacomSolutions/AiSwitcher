@@ -282,7 +282,7 @@ src/
                            Gemini (Google One AI Ultra, Antigravity): src/gateway/providers/gemini.ts
                              (adapter), gemini-wire.ts (v1internal envelope, answer unwrap, errors,
                              list mapping, 429/503 classification, quota summary and credit parsing);
-                             gemini-quota.ts (quota read and usage fetcher), gemini-state.ts (holds, model
+                             gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the one User-Agent of the Antigravity calls and its start-up check), gemini-state.ts (holds, model
                              backoff, credit balances), gemini-settings.ts (owner setting `enabledCreditTypes`);
                              the CLI read is src/cli/limits/gemini-limits.ts; the grant and its refresh are
                              src/identities/gemini-grant.ts; the owner's choice, against Google's terms: see
