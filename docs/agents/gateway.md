@@ -288,7 +288,7 @@ as a clear error and is never retried. Every wire fact comes from third-party op
 Google, and none is proven live from this host. Do not call the route stable.
 
 Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure request and answer transforms),
-`gemini-grant.ts` (the stored grant), usage tap style `gemini` in `usage.ts`, list code in `models-union.ts`.
+`src/identities/gemini-grant.ts` (the stored grant and its refresh, owned by the console sign-in), usage tap style `gemini` in `usage.ts`, list code in `models-union.ts`.
 
 - **App.** `ais gateway app add <name> --provider=gemini --pool` (or `--identity=`). The style is `gemini` and is filled in.
   A client uses the public Gemini API with the base URL `<proxy>/<app>/v1beta` and the gateway token in `x-goog-api-key`
@@ -324,11 +324,23 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}` (quota figures are left out). The pool list is the union by id
   (`mergeModelLists`). The model list check (`models-check.ts`) has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the
   same way; its fetch allows this one POST and memoises it by URL, login and body.
-- **Grant.** The member store keeps `<members root>/gemini/<identity>/gemini-oauth.json`
-  `{accessToken, refreshToken, expiresAt (epoch ms), projectId}` and the registry `<members root>/gemini/identities.json`
-  (`GeminiGrant` in `types.ts`, `gemini-grant.ts`). A missing or incomplete grant is a logged-out member. The console login
-  writes the grant. The adapter has `refreshable: false`: the access token lasts about an hour, and the refresh is the console
-  login's work (branch `gateway-gemini-login`). Until it is wired, an expired token is sent as it is and the upstream answers 401.
+- **Grant.** There is one grant store and one refresh path, both owned by the console sign-in (`provider-first.md`, "Google One AI
+  (Antigravity) login"). The grant is `<members root>/gemini/<identity>/antigravity.json`
+  `{accessToken, refreshToken, expiresAt (epoch ms), projectId, ...}`. The gateway has no grant type, store or helper of its own.
+  `CredentialCache` (`credentials.ts`) reads it through `ensureFreshGeminiGrant`: a token with time left comes from the file with no
+  network, a token with under 10 minutes left is refreshed under that module's lock before the send, and a 401 forces one refresh
+  (`rejectedAccessToken`) and one retry. A cooldown of one minute stops a loop of forced refreshes. The adapter has
+  `refreshable: true` so the 401 code of the proxy, the local gateway and the account routes runs. The refresh never goes through the
+  claude and codex `refreshIdentityOAuthGrant` path, so a refresh token never forks. The leader keep-alive (`gemini-renewal.ts`) is the
+  only other caller. A refresh that fails while the old token still has over 30 seconds left serves the old token. A missing grant
+  or `invalid_grant` (`login_dead`, the revoked marker) is `login-dead`: the client gets a 502 that says to sign in again on the
+  console Auth page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, failed).
+- **Members.** Gemini has no CLI and no registry file. `loadRegistryFor("gemini")` lists the folders under
+  `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. The console
+  checks the name against the AIS registries at sign-in. A Gemini app can pin one member or use all of them (`--pool`); a swap pool
+  of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
+  `GatewayProvider` and `ApiStyle` have `gemini`. `MEMBER_STORE_TOOLS` stays `claude` and `codex` on purpose: it means "a wrapped CLI
+  whose login moves into the store" (`MEMBER_FILES`, `hasMemberCopy`, the sync guard), and Gemini has none of that.
 - **Not done in this step.** Limits and reset readings (`retrieveUserQuotaSummary`), credit use (`GOOGLE_ONE_AI`), and the hold and retire logic.
   Gemini is therefore not in `LIMITS_PROVIDERS`, `USAGE_READER_PROVIDERS` or the pool reset view, and it is listed as an unsupported auto-reset provider.
 

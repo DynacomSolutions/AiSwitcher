@@ -232,3 +232,26 @@ Verification should cover aggregation when native and multi-provider clients
 share a credential, fallback to an available result when one source fails,
 and omission of empty sources unless explicitly requested.
 
+## Google One AI (Antigravity) login, provider "gemini"
+
+- Route: the Antigravity desktop OAuth client, code flow with PKCE S256. Scopes: cloud-platform, userinfo.email,
+  userinfo.profile, cclog, experimentsandconfigs. Token endpoint `oauth2.googleapis.com/token`. Using it is against Google's
+  terms; Thomas chose it knowingly (29 Nov 2026). A 403 TOS_VIOLATION or 412 "suspended" answer is a hard stop that is shown, never retried.
+- One credential per (identity, provider): `<member store>/gemini/<identity>/antigravity.json` with `accessToken`,
+  `refreshToken`, `expiresAt` (milliseconds since the epoch), `projectId`, and optional `tier`, `email`, `mintedAt`,
+  `refreshedAt`. `projectId` comes from `loadCodeAssist` (`cloudaicompanionProject` as a string or `{id}`). Readers use
+  `readGeminiGrant` and `ensureFreshGeminiGrant` (`src/identities/gemini-grant.ts`), never the file directly.
+- Refresh: `ensureFreshGeminiGrant(identity, opts)` runs under the identity folder's refresh lock and re-reads the file inside
+  it, so a pool, the keep-alive and a 401 never fork the token. Pass `rejectedAccessToken` after a 401: if the stored token
+  already differs, no request is sent. The gateway keep-alive (`src/gateway/gemini-renewal.ts`, leader only, every 5 minutes,
+  metric `ais_gateway_keepalive_total{provider="gemini"}`) renews tokens with less than 10 minutes left.
+- Dead login: `invalid_grant` writes `login-revoked.json` bound to the refresh token's fingerprint. Nothing refreshes that
+  token again (`login_dead`), and the console shows the row as expired with a sign-in action. A new sign-in has another
+  token, so the marker ends at once. Other failures (network, 5xx) mark nothing.
+- The OAuth client id and secret come from the deployment (`AIS_GEMINI_OAUTH_CLIENT_ID`, `AIS_GEMINI_OAUTH_CLIENT_SECRET`, or
+  `~/.ais/config/gemini-oauth.json`). Never put them in the repository, a fixture or a log. Tests use SYNTHETIC_FIXTURE values.
+- The gateway provider "gemini" (gateway.md, "Gemini") adds `gemini` to `GatewayProvider` and reads this grant through
+  `readGeminiGrant` and `ensureFreshGeminiGrant` in `CredentialCache`. It keeps no grant type, store or registry of its own, and
+  `MEMBER_STORE_TOOLS` stays `claude` and `codex`. The only shared edit of the login is `LocalWriteKind` ("login" added) so the store
+  hook can push a refreshed grant.
+

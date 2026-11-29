@@ -22,8 +22,10 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } fr
  * Sources (third-party open-source Antigravity clients, not Google; ROUTE notes of 29 Nov 2026):
  * - hosts: `daily-cloudcode-pa.googleapis.com` first, then `cloudcode-pa.googleapis.com`; paths `/v1internal:<method>`.
  * - the request envelope, the `{ response }` answer envelope and the `User-Agent` form: gemini-wire.ts.
- * - the credential is the member's OAuth access token (`Authorization: Bearer`) and its Cloud Code project (`gemini-grant.ts`).
- * - the access token lives about an hour. The console login owns the refresh, so `refreshable` stays false here until it is wired.
+ * - the credential is the member's OAuth access token (`Authorization: Bearer`) and its Cloud Code project, read from the grant the console
+ *   sign-in stores (`src/identities/gemini-grant.ts`).
+ * - the access token lives about an hour. `refreshable` is true: the gateway's credential cache refreshes through `ensureFreshGeminiGrant`
+ *   (the one refresh path, under its lock) before a send when the token is near expiry, and once after a 401.
  */
 const USER_AGENT_DEFAULT = "antigravity/cli/1.0.0 (aidev_client; os_type=linux; arch=amd64; cl=0; auth_method=consumer)";
 
@@ -40,7 +42,7 @@ export const geminiAdapter: ProviderAdapter = {
   },
   authHeaders: (cred) => ({ authorization: bearer(cred.accessToken), "content-type": "application/json", "user-agent": geminiUserAgent() }),
   stripRequestHeaders: [...BASE_STRIP_HEADERS, "x-goog-api-client", "x-goog-user-project", "x-goog-request-params", "user-agent", "content-type", "accept"],
-  refreshable: false,
+  refreshable: true,
   usageStyle: () => "gemini",
   modelFromPath: geminiModelFromPath,
   prepare: ({ cred, method, rest, search, body }) => {

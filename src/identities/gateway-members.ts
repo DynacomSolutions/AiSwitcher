@@ -38,7 +38,7 @@ export const MEMBER_FILES: Record<MemberStoreTool, string[]> = {
 let enabled = false;
 
 /** What a gateway-written file is, for the PostgreSQL credential store's hook. */
-export type LocalWriteKind = "heartbeat" | "marker";
+export type LocalWriteKind = "heartbeat" | "marker" | "login";
 type LocalWriteHook = (absPath: string, kind: LocalWriteKind, account: string | null) => Promise<void>;
 let localWriteHook: LocalWriteHook | undefined;
 

@@ -572,10 +572,10 @@ ETA: 2026-12-12 18:00 ICT
 | 412 | Run sampled LLM-judge evals over the encrypted session transcripts | todo | | | | | Arize Phoenix on CNPG Postgres, internal ClusterIP only.<br>Batch job, about 5% sample. Redact before the judge.<br>Judge calls go through ais-gateway. Thomas sets the judge budget before start. |
 
 ## 24. Google One Ultra (Antigravity) in AIS
-ETA: 2026-12-06 18:00 ICT
-- Google One AI Ultra subscription behind the AIS gateway, through the Antigravity route.
-- The route is the owner's choice against Google's terms (29 Nov).
+ETA: 2026-11-30 12:00 ICT
+- Gateway provider "gemini" on a Google One AI Ultra login. Route is the owner's choice (29 Nov).
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 422 | Gemini provider in the gateway: v1internal envelope, answer unwrap, usage tap, model lists, errors | in_review | claude | gateway-gemini-provider | | 2026-11-30 12:00 ICT | PR https://github.com/DynacomSolutions/AiSwitcher/pull/961.<br>Route is the owner's choice against Google's terms (29 Nov).<br>Adapter, `gemini-wire.ts`, models-check entry and docs. Login, refresh, limits and hold logic come in later steps. |
+| 422 | Sign in to Google One AI (Antigravity) from the console and keep the login renewed | in_review | claude | gateway-gemini-login | | 2026-11-30 12:00 ICT | Route is the owner's choice against Google's terms (29 Nov).<br>PR: https://github.com/DynacomSolutions/AiSwitcher/pull/960<br>The OAuth client id and secret come from the deployment, never from the repository. |
+| 423 | Gemini provider in the gateway: v1internal envelope, answer unwrap, usage tap, model lists, errors | in_review | claude | gateway-gemini-provider | 24.422 | 2026-11-30 12:00 ICT | PR https://github.com/DynacomSolutions/AiSwitcher/pull/961.<br>Route is the owner's choice against Google's terms (29 Nov).<br>Adapter, `gemini-wire.ts`, models-check entry and docs. It reads the grant of row 24.422 through `readGeminiGrant` and `ensureFreshGeminiGrant`: one store, one refresh path. Limits and hold logic come in later steps. |

@@ -224,15 +224,3 @@ export interface UsageHistoryFilter {
 export interface UsageHistoryStored extends UsageHistoryRow {
   importedAt: string;
 }
-
-/**
- * The stored login of one Gemini (Google One AI Ultra, Antigravity) member. The console login writes it, the gateway reads it
- * (`gemini-grant.ts`). `expiresAt` is epoch milliseconds. `projectId` is the Cloud Code project that `loadCodeAssist` named for the
- * account; every upstream call carries it. Never serialised into a log, an answer or an error.
- */
-export interface GeminiGrant {
-  accessToken: string;
-  refreshToken: string;
-  expiresAt: number;
-  projectId: string;
-}

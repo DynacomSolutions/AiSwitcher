@@ -9,7 +9,8 @@ import { geminiUserAgent } from "../../src/gateway/providers/gemini.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures", "gateway");
-const cache = new CredentialCache({ resolveConfigDir: async (provider) => join(FIXTURES, provider) });
+const cache = new CredentialCache({ resolveConfigDir: async (provider, identity) => (provider === "gemini" ? join(FIXTURES, "gemini", "gemini", identity) : join(FIXTURES, provider)) });
+// Gemini members live at <root>/gemini/<identity>/antigravity.json (the console sign-in's store), so its fixture root is fixtures/gateway/gemini.
 
 // Registries point at empty temp files so the cache never reads the real home directory.
 const CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG];
@@ -93,8 +94,9 @@ describe("provider adapters", () => {
   });
 
   test("refreshable flag and usage style", () => {
-    expect(["claude", "codex", "kimi", "grok"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([true, true, true, true]);
-    expect(["zai", "ali", "opencode", "gemini"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([false, false, false, false]);
+    // Gemini refreshes through the console sign-in's ensureFreshGeminiGrant (credentials.ts), so the 401 retry path applies to it.
+    expect(["claude", "codex", "kimi", "grok", "gemini"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([true, true, true, true, true]);
+    expect(["zai", "ali", "opencode"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([false, false, false]);
     expect(adapterFor("gemini").usageStyle("gemini")).toBe("gemini");
     expect(adapterFor("claude").usageStyle("anthropic")).toBe("anthropic");
     expect(adapterFor("codex").usageStyle("openai")).toBe("openai-responses");

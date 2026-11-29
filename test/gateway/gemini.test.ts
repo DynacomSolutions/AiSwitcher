@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
@@ -20,8 +20,10 @@ import {
   wrapCountTokens,
   wrapGenerate,
 } from "../../src/gateway/gemini-wire.ts";
-import { CredentialCache, loginCommand, registryPathFor } from "../../src/gateway/credentials.ts";
-import { GEMINI_GRANT_FILE, geminiMemberDir, geminiRegistryPath, readGeminiGrant } from "../../src/gateway/gemini-grant.ts";
+import { CredentialCache, GatewayCredentialError, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
+import { memberDir } from "../../src/identities/gateway-members.ts";
+import { GeminiLoginError, type GeminiClient } from "../../src/identities/gemini-oauth.ts";
+import { geminiFingerprint, geminiGrantPath, readGeminiGrant, readGeminiRevoked, writeGeminiGrant, type GeminiGrant } from "../../src/identities/gemini-grant.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { runModelsCheck } from "../../src/gateway/models-check.ts";
@@ -278,7 +280,7 @@ interface Rig {
   rows(): Promise<UsageRow[]>;
 }
 
-async function rig(answer: (call: Call, n: number) => Response | Promise<Response>, over: { members?: string[]; app?: Partial<GatewayApp>; project?: string | undefined } = {}): Promise<Rig> {
+async function rig(answer: (call: Call, n: number) => Response | Promise<Response>, over: { members?: string[]; app?: Partial<GatewayApp>; project?: string | undefined; creds?: GatewayDeps["creds"] } = {}): Promise<Rig> {
   const calls: Call[] = [];
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
@@ -290,12 +292,14 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
   const deps: GatewayDeps = {
     store,
     ledger,
-    creds: {
-      get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, ...(project ? { projectId: project } : {}) }),
-      refreshAfter401: async () => {
-        throw new Error("a Gemini login is not refreshed by the gateway here");
-      },
-    } as unknown as GatewayDeps["creds"],
+    creds:
+      over.creds ??
+      ({
+        get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, ...(project ? { projectId: project } : {}) }),
+        refreshAfter401: async () => {
+          throw new Error("this rig has no refresh: a test that needs one passes its own credentials");
+        },
+      } as unknown as GatewayDeps["creds"]),
     usageFor: async () => undefined,
     poolMembers: async () => over.members ?? ["a"],
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
@@ -514,36 +518,138 @@ describe("models check: Gemini", () => {
   });
 });
 
-describe("Gemini grant", () => {
-  const FIXTURE = join(import.meta.dir, "..", "fixtures", "gateway", "gemini");
+describe("Gemini grant: the login store of the console sign-in is the one source", () => {
+  const CLIENT: GeminiClient = { clientId: "client-id-SYNTHETIC_FIXTURE", clientSecret: "client-secret-SYNTHETIC_FIXTURE" };
+  const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status });
+  const NO_NETWORK = async (): Promise<Response> => {
+    throw new Error("no token request expected");
+  };
+  let root: string;
+  let cache: CredentialCache;
+  let tokenCalls: number;
+  let tokenAnswer: () => Response;
+  const grant = (over: Partial<GeminiGrant> = {}): GeminiGrant => ({
+    accessToken: "access-old-SYNTHETIC_FIXTURE",
+    refreshToken: "refresh-one-SYNTHETIC_FIXTURE",
+    expiresAt: Date.now() + 3_600_000,
+    projectId: PROJECT,
+    mintedAt: 1,
+    ...over,
+  });
+  const make = (fetchImpl: (u: string, i?: RequestInit) => Promise<Response>): CredentialCache =>
+    new CredentialCache({ resolveConfigDir: async (_p, identity) => memberDir("gemini", identity, root), gemini: { client: CLIENT, fetchImpl } });
+  const tokenEndpoint = async (): Promise<Response> => {
+    tokenCalls++;
+    return tokenAnswer();
+  };
 
-  test("the stored grant becomes a credential with its project", async () => {
-    const cache = new CredentialCache({ resolveConfigDir: async () => FIXTURE });
-    const cred = await cache.get("gemini", "id1");
-    expect(cred).toMatchObject({ accessToken: "SYNTHETIC_FIXTURE-gemini-access-0001", projectId: PROJECT, expiresAtMs: 4102444800000 });
-    expect(await readGeminiGrant(FIXTURE)).toEqual({ accessToken: "SYNTHETIC_FIXTURE-gemini-access-0001", refreshToken: "SYNTHETIC_FIXTURE-gemini-refresh-0001", expiresAt: 4102444800000, projectId: PROJECT });
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "gw-gemini-grant-"));
+    tokenCalls = 0;
+    tokenAnswer = () => json(200, { access_token: "access-new-SYNTHETIC_FIXTURE", expires_in: 3600 });
+    cache = make(tokenEndpoint);
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
   });
 
-  test("a grant with a field missing, or no file, is a logged-out member", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "gw-gemini-grant-"));
-    try {
-      expect(await readGeminiGrant(dir)).toBeUndefined();
-      await writeFile(join(dir, GEMINI_GRANT_FILE), JSON.stringify({ accessToken: "SYNTHETIC_FIXTURE-a", refreshToken: "SYNTHETIC_FIXTURE-r", expiresAt: 1 }));
-      expect(await readGeminiGrant(dir)).toBeUndefined();
-      await writeFile(join(dir, GEMINI_GRANT_FILE), "not json");
-      expect(await readGeminiGrant(dir)).toBeUndefined();
-      const cache = new CredentialCache({ resolveConfigDir: async () => dir });
-      await expect(cache.get("gemini", "id1")).rejects.toMatchObject({ code: "login-dead" });
-      expect(await cache.loggedOut("gemini", "id1")).toBe(true);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+  test("the members are the folders the console sign-in wrote, in one registry; the grant sits at the path the sign-in uses", async () => {
+    await writeGeminiGrant("work", grant(), root);
+    await writeGeminiGrant("home", grant(), root);
+    expect(geminiGrantPath("work", root)).toBe(join(root, "gemini", "work", "antigravity.json"));
+    const file = await loadRegistryFor("gemini", root);
+    expect(file.identities.map((i) => [i.name, i.configDir])).toEqual([["home", join(root, "gemini", "home")], ["work", join(root, "gemini", "work")]]);
+    expect(loginCommand("gemini", "work")).toContain("console Auth page");
   });
 
-  test("the members live in the gateway member store, not in a tool folder", () => {
-    expect(geminiRegistryPath("/members")).toBe("/members/gemini/identities.json");
-    expect(geminiMemberDir("work", "/members")).toBe("/members/gemini/work");
-    expect(registryPathFor("gemini")).toBe(geminiRegistryPath());
-    expect(loginCommand("gemini", "work")).toContain("Gemini login");
+  test("a token with time left is sent as stored, with its project, and no token request is made", async () => {
+    await writeGeminiGrant("work", grant({ tier: { id: "t", name: "Google One AI Ultra" } }), root);
+    const c = make(NO_NETWORK);
+    expect(await c.get("gemini", "work")).toMatchObject({ identity: "work", accessToken: "access-old-SYNTHETIC_FIXTURE", projectId: PROJECT });
+    expect(await c.loggedOut("gemini", "work")).toBe(false);
+  });
+
+  test("an expired token is refreshed before the send, under the shared lock, and the new token is stored", async () => {
+    await writeGeminiGrant("work", grant({ expiresAt: Date.now() - 1000 }), root);
+    const cred = await cache.get("gemini", "work");
+    expect(cred.accessToken).toBe("access-new-SYNTHETIC_FIXTURE");
+    expect(cred.projectId).toBe(PROJECT);
+    expect(tokenCalls).toBe(1);
+    expect((await readGeminiGrant("work", root))?.accessToken).toBe("access-new-SYNTHETIC_FIXTURE");
+    // The next call reads the stored token: no second request, and the refresh token did not fork.
+    await cache.get("gemini", "work");
+    expect(tokenCalls).toBe(1);
+    expect((await readGeminiGrant("work", root))?.refreshToken).toBe("refresh-one-SYNTHETIC_FIXTURE");
+  });
+
+  test("a refresh that fails while the old token still has time left serves the old token", async () => {
+    await writeGeminiGrant("work", grant({ expiresAt: Date.now() + 120_000 }), root);
+    const c = make(async () => {
+      throw new Error("offline");
+    });
+    expect((await c.get("gemini", "work")).accessToken).toBe("access-old-SYNTHETIC_FIXTURE");
+    await writeGeminiGrant("work", grant({ expiresAt: Date.now() - 5000 }), root);
+    await expect(c.get("gemini", "work")).rejects.toMatchObject({ code: "refresh-failed" });
+  });
+
+  test("a 401 forces one refresh and one retry; a second 401 does not refresh again", async () => {
+    await writeGeminiGrant("work", grant(), root);
+    const seen: string[] = [];
+    const r = await rig(
+      (c) => {
+        seen.push(c.headers.get("authorization") ?? "");
+        return c.headers.get("authorization") === "Bearer access-new-SYNTHETIC_FIXTURE" ? sse(wrapped(chunk("ok"))) : new Response('{"error":{"code":401,"message":"expired"}}', { status: 401 });
+      },
+      { members: ["work"], creds: cache as unknown as GatewayDeps["creds"] },
+    );
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(200);
+    expect(seen).toEqual(["Bearer access-old-SYNTHETIC_FIXTURE", "Bearer access-new-SYNTHETIC_FIXTURE"]);
+    expect(tokenCalls).toBe(1);
+    expect(r.calls.filter((c) => c.url.includes(":streamGenerateContent"))).toHaveLength(2);
+    // The refresh token is the same one: nothing forked.
+    expect((await readGeminiGrant("work", root))?.refreshToken).toBe("refresh-one-SYNTHETIC_FIXTURE");
+  });
+
+  test("a 401 whose token another caller already renewed is retried with the stored token and no token request", async () => {
+    await writeGeminiGrant("work", grant(), root);
+    const stale = (await cache.get("gemini", "work")).accessToken;
+    await writeGeminiGrant("work", grant({ accessToken: "access-other-SYNTHETIC_FIXTURE" }), root);
+    expect((await cache.refreshAfter401("gemini", "work", stale)).accessToken).toBe("access-other-SYNTHETIC_FIXTURE");
+    expect(tokenCalls).toBe(0);
+  });
+
+  test("invalid_grant is an honest error that names the console Auth page, marks the login dead and spends no further request", async () => {
+    await writeGeminiGrant("work", grant({ expiresAt: Date.now() - 1000 }), root);
+    tokenAnswer = () => json(400, { error: "invalid_grant" });
+    const err = await cache.get("gemini", "work").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GatewayCredentialError);
+    expect((err as GatewayCredentialError).code).toBe("login-dead");
+    expect((err as GatewayCredentialError).clientMessage).toContain("console Auth page");
+    expect((err as GatewayCredentialError).cause).toBeInstanceOf(GeminiLoginError);
+    expect(JSON.stringify([(err as Error).message, (err as GatewayCredentialError).clientMessage])).not.toContain("SYNTHETIC_FIXTURE");
+    expect(await readGeminiRevoked("work", root)).toMatchObject({ fingerprint: geminiFingerprint("refresh-one-SYNTHETIC_FIXTURE") });
+    expect(await cache.loggedOut("gemini", "work")).toBe(true);
+    await expect(cache.get("gemini", "work")).rejects.toMatchObject({ code: "login-dead" });
+    expect(tokenCalls).toBe(1);
+    // A new sign-in (another refresh token) ends it.
+    await writeGeminiGrant("work", grant({ refreshToken: "refresh-two-SYNTHETIC_FIXTURE" }), root);
+    expect(await cache.loggedOut("gemini", "work")).toBe(false);
+    expect((await cache.get("gemini", "work")).accessToken).toBe("access-old-SYNTHETIC_FIXTURE");
+  });
+
+  test("through the gateway, a dead login answers the client a plain 502 with the sign-in instruction", async () => {
+    await writeGeminiGrant("work", grant({ expiresAt: Date.now() - 1000 }), root);
+    tokenAnswer = () => json(400, { error: "invalid_grant" });
+    const r = await rig(() => sse(wrapped(chunk("never sent"))), { members: ["work"], creds: cache as unknown as GatewayDeps["creds"] });
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(await res.text()).toContain("console Auth page");
+    expect(r.calls.filter((c) => c.url.includes(":streamGenerateContent"))).toHaveLength(0);
+  });
+
+  test("a missing or incomplete grant is a logged-out member", async () => {
+    await expect(cache.get("gemini", "nobody")).rejects.toMatchObject({ code: "login-dead" });
+    expect(await cache.loggedOut("gemini", "nobody")).toBe(true);
   });
 });

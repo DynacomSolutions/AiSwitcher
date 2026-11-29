@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { codexAccountOf, jwtAccountId, parseCodexAuth, readCodexAuthText } from "../identities/codex-auth.ts";
 import { readAliApiKey } from "../identities/ali-auth.ts";
 import { isGatewayAccessToken } from "../identities/claude-gateway-entry.ts";
 import { nativeStorePathFor } from "../identities/oauth-reconcile.ts";
-import { isMemberStoreTool, memberStoreEnabled } from "../identities/gateway-members.ts";
+import { isMemberStoreTool, memberDir, memberStoreEnabled, memberStoreRoot } from "../identities/gateway-members.ts";
 import { readLoginRevoked, recordLoginRevoked } from "../identities/gateway-revoked.ts";
 import { DEAD_REFRESH_CODES, effectiveGrantPaths, OAuthRefreshError, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
@@ -13,6 +13,8 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { readOpencodeAuth, readOpencodeV2Credentials } from "../cli/limits/opencode-limits.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
+import { GEMINI_GRANT_FILE, GEMINI_PROVIDER, GEMINI_REVOKED_FILE, ensureFreshGeminiGrant, listGeminiIdentities, readGeminiGrant, readGeminiRevoked, type EnsureOptions, type GeminiGrant } from "../identities/gemini-grant.ts";
+import { GeminiLoginError } from "../identities/gemini-oauth.ts";
 import {
   ALI_CONFIG,
   CLAUDE_CONFIG,
@@ -22,9 +24,8 @@ import {
   OPENCODE_CONFIG,
   ZAI_CONFIG,
 } from "../identities/tool-configs.ts";
-import type { Identity, ToolConfig } from "../identities/types.ts";
+import type { Identity, IdentitiesFile, ToolConfig } from "../identities/types.ts";
 import { readZaiApiKey } from "../identities/zai-auth.ts";
-import { GEMINI_GRANT_FILE, geminiRegistryPath, readGeminiGrant } from "./gemini-grant.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
@@ -47,6 +48,10 @@ export interface CredentialCacheDeps {
   now?: () => number;
   /** Test hook: defaults to refreshIdentityOAuthGrant, which holds AIS's locks. */
   refresh?: RefreshFn;
+  /** Gemini refreshes through ensureFreshGeminiGrant (its own lock). Tests pass a fake token endpoint and client here. */
+  gemini?: Pick<EnsureOptions, "client" | "fetchImpl" | "renewBeforeMs">;
+  /** Counts a request-time Gemini refresh (outcome: refreshed, shared, dead, failed). */
+  onRefresh?: (provider: GatewayProvider, outcome: string) => void;
 }
 
 /** Raised when a 401 hits a provider whose credential is a static API key. */
@@ -93,7 +98,7 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
     case "opencode":
       return `opencode --identity=${identity}, then sign in when it asks`;
     case "gemini":
-      return `sign in to Google again in the console (Gemini login for "${identity}")`;
+      return `sign in to Google again on the console Auth page (Google One AI login for "${identity}")`;
   }
 }
 
@@ -128,10 +133,22 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
 };
 
 /**
- * The registry file that lists a provider's identities. Gemini is not a wrapped tool: its members live in the gateway's own member
- * store (gemini-grant.ts), so it has a registry of its own and no tool config.
+ * The identity registry of a provider, as the gateway reads it.
+ *
+ * A wrapped tool has its `identities.json`. Gemini has no CLI and no registry file of its own: the console sign-in
+ * (src/server/gemini-login.ts) checks the name against the AIS registries and stores the grant under
+ * `<member store>/gemini/<identity>/`. So the Gemini members are the folders that hold a grant, and this view is built from
+ * them (one source: the folders the login writes). It holds no swap pool and no alias.
  */
-export const registryPathFor = (provider: GatewayProvider): string => (provider === "gemini" ? geminiRegistryPath() : TOOL_CONFIGS[provider].identitiesJsonPath);
+export async function loadRegistryFor(provider: GatewayProvider, root: string = memberStoreRoot()): Promise<IdentitiesFile> {
+  if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
+  const names = await listGeminiIdentities(root);
+  return { version: 1, identities: names.map((name) => ({ name, label: name, configDir: memberDir(GEMINI_PROVIDER, name, root) })) };
+}
+
+/** Where a Gemini identity's grant lives: its folder is `<root>/gemini/<identity>`, so the root is two levels up. */
+const geminiRoot = (id: Identity): string => dirname(dirname(id.configDir));
+const geminiCred = (id: Identity, g: GeminiGrant): ProviderCredential => ({ identity: id.name, accessToken: g.accessToken, expiresAtMs: g.expiresAt, projectId: g.projectId });
 
 /** Files whose mtimes decide a reload. */
 function watchedFiles(provider: GatewayProvider, dir: string): string[] {
@@ -139,6 +156,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
     const base = join(dir, "data", "opencode");
     return [join(base, "opencode.db"), join(base, "opencode.db-wal"), join(base, "auth.json"), join(base, "ais-gateway-key.json")];
   }
+  if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE)];
   return [primaryFile(provider, dir)];
 }
 
@@ -217,8 +235,8 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
       return key ? { identity, accessToken: key } : undefined;
     }
     case "gemini": {
-      const grant = await readGeminiGrant(dir);
-      return grant ? { identity, accessToken: grant.accessToken, expiresAtMs: grant.expiresAt, projectId: grant.projectId } : undefined;
+      const grant = await readGeminiGrant(identity, geminiRoot(id));
+      return grant ? geminiCred(id, grant) : undefined;
     }
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;
@@ -286,6 +304,8 @@ export class CredentialCache {
     if (this.deadFor.has(key) && signature !== undefined && this.deadSignature.get(key) === signature) return true;
     // The durable marker (any gateway replica writes it) applies to the store copy's current refresh token only.
     if (memberStoreEnabled() && isMemberStoreTool(provider) && readLoginRevoked(provider, id.name) !== undefined) return true;
+    // A Gemini login whose refresh token Google rejected carries a revoked marker for that very token (a new sign-in ends it).
+    if (provider === "gemini" && (await readGeminiRevoked(id.name, geminiRoot(id)))) return true;
     // A plain identity with no credential is logged out. A second read confirms it (a store mid-rewrite is not dead).
     const hit = this.liveness.get(key);
     if (hit && hit.signature === signature) return hit.dead;
@@ -303,6 +323,7 @@ export class CredentialCache {
     // Everything below uses the RESOLVED identity (canonical name), never the raw request string:
     // pool, pi and kimi store lookups go by name, and an alias would miss them.
     const id = await this.resolve(provider, identity);
+    if (provider === GEMINI_PROVIDER) return this.geminiFresh(id);
     const key = `${provider}\u0000${id.name}`;
     const signature = await mtimeSignature(provider, id, this.deps.claudeRegistryPath);
     const cached = this.entries.get(key);
@@ -345,7 +366,55 @@ export class CredentialCache {
     return run;
   }
 
+  /**
+   * The Gemini credential with a usable access token. The one refresh path is ensureFreshGeminiGrant (the console login's
+   * module): a token with time left is returned from the file with no network, a token near expiry is refreshed under that
+   * module's lock, so a request, the leader keep-alive and a pool never fork the refresh token.
+   */
+  private async geminiFresh(id: Identity, rejected?: string): Promise<ProviderCredential> {
+    const root = geminiRoot(id);
+    const now = this.deps.now ?? Date.now;
+    try {
+      const grant = await ensureFreshGeminiGrant(id.name, { root, now, ...this.deps.gemini, ...(rejected !== undefined ? { rejectedAccessToken: rejected } : {}) });
+      return geminiCred(id, grant);
+    } catch (err) {
+      const error = this.geminiError(id, err);
+      // A refresh that fails with the old token still valid (Google unreachable, a late renewal) must not stop traffic.
+      if (rejected === undefined && !error.loggedOut) {
+        const held = await readGeminiGrant(id.name, root);
+        if (held && held.expiresAt - now() > 30_000) return geminiCred(id, held);
+      }
+      throw error;
+    }
+  }
+
+  /** A dead login (no file, revoked, invalid_grant) needs a person: login-dead. A failed or unreachable refresh is transient. */
+  private geminiError(id: Identity, err: unknown): GatewayCredentialError {
+    const dead = err instanceof GeminiLoginError && (err.code === "no_login" || err.code === "login_dead" || err.code === "invalid_grant");
+    this.deps.onRefresh?.(GEMINI_PROVIDER, dead ? "dead" : "failed");
+    return new GatewayCredentialError(dead ? "login-dead" : "refresh-failed", GEMINI_PROVIDER, id.name, err);
+  }
+
+  private async refreshGemini(id: Identity, staleToken: string): Promise<ProviderCredential> {
+    const key = `${GEMINI_PROVIDER}\u0000${id.name}`;
+    const now = (this.deps.now ?? Date.now)();
+    const current = await readGeminiGrant(id.name, geminiRoot(id));
+    // Another caller (the keep-alive, another replica through the store) already renewed it: no request is sent.
+    if (current && current.accessToken !== staleToken && current.expiresAt - now > 0) {
+      this.deps.onRefresh?.(GEMINI_PROVIDER, "shared");
+      return geminiCred(id, current);
+    }
+    const last = this.lastRefreshAt.get(key);
+    if (last !== undefined && now - last < REFRESH_COOLDOWN_MS) throw new RefreshCooldownError(GEMINI_PROVIDER, id.name);
+    const cred = await this.geminiFresh(id, staleToken);
+    this.lastRefreshAt.set(key, now);
+    this.deps.onRefresh?.(GEMINI_PROVIDER, "refreshed");
+    if (cred.accessToken === staleToken) throw new GatewayCredentialError("token-unchanged", GEMINI_PROVIDER, id.name);
+    return cred;
+  }
+
   private async doRefresh(provider: GatewayProvider, id: Identity, staleToken: string): Promise<ProviderCredential> {
+    if (provider === GEMINI_PROVIDER) return this.refreshGemini(id, staleToken);
     const identity = id.name;
     const current = await this.reload(provider, id);
     // A gateway app token is never a result: when the store holds one, the refresh below spends its refresh token instead.
@@ -416,7 +485,7 @@ export class CredentialCache {
       const configDir = await this.deps.resolveConfigDir(provider, identity);
       if (configDir) found = { name: identity, label: identity, configDir };
     } else {
-      const file = await loadIdentitiesFile(registryPathFor(provider));
+      const file = await loadRegistryFor(provider);
       found = findIdentityByNameOrAlias(file.identities, identity);
     }
     if (!found) throw new GatewayCredentialError("unknown-identity", provider, identity);

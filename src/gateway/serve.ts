@@ -12,6 +12,7 @@ import { HomeMirror } from "./home-mirror.ts";
 import { importHome, STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
+import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
 import { getGatewaySql, releaseGatewaySql } from "./pg-pool.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
@@ -60,7 +61,7 @@ import type { ChatStore } from "./chat/types.ts";
 import { createModelsCheckCache, runModelsCheck } from "./models-check.ts";
 import { listAppModels } from "./models-union.ts";
 import { CachedGatewayStore } from "./cache-store.ts";
-import { CredentialCache, GatewayCredentialError, loginCommand, registryPathFor, type RefreshFn } from "./credentials.ts";
+import { CredentialCache, GatewayCredentialError, loadRegistryFor, loginCommand, type RefreshFn } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, providerError } from "./errors.ts";
 import { errorTag, LedgerBuffer } from "./ledger-buffer.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
@@ -169,6 +170,8 @@ export interface GatewayHooks {
   alertCheckMs?: number;
   /** How often every managed login is refreshed ahead of expiry with no traffic (default 10 minutes). */
   keepAliveMs?: number;
+  /** Tick of the Google One AI keep-alive pass (tests). */
+  geminiKeepAliveMs?: number;
   /** Tests: the wait before kimi is renewed again after the guard was busy (default one minute). */
   kimiRetryMs?: number;
   keepAliveAccounts?(tool: string): Promise<Identity[]>;
@@ -433,7 +436,7 @@ export async function onlyManaged(provider: string, names: string[], isManaged: 
 }
 
 async function defaultPoolMembers(provider: GatewayProvider): Promise<string[]> {
-  return appPoolMemberNames(await loadIdentitiesFile(registryPathFor(provider)));
+  return appPoolMemberNames(await loadRegistryFor(provider));
 }
 
 /**
@@ -491,7 +494,7 @@ async function defaultBrowserIdentityExists(name: string): Promise<string | unde
 }
 
 async function defaultIdentityState(provider: GatewayProvider, name: string): Promise<IdentityState> {
-  const file = await loadIdentitiesFile(registryPathFor(provider));
+  const file = await loadRegistryFor(provider);
   const found = findIdentityByNameOrAlias(file.identities, name);
   return !found ? "missing" : isRetired(found) ? "retired" : isSwapPool(found) ? "pool" : "ok";
 }
@@ -524,7 +527,7 @@ export function createCanonicalResolver(
   };
 }
 
-const canonicalResolver = () => createCanonicalResolver(async (provider) => (await loadIdentitiesFile(registryPathFor(provider))).identities);
+const canonicalResolver = () => createCanonicalResolver(async (provider) => (await loadRegistryFor(provider)).identities);
 
 /** Reasons only: errors from the store or filesystem can carry connection strings or paths. */
 const describe = (err: unknown): string => {
@@ -870,7 +873,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     p.then(done, done);
     return p;
   }) as RefreshFn;
-  const baseCreds = hooks.creds ?? new CredentialCache({ refresh: refreshLogin });
+  const baseCreds = hooks.creds ?? new CredentialCache({ refresh: refreshLogin, onRefresh: (provider, outcome) => metrics.refresh(provider, outcome) });
   // Pinned apps and pools name identities: an unmanaged one is refused at use, with an alert and a count, never served until its token lapses.
   const creds = watchCredentialReads(
     baseCreds,
@@ -1157,7 +1160,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
   const clock = () => now().getTime();
   async function namedPools(provider: GatewayProvider): Promise<NamedGatewayPool[]> {
-    const file = await loadIdentitiesFile(registryPathFor(provider));
+    const file = await loadRegistryFor(provider);
     const members = await poolMembers(provider);
     const names = await Promise.all(members.map((name) => canonical(provider, name)));
     return namedGatewayPools(file, names).map(({ name, members }) => ({ tool: provider, pool: name, members }));
@@ -1931,6 +1934,18 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       });
   }, hooks.keepAliveMs ?? KEEP_ALIVE_TICK_MS);
   keepAliveTimer.unref?.();
+  // Google One AI (Antigravity) logins: renewed on the leader only, apart from the claude/codex pass (its own lock rules, gemini-renewal.ts).
+  let geminiKeepAliveRunning = false;
+  const geminiKeepAliveTimer = setInterval(() => {
+    if (geminiKeepAliveRunning || draining || !warmed || (leader && !leader.isLeader())) return;
+    geminiKeepAliveRunning = true;
+    void geminiKeepAliveOnce({ metrics, shouldStop: () => draining, log: (line) => console.warn(line) })
+      .catch(() => undefined)
+      .finally(() => {
+        geminiKeepAliveRunning = false;
+      });
+  }, hooks.geminiKeepAliveMs ?? GEMINI_KEEP_ALIVE_TICK_MS);
+  geminiKeepAliveTimer.unref?.();
   // Side-panel chat: broker, frames, catalogue. Built after the server, because a test's MCP URL needs the bound port.
   let chat: { broker: ChatBroker; frames: ChatFrames; store: ChatStore } | undefined;
   if (chatOn) {
@@ -2092,6 +2107,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       wake?.();
       clearInterval(alertTimer);
       clearInterval(keepAliveTimer);
+      clearInterval(geminiKeepAliveTimer);
       clearInterval(gaugeTimer);
       clearInterval(pruneTimer);
       clearInterval(pingTimer);

@@ -1191,7 +1191,7 @@ Actions (all POST, JSON bodies):
 | `POST /api/auth/zai-key` | `{ tool: "zai"\|"ali", identity, apiKey }` | writes crush.json provider entry |
 | `POST /api/auth/ali-cookie` | `{ identity, cookie }` | writes console-cookie.txt |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
-| `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below |
+| `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |
 | `GET /api/auth/flows/:id` | – | one flow's current status |
 | `POST /api/auth/flows/:id/submit` | `{ code }` | inject a pasted code/URL (claude's paste path) |
@@ -1216,6 +1216,29 @@ works on a headless machine. Per tool:
   handoff instead.
 - **zai / ali** — no login flow by design: use the api-key / ali-cookie
   actions.
+- **gemini** (Google One AI, Antigravity) — run by the console itself, no CLI.
+  `POST /api/auth/login {"tool":"gemini","identity":"<name>"}` answers
+  `kind: "managed"` with a flow whose `toolName` is `"gemini"`, `mode` is
+  `"oauth"` and `authUrl` is a PKCE (S256) Google URL. The browser lands on
+  `http://localhost:51121/oauth-callback?...`, which cannot load. The user
+  pastes that address (or the bare code) to
+  `POST /api/auth/flows/:id/submit {"code": "..."}`. The submit call waits for
+  the token exchange and `loadCodeAssist`, then answers the finished flow.
+  A bad paste answers 400 (`state mismatch`, wrong address, missing code) and
+  leaves the flow open. A code works once (a second paste answers 409). A flow
+  ends after 15 minutes (`errorCode` `expired_flow`). Failed flows carry
+  `errorCode`: `expired_code`, `no_refresh_token`, `tos_violation`,
+  `precondition_failed`, `project_missing`, `exchange_failed`, `unreachable`,
+  `store_failed`. Start answers 503 when the OAuth client is not configured
+  (`AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET`), 404 for
+  an identity that is in no registry, and 409 for a retired identity, a swap
+  pool, or a flow that already runs for the identity. A completed flow sets
+  `gateway.outcome` "adopted" (the store holds the login) or "error" (signed in
+  but the store push failed; `note` says why). `GET /api/auth` adds one row per
+  stored login with `toolName: "gemini"`, `kind: "oauth"`, `fixable: ["login"]`
+  and `state: "expired"` when Google rejected the saved login (`invalid_grant`).
+  The response holds no token, code or client secret, only a 16 hex digit
+  fingerprint of the refresh token.
 
 Managed response (`kind: "managed"`):
 

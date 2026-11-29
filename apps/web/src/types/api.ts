@@ -798,7 +798,8 @@ export type AuthKind = "oauth" | "apikey" | "cookie" | "none";
 export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | "retired" | "gateway";
 
 export interface AuthEntry {
-  toolName: ToolName;
+  /** "gemini" is the Google One AI (Antigravity) login of an identity. */
+  toolName: ToolName | "gemini";
   identity: string;
   kind: AuthKind;
   state: AuthState;
@@ -829,15 +830,17 @@ export type LoginFlowStatus =
 
 export interface LoginFlow {
   flowId: string;
-  toolName: ToolName;
+  toolName: ToolName | "gemini";
   identity: string;
   status: LoginFlowStatus;
-  mode: "pty" | "pipes";
+  mode: "pty" | "pipes" | "oauth";
   authUrl?: string;
   deviceCode?: string;
   instruction?: string;
   acceptsPaste: boolean;
   error?: string;
+  /** Stable reason code of a failed sign-in (gemini: state_mismatch, expired_code, invalid_grant, tos_violation, ...). */
+  errorCode?: string;
   /** Set on a completed sign-in on a gateway identity: what handing the new login to the gateway came to. */
   gateway?: { outcome: "adopted" | "attention" | "error"; message: string; accountChange?: { from?: string; to?: string } };
   startedAt: string;
