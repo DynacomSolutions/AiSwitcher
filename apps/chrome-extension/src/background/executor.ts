@@ -504,10 +504,11 @@ export class Executor {
         if (this.tabs.grantee(tab.groupId) !== undefined) throw new ToolError("forbidden_tab", `Tab ${tabId} is in a group the user granted to another session.`);
         const savedName = await this.tabs.savedNameOfGroup(tab.groupId);
         if (savedName !== undefined) throw new ToolError("forbidden_tab", `Tab ${tabId} is in the saved group "${savedName}". Use open_group to use it.`);
+        // The last abort point: the release and the take below have no await between them, so an abort never leaves the tab without an owner.
+        this.throwIfAborted(sig);
         const owner = this.tabs.ownerOf(tabId);
         // A tab of a session that is not live (same identity, no call for 10 minutes, none running) can be taken. A live session keeps its tabs.
         if (owner !== undefined && !this.tabs.owns(session.id, tabId, session.identity) && !this.tabs.releaseDeadHolder(session, tabId)) throw new ToolError("forbidden_tab", `Tab ${tabId} belongs to another session that is still active. Try again when that session has made no call for 10 minutes.`);
-        this.throwIfAborted(sig);
         await this.tabs.addToSession(session, tabId);
         // The owner's tab may already show a dialog, which blocks the page marker: attached first, so it is seen (or the page is found unresponsive) before the marker hangs.
         try {

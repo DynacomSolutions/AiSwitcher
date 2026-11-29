@@ -626,7 +626,7 @@ export class TabManager {
   }
 
   private chatRecords(identity: string, label: string, chatId?: string): AgentGroup[] {
-    return [...this.agents.values()].filter(r => r.identity === identity && (r.label === label || (chatId !== undefined && r.chatId === chatId)));
+    return [...this.agents.values()].filter(r => r.identity === identity && ((label !== "" && r.label === label) || (chatId !== undefined && r.chatId === chatId)));
   }
 
   /** True when the session made a call within HOLDER_LIVE_MS. A session that is unknown (after a reload), ended or expired is not live. */
@@ -774,7 +774,7 @@ export class TabManager {
     const hasGroup = s.groupId !== -1 && s.tabIds.size > 0 && await this.api.tabGroups.get(s.groupId) !== undefined;
     for (const [oid, o] of [...this.sessions]) {
       // The same chat id is the same chat, also when the label changed between runs (a thread title that arrived after the first call).
-      const sameChat = o.label === ref.label || (o.chatId !== undefined && o.chatId === ref.chatId);
+      const sameChat = (ref.label !== "" && o.label === ref.label) || (o.chatId !== undefined && o.chatId === ref.chatId);
       if (oid === ref.id || o.chat || o.identity !== ref.identity || !sameChat || o.groupId === -1 || o.tabIds.size === 0) continue;
       // Two chats can share a label. Two different chat ids never hand over. Only the same chat id moves tabs into an own group; without ids (an older shim) the label alone keeps its earlier rule.
       if (o.chatId !== undefined && ref.chatId !== undefined && o.chatId !== ref.chatId) continue;

@@ -20,11 +20,15 @@ function setup() {
   const api = new FakeChrome();
   const tabs = new TabManager(api, () => clock);
   const executor = new Executor({ api, tabs, state: new State(api.storage), sleep: async () => {} });
-  const call = (tool: BrowserTool | "session_end", args: Record<string, unknown> = {}, s: Record<string, unknown> = A) => executor.run({ id: `d${++n}`, session: s, tool, args } as CallRequest);
+  const call = (tool: BrowserTool | "session_end", args: Record<string, unknown> = {}, s: Record<string, unknown> = A, id = `d${++n}`) => executor.run({ id, session: s, tool, args } as CallRequest);
   const json = (r: Awaited<ReturnType<typeof call>>) => JSON.parse(r.ok && r.content[0]?.type === "text" ? r.content[0].text : "{}");
   const create = async (s: Record<string, unknown>, url: string): Promise<number> => json(await call("tabs_create", { url }, s)).tabId;
-  return { api, tabs, call, json, create };
+  const state = (executor as unknown as { state: State }).state;
+  return { api, tabs, call, json, create, state, executor };
 }
+
+type Records = Map<string, { tabs: Array<{ id: number; owned: boolean }> }>;
+const records = (tabs: TabManager): Records => (tabs as unknown as { agents: Records }).agents;
 
 describe("adopt_tab on a tab of another session", () => {
   test("a live holder keeps its tab", async () => {
@@ -91,6 +95,74 @@ describe("adopt_tab on a tab of another session", () => {
     expect((await t.call("adopt_tab", { tabId: id }, B)).ok).toBe(true);
     expect(await t.call("close_tab", { tabId: id }, B)).toMatchObject({ ok: false, error: "forbidden_tab" });
     expect(t.api.tabList.has(id)).toBe(true);
+  });
+});
+
+describe("adopt_tab guards of the holder", () => {
+  test("a chat panel holder keeps its tab, also when it made no call for a long time", async () => {
+    const t = setup();
+    const id = await t.create(A, "https://app.example.com/1");
+    t.tabs.sessions.get("sess-a")!.chat = true;
+    clock += 5 * HOLDER_LIVE_MS;
+    expect(await t.call("adopt_tab", { tabId: id }, B)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(t.tabs.owns("sess-a", id, "alice")).toBe(true);
+    expect(t.tabs.owns("sess-b", id, "alice")).toBe(false);
+  });
+
+  test("a holder with a grant keeps its tab, also when it made no call for a long time", async () => {
+    const t = setup();
+    const id = await t.create(A, "https://app.example.com/1");
+    (t.tabs as unknown as { grants: Map<number, string> }).grants.set(777, "sess-a"); // a group of the user, granted to the holder
+    clock += 5 * HOLDER_LIVE_MS;
+    expect(await t.call("adopt_tab", { tabId: id }, B)).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect(t.tabs.owns("sess-a", id, "alice")).toBe(true);
+    expect(t.tabs.owns("sess-b", id, "alice")).toBe(false);
+  });
+
+  test("the record of the old chat stops counting the tab as owned, also when the tab stays in the old group", async () => {
+    const t = setup();
+    const id = await t.create(A, "https://app.example.com/1");
+    await t.tabs.refreshAgents();
+    expect([...records(t.tabs).values()].flatMap(r => r.tabs).find(x => x.id === id)?.owned).toBe(true);
+    clock += HOLDER_LIVE_MS + 1000;
+    t.api.groupNewFailure = "grouping failed"; // B has no group: placing the tab fails, so the tab stays in the group of A
+    await t.call("adopt_tab", { tabId: id }, B);
+    t.api.groupNewFailure = undefined;
+    expect(t.api.tabList.get(id)!.groupId).not.toBe(-1);
+    await t.tabs.refreshAgents();
+    const entry = [...records(t.tabs).values()].flatMap(r => r.tabs).find(x => x.id === id);
+    expect(entry).toBeDefined();
+    expect(entry!.owned).toBe(false);
+    expect(t.tabs.owns("sess-b", id, "alice")).toBe(true);
+  });
+
+  test("an abort while the saved group is read leaves the tab with its holder", async () => {
+    const t = setup();
+    const id = await t.create(A, "https://app.example.com/1");
+    t.tabs.sessions.get("sess-a")!.approved = new Set([id]);
+    clock += HOLDER_LIVE_MS + 1000;
+    const read = t.tabs.savedNameOfGroup.bind(t.tabs);
+    t.tabs.savedNameOfGroup = async (g: number) => { const r = await read(g); t.state.abort("abort-me"); return r; };
+    const r = await t.call("adopt_tab", { tabId: id }, B, "abort-me");
+    expect(r).toMatchObject({ ok: false, message: "Call aborted by the gateway." });
+    // The tab keeps its owner and its approval: nothing was released.
+    expect(t.tabs.owns("sess-a", id, "alice")).toBe(true);
+    expect(t.tabs.sessions.get("sess-a")!.approved?.has(id)).toBe(true);
+    expect(t.tabs.sessions.get("sess-b")?.approved?.has(id) ?? false).toBe(false);
+  });
+});
+
+describe("a session without a label", () => {
+  test("never takes the tabs of another session without a label, also when it has a chat id", async () => {
+    const t = setup();
+    const OLD = { id: "sess-old", identity: "alice", label: "" };
+    const NEW = { id: "sess-new", identity: "alice", label: "", chatId: "thread-7" };
+    const id = await t.create(OLD, "https://app.example.com/1");
+    await t.tabs.refreshAgents();
+    clock += HOLDER_LIVE_MS + 1000;
+    expect(t.json(await t.call("tabs_context", {}, NEW)).sessionTabs).toEqual([]);
+    expect(t.tabs.owns("sess-old", id, "alice")).toBe(true);
+    expect(t.tabs.owns("sess-new", id, "alice")).toBe(false);
   });
 });
 
