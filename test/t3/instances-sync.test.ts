@@ -12,7 +12,7 @@ let settingsPath: string;
 const TOKEN = "aisg_testtoken123";
 const ROTATED = ["aisg", "rotated"].join("_");
 const LIVE = ["aisg", "live"].join("_");
-const app = (name: string, provider: string, target: GatewayApp["target"], state = "active"): GatewayApp => ({ name, provider, target, state });
+const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = provider === "zai" || provider === "grok" ? "openai" : "anthropic"): GatewayApp => ({ name, provider, style, target, state });
 const pool = { kind: "pool" } as const;
 const APPS: GatewayApp[] = [
   app("agents-claude", "claude", pool),
@@ -103,6 +103,18 @@ describe("syncT3Instances", () => {
     await writeFile(secrets, (await readFile(secrets, "utf8")).split("\n").filter((l) => !l.includes("T3_ZAI_POOL")).join("\n"));
     const items = await run(APPS);
     expect(items.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("skipped");
+    expect(Object.keys((await settings()).providerInstances)).toContain("t3-zai-pool-acp");
+  });
+
+  test("a zai pool app in the anthropic style makes no instance and is reported, an existing instance stays", async () => {
+    const wrong = APPS.map((a) => (a.name === "t3-zai-pool" ? app("t3-zai-pool", "zai", pool, "active", "anthropic") : a));
+    const first = await run(wrong);
+    expect(first.find((i) => i.id === "t3-zai-pool-acp")).toMatchObject({ status: "skipped" });
+    expect(first.find((i) => i.id === "t3-zai-pool-acp")?.detail).toContain("anthropic style");
+    expect(Object.keys((await settings()).providerInstances)).not.toContain("t3-zai-pool-acp");
+    await run(APPS);
+    const again = await run(wrong);
+    expect(again.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("skipped");
     expect(Object.keys((await settings()).providerInstances)).toContain("t3-zai-pool-acp");
   });
 

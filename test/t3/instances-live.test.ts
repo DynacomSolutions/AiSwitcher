@@ -8,7 +8,7 @@ let home: string;
 let secrets: string;
 let calls: { method: string; path: string; auth: string }[];
 const SCOPE = "scope-token-value";
-const list = { apps: [{ name: "t3-kimi-pool", provider: "kimi", state: "active", target: { kind: "pool" } }, { name: "t3-zai-pool", provider: "zai", state: "active", target: { kind: "pool" } }] };
+const list = { apps: [{ name: "t3-kimi-pool", provider: "kimi", state: "active", target: { kind: "pool" } }, { name: "t3-zai-pool", provider: "zai", style: "openai", state: "active", target: { kind: "pool" } }] };
 const fetchStub = (async (url: string, init: RequestInit) => {
   const path = new URL(url).pathname;
   calls.push({ method: String(init.method), path, auth: String((init.headers as Record<string, string>).authorization) });

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { instanceIdsForApp, planT3Instances, isManagedInstanceId, type GatewayApp } from "../../src/t3/instances/plan.ts";
+import { instanceIdsForApp, planT3Instances, planT3Issues, isManagedInstanceId, type GatewayApp } from "../../src/t3/instances/plan.ts";
 
-const app = (name: string, provider: string, target: GatewayApp["target"], state = "active"): GatewayApp => ({ name, provider, target, state });
+const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = provider === "zai" || provider === "grok" ? "openai" : "anthropic"): GatewayApp => ({ name, provider, style, target, state });
 const pool = { kind: "pool" } as const;
 const pin = (identity: string) => ({ kind: "pin", identity }) as const;
 
@@ -60,6 +60,53 @@ describe("planT3Instances", () => {
 
   test("the plan holds the app that owns each instance", () => {
     expect(planT3Instances([app("t3-codex-org", "codex", pin("org"))])[0]).toMatchObject({ id: "t3-codex-org", app: "t3-codex-org", provider: "codex" });
+  });
+});
+
+describe("zai API style", () => {
+  const zaiPool = (name: string, style: string): GatewayApp => app(name, "zai", pool, "active", style);
+
+  test("an openai-style zai app, named agents-zai or t3-zai-pool, gives the ACP instance", () => {
+    for (const name of ["agents-zai", "t3-zai-pool"]) {
+      expect(planT3Instances([zaiPool(name, "openai")]).map((p) => [p.id, p.app])).toEqual([["t3-zai-pool-acp", name]]);
+      expect(planT3Issues([zaiPool(name, "openai")])).toEqual([]);
+    }
+  });
+
+  test("an anthropic-only zai pool app gives no instance and a reported reason", () => {
+    const apps = [zaiPool("t3-zai-pool", "anthropic")];
+    expect(planT3Instances(apps)).toEqual([]);
+    expect(instanceIdsForApp(apps[0]!)).toEqual([]);
+    const issues = planT3Issues(apps);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ id: "t3-zai-pool-acp", app: "t3-zai-pool" });
+    expect(issues[0]!.reason).toContain("anthropic style");
+  });
+
+  test("a zai app that gave no style is not trusted", () => {
+    const apps = [zaiPool("t3-zai-pool", "")];
+    expect(planT3Instances(apps)).toEqual([]);
+    expect(planT3Issues(apps)[0]!.reason).toContain("no API style");
+  });
+
+  test("with both styles the openai app wins, in either list order", () => {
+    const a = zaiPool("agents-zai", "anthropic");
+    const o = zaiPool("t3-zai-pool", "openai");
+    for (const apps of [[a, o], [o, a]]) {
+      expect(planT3Instances(apps).map((p) => [p.id, p.app])).toEqual([["t3-zai-pool-acp", "t3-zai-pool"]]);
+      expect(planT3Issues(apps)).toEqual([]);
+    }
+  });
+
+  test("a pinned anthropic zai app is also left out, an openai one is kept", () => {
+    expect(planT3Instances([app("t3-zai-org", "zai", pin("org"), "active", "anthropic")])).toEqual([]);
+    expect(planT3Issues([app("t3-zai-org", "zai", pin("org"), "active", "anthropic")]).map((i) => i.id)).toEqual(["t3-zai-org-acp"]);
+    expect(planT3Instances([app("t3-zai-org", "zai", pin("org"), "active", "openai")]).map((p) => p.id)).toEqual(["t3-zai-org-acp"]);
+  });
+
+  test("the style rule does not touch other providers, and revoked or foreign apps raise no issue", () => {
+    expect(planT3Instances([app("agents-claude", "claude", pool, "active", "anthropic"), app("t3-kimi-pool", "kimi", pool, "active", "anthropic")]).map((p) => p.id).sort()).toEqual([POOL_CLAUDE, "t3-kimi-pool-acp"]);
+    expect(planT3Issues([zaiPool("t3-zai-gone", "anthropic"), { ...zaiPool("t3-zai-pool", "anthropic"), state: "revoked" }, zaiPool("service-zai", "anthropic")])).toEqual([]);
   });
 });
 

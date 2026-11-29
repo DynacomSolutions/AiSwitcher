@@ -10,7 +10,7 @@ import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { isManagedInstanceId, planT3Instances, planT3Issues, type GatewayApp, type PlannedInstance } from "./plan.ts";
 
 /**
  * Makes T3 Code's provider instances match the live gateway app list (`GET /apps`). The caller reads the list each time: nothing here
@@ -320,8 +320,11 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
       out.push({ id: p.id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
   }
+  // An instance that an app would own but cannot (wrong API style) is reported, never silent, and keeps any instance it has.
+  const issues = planT3Issues(o.apps);
+  for (const i of issues) out.push({ id: i.id, status: "skipped", detail: i.reason });
   // Remove what the app list no longer asks for. An app that is planned but skipped or failed keeps its instance.
-  const keep = new Set(plan.map((p) => p.id));
+  const keep = new Set([...plan.map((p) => p.id), ...issues.map((i) => i.id)]);
   if (flavour === "pod") for (const p of plan) if (p.kind === "opencode") keep.add(`${p.id}-usage`);
   const managed = (id: string): boolean => isManagedInstanceId(id) || (flavour === "pod" && /^t3-opencode-.+-usage$/.test(id));
   const managedIds = Object.keys(instancesOf(c)).filter(managed);
