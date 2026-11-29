@@ -303,6 +303,8 @@ async function adoptFirstLogin(toolName: "claude" | "codex", identityName: strin
 export interface LoginFlowManagerDeps {
   /** Hands a finished sign-in on a routed identity to the gateway (injectable; default adoptLoginIntoGateway). Resolves to the outcome, or undefined when there was nothing to hand over. */
   adoptLogin?: (toolName: ToolConfig["toolName"], identityName: string, configDir: string, gatewayKey?: string) => Promise<AdoptResult | undefined>;
+  /** Called after a sign-in finished and the gateway took the login (the gateway apps trigger). Must not throw; the flow does not wait for it. */
+  onSignedIn?: (provider: string, identity: string) => void;
   spawn?: SpawnFn;
   /** util-linux script binary for PTY mode; discovery is injectable so
    * tests never depend on the host. */
@@ -398,6 +400,7 @@ export class LoginFlowManager {
   private readonly resolveIdentity: typeof defaultResolveIdentity;
   private readonly resolveBin: (name: string) => string | undefined;
   private readonly adoptLogin: NonNullable<LoginFlowManagerDeps["adoptLogin"]>;
+  private readonly onSignedIn: LoginFlowManagerDeps["onSignedIn"];
   private readonly httpFetch: NonNullable<LoginFlowManagerDeps["fetch"]>;
   private readonly flowTimeoutMs: number;
   private readonly pollIntervalMs: number;
@@ -406,6 +409,7 @@ export class LoginFlowManager {
 
   constructor(deps: LoginFlowManagerDeps = {}) {
     this.spawn = deps.spawn ?? defaultSpawn;
+    this.onSignedIn = deps.onSignedIn;
     this.scriptBin = deps.scriptBin ?? Bun.which("script") ?? undefined;
     this.now = deps.now ?? Date.now;
     this.resolveIdentity = deps.resolveIdentity ?? defaultResolveIdentity;
@@ -749,6 +753,13 @@ export class LoginFlowManager {
       if (result.outcome !== "adopted") record.dto.note = result.message;
     }
     this.finish(record, "completed");
+    if (!result || result.outcome === "adopted") {
+      try {
+        this.onSignedIn?.(record.dto.toolName, record.dto.identity);
+      } catch {
+        // A trigger failure never changes the sign-in result.
+      }
+    }
   }
 
   private bumpStatus(record: FlowRecord, status: LoginFlowStatus): void {
