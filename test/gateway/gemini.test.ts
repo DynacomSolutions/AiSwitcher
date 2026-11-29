@@ -1197,7 +1197,7 @@ describe("gateway: Gemini 429 details", () => {
     expect(all).not.toContain("tok-a-SYNTHETIC_FIXTURE");
   });
 
-  test("a capacity 503 is sent once: no retry, a capped retry-after, and a backoff for the model", async () => {
+  test("a capacity 503 is sent once: no retry, no retry-after of the gateway, and a backoff for the model", async () => {
     const cap = UP_ERR([{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "MODEL_CAPACITY_EXHAUSTED" }, { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2s" }], "busy", 503, "UNAVAILABLE");
     const waits: number[] = [];
     const r = await rig(() => json(cap, 503), PIN);
@@ -1207,7 +1207,8 @@ describe("gateway: Gemini 429 details", () => {
     expect(await res.text()).toBe(cap);
     expect(r.calls).toHaveLength(1);
     expect(waits).toEqual([]);
-    expect(res.headers.get("retry-after")).toBe("2");
+    // Google sent no retry-after header, so the answer has none: the gateway writes none.
+    expect(res.headers.get("retry-after")).toBeNull();
     expect(r.state.modelBackoffs(NOW.getTime())).toMatchObject([{ model: MODEL }]);
   });
 

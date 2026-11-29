@@ -611,6 +611,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let quietRefusals = false;
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
+  /** The upstream summary for the request log line. A Gemini call sends no `message`: Google's text can name the member's project, and `google` holds the reason and the cleaned detail. */
+  const upstreamForLog = (summary: UpstreamErrorSummary): UpstreamErrorSummary => (app.provider === "gemini" ? { type: summary.type, code: summary.code } : summary);
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     // A replay of a held request, and a request that is about to be held, write no refusal row: the hold writes one row when it ends.
@@ -649,7 +651,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream: upstreamForLog(upstream) } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
@@ -2141,13 +2143,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project) : undefined;
     if (google) geminiCall.google = google;
     if (limit.kind === "capacity") {
-      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member.
+      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer
+      // passes as it came, its headers included: the capped delay is the one the gateway keeps for its own backoff answer, not one it writes.
       const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
       if (model !== undefined) geminiState.setModelBackoff(model, deps.now().getTime() + secs * 1000, "MODEL_CAPACITY_EXHAUSTED");
-      const h = new Headers(up.headers);
-      // Always the capped delay (at most GEMINI_CAPACITY_BACKOFF_MAX_S), the same one the gateway keeps for its own backoff answer.
-      h.set("retry-after", String(secs));
-      up = new Response(up.body, { status: up.status, statusText: up.statusText, headers: h });
       geminiReason = "model_capacity";
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
     else if (limit.kind === "quota") geminiReason = "provider_quota";

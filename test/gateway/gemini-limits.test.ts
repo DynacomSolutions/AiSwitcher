@@ -998,7 +998,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     const r = await rig(() => limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("20s")]));
     const first = await r.call("gemini-busy");
     expect(first.status).toBe(503);
-    expect(first.headers.get("retry-after")).toBe("20");
+    expect(first.headers.get("retry-after")).toBeNull(); // Google sent none, and the gateway writes none
     expect(r.who()).toEqual(["a"]); // no rotation: the model is full for everyone
     // No member is held: only the model has a backoff.
     expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "model_capacity", until: T0 + 20_000, reason: "MODEL_CAPACITY_EXHAUSTED", model: "gemini-busy" }]);
@@ -1193,13 +1193,16 @@ describe("gemini limits: errors reach the client and the console, never silently
       expect(r.blocked).toEqual([]);
       expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
       expect(JSON.stringify(requestLog(r).at(-1))).not.toContain("SYNTHETIC_FIXTURE-plt");
-      // The message of Google's refusal can hold the link: the request log shows `<link>` instead.
+      // The message of Google's refusal can hold the link or the member's project: a Gemini request log line carries no message at all.
       const withLink = await rig(() => new Response(errBody(403, "PERMISSION_DENIED", [INFO("VALIDATION_REQUIRED")], `Verify your account to continue: ${VERIFY_URL}`), { status: 403, headers: { "content-type": "application/json" } }), { members: ["a"] });
       const second = await withLink.call();
       expect(second.status).toBe(403);
-      const line = JSON.stringify(requestLog(withLink).at(-1));
+      const logged = requestLog(withLink).at(-1)!;
+      expect(logged).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required", upstream: { code: "403" } });
+      expect(logged.upstream).not.toHaveProperty("message");
+      const line = JSON.stringify(logged);
       expect(line).toContain("upstream_validation_required");
-      expect(line).toContain("<link>");
+      expect(line).not.toContain("Verify your account");
       expect(line).not.toContain("SYNTHETIC_FIXTURE-plt");
       expect(line).not.toContain("accounts.google.com");
       // Not a hold: the next call reaches Google again.
@@ -1399,13 +1402,14 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     expect(text).toContain("seen by gateway replica pod-synthetic-1 only");
   });
 
-  test("a capacity 503 sends the capped retry-after, even when Google sent a longer one", async () => {
+  test("a capacity 503 keeps the retry-after Google sent; the gateway's own capped backoff is not written into it", async () => {
     const r = await rig(() => new Response(errBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED")]), { status: 503, headers: { "content-type": "application/json", "retry-after": "900" } }));
     const res = await r.call("gemini-busy");
     expect(res.status).toBe(503);
-    expect(res.headers.get("retry-after")).toBe("30");
+    expect(res.headers.get("retry-after")).toBe("900");
+    expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "model_capacity", until: T0 + 30_000, reason: "MODEL_CAPACITY_EXHAUSTED", model: "gemini-busy" }]);
     const long = await rig(() => new Response(errBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("600s")]), { status: 503, headers: { "content-type": "application/json", "retry-after": "600" } }));
-    expect((await long.call("gemini-busy")).headers.get("retry-after")).toBe("120");
+    expect((await long.call("gemini-busy")).headers.get("retry-after")).toBe("600");
   });
 
   test("a call refused inside a model backoff is counted as model_capacity, not no_headroom", async () => {
