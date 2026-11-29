@@ -334,16 +334,18 @@ back; meeting it is the app's job.
   (`GROK_CHAT_PROXY_BASE`, the base of every bare app path) and the xAI API
   `https://api.x.ai/v1` (`GROK_XAI_BASE`). The app path prefix selects the host. See
   "grok, two upstream hosts" under "Extra routes".
-- **zai** (anthropic or openai): choose the style that matches your SDK. Z.ai serves both protocols
-  with one key, so the gateway routes a POST by its path family (`effectiveStyle` in `src/gateway/routes.ts`),
-  whatever the app's style is. `POST /chat/completions` and `/v1/chat/completions` go to
-  `https://api.z.ai/api/coding/paas/v4/chat/completions` (OpenAI error shape, `openai-chat` usage tap).
-  `POST /v1/messages` and `/v1/messages/count_tokens` go to `https://api.z.ai/api/anthropic` (Anthropic
-  error shape, `anthropic` tap). Any other path keeps the app's style; model lists are unchanged. This lets the
-  T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI chat client) use the Anthropic-style pool app
-  `agents-zai` without a style change on the app. Before this rule the request went to
-  `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
-  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
+- **zai** (anthropic or openai): choose the style that matches your client. The gateway forwards by app, never by
+  request path (owner rule: it is a proxy to the original APIs, not a custom harness). An Anthropic-style app sends
+  every request to `https://api.z.ai/api/anthropic`. An OpenAI-style app sends every request to
+  `https://api.z.ai/api/coding/paas/v4`. The app style also picks the usage tap, the error shape and the model
+  list (`.../api/anthropic/v1/models`, `.../api/coding/paas/v4/models`). The T3 ACP instance `t3-zai-<x>-acp`
+  (glm-acp-agent, an OpenAI chat client) uses an OpenAI-style app: glm-acp-agent 1.18.0 sends
+  `POST <base>/chat/completions` with no `/v1`, so the app URL is its base URL as it is. Claude Code sessions that
+  use Z.AI in Anthropic style use an Anthropic-style app (`/v1/messages`, the Claude usage routes and the
+  `/api/monitor/*` account calls). Until 30 Nov 2026 the gateway picked the upstream from the request path, so the
+  Anthropic-style pool app `agents-zai` served the ACP instance. That rule (`effectiveStyle`, `zaiPathFamily`) is
+  removed: a chat completions POST on an Anthropic-style app now goes to the Anthropic base, and Z.AI answers what
+  it answers. Kimi has no such rule: its apps keep one style. Tests: `test/gateway/zai-by-app.test.ts`.
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
@@ -1230,7 +1232,7 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-grok-pool-acp`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
-Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`). A Z.ai ACP instance uses the openai-style app of its pool or identity, because the glm-acp-agent speaks OpenAI chat completions and the gateway forwards by app style. When the list holds both styles for one pool or identity, the openai-style app wins the instance. When it holds only an Anthropic-style zai app, the plan still names the instance, so nothing removes it, and the sync reports it as skipped with the reason and changes nothing. Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
 The Grok ACP twin gets two base URLs, one per upstream host: `<app URL>/cli-chat-proxy/v1` for the chat proxy and
 `<app URL>/xai/v1` for the xAI API (see "grok, two upstream hosts" under "Extra routes").
 

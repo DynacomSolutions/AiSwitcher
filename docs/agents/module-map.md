@@ -143,8 +143,9 @@ src/
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
                           See gateway.md, "T3 Code ACP agents"
   t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids and
-                          kinds, claude, codex, opencode, grok, kimi, zai, gemini), sync.ts (writes
-                          settings.json and instance folders), live.ts (reads the apps), audit.ts
+                          kinds, claude, codex, opencode, grok, kimi, zai, gemini; a zai ACP
+                          instance takes the openai-style app of its pool or identity), sync.ts
+                          (writes settings.json and instance folders), live.ts (reads the apps), audit.ts
                           (`ais gateway t3-instances --audit`: every instance uses the gateway host
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
