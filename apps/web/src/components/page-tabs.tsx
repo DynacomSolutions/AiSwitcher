@@ -1,4 +1,5 @@
 import type * as React from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, Navigate, useParams } from "react-router-dom";
 
 import { cn } from "@/lib/utils";
@@ -32,7 +33,9 @@ export function PageTabRedirect({ to }: { to: string }) {
 }
 
 /** Horizontal route tabs: real links, so each tab is a shareable URL and the
- * browser back button works. Scrolls sideways on narrow screens. */
+ * browser back button works. On a narrow screen the row scrolls sideways with
+ * scroll snapping and no scrollbar. A fade at each edge that still hides tabs
+ * shows that more tabs wait there, and the active tab scrolls into view. */
 export function PageTabs({
   tabs,
   active,
@@ -46,31 +49,85 @@ export function PageTabs({
   prefix?: string;
   className?: string;
 }) {
+  const scroller = useRef<HTMLElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+
+  // Track what is hidden on each side. The scroll position lives in the DOM, so this syncs with it.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const update = () => {
+      const start = el.scrollLeft > 1;
+      const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => {
+      el.removeEventListener("scroll", update);
+      observer.disconnect();
+    };
+  }, [tabs.length]);
+
+  // Bring the active tab into view inside the row. It never scrolls the page itself.
+  useEffect(() => {
+    const el = scroller.current;
+    const current = el?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (!el || !current) return;
+    const left = current.offsetLeft - (el.clientWidth - current.offsetWidth) / 2;
+    el.scrollTo({ left: Math.max(0, left), behavior: "auto" });
+  }, [active, tabs.length]);
+
   return (
-    <nav aria-label="Page sections" className={cn("max-w-full overflow-x-auto", className)}>
-      <div
-        data-slot="tabs-list"
-        className="bg-muted text-muted-foreground inline-flex h-9 w-fit items-center justify-center rounded-lg p-[3px]"
+    <div className={cn("relative max-w-full", className)}>
+      <nav
+        ref={scroller}
+        aria-label="Page sections"
+        className="snap-x snap-proximity overflow-x-auto rounded-lg [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {tabs.map((tab, index) => {
-          const isActive = tab.segment === active;
-          return (
-            <NavLink
-              key={tab.segment || "index"}
-              to={tabHref(tabs, index, base, prefix)}
-              end
-              data-slot="tabs-trigger"
-              aria-current={isActive ? "page" : undefined}
-              className={cn(
-                "inline-flex h-full shrink-0 items-center justify-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-sm font-medium whitespace-nowrap transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:outline-none",
-                isActive && "bg-background text-foreground shadow-sm",
-              )}
-            >
-              {tab.label}
-            </NavLink>
-          );
-        })}
-      </div>
-    </nav>
+        <div
+          data-slot="tabs-list"
+          className="bg-muted text-muted-foreground inline-flex h-9 w-fit items-center justify-center rounded-lg p-[3px]"
+        >
+          {tabs.map((tab, index) => {
+            const isActive = tab.segment === active;
+            return (
+              <NavLink
+                key={tab.segment || "index"}
+                to={tabHref(tabs, index, base, prefix)}
+                end
+                data-slot="tabs-trigger"
+                aria-current={isActive ? "page" : undefined}
+                className={cn(
+                  "inline-flex h-full shrink-0 snap-center items-center justify-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-sm font-medium whitespace-nowrap transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:outline-none",
+                  isActive && "bg-background text-foreground shadow-sm",
+                )}
+              >
+                {tab.label}
+              </NavLink>
+            );
+          })}
+        </div>
+      </nav>
+      <span
+        aria-hidden
+        data-slot="tabs-fade-start"
+        className={cn(
+          "pointer-events-none absolute inset-y-0 left-0 w-10 rounded-l-lg bg-gradient-to-r from-muted via-muted/70 to-transparent transition-opacity",
+          edges.start ? "opacity-100" : "opacity-0",
+        )}
+      />
+      <span
+        aria-hidden
+        data-slot="tabs-fade-end"
+        className={cn(
+          "pointer-events-none absolute inset-y-0 right-0 w-10 rounded-r-lg bg-gradient-to-l from-muted via-muted/70 to-transparent transition-opacity",
+          edges.end ? "opacity-100" : "opacity-0",
+        )}
+      />
+    </div>
   );
 }
