@@ -343,7 +343,9 @@ back; meeting it is the app's job.
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
-  `console-web.md`, Running agents).
+  `console-web.md`, Running agents). That count reads MODEL requests only. An account call (usage, limits, billing, profile),
+  a model list and a served pool answer write a ledger row with no model and no tokens. A dashboard probe is such a row, so it
+  is no agent. A row with a model or any token is a model request.
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is

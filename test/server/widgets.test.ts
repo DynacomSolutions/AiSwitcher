@@ -241,7 +241,7 @@ describe("panel mapping", () => {
 
   test("agents: the count is the gateway sessions, with the rule as text, and no local process is shown", async () => {
     const model = await panel("agents");
-    expect(model.summary).toBe("5 agents running (gateway sessions active in the last 10 min, plus one per app and account with requests but no session id)");
+    expect(model.summary).toBe("5 agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)");
     expect(model.status).toBe("ok");
     expect(model.stats).toEqual([
       { label: "claude", value: "3", status: "ok" },
@@ -269,10 +269,10 @@ describe("panel mapping", () => {
 
   test("agents: one agent reads as singular, none as 'No agents running'", async () => {
     const one = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 1, groups: [GATEWAY_AGENTS.groups[1]!].map((g) => ({ ...g, sessions: 1, identities: [{ identity: "carol", sessions: 1 }] })) })}));
-    expect(one.summary).toBe("1 agent running (gateway sessions active in the last 10 min, plus one per app and account with requests but no session id)");
+    expect(one.summary).toBe("1 agent running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)");
     expect(one.tables).toHaveLength(1);
     const none = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 0, groups: [] }) }));
-    expect(none.summary).toBe("No agents running (gateway sessions active in the last 10 min, plus one per app and account with requests but no session id)");
+    expect(none.summary).toBe("No agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)");
     expect(none.stats).toEqual([{ label: "Running", value: "0", status: "ok" }]);
     expect(none.status).toBe("ok");
   });

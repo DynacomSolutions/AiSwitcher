@@ -131,9 +131,10 @@ session, and it can hold a user name or id, which the console shows as it is.
 - `gateway.total`: the number of running agents, or `null` when the ledger cannot be
   read. `null` always comes with `gateway.error`; a failed read is never `0`.
 - `gateway.rule` and `gateway.windowMinutes`: the rule as text, for example
-  `gateway sessions active in the last 10 min, plus one per app and account with requests but no session id`, and its window.
+  `gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id`, and its window.
 - `gateway.noSessionId`: how many of `total` are agents with no session id (one per app,
-  provider and account). `0` when `error` is set.
+  provider and account). `0` when `error` is set. Only model requests count: a ledger row with no model and no tokens
+  (an account call, a model list or a dashboard probe) never makes an agent.
 - `gateway.groups`: one entry per gateway app and provider: `app`, `provider`,
   `sessions`, `noSessionId` (how many of the sessions have no session id), `identities` (the account that served the latest request of each session,
   with the sessions it serves now, most first) and `lastSeen`. The sessions of all
@@ -185,7 +186,7 @@ session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
 {
   "gateway": {
     "source": "gateway-sessions",
-    "rule": "gateway sessions active in the last 10 min, plus one per app and account with requests but no session id",
+    "rule": "gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id",
     "windowMinutes": 10,
     "total": 5,                // null with "error" set when a ledger cannot be read
     "noSessionId": 1,          // agents with no session id, one per app, provider and account
@@ -646,7 +647,7 @@ group: every row and every stat shows at its real size.
 |---|---|---|
 | `limits` | 5-hour, weekly, monthly and other windows per provider and identity (from `/api/limits`). Pools and retired identities are left out. Warn at 0.8, crit at 0.95. A failed read is a row with status `unknown`. | 300 |
 | `identities` | Login state per identity (from `/api/auth`). Stats count logged in, expiring, expired and not logged in. Retired identities and swap pools are left out. | 300 |
-| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with requests but no session id)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, and "(n with no session id)" when some have none, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
+| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, and "(n with no session id)" when some have none, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
