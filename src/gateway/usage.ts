@@ -386,11 +386,13 @@ export class UsageTap {
   }
 
   /**
-   * Gemini (the answer after the gateway removed the v1internal envelope): `usageMetadata` is cumulative, so the latest event wins.
+   * Gemini (a Code Assist answer, `{ response, traceId }`, or a public one with no envelope): `usageMetadata` is cumulative, so the latest event wins.
    * `promptTokenCount` includes the cached tokens (as OpenAI's does); thinking tokens are billed as output, so they join the output.
    * Tool-use prompt tokens are not read. `modelVersion` names the model; `finishReason` and `functionCall` parts give the metadata.
    */
-  private applyGemini(root: Obj): void {
+  private applyGemini(top: Obj): void {
+    // The Code Assist answer is `{ response, traceId }` (a pass-through keeps it); the public API answer has no envelope.
+    const root = isObj(top.response) ? top.response : top;
     this.setModel(root.modelVersion);
     this.noteGeminiMeta(root);
     const u = root.usageMetadata;

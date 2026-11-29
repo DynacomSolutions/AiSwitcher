@@ -4,7 +4,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { startUsageProxy, type RunningUsageProxy } from "../../src/gateway/usage-proxy.ts";
+import { AGY_PROXY_USER, BLOCKED_CONNECT_HOSTS, INTERCEPTED_HOSTS, proxyUserOf, startUsageProxy, type RunningUsageProxy } from "../../src/gateway/usage-proxy.ts";
 
 const APP_TOKEN = "aisg_abcdefgh_" + "x".repeat(43);
 const OTHER_BEARER = ["Bearer", "not-an-app-token"].join(" ");
@@ -77,10 +77,11 @@ async function proxy(calls: Call[], extra: Partial<Parameters<typeof startUsageP
   return p;
 }
 
-/** Opens a CONNECT tunnel and returns the raw socket plus the proxy's status line. */
-function connect(port: number, target: string): Promise<{ socket: net.Socket; status: string }> {
+/** Opens a CONNECT tunnel (with extra headers when given) and returns the raw socket plus the proxy's status line. */
+function connect(port: number, target: string, headers: Record<string, string> = {}): Promise<{ socket: net.Socket; status: string }> {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(port, "127.0.0.1", () => socket.write(`CONNECT ${target} HTTP/1.1\r\nhost: ${target}\r\n\r\n`));
+    const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("");
+    const socket = net.connect(port, "127.0.0.1", () => socket.write(`CONNECT ${target} HTTP/1.1\r\nhost: ${target}\r\n${extra}\r\n`));
     let buf = Buffer.alloc(0);
     const onData = (d: Buffer): void => {
       buf = Buffer.concat([buf, d]);
@@ -525,4 +526,105 @@ describe("usage proxy: opencode and grok hosts", () => {
   });
 });
 
+/** A proxy whose every plain CONNECT goes to a local echo server; `targets` holds what was asked for. */
+async function echoingProxy(targets: string[]): Promise<{ p: RunningUsageProxy; echo: string }> {
+  const echo = net.createServer((s) => s.pipe(s));
+  await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
+  running.push({ stop: () => echo.close() });
+  const echoPort = (echo.address() as net.AddressInfo).port;
+  const p = await proxy([], { connectTarget: (host, port) => (targets.push(`${host}:${port}`), { host: "127.0.0.1", port: echoPort }) });
+  return { p, echo: `127.0.0.1:${echoPort}` };
+}
+
+/** Writes through the tunnel and returns what the echo server sent back. */
+function through(socket: net.Socket, text: string): Promise<string> {
+  return new Promise((resolve) => {
+    socket.once("data", (d: Buffer) => resolve(d.toString()));
+    socket.write(text);
+  });
+}
+
+describe("usage proxy: the blocked Google hosts of the agy proxy user", () => {
+  const basic = (s: string): string => `Basic ${Buffer.from(s).toString("base64")}`;
+  const AGY = { "proxy-authorization": basic("agy:") };
+  const OTHER = { "proxy-authorization": basic("someone-else:SYNTHETIC_FIXTURE-pw") };
+
+  test("the proxy user of a CONNECT head is read from Proxy-Authorization: Basic, user only; nothing else counts", () => {
+    expect(AGY_PROXY_USER).toBe("agy");
+    expect([...BLOCKED_CONNECT_HOSTS]).toEqual(["www.googleapis.com", "play.googleapis.com", "oauth2.googleapis.com"]);
+    expect(proxyUserOf(`CONNECT www.googleapis.com:443 HTTP/1.1\r\nhost: www.googleapis.com:443\r\nProxy-Authorization: ${basic("agy:")}\r\n\r\n`)).toBe("agy");
+    expect(proxyUserOf(`CONNECT x:443 HTTP/1.1\r\nproxy-authorization:    ${basic("agy:SYNTHETIC_FIXTURE-pw")}\r\n\r\n`)).toBe("agy");
+    expect(proxyUserOf(`CONNECT x:443 HTTP/1.1\r\nproxy-authorization: ${basic("agy")}\r\n\r\n`)).toBe("agy");
+    expect(proxyUserOf("CONNECT x:443 HTTP/1.1\r\nhost: x:443\r\n\r\n")).toBeUndefined();
+    expect(proxyUserOf("CONNECT x:443 HTTP/1.1\r\nauthorization: Bearer agy\r\n\r\n")).toBeUndefined();
+    expect(proxyUserOf("CONNECT x:443 HTTP/1.1\r\nproxy-authorization: Bearer agy\r\n\r\n")).toBeUndefined();
+    expect(proxyUserOf(`CONNECT x:443 HTTP/1.1\r\nproxy-authorization: ${basic(":pw")}\r\n\r\n`)).toBeUndefined();
+    // The blocked hosts are no intercepted hosts: the rule needs no certificate name.
+    for (const h of BLOCKED_CONNECT_HOSTS) expect(Object.hasOwn(INTERCEPTED_HOSTS, h)).toBe(false);
+  });
+
+  test("CONNECT with the proxy user agy to each blocked host is 502 Bad Gateway and no tunnel is opened", async () => {
+    const targets: string[] = [];
+    const { p } = await echoingProxy(targets);
+    for (const host of BLOCKED_CONNECT_HOSTS) {
+      const { status } = await connect(p.port, `${host}:443`, AGY);
+      expect(status).toBe("HTTP/1.1 502 Bad Gateway");
+    }
+    // Another port of a blocked host is blocked too, and a password in the proxy URL changes nothing.
+    expect((await connect(p.port, "www.googleapis.com:8443", AGY)).status).toBe("HTTP/1.1 502 Bad Gateway");
+    expect((await connect(p.port, "oauth2.googleapis.com:443", { "proxy-authorization": basic("agy:SYNTHETIC_FIXTURE-pw") })).status).toBe("HTTP/1.1 502 Bad Gateway");
+    expect(targets).toEqual([]);
+  });
+
+  test("the same client gets a plain tunnel to any other host", async () => {
+    const targets: string[] = [];
+    const { p } = await echoingProxy(targets);
+    const { socket, status } = await connect(p.port, "daily-cloudcode-pa.googleapis.com:443", AGY);
+    expect(status).toBe("HTTP/1.1 200 Connection Established");
+    expect(await through(socket, "ping")).toBe("ping");
+    expect(targets).toEqual(["daily-cloudcode-pa.googleapis.com:443"]);
+    const other = await connect(p.port, "cloudcode-pa.googleapis.com:443", { "proxy-authorization": basic("agy:SYNTHETIC_FIXTURE-pw") });
+    expect(other.status).toBe("HTTP/1.1 200 Connection Established");
+    expect(targets).toEqual(["daily-cloudcode-pa.googleapis.com:443", "cloudcode-pa.googleapis.com:443"]);
+  });
+
+  test("a client with no Proxy-Authorization gets the plain tunnel to the blocked hosts, exactly as before", async () => {
+    const targets: string[] = [];
+    const { p } = await echoingProxy(targets);
+    for (const host of BLOCKED_CONNECT_HOSTS) {
+      const { socket, status } = await connect(p.port, `${host}:443`);
+      expect(status).toBe("HTTP/1.1 200 Connection Established");
+      expect(await through(socket, "hello")).toBe("hello");
+    }
+    expect(targets).toEqual([...BLOCKED_CONNECT_HOSTS].map((h) => `${h}:443`));
+  });
+
+  test("a client with another proxy user gets the plain tunnel to the blocked hosts", async () => {
+    const targets: string[] = [];
+    const { p } = await echoingProxy(targets);
+    const { socket, status } = await connect(p.port, "www.googleapis.com:443", OTHER);
+    expect(status).toBe("HTTP/1.1 200 Connection Established");
+    expect(await through(socket, "hello")).toBe("hello");
+    // A header the proxy cannot read as Basic counts as no proxy user.
+    const odd = await connect(p.port, "play.googleapis.com:443", { "proxy-authorization": "Bearer someone" });
+    expect(odd.status).toBe("HTTP/1.1 200 Connection Established");
+    expect(targets).toEqual(["www.googleapis.com:443", "play.googleapis.com:443"]);
+  });
+
+  test("the proxy log never shows the proxy-authorization value", async () => {
+    const lines: string[] = [];
+    const targets: string[] = [];
+    const echo = net.createServer((s) => s.pipe(s));
+    await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
+    running.push({ stop: () => echo.close() });
+    const p = await proxy([], { connectTarget: (host, port) => (targets.push(`${host}:${port}`), { host: "127.0.0.1", port: (echo.address() as net.AddressInfo).port }), log: (l) => lines.push(l) });
+    await connect(p.port, "www.googleapis.com:443", { "proxy-authorization": basic("agy:SYNTHETIC_FIXTURE-pw") });
+    await connect(p.port, "daily-cloudcode-pa.googleapis.com:443", { "proxy-authorization": basic("agy:SYNTHETIC_FIXTURE-pw") });
+    await Bun.sleep(20);
+    expect(lines.join("\n")).not.toContain("SYNTHETIC_FIXTURE-pw");
+    expect(lines.join("\n")).not.toContain("proxy-authorization");
+    expect(lines.join("\n")).not.toContain("Basic ");
+    expect(targets).toEqual(["daily-cloudcode-pa.googleapis.com:443"]);
+  });
+});
 afterAll(() => rm(dir, { recursive: true, force: true }));

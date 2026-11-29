@@ -5,7 +5,6 @@ import { CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG } from
 import { join } from "node:path";
 import { CredentialCache } from "../../src/gateway/credentials.ts";
 import { adapterFor } from "../../src/gateway/providers/index.ts";
-import { geminiUserAgent } from "../../src/gateway/providers/gemini.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures", "gateway");
@@ -37,7 +36,8 @@ describe("provider adapters", () => {
       grok: { authorization: "Bearer SYNTHETIC_FIXTURE-grok-access-0001" },
       zai: { authorization: "Bearer SYNTHETIC_FIXTURE-zai-key-0001" },
       opencode: { authorization: "Bearer SYNTHETIC_FIXTURE-opencode-key-0001" },
-      gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001", "content-type": "application/json", "user-agent": geminiUserAgent("generation") },
+      // Gemini is a pass-through: the adapter sets the member's token and nothing else (the client's own headers go on).
+      gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001" },
     };
     for (const provider of Object.keys(expected) as GatewayProvider[]) {
       const cred = await cache.get(provider, "id1");
@@ -66,8 +66,7 @@ describe("provider adapters", () => {
     const headers = new Headers({
       Authorization: "x", "X-Api-Key": "x", "API-Key": "x", "X-Goog-Api-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
     });
-    // Gemini sets its own content type, so its strip list takes the client's too.
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const) {
       const copy = new Headers(headers);
       for (const name of adapterFor(provider).stripRequestHeaders) copy.delete(name);
       expect([...copy.keys()]).toEqual(["content-type"]);
