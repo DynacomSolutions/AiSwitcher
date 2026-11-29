@@ -343,7 +343,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
 - **Members.** Gemini has no CLI and no registry file. `loadRegistryFor("gemini")` lists the folders under
   `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. The console
   checks the name against the AIS registries at sign-in, and the pool member list uses the same eligibility rule
-  (`src/identities/gemini-eligibility.ts`): a name retired (or only a pool) in every registry that holds it is retired here, and a
+  (`src/identities/gemini-eligibility.ts`): a name retired (or only a pool) in every registry that holds it, or held by no registry while at least one registry file exists (deleted), is retired here, and a
   blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
   of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
   `GatewayProvider` and `ApiStyle` have `gemini`. `MEMBER_STORE_TOOLS` stays `claude` and `codex` on purpose: it means "a wrapped CLI

@@ -80,6 +80,27 @@ test("a retired identity or a pool is never renewed and is not counted", async (
   expect(counts).toEqual(["renewed"]);
 });
 
+test("an eligibility error skips the identity: no renewal, no counter", async () => {
+  await writeGeminiGrant("live-one", grant("live-one", NOW + 1000), root);
+  let requests = 0;
+  const counts: string[] = [];
+  const fetchImpl = async (): Promise<Response> => {
+    requests++;
+    return json(200, { access_token: "access-new-SYNTHETIC_FIXTURE", expires_in: 3600 });
+  };
+  const out = await geminiKeepAliveOnce({
+    root,
+    fetchImpl,
+    excluded: async () => {
+      throw new Error("registry unreadable");
+    },
+    metrics: { keepAlive: (_p: string, o: string) => void counts.push(o) },
+  });
+  expect(out).toEqual({});
+  expect(requests).toBe(0);
+  expect(counts).toEqual([]);
+});
+
 test("an identity Google blocked is skipped with no call; a later sign-in ends the block", async () => {
   await writeGeminiGrant("blocked", { ...grant("blocked", NOW + 1000), mintedAt: NOW - 5_000 }, root);
   await writeGeminiBlocked("blocked", new GeminiLoginError("tos_violation", "Google blocked the account (TOS_VIOLATION)", 403), () => new Date(NOW - 1_000), root);

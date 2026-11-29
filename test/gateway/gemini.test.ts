@@ -698,6 +698,10 @@ describe("Gemini grant: the login store of the console sign-in is the one source
     expect(await geminiPoolMemberNames(root, [reg])).toEqual(["a", "c"]);
     await Bun.write(join(root, "gemini", "c", "login-blocked.json"), JSON.stringify({ at: new Date().toISOString(), code: "tos_violation", suspended: true }));
     expect(await geminiPoolMemberNames(root, [reg])).toEqual(["a"]);
+    // A member in no registry was deleted: it is retired here, so the pool does not list it either.
+    await writeGeminiGrant("d", grant(), root);
+    expect(await geminiPoolMemberNames(root, [reg])).toEqual(["a"]);
+    expect((await loadRegistryFor("gemini", root, [reg])).identities.find((i) => i.name === "d")?.retired).toBe(true);
     const file = await loadRegistryFor("gemini", root, [reg]);
     expect(file.identities.find((i) => i.name === "b")?.retired).toBe(true);
     await expect(make(NO_NETWORK).get("gemini", "c")).rejects.toMatchObject({ code: "login-blocked" });

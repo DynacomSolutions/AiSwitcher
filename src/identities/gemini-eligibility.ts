@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { isRetired } from "./retired.ts";
 import { isSwapPool } from "./pool/swap-pool.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "./store.ts";
@@ -9,7 +10,10 @@ import { ALI_CONFIG, CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, OPEN
  * There is no gemini registry: the login belongs to an account name that any tool registry may hold. The rule follows the
  * per-registry retirement of every other provider: retiring "work" in one registry does not retire "work" in another. A name is
  * usable when at least one registry holds it (by name or alias) as a live identity (not retired, not a swap pool). When every
- * registry that holds it has it retired, or as a pool, it is not usable. A name that no registry holds is "unknown".
+ * registry that holds it has it retired, or as a pool, it is not usable. A name that no registry holds is "unknown": the identity was
+ * deleted (every gateway replica imports all registries, so a live name is in at least one of them). An unknown name is excluded
+ * whenever at least one registry file exists. Only when no registry file exists at all (a process that has no registries to judge by)
+ * is it left alone, so a renewal is not refused for lack of a registry.
  */
 
 export type GeminiEligibility =
@@ -41,12 +45,19 @@ export async function classifyGeminiIdentity(name: string, paths: readonly strin
   return { verdict: "unknown" };
 }
 
+/** True when at least one of the registry files exists. `loadIdentitiesFile` answers an empty list for a missing file, so it cannot tell. */
+export async function anyGeminiRegistryExists(paths: readonly string[] = defaultGeminiRegistryPaths()): Promise<boolean> {
+  const found = await Promise.all(paths.map((p) => stat(p).then((st) => st.isFile(), () => false)));
+  return found.some(Boolean);
+}
+
 /**
- * True when a stored login must be left alone: its identity is retired (or only a pool) in every registry that holds it.
- * A name no registry holds is NOT excluded: the sign-in required a live registry entry, so a missing one means the registry is
- * not available in this process (a gateway pod without the registry files), and renewing is the safe default.
+ * True when a stored login must be left alone: its identity is retired (or only a pool) in every registry that holds it, or no
+ * registry holds it at all (deleted) while at least one registry file exists. With no registry file at all nothing is excluded.
+ * Callers that act on the answer (renewal) treat an error as "excluded".
  */
-export async function isGeminiIdentityExcluded(name: string, paths?: readonly string[]): Promise<boolean> {
+export async function isGeminiIdentityExcluded(name: string, paths: readonly string[] = defaultGeminiRegistryPaths()): Promise<boolean> {
   const v = await classifyGeminiIdentity(name, paths);
-  return v.verdict === "retired" || v.verdict === "pool";
+  if (v.verdict === "retired" || v.verdict === "pool") return true;
+  return v.verdict === "unknown" && (await anyGeminiRegistryExists(paths));
 }
