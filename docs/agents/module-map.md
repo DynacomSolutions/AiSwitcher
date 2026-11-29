@@ -243,7 +243,7 @@ src/
     browser/                  `ais browser ...`: admin.ts (approve/list/revoke/agent-token), extension.ts
                              (`extension path|update [--from=<zip>]`: atomic install of the release asset
                              ais-browser-extension.zip into ~/.ais/browser-extension), dispatch.ts,
-                             headers.ts + src/browser/headers.ts (`headers`: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), codex-config.ts (`codex-config`: managed `[mcp_servers.ais-browser]` block in Codex config.toml), upload.ts (`upload`: files from
+                             headers.ts + src/browser/headers.ts (`headers`; the session label order, agent folder and session id lookup are in src/browser/session-label.ts, see browser.md: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), codex-config.ts (`codex-config`: managed `[mcp_servers.ais-browser]` block in Codex config.toml), upload.ts (`upload`: files from
                              the agent's machine, posted to /browser/call). The shared MCP server is
                              the gateway: src/gateway/browser/mcp.ts (`POST|DELETE /browser/mcp`),
                              call path in gateway/browser/routing.ts; shared parts in
