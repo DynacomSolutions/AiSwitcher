@@ -1,4 +1,3 @@
-import type { Body } from "../app.ts";
 import type { ApiStyle, GatewayProvider } from "../types.ts";
 
 export type UsageStyle = "anthropic" | "openai-responses" | "openai-chat" | "gemini";
@@ -38,10 +37,10 @@ export interface ProviderAdapter {
    */
   modelFromPath?(rest: string): string | undefined;
   /**
-   * The model a request names in its body, read the provider's own way. Absent: the gateway reads the top-level `model` as it is
-   * (Gemini: the envelope's `model`, `models/<id>` or `<id>`, as the bare id).
+   * The model a request names in its body (its bytes, or the first bytes of a streamed body), read the provider's own way. Absent: the
+   * gateway reads the top-level `model` as it is (Gemini: the envelope's `model`, `models/<id>` or `<id>`, as the bare id).
    */
-  modelFromBody?(body: Body): string | undefined;
+  modelFromBody?(bytes: Uint8Array | undefined): string | undefined;
   /**
    * Adapts a client call before it goes out (Gemini: the URL of the host the client named, and the serving member's project in the
    * body). Undefined: the path is not one the provider serves. Only called for a buffered body.

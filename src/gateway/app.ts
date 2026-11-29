@@ -839,7 +839,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
-  model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ?? requestModel)(body);
+  model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
   // A provider that adapts the request (Gemini: the member's project in the body) needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);

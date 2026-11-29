@@ -71,7 +71,7 @@ export const geminiAdapter: ProviderAdapter = {
   refreshable: true,
   usageStyle: () => "gemini",
   /** The model of the envelope (`model`, `models/<id>` or `<id>`), as the bare id the list, the allowlist and the ledger use. */
-  modelFromBody: (body) => (body.kind === "buffered" ? envelopeModel(body.bytes) : undefined),
+  modelFromBody: (bytes) => (bytes ? envelopeModel(bytes) : undefined),
   /** The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving member's project. */
   prepare: ({ cred, method, rest, search, body }) => {
     const call = parseCodeAssistPath(rest);
