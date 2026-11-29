@@ -1,5 +1,5 @@
 import { loadGatewaySessions, type GatewaySessionsView } from "../gateway/usage-view.ts";
-import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
+import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, SOURCE_CACHE_MS } from "./gateway-agents.ts";
 import type { GatewaySessionRowDto, GatewaySessionsDto } from "./types.ts";
 
 /**
@@ -79,14 +79,26 @@ export interface GatewaySessionsSourceDeps {
   now?: () => Date;
 }
 
-/** The loader behind `GET /api/sessions/gateway`. Never throws. */
+/**
+ * The loader behind `GET /api/sessions/gateway`. Never throws. One ledger read per `days` value serves every caller inside
+ * `SOURCE_CACHE_MS`, and callers that arrive while a read runs share it. The `provider`, `identity` and `active` filters apply
+ * after the cached read, so a filter change never reads the ledger again. `days` is clamped to 1..30, so the map stays small.
+ */
 export function createGatewaySessionsSource(deps: GatewaySessionsSourceDeps = {}): (query: GatewaySessionsQuery) => Promise<GatewaySessionsDto> {
   const now = deps.now ?? (() => new Date());
   const read = deps.sessions ?? ((since: Date) => loadGatewaySessions(since));
+  const cache = new Map<number, { at: number; value: Promise<GatewaySessionsView> }>();
   return async (query) => {
     const at = now();
+    const t = at.getTime();
     const days = clampSessionDays(query.days);
-    const view = await read(new Date(at.getTime() - days * 86_400_000)).catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" }));
-    return summariseGatewaySessions(view, at, query);
+    for (const [key, entry] of cache) if (t - entry.at > SOURCE_CACHE_MS) cache.delete(key);
+    let entry = cache.get(days);
+    if (!entry) {
+      const value = read(new Date(t - days * 86_400_000)).catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" }));
+      entry = { at: t, value };
+      cache.set(days, entry);
+    }
+    return summariseGatewaySessions(await entry.value, at, query);
   };
 }

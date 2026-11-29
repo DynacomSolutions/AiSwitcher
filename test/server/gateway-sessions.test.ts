@@ -75,6 +75,33 @@ describe("Sessions list from the gateway ledger", () => {
   });
 });
 
+describe("the ledger read cache", () => {
+  test("two calls inside 10 s with different filters and the same days make one read", async () => {
+    let reads = 0;
+    let clock = NOW;
+    const source = createGatewaySessionsSource({ now: () => clock, sessions: async () => { reads += 1; return view(LEDGER); } });
+    const all = await source({ days: 7 });
+    clock = new Date(NOW.getTime() + 5_000);
+    const filtered = await source({ days: 7, identity: "bob" });
+    expect(reads).toBe(1);
+    expect(filtered.sessions.map((s) => s.sessionId)).toEqual([ID_C]);
+    expect(all.sessions.length).toBeGreaterThan(filtered.sessions.length);
+    // Another day range is another read; an expired entry is read again.
+    await source({ days: 3 });
+    expect(reads).toBe(2);
+    clock = new Date(NOW.getTime() + 11_000);
+    await source({ days: 7 });
+    expect(reads).toBe(3);
+  });
+
+  test("callers that arrive during a read share it", async () => {
+    let reads = 0;
+    const source = createGatewaySessionsSource({ now: () => NOW, sessions: async () => { reads += 1; await Promise.resolve(); return view(LEDGER); } });
+    await Promise.all([source({}), source({ active: true }), source({ provider: "claude" })]);
+    expect(reads).toBe(1);
+  });
+});
+
 describe("the transcript cell", () => {
   test("says where the transcript is and that it is not served yet; the node comes from the ledger", () => {
     const named = summariseGatewaySessions(view([session(ID_A, "claude", "agents-claude", "alice", 2, { node: "node-synthetic-1" })]), NOW, {});

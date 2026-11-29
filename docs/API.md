@@ -134,7 +134,7 @@ id is not in the ledger and is not counted.
 
 **`processes` and `scannedAt` stay as before** and describe the console node only. The
 console pod shares the process table of its node (`hostPID`), so the rows are the agent
-processes of that one node, and never the gateway, the console or a session sidecar. They
+processes of that one node, and never the gateway (`ais gateway serve` or `local`), the console (`ais web`) or a session sidecar. They
 are never part of `gateway.total`. A client that read `processes.length` as the number
 of running agents must read `gateway.total` instead.
 

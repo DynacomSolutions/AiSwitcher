@@ -62,13 +62,56 @@ pub struct ToolInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Processes {
+    /// Agent processes of the console node only. They are never the count of running agents.
     #[serde(default)]
+    #[allow(dead_code)]
     pub processes: Vec<ProcessRow>,
     #[serde(default, rename = "scannedAt", alias = "scanned_at")]
     pub scanned_at: Option<String>,
+    /// The running agents of every node, from the gateway session ledger.
+    #[serde(default)]
+    pub gateway: Option<GatewayAgents>,
+}
+
+/// The `gateway` object of `/api/processes`. `total` is null exactly when `error` is set.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GatewayAgents {
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub groups: Vec<GatewayAgentGroup>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct GatewayAgentGroup {
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub identities: Vec<GatewayAgentIdentity>,
+    #[serde(default, rename = "lastSeen", alias = "last_seen")]
+    pub last_seen: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GatewayAgentIdentity {
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub sessions: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
 pub struct ProcessRow {
     #[serde(default)]
     pub pid: Option<i64>,
@@ -437,4 +480,27 @@ pub struct LocalModelEntry {
     pub path: String,
     #[serde(default, rename = "sizeBytes")]
     pub size_bytes: u64,
+}
+
+#[cfg(test)]
+mod gateway_agents_tests {
+    use super::*;
+
+    #[test]
+    fn gateway_count_and_error_deserialise() {
+        let ok: Processes = serde_json::from_str(
+            r#"{"processes":[],"scannedAt":"2026-11-30T00:00:00.000Z","gateway":{"total":2,"rule":"gateway sessions active in the last 10 min","truncated":false,"error":null,"groups":[{"app":"a","provider":"claude","sessions":2,"identities":[{"identity":"x","sessions":2}],"lastSeen":"2026-11-30T00:00:00.000Z"}]}}"#,
+        )
+        .unwrap();
+        let gateway = ok.gateway.unwrap();
+        assert_eq!(gateway.total, Some(2));
+        assert_eq!(gateway.groups[0].identities[0].sessions, 2);
+        let failed: Processes =
+            serde_json::from_str(r#"{"gateway":{"total":null,"error":"admin unreachable"}}"#).unwrap();
+        let gateway = failed.gateway.unwrap();
+        assert_eq!(gateway.total, None);
+        assert_eq!(gateway.error.as_deref(), Some("admin unreachable"));
+        let old: Processes = serde_json::from_str(r#"{"processes":[]}"#).unwrap();
+        assert!(old.gateway.is_none());
+    }
 }

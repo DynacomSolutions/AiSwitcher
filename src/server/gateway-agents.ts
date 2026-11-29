@@ -21,7 +21,7 @@ export const AGENT_ACTIVE_WINDOW_MS = 10 * 60_000;
 export const AGENT_ACTIVE_RULE = `gateway sessions active in the last ${AGENT_ACTIVE_WINDOW_MS / 60_000} min`;
 
 /** The ledger read is shared by every caller inside this time (the console and the widget). */
-const SOURCE_CACHE_MS = 10_000;
+export const SOURCE_CACHE_MS = 10_000;
 
 /** A short reason for a view that cannot give a count. Never carries a token or an address. */
 function failureReason(view: GatewaySessionsView): string | undefined {
