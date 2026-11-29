@@ -363,10 +363,14 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   process environment, never in argv or logs. This matters because the CLI reads the home `.env` only for a trusted workspace, and a
   worktree is not trusted (folder trust stays on; AIS never sets `GEMINI_CLI_TRUST_WORKSPACE` and writes no `trustedFolders.json`). The CLI
   reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env` only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google
-  login). The sync writes `.env` (base URL and app token, mode 0600, also in a pod) and `settings.json`
+  login). On a host the sync writes `.env` (base URL and app token, mode 0600; the model sync reads it). In a pod it writes no `.env`
+  and removes a stale one, so no plaintext token stays on the pod disk (the CLI never reads it there, and the model sync finds no folder
+  to read, so a pod keeps the default model that the first sync set). It writes `settings.json`
   (`security.auth.selectedType` and `enforcedType` = `"gateway"`, `model.name`). Auth type `gateway` of the CLI 0.67.0 uses
   `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`. The ACP `authenticate` handler
-  ignores `enforcedType`, so the audit checks `selectedType` itself. The CLI has no model list
+  ignores `enforcedType`, so the audit checks `selectedType` itself. Known CLI 0.67.0 behaviour: at start it logs
+  "Invalid auth method selected." for auth type `gateway`. ACP mode still works. `gemini -p` with these settings fails, so never use
+  `gemini -p` as a probe; probe through the ACP session or the gateway model list. The CLI has no model list
   setting, so only the default model is written: the model sync (`syncT3GatewayModels`, `GET <app>/v1beta/models`, key in
   `x-goog-api-key`) keeps the current default while the gateway serves it, else it takes the first served model.
   The Gemini CLI is `@google/gemini-cli` in `UPGRADE_SPECS` (managed npm prefix, binary `gemini`, no install script, no native updater).

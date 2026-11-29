@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, stat } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
@@ -85,6 +85,13 @@ async function putFile(path: string, content: string, mode: number, check: boole
     await writeFileAtomic(path, content);
     await chmod(path, mode);
   }
+  return true;
+}
+
+/** Deletes a file that should not exist. Returns true when it existed (and, outside check mode, was removed). */
+async function removeFile(path: string, check: boolean): Promise<boolean> {
+  if ((await fileText(path)) === undefined) return false;
+  if (!check) await rm(path, { force: true });
   return true;
 }
 
@@ -281,17 +288,19 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     const have = await fileText(cfgPath);
     changed = (await putFile(cfgPath, have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token), 0o600, c.check)) || changed;
   }
-  if (p.kind === "acp-gemini") changed = (await applyGeminiFolder(c, folder, url, token)) || changed;
+  if (p.kind === "acp-gemini") changed = (await applyGeminiFolder(c, folder, url, token, host)) || changed;
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
 }
 
 /**
- * The folder of a Gemini instance (GEMINI_CLI_HOME). `.gemini/.env` holds the gateway base (no `/v1beta`) and the app token, so a
- * pod, which gets no token in the instance environment, still has it. `.gemini/settings.json` selects API-key auth and sets the default
- * model from the gateway list; the CLI has no model list setting. No OAuth file is ever written, and `oauth_creds.json` is never read from this home.
+ * The folder of a Gemini instance (GEMINI_CLI_HOME). On a host `.gemini/.env` holds the gateway base (no `/v1beta`) and the app token
+ * (the model sync reads it). In a pod the CLI never reads it (the workspace is not trusted and the agent pod gets the key in its
+ * process environment), so it is not written there and a stale one is removed: no plaintext token stays on the pod disk.
+ * `.gemini/settings.json` selects the "gateway" auth type and sets the default model from the gateway list; the CLI has no model
+ * list setting. No OAuth file is ever written, and `oauth_creds.json` is never read from this home.
  */
-async function applyGeminiFolder(c: Ctx, folder: string, url: string, token: string): Promise<boolean> {
-  let changed = await putFile(geminiEnvPath(folder), geminiEnvText(url, token), 0o600, c.check);
+async function applyGeminiFolder(c: Ctx, folder: string, url: string, token: string, host: boolean): Promise<boolean> {
+  let changed = host ? await putFile(geminiEnvPath(folder), geminiEnvText(url, token), 0o600, c.check) : await removeFile(geminiEnvPath(folder), c.check);
   const path = geminiSettingsPath(folder);
   const have = await fileText(path);
   let current: string | undefined;

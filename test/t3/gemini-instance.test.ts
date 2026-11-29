@@ -72,6 +72,24 @@ describe("gemini sync", () => {
     expect(await readFile(join(folder, ".gemini", ".env"), "utf8")).toBe(`GOOGLE_GEMINI_BASE_URL=${ROOT}/agents-gemini\nGEMINI_API_KEY=${APP_KEY}\nGOOGLE_GENAI_USE_VERTEXAI=false\n`);
     await expect(readFile(join(folder, ".gemini", "oauth_creds.json"), "utf8")).rejects.toThrow();
   });
+  test("a pod writes no .gemini/.env and removes a stale one, a host keeps it", async () => {
+    const folder = join(home, ".t3", "gateway", "t3-gemini-org-acp");
+    const envFile = join(folder, ".gemini", ".env");
+    await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" });
+    await expect(readFile(envFile, "utf8")).rejects.toThrow();
+    // A stale file of an earlier sync (plaintext token) goes away on the next pod sync.
+    await mkdir(join(folder, ".gemini"), { recursive: true });
+    await writeFile(envFile, `GEMINI_API_KEY=${APP_KEY}\n`, { mode: 0o600 });
+    const check = await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic", check: true });
+    expect(check[0]!.status).toBe("updated");
+    expect(await readFile(envFile, "utf8")).toContain(APP_KEY);
+    const items = await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" });
+    expect(items[0]!.status).toBe("updated");
+    await expect(readFile(envFile, "utf8")).rejects.toThrow();
+    expect((await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" }))[0]!.status).toBe("current");
+    await run([PIN]);
+    expect(await readFile(envFile, "utf8")).toContain(`GEMINI_API_KEY=${APP_KEY}`);
+  });
   test("a pod gets no key in the instance environment and uses the pod binary", async () => {
     await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic" });
     const entry = (await settings()).providerInstances["t3-gemini-org-acp"];

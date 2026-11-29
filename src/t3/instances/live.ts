@@ -33,6 +33,15 @@ export type LiveSyncOptions = Omit<SyncT3InstancesOptions, "apps" | "gatewayRoot
 /** The scoped credential of the t3-instances scope (`ais gateway instances-token`). It lists apps and hands out app tokens, nothing else. */
 export const INSTANCES_TOKEN_KEY = "AIS_GATEWAY_INSTANCES_TOKEN";
 
+/**
+ * One secrets file for the whole run: the admin settings, the sync of app tokens and the audit all read the same one.
+ * `opts.secretsPath` (an explicit choice of this call) wins over `deps.secretsPath`; with neither, the default file is used.
+ */
+function withSecrets(deps: GatewayCliDeps, opts: { secretsPath?: string }): GatewayCliDeps & { secretsPath?: string } {
+  const secretsPath = opts.secretsPath ?? deps.secretsPath;
+  return secretsPath === undefined ? deps : { ...deps, secretsPath };
+}
+
 async function setting(deps: GatewayCliDeps, key: string): Promise<string | undefined> {
   return (process.env[key]?.trim() || (await readSecretsKey(key, deps.secretsPath))?.trim()) || undefined;
 }
@@ -43,7 +52,8 @@ async function setting(deps: GatewayCliDeps, key: string): Promise<string | unde
  * app token is read from the gateway now (POST /apps/<app>/instance-token); with `tokenDir` the tokens are also written there, one
  * file per app (mode 0600). Without it the admin token reads the list and the app tokens come from the token folder or ~/.secrets.
  */
-export async function syncT3InstancesLive(deps: GatewayCliDeps, opts: LiveSyncOptions = {}): Promise<SyncItem[]> {
+export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyncOptions = {}): Promise<SyncItem[]> {
+  const deps = withSecrets(cliDeps, opts);
   // The scoped credential is for a pod, which has no admin token. A host that has the admin token uses it (and its own app tokens).
   const scoped = (await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN")) ? undefined : await setting(deps, INSTANCES_TOKEN_KEY);
   const url = scoped ? await setting(deps, "AIS_GATEWAY_ADMIN_URL") : undefined;
@@ -52,6 +62,7 @@ export async function syncT3InstancesLive(deps: GatewayCliDeps, opts: LiveSyncOp
   if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
   const apps = await fetchGatewayApps(admin);
   const { onAudit, ...syncOpts } = opts;
+  const secretsPath = deps.secretsPath;
   const out: Omit<LiveSyncOptions, "onAudit"> & { apps: GatewayApp[] } = { ...syncOpts, apps };
   let extra: SyncItem[] = [];
   if (scoped && url) {
@@ -86,18 +97,20 @@ export async function syncT3InstancesLive(deps: GatewayCliDeps, opts: LiveSyncOp
     }
     extra = failed;
   }
-  const items = await syncT3Instances({ ...out, gatewayRoot: root, ...(deps.secretsPath ? { secretsPath: deps.secretsPath } : {}) });
-  if (onAudit) onAudit(await auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}) }));
+  const items = await syncT3Instances({ ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  if (onAudit) onAudit(await auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) }));
   return [...items, ...extra];
 }
 
 /** `ais gateway t3-instances --audit`: reads the app list now and audits the instances it plans. Writes nothing. */
-export async function auditT3InstancesLive(deps: GatewayCliDeps, opts: Omit<LiveSyncOptions, "onAudit"> = {}): Promise<AuditRow[]> {
+export async function auditT3InstancesLive(cliDeps: GatewayCliDeps, opts: Omit<LiveSyncOptions, "onAudit"> = {}): Promise<AuditRow[]> {
+  const deps = withSecrets(cliDeps, opts);
   const scoped = (await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN")) ? undefined : await setting(deps, INSTANCES_TOKEN_KEY);
   const url = scoped ? await setting(deps, "AIS_GATEWAY_ADMIN_URL") : undefined;
   const admin = scoped && url ? new Admin(url.replace(/\/+$/, ""), scoped, deps.fetch) : (await connect(deps)).admin;
   const root = opts.gatewayRoot ?? (await setting(deps, "AIS_GATEWAY_PROXY_URL"));
   if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
   const apps = await fetchGatewayApps(admin);
-  return auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}) });
+  const secretsPath = deps.secretsPath;
+  return auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) });
 }
