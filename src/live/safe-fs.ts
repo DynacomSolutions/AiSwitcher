@@ -96,7 +96,7 @@ export async function statHomeMtime(root: FileHandle, path: string): Promise<num
 
 /** Newest timestamp among the bounded, portable profile paths persisted in home. */
 export async function newestPersistedMtime(root: FileHandle): Promise<number> {
-  const roots = new Set([".ais", ".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai", ".ali", ".ssh"]);
+  const roots = new Set([".ais", ".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai", ".ssh"]);
   const walk = async (directory: FileHandle, prefix: string, depth: number, count: { value: number }): Promise<number> => {
     // An incomplete freshness scan must never make an inbox look safe to apply.
     if (depth > 20 || count.value >= 50_000) return Number.POSITIVE_INFINITY;

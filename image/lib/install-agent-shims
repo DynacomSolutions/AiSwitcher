@@ -8,7 +8,7 @@ fi
 
 source_dir=/usr/lib/ais-live/shims
 target_dir=/home/agent/.local/bin
-readonly -a shims=(claude codex grok kimi zai ali pi opencode)
+readonly -a shims=(claude codex grok kimi zai pi opencode)
 
 for shim in "${shims[@]}"; do
   source_file="$source_dir/$shim"

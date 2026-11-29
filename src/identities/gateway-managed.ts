@@ -8,7 +8,7 @@ import { folderHoldsGatewayEntry } from "./gateway-routed.ts";
 import { adapterFor } from "../gateway/providers/index.ts";
 import { isRetired } from "./retired.ts";
 import { loadIdentitiesFile } from "./store.ts";
-import { ALI_CONFIG, CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG } from "./tool-configs.ts";
+import { CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG } from "./tool-configs.ts";
 import type { Identity } from "./types.ts";
 
 let ownerProcess = false;
@@ -33,21 +33,6 @@ export type GatewayRefreshTool = (typeof GATEWAY_REFRESH_TOOLS)[number];
 /** Read at call time, never copied at import: a module that first loads while a config path is overridden would keep the override for good. */
 export const registryOf = (tool: GatewayRefreshTool): string =>
   ({ claude: CLAUDE_CONFIG, codex: CODEX_CONFIG, grok: GROK_CONFIG, kimi: KIMI_CONFIG })[tool].identitiesJsonPath;
-
-/**
- * Tools whose login is a browser session the gateway renews itself (not an OAuth grant, so they are not in
- * GATEWAY_REFRESH_TOOLS, which drives the OAuth keep-alive). The heartbeat names them as "ali/<identity>".
- */
-export const GATEWAY_SESSION_TOOLS = ["ali"] as const;
-
-/** Live (not retired) ali logins in the registry. An unreadable registry is no logins. */
-export async function listAliAccounts(registryPath: string = ALI_CONFIG.identitiesJsonPath): Promise<Identity[]> {
-  try {
-    return (await loadIdentitiesFile(registryPath)).identities.filter((i) => !isRetired(i));
-  } catch {
-    return [];
-  }
-}
 
 /** True for a tool whose logins the gateway owns: one the gateway serves and can refresh. Anything else is never claimed. */
 export function isGatewayServedTool(tool: string): tool is GatewayRefreshTool {
@@ -140,11 +125,6 @@ export async function isGatewayManagedHere(tool: string, identityName: string, r
   if (!isGatewayOwnerProcess() && hasMemberCopy(tool, identityName)) return true;
   if (!isGatewayOwnerProcess() && (await routedElsewhere(tool, identityName, registryPath))) return true;
   if (!isGatewayOwnerProcess() && isGatewayServedTool(tool) && (await isStickyOwned(tool, identityName))) return true;
-  if ((GATEWAY_SESSION_TOOLS as readonly string[]).includes(tool)) {
-    // A session tool is the gateway's only while a fresh heartbeat names it, so a stopped gateway hands it back at once.
-    if (isGatewayOwnerProcess() || !(await heartbeatHolds(tool, identityName))) return false;
-    return (await listAliAccounts(registryPath)).some((i) => i.name === identityName);
-  }
   if (!isGatewayServedTool(tool) || isGatewayOwnerProcess()) return false;
   if (tool !== "claude" && !(await heartbeatHolds(tool, identityName))) return false; // no live gateway has said it holds this login (and none ever did, see above): refresh as before
   const managed = (await listGatewayManagedAccounts(registryPath, tool)).some((i) => i.name === identityName);

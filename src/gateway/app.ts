@@ -2209,7 +2209,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
     else if (limit.kind === "quota") geminiReason = "provider_quota";
     else if (limit.kind === "rate") geminiReason = "provider_rate_limit";
-    // Google asks the owner to verify the account (403 VALIDATION_REQUIRED). Only reported: the answer passes through as it is, the
+    // Google refused with 403 VALIDATION_REQUIRED. Only reported: the answer passes through as it is, the
     // member is not held or blocked, and no call is repeated.
     else if (up.status === 403 && p.whole && geminiValidationRequired(p.bytes)) geminiReason = "upstream_validation_required";
   }

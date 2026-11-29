@@ -23,7 +23,6 @@ const MANAGED_BINARIES = [
   "grok",
   "kimi",
   "zai",
-  "ali",
   "pi",
   "opencode",
   ...(process.platform === "darwin" ? ["open"] : []),

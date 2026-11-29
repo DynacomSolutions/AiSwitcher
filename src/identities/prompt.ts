@@ -9,7 +9,6 @@ import { saveIdentitiesFile } from "./store.ts";
 import { PromptCancelledError, PromptTimeoutError, InvalidIdentitiesFileError, UnknownPoolError } from "./errors.ts";
 import { writeZaiAuthFile } from "./zai-auth.ts";
 import { ensureClaudeTranscriptRetention } from "./claude-settings.ts";
-import { writeAliAuthFile } from "./ali-auth.ts";
 import { activeIdentities } from "./retired.ts";
 import { readLastIdentity, writeLastIdentity } from "./last-identity.ts";
 import { adapterFor } from "./pool/registry.ts";
@@ -262,17 +261,13 @@ async function createIdentityFlow(
     .map((a) => a.trim())
     .filter(Boolean);
 
-  // Neither zai nor ali has a real login flow of its own to fall back on the
-  // way the other four tools do; see cli/identities/create.ts's identical
-  // prompt and identities/zai-auth.ts / identities/ali-auth.ts for what this
-  // closes (no interactive `crush login` ever needed once this is written).
+  // zai has no real login flow of its own to fall back on the way the other
+  // tools do; see cli/identities/create.ts's identical prompt and
+  // identities/zai-auth.ts for what this closes (no interactive `crush login` ever needed once this is written).
   let apiKey: string | undefined;
-  if (cfg.toolName === "zai" || cfg.toolName === "ali") {
+  if (cfg.toolName === "zai") {
     const apiKeyRaw = await clack.text({
-      message:
-        cfg.toolName === "zai"
-          ? "Z.ai API key (optional, leave blank to configure Crush manually later)"
-          : "Alibaba Cloud Model Studio API key (optional, leave blank to configure Crush manually later)",
+      message: "Z.ai API key (optional, leave blank to configure Crush manually later)",
       signal,
     });
     assertNotCancelled(apiKeyRaw, cfg, timedOut, timeoutMs);
@@ -281,10 +276,7 @@ async function createIdentityFlow(
 
   const configDir = join(cfg.identitiesRootDir, name as string);
   await mkdir(expandPath(configDir), { recursive: true });
-  if (apiKey) {
-    if (cfg.toolName === "zai") await writeZaiAuthFile(configDir, apiKey);
-    else if (cfg.toolName === "ali") await writeAliAuthFile(configDir, apiKey);
-  }
+  if (apiKey) await writeZaiAuthFile(configDir, apiKey);
   if (cfg.toolName === "claude") await ensureClaudeTranscriptRetention(configDir);
 
   const identity: Identity = {

@@ -82,7 +82,10 @@ function GatewayAgentsCard({ query }: { query: ReturnType<typeof useProcessesQue
               <TableRow key={`${g.app}/${g.provider}`}>
                 <TableCell className="font-mono text-xs">{g.app || "-"}</TableCell>
                 <TableCell>{g.provider || "-"}</TableCell>
-                <TableCell className="text-xs">{g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ")}</TableCell>
+                <TableCell className="text-xs">
+                  {g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ")}
+                  {g.noSessionId > 0 ? <span className="text-muted-foreground"> ({g.noSessionId} with no session id)</span> : null}
+                </TableCell>
                 <TableCell className="text-right tabular-nums">{g.sessions}</TableCell>
                 <TableCell className="text-xs">
                   <RelativeTime iso={g.lastSeen} />

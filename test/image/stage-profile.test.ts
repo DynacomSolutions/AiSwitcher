@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const script = "image/build/stage-profile.sh";
-const tools = ["ais", "claude", "codex", "grok", "kimi", "zai", "ali", "pi", "opencode"];
+const tools = ["ais", "claude", "codex", "grok", "kimi", "zai", "pi", "opencode"];
 
 function fixture(herdr = "SYNTHETIC_FIXTURE_herdr") {
   const root = mkdtempSync(join(tmpdir(), "stage-profile-"));

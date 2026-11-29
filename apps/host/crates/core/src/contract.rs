@@ -191,9 +191,6 @@ pub fn classify_path(path: &str) -> Option<PathClass> {
     if root == ".zai" && leaf == "crush.json" && (identity_root || parts.len() <= 2) {
         return Some(PathClass::Auth);
     }
-    if root == ".ali" && leaf == "console-cookie.txt" && (identity_root || parts.len() <= 2) {
-        return Some(PathClass::Auth);
-    }
     if identity_root && leaf == "identities.json" {
         return Some(PathClass::ConfigIdentity);
     }

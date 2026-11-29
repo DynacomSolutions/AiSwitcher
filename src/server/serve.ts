@@ -141,7 +141,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   ensureUsableCwd();
   const port = options.port ?? (Number.parseInt(process.env.AIS_WEB_PORT ?? "", 10) || DEFAULT_CONSOLE_PORT);
   const host = options.host ?? process.env.AIS_WEB_HOST ?? "127.0.0.1";
-  // Daemon-side credential renewal (Alibaba console cookies today). Managed
+  // Daemon-side credential renewal (OAuth grants). Managed
   // runs only — tests create the bare app. AIS_AUTH_REFRESH_INTERVAL_MS=0
   // opts out entirely.
   const scheduler = new AuthRefreshScheduler(parseRefreshIntervalMs(process.env.AIS_AUTH_REFRESH_INTERVAL_MS));

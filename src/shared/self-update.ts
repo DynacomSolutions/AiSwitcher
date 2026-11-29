@@ -6,7 +6,7 @@ import { dirname } from "node:path";
  * real binary directly instead of resolving an identity first. Without this,
  * a non-interactive caller (T3 Code's provider update, cron) outside any
  * identity-bound directory was refused with "no --identity given".
- * zai/ali (crush) and pi have no self-update subcommand.
+ * zai (crush) and pi have no self-update subcommand.
  */
 const SELF_UPDATE_COMMANDS: Readonly<Record<string, readonly string[]>> = {
   claude: ["update", "upgrade"],

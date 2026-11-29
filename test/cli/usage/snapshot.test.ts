@@ -968,20 +968,20 @@ describe("shared usage snapshot", () => {
       totalCacheWrite: 0, totalMessages: 1, totalCost: 0.1,
     }) as NonNullable<UsageResult["report"]>;
     const rows: UsageResult[] = [
-      { provider: "anthropic", identity, sourceTool: "ali", report: reportFor(sourceEntry()) },
+      { provider: "anthropic", identity, sourceTool: "opencode", report: reportFor(sourceEntry()) },
       { provider: "anthropic", identity, sourceTool: "zai", report: reportFor(sourceEntry()) },
       { provider: "anthropic", identity, sourceTool: "claude", report: reportFor(sourceEntry()) },
       { provider: "anthropic", identity, sourceTool: "pi", nativeCoverageTool: "claude", report: reportFor(sourceEntry("pi")) },
     ];
     await refreshUsageSnapshot({
       ...deps(path, { now: Date.UTC(2026, 0, 1), results: rows }),
-      collectTargets: async () => [{ toolName: "ali", identity }],
+      collectTargets: async () => [{ toolName: "opencode", identity }],
       collectTargetResults: async (_targets, done) => { done(0, rows); return []; },
     });
 
     const persisted = JSON.parse(await readFile(path, "utf8")) as { aggregateResults: Array<{ report: { entries: Array<{ client?: string }> } }> };
     const clients = persisted.aggregateResults.flatMap((row) => row.report.entries.map((entry) => entry.client));
-    expect(clients).toEqual(["ali", "zai", "claude"]);
+    expect(clients).toEqual(["opencode", "zai", "claude"]);
   });
 
   test("a newer dirty marker survives acknowledgement of an older scan", async () => {

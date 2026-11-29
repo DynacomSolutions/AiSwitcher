@@ -2,19 +2,16 @@
 
 _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 36-48 50-450). Read before touching this area._
 
-Thin wrapper executables (`claude`, `codex`, `grok`, `kimi`, `zai`, `ali`, `pi`, `opencode`) that
+Thin wrapper executables (`claude`, `codex`, `grok`, `kimi`, `zai`, `pi`, `opencode`) that
 shadow the real Claude Code / Codex / Grok / Kimi Code / Pi CLIs on `PATH` (`zai`
-and `ali` are the two exceptions, see below) and let you switch between
+is the exception, see below) and let you switch between
 multiple isolated "identities" (each with its own config/auth directory) via
 an explicit `--identity=<name>` flag, an inherited env var, automatic
 directory-based detection, or an interactive picker as a last resort.
-`zai` and `ali` are not real CLIs' shims: both are fake proxy identity names
+`zai` is not a real CLI's shim: it is a fake proxy identity name
 this project invents for the real `crush` CLI (github.com/charmbracelet/crush,
-a multi-provider terminal coding agent by Charm), `zai` configured to talk
-to the ZAI/Z.ai provider, `ali` configured to talk to Alibaba Cloud Model
-Studio's Token plan (see the "zai case study", now on its third design, and
-the "ali case study" below for why each needed its own design rather than
-following the recipe as-is.
+a multi-provider terminal coding agent by Charm), configured to talk
+to the ZAI/Z.ai provider (see the "zai case study", now on its third design).
 
 ## Module boundaries
 
@@ -32,37 +29,32 @@ src/
     gemini-eligibility.ts   which names may hold a gemini login (live in a registry; retired or pool excluded)
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
     tool-configs.ts          CLAUDE_CONFIG/CODEX_CONFIG/GROK_CONFIG/KIMI_CONFIG/ZAI_CONFIG/
-                             ALI_CONFIG/PI_CONFIG, the one source of truth for each tool's
+                             PI_CONFIG, the one source of truth for each tool's
                              identitiesJsonPath, shared by claude.ts/codex.ts/grok.ts/kimi.ts/
-                             zai.ts/ali.ts/open.ts/cli/*. PI_CONFIG additionally carries
+                             zai.ts/open.ts/cli/*. PI_CONFIG additionally carries
                              singleInstanceDir (~/.pi/agent): pi launches ONE shared instance
                              exposing every identity in-app (see "pi single instance" below).
-                             ZAI_CONFIG/ALI_CONFIG both carry
-                             realBinaryName ("crush", since neither "zai" nor "ali" is a real
+                             ZAI_CONFIG carries
+                             realBinaryName ("crush", since "zai" is not a real
                              binary) and extraEnvVarNames (crush splits config from
-                             session/model-cache data (see "zai case study" below); ali's
-                             own envVarName is bespoke too, to disambiguate from zai; see
-                             "ali case study")
+                             session/model-cache data (see "zai case study" below))
     retired.ts              isRetired/activeIdentities/retire+unretire field helpers and
                              lastRetirementEventMs() (sync ordering); RetiredIdentityError
                              lives in errors.ts
     credential-paths.ts     credentialPathsForTool(): the on-disk credential files per tool
                              (server/auth.ts re-exports it)
     retire-credentials.ts    purgeRetiredIdentityCredentials(): deletes a retired identity's
-                             credentials (files, crush.json api key, ali cookie/auth-browser/
-                             timer, same-named pi auth.json entry); never touches logs/DBs
+                             credentials (files, crush.json api key,
+                             same-named pi auth.json entry); never touches logs/DBs
     zai-auth.ts             writeZaiAuthFile(): read-modify-write into a zai identity's own
                              <configDir>/crush.json with its "zai" provider entry — the
                              non-interactive auth this design's whole existence depends on
-    ali-auth.ts              writeAliAuthFile(): the same read-modify-write trick for ali's
-                             "alibaba" provider entry, see "ali case study" below
     aws-profile.ts           identity -> AWS CLI profile resolution for AWS Bedrock
                              reporting (registry env > ~/.ais/config/aws-profiles.json;
                              region/account-id enriched from ~/.aws/config) +
                              isBedrockIdentity(); profile NAMES only, never credentials
-    pi-auth.ts               one-shot, secret-silent import of the six provider-specific
-                             AIS identities plus OpenCode Go into one Pi auth.json; also translates ali's
-                             Crush model catalogue into Pi's models.json; plus the ADD-ONLY sync
+    pi-auth.ts               one-shot, secret-silent import of the five provider-specific
+                             AIS identities plus OpenCode Go into one Pi auth.json; plus the ADD-ONLY sync
                              primitives (readPiCredentialSources/planPiCredentialSync/syncPiCredentials)
     pi-extension-install.ts  self-heal installer that keeps the current AIS Pi
                              extension (embedded at build time via Bun's
@@ -176,7 +168,7 @@ src/
                           from that daemon every 10 minutes
    server/              the local console API behind `ais web` — thin HTTP wrappers around
                            the EXISTING engines (store/actions, limits fetchers, usage
-                           aggregation, resume readers, zai/ali auth writers), no new
+                           aggregation, resume readers, zai auth writer), no new
                            identity logic; contract documented in docs/API.md
     app.ts                 Hono app assembly: every /api route, static serving of
                             apps/web/dist (hand-rolled, cwd-independent), uniform HttpError
@@ -225,12 +217,12 @@ src/
     agent-session.ts       session id of a running agent (tool session file, open files)
     registries.ts          registry listing + all mutations via cli/identities/actions.ts's
                             pure functions + store.ts atomic save; optional apiKey at create
-                            time forwarded to writeZaiAuthFile/writeAliAuthFile;
+                            time forwarded to writeZaiAuthFile;
                             GATEWAY_ONLY_READERS adds a read-only row per gateway provider with
                             no tool config (gemini), typed so a new one must add a reader
     auth.ts                per-identity auth health probes (file presence + shape +
-                            expiry reads, never secret values) and fix actions: zai/ali
-                            key writes, ali console-cookie paste, kimi token refresh
+                            expiry reads, never secret values) and fix actions: zai
+                            key writes, kimi token refresh
                             (reuses fetchKimiLimits's refresh-on-expiry path), login
                             starts (managed flows with terminal handoff fallback) and
                             the legacy spawn-into-terminal path; also owns
@@ -241,7 +233,7 @@ src/
                             (pty vs pipes) and paste capability; the terminal fallback
                             derives its args from the same table so the two never drift
     auth-refresh.ts        the daemon credential-renewal scheduler: REFRESHERS registry
-                            (ali cookie harvest + OAuth refreshers for codex/claude/grok/kimi,
+                            (OAuth refreshers for codex/claude/grok/kimi,
                             see identities/oauth-refresh.ts), cadence (expiry-window +
                             daily keep-alive; claude: 1h window, no keep-alive), loud failures with escalation, skip/revoked
                             state persisted under the console state dir, and
@@ -297,7 +289,7 @@ src/
     version.ts               `ais version` (reads package.json)
     help.ts                   `ais help` / bare `ais` / `--help`/`-h`
     update.ts                 `ais update`: re-downloads whichever of claude/codex/grok/kimi/
-                             zai/ali/pi/open/ais/aistui are already in ~/.local/bin, via
+                             zai/pi/open/ais/aistui are already in ~/.local/bin, via
                              shared/release-assets.ts's downloadAssetAtomic
     upgrade.ts                 `ais upgrade`: ensures every installed AIS shim has its real
                              CLI installed/upgraded IN PARALLEL (one task per spec;
@@ -384,7 +376,6 @@ src/
                                 identities (one COST budget = one month-category
                                 window; see the AWS Bedrock case study)
       claude-limits.ts codex-limits.ts grok-limits.ts kimi-limits.ts zai-limits.ts
-                                ali-limits.ts
                                 per-tool quota fetchers — kimi-limits.ts is a genuinely LIVE
                                 fetch (GET api.kimi.com/coding/v1/usages with the OAuth token
                                 from credentials/kimi-code.json, refreshing expired tokens via
@@ -393,11 +384,7 @@ src/
                                 api.z.ai/api/monitor/usage/quota/limit with the static key from
                                 that identity's own crush.json — no OAuth/refresh needed,
                                 unlike kimi) — see the 2026-07-18 zai/Crush addendum.
-                                ali-limits.ts is live too but is the odd one out: the Token
-                                plan has NO API-key quota endpoint (probed live), so it hits
-                                Alibaba's OneConsole gateway with a pasted console-session
-                                cookie from <configDir>/console-cookie.txt — see the ali
-                                case study. kimi/zai both expose a per-credential entry point
+                                kimi/zai both expose a per-credential entry point
                                 (fetchKimiUsageForCredentials / fetchZaiQuotaForKey) so the
                                 pi/opencode adapters can reuse the same live reads against the
                                 SAME accounts' credentials stored in their own auth files
@@ -528,7 +515,7 @@ scripts/
                        pushes it off-host (~/.ais/config/backup.json)
   migrate.ts            one-time, interactive, moves existing dirs into identities/<name>/
                         (claude/codex only — see "Adding another wrapped tool later")
-  build.ts               bun build --compile for claude/codex/grok/kimi/zai/ali/pi/ais (+ open, darwin only)
+  build.ts               bun build --compile for claude/codex/grok/kimi/zai/pi/ais (+ open, darwin only)
   install.ts              backup + copy compiled binaries to ~/.local/bin
 ```
 

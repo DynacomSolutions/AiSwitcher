@@ -84,7 +84,7 @@ describe("image account split", () => {
     const installer = await read("image/lib/install-agent-shims");
     expect(installer).toContain("source_dir=/usr/lib/ais-live/shims");
     expect(installer).toContain("target_dir=/home/agent/.local/bin");
-    expect(installer).toContain("readonly -a shims=(claude codex grok kimi zai ali pi opencode)");
+    expect(installer).toContain("readonly -a shims=(claude codex grok kimi zai pi opencode)");
     expect(installer).toContain('/usr/bin/install -d -m 0700 "$target_dir"');
     expect(installer).toContain('/usr/bin/ln -sfnT -- "$source_dir/$shim" "$target_dir/$shim"');
     expect(installer).not.toContain('/usr/bin/install -m 0755 "$source_dir/$shim"');

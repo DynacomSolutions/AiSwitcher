@@ -162,9 +162,9 @@ describe("provider-first usage results", () => {
   test("opencode reports group under the same upstreams as other clients (zai_coding_plan -> zai), never crash on an unlisted tool", () => {
     const results = providerReportsFromTokscale(
       { toolName: "opencode", identity: usageIdentity },
-      report([entry("zai_coding_plan", { client: "opencode", input: 100 }), entry("alibaba_token_plan", { client: "opencode", input: 20 })]),
+      report([entry("zai_coding_plan", { client: "opencode", input: 100 })]),
     );
-    expect(results.map((result) => result.provider).sort()).toEqual(["alibaba", "zai"]);
+    expect(results.map((result) => result.provider).sort()).toEqual(["zai"]);
     expect(results.find((result) => result.provider === "zai")?.report?.totalInput).toBe(100);
     expect(results.find((result) => result.provider === "zai")?.identity).toBe(usageIdentity);
   });

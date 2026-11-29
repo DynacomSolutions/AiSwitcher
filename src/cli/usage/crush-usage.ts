@@ -6,22 +6,22 @@ import type { Identity } from "../../identities/types.ts";
 import type { DateSpan, TokscaleReport } from "./tokscale.ts";
 
 /**
- * Shared reader behind both usage/zai-usage.ts and usage/ali-usage.ts,
- * extracted once both tools turned out to need the identical Crush-local
+ * Shared reader behind usage/zai-usage.ts, extracted when more than one
+ * tool needed the identical Crush-local
  * SQLite aggregation (see zai-usage.ts's own history for how this was
  * discovered: "Z.ai's API has no token/cost history" had wrongly been
  * allowed to stand in for "zai has no local logs either", when Crush itself
  * tracks real per-session token/cost data locally regardless of which
  * provider it's pointed at). `dataSubdir` is the identity's own
- * CRUSH_GLOBAL_DATA subdir (both zai's and ali's ToolConfig use "data",
+ * CRUSH_GLOBAL_DATA subdir (zai's ToolConfig uses "data",
  * see identities/tool-configs.ts), parameterized rather than hardcoded so
  * a future crush-backed tool with a different layout doesn't need its own
  * copy of this SQL.
  *
  * `providerId` filters sessions to only those whose messages belong to the
- * given provider (e.g. "zai" or "alibaba"). This is load-bearing: multiple
+ * given provider (e.g. "zai"). This is load-bearing: multiple
  * crush-backed identities can share the same project-local `.crush/crush.db`
- * (e.g. zai and ali both ran in ~/Projects/AiProfileSwitcher), and without
+ * (e.g. two identities that ran in the same project directory), and without
  * this filter each identity would count the other's sessions, inflating
  * totals. Confirmed live: no session ever mixes providers (each session's
  * messages all carry the same `provider` value), so a JOIN on messages is
@@ -66,7 +66,7 @@ export async function crushDbReachable(dbPath: string): Promise<boolean> {
   return await Promise.race([probe, Bun.sleep(3_000).then(() => false)]);
 }
 
-async function sessionsInDb(dbPath: string, providerId: "zai" | "alibaba"): Promise<SessionUsageRow[]> {
+async function sessionsInDb(dbPath: string, providerId: "zai"): Promise<SessionUsageRow[]> {
   if (!(await crushDbReachable(dbPath))) return [];
   const db = new Database(dbPath, { readonly: true });
   try {
@@ -85,7 +85,7 @@ async function sessionsInDb(dbPath: string, providerId: "zai" | "alibaba"): Prom
 
 /**
  * Aggregates real local token/cost usage for one crush-backed identity
- * (zai or ali) across every project Crush has ever recorded for it. Returns
+ * (zai) across every project Crush has ever recorded for it. Returns
  * `undefined` when there's simply nothing yet (no `projects.json`, or every
  * registered project has no `crush.db`, the identity has never actually
  * run a session) rather than an error, the same "not used yet" convention
@@ -96,7 +96,7 @@ async function sessionsInDb(dbPath: string, providerId: "zai" | "alibaba"): Prom
 export async function fetchCrushUsage(
   identity: Identity,
   dataSubdir: string,
-  providerId: "zai" | "alibaba",
+  providerId: "zai",
 ): Promise<(TokscaleReport & { dateSpan?: DateSpan }) | undefined> {
   const projectsJsonPath = join(identity.configDir, dataSubdir, "projects.json");
   let projectsJson: ProjectsJson;

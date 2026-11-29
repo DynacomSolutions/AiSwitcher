@@ -8,7 +8,6 @@ import { readCodexSessions } from "./codex-resume.ts";
 import { readGrokSessions } from "./grok-resume.ts";
 import { readKimiSessions } from "./kimi-resume.ts";
 import { readZaiSessions } from "./zai-resume.ts";
-import { readAliSessions } from "./ali-resume.ts";
 import type { ToolResumeResult } from "./types.ts";
 
 export interface ResumeTarget {
@@ -30,7 +29,6 @@ const READERS: Partial<Record<ToolConfig["toolName"], (identity: Identity, cwd: 
   grok: readGrokSessions,
   kimi: readKimiSessions,
   zai: readZaiSessions,
-  ali: readAliSessions,
 };
 
 /** Same shape/rules as usage/run.ts's collectTargets: identity comes from

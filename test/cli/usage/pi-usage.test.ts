@@ -58,7 +58,7 @@ describe("fetchPiUsage", () => {
     await writeFile(join(identity.configDir, "sessions", "project", "one.jsonl"), [
       JSON.stringify({ type: "session", id: "session-one", timestamp: firstTimestamp }),
       duplicate,
-      assistant("ali-id", "2026-08-19T11:00:00.000Z", "alibaba-plan", "qwen3.8-max", {
+      assistant("zai-id", "2026-08-19T11:00:00.000Z", "zai", "glm-5.3", {
         input: 10,
         output: 20,
         cacheRead: 30,
@@ -76,7 +76,7 @@ describe("fetchPiUsage", () => {
     ].join("\n"));
 
     const results = await fetchPiUsage(identity);
-    expect(results.map((result) => result.provider).sort()).toEqual(["alibaba", "kimi", "openai"]);
+    expect(results.map((result) => result.provider).sort()).toEqual(["kimi", "openai", "zai"]);
 
     const openai = results.find((result) => result.provider === "openai")!;
     expect(openai.report.totalMessages).toBe(1); // copied fork entry counted once
@@ -86,9 +86,9 @@ describe("fetchPiUsage", () => {
     expect(openai.dailyUsage[localDateKey(Date.parse(firstTimestamp))]).toBe(120);
     expect(openai.report.entries[0]?.client).toBe("pi");
 
-    const alibaba = results.find((result) => result.provider === "alibaba")!;
-    expect(alibaba.report.totalCacheWrite).toBe(40);
-    expect(alibaba.report.totalCost).toBeGreaterThan(0); // plan usage receives a public-price estimate
+    const zai = results.find((result) => result.provider === "zai")!;
+    expect(zai.report.totalCacheWrite).toBe(40);
+    expect(zai.report.totalCost).toBeGreaterThan(0); // plan usage receives a public-price estimate
   });
 
   test("returns no fabricated provider row when the identity has no sessions", async () => {

@@ -38,7 +38,6 @@ async function collectRoots(configs: ToolConfig[]): Promise<RootDef[]> {
     ["grok", ".grok"],
     ["kimi", ".kimi-code"],
     ["zai", ".zai"],
-    ["ali", ".ali"],
   ];
   for (const [id, rel] of containers) {
     roots.push({ id, label: `~/${rel}`, base: join(home, rel) });

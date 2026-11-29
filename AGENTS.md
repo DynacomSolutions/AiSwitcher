@@ -35,12 +35,11 @@ wrong, fix the allowlist or the scanner, not the bypass.
 
 ## What this is
 
-Thin wrapper executables (`claude`, `codex`, `grok`, `kimi`, `zai`, `ali`, `pi`,
+Thin wrapper executables (`claude`, `codex`, `grok`, `kimi`, `zai`, `pi`,
 `opencode`) shadow the real CLIs on `PATH` and switch between isolated
 "identities" (each with its own config/auth directory) via `--identity=<name>`,
 an inherited env var, directory-based detection, or an interactive picker last.
-`zai` and `ali` are fake proxy names for the real `crush` CLI (Z.ai and Alibaba
-Token plan providers respectively). Plus the `ais` management CLI, console
+`zai` is a fake proxy name for the real `crush` CLI (Z.ai provider). Plus the `ais` management CLI, console
 (`ais web`, `ais tui`) and the `open` shim (darwin only).
 
 ## Task protocol
@@ -52,8 +51,8 @@ design decision without reading why in the topic file first.
 ## Commands
 
 - `bun install`; `bun test`; `bun run typecheck`; `bun run lint`.
-- `bun run build`: `bun build --compile` all eight proxy entrypoints (`claude`,
-  `codex`, `grok`, `kimi`, `zai`, `ali`, `pi`, `opencode`) plus `open` (darwin
+- `bun run build`: `bun build --compile` all seven proxy entrypoints (`claude`,
+  `codex`, `grok`, `kimi`, `zai`, `pi`, `opencode`) plus `open` (darwin
   only), `ais`, and the installer into `dist/`.
 - `bun run backup`: snapshots every tool config dir into the git-only repo at
   `~/.ais/backups/.git` (work tree is `$HOME`, no plain copy).
@@ -229,7 +228,7 @@ then run the real command once. Full recipe: `docs/agents/adding-a-tool.md`.
 - `ais web` console, WebUI logins: `docs/agents/console-web.md`
 - Adding a new wrapped tool: `docs/agents/adding-a-tool.md`
 - grok and kimi specifics: `docs/agents/tools-grok-kimi.md`
-- zai, ali, Crush (current design): `docs/agents/crush-tools.md`
+- zai, Crush (current design): `docs/agents/crush-tools.md`
 - pi extension, single instance, pi auth: `docs/agents/pi.md`
 - OpenCode wrapper: `docs/agents/opencode.md`
 - Provider-first limits/usage, OAuth reconcile/refresh: `docs/agents/provider-first.md`

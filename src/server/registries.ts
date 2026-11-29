@@ -19,7 +19,6 @@ import { isRetired } from "../identities/retired.ts";
 import { purgeRetiredIdentityCredentials, type PurgeOptions, type PurgeReport } from "../identities/retire-credentials.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile, saveIdentitiesFile } from "../identities/store.ts";
 import { effectiveIdentityColour, isValidIdentityColour, normaliseIdentityColour } from "../identities/colour.ts";
-import { writeAliAuthFile } from "../identities/ali-auth.ts";
 import { writeZaiAuthFile } from "../identities/zai-auth.ts";
 import { isCodexLoginMethod, type ToolConfig } from "../identities/types.ts";
 import { geminiPoolMemberNames, loadRegistryFor } from "../gateway/credentials.ts";
@@ -214,7 +213,6 @@ export async function createIdentityInRegistry(toolName: string, body: CreateBod
   // retry via the auth endpoints).
   if (body.apiKey) {
     if (cfg.toolName === "zai") await writeZaiAuthFile(translateHostPath(expandedDir), body.apiKey);
-    else if (cfg.toolName === "ali") await writeAliAuthFile(translateHostPath(expandedDir), body.apiKey);
   }
   return registryFor(cfg, configs);
 }

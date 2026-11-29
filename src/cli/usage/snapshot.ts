@@ -267,7 +267,7 @@ function nativePartitionId(partitionKey: string): string {
 }
 
 function nativeExportSupportedInSameRun(target: UsageTarget): boolean {
-  return target.toolName !== "ali" && target.toolName !== "zai" && target.toolName !== "opencode" && target.toolName !== "pi" &&
+  return target.toolName !== "zai" && target.toolName !== "opencode" && target.toolName !== "pi" &&
     !(target.toolName === "codex" && isBedrockIdentity(target.identity));
 }
 
@@ -1153,7 +1153,7 @@ async function refreshUsageSnapshotLocked(deps: UsageSnapshotDeps, path: string,
     // coverage state and batch pointer as one generation.
     let nativeBatch: UsageSnapshotPartition["nativeBatch"];
     let exported = false;
-    let nativeCoverage: UsageSnapshotPartition["nativeCoverage"] = tool === "ali" || tool === "zai" ? "unsupported" : "pending";
+    let nativeCoverage: UsageSnapshotPartition["nativeCoverage"] = tool === "zai" ? "unsupported" : "pending";
     const nativeSpec = nativeSpecs.get(key);
     const target = [...targets, ...poolTargets].find((candidate) => targetKey(candidate) === key);
     // Sessions the export no longer holds are retained for single-source

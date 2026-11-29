@@ -3,7 +3,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { loadIdentitiesFile } from "../identities/store.ts";
-import { refreshAliAuthSession, standDownToGateway } from "../identities/auth-session.ts";
 import {
   DEFAULT_EXPIRY_WINDOW_HOURS,
   OAuthRefreshError,
@@ -26,9 +25,7 @@ async function listIdentitiesFromRegistry(tool: string): Promise<Identity[]> {
   return file.identities;
 }
 
-/** Daemon-side credential renewal. Two kinds of refresher live here:
- * - ali: the Alibaba console-cookie harvest (browser session — the same
- *   code the host systemd timers run, hardened 2026-09-10).
+/** Daemon-side credential renewal. The refreshers here are:
  * - the OAuth refreshers (codex/claude/grok/kimi, and opencode's Console
  *   login in opencode-console-refresh.ts): proactive access-token
  *   renewal at each provider's token endpoint, written through to every
@@ -94,11 +91,6 @@ function oauthRefresherFor(tool: RefreshableTool): Refresher {
 }
 
 const REFRESHERS: Record<string, Refresher> = {
-  ali: async (identity, context) => {
-    // The gateway owns the login while its heartbeat names it (a manual run, `force`, still renews).
-    if (!context.force && (await standDownToGateway(identity.name))) return { skipped: true, detail: "renewed by the gateway" };
-    return refreshAliAuthSession(identity);
-  },
   codex: oauthRefresherFor("codex"),
   claude: oauthRefresherFor("claude"),
   grok: oauthRefresherFor("grok"),
@@ -214,7 +206,7 @@ function statePath(home: string = homedir()): string {
 }
 
 /** Reads the persisted refresh state for one target straight from disk, for
- * CLI consumers (`ais limits --tool=ali`, `ais doctor`) that run outside the
+ * CLI consumers (`ais limits`, `ais doctor`) that run outside the
  * daemon process. Undefined when there is no record, the file is unreadable,
  * or the last attempt SUCCEEDED: a failure summary exists only to explain
  * an active problem. */
@@ -471,7 +463,7 @@ export class AuthRefreshScheduler {
   /** Failure is LOUD: one stderr line per failed attempt (the daemon's
    * journal keeps the history), with the consecutive count and, past the
    * escalation threshold, an explicit flag. Remediation lives in the error
-   * message itself (AliAuthRefreshError.hint is folded in by the refresher).
+   * message itself.
    * Never throws: logging must not break the scheduler loop. */
   private reportFailure(entry: RefreshEntry): void {
     try {

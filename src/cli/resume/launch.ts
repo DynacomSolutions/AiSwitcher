@@ -12,13 +12,13 @@ import { isRetired } from "../../identities/retired.ts";
 /** Per-tool resume invocation, confirmed against each real CLI's own --help:
  * claude/grok take the session id as an optional value on their --resume
  * flag; codex's is a positional after its "resume" subcommand; kimi's is the
- * value of its `-S, --session [id]` flag; zai's AND ali's real binary,
- * crush, takes it as the value of its own `-s, --session [id]` flag. All six
+ * value of its `-S, --session [id]` flag; zai's real binary,
+ * crush, takes it as the value of its own `-s, --session [id]` flag. All five
  * are the INTERACTIVE form (not claude's non-interactive `-p`/codex's `exec`
- * variant) since execReal hands the child the real TTY. zai's/ali's relaunch
+ * variant) since execReal hands the child the real TTY. zai's relaunch
  * also depends on the current process's OWN cwd already matching the
  * session's recorded cwd (true by construction:
- * collectResumeTargets/readZaiSessions/readAliSessions only ever surface
+ * collectResumeTargets/readZaiSessions only ever surface
  * sessions whose project path equals `process.cwd()`), since Crush resolves
  * its project-local `.crush/crush.db` relative to wherever it's actually run
  * from, not from an env var. */
@@ -28,7 +28,6 @@ const RESUME_ARGS: Partial<Record<ResumableSession["toolName"], (sessionId: stri
   grok: (id) => ["--resume", id],
   kimi: (id) => ["--session", id],
   zai: (id) => ["--session", id],
-  ali: (id) => ["--session", id],
 };
 
 /** Launches the real tool, resuming one specific session: mirrors
@@ -41,12 +40,12 @@ const RESUME_ARGS: Partial<Record<ResumableSession["toolName"], (sessionId: stri
  *
  * Resolves the REAL binary via `cfg.realBinaryName`, not `session.toolName`
  * — identical for claude/codex/grok/kimi (a no-op fix for them) but load-
- * bearing for zai/ali, whose real binary is `crush`; resolving "zai"/"ali"
- * directly would fail since no binary by either name exists. Also mirrors
+ * bearing for zai, whose real binary is `crush`; resolving "zai"
+ * directly would fail since no binary by that name exists. Also mirrors
  * `cfg.extraEnvVarNames` the same way run-wrapper.ts does (join `subdir`
  * onto the identity's configDir when present); claude/codex/grok/kimi have
- * none, so this is a no-op for them, but zai/ali need `CRUSH_GLOBAL_DATA`
- * (and, for ali, `CRUSH_GLOBAL_CONFIG` too) set correctly or crush would
+ * none, so this is a no-op for them, but zai needs `CRUSH_GLOBAL_DATA`
+ * set correctly or crush would
  * fall back to its own unscoped defaults instead of this identity's. */
 export async function launchResume(session: ResumableSession): Promise<never> {
   if (isRetired(session.identity)) throw new RetiredIdentityError(session.toolName, session.identity);

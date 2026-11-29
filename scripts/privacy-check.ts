@@ -16,7 +16,7 @@ const EXAMPLE_HOMES = new Set([
 // Keep aligned with src/identities/tool-configs.ts. Actual OS home, not a
 // vendor identity override or a repository-controlled configuration path.
 const REGISTRY_DIRS = [
-  ".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai", ".ali",
+  ".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai",
 ];
 export interface AddedLine {
   path: string;

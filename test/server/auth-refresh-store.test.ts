@@ -23,7 +23,7 @@ async function scheduler(owned: StoreOwnership): Promise<{ s: AuthRefreshSchedul
     { name: "owned", label: "owned", configDir: "/tmp/ais-owned" },
     { name: "local", label: "local", configDir: "/tmp/ais-local" },
   ];
-  const s = new AuthRefreshScheduler(0, { claude: refresher("claude"), kimi: refresher("kimi"), ali: refresher("ali") }, async () => ids, stateHome, 24, async () => undefined, owned);
+  const s = new AuthRefreshScheduler(0, { claude: refresher("claude"), kimi: refresher("kimi"), zai: refresher("zai") }, async () => ids, stateHome, 24, async () => undefined, owned);
   return { s, calls };
 }
 
@@ -31,14 +31,14 @@ test("the console never refreshes a login the gateway's credential store owns, n
   const { s, calls } = await scheduler(async () => new Set(["claude/owned", "kimi/owned"]));
   await s.tick();
   expect(await s.refreshNow("claude", "owned")).toBe(true);
-  expect(calls.sort()).toEqual(["ali/local", "ali/owned", "claude/local", "kimi/local"]);
+  expect(calls.sort()).toEqual(["claude/local", "kimi/local", "zai/local", "zai/owned"]);
   expect(s.status().find((e) => e.tool === "claude" && e.identity === "owned")?.lastDetail).toBe("renewed by the gateway (credential store)");
 });
 
-test("an unreachable store stands down for every gateway-refreshed tool (fail closed); ali is untouched", async () => {
+test("an unreachable store stands down for every gateway-refreshed tool (fail closed); zai is untouched", async () => {
   const { s, calls } = await scheduler(async () => undefined);
   await s.tick();
-  expect(calls.sort()).toEqual(["ali/local", "ali/owned"]);
+  expect(calls.sort()).toEqual(["zai/local", "zai/owned"]);
 });
 
 const login = (provider: string, identity: string) => ({ provider, identity, lastRefreshAt: null, lastRefreshReplica: null, lastError: null, expiresAt: null, nextRefreshAt: null, revoked: false });
@@ -48,7 +48,7 @@ test("ownership is the gateway's own renewal list: a login that only has store r
   const view: GatewayRenewalView = { state: "ok", logins: [login("claude", "owned"), login("kimi", "owned")] };
   const { s, calls } = await scheduler(gatewayOwnership(async () => view));
   await s.tick();
-  expect(calls.sort()).toEqual(["ali/local", "ali/owned", "claude/local", "kimi/local"]);
+  expect(calls.sort()).toEqual(["claude/local", "kimi/local", "zai/local", "zai/owned"]);
 });
 
 test("an unreadable renewal list stands down for every gateway-refreshed tool, and a later good read is used", async () => {

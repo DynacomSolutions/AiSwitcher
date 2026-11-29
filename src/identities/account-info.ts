@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { readAliApiKey } from "./ali-auth.ts";
 import { memberDir, memberStoreRoot, type MemberStoreTool } from "./gateway-members.ts";
 import { folderHoldsGatewayEntry } from "./gateway-routed.ts";
 import { expandPath } from "./match.ts";
@@ -286,10 +285,6 @@ export async function accountInfoFor(tool: ToolConfig["toolName"], identity: Ide
       return member;
     }
     if (tool === "zai") return (await readZaiApiKey(configDir).catch(() => undefined)) ? { source: "folder", label: "API key" } : undefined;
-    if (tool === "ali") {
-      if (await readAliApiKey(configDir).catch(() => undefined)) return { source: "folder", label: "API key" };
-      return (await Bun.file(join(configDir, "console-cookie.txt")).exists().catch(() => false)) ? { source: "folder", label: "Console cookie" } : undefined;
-    }
     if (tool === "kimi") return await readKimi(configDir);
     if (tool === "pi") return fromLogins(loginsFromAuthJson(await readJson(join(configDir, "auth.json"))));
     if (tool === "opencode") return await readOpencode(configDir);

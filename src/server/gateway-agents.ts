@@ -1,13 +1,23 @@
-import { loadGatewaySessions, type GatewaySessionsView } from "../gateway/usage-view.ts";
-import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
+import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../gateway/usage-view.ts";
+import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
 
 /**
  * The one definition of "an agent is running". The console (`/api/processes`) and the widget panel "agents" both count
  * from this module, so they cannot disagree.
  *
- * Source: the gateway session ledger (admin `GET /usage/sessions`). Agent sessions run in many pods, so the console pod's
- * own process table (`processes.ts`) cannot count them. A session is running when the gateway served a request of it in the
- * last `AGENT_ACTIVE_WINDOW_MS`.
+ * Source: the gateway ledgers. Agent sessions run in many pods, so the console pod's own process table (`processes.ts`)
+ * cannot count them. Two reads are taken together:
+ *   1. The session ledger (admin `GET /usage/sessions`). It holds only requests that carry a session id. The gateway reads
+ *      an id from Claude Code, Codex and OpenCode requests (`gateway/session-key.ts`). Other tools send none it can read.
+ *      A session is running when the gateway served a request of it in the last `AGENT_ACTIVE_WINDOW_MS`.
+ *   2. The request ledger (admin `GET /usage/models`: one row per provider, account, app and model, each with the time of
+ *      its newest request). It holds every request, with or without a session id. Requests of a group (app, provider,
+ *      account) that no listed session explains come from clients with no session id. The gateway cannot tell several
+ *      such agents of one app and account apart, so the group counts as AT LEAST ONE agent. It is a floor, and the
+ *      payload labels it `noSessionId`.
+ *   A session whose requests in the window all failed is not in the session list (no served request, no cost). The admin
+ *   lists it apart (`failedOnly`), so its failed requests are explained by that session and are not read as a client with no id.
+ *   Both reads cover the same instants: the same `since` and one shared `until` (`LEDGER_SETTLE_MS` before now).
  *
  * Why 10 minutes: the ledger writes a row when a request ENDS, so a request that is still in flight is not in it yet, and the
  * gateway admin API exposes no in-flight count (the `ais_gateway_inflight_requests` gauge is on the proxy listener, per
@@ -17,11 +27,23 @@ import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto } f
  */
 export const AGENT_ACTIVE_WINDOW_MS = 10 * 60_000;
 
-/** The rule as text, for the console page and the widget summary. */
-export const AGENT_ACTIVE_RULE = `gateway sessions active in the last ${AGENT_ACTIVE_WINDOW_MS / 60_000} min`;
+/** The rule for a list of gateway sessions (the sessions page): sessions with an id only. */
+export const AGENT_ACTIVE_SESSION_RULE = `gateway sessions active in the last ${AGENT_ACTIVE_WINDOW_MS / 60_000} min`;
+
+/** The rule of the agent count as text, for the console page and the widget summary. */
+export const AGENT_ACTIVE_RULE = `${AGENT_ACTIVE_SESSION_RULE}, plus one per app and account with requests but no session id`;
 
 /** The ledger read is shared by every caller inside this time (the console and the widget). */
 export const SOURCE_CACHE_MS = 10_000;
+
+/**
+ * Both ledger reads stop this long before now (`until`). The gateway buffers a finished request and writes it to the ledger on a
+ * timer (`LEDGER_FLUSH_MS` in `gateway/ledger-buffer.ts`, 2 s). Without a shared upper bound, a flush between the two reads would
+ * put a request into the second read only, and the count would show a false agent with no session id (or hide a real one).
+ * With the bound, a row that is older than it is in the ledger for both reads. The settle time is more than twice the flush time,
+ * so one slow flush still fits.
+ */
+export const LEDGER_SETTLE_MS = 5_000;
 
 /** A short reason for a view that cannot give a count. Never carries a token or an address. */
 function failureReason(view: GatewaySessionsView): string | undefined {
@@ -29,70 +51,175 @@ function failureReason(view: GatewaySessionsView): string | undefined {
   return view.error;
 }
 
+/** The same for the request ledger. Without it the agents with no session id are unknown, so the count is an error, not a smaller number. */
+function requestFailureReason(view: GatewayRecentUsageView): string | undefined {
+  if (!view.configured) return "gateway admin is not configured";
+  return view.error === undefined ? undefined : `request ledger: ${view.error}`;
+}
+
+const groupKey = (app: string, provider: string, identity: string): string => `${app}\u0000${provider}\u0000${identity}`;
+
 /**
- * Counts the running agents of one gateway session read. A session counts when its newest request is inside the window
- * (checked again here, so an admin that returns older sessions cannot inflate the count). Groups are per app and provider,
- * each with the split over the account that served the session's latest request. A view that failed gives `total: null`
- * and an `error`, never 0.
+ * Counts the running agents of one gateway read (sessions plus requests). A session counts when its newest request is inside
+ * the window (checked again here, so an admin that returns older sessions cannot inflate the count). A group of requests
+ * (app, provider, account) that the listed sessions do not explain counts once, as an agent with no session id. Groups are
+ * per app and provider, each with the split over the account that served the latest request. A view that failed gives
+ * `total: null` and an `error`, never 0.
  */
-export function summariseGatewayAgents(view: GatewaySessionsView, now: Date): GatewayAgentsDto {
+export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView): GatewayAgentsDto {
   const base = { source: "gateway-sessions" as const, rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, asOf: now.toISOString() };
-  const reason = failureReason(view);
-  if (reason !== undefined) return { ...base, total: null, groups: [], sessions: [], truncated: false, error: reason };
+  const reason = failureReason(view) ?? requestFailureReason(requests);
+  if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, error: reason };
 
   const since = now.getTime() - AGENT_ACTIVE_WINDOW_MS;
-  const byGroup = new Map<string, { app: string; provider: string; sessions: number; lastAt: number; identities: Map<string, number> }>();
+  const byGroup = new Map<string, { app: string; provider: string; sessions: number; noSessionId: number; lastAt: number; identities: Map<string, number> }>();
+  const add = (app: string, provider: string, identity: string, at: number, noSessionId: boolean): void => {
+    const key = `${app}\u0000${provider}`;
+    let g = byGroup.get(key);
+    if (!g) {
+      g = { app, provider, sessions: 0, noSessionId: 0, lastAt: at, identities: new Map() };
+      byGroup.set(key, g);
+    }
+    g.sessions += 1;
+    if (noSessionId) g.noSessionId += 1;
+    g.lastAt = Math.max(g.lastAt, at);
+    g.identities.set(identity, (g.identities.get(identity) ?? 0) + 1);
+  };
+
   let counted = 0;
   const sessions: GatewayAgentSessionDto[] = [];
+  // Requests the listed sessions explain, per (app, provider, account): the served turns plus the failed requests of each account entry.
+  const explained = new Map<string, number>();
   for (const s of view.sessions) {
     const at = Date.parse(s.lastTs);
     if (!Number.isFinite(at) || at < since) continue;
     counted += 1;
     sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns });
-    const key = `${s.app}\u0000${s.provider}`;
-    let g = byGroup.get(key);
-    if (!g) {
-      g = { app: s.app, provider: s.provider, sessions: 0, lastAt: at, identities: new Map() };
-      byGroup.set(key, g);
+    add(s.app, s.provider, s.activeIdentity, at, false);
+    for (const i of s.identities) {
+      const k = groupKey(s.app, s.provider, i.identity);
+      explained.set(k, (explained.get(k) ?? 0) + i.turns + i.failedRequests);
     }
-    g.sessions += 1;
-    g.lastAt = Math.max(g.lastAt, at);
-    g.identities.set(s.activeIdentity, (g.identities.get(s.activeIdentity) ?? 0) + 1);
   }
+
+  // The request ledger, folded over models to one entry per (app, provider, account). A row with account "-" (refused before an
+  // account was chosen) is left out, as the session ledger leaves it out.
+  const folded = new Map<string, { app: string; provider: string; identity: string; requests: number; firstAt: number; firstTs: string; lastAt: number; lastTs: string }>();
+  for (const r of requests.rows) {
+    if (r.identity === "" || r.identity === "-" || !(r.requests > 0)) continue;
+    const last = Date.parse(r.lastTs ?? "");
+    if (!Number.isFinite(last) || last < since) continue;
+    const first = Date.parse(r.firstTs ?? "");
+    const hasFirst = Number.isFinite(first);
+    const k = groupKey(r.app, r.provider, r.identity);
+    const f = folded.get(k);
+    if (!f) {
+      folded.set(k, { app: r.app, provider: r.provider, identity: r.identity, requests: r.requests, firstAt: hasFirst ? first : last, firstTs: hasFirst ? r.firstTs! : r.lastTs!, lastAt: last, lastTs: r.lastTs! });
+      continue;
+    }
+    f.requests += r.requests;
+    if (hasFirst && first < f.firstAt) {
+      f.firstAt = first;
+      f.firstTs = r.firstTs!;
+    }
+    if (last > f.lastAt) {
+      f.lastAt = last;
+      f.lastTs = r.lastTs!;
+    }
+  }
+
+  // A session whose requests all failed is no session of the admin list. Its failed requests still sit in the request ledger, so they
+  // are explained by it, and it is a running agent with an id (a session on a second account of a listed session is not a new agent).
+  const listed = new Set(view.sessions.map((s) => `${s.provider}\u0000${s.sessionKey}`));
+  const failedSessions = new Map<string, { sessionKey: string; app: string; provider: string; identity: string; firstTs: string; lastTs: string; lastAt: number; requests: number }>();
+  for (const g of view.failedOnly ?? []) {
+    const at = Date.parse(g.lastTs);
+    if (!Number.isFinite(at) || at < since) continue;
+    const k = groupKey(g.app, g.provider, g.identity);
+    explained.set(k, (explained.get(k) ?? 0) + g.failedRequests);
+    const sk = `${g.provider}\u0000${g.sessionKey}`;
+    if (listed.has(sk)) continue;
+    const f = failedSessions.get(sk);
+    if (!f) {
+      failedSessions.set(sk, { sessionKey: g.sessionKey, app: g.app, provider: g.provider, identity: g.identity, firstTs: g.firstTs, lastTs: g.lastTs, lastAt: at, requests: g.failedRequests });
+      continue;
+    }
+    f.requests += g.failedRequests;
+    if (Date.parse(g.firstTs) < Date.parse(f.firstTs)) f.firstTs = g.firstTs;
+    if (at > f.lastAt) {
+      f.lastAt = at;
+      f.lastTs = g.lastTs;
+      f.identity = g.identity;
+      f.app = g.app;
+    }
+  }
+  for (const f of failedSessions.values()) {
+    counted += 1;
+    sessions.push({ sessionId: f.sessionKey, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: f.requests });
+    add(f.app, f.provider, f.identity, f.lastAt, false);
+  }
+
+  // An admin that cut its session list explains less than the request ledger holds. Then a group that no listed session names is
+  // not guessed to be a client with no id: it may be a session that the cut removed. It is reported apart (`unlisted`) and stays out of the total.
+  const truncated = view.truncated === true;
+  const named = new Set<string>(explained.keys());
+  let noSessionId = 0;
+  const unlisted: GatewayAgentUnlistedDto[] = [];
+  for (const [k, f] of folded) {
+    if (truncated && !named.has(k)) {
+      unlisted.push({ app: f.app, provider: f.provider, identity: f.identity, requests: f.requests, lastRequestAt: f.lastTs });
+      continue;
+    }
+    const left = truncated ? 0 : f.requests - (explained.get(k) ?? 0);
+    if (left <= 0) continue;
+    noSessionId += 1;
+    counted += 1;
+    sessions.push({ sessionId: null, noSessionId: true, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: left });
+    add(f.app, f.provider, f.identity, f.lastAt, true);
+  }
+  unlisted.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider) || a.identity.localeCompare(b.identity));
+
   const groups: GatewayAgentGroupDto[] = [...byGroup.values()]
     .map((g) => ({
       app: g.app,
       provider: g.provider,
       sessions: g.sessions,
+      noSessionId: g.noSessionId,
       identities: [...g.identities.entries()].map(([identity, sessions]) => ({ identity, sessions })).sort((a, b) => b.sessions - a.sessions || a.identity.localeCompare(b.identity)),
       lastSeen: new Date(g.lastAt).toISOString(),
     }))
     .sort((a, b) => b.sessions - a.sessions || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider));
 
   // The admin cuts a very long list. Then the groups cover the newest sessions only, and the total comes from the admin totals.
-  const truncated = view.truncated === true;
-  const total = truncated && view.totalSessions !== undefined ? Math.max(view.totalSessions, counted) : counted;
-  sessions.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.sessionId.localeCompare(b.sessionId));
-  return { ...base, total, groups, sessions, truncated, error: null };
+  const total = truncated && view.totalSessions !== undefined ? Math.max(view.totalSessions + failedSessions.size + noSessionId, counted) : counted;
+  sessions.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || (a.sessionId ?? "").localeCompare(b.sessionId ?? "") || a.app.localeCompare(b.app) || a.identity.localeCompare(b.identity));
+  return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, error: null };
 }
 
 export interface GatewayAgentsSourceDeps {
-  /** The gateway session read. Default: the admin API through `loadGatewaySessions`. */
-  sessions?: (since: Date) => Promise<GatewaySessionsView>;
+  /** The gateway session read for the window [since, until). Default: the admin API through `loadGatewaySessions`. */
+  sessions?: (since: Date, until: Date) => Promise<GatewaySessionsView>;
+  /** The gateway request read (every request, with or without a session id) for the same window. Default: the admin API through `loadGatewayRecentUsage`. */
+  requests?: (since: Date, until: Date) => Promise<GatewayRecentUsageView>;
   now?: () => Date;
 }
 
 /** A shared reader of the running agents. One gateway read serves every caller inside `SOURCE_CACHE_MS`; a failed read is cached for that time too. */
 export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): () => Promise<GatewayAgentsDto> {
   const now = deps.now ?? (() => new Date());
-  const read = deps.sessions ?? ((since: Date) => loadGatewaySessions(since));
+  const readSessions = deps.sessions ?? ((since: Date, until: Date) => loadGatewaySessions(since, [], { until }));
+  const readRequests = deps.requests ?? ((since: Date, until: Date) => loadGatewayRecentUsage(since, { until }));
   let cache: { at: number; value: Promise<GatewayAgentsDto> } | undefined;
   return () => {
     const t = now().getTime();
     if (!cache || t - cache.at > SOURCE_CACHE_MS) {
-      const value = read(new Date(t - AGENT_ACTIVE_WINDOW_MS))
-        .catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" }))
-        .then((view) => summariseGatewayAgents(view, new Date(t)));
+      const since = new Date(t - AGENT_ACTIVE_WINDOW_MS);
+      // Both reads cover the same instants: one `since` and one `until`, set before the flush time of the gateway buffer.
+      const until = new Date(t - LEDGER_SETTLE_MS);
+      const value = Promise.all([
+        readSessions(since, until).catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" })),
+        readRequests(since, until).catch((): GatewayRecentUsageView => ({ configured: true, rows: [], error: "admin unreachable" })),
+      ]).then(([sessions, requests]) => summariseGatewayAgents(sessions, new Date(t), requests));
       cache = { at: t, value };
     }
     return cache.value;

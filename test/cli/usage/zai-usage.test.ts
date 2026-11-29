@@ -223,7 +223,7 @@ describe("fetchZaiUsage", () => {
     const db = new Database(join(dataDir, "crush.db"));
     db.run("INSERT INTO sessions (id, title, message_count, prompt_tokens, completion_tokens, cost, updated_at, created_at) " +
       "VALUES ('s2', 'Session', 3, 2000, 200, 0.02, 1000, 1000)");
-    db.run("INSERT INTO messages (id, session_id, role, provider, created_at, updated_at) VALUES ('s2-msg', 's2', 'assistant', 'alibaba', 1000, 1000)");
+    db.run("INSERT INTO messages (id, session_id, role, provider, created_at, updated_at) VALUES ('s2-msg', 's2', 'assistant', 'other-provider', 1000, 1000)");
     db.close();
 
     const report = await fetchZaiUsage(identity(configDir));

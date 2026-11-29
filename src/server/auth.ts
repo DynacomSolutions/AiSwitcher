@@ -7,7 +7,6 @@ import { isRetired } from "../identities/retired.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
 import { credentialPathsForTool } from "../identities/credential-paths.ts";
-import { readAliApiKey, writeAliAuthFile } from "../identities/ali-auth.ts";
 import { readZaiApiKey, writeZaiAuthFile } from "../identities/zai-auth.ts";
 import { withUsableCwd } from "../shared/exec.ts";
 import { resolveRealBinary } from "../shared/resolve-binary.ts";
@@ -243,29 +242,6 @@ async function probeZai(configDir: string): Promise<ProbeResult> {
   return { kind: "apikey", state: "missing", detail: "no usable zai provider key in crush.json", fixable: ["zai-key"] };
 }
 
-async function probeAli(configDir: string): Promise<ProbeResult> {
-  const cookiePath = join(configDir, "console-cookie.txt");
-  const cookie = await exists(cookiePath);
-  const key = await readAliApiKey(configDir).catch(() => undefined);
-  if (!cookie && !key) {
-    return { kind: "none", state: "missing", detail: "no console-cookie.txt and no alibaba provider key", fixable: ["ali-cookie", "zai-key"] };
-  }
-  if (!cookie) {
-    return { kind: "cookie", state: "missing", detail: "provider key set but console-cookie.txt absent (quota checks need it)", fixable: ["ali-cookie", "zai-key"] };
-  }
-  // Cookie age is a useful freshness hint: the daemon (or a host timer)
-  // renews it roughly every 10 minutes while the session stays alive.
-  let ageDetail = "console cookie present";
-  try {
-    const info = await stat(cookiePath);
-    const ageHours = (Date.now() - (info.mtimeMs ?? 0)) / 3_600_000;
-    if (Number.isFinite(ageHours)) ageDetail = `console cookie written ${ageHours < 1 ? `${Math.round(ageHours * 60)}m` : `${ageHours.toFixed(1)}h`} ago`;
-  } catch {
-    // Stat raced with a renewal; presence detail stands.
-  }
-  return { kind: "cookie", state: "unknown", detail: `${ageDetail} (server-side freshness not verifiable cheaply)`, fixable: ["ali-cookie", "zai-key"] };
-}
-
 async function probePi(configDir: string): Promise<ProbeResult> {
   const path = join(configDir, "auth.json");
   if (!(await exists(path))) {
@@ -422,9 +398,6 @@ export async function authStatus(
           case "zai":
             result = await probeZai(identity.configDir);
             break;
-          case "ali":
-            result = await probeAli(identity.configDir);
-            break;
           case "pi":
             result = await probePi(identity.configDir);
             break;
@@ -485,18 +458,10 @@ async function registryIdentity(toolName: ToolConfig["toolName"], identityName: 
   return { cfg, configDir: identity.configDir };
 }
 
-export async function writeProviderKey(toolName: "zai" | "ali", identityName: string, apiKey: string): Promise<{ ok: true }> {
+export async function writeProviderKey(toolName: "zai", identityName: string, apiKey: string): Promise<{ ok: true }> {
   if (!apiKey) throw new HttpError(400, "apiKey must not be empty");
   const { configDir } = await registryIdentity(toolName, identityName);
-  if (toolName === "zai") await writeZaiAuthFile(configDir, apiKey);
-  else await writeAliAuthFile(configDir, apiKey);
-  return { ok: true };
-}
-
-export async function writeAliConsoleCookie(identityName: string, cookie: string): Promise<{ ok: true }> {
-  if (!cookie.trim()) throw new HttpError(400, "cookie must not be empty");
-  const { configDir } = await registryIdentity("ali", identityName);
-  await Bun.write(join(configDir, "console-cookie.txt"), `${cookie.trim()}\n`);
+  await writeZaiAuthFile(configDir, apiKey);
   return { ok: true };
 }
 
@@ -541,14 +506,14 @@ function shellQuote(value: string): string {
 }
 
 /** Best-effort handoff to a terminal emulator with the identity env applied.
- * Used by tools without a managed login flow (pi, opencode, zai, ali) and as
+ * Used by tools without a managed login flow (pi, opencode, zai) and as
  * the fallback when the daemon cannot allocate a PTY. Never blocks. */
 export async function spawnLogin(toolName: ToolConfig["toolName"], identityName: string): Promise<LoginResultDto> {
   const { cfg, configDir } = await registryIdentity(toolName, identityName);
 
-  // zai/ali have no interactive login at all by design (plain API key files).
-  if (cfg.toolName === "zai" || cfg.toolName === "ali") {
-    const command = `${cfg.realBinaryName} has no login flow; use the api-key / ali-cookie actions instead`;
+  // zai has no interactive login at all by design (a plain API key file).
+  if (cfg.toolName === "zai") {
+    const command = `${cfg.realBinaryName} has no login flow; use the api-key action instead`;
     return { spawned: false, command };
   }
 

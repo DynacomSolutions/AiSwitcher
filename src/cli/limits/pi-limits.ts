@@ -27,13 +27,12 @@ export type PiAuthFile = Record<string, PiAuthEntry>;
  * those very tools (see identities/pi-auth.ts), and each native fetcher
  * reaches its own upstream through its client's own authenticated path —
  * something Pi's stored copy can't reproduce (Claude/Codex/Grok limit reads
- * go through the native CLI itself, and the Alibaba Token plan has no
- * API-key quota endpoint at all — see ali-limits.ts). Reporting a row here
+ * go through the native CLI itself). Reporting a row here
  * would either duplicate the native tool's row for the same provider +
  * identity or add an unactionable "can't fetch" line, so these are skipped
  * entirely: the provider/identity branch appears once, from the source that
  * can actually answer it. */
-const NATIVE_COVERED_PI_PROVIDERS = new Set(["anthropic", "openai-codex", "xai", "alibaba-plan"]);
+const NATIVE_COVERED_PI_PROVIDERS = new Set(["anthropic", "openai-codex", "xai"]);
 
 async function readPiAuth(configDir: string): Promise<PiAuthFile | undefined> {
   try {

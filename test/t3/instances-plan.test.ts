@@ -46,7 +46,6 @@ describe("planT3Instances", () => {
     const plan = planT3Instances([
       app("t3-claude-gone", "claude", pin("gone"), "revoked"),
       app("service-claude", "claude", pool),
-      app("t3-ali-pool", "ali", pool),
       app("agents-claude", "claude", pool),
     ]);
     expect(plan.map((p) => p.id)).toEqual([POOL_CLAUDE]);

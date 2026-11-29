@@ -98,8 +98,6 @@ spec:
               mountPath: ${AIS_CONTAINER_HOME}/.kimi-code
             - name: zai-home
               mountPath: ${AIS_CONTAINER_HOME}/.zai
-            - name: ali-home
-              mountPath: ${AIS_CONTAINER_HOME}/.ali
             - name: pi-home
               mountPath: ${AIS_CONTAINER_HOME}/.pi
             - name: opencode-home
@@ -149,10 +147,6 @@ spec:
         - name: zai-home
           hostPath:
             path: ${AIS_HOST_HOME}/.zai
-            type: Directory
-        - name: ali-home
-          hostPath:
-            path: ${AIS_HOST_HOME}/.ali
             type: Directory
         - name: pi-home
           hostPath:
