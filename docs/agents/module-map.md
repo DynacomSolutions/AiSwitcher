@@ -148,8 +148,9 @@ src/
                           (`ais gateway t3-instances --audit`: every instance uses the gateway host
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
-                          `agy acp` command, environment names and settings text of the gemini
-                          instances). See gateway.md, "Gemini"
+                          `agy` arguments of its two forms (gateway, google), environment names,
+                          login file path and placeholder login text of the gemini instances).
+                          See gateway.md, "Gemini"
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;
@@ -287,10 +288,14 @@ src/
                              stage; reuses models-union.ts and routes.ts), admin route
                              `GET /models-check`, console page apps/web/src/pages/models.tsx
                            Gemini (Google One AI Ultra, Antigravity): src/gateway/providers/gemini.ts
-                             (adapter), gemini-wire.ts (v1internal envelope, answer unwrap, errors,
-                             list mapping, 429/503 classification, quota summary and credit parsing);
-                             gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the one User-Agent of the Antigravity calls and its start-up check), gemini-state.ts (holds, model
+                             (adapter of the pass-through: the member's token and project, nothing else),
+                             gemini-wire.ts (Code Assist path logic, the one body change, read-only answer
+                             readers, list mapping, 429/503 classification, quota summary and credit parsing);
+                             gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the User-Agent of the gateway's own list and summary reads), gemini-state.ts (holds, model
                              backoff, credit balances), gemini-settings.ts (owner setting `enabledCreditTypes`);
+                             the CONNECT proxy of the Gemini CLI (blocked Google hosts for the agy proxy user) is src/gateway/usage-proxy.ts;
+                             model-scan.ts reads the top-level `model` of a JSON body for app.ts and for the Gemini
+                             adapter (no import of its own, so the adapter causes no cycle through the app);
                              the CLI read is src/cli/limits/gemini-limits.ts; the grant and its refresh are
                              src/identities/gemini-grant.ts; the owner's choice, against Google's terms: see
                              gateway.md, "Gemini"

@@ -21,8 +21,8 @@ const MODEL_CALL_PATH = /^(?:\/v\d+|(?:\/backend-api)?\/codex|\/api\/(?:coding\/
 /**
  * True for inference calls that can replay after confirmed quota exhaustion. Create calls can have side effects.
  */
-/** Gemini model calls: `/v1beta/models/<id>:generateContent` and `:streamGenerateContent`. `:countTokens` spends no quota and is not replayed. */
-const GEMINI_MODEL_CALL_PATH = /^\/(?:v1(?:beta|alpha)?\/)?models\/[^/:]+:(?:stream)?generateContent\/?$/;
+/** Gemini generation calls of the Code Assist pass-through: `/v1internal:generateContent` and `:streamGenerateContent`. */
+const GEMINI_MODEL_CALL_PATH = /^\/v1internal:(?:streamGenerateContent|generateContent)\/?$/;
 
 export const isModelCall = (method: string, rest: string): boolean => method.toUpperCase() === "POST" && (MODEL_CALL_PATH.test(rest) || GEMINI_MODEL_CALL_PATH.test(rest));
 

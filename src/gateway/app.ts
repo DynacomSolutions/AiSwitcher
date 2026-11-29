@@ -22,18 +22,20 @@ import { adapterFor } from "./providers/index.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
 import { claudeCompatibilityLimitMessage, fullWindowReset, genericLimitResponse, limitMessage, nativeLimitResponse, summariseLimit, type LimitCandidate } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
+import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
 import { listUrl, poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiFamilyOf, geminiValidationRequired, isGeminiSuspension, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
-import { pinGeminiUserAgent } from "./gemini-ua.ts";
-import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
+import { geminiUaKind } from "./gemini-ua.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
+
+export { scanModel };
 import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "./types.ts";
 import { ErrorPeek, failureName, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
 import { estimateCostWarn, UsageTap } from "./usage.ts";
@@ -259,7 +261,7 @@ export function stripHopByHop(headers: Headers): void {
 
 /** The request headers for the provider: hop-by-hop and gateway-auth headers removed, the adapter's credential headers set. */
 export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers): Headers {
-  const headers = new Headers(adapter.ownHeadersOnly ? undefined : incoming);
+  const headers = new Headers(incoming);
   stripHopByHop(headers);
   for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding"]) headers.delete(h);
   // Cloudflare (tunnel, Access) adds its own headers, including Access JWTs and client ids/secrets: none of them goes to a provider.
@@ -426,124 +428,8 @@ function isCodexSubscription429(bytes: Uint8Array): boolean {
   }
 }
 
-/**
- * Allocation-free scan for the top-level `model` string of a JSON object. The last duplicate wins, as in
- * JSON.parse, so an allowlist cannot be dodged with `{"model":"ok","model":"other"}`. Returns `ok: false` when the
- * bytes are not a well-formed object (the caller then falls back to JSON.parse).
- */
-export function scanModel(b: Uint8Array, start = 0): { ok: boolean; model?: string } {
-  const n = b.length;
-  let i = start;
-  const ws = (): void => {
-    i = skipJsonWhitespace(b, i);
-  };
-  /** Skips a string starting at the opening quote; returns the index of the closing quote or -1. */
-  const str = (from: number): number => {
-    let j = from + 1;
-    while (j < n) {
-      const c = b[j];
-      if (c === 0x5c) j += 2;
-      else if (c === 0x22) return j;
-      else j++;
-    }
-    return -1;
-  };
-  const value = (): boolean => {
-    ws();
-    const c = b[i];
-    if (c === 0x22) {
-      const e = str(i);
-      if (e < 0) return false;
-      i = e + 1;
-      return true;
-    }
-    if (c === 0x7b || c === 0x5b) {
-      const stack: number[] = [];
-      while (i < n) {
-        const d = b[i];
-        if (d === 0x22) {
-          const e = str(i);
-          if (e < 0) return false;
-          i = e + 1;
-          continue;
-        }
-        if (d === 0x7b) stack.push(0x7d);
-        else if (d === 0x5b) stack.push(0x5d);
-        else if (d === 0x7d || d === 0x5d) {
-          if (stack.pop() !== d) return false; // bracket mismatch: not JSON
-          if (stack.length === 0) {
-            i++;
-            return true;
-          }
-        }
-        i++;
-      }
-      return false;
-    }
-    // Only the JSON literals and numbers are accepted; anything else is left to JSON.parse (which will reject it).
-    const start = i;
-    while (i < n && b[i] !== 0x2c && b[i] !== 0x7d && b[i] !== 0x20 && b[i] !== 0x0a && b[i] !== 0x0d && b[i] !== 0x09) i++;
-    const lit = new TextDecoder().decode(b.subarray(start, i));
-    return lit === "true" || lit === "false" || lit === "null" || /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(lit);
-  };
-  ws();
-  if (b[i] !== 0x7b) return { ok: false };
-  i++;
-  let model: string | undefined;
-  ws();
-  if (b[i] === 0x7d) {
-    i++;
-    ws();
-    return i === n ? { ok: true } : { ok: false };
-  }
-  for (;;) {
-    ws();
-    if (b[i] !== 0x22) return { ok: false };
-    const ke = str(i);
-    if (ke < 0) return { ok: false };
-    const keyStart = i;
-    for (let k = keyStart + 1; k < ke; k++) if (b[k] === 0x5c) return { ok: false }; // An escaped key can spell "model" in a way no byte compare sees: leave it to JSON.parse.
-    i = ke + 1;
-    ws();
-    if (b[i] !== 0x3a) return { ok: false };
-    i++;
-    ws();
-    const isModel = ke - keyStart === 6 && b[keyStart + 1] === 0x6d && b[keyStart + 2] === 0x6f && b[keyStart + 3] === 0x64 && b[keyStart + 4] === 0x65 && b[keyStart + 5] === 0x6c;
-    const vStart = i;
-    if (!value()) return { ok: false };
-    if (isModel) {
-      if (b[vStart] === 0x22) {
-        try {
-          const m: unknown = JSON.parse(new TextDecoder().decode(b.subarray(vStart, i)));
-          model = typeof m === "string" ? m : undefined;
-        } catch {
-          return { ok: false };
-        }
-      } else model = undefined;
-    }
-    ws();
-    if (b[i] === 0x2c) {
-      i++;
-      continue;
-    }
-    if (b[i] === 0x7d) {
-      i++;
-      ws();
-      if (i !== n) return { ok: false };
-      return model === undefined ? { ok: true } : { ok: true, model };
-    }
-    return { ok: false };
-  }
-}
-
 /** A streamed body's model, when its JSON names `model` before the head ends (Claude Code sends it first). */
 const HEAD_MODEL = /^\s*\{\s*"model"\s*:\s*"([A-Za-z0-9._:\[\]\/-]{1,200})"/;
-
-function skipJsonWhitespace(bytes: Uint8Array, start: number): number {
-  let i = start;
-  while (bytes[i] === 0x20 || bytes[i] === 0x0a || bytes[i] === 0x0d || bytes[i] === 0x09) i++;
-  return i;
-}
 
 function requestModel(body: Body): string | undefined {
   if (body.kind === "stream") {
@@ -713,6 +599,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
   const client = clientFamily(req.headers.get("user-agent"));
   let recorded = false;
+  /** Gemini only: the Code Assist method and what the last upstream call used (the User-Agent kind and the host), the login's project (never logged) and what Google said. */
+  const geminiCall: { method?: string; ua?: string; host?: "daily"; project?: string; google?: GeminiRefusalLog } = {};
   /** Milliseconds from the request's arrival to the first upstream body byte; set once by the response pump. */
   let ttfbMs: number | undefined;
   /** `tool_result` blocks with `is_error: true` in the last message of the request body (Anthropic Messages only). */
@@ -721,6 +609,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let peekedUpload = false;
   /** True for a replay of a held request, and for a request that may be held: its 429 refusals write no row (see `startHold`). */
   let quietRefusals = false;
+  /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
+  const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
+  /** The upstream summary for the request log line. A Gemini call sends no `message`: Google's text can name the member's project, and `google` holds the reason and the cleaned detail. */
+  const upstreamForLog = (summary: UpstreamErrorSummary): UpstreamErrorSummary => (app.provider === "gemini" ? { type: summary.type, code: summary.code } : summary);
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     // A replay of a held request, and a request that is about to be held, write no refusal row: the hold writes one row when it ends.
@@ -758,7 +650,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       deps.ledger.push(row);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, status, http: httpStatus, ...(httpStatus >= 400 ? { method: req.method, path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream } : {}) }));
+      // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream: upstreamForLog(upstream) } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
@@ -829,6 +722,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (route?.kind === "serve" && app.target.kind === "pin" && PIN_FORWARD[route.name]) route = { kind: "account", op: "forward", url: PIN_FORWARD[route.name] as string };
   /** A list, search or speech call is not a model call: no model allowlist, and its upstream errors never touch logins or the pool. */
   const side = route?.kind === "upstream" && route.side;
+  /**
+   * A Gemini Code Assist call (`POST /v1internal:<method>`): a pass-through on the model path, so
+   * every method gets the pool behaviour (the member pick, the refresh after a 401, the hold and the failover after a limit answer).
+   */
+  const codeAssist = app.provider === "gemini" && route === undefined && req.method.toUpperCase() === "POST" ? parseCodeAssistPath(rest) : undefined;
+  if (codeAssist) geminiCall.method = codeAssist.method;
+  /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
+  const plainCall = codeAssist !== undefined && !codeAssist.model;
   /**
    * Side and served calls are counted per app and day, apart from tokens, in the gateway's shared store (so the limit holds across
    * replicas and restarts). If the store cannot answer in time the count falls back to this replica's memory, the failure is
@@ -942,8 +843,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
-  model = adapter.modelFromPath?.(rest) ?? requestModel(body);
-  // A provider that rewrites the request (Gemini) needs the whole body: a body over the replay cap is not wrapped.
+  model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
+  // A provider that adapts the request (Gemini: the member's project in the body) needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
@@ -952,7 +853,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return reject(413, "request too large to verify the model allowlist", identityForRow, model, undefined, "body_too_large");
   }
   let used = 0;
-  if (app.dailyTokens !== undefined) {
+  if (app.dailyTokens !== undefined && !plainCall) {
     try {
       used = await deps.store.usageSince(app.name, dayStartIct(deps.now()));
     } catch {
@@ -960,7 +861,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       deps.metrics.failOpen(app.name, "cap_check_failed");
     }
   }
-  const caps = checkCaps(side ? { ...app, models: undefined } : app, model, used);
+  // A side route and a Code Assist call that runs no model have no model allowlist; the plain call has no daily token cap either.
+  const caps = checkCaps(side || plainCall ? { ...app, models: undefined, ...(plainCall ? { dailyTokens: undefined } : {}) } : app, model, used);
   if (!("ok" in caps)) {
     deps.metrics.rejection(app.name, caps.status === 403 ? "model" : "daily_cap");
   }
@@ -1301,6 +1203,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         return providerError(style, 502, h.message ?? "upstream credential unavailable", "credential_unavailable");
       }
     }
+    // Gemini: a quota hold that stands now (an earlier 429 of this replica) gives its reset to the answer, also when no member was asked.
+    if (app.provider === "gemini") {
+      const now = deps.now().getTime();
+      for (const name of await exhaustedNames()) {
+        for (const k of holdKeysFor(name)) {
+          const until = exhausted.get(k);
+          if (until !== undefined && until > now && !holds.has(k)) limitResets.push({ resetAtSec: Math.ceil(until / 1000), claim: "long" });
+        }
+      }
+    }
     if (rejectKind !== "no-identities") {
       const usages = await memberUsages(app, deps, model);
       const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
@@ -1504,57 +1416,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       init.duplex = "half";
     }
     let target = upstreamUrl;
-    let fallback: string | undefined;
-    let uaRetry = false;
     if (adapter.prepare && route === undefined) {
-      // The provider rewrites the client's call (Gemini: the v1internal envelope, its own URL and its fallback host).
+      // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
       const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) return Promise.resolve(refusal(providerError(style, prepared.refuse.status, prepared.refuse.message, prepared.refuse.slug), prepared.refuse.slug));
       target = prepared.url;
-      fallback = prepared.fallbackUrl;
       init.body = prepared.body;
-      uaRetry = app.provider === "gemini";
     }
-    let lastTarget = target;
-    const sendOnce = async (to: string): Promise<Response> => {
-      lastTarget = to;
-      return deps.fetch(to, init);
-    };
-    const attemptSend = fallback === undefined ? sendOnce(target) : sendOnce(target).then(
-      async (res) => {
-        // The first host failed (not found, or a server fault that is not a model overload): the second host gets the same body once.
-        // A refusal about the account (401, 403, 412) or a rate limit never goes to the second host.
-        if (res.status !== 404 && res.status !== 500 && res.status !== 502 && res.status !== 504) return res;
-        await discard(res);
-        return sendOnce(fallback!);
-      },
-      (err: unknown) => {
-        if (signal.aborted) throw err;
-        return sendOnce(fallback!);
-      },
-    );
-    // A 403 for the Antigravity CLI string on a generation call: Google refuses that client string by name (also with VALIDATION_REQUIRED),
-    // while it accepts `antigravity/1.0`. The same body goes once more to the same host with `antigravity/1.0`. No byte has reached the
-    // client yet. A refusal for `antigravity/1.0` itself is about the account and is never retried.
-    const withUaRetry = uaRetry
-      ? attemptSend.then(async (res) => {
-          const sent = headers.get("user-agent");
-          if (res.status !== 403 || sent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim()) return res;
-          // A suspension says nothing about the string: it goes to the client unchanged, never retried.
-          const seen = await peek(res, 64 * 1024, signal);
-          if (isGeminiSuspension(403, seen.bytes)) return seen.res;
-          await discard(seen.res);
-          log(JSON.stringify({ event: "gemini-ua-retry", path: rest, status: 403 }));
-          const retryHeaders = new Headers(headers);
-          retryHeaders.set("user-agent", ANTIGRAVITY_USER_AGENT);
-          const second = await deps.fetch(lastTarget, { ...init, headers: retryHeaders });
-          if (second.ok) pinGeminiUserAgent(ANTIGRAVITY_USER_AGENT);
-          return second;
-        })
-      : attemptSend;
-    return withUaRetry.then((res) => {
+    if (app.provider === "gemini") {
+      geminiCall.project = cred.projectId;
+      geminiCall.ua = geminiUaKind(headers.get("user-agent"));
+      geminiCall.host = "daily";
+    }
+    return deps.fetch(target, init).then((res) => {
       if (autoReset && res.status === 429) {
         const receivedAt = performance.now();
         const provider429At = deps.now().getTime();
@@ -1581,8 +1457,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         cred = await deps.creds.refreshAfter401(app.provider, ident, cred.accessToken);
       } catch (err) {
         if (err instanceof RefreshCooldownError || err instanceof NotRefreshableError) {
-          if (app.target.kind === "pool" && replayable) {
-            // A pool member whose refresh cannot run is held back and the next member tries the request.
+          if ((app.target.kind === "pool" && replayable) || codeAssist) {
+            // A pool member whose refresh cannot run is held back and the next member tries the request. A Code Assist call never
+            // gets the 401 itself: agy does not retry a 401, it ends the turn with an error (R8c), so the client gets the gateway's 502.
             await discard(res);
             throw err;
           }
@@ -1596,6 +1473,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (!replayable) return res;
       await discard(res);
       res = await checkedSend();
+      // A second 401 on a Code Assist call never reaches the client (agy does not retry a 401: it ends the turn with an error, R9c).
+      // The member counts as a credential failure: a pool holds it back and gives the request to the next member, and the client gets
+      // the gateway's 502 when nobody serves.
+      if (res.status === 401 && codeAssist) {
+        await discard(res);
+        throw new GatewayCredentialError("refresh-failed", app.provider, ident);
+      }
     }
     return res;
   };
@@ -1613,6 +1497,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (!p.whole) return { quota: false, res: p.res };
     const limit = classifyGeminiError(429, p.bytes, deps.now().getTime());
+    // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said.
+    const google = geminiRefusalLog(p.bytes, geminiCall.project);
+    log(JSON.stringify({ event: "gemini_refusal", app: app.name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(google ? { google } : {}) }));
     const headers = new Headers(p.res.headers);
     if (limit.kind === "quota") {
       headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
@@ -1628,11 +1515,57 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return { quota: true, res: new Response(p.res.body, { status: p.res.status, statusText: p.res.statusText, headers }) };
   };
+  /** Members this request blocked (a suspension): the marker is written once for each. */
+  const blockedHere = new Set<string>();
+  /**
+   * A ledger row with the status only, for the Gemini call a member refused for a limit or a suspension when the pool hands the
+   * request to the next member. No tokens and no metric: the request itself keeps its one row and its one request count.
+   */
+  const noteRefusedAttempt = (member: string, httpStatus: number): void => {
+    try {
+      deps.ledger.push({
+        ts: deps.now().toISOString(),
+        app: app.name,
+        provider: app.provider,
+        identity: member,
+        status: "upstream_error",
+        httpStatus,
+        latencyMs: Math.round(performance.now() - started),
+        streamed: false,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        ...(model !== undefined ? { model } : {}),
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(client ? { client } : {}),
+      });
+    } catch {
+      // Observation must never affect the response.
+    }
+  };
+  /**
+   * A Gemini suspension (403 or 412 TOS_VIOLATION): the member is blocked now and the pool gives the request to the next member. The
+   * answer is kept as it is: it reaches the client when no member is left, never the pool's limit answer. Any other 403 or 412 is an
+   * ordinary refusal of the request: it passes through, and the member is neither held nor blocked.
+   */
+  const geminiSuspension = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response; suspended?: true }> => {
+    const p = await peek(res, ERROR_PEEK_BYTES, signal);
+    if (ctrl.signal.aborted) {
+      void discard(p.res);
+      ctrl.signal.throwIfAborted();
+    }
+    if (!p.whole || !isGeminiSuspension(res.status, p.bytes)) return { quota: false, res: p.res };
+    blockedHere.add(name);
+    await deps.creds.markBlocked?.(app.provider, name, res.status).catch(() => undefined);
+    return { quota: true, res: p.res, suspended: true };
+  };
 
   /** 429 is quota or rate limit. 402 is a payment-required signal some providers use for exhausted credit. A 403 counts only when its (bounded) JSON body names a quota error type or code. */
-  const isQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response; relay?: true }> => {
+  const isQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response; relay?: true; suspended?: true }> => {
     if (side) return { quota: false, res }; // a side route's 402/403/429 is its own, not a sign this login is out of quota
     if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
+    if (app.provider === "gemini" && (res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
     if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, signal);
     if (res.status === 402 || res.status === 429) {
       const receipt = quotaReceipts.get(res);
@@ -1919,7 +1852,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return again;
   };
   try {
-    const poolReplay = app.target.kind === "pool" && replayable && !side && isModelCall(req.method, rest);
+    // Every Code Assist call of Gemini gets the failover, model method or not.
+    const poolReplay = app.target.kind === "pool" && replayable && !side && (isModelCall(req.method, rest) || codeAssist !== undefined);
     let first: Response | undefined;
     let credErr: unknown;
     try {
@@ -1958,6 +1892,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (poolReplay) {
       let quota = false;
+      /** Set while the answer in `cur` is a Gemini suspension: the next member gets the request, and the answer stands when none is left (never the pool's limit answer). */
+      let suspended = false;
       /** Set while the answer in `cur` is an overload or server error: the next member gets the request. It is not quota, so no member is held back for it. */
       let retry: RetryInfo | undefined;
       /** Members that answered an overload or server error: not asked again for this request, whatever a short-hold wait clears. */
@@ -1966,7 +1902,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         const q = await isQuota(cur, pick.identity);
         cur = q.res;
         quota = q.quota;
-        if (quota) holdQuota(pick.identity, cur);
+        suspended = q.suspended === true;
+        if (quota && !suspended) holdQuota(pick.identity, cur);
         else if (!q.relay) {
           const o = await classify(cur);
           cur = o.res;
@@ -1986,7 +1923,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       let name = pick.identity;
       const whileRecovering = <T>(work: () => Promise<T>): Promise<T> => recoverySignal ? untilStopped(recoverySignal, work) : work();
       try {
-        while (quota || !cur || retry) {
+        while (quota || suspended || !cur || retry) {
           tried.add(name);
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
           if (!("identity" in next)) {
@@ -1998,6 +1935,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             }
             break;
           }
+          // A Gemini call that another member now takes: the refused call keeps a row of its own, with the status only.
+          if (app.provider === "gemini" && cur && (quota || suspended)) noteRefusedAttempt(identity, cur.status);
           name = next.identity;
           // If the next identity cannot even be tried, it is skipped; the client keeps the last upstream answer.
           let second: Response;
@@ -2046,18 +1985,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             releaseAutoReset?.();
             recoverySignal = undefined;
           }
-          if (quota && !sq.quota && o.res.status >= 400) {
-            // Once one member is exhausted, a real error from the next member is the useful answer.
+          if ((quota || suspended) && !sq.quota && o.res.status >= 400) {
+            // Once one member is exhausted or suspended, a real error from the next member is the useful answer.
             // Do not hide it by trying another login or by synthesising a whole-pool limit.
             if (cur) void discard(cur);
             cur = o.res;
             quota = false;
+            suspended = false;
             retry = undefined;
             identity = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
             servedBy = next.identity;
             break;
           }
-          const left = quota ? "quota" : retry ? retry.reason : "credential";
+          const left = quota || suspended ? "quota" : retry ? retry.reason : "credential";
           const from = identity;
           const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
           if (cur) void discard(cur);
@@ -2071,8 +2011,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           identity = to;
           servedBy = next.identity;
           quota = sq.quota;
+          suspended = sq.suspended === true;
           retry = o.retry;
-          if (quota) holdQuota(name, cur);
+          if (quota && !suspended) holdQuota(name, cur);
           else if (retry) overloaded.add(name);
         }
       } catch (err) {
@@ -2111,8 +2052,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (cachedQuotaProbe && quota) holdFullPoolProbe();
       }
       firstQuota = undefined;
-      if (quota) {
-        // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429.
+      if (quota && !suspended) {
+        // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
+        // a limit: its answer reaches the client as it is.
         quietRefusals = replaying || holdable();
         let out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve");
         if (out && claudePool && out.status === 429) {
@@ -2188,8 +2130,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // The upstream has answered: no replay is possible or needed any more, so the request bytes can go.
   body = { kind: "none" };
   releaseBody?.();
-  // The provider's answer is rewritten for the client (Gemini: the envelope is removed, a suspension gets a plain message)
-  // after every quota and failover decision, so the tap and the client see the same bytes.
+  // The provider reads its own answer for the client (Gemini: the credit balances, the marker header of a suspension) after every
+  // quota and failover decision. The bytes are never changed: the tap and the client see the same answer.
   /** Why a Gemini refusal was relayed (a request log reason); the provider's own words come from the error peek. */
   let geminiReason: string | undefined;
   const refused = refusals.get(up);
@@ -2197,14 +2139,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const p = await peek(up, ERROR_PEEK_BYTES);
     up = p.res;
     const limit = p.whole ? classifyGeminiError(up.status, p.bytes, deps.now().getTime()) : { kind: "other" as const };
+    // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
+    const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project) : undefined;
+    if (google) geminiCall.google = google;
     if (limit.kind === "capacity") {
-      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member.
+      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer
+      // passes as it came, its headers included: the capped delay is the one the gateway keeps for its own backoff answer, not one it writes.
       const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
       if (model !== undefined) geminiState.setModelBackoff(model, deps.now().getTime() + secs * 1000, "MODEL_CAPACITY_EXHAUSTED");
-      const h = new Headers(up.headers);
-      // Always the capped delay (at most GEMINI_CAPACITY_BACKOFF_MAX_S), the same one the gateway keeps for its own backoff answer.
-      h.set("retry-after", String(secs));
-      up = new Response(up.body, { status: up.status, statusText: up.statusText, headers: h });
       geminiReason = "model_capacity";
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
     else if (limit.kind === "quota") geminiReason = "provider_quota";
@@ -2215,7 +2157,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()) });
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
-  if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended") await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
+  if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended" && !blockedHere.has(servedBy)) await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
   const headers = new Headers(up.headers);
   headers.delete(SUBSCRIPTION_EXHAUSTED_HEADER);
   headers.delete(SUBSCRIPTION_RESET_HEADER);
@@ -2236,7 +2178,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
   const finish = (status: string): void => {
     req.signal.removeEventListener("abort", onAbort);
-    const counts = tap.result();
+    const counts = plainCall ? undefined : tap.result();
     // An error inside a 200 answer: the status line said success, the body said otherwise. It is logged and counted, and
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
     const inBody = httpStatus < 400 && !recorded ? tap.streamError() : undefined;
@@ -2244,14 +2186,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       try {
         const requestId = inBody.requestId ?? upstreamRequestId(up.headers);
         deps.metrics.streamError?.({ app: app.name, provider: app.provider, event: inBody.event, errorType: inBody.type });
-        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: adapter.usageStyle(style), ...(counts.model ?? model ? { model: counts.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
+        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: adapter.usageStyle(style), ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
       } catch {
         // Observation must never affect the response.
       }
     }
-    const tapStatus = tap.status();
+    // A Code Assist call that runs no model writes a row with the status only: no token counts, no tool metadata.
+    const tapStatus = plainCall ? undefined : tap.status();
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
-    const meta = httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
+    const meta = !plainCall && httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
     record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, mediaRemoved > 0 ? "media_removed" : (refused ?? geminiReason), errorPeek?.summary(), meta);
   };
 
