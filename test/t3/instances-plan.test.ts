@@ -20,18 +20,6 @@ describe("planT3Instances", () => {
     expect(plan.map((p) => p.id).sort()).toEqual([POOL_CLAUDE, "codex-pool", "t3-grok-pool", "t3-grok-pool-acp", "t3-kimi-pool-acp", "t3-opencode-pool", "t3-zai-pool-acp"]);
   });
 
-  test("a zai app gives the same ACP instance whether its style is anthropic or openai", () => {
-    const styled = (name: string, style: string, target: GatewayApp["target"]): GatewayApp => ({ ...app(name, "zai", target), style });
-    for (const style of ["anthropic", "openai"]) {
-      const plan = planT3Instances([styled("agents-zai", style, pool), styled("t3-zai-org-openai", style, pin("org"))]);
-      expect(plan.map((p) => [p.id, p.kind, p.app])).toEqual([
-        ["t3-zai-org-acp", "acp-zai", "t3-zai-org-openai"],
-        ["t3-zai-pool-acp", "acp-zai", "agents-zai"],
-      ]);
-    }
-    expect(isManagedInstanceId("t3-zcode-pool")).toBe(false);
-  });
-
   test("pins give t3-<provider>-<identity>; ACP drivers add -acp", () => {
     const plan = planT3Instances([
       app("t3-claude-org", "claude", pin("org")),

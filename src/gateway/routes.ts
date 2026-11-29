@@ -157,12 +157,16 @@ const ZAI_MESSAGES_PATH = /^\/v1\/messages(?:\/count_tokens)?$/;
  * an app of either style can be reached by a client of the other (the T3 ACP agent speaks OpenAI chat completions to the
  * pool app `agents-zai`, which is Anthropic style). A POST of a chat completions path is therefore OpenAI and a POST of
  * `/v1/messages` (or its `count_tokens`) is Anthropic, whatever the app says. The result picks the upstream base, the
- * usage tap, the error shape and the caps style, so the request log, the ledger and the limits stay correct. Any other
+ * usage tap and the error shape, so the request log, the ledger and the limits stay correct. Any other
  * path (model lists, account reads) keeps the app's style. Kimi has no such rule: its apps keep one style.
  */
 export function effectiveStyle(provider: GatewayProvider, appStyle: ApiStyle, method: string, rest: string): ApiStyle {
   if (provider !== "zai" || method.toUpperCase() !== "POST") return appStyle;
-  const path = collapseSlashes(rest).replace(/(.)\/$/, "$1");
+  // The same normal form that routeFor gives specialRoute (decoded, lower case, `;...` removed), so a path that reaches an
+  // upstream base always gets the matching usage tap and error shape. A path that has no normal form keeps its own spelling.
+  const orig = collapseSlashes(rest);
+  const n = normalisePath(orig);
+  const path = (n ? n.norm : orig).replace(/(.)\/$/, "$1");
   if (ZAI_CHAT_PATH.test(path)) return "openai";
   if (ZAI_MESSAGES_PATH.test(path)) return "anthropic";
   return appStyle;

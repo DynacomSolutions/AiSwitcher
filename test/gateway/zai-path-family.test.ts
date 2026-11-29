@@ -100,6 +100,9 @@ describe("zai effective style", () => {
       expect(effectiveStyle("zai", appStyle, "POST", "/v1/chat/completions/")).toBe("openai");
       expect(effectiveStyle("zai", appStyle, "POST", "/v1/messages")).toBe("anthropic");
       expect(effectiveStyle("zai", appStyle, "post", "/v1/messages/count_tokens")).toBe("anthropic");
+      // Odd spellings classify like routeFor does: decoded, lower case, `;...` removed.
+      for (const odd of ["/Chat/Completions", "/chat/completions;x", "/%63hat/completions", "/v1/CHAT/completions"]) expect(effectiveStyle("zai", appStyle, "POST", odd)).toBe("openai");
+      for (const odd of ["/V1/Messages", "/v1/messages;x", "/v1/%6dessages", "/v1/MESSAGES/count_tokens"]) expect(effectiveStyle("zai", appStyle, "POST", odd)).toBe("anthropic");
       expect(effectiveStyle("zai", appStyle, "GET", "/models")).toBe(appStyle);
       expect(effectiveStyle("zai", appStyle, "GET", "/v1/chat/completions")).toBe(appStyle);
       expect(effectiveStyle("zai", appStyle, "POST", "/v1/other")).toBe(appStyle);
@@ -131,6 +134,20 @@ describe("zai chat completions on an Anthropic-style app", () => {
     });
   }
 
+  for (const path of ["/Chat/Completions", "/chat/completions;x", "/%63hat/completions", "/v1/CHAT/completions"]) {
+    test(`POST ${path} goes to the OpenAI base and records usage with the openai-chat tap`, async () => {
+      await addApp(app("agents-zai", "anthropic"));
+      reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
+      const res = await post("agents-zai", path, { model: "glm-fixture", stream: true, messages: [{ role: "user", content: "hi" }] });
+      expect(res.status).toBe(200);
+      expect(urls).toEqual([`${OPENAI_BASE}/chat/completions`]);
+      expect(await res.text()).toBe(OPENAI_SSE);
+      const r = await rows();
+      expect(r).toHaveLength(1);
+      expect(r[0]).toMatchObject({ status: "ok", inputTokens: 21, outputTokens: 8, stopReason: "stop" });
+    });
+  }
+
   test("an error answer for a chat request has the OpenAI shape", async () => {
     await addApp(app("agents-zai", "anthropic"));
     const res = await createGatewayApp(deps).request("http://gw.test/agents-zai/v1/chat/completions", { method: "POST", body: "{}", headers: { authorization: "Bearer SYNTHETIC_FIXTURE-bad-token" } });
@@ -153,19 +170,29 @@ describe("zai chat completions on an Anthropic-style app", () => {
 
 describe("zai on an OpenAI-style app", () => {
   test("chat completions are unchanged: OpenAI base, openai-chat tap", async () => {
-    await addApp(app("t3-zai-dynacom-openai", "openai"));
+    await addApp(app("t3-zai-org-openai", "openai"));
     reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
-    const res = await post("t3-zai-dynacom-openai", "/chat/completions", { model: "glm-fixture", stream: true, messages: [] });
+    const res = await post("t3-zai-org-openai", "/chat/completions", { model: "glm-fixture", stream: true, messages: [] });
     expect(res.status).toBe(200);
     expect(urls).toEqual([`${OPENAI_BASE}/chat/completions`]);
     expect(await res.text()).toBe(OPENAI_SSE);
     expect((await rows())[0]).toMatchObject({ inputTokens: 21, outputTokens: 8, stopReason: "stop" });
   });
 
+  for (const path of ["/V1/Messages", "/v1/messages;x", "/v1/%6dessages"]) {
+    test(`POST ${path} reaches the Anthropic base with the anthropic tap`, async () => {
+      await addApp(app("t3-zai-org-openai", "openai"));
+      reply = () => new Response(ANTHROPIC_JSON, { headers: { "content-type": "application/json" } });
+      await post("t3-zai-org-openai", path, { model: "glm-fixture", messages: [] });
+      expect(urls).toEqual([`${ANTHROPIC_BASE}${path}`]);
+      expect((await rows())[0]).toMatchObject({ inputTokens: 12, outputTokens: 34, stopReason: "end_turn" });
+    });
+  }
+
   test("POST /v1/messages reaches the Anthropic base with the anthropic tap", async () => {
-    await addApp(app("t3-zai-dynacom-openai", "openai"));
+    await addApp(app("t3-zai-org-openai", "openai"));
     reply = () => new Response(ANTHROPIC_JSON, { headers: { "content-type": "application/json" } });
-    await post("t3-zai-dynacom-openai", "/v1/messages", { model: "glm-fixture", messages: [] });
+    await post("t3-zai-org-openai", "/v1/messages", { model: "glm-fixture", messages: [] });
     expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
     expect((await rows())[0]).toMatchObject({ inputTokens: 12, outputTokens: 34 });
   });
