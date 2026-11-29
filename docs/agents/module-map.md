@@ -93,6 +93,9 @@ src/
                              identities untouched). Wired as src/kimi.ts's
                              beforeLaunch callback (runWrapper's beforeLaunch takes
                              (configDir, resolved)); see docs/agents/claude-swap-pools.md
+    pool/gemini-pool.ts     the DERIVED Gemini `agent-pool` (no adapter, no folder, nothing stored): name, pool
+                            identity and the limits row built from the gateway member rows; members come from
+                            geminiPoolMemberNames. See docs/agents/gateway.md, "Pool entity"
   shared/              process/OS mechanics — no identity-resolution logic
     resolve-binary.ts    find the REAL claude/codex/grok/kimi/open/crush/pi binary,
                         self-recursion guard. Takes a `realBinaryName`, not a `toolName` —

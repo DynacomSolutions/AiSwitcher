@@ -548,11 +548,11 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
       const asked: string[] = [];
       const fake = (async (input: string | URL | Request) => {
         asked.push(String(input));
-        return new Response(JSON.stringify({ limits: [{ provider: "gemini", identity: "a", ...usageRow, holds: [{ kind: "rate", until: "2026-11-29T08:00:07.000Z", reason: "RESOURCE_EXHAUSTED" }] }, { provider: "gemini", identity: "b", status: "unavailable", windows: [], error: "Google blocked this login (terms of service): sign in again after checking the Google account" }] }), { status: 200 });
+        return new Response(JSON.stringify({ limits: [{ provider: "gemini", identity: "a", poolMember: true, ...usageRow, holds: [{ kind: "rate", until: "2026-11-29T08:00:07.000Z", reason: "RESOURCE_EXHAUSTED" }] }, { provider: "gemini", identity: "b", poolMember: true, status: "unavailable", windows: [], error: "Google blocked this login (terms of service): sign in again after checking the Google account" }] }), { status: 200 });
       }) as unknown as typeof fetch;
       const rows = await fetchGeminiLimits(undefined, false, { fetch: fake, secretsPath: secrets });
       expect(asked).toEqual(["http://admin.test/limits?provider=gemini"]);
-      expect(rows.map((r) => [r.identity.name, r.status])).toEqual([["a", "live"], ["b", "unavailable"]]);
+      expect(rows.map((r) => [r.identity.name, r.status])).toEqual([["a", "live"], ["b", "unavailable"], ["agent-pool", "unavailable"]]);
       const text = formatLimitsReport(rows, new Date(T0)).replace(/\x1b\[[0-9;]*m/g, "");
       expect(text).toContain("Google One AI");
       expect(text).toContain("session (5h, Gemini)");
@@ -561,9 +561,13 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
       expect(text).toContain("held: Google rate limit (RESOURCE_EXHAUSTED), serves again");
       expect(text).toContain("Google One AI credits: 12 left");
       expect(text).toContain("Google blocked this login");
+      // The derived agent-pool lists every member and names the one the gateway tries first.
+      expect(text).toContain("agent-pool");
+      expect(text).toContain("→ members: *a (active), b");
       const one = await fetchGeminiLimits("a", true, { fetch: fake, secretsPath: secrets });
       expect(asked.at(-1)).toBe("http://admin.test/limits?provider=gemini&identity=a");
       expect(one).toHaveLength(2);
+      expect(one.map((r) => r.identity.name)).toEqual(["a", "b"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

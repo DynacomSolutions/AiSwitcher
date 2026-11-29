@@ -4,6 +4,7 @@ import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolN
 import { providerForTool } from "../cli/usage/providers.ts";
 import { claudePlanLabel, resetGrantKind } from "./claude-usage-api.ts";
 import type { Identity } from "./types.ts";
+import { GEMINI_POOL_NAME, withGeminiPoolRow } from "./pool/gemini-pool.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
 
 /**
@@ -26,6 +27,8 @@ export interface GatewayLimitRow {
   manualReset?: ManualResetInfo;
   /** The gateway found the stored login dead (the provider refused its refresh token). */
   loginRevoked?: boolean;
+  /** True when the identity is in the provider's gateway pool; false when only a pinned app lists it. Absent on an older gateway. */
+  poolMember?: boolean;
   /** Gemini: the holds that stand now (a member held for a rate limit or a quota, a model with no capacity). */
   holds?: Array<{ kind: string; until: string; reason: string; model?: string; family?: string; replica?: string }>;
   /** Claude: the profile plan the gateway reads hourly (type and rate-limit tier). */
@@ -193,7 +196,7 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
   const toolName = r.provider as LimitsToolName;
   const identity: Identity = { name: r.identity, label: r.identity, configDir: "" };
   const holds = parseHolds(r.holds);
-  const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(holds ? { holds } : {}) };
+  const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(typeof r.poolMember === "boolean" ? { gatewayPoolMember: r.poolMember } : {}), ...(holds ? { holds } : {}) };
   const windows: LimitWindow[] = [];
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;
@@ -256,6 +259,11 @@ export interface LoadGatewayLimitsDeps {
   identity?: string;
   /** Requests a read-only, account-scoped usage refresh (`?fresh=1`). */
   fresh?: boolean;
+  /**
+   * The Gemini pool members known on this host. Asked only when the gateway does not mark pool members on its rows (an older
+   * version). Default: the member store of this host. A failed read means no members, never a guess.
+   */
+  geminiPoolMembers?: () => Promise<string[]>;
 }
 
 /**
@@ -269,9 +277,13 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
+    // The Gemini agent-pool is derived from the member rows (gemini-pool.ts): the gateway has no row for it, so a read of the pool
+    // reads every member and keeps the pool row.
+    const poolOnly = deps.identity === GEMINI_POOL_NAME && (deps.provider === undefined || deps.provider === "gemini");
+    const withPool = poolOnly || (deps.identity === undefined && (deps.provider === undefined || deps.provider === "gemini"));
     const query = new URLSearchParams();
     if (deps.provider) query.set("provider", deps.provider);
-    if (deps.identity) query.set("identity", deps.identity);
+    if (deps.identity && !poolOnly) query.set("identity", deps.identity);
     if (deps.fresh) query.set("fresh", "1");
     const qs = query.size > 0 ? `?${query}` : "";
     const res = await doFetch(`${url.replace(/\/+$/, "")}/limits${qs}`, {
@@ -279,7 +291,16 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
       signal: AbortSignal.timeout(deps.timeoutMs ?? 15_000),
     });
     if (!res.ok) return { configured: true, rows: [], error: res.status === 404 ? "gateway admin has no limits route yet (older version)" : `admin answered ${res.status}` };
-    return { configured: true, rows: mapGatewayLimits(await res.json()) };
+    const mapped = mapGatewayLimits(await res.json());
+    let localMembers: string[] | undefined;
+    // Only an older gateway needs the local member list: a new one marks `poolMember` on every row.
+    if (withPool && mapped.some((r) => r.toolName === "gemini" && r.gatewayPoolMember === undefined && r.identity.name !== GEMINI_POOL_NAME)
+      && !mapped.some((r) => r.toolName === "gemini" && r.gatewayPoolMember !== undefined)) {
+      const read = deps.geminiPoolMembers ?? (async () => (await import("../gateway/credentials.ts")).geminiPoolMemberNames());
+      localMembers = await read().catch(() => undefined);
+    }
+    const rows = withPool ? withGeminiPoolRow(mapped, localMembers) : mapped;
+    return { configured: true, rows: poolOnly ? rows.filter((r) => r.toolName === "gemini" && r.identity.name === GEMINI_POOL_NAME) : rows };
   } catch {
     return { configured: true, rows: [], error: "admin unreachable" };
   }
