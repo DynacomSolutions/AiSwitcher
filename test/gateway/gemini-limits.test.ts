@@ -11,10 +11,13 @@ import { geminiCreditTypes, parseCreditTypes, resetGeminiSettingsCache } from ".
 import { GeminiState, creditExtraUsage } from "../../src/gateway/gemini-state.ts";
 import {
   classifyGeminiError,
+  cleanGoogleMessage,
   creditsOfEnvelope,
   geminiFamilyOf,
   geminiScopeApplies,
+  googleErrorDetail,
   jsonShape,
+  missingScope,
   parseModelQuota,
   parseQuotaSummary,
   parseRemainingCredits,
@@ -189,6 +192,42 @@ describe("gemini limits: the credits owner setting", () => {
   });
 });
 
+describe("gemini limits: Google's refusal detail", () => {
+  test("status, first ErrorInfo reason and a cleaned message are read; a body that is not a Google error gives nothing", () => {
+    expect(googleErrorDetail(errBody(403, "PERMISSION_DENIED", [RETRY("3s"), INFO("SERVICE_DISABLED"), INFO("OTHER")], "line one\nline two"))).toEqual({ status: "PERMISSION_DENIED", reason: "SERVICE_DISABLED", message: "line one line two" });
+    expect(googleErrorDetail(JSON.stringify({ error: { code: 404 } }))).toBeUndefined();
+    expect(googleErrorDetail("<html>no</html>")).toBeUndefined();
+    expect(googleErrorDetail(JSON.stringify({ error: { status: "bad status with spaces", message: "" } }))).toBeUndefined();
+  });
+
+  test("the message is cut at 200 characters and loses tokens, addresses and long ids", () => {
+    expect(cleanGoogleMessage("word ".repeat(100))).toHaveLength(200);
+    expect(cleanGoogleMessage("Bearer abc.def ya29.SYNTHETIC_FIXTURE a@b.example 0123456789abcdef0123456789abcdef0123")).toBe("<token> <token> <email> <id>");
+    // A token with dots in its body is removed whole, not cut at the first dot.
+    expect(cleanGoogleMessage("bad ya29.a0AfB_SYNTHETIC_FIXTURE.part2-x end")).toBe("bad <token> end");
+  });
+
+  test("a short project id and a project number never stay in the message", () => {
+    const own = "SYNTHETIC_FIXTURE-fuze-4kx2m";
+    const number = "123456789012";
+    expect(cleanGoogleMessage(`Permission denied on resource project ${own}.`, own)).toBe("Permission denied on resource project <project>.");
+    expect(cleanGoogleMessage(`Cloud API has not been used in project ${number} before`, own)).toBe("Cloud API has not been used in project <project> before");
+    expect(cleanGoogleMessage(`See ${own.toLowerCase()} and ${own} twice`, own)).toBe("See <project> and <project> twice");
+    // Without the login's own id, the forms of a project reference still go.
+    expect(cleanGoogleMessage("denied for projects/other-4kx2m/locations and project=abc-123 and project 'my-proj-9' ok")).toBe("denied for projects/<project>/locations and project=<project> and project '<project>' ok");
+    expect(cleanGoogleMessage("quota 1234567 left, 12345 spare")).toBe("quota <number> left, 12345 spare");
+    // Plain words after "project" stay.
+    expect(cleanGoogleMessage("the project has no access")).toBe("the project has no access");
+  });
+
+  test("a missing scope is told from its reason or its message", () => {
+    expect(missingScope({ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" })).toBe(true);
+    expect(missingScope({ message: "Request had insufficient authentication scopes." })).toBe(true);
+    expect(missingScope({ status: "PERMISSION_DENIED", reason: "SERVICE_DISABLED" })).toBe(false);
+    expect(missingScope(undefined)).toBe(false);
+  });
+});
+
 describe("gemini limits: reading the quota from Google", () => {
   const cred = { identity: "a", accessToken: "tok-a-SYNTHETIC_FIXTURE", projectId: PROJECT };
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -230,6 +269,110 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(usage.windows).toEqual([{ label: "model quota", utilization: 60, model: "m-one", resetsAt: "2026-11-29T10:00:00.000Z" }]);
     // The fallback is never silent: the reading says why the summary is missing.
     expect(usage.note).toBe("Google quota summary not read (retrieveUserQuotaSummary answered HTTP 404); showing per-model quota only");
+  });
+
+  test("the summary call carries the reference request shape: daily host, project body, CLI user agent, gzip, no Accept", async () => {
+    const seen: Array<{ url: string; body: string; headers: Headers }> = [];
+    const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), body: String(init?.body), headers: new Headers(init?.headers) });
+      return String(input).includes("retrieveUserQuotaSummary") ? json(SUMMARY) : json({ models: {} });
+    }) as unknown as typeof fetch;
+    await fetchGeminiUsage(cred, fake, () => T0);
+    const summary = seen[0]!;
+    expect(summary.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
+    expect(JSON.parse(summary.body)).toEqual({ project: PROJECT });
+    expect(summary.headers.get("user-agent")).toMatch(/^antigravity\/cli\/\d+\.\d+\.\d+ \(aidev_client; os_type=\w+; arch=\w+; cl=\d{6,}; auth_method=consumer\)$/);
+    expect(summary.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
+    expect(summary.headers.get("content-type")).toBe("application/json");
+    expect(summary.headers.get("accept-encoding")).toBe("gzip");
+    expect(summary.headers.has("accept")).toBe(false);
+    expect([...summary.headers.keys()].sort()).toEqual(["accept-encoding", "authorization", "content-type", "user-agent"]);
+  });
+
+  test("a refused summary names Google's status and reason in the note, and one log line carries them with no token", async () => {
+    const refusal = JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "The caller does not have permission for project SYNTHETIC_FIXTURE_ProjectNameWithMoreThanThirtyTwoChars using Bearer ya29.SYNTHETIC_FIXTURE-token by user@example.com", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "SERVICE_DISABLED" }] } });
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? new Response(refusal, { status: 403 }) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } }))) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const usage = await fetchGeminiUsage(cred, fake, () => T0, undefined, (l) => lines.push(l), "a");
+    expect(usage.status).toBe("live");
+    expect(usage.note).toStartWith("Google quota summary not read (HTTP 403 PERMISSION_DENIED: SERVICE_DISABLED (The caller does not have permission for project <id> using <token> by <email>");
+    expect(usage.note).toEndWith("); showing per-model quota only");
+    expect(usage.note).not.toContain("ya29");
+    expect(usage.note).not.toContain("user@example.com");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ event: "gemini-quota-summary-refused", identity: "a", http: 403, status: "PERMISSION_DENIED", reason: "SERVICE_DISABLED" });
+    expect(lines[0]).not.toContain("ya29");
+    expect(lines[0]).not.toContain("tok-a-SYNTHETIC_FIXTURE");
+    expect(lines[0]).not.toContain("user@example.com");
+  });
+
+  test("a refusal that names the login's own short project id and a project number keeps both out of the note and the log line", async () => {
+    const own = "SYNTHETIC_FIXTURE-fuze-4kx2m";
+    const number = "123456789012";
+    const refusal = JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: `Permission denied on resource project ${own}. API has not been used in project ${number} before.`, details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "SERVICE_DISABLED" }] } });
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? new Response(refusal, { status: 403 }) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } }))) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const usage = await fetchGeminiUsage({ ...cred, projectId: own }, fake, () => T0, undefined, (l) => lines.push(l), "a");
+    expect(usage.note).toContain("<project>");
+    expect(usage.note).not.toContain(own);
+    expect(usage.note).not.toContain(number);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(own);
+    expect(lines[0]).not.toContain(number);
+  });
+
+  test("a refusal for a missing scope says the login needs a new sign-in", async () => {
+    const refusal = JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "Request had insufficient authentication scopes.", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }] } });
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? new Response(refusal, { status: 403 }) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } }))) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const usage = await fetchGeminiUsage(cred, fake, () => T0, undefined, (l) => lines.push(l));
+    expect(usage.note).toContain("HTTP 403 PERMISSION_DENIED: ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+    expect(usage.note).toContain("the login lacks a Google scope, sign in again on the console Auth page");
+    expect(JSON.parse(lines[0]!)).toMatchObject({ action: "sign-in-again" });
+  });
+
+  test("a refusal with a body that is not a Google error keeps the plain note and still logs the status", async () => {
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? new Response("<html>denied</html>", { status: 403 }) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } }))) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const usage = await fetchGeminiUsage(cred, fake, () => T0, undefined, (l) => lines.push(l));
+    expect(usage.note).toBe("Google quota summary not read (retrieveUserQuotaSummary answered HTTP 403); showing per-model quota only");
+    expect(JSON.parse(lines[0]!)).toEqual({ event: "gemini-quota-summary-refused", http: 403 });
+  });
+
+  test("the usage fetcher logs a repeated refusal once for each identity", async () => {
+    const refusal = JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "no", details: [] } });
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? new Response(refusal, { status: 403 }) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } }))) as unknown as typeof fetch;
+    const logged: string[] = [];
+    const fetcher = withGeminiUsage({ get: async (_p, identity) => ({ ...cred, identity }) }, new GeminiState(), (async () => undefined) as never, fake, () => T0, (l) => logged.push(l));
+    await fetcher("gemini", "a");
+    await fetcher("gemini", "a");
+    await fetcher("gemini", "b");
+    expect(logged.map((l) => (JSON.parse(l) as { identity: string }).identity)).toEqual(["a", "b"]);
+  });
+
+  test("a good read clears the once-only log of that login, and a full log says so once", async () => {
+    const refusal = JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "no", details: [] } });
+    const model = json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } });
+    const summaryOk = json({ quotaSummary: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5, resetTime: "2026-11-29T10:00:00Z" }] } });
+    let refuse = true;
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? (refuse ? new Response(refusal, { status: 403 }) : summaryOk.clone()) : model.clone())) as unknown as typeof fetch;
+    const logged: string[] = [];
+    const fetcher = withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, fake, () => T0, (l) => logged.push(l));
+    await fetcher("gemini", "a");
+    await fetcher("gemini", "a");
+    expect(logged).toHaveLength(1);
+    refuse = false;
+    await fetcher("gemini", "a");
+    refuse = true;
+    await fetcher("gemini", "a");
+    expect(logged).toHaveLength(2);
+    // Past 64 lines, one "cap reached" line is logged and no more.
+    const many: string[] = [];
+    const capped = withGeminiUsage({ get: async (_p, identity) => ({ ...cred, identity }) }, new GeminiState(), (async () => undefined) as never, fake, () => T0, (l) => many.push(l));
+    for (let i = 0; i < 70; i++) await capped("gemini", `id-${i}`);
+    for (let i = 0; i < 70; i++) await capped("gemini", `id-${i}`);
+    expect(many).toHaveLength(65);
+    expect(many.filter((l) => l.includes("gemini-quota-log-cap-reached"))).toHaveLength(1);
   });
 
   test("a summary that holds no usable bucket logs its key paths once, never a value, and the reading carries the note", async () => {
