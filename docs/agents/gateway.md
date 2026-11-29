@@ -491,15 +491,23 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     OAuth grant is needed for more. When Google sends no weekly figure the reading carries the note `Google gave no weekly limit (its
     answer names: 5-hour); only the 5-hour limit is shown`. A weekly figure is never invented. With no Gemini 5-hour figure the reading is
     an `unavailable` row with the reasons (and the verification step when Google asked for it), not a per-model fallback.
-  - *CLI call first.* `fetchGeminiUsage` first posts `retrieveUserQuota {"project"}` to the production host with the Gemini CLI headers
-    (`User-Agent: GeminiCLI/<version>/<model> (<platform>; <arch>; <surface>)`, bearer, JSON; `AIS_GATEWAY_GEMINI_CLI_USER_AGENT`
-    replaces the default). It is the call behind `/stats` in `@google/gemini-cli` v0.67.0 (`core/src/config/config.ts` `refreshUserQuota`,
-    `core/src/code_assist/server.ts` `retrieveUserQuota`). Its answer is `buckets[]` of `{modelId, tokenType, remainingFraction,
-    remainingAmount, resetTime}` (`core/src/code_assist/types.ts` `BucketInfo`): per model, with NO 5-hour or monthly window name. So
-    it gives a window only when a bucket's own words name one (`parseCliQuota`), and the summary is read unless the CLI answer
-    already names both the 5-hour and the weekly window. CodexBar notes that Google stopped Gemini CLI OAuth for consumer Ultra accounts on 2026-06-18
-    (`retrieveUserQuota` then answers 403 `SUBSCRIPTION_REQUIRED`); the summary stays the real source of the 5-hour figure.
-    `retrieveUserQuotaSummary` is NOT in gemini-cli; it is an Antigravity method (cortexkit antigravity-auth, cq, sub2api).
+  - *Gemini CLI quota call: not used (row 24.444).* The open-source `@google/gemini-cli` v0.67.0 reads quota with `retrieveUserQuota
+    {"project"}` on the production host (`cloudcode-pa.googleapis.com`, method `v1internal:retrieveUserQuota`). It is the call behind
+    `/stats`: `refreshUserQuota` in
+    [`packages/core/src/config/config.ts`](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/config/config.ts)
+    and `retrieveUserQuota` in
+    [`packages/core/src/code_assist/server.ts`](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/code_assist/server.ts).
+    The answer is `buckets[]` of `{modelId, tokenType, remainingFraction, remainingAmount, resetTime}` (`BucketInfo` in
+    [`packages/core/src/code_assist/types.ts`](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/code_assist/types.ts)):
+    one bucket for each model, with NO 5-hour or weekly window name. AIS does NOT make this call, for three reasons. (1) Google refuses it
+    for consumer Ultra logins with 403 `SUBSCRIPTION_REQUIRED` (CodexBar notes that Google stopped Gemini CLI OAuth for consumer Ultra
+    accounts on 2026-06-18), so it fails on every poll. (2) Even when it answers, it gives per-model buckets, not the two windows of the
+    web page. (3) It would send a `GeminiCLI` `User-Agent` with the Antigravity OAuth token to the production host on every poll: a
+    client mismatch that Google can see, with a risk of a ban. The code for it was removed; do not add it back. The one source is
+    `retrieveUserQuotaSummary` (an Antigravity method, not in gemini-cli; cortexkit antigravity-auth, cq, sub2api), which gives the
+    5-hour and weekly buckets that match the web page. The 3p-5h, 3p-weekly and per-model windows are dropped on purpose: a Claude or
+    GPT-OSS request through the gemini provider has no pre-emptive reserve and no pick figure; only the reactive `QUOTA_EXHAUSTED`
+    holds protect it.
   - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` and `gemini-argon-wtu-weekly` become windows with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
@@ -522,15 +530,15 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. The default `User-Agent` names a real CLI build (`1.5.8`,
     `cl=1020628950`), not the old stand-in `1.0.0 cl=0`. A refused call (HTTP error) puts Google's `error.status`, the first
     `ErrorInfo.reason` and the first 200 characters of `error.message` in the error reading (`HTTP 403 PERMISSION_DENIED: <reason>
-    (<message>)`), and in one log line `gemini-quota-summary-refused` for each identity and gateway instance. EVERY refused quota call
-    (CLI call and summary) also logs one `gemini-quota-refused-details` line with the whole `error.details` array after redaction
+    (<message>)`), and in one log line `gemini-quota-summary-refused` for each identity and gateway instance. A refused quota call
+    also logs one `gemini-quota-refused-details` line with the whole `error.details` array after redaction
     (`redactedErrorDetails`: links cut to their host, tokens, addresses, project references and long ids removed, keys that are not plain
     identifiers shown as `<key>`, at most depth 6, 20 entries, 4 KiB). Its purpose: read the 403 `VALIDATION_REQUIRED` detail of the
     consumer grant in the release logs. The body is read in chunks up to 64 KiB, then the stream is cancelled. `cleanGoogleMessage` removes
     tokens (`ya29.` tokens with dots too), addresses, the login's own `projectId` (every place, as `<project>`), `projects/<x>`,
-    `project=<x>`, the id after the word `project`, runs of 32 or more id characters, and runs of 6 or more digits (project numbers).
-    A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts after
-    a good read, and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
+    `project=<x>`, the id after the word `project`, `projectId`, `project_id` or `projects:`, the value of a JSON `"project"` key, runs of 32 or more id characters, and runs of 6 or more digits (project numbers).
+    A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts only after a read in which the
+    summary call was answered (a refused call never clears it, so a refusal logs once, however many polls), and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
     (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
     `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
     `fetchAvailableModels` still worked) means Google wants the account owner to verify the account. One rule detects it everywhere

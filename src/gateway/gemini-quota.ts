@@ -1,20 +1,14 @@
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import {
-  GEMINI_CLI_QUOTA_METHOD,
   GEMINI_DAILY_BASE,
-  GEMINI_PROD_BASE,
   GEMINI_QUOTA_METHOD,
-  geminiCliUserAgent,
-  geminiFamilyOf,
   googleErrorDetail,
   jsonShape,
   missingScope,
-  parseCliQuota,
   parseQuotaSummary,
   redactedErrorDetails,
   validationRequiredText,
   validationUrlHost,
-  type GeminiCliBucket,
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
@@ -28,17 +22,14 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
 /**
  * The quota windows of one Google One AI Ultra login, read from Google. The Gemini web usage page shows exactly two limits: "Current
  * usage" (the 5-hour pool) and "Weekly limit" (owner fact, 29 Nov 2026; there is no monthly limit). So the reading holds at most two
- * windows: the 5-hour and the weekly window. No monthly, third-party, Argon or per-model window is shown. The sources, in order:
- * 1. `retrieveUserQuota {"project"}` on the production host with the Gemini CLI's own headers: the call behind `/stats` in
- *    `@google/gemini-cli`. Its answer is `buckets[]` for each model; the CLI type names no window, so it gives a window only when a
- *    bucket's own words name one.
- * 2. `retrieveUserQuotaSummary {"project"}` on the daily host (an Antigravity method, not used by the CLI): groups of buckets
- *    (`gemini-5h`, `gemini-weekly`, `3p-5h`, ...) with `remainingFraction` and `resetTime`. It is read unless the CLI already named
- *    both windows. Only its Gemini 5-hour and weekly buckets are windows.
- * Both are real readings from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the usage
- * source then keeps the last good figure as stale and the limits page shows the reason. When Google gives no weekly limit, the
- * reading says so in `note`; a weekly figure is never invented. When Google refuses a call with `VALIDATION_REQUIRED`, the note (or
- * the error) holds the account verification step.
+ * windows: the 5-hour and the weekly window. No monthly, third-party, Argon or per-model window is shown. The one source is
+ * `retrieveUserQuotaSummary {"project"}` on the daily host (an Antigravity method): groups of buckets (`gemini-5h`, `gemini-weekly`,
+ * `3p-5h`, ...) with `remainingFraction` and `resetTime`. Only its Gemini 5-hour and weekly buckets are windows. The Gemini CLI's own
+ * `retrieveUserQuota` call is NOT made (see `docs/agents/gateway.md`, "Gemini CLI quota call: not used"). The reading is real data
+ * from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the usage source then keeps the last
+ * good figure as stale and the limits page shows the reason. When Google gives no weekly limit, the reading says so in `note`; a
+ * weekly figure is never invented. When Google refuses the call with `VALIDATION_REQUIRED`, the note (or the error) holds the account
+ * verification step.
  */
 
 const READ_TIMEOUT_MS = 10_000;
@@ -134,27 +125,11 @@ export function geminiQuotaHeaders(accessToken: string): Record<string, string> 
   return { "user-agent": geminiUserAgent(), authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
 }
 
-/**
- * The headers of a Gemini CLI call (`requestPost` in `@google/gemini-cli-core`): the CLI `User-Agent`, the bearer token and JSON content.
- * The CLI sends no other header of its own.
- */
-export function geminiCliQuotaHeaders(accessToken: string): Record<string, string> {
-  return { "user-agent": geminiCliUserAgent(), authorization: `Bearer ${accessToken}`, "content-type": "application/json" };
-}
-
-interface Target {
-  base: string;
-  headers: (accessToken: string) => Record<string, string>;
-}
-
-const ANTIGRAVITY: Target = { base: GEMINI_DAILY_BASE, headers: geminiQuotaHeaders };
-const CLI: Target = { base: GEMINI_PROD_BASE, headers: geminiCliQuotaHeaders };
-
-async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, target: Target = ANTIGRAVITY): Promise<PostResult> {
+async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
   try {
-    const res = await doFetch(`${target.base}/v1internal:${method}`, {
+    const res = await doFetch(`${GEMINI_DAILY_BASE}/v1internal:${method}`, {
       method: "POST",
-      headers: target.headers(cred.accessToken),
+      headers: geminiQuotaHeaders(cred.accessToken),
       body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) : AbortSignal.timeout(READ_TIMEOUT_MS),
       redirect: "manual",
@@ -174,8 +149,6 @@ async function postJson(cred: ProviderCredential, method: string, body: string, 
 }
 
 type Window = NonNullable<PoolUsage["windows"]>[number];
-type CliKnown = GeminiCliBucket & { remaining: number };
-
 /**
  * The two windows the reading shows, as the Gemini web usage page shows them (owner fact, 29 Nov 2026): "Current usage" (the 5-hour
  * pool) and "Weekly limit". The page has no monthly limit. Per-model, third-party and Argon windows are left out.
@@ -184,14 +157,16 @@ const SHOWN_WINDOWS: ReadonlySet<string> = new Set(["5h", "weekly"]);
 const FIVE_HOUR = "five-hour";
 const SEVEN_DAY = "seven-day";
 const windowText = (w: string): string => (w === "5h" ? "5-hour" : w === "weekly" ? "weekly" : w);
-const hasLabel = (windows: Window[], label: string): boolean => windows.some((w) => w.label === label);
-
-/** The CLI buckets whose own words name a shown window, as Gemini-scope windows. A third-party model's bucket is left out. */
-function cliWindows(buckets: CliKnown[]): Window[] {
-  return buckets
-    .filter((b) => b.window !== undefined && SHOWN_WINDOWS.has(b.window) && geminiFamilyOf(b.model) !== "Third-party")
-    .map((b) => ({ label: b.window === "5h" ? FIVE_HOUR : SEVEN_DAY, utilization: pct(b.remaining), model: "Gemini", ...(b.resetsAt ? { resetsAt: b.resetsAt } : {}) }));
+/** One window for each label: when a label appears more than once, the one with the highest use stays. Order of first sight is kept. */
+function onePerLabel(windows: Window[]): Window[] {
+  const best = new Map<string, Window>();
+  for (const w of windows) {
+    const have = best.get(w.label);
+    if (have === undefined || w.utilization > have.utilization) best.set(w.label, w);
+  }
+  return [...best.values()];
 }
+const hasLabel = (windows: Window[], label: string): boolean => windows.some((w) => w.label === label);
 
 /** The Gemini-scope 5-hour and weekly buckets of the summary (a bucket with no scope counts as Gemini). */
 const isShown = (b: GeminiQuotaBucket): boolean => SHOWN_WINDOWS.has(b.window) && (b.scope === undefined || b.scope === "Gemini");
@@ -215,53 +190,32 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
   const projectBody = JSON.stringify({ project: cred.projectId });
   const offered = new Set<string>();
-  // 1. The CLI's own call.
-  const cli = await postJson(cred, GEMINI_CLI_QUOTA_METHOD, projectBody, doFetch, signal, CLI);
-  let cliBuckets: GeminiCliBucket[] = [];
-  let cliWhy = "";
-  if (cli.ok) {
-    const parsed = parseCliQuota(cli.json, now());
-    if (parsed) cliBuckets = parsed;
-    else {
-      cliWhy = `${GEMINI_CLI_QUOTA_METHOD} answered an unknown shape`;
-      log?.(JSON.stringify({ event: "gemini-quota-cli-shape", keys: jsonShape(cli.json) }));
-    }
-  } else {
-    cliWhy = cli.error;
-    logRefusedDetails(log, GEMINI_CLI_QUOTA_METHOD, cli, identity);
-  }
-  const cliKnown = cliBuckets.filter((b): b is CliKnown => b.remaining !== undefined);
-  for (const b of cliBuckets) if (b.window) offered.add(b.window);
-  let windows = cliWindows(cliKnown);
-  // 2. The summary, unless the CLI answer already named both shown windows.
+  let windows: Window[] = [];
   const unknown: string[] = [];
   let why = "";
-  let summary: PostResult | undefined;
-  if (!(hasLabel(windows, FIVE_HOUR) && hasLabel(windows, SEVEN_DAY))) {
-    summary = await postJson(cred, GEMINI_QUOTA_METHOD, projectBody, doFetch, signal);
-    if (summary.ok) {
-      const parsed = parseQuotaSummary(summary.json, now());
-      for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini") offered.add(b.window);
-      const known = (parsed ?? []).filter((b): b is GeminiQuotaBucket & { remaining: number } => b.remaining !== undefined && isShown(b));
-      for (const b of parsed ?? []) if (b.remaining === undefined && isShown(b)) unknown.push(unknownBucketText(b));
-      if (known.length > 0) windows = [...known.map(bucketWindow), ...windows.filter((w) => !known.some((k) => bucketLabel(k) === w.label))];
-      else {
-        why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour or weekly figure for Gemini` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
-        log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
-      }
-    } else {
-      why = summary.error;
-      if (summary.http !== undefined) {
-        const urlHost = hostOf(summary.detail);
-        log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true, ...(urlHost ? { validationUrlHost: urlHost } : {}) } : {}) }));
-      }
-      logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
+  const summary = await postJson(cred, GEMINI_QUOTA_METHOD, projectBody, doFetch, signal);
+  if (summary.ok) {
+    const parsed = parseQuotaSummary(summary.json, now());
+    for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini") offered.add(b.window);
+    const known = (parsed ?? []).filter((b): b is GeminiQuotaBucket & { remaining: number } => b.remaining !== undefined && isShown(b));
+    for (const b of parsed ?? []) if (b.remaining === undefined && isShown(b)) unknown.push(unknownBucketText(b));
+    windows = onePerLabel(known.map(bucketWindow));
+    if (known.length === 0) {
+      why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour or weekly figure for Gemini` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
+      log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
     }
+  } else {
+    why = summary.error;
+    if (summary.http !== undefined) {
+      const urlHost = hostOf(summary.detail);
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true, ...(urlHost ? { validationUrlHost: urlHost } : {}) } : {}) }));
+    }
+    logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
   }
   // Google asks the owner to verify the account: the note says how (the link may carry account ids, so it stays out of every log line).
-  const verify = [cli, summary].map((r) => (r && !r.ok ? r.detail : undefined)).find((d) => d?.validationRequired);
+  const verify = summary.ok ? undefined : summary.detail?.validationRequired ? summary.detail : undefined;
   const verifyText = verify ? validationRequiredText(verify.validationUrl) : undefined;
-  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${[cliWhy, why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure for Gemini` : "Google gave no 5-hour limit")].filter(Boolean).join("; ")}${verifyText ? `. ${verifyText}` : ""}`);
+  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure for Gemini` : "Google gave no 5-hour limit")}${verifyText ? `. ${verifyText}` : ""}`);
   const notes: string[] = [];
   if (!hasLabel(windows, SEVEN_DAY)) {
     const names = [...offered].sort().map(windowText).join(", ");
@@ -315,7 +269,8 @@ export function withGeminiUsage(
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
     const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce(identity), identity);
-    // A good read ends the trouble of this login: if it breaks again, the line is logged again.
+    // A read where the one quota call was answered ends the trouble of this login: if it breaks again, the line is logged again. A
+    // refused call keeps the once-only log. The summary call is the only call, so a reading that is not `unavailable` has no refusal.
     if (usage.status !== "unavailable") logged.delete(identity);
     const extra = creditExtraUsage(state.creditsOf(identity), geminiCreditTypes().length > 0, state.replica);
     return extra && usage.status !== "unavailable" ? { ...usage, extraUsage: extra } : usage;

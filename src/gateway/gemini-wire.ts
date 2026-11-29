@@ -465,6 +465,9 @@ function scrubGoogleText(text: string, projectId?: string): string {
     .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "<email>")
     .replace(/\bprojects\/[\w.-]+/gi, "projects/<project>")
     .replace(/\bproject=[^\s&"',;)]+/gi, "project=<project>")
+    .replace(/\b(project_?id)(\s*[:=]\s*|\s+(?=[\w.-]*[\d-]))(["'`]?)[\w.-]+\3/gi, "$1$2$3<project>$3")
+    .replace(/\bprojects:\s*(["'`]?)[\w.-]+\1/gi, "projects: $1<project>$1")
+    .replace(/(["'`]project["'`]\s*:\s*)(["'`])[^"'`]*\2/gi, "$1$2<project>$2")
     .replace(/\bproject((?:\s+|\s*[:#'"`]\s*)['"`]?)(?=[\w-]*[\d-])[\w-]{3,}/gi, "project$1<project>")
     .replace(/[A-Za-z0-9_-]{32,}/g, "<id>")
     .replace(/\d{6,}/g, "<number>")
@@ -842,55 +845,6 @@ export function parseModelQuota(body: unknown, now: number = Date.now()): Gemini
 
 /** The upstream request of the quota summary. */
 export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";
-
-/** The method of the Gemini CLI's own quota call (`/stats`, `refreshUserQuota` in `@google/gemini-cli-core`): it answers `{ buckets: [...] }` for each model. */
-export const GEMINI_CLI_QUOTA_METHOD = "retrieveUserQuota";
-
-/** The version of `@google/gemini-cli` whose wire the quota call copies. */
-const GEMINI_CLI_VERSION = "0.67.0";
-
-/** The `User-Agent` of the CLI's own calls (`GeminiCLI/<version>/<model> (<platform>; <arch>; <surface>)`). `AIS_GATEWAY_GEMINI_CLI_USER_AGENT` replaces it. */
-export const geminiCliUserAgent = (env: Record<string, string | undefined> = process.env): string => env.AIS_GATEWAY_GEMINI_CLI_USER_AGENT?.trim() || `GeminiCLI/${GEMINI_CLI_VERSION}/gemini-2.5-pro (linux; x64; terminal)`;
-
-/**
- * One bucket of the CLI quota answer (`BucketInfo`: `modelId`, `tokenType`, `remainingFraction`, `remainingAmount`, `resetTime`). `window` is set
- * only when the bucket's own words (`tokenType` or `modelId`) name a 5h or weekly window; the CLI type names none, so the usual bucket is per model.
- * `remaining` is absent when the share is unknown (display only, never a figure).
- */
-export interface GeminiCliBucket {
-  model: string;
-  tokenType?: string;
-  window?: "5h" | "weekly" | "monthly";
-  remaining?: number;
-  resetsAt?: string;
-}
-
-/**
- * The buckets of the CLI quota answer (top-level `buckets[]`, as the CLI reads it). A bucket needs a `modelId`. The share follows the same
- * zero rule as the other readers (`inferRemaining`): never zero without proof. `remainingAmount` alone gives no share (the limit is unknown).
- * Undefined when the body has no `buckets` list. A bucket named twice (same model and token type) is one bucket; a known share wins.
- */
-export function parseCliQuota(body: unknown, now: number = Date.now()): GeminiCliBucket[] | undefined {
-  if (!isObj(body) || !Array.isArray(body.buckets)) return undefined;
-  const objects = body.buckets.filter(isObj);
-  const fieldProved = objects.some((b) => Number.isFinite(statedRemaining(b)));
-  const byKey = new Map<string, GeminiCliBucket>();
-  for (const b of objects) {
-    const model = typeof b.modelId === "string" ? b.modelId : typeof b.model_id === "string" ? b.model_id : "";
-    if (model === "") continue;
-    const tokenType = typeof b.tokenType === "string" ? b.tokenType : typeof b.token_type === "string" ? b.token_type : undefined;
-    const resetsAt = instantOf(b.resetTime ?? b.reset_time);
-    const frac = inferRemaining(b, resetsAt, fieldProved, now);
-    const known = Number.isFinite(frac);
-    if (!known && resetsAt === undefined) continue;
-    const named = windowName(tokenType, model);
-    const bucket: GeminiCliBucket = { model, ...(tokenType ? { tokenType } : {}), ...(named === "5h" || named === "weekly" || named === "monthly" ? { window: named } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) };
-    const key = `${model}\u0000${tokenType ?? ""}`;
-    const have = byKey.get(key);
-    if (have === undefined || (have.remaining === undefined && bucket.remaining !== undefined)) byKey.set(key, bucket);
-  }
-  return [...byKey.values()];
-}
 
 /** A key of an error detail that may be logged: a plain identifier, with a leading `@` allowed (`@type`). Any other key shows as `<key>`. */
 const SAFE_DETAIL_KEY = /^@?[A-Za-z_][A-Za-z0-9_]{0,40}$/;
