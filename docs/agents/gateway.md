@@ -5,7 +5,7 @@ _Read before wiring a cluster app to a provider, or before touching `src/cli/gat
 ## When to use it
 
 Use the gateway when a cluster app needs to call a provider that AIS already holds a
-subscription login for (Claude, Codex, Kimi, Grok, Z.AI, Alibaba, OpenCode Go). The
+subscription login for (Claude, Codex, Kimi, Grok, Z.AI, Alibaba, OpenCode Go, Google One AI Ultra). The
 app keeps the provider's real SDK and changes only its base URL and API key. AIS
 swaps in the live login and refreshes it, so one refresh in AIS fixes every app, and
 every request is recorded against the app that made it. Do not copy provider
@@ -275,6 +275,62 @@ back; meeting it is the app's job.
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
   not one of them.
+
+- **gemini** (gemini style only): the Google One AI Ultra subscription through the Antigravity route. See "Gemini
+  (Google One AI Ultra, Antigravity)" below. Risk: this route is the owner's choice and is against Google's terms
+  (29 Nov 2026).
+
+### Gemini (Google One AI Ultra, Antigravity)
+
+**Risk note.** Google's terms do not allow this use of a subscription login. The owner chose to build it and to accept
+a suspension of the account (29 Nov 2026). The gateway never hides the risk: an upstream suspension reaches the client
+as a clear error and is never retried. Every wire fact comes from third-party open-source Antigravity clients, not from
+Google, and none is proven live from this host. Do not call the route stable.
+
+Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure request and answer transforms),
+`gemini-grant.ts` (the stored grant), usage tap style `gemini` in `usage.ts`, list code in `models-union.ts`.
+
+- **App.** `ais gateway app add <name> --provider=gemini --pool` (or `--identity=`). The style is `gemini` and is filled in.
+  A client uses the public Gemini API with the base URL `<proxy>/<app>/v1beta` and the gateway token in `x-goog-api-key`
+  (or any header the gateway accepts). `?key=` is never read.
+- **Routes served.** `POST /<app>/v1beta/models/<model>:streamGenerateContent?alt=sse`, `:generateContent` and `:countTokens`
+  (`v1` and `v1alpha` prefixes work too). `GET /<app>/v1beta/models` and `/models` (the union of the members' lists) and
+  `GET /<app>/v1beta/models/<id>` (one entry; 404 when no member has it). Every other path is denied with 404 and no
+  upstream call, so a member's login never reaches another Google endpoint.
+- **Request.** The body is wrapped by byte concatenation (no parse, no second copy) in the v1internal envelope
+  `{project, requestId: "agent/<uuid>/<epoch ms>/<uuid>/1", model, userAgent: "antigravity", requestType: "agent", request: <client body>}`.
+  The model comes from the path (so an app's model allowlist and the ledger see it). The project comes from the member's grant.
+  `:countTokens` sends `{request: {model: "models/<id>", contents}}` (not proven live). Upstream host: `daily-cloudcode-pa`
+  first; one retry on `cloudcode-pa` only when the first host cannot be reached or answers 404, 500, 502 or 504 (never after
+  401, 403, 412, 429 or 503). Headers: the member's Bearer token, `Content-Type: application/json`, the Antigravity
+  `User-Agent` (`AIS_GATEWAY_GEMINI_USER_AGENT` replaces its default, a stand-in version, when the real client moves on), no
+  `Accept`, and none of the client's own `x-goog-*` or `user-agent` headers. A body over the 32 MiB replay cap is refused
+  with 413 (the wrapper needs the whole body).
+- **Answer.** Each answer or SSE `data:` line `{response, traceId, remainingCredits?}` is unwrapped to `response`. A stream stays
+  a stream: each line leaves when it is whole, and at most one unfinished line (8 MiB cap, then the stream errors) is held.
+  Other SSE lines pass as they are. The unwrap runs after every quota and failover decision.
+- **Usage.** The tap reads `usageMetadata` (cumulative; the last event wins): `promptTokenCount` includes the cached tokens, so
+  input = prompt minus `cachedContentTokenCount`; output = `candidatesTokenCount` + `thoughtsTokenCount`. `modelVersion` names the
+  model, `finishReason` is the stop reason, `functionCall` parts are tool calls (names only). Cost is an ESTIMATE from
+  `model-pricing.ts`; an unknown model has no estimate and counts as unpriced. A subscription has no real per-call cost.
+- **Errors.** A Google error body (`{error: {code, message, status, details}}`) passes unchanged, so clients read `RetryInfo`.
+  Gateway errors use the same shape with a Google status name. A body that is not a Google error (an edge's HTML) becomes one with
+  the upstream status and a fixed sentence. A 429 with `ErrorInfo.reason` `QUOTA_EXHAUSTED` proves a long exhaustion: the pool
+  moves to the next member and holds the first until `quotaResetDelay`. A short `RetryInfo` 429 passes through. **Suspension:**
+  403 `TOS_VIOLATION`, or 412 `FAILED_PRECONDITION` that says suspended, answers with the same status, the message "AIS gateway:
+  Google has suspended this Antigravity login ..." and `x-ais-gateway-error: upstream_suspended`. The gateway does not retry it
+  and does not try the second host. Holding or retiring the member is NOT done yet (step 4 of the board epic).
+- **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota), mapped to
+  `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}` (quota figures are left out). The pool list is the union by id
+  (`mergeModelLists`). The model list check (`models-check.ts`) has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the
+  same way; its fetch allows this one POST and memoises it by URL, login and body.
+- **Grant.** The member store keeps `<members root>/gemini/<identity>/gemini-oauth.json`
+  `{accessToken, refreshToken, expiresAt (epoch ms), projectId}` and the registry `<members root>/gemini/identities.json`
+  (`GeminiGrant` in `types.ts`, `gemini-grant.ts`). A missing or incomplete grant is a logged-out member. The console login
+  writes the grant. The adapter has `refreshable: false`: the access token lasts about an hour, and the refresh is the console
+  login's work (branch `gateway-gemini-login`). Until it is wired, an expired token is sent as it is and the upstream answers 401.
+- **Not done in this step.** Limits and reset readings (`retrieveUserQuotaSummary`), credit use (`GOOGLE_ONE_AI`), and the hold and retire logic.
+  Gemini is therefore not in `LIMITS_PROVIDERS`, `USAGE_READER_PROVIDERS` or the pool reset view, and it is listed as an unsupported auto-reset provider.
 
 ### Extra routes (`src/gateway/routes.ts`)
 

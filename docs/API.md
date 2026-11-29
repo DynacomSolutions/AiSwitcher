@@ -717,7 +717,7 @@ After 60 seconds the provider reads that are not done show a `timeout` stage and
 Without a gateway admin, both routes answer `{ "configured": false }`.
 
 `id` is `<provider>.<identity>` for an identity and `pool.<provider>` for the pool of a provider that has a pool app. An identity key has no dot.
-A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `ali`, `opencode`.
+A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `ali`, `opencode`, `gemini`.
 
 The index answers `{ configured, generatedAt, rows: [{ id, provider, kind, name, members?, upstreamOk, upstreamCount, upstreamFailedStage?, apps, mismatches }] }`.
 `mismatches` counts the apps whose list differs or fails (a revoked app is not counted). It counts a failed provider read once when the entry has no app to compare.

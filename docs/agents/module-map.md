@@ -260,6 +260,10 @@ src/
                              provider list against the list of each app, with the result of each
                              stage; reuses models-union.ts and routes.ts), admin route
                              `GET /models-check`, console page apps/web/src/pages/models.tsx
+                           Gemini (Google One AI Ultra, Antigravity): src/gateway/providers/gemini.ts
+                             (adapter), gemini-wire.ts (v1internal envelope, answer unwrap, errors,
+                             list mapping), gemini-grant.ts (stored grant and registry paths); the owner's
+                             choice, against Google's terms: see gateway.md, "Gemini"
     version.ts               `ais version` (reads package.json)
     help.ts                   `ais help` / bare `ais` / `--help`/`-h`
     update.ts                 `ais update`: re-downloads whichever of claude/codex/grok/kimi/

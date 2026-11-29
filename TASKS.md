@@ -570,3 +570,12 @@ ETA: 2026-12-12 18:00 ICT
 | 410 | Move gateway metrics to the HoardDB VictoriaMetrics engine | todo | | | | | Waits on .cluster 187.848 (open PR https://github.com/DynacomSolutions/.cluster/pull/3665).<br>Same write and query API, so only the scrape target changes. |
 | 411 | Emit metadata-only OTLP GenAI spans with traceparent from the gateway | todo | | | 23.407 | | Async and bounded, drop-counted like `LedgerBuffer`. Never block a stream.<br>Target: the HoardDB VictoriaTraces engine (new HoardDB epic, added 28 Nov).<br>Add a child span for each failover attempt. |
 | 412 | Run sampled LLM-judge evals over the encrypted session transcripts | todo | | | | | Arize Phoenix on CNPG Postgres, internal ClusterIP only.<br>Batch job, about 5% sample. Redact before the judge.<br>Judge calls go through ais-gateway. Thomas sets the judge budget before start. |
+
+## 24. Google One Ultra (Antigravity) in AIS
+ETA: 2026-12-06 18:00 ICT
+- Google One AI Ultra subscription behind the AIS gateway, through the Antigravity route.
+- The route is the owner's choice against Google's terms (29 Nov).
+
+| ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
+|---|---|---|---|---|---|---|---|
+| 422 | Gemini provider in the gateway: v1internal envelope, answer unwrap, usage tap, model lists, errors | in_review | claude | gateway-gemini-provider | | 2026-11-30 12:00 ICT | PR PENDING_PR_URL<br>Route is the owner's choice against Google's terms (29 Nov).<br>Adapter, `gemini-wire.ts`, models-check entry and docs. Login, refresh, limits and hold logic come in later steps. |
