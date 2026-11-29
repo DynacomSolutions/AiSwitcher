@@ -172,15 +172,50 @@ export async function loadRegistryFor(provider: GatewayProvider, root: string = 
 }
 
 const ELIGIBILITY_TTL_MS = 30_000;
-const eligibilityCache = new Map<string, { excluded: boolean; at: number }>();
-/** The eligibility rule over the registries, cached for a short time (it reads every registry file); explicit test paths bypass the cache. */
-async function geminiExcluded(name: string, paths?: readonly string[]): Promise<boolean> {
-  if (paths) return isGeminiIdentityExcluded(name, paths).catch(() => false);
+/** An eligibility check that failed is looked at again sooner than a good answer. */
+const ELIGIBILITY_ERROR_TTL_MS = 5_000;
+const eligibilityCache = new Map<string, { excluded: boolean; at: number; ttl: number }>();
+
+/** The failure as a short reason for the log: the error's name and code, never its message (it can hold paths) and never a secret. */
+function eligibilityReason(err: unknown): string {
+  const name = err instanceof Error ? err.name : typeof err;
+  const code = typeof (err as { code?: unknown } | null)?.code === "string" ? `:${(err as { code: string }).code}` : "";
+  return `${name}${code}`;
+}
+
+const warnEligibility = (line: string): void => {
+  console.warn(line);
+};
+
+/**
+ * The eligibility rule over the registries, cached for a short time (it reads every registry file); explicit test paths bypass the cache.
+ * A check that fails EXCLUDES the member (a login that cannot be shown to be eligible is never used) and logs one warning with the
+ * reason. `check` and `warn` are injectable for tests.
+ */
+export async function geminiExcluded(
+  name: string,
+  paths?: readonly string[],
+  check: (name: string, paths?: readonly string[]) => Promise<boolean> = (n, p) => isGeminiIdentityExcluded(n, p),
+  warn: (line: string) => void = warnEligibility,
+): Promise<boolean> {
+  const run = async (): Promise<{ excluded: boolean; failed: boolean }> => {
+    try {
+      return { excluded: await check(name, paths), failed: false };
+    } catch (err) {
+      try {
+        warn(JSON.stringify({ level: "warn", event: "gemini_eligibility_failed", provider: GEMINI_PROVIDER, identity: name, reason: eligibilityReason(err), effect: "member excluded" }));
+      } catch {
+        // Observation must never affect the pool.
+      }
+      return { excluded: true, failed: true };
+    }
+  };
+  if (paths) return (await run()).excluded;
   const hit = eligibilityCache.get(name);
-  if (hit && Date.now() - hit.at < ELIGIBILITY_TTL_MS) return hit.excluded;
-  const excluded = await isGeminiIdentityExcluded(name).catch(() => false);
-  eligibilityCache.set(name, { excluded, at: Date.now() });
-  return excluded;
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.excluded;
+  const r = await run();
+  eligibilityCache.set(name, { excluded: r.excluded, at: Date.now(), ttl: r.failed ? ELIGIBILITY_ERROR_TTL_MS : ELIGIBILITY_TTL_MS });
+  return r.excluded;
 }
 
 /** The members a Gemini pool may offer: signed in, not retired and not blocked by Google (a blocked login is never sent a call). */

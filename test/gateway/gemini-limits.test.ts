@@ -172,7 +172,7 @@ describe("gemini limits: the credits owner setting", () => {
     expect(json).toBe('{"a":1}');
     expect(seen).toEqual([[{ creditType: "GOOGLE_ONE_AI", amount: 42 }]]);
     const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(enc.encode(`data: ${JSON.stringify({ response: { b: 2 }, remainingCredits: [{ creditType: "GOOGLE_ONE_AI", creditAmount: 41 }] })}\n\n`)); c.close(); } });
-    const text = await new Response(unwrapSseStream(stream, (c) => seen.push(c))).text();
+    const text = await new Response(unwrapSseStream(stream, { onCredits: (c) => seen.push(c) })).text();
     expect(text).toBe('data: {"b":2}\n\n');
     expect(seen[1]).toEqual([{ creditType: "GOOGLE_ONE_AI", amount: 41 }]);
   });

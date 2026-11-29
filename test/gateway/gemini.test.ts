@@ -8,7 +8,6 @@ import {
   geminiQuotaExhausted,
   geminiQuotaResetAt,
   isGeminiSuspension,
-  looksLikeJsonObject,
   mapAvailableModels,
   mapGeminiError,
   parseGeminiListPath,
@@ -20,7 +19,8 @@ import {
   wrapCountTokens,
   wrapGenerate,
 } from "../../src/gateway/gemini-wire.ts";
-import { CredentialCache, GatewayCredentialError, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
+import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
+import { CredentialCache, GatewayCredentialError, geminiExcluded, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
 import { memberDir } from "../../src/identities/gateway-members.ts";
 import { GeminiLoginError, type GeminiClient } from "../../src/identities/gemini-oauth.ts";
 import { geminiFingerprint, geminiGrantPath, readGeminiBlocked, readGeminiGrant, readGeminiRevoked, writeGeminiGrant, type GeminiGrant } from "../../src/identities/gemini-grant.ts";
@@ -71,6 +71,8 @@ describe("gemini wire: paths and envelope", () => {
     expect(parseGeminiPath("/v1beta/models/gemini-x:streamGenerateContent")).toEqual({ model: "gemini-x", method: "streamGenerateContent" });
     expect(parseGeminiPath("/v1/models/models%2Fgemini-x:generateContent")).toBeUndefined();
     expect(parseGeminiPath("/models/gemini-x:countTokens")).toEqual({ model: "gemini-x", method: "countTokens" });
+    expect(parseGeminiPath("/v1/models/models%2Fgemini-x:countTokens")).toBeUndefined();
+    expect(parseGeminiListPath("/v1beta/models/models%2Fgemini-x")).toBeUndefined();
     expect(parseGeminiPath("/v1beta/tunedModels/x:generateContent")).toBeUndefined();
     expect(parseGeminiPath("/v1beta/models/x:embedContent")).toBeUndefined();
     expect(parseGeminiListPath("/v1beta/models")).toEqual({ id: "" });
@@ -91,13 +93,25 @@ describe("gemini wire: paths and envelope", () => {
       requestType: "agent",
       request: JSON.parse(dec.decode(client)),
     });
-    // The client's bytes are copied as they came, not parsed and written again.
-    expect(dec.decode(out!)).toContain(dec.decode(client));
     expect(wrapGenerate("m", PROJECT, enc.encode("[1]"))).toBeUndefined();
     expect(wrapGenerate("m", PROJECT, enc.encode("not json"))).toBeUndefined();
-    expect(looksLikeJsonObject(enc.encode(" \n{}\n "))).toBe(true);
-    expect(looksLikeJsonObject(enc.encode("{"))).toBe(false);
-    expect(looksLikeJsonObject(enc.encode(' {"a":1}\n'))).toBe(true);
+    expect(wrapGenerate("m", PROJECT, enc.encode(" \n{}\n "))).toBeDefined();
+    expect(wrapGenerate("m", PROJECT, enc.encode("{"))).toBeUndefined();
+    expect(wrapGenerate("m", PROJECT, enc.encode(' {"a":1}\n'))).toBeDefined();
+    expect(wrapGenerate("m", PROJECT, new Uint8Array([0x7b, 0xff, 0x7d]))).toBeUndefined();
+  });
+
+  test("a body that injects envelope keys is refused: it is not one JSON object", () => {
+    const contents = '"contents":[{"role":"user","parts":[{"text":"hi"}]}]';
+    const injected = `{${contents}},"model":"not-allowed-model","project":"SYNTHETIC_FIXTURE-other","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{${contents}}`;
+    expect(wrapGenerate("gemini-x", PROJECT, enc.encode(injected))).toBeUndefined();
+    // A valid object that names envelope keys keeps them inside `request`: the envelope itself is built from the path and the grant.
+    const sneaky = enc.encode(JSON.stringify({ contents: [], model: "not-allowed-model", project: "SYNTHETIC_FIXTURE-other", enabledCreditTypes: ["GOOGLE_ONE_AI"], request: { x: 1 } }));
+    const out = JSON.parse(dec.decode(wrapGenerate("gemini-x", PROJECT, sneaky)!)) as Record<string, unknown>;
+    expect(Object.keys(out).sort()).toEqual(["model", "project", "request", "requestId", "requestType", "userAgent"]);
+    expect(out).toMatchObject({ model: "gemini-x", project: PROJECT });
+    expect(out).not.toHaveProperty("enabledCreditTypes");
+    expect(out.request).toMatchObject({ model: "not-allowed-model", enabledCreditTypes: ["GOOGLE_ONE_AI"] });
   });
 
   test("a generated request id has the Antigravity shape", () => {
@@ -166,13 +180,30 @@ describe("gemini wire: answers", () => {
     expect((await reader.read()).done).toBe(true);
   });
 
-  test("an event past the cap ends the stream with an error and holds no more memory", async () => {
+  test("bare CR line ends are lines too, also when a CRLF is split between chunks", async () => {
+    const wire = `: ping\r${wrapped(chunk("a")).replace(/\n/g, "\r")}data: ${JSON.stringify({ response: { b: 2 } })}\r\n\r\ndata: ${JSON.stringify({ response: { c: 3 } })}\r`;
+    const expected = `: ping\r${event(chunk("a")).replace(/\n/g, "\r")}data: {"b":2}\r\n\r\ndata: {"c":3}\r`;
+    const bytes = enc.encode(wire);
+    for (const size of [1, 2, 3, 7, 64, bytes.length]) {
+      expect(await readAll(unwrapSseStream(streamOf(bytes, size)))).toBe(expected);
+    }
+  });
+
+  test("an event past the cap ends the stream with an SSE error event, logs once, and holds no more memory", async () => {
+    let pulled = 0;
     const huge = new ReadableStream<Uint8Array>({
       pull(c) {
-        c.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+        pulled++;
+        c.enqueue(new Uint8Array(1024).fill(0x61));
       },
     });
-    await expect(readAll(unwrapSseStream(huge))).rejects.toThrow();
+    let logged = 0;
+    const out = await readAll(unwrapSseStream(huge, { maxEventBytes: 4096, onTooLarge: () => logged++ }));
+    expect(out).toMatch(/^event: error\ndata: /);
+    const data = JSON.parse(out.split("data: ")[1]!) as { error: { code: number; message: string } };
+    expect(data.error).toMatchObject({ code: 502, message: expect.stringContaining("too large") });
+    expect(logged).toBe(1);
+    expect(pulled).toBeLessThan(64);
   });
 });
 
@@ -183,6 +214,12 @@ describe("gemini wire: errors", () => {
     expect(isGeminiSuspension(403, body(403, "TOS_VIOLATION"))).toBe(true);
     expect(isGeminiSuspension(412, enc.encode('{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"Google has suspended Antigravity access"}}'))).toBe(true);
     expect(isGeminiSuspension(412, enc.encode('{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"other precondition"}}'))).toBe(false);
+    // "disabled" and "violat" alone are no suspension: a model switched off for a project tier is an ordinary refusal.
+    const tier = enc.encode('{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"This model is disabled for your project tier"}}');
+    expect(isGeminiSuspension(412, tier)).toBe(false);
+    expect(mapGeminiError(412, tier)).toEqual({ body: dec.decode(tier), suspended: false });
+    expect(isGeminiSuspension(412, enc.encode('{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"policy violation in the request"}}'))).toBe(false);
+    expect(isGeminiSuspension(412, enc.encode('{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"x","details":[{"reason":"TOS_VIOLATION"}]}}'))).toBe(true);
     expect(isGeminiSuspension(403, body(403, "OTHER"))).toBe(false);
     expect(isGeminiSuspension(429, body(429, "TOS_VIOLATION"))).toBe(false);
     const mapped = mapGeminiError(403, body(403, "TOS_VIOLATION"));
@@ -710,5 +747,199 @@ describe("Gemini grant: the login store of the console sign-in is the one source
   test("a missing or incomplete grant is a logged-out member", async () => {
     await expect(cache.get("gemini", "nobody")).rejects.toMatchObject({ code: "login-dead" });
     expect(await cache.loggedOut("gemini", "nobody")).toBe(true);
+  });
+});
+
+describe("gateway: Gemini review fixes", () => {
+  const INJECTED = '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]},"model":"not-allowed-model","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}';
+  const grantCreds = (extra: Record<string, unknown> = {}) =>
+    ({
+      get: async (_p: string, identity: string) => ({ identity, accessToken: "tok-SYNTHETIC_FIXTURE", projectId: PROJECT }),
+      ...extra,
+    }) as unknown as GatewayDeps["creds"];
+
+  test("a body that injects envelope keys is a 400 and nothing goes upstream", async () => {
+    const r = await rig(() => Response.json({ response: chunk("x") }), { members: ["a", "b"] });
+    const res = await r.call("/gem/v1beta/models/gemini-synthetic-1:generateContent", { method: "POST", body: INJECTED });
+    expect(res.status).toBe(400);
+    expect(r.calls).toHaveLength(0);
+    const rows = await r.rows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: "rejected", httpStatus: 400 });
+  });
+
+  test("the client query never reaches the upstream on a list, a single model or a call", async () => {
+    const r = await rig((c) => (c.url.endsWith(":fetchAvailableModels") ? Response.json({ models: { alpha: { displayName: "A" } } }) : Response.json({ response: chunk("x") })), { members: ["a", "b"] });
+    expect((await r.call("/gem/v1beta/models?key=SYNTHETIC_FIXTURE-leak&pageSize=5")).status).toBe(200);
+    expect((await r.call("/gem/v1beta/models/alpha?key=SYNTHETIC_FIXTURE-leak")).status).toBe(200);
+    expect((await r.call("/gem/v1beta/models/m:generateContent?key=SYNTHETIC_FIXTURE-leak", { method: "POST", body: REQ })).status).toBe(200);
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(3);
+    for (const c of r.calls) {
+      expect(c.url).not.toContain("?");
+      const seen = JSON.stringify([c.url, c.body, [...c.headers.entries()]]);
+      expect(seen).not.toContain("SYNTHETIC_FIXTURE-leak");
+      expect(seen).not.toContain("pageSize");
+    }
+  });
+
+  test("the upstream call carries only the adapter's own headers, none of the client's", async () => {
+    const r = await rig((c) => (c.url.endsWith(":fetchAvailableModels") ? Response.json({ models: { alpha: {} } }) : Response.json({ response: chunk("x") })));
+    const client = {
+      "content-type": "application/json",
+      accept: "text/event-stream",
+      "accept-encoding": "br",
+      "user-agent": "client/9",
+      "x-goog-fieldmask": "candidates",
+      "x-goog-user-project": "SYNTHETIC_FIXTURE-billing",
+      origin: "https://app.example",
+      referer: "https://app.example/page",
+      "x-stainless-os": "Linux",
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "x",
+      "x-custom": "1",
+    };
+    await r.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ, headers: client });
+    await r.call("/gem/v1beta/models", { headers: client });
+    expect(r.calls).toHaveLength(2);
+    for (const c of r.calls) {
+      expect([...c.headers.keys()].sort()).toEqual(["accept-encoding", "authorization", "content-type", "user-agent"]);
+      expect(c.headers.get("accept-encoding")).toBe("identity");
+      expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
+      expect(c.headers.get("content-type")).toBe("application/json");
+      expect(c.headers.get("user-agent")).toMatch(/^antigravity\//);
+    }
+  });
+
+  test("a 412 that is not a suspension passes through as an honest error with no block marker; the real form blocks", async () => {
+    const tier = '{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"This model is disabled for your project tier"}}';
+    const marked: string[] = [];
+    const r = await rig(() => new Response(tier, { status: 412, headers: { "content-type": "application/json" } }), {
+      members: ["a", "b"],
+      creds: grantCreds({ markBlocked: async (_p: string, identity: string) => void marked.push(identity) }),
+    });
+    const res = await r.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(res.status).toBe(412);
+    expect(res.headers.get("x-ais-gateway-error")).toBeNull();
+    expect(await res.text()).toBe(tier);
+    expect(marked).toEqual([]);
+
+    const p = await rig(() => new Response('{"error":{"code":412,"status":"FAILED_PRECONDITION","message":"Google has suspended Antigravity access"}}', { status: 412 }), {
+      creds: grantCreds({ markBlocked: async (_p: string, identity: string) => void marked.push(identity) }),
+    });
+    const s = await p.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(s.headers.get("x-ais-gateway-error")).toBe("upstream_suspended");
+    expect(marked).toHaveLength(1);
+  });
+
+  test("an upstream error body past the cap, with no content-length, is a 502 and is not read whole", async () => {
+    let pulled = 0;
+    const big = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(c) {
+            pulled++;
+            if (pulled > 100) return c.close();
+            c.enqueue(new Uint8Array(512 * 1024).fill(0x61));
+          },
+        }),
+        { status: 500 },
+      );
+    const r = await rig(big);
+    const res = await r.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toContain("upstream answer too large");
+    expect(pulled).toBeLessThan(20);
+  });
+
+  test("a non-streamed answer past the cap is a 502, also with no content-length", async () => {
+    const ok = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.enqueue(new Uint8Array(4 * 1024 * 1024).fill(0x61));
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const out = await geminiAdapter.transformResponse!(ok);
+    expect(out.status).toBe(502);
+    expect(((await out.json()) as { error: { message: string } }).error.message).toContain("upstream answer too large");
+  });
+
+  test("a body that breaks while it is read is a 502 upstream error, not a 500", async () => {
+    const broken = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode('{"respon'));
+            c.error(new Error("connection reset"));
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const r = await rig(broken);
+    const res = await r.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as { error: { status: string } }).error.status).toBe("UNKNOWN");
+    const err = await geminiAdapter.transformResponse!(new Response(broken().body, { status: 429 }));
+    expect(err.status).toBe(502);
+  });
+
+  test("an over-long stream event is logged as too large and the client gets an error event", async () => {
+    const lines: string[] = [];
+    const huge = new Response(
+      new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+    const out = await geminiAdapter.transformResponse!(huge, { log: (l) => lines.push(l) });
+    const text = await out.text();
+    expect(text).toContain("event: error");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("event too large");
+  });
+
+  test("prepare refusals are the gateway's answer: logged as rejected, never an upstream error, no member failover", async () => {
+    const noProject = await rig(() => Response.json({}), { project: undefined, members: ["a", "b"] });
+    const a = await noProject.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
+    expect(a.status).toBe(502);
+    expect(a.headers.get("x-ais-gateway-error")).toBe("no_project");
+    expect(noProject.calls).toHaveLength(0);
+    expect((await noProject.rows()).map((x) => x.status)).toEqual(["rejected"]);
+
+    const bad = await rig(() => Response.json({}), { members: ["a", "b"] });
+    const b = await bad.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: "[1]" });
+    expect(b.status).toBe(400);
+    expect((await bad.rows()).map((x) => x.status)).toEqual(["rejected"]);
+    expect(bad.calls).toHaveLength(0);
+  });
+
+  test("streamGenerateContent without alt=sse is a 400 that says why; with it the call goes", async () => {
+    const r = await rig(() => sse(wrapped(chunk("a"))));
+    const no = await r.call("/gem/v1beta/models/m:streamGenerateContent", { method: "POST", body: REQ });
+    expect(no.status).toBe(400);
+    expect(((await no.json()) as { error: { message: string } }).error.message).toContain("alt=sse");
+    expect(r.calls).toHaveLength(0);
+    expect((await r.call("/gem/v1beta/models/m:streamGenerateContent?alt=json", { method: "POST", body: REQ })).status).toBe(400);
+    expect((await r.call("/gem/v1beta/models/m:streamGenerateContent?alt=sse", { method: "POST", body: REQ })).status).toBe(200);
+    expect(r.calls).toHaveLength(1);
+  });
+
+  test("an eligibility check that fails excludes the member and logs a warning with the reason only", async () => {
+    const warns: string[] = [];
+    const boom = async (): Promise<boolean> => {
+      throw Object.assign(new Error("EACCES: SYNTHETIC_FIXTURE-user registry.json"), { code: "EACCES" });
+    };
+    expect(await geminiExcluded("a", ["/x"], boom, (l) => warns.push(l))).toBe(true);
+    expect(warns).toHaveLength(1);
+    const w = JSON.parse(warns[0]!) as Record<string, string>;
+    expect(w).toMatchObject({ level: "warn", event: "gemini_eligibility_failed", identity: "a", reason: "Error:EACCES" });
+    expect(warns[0]).not.toContain("SYNTHETIC_FIXTURE-user");
+    // A check that works still decides both ways, with no warning.
+    expect(await geminiExcluded("a", ["/x"], async () => false, (l) => warns.push(l))).toBe(false);
+    expect(await geminiExcluded("a", ["/x"], async () => true, (l) => warns.push(l))).toBe(true);
+    expect(warns).toHaveLength(1);
   });
 });

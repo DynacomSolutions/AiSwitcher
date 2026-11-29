@@ -28,13 +28,13 @@ function decode(s: string): string | undefined {
   }
 }
 
-/** The model and the method of a client model call, or undefined when the path is not one the route serves. A `models/` prefix on the id is dropped. */
+/** The model and the method of a client model call, or undefined when the path is not one the route serves. An id with a slash (also an encoded one) is refused. */
 export function parseGeminiPath(rest: string): { model: string; method: GeminiMethod } | undefined {
   const m = MODEL_CALL.exec(rest.endsWith("/") ? rest.slice(0, -1) : rest);
   if (!m) return undefined;
   const id = decode(m[1] as string);
   if (id === undefined || id === "" || /[\s/\\]/.test(id)) return undefined;
-  return { model: id.replace(/^models\//, ""), method: m[2] as GeminiMethod };
+  return { model: id, method: m[2] as GeminiMethod };
 }
 
 export const geminiModelFromPath = (rest: string): string | undefined => parseGeminiPath(rest)?.model;
@@ -45,36 +45,31 @@ export function parseGeminiListPath(rest: string): { id: string } | undefined {
   if (!m) return undefined;
   if (m[1] === undefined) return { id: "" };
   const id = decode(m[1]);
-  return id === undefined || id === "" ? undefined : { id: id.replace(/^models\//, "") };
-}
-
-const isWs = (b: number | undefined): boolean => b === 0x20 || b === 0x0a || b === 0x0d || b === 0x09;
-
-/** True when the bytes look like one JSON object (first and last non-space bytes are braces). The upstream checks the rest. */
-export function looksLikeJsonObject(bytes: Uint8Array): boolean {
-  let a = 0;
-  let z = bytes.length - 1;
-  while (a <= z && isWs(bytes[a])) a++;
-  while (z >= a && isWs(bytes[z])) z--;
-  return a < z && bytes[a] === 0x7b && bytes[z] === 0x7d;
+  return id === undefined || id === "" || /[\s/\\]/.test(id) ? undefined : { id };
 }
 
 const enc = new TextEncoder();
 
 /**
- * The v1internal envelope around the client's body, built by byte concatenation: the body is not parsed or copied twice, so a
- * large request stays as large as it came. Returns undefined when the body is not a JSON object.
+ * The v1internal envelope around the client's body. The body is parsed once and must be a plain JSON object; the envelope is built as
+ * an object, and the client's whole body goes under `request` and nowhere else. So no client key can set `model`, `project`,
+ * `requestId` or any other envelope field, and a body that is not one JSON object (for example one with trailing members after
+ * its closing brace) is refused. Returns undefined when the body is not a JSON object.
  */
 export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId(), creditTypes: readonly string[] = []): Uint8Array | undefined {
-  if (!looksLikeJsonObject(body)) return undefined;
-  // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It is sent only when the owner setting allows it.
-  const head = JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
-  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
-  const out = new Uint8Array(prefix.length + body.length + 1);
-  out.set(prefix, 0);
-  out.set(body, prefix.length);
-  out[out.length - 1] = 0x7d;
-  return out;
+  const request = parseJsonObject(body);
+  if (!request) return undefined;
+  // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It comes from the owner setting only, never from the client body.
+  return enc.encode(JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}), request }));
+}
+
+function parseJsonObject(bytes: Uint8Array): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
@@ -137,66 +132,101 @@ export function unwrapJsonText(text: string, onCredits?: CreditObserver): string
   return JSON.stringify(parsed.response);
 }
 
-/** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error, so memory stays bounded. */
+/** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
 export const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
 
+/** The message of the SSE error event sent when one event is longer than the cap. */
+export const SSE_EVENT_TOO_LARGE_MESSAGE = "AIS gateway: the Gemini upstream sent one stream event that is too large; the stream ends here";
+
 /**
- * Unwraps each `data:` line of an SSE stream. Other lines (comments, blank lines) pass as they are. The stream keeps streaming:
- * each complete line leaves as soon as it is whole, and at most one unfinished line is held.
+ * Unwraps each `data:` line of an SSE stream. Other lines (comments, blank lines) pass as they are. Lines end with LF, CRLF or a bare
+ * CR (all three are SSE line ends) and each leaves with its own end. The stream keeps streaming: each complete line leaves as soon
+ * as it is whole, and at most one unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one
+ * SSE `error` event (Google error shape) and `onTooLarge` runs once, so the cause is logged.
  */
-export function unwrapSseStream(body: ReadableStream<Uint8Array>, onCredits?: CreditObserver): ReadableStream<Uint8Array> {
+export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void; onCredits?: CreditObserver } = {}): ReadableStream<Uint8Array> {
+  const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
   const decoder = new TextDecoder();
   let held = "";
+  let scanFrom = 0;
+  let stopped = false;
   const line = (raw: string): string => {
-    const cr = raw.endsWith("\r") ? "\r" : "";
-    const content = cr ? raw.slice(0, -1) : raw;
-    if (!content.startsWith("data:")) return raw;
-    const value = content.slice(5);
+    if (!raw.startsWith("data:")) return raw;
+    const value = raw.slice(5);
     const lead = value.startsWith(" ") ? " " : "";
-    return `data:${lead}${unwrapJsonText(value.slice(lead.length), onCredits)}${cr}`;
+    return `data:${lead}${unwrapJsonText(value.slice(lead.length), opts.onCredits)}`;
   };
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
+        if (stopped) return;
         held += decoder.decode(chunk, { stream: true });
-        let nl = held.indexOf("\n");
         let out = "";
-        while (nl >= 0) {
-          out += `${line(held.slice(0, nl))}\n`;
-          held = held.slice(nl + 1);
-          nl = held.indexOf("\n");
+        let start = 0;
+        let i = scanFrom;
+        while (i < held.length) {
+          const ch = held[i];
+          if (ch === "\n") {
+            out += `${line(held.slice(start, i))}\n`;
+            start = i = i + 1;
+          } else if (ch === "\r") {
+            // A CR at the end of the text may be the first half of a CRLF split across chunks: wait for the next byte.
+            if (i + 1 >= held.length) break;
+            const end = held[i + 1] === "\n" ? "\r\n" : "\r";
+            out += `${line(held.slice(start, i))}${end}`;
+            start = i = i + end.length;
+          } else i++;
         }
-        if (held.length > MAX_SSE_EVENT_BYTES) {
-          held = "";
-          controller.error(new Error("stream event too large"));
-          return;
-        }
+        held = held.slice(start);
+        scanFrom = Math.min(i - start, held.length);
         if (out) controller.enqueue(enc.encode(out));
+        if (held.length > max) {
+          stopped = true;
+          held = "";
+          try {
+            opts.onTooLarge?.();
+          } catch {
+            // Observation must never affect the stream.
+          }
+          controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify(googleError(502, SSE_EVENT_TOO_LARGE_MESSAGE))}\n\n`));
+          controller.terminate();
+        }
       },
       flush(controller) {
+        if (stopped) return;
         const rest = held + decoder.decode();
         held = "";
-        if (rest) controller.enqueue(enc.encode(line(rest)));
+        if (!rest) return;
+        // A CR that ended the stream is a line end.
+        controller.enqueue(enc.encode(rest.endsWith("\r") ? `${line(rest.slice(0, -1))}\r` : line(rest)));
       },
     }),
   );
 }
 
+/** Largest upstream error body the gateway reads. */
+export const MAX_UPSTREAM_ERROR_BYTES = 1024 * 1024;
+
 /** Largest non-streamed answer that is unwrapped. */
 export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
 
-/** True for an upstream refusal that says the account is suspended: 403 TOS_VIOLATION, or 412 FAILED_PRECONDITION that says so. */
+/**
+ * True for an upstream refusal that says the account is suspended: an `ErrorInfo` with reason `TOS_VIOLATION` on a 403 or 412, a 403 whose
+ * body names `TOS_VIOLATION`, or a 412 `FAILED_PRECONDITION` whose message is the exact "suspended Antigravity access" form. Any other 412
+ * (for example "This model is disabled for your project tier") is an ordinary refusal and does not block the member.
+ */
 export function isGeminiSuspension(status: number, bytes: Uint8Array): boolean {
   if (status !== 403 && status !== 412) return false;
+  if (errorInfos(bytes).some((d) => d.reason === "TOS_VIOLATION")) return true;
   const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
   if (status === 403) return /TOS_VIOLATION/.test(text);
-  return /FAILED_PRECONDITION/.test(text) && /suspend|violat|disabled/i.test(text);
+  return /FAILED_PRECONDITION/.test(text) && /suspended Antigravity access/i.test(text);
 }
 
 export const GEMINI_SUSPENDED_MESSAGE =
   "AIS gateway: Google has suspended this Antigravity login (terms of service). The gateway does not retry it. Check the Google account, then log in again";
 
-function googleError(status: number, message: string, reason?: string): { error: Json } {
+export function googleError(status: number, message: string, reason?: string): { error: Json } {
   const grpc = status === 400 ? "INVALID_ARGUMENT" : status === 401 ? "UNAUTHENTICATED" : status === 403 ? "PERMISSION_DENIED" : status === 404 ? "NOT_FOUND" : status === 412 ? "FAILED_PRECONDITION" : status === 429 ? "RESOURCE_EXHAUSTED" : status === 503 ? "UNAVAILABLE" : "UNKNOWN";
   return { error: { code: status, message, status: grpc, ...(reason ? { details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason }] } : {}) } };
 }

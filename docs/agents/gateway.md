@@ -294,21 +294,31 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   A client uses the public Gemini API with the base URL `<proxy>/<app>/v1beta` and the gateway token in `x-goog-api-key`
   (or any header the gateway accepts). `?key=` is never read.
 - **Routes served.** `POST /<app>/v1beta/models/<model>:streamGenerateContent?alt=sse`, `:generateContent` and `:countTokens`
-  (`v1` and `v1alpha` prefixes work too). `GET /<app>/v1beta/models` and `/models` (the union of the members' lists) and
+  (`v1` and `v1alpha` prefixes work too). `streamGenerateContent` without `?alt=sse` is refused with 400 (`stream_needs_sse`):
+  the route streams server-sent events only, and the public JSON-array stream would not be unwrapped. A model id with a slash, also an
+  encoded one (`models%2F...`), is not served. `GET /<app>/v1beta/models` and `/models` (the union of the members' lists) and
   `GET /<app>/v1beta/models/<id>` (one entry; 404 when no member has it). Every other path is denied with 404 and no
   upstream call, so a member's login never reaches another Google endpoint.
-- **Request.** The body is wrapped by byte concatenation (no parse, no second copy) in the v1internal envelope
+- **Request.** The body is parsed once and must be one plain JSON object (else 400 `body_invalid`, no upstream call). The v1internal
+  envelope is built as an object
   `{project, requestId: "agent/<uuid>/<epoch ms>/<uuid>/1", model, userAgent: "antigravity", requestType: "agent", request: <client body>}`.
+  The client's whole body goes under `request` and nowhere else, so no client key can set `model`, `project` or any other envelope
+  field (a body with envelope keys after its closing brace is not one object and is refused). The client's query string never goes
+  upstream: a model call sends only `alt=sse`, and a list or single-model read sends none.
   The model comes from the path (so an app's model allowlist and the ledger see it). The project comes from the member's grant.
   `:countTokens` sends `{request: {model: "models/<id>", contents}}` (not proven live). Upstream host: `daily-cloudcode-pa`
   first; one retry on `cloudcode-pa` only when the first host cannot be reached or answers 404, 500, 502 or 504 (never after
-  401, 403, 412, 429 or 503). Headers: the member's Bearer token, `Content-Type: application/json`, the Antigravity
-  `User-Agent` (`AIS_GATEWAY_GEMINI_USER_AGENT` replaces its default, a stand-in version, when the real client moves on), no
-  `Accept`, and none of the client's own `x-goog-*` or `user-agent` headers. A body over the 32 MiB replay cap is refused
+  401, 403, 412, 429 or 503). Headers are an allowlist (`ownHeadersOnly` on the adapter): exactly
+  the member's Bearer token, `Content-Type: application/json`, `Accept-Encoding: identity` and the Antigravity `User-Agent`
+  (`AIS_GATEWAY_GEMINI_USER_AGENT` replaces its default, a stand-in version, when the real client moves on). Nothing from the
+  client's request is forwarded (no `x-goog-*`, `origin`, `x-stainless-*`, `anthropic-*`, `accept`, `cookie` or any other header). A body over the 32 MiB replay cap is refused
   with 413 (the wrapper needs the whole body).
 - **Answer.** Each answer or SSE `data:` line `{response, traceId, remainingCredits?}` is unwrapped to `response`. A stream stays
-  a stream: each line leaves when it is whole, and at most one unfinished line (8 MiB cap, then the stream errors) is held.
-  Other SSE lines pass as they are. The unwrap runs after every quota and failover decision.
+  a stream: each line leaves when it is whole (LF, CRLF and bare CR line ends all count), and at most one unfinished line is held.
+  An event over the 8 MiB cap ends the stream: the client first gets one SSE `error` event, and the gateway logs `event too large`.
+  Other SSE lines pass as they are. A non-streamed answer is read with a byte cap (64 MiB; error bodies 1 MiB), also with no
+  `content-length`. An answer over the cap, or a body that breaks while it is read, is a 502 (`upstream answer too large`, or an
+  upstream read error), never a 500. The unwrap runs after every quota and failover decision.
 - **Usage.** The tap reads `usageMetadata` (cumulative; the last event wins): `promptTokenCount` includes the cached tokens, so
   input = prompt minus `cachedContentTokenCount`; output = `candidatesTokenCount` + `thoughtsTokenCount`. `modelVersion` names the
   model, `finishReason` is the stop reason, `functionCall` parts are tool calls (names only). Cost is an ESTIMATE from
@@ -317,9 +327,13 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   Gateway errors use the same shape with a Google status name. A body that is not a Google error (an edge's HTML) becomes one with
   the upstream status and a fixed sentence. A 429 with `ErrorInfo.reason` `QUOTA_EXHAUSTED` proves a long exhaustion: the pool
   moves to the next member and holds the first until `quotaResetDelay`. A short `RetryInfo` 429 passes through. **Suspension:**
-  403 `TOS_VIOLATION`, or 412 `FAILED_PRECONDITION` that says suspended, answers with the same status, the message "AIS gateway:
+  an `ErrorInfo` with reason `TOS_VIOLATION` (403 or 412), a 403 that names `TOS_VIOLATION`, or a 412 `FAILED_PRECONDITION` whose message is the
+  exact "suspended Antigravity access" form, answers with the same status, the message "AIS gateway:
   Google has suspended this Antigravity login ..." and `x-ais-gateway-error: upstream_suspended`. The gateway does not retry it
-  and does not try the second host. Holding or retiring the member is NOT done yet (step 4 of the board epic).
+  and does not try the second host. The block marker and the pool skip are done (see "Google block"). Any other 412 (for example "This model is
+  disabled for your project tier") passes through as an honest error with no block marker. Quota holds come in step 4 of the board epic.
+  A request the adapter refuses before the call (no project 502, body not a JSON object 400, path 404, stream without `alt=sse` 400) is the
+  gateway's own answer: it is logged as `rejected`, never as `upstream_error`, and it starts no failover.
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota), mapped to
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}` (quota figures are left out). The pool list is the union by id
   (`mergeModelLists`). The model list check (`models-check.ts`) has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the
@@ -348,6 +362,8 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
   `GatewayProvider` and `ApiStyle` have `gemini`. `MEMBER_STORE_TOOLS` stays `claude` and `codex` on purpose: it means "a wrapped CLI
   whose login moves into the store" (`MEMBER_FILES`, `hasMemberCopy`, the sync guard), and Gemini has none of that.
+- **Eligibility errors.** When the eligibility check of a member fails (a registry cannot be read), the member is excluded, not offered, and
+  one warning `gemini_eligibility_failed` (identity and error name and code only) is logged. The result is cached for 5 seconds.
 - **Limits and resets (row 24.424).** Route is the owner's choice against Google's terms (29 Nov). All of it is real data from Google,
   never an estimate (`model-pricing.ts` has no Gemini entry on purpose: the Ultra plan is flat and Google publishes no per-token
   price for this route, so a token cost would be invented).
