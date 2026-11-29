@@ -1,12 +1,11 @@
-import { randomUUID } from "node:crypto";
-
 /**
- * Wire facts of the Gemini (Google One AI Ultra, Antigravity) route. They come from third-party open-source Antigravity clients,
- * not from Google. The route is the owner's choice and is against Google's terms (docs/agents/gateway.md, "gemini").
+ * Wire facts of the Gemini (Google One AI Ultra, Antigravity) route. The route is the owner's choice and is against Google's terms
+ * (docs/agents/gateway.md, "gemini").
  *
- * The client speaks the public Gemini API (`/v1beta/models/<model>:streamGenerateContent?alt=sse`, as `@ai-sdk/google` sends it).
- * Upstream speaks `v1internal`: the same request wrapped in an envelope with the project, and each answer wrapped in
- * `{ response, traceId }`. This module wraps the request and unwraps the answer. It holds no secret and does no I/O.
+ * The gateway is a pass-through for the Code Assist hosts (30 Nov 2026, owner design): the Antigravity CLI (`agy`, in its own Google
+ * sign-in mode) builds every request (envelope, project, model, request id, User-Agent) and the gateway forwards it unchanged. It
+ * replaces only `Authorization` with the member's token, and the one body field `project` with the member's own project (see
+ * `withMemberProject`). This module holds that path logic and the read-only answer readers. It holds no secret and does no I/O.
  */
 
 /** Upstream hosts, in the order tried. Quota reads stay on the first. */
@@ -16,129 +15,62 @@ export const GEMINI_PROD_BASE = "https://cloudcode-pa.googleapis.com";
 /** Hostname of the upstream, for the models-check memo and tests. */
 export const GEMINI_LIST_METHOD = "fetchAvailableModels";
 
-export type GeminiMethod = "streamGenerateContent" | "generateContent" | "countTokens";
+/** The Code Assist methods that run a model (ledger, caps, pool failover). Every other method is a side call. */
+const MODEL_METHODS: ReadonlySet<string> = new Set(["streamGenerateContent", "generateContent", "countTokens"]);
 
-const MODEL_CALL = /^\/(?:v1(?:beta|alpha)?\/)?models\/([^/:]+):(streamGenerateContent|generateContent|countTokens)$/;
+/** `/v1internal:<method>` as a client sends it to an app; `/_prod/` in front names the production host (the proxy sets it). */
+const V1INTERNAL = /^(\/_prod)?\/v1internal:([A-Za-z][A-Za-z0-9]{0,63})\/?$/;
 
-function decode(s: string): string | undefined {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return undefined;
-  }
-}
-
-/** The model and the method of a client model call, or undefined when the path is not one the route serves. An id with a slash (also an encoded one) is refused. */
-export function parseGeminiPath(rest: string): { model: string; method: GeminiMethod } | undefined {
-  const m = MODEL_CALL.exec(rest.endsWith("/") ? rest.slice(0, -1) : rest);
+/** The Code Assist call a path names: its method, whether it runs a model, and which host the client asked for. */
+export function parseCodeAssistPath(rest: string): { method: string; model: boolean; host: "prod" | "daily"; path: string } | undefined {
+  const m = V1INTERNAL.exec(rest);
   if (!m) return undefined;
-  const id = decode(m[1] as string);
-  if (id === undefined || id === "" || /[\s/\\]/.test(id)) return undefined;
-  return { model: id, method: m[2] as GeminiMethod };
+  return { method: m[2] as string, model: MODEL_METHODS.has(m[2] as string), host: m[1] ? "prod" : "daily", path: `/v1internal:${m[2]}` };
 }
 
-export const geminiModelFromPath = (rest: string): string | undefined => parseGeminiPath(rest)?.model;
+/** The upstream URL of a Code Assist call: the host the client asked for, the path and the client's own query. */
+export function codeAssistUrl(call: { host: "prod" | "daily"; path: string }, search: string): string {
+  return `${call.host === "prod" ? GEMINI_PROD_BASE : GEMINI_DAILY_BASE}${call.path}${search}`;
+}
 
 /** The model-list paths a client may call: the collection and one model, in any of the public version prefixes. */
 export function parseGeminiListPath(rest: string): { id: string } | undefined {
   const m = /^\/(?:v1(?:beta|alpha)?\/)?models(?:\/([^/:]+))?\/?$/.exec(rest);
   if (!m) return undefined;
   if (m[1] === undefined) return { id: "" };
-  const id = decode(m[1]);
-  return id === undefined || id === "" || /[\s/\\]/.test(id) ? undefined : { id };
-}
-
-const enc = new TextEncoder();
-
-/**
- * The v1internal envelope around the client's body. The body is parsed once and must be a plain JSON object; the envelope is built as
- * an object, and the client's whole body goes under `request` and nowhere else. So no client key can set `model`, `project`,
- * `requestId` or any other envelope field, and a body that is not one JSON object (for example one with trailing members after
- * its closing brace) is refused. Returns undefined when the body is not a JSON object.
- */
-export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId(), creditTypes: readonly string[] = []): Uint8Array | undefined {
-  const request = validatedRequest(body);
-  if (!request) return undefined;
-  // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It comes from the owner setting only, never from the client body.
-  const head = JSON.stringify({ project, requestId, model, ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
-  // The envelope is joined from bytes: the head, `"request":`, the validated request bytes and a closing brace. The body is not written out again.
-  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
-  const out = new Uint8Array(prefix.length + request.length + 1);
-  out.set(prefix, 0);
-  out.set(request, prefix.length);
-  out[out.length - 1] = 0x7d;
-  return out;
-}
-
-/**
- * Keys that mean something to `v1internal` at the top of its envelope. A client body must not carry them inside `request`: the upstream
- * may read them from there. They are removed before the body is sent. `enabledCreditTypes` comes from the owner setting only.
- */
-export const GEMINI_ENVELOPE_KEYS: readonly string[] = ["model", "project", "requestId", "request_id", "userAgent", "user_agent", "requestType", "request_type", "enabledCreditTypes", "enabled_credit_types"];
-
-const ENVELOPE_KEYS_LOWER: ReadonlySet<string> = new Set(GEMINI_ENVELOPE_KEYS.map((k) => k.toLowerCase()));
-const isEnvelopeKey = (key: string): boolean => ENVELOPE_KEYS_LOWER.has(key.toLowerCase());
-
-/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
-const validated = new WeakMap<Uint8Array, Uint8Array | null>();
-
-/**
- * The bytes to send as `request`, or undefined when the body is not one JSON object. The body is parsed once for each request (the
- * result is cached on the body's bytes) and the parsed object is not kept. A body with no envelope key goes as it came, byte for byte.
- * Only a body that carries an envelope key is written out again, without those keys.
- */
-function validatedRequest(body: Uint8Array): Uint8Array | undefined {
-  const known = validated.get(body);
-  if (known !== undefined) return known ?? undefined;
-  let result: Uint8Array | null = null;
+  let id: string;
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
-    if (isObj(parsed)) {
-      // Matched without regard to case: the upstream may read `RequestId` or `ENABLEDCREDITTYPES` as the envelope key.
-      const clean = Object.keys(parsed).some(isEnvelopeKey);
-      if (clean) {
-        const rest: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(parsed)) if (!isEnvelopeKey(k)) rest[k] = v;
-        result = enc.encode(JSON.stringify(rest));
-      } else {
-        // A byte order mark is valid before JSON text but not inside the envelope.
-        result = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? body.subarray(3) : body;
-      }
-    }
-  } catch {
-    result = null;
-  }
-  validated.set(body, result);
-  return result ?? undefined;
-}
-
-/** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
-export function newRequestId(now: number = Date.now()): string {
-  return `agent/${randomUUID()}/${now}/${randomUUID()}/1`;
-}
-
-/**
- * The upstream's count-tokens request, built from the client's `{ contents }` (or `{ generateContentRequest: { contents } }`).
- * Not proven live: the shape follows the public Code Assist client. An upstream refusal reaches the client as it is.
- */
-export function wrapCountTokens(model: string, body: Uint8Array): Uint8Array | undefined {
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-    const top = parsed as Record<string, unknown>;
-    const inner = typeof top.generateContentRequest === "object" && top.generateContentRequest !== null ? (top.generateContentRequest as Record<string, unknown>) : top;
-    if (!Array.isArray(inner.contents)) return undefined;
-    return enc.encode(JSON.stringify({ request: { model: `models/${model}`, contents: inner.contents } }));
+    id = decodeURIComponent(m[1]);
   } catch {
     return undefined;
   }
+  return id === "" || /[\s/\\]/.test(id) ? undefined : { id };
 }
 
-/** The URL path of the upstream call, the query reduced to `alt=sse` (anything else a client sent, such as a key, never goes upstream). */
-export function upstreamQuery(search: string, method: GeminiMethod): string {
-  if (method !== "streamGenerateContent") return "";
-  const alt = new URLSearchParams(search).get("alt");
-  return alt === "sse" ? "?alt=sse" : "";
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** The leading `"project"` member of a Code Assist body. agy writes it first in every body it sends (observed, agy 1.5.20). */
+const PROJECT_FIRST = /^(\s*\{\s*"project"\s*:\s*")((?:[^"\\]|\\.)*)(")/;
+
+/**
+ * The ONE body field that the gateway changes: `project`. agy caches the project of its latest `loadCodeAssist` answer, and the pool
+ * answers that call with any member, so the project in a body may belong to another member than the one whose token goes out. A body
+ * whose leading member is `"project"` gets the serving member's own project; every other byte stays. A body with no leading `project`
+ * (loadCodeAssist, onboardUser) and a member with no project pass unchanged. Returns the same array when nothing changes.
+ */
+export function withMemberProject(body: Uint8Array, project: string | undefined): Uint8Array {
+  if (!project || body.length === 0) return body;
+  // Only the head of the body is read as text: a body can be 20 KiB or more, and the member is named in its first bytes.
+  const head = dec.decode(body.subarray(0, Math.min(body.length, 512)));
+  const m = PROJECT_FIRST.exec(head);
+  if (!m || m[2] === project) return body;
+  const headBytes = enc.encode(m[1] as string).length + enc.encode(m[2] as string).length + 1;
+  const replacement = enc.encode(`${m[1]}${JSON.stringify(project).slice(1, -1)}"`);
+  const out = new Uint8Array(replacement.length + body.length - headBytes);
+  out.set(replacement, 0);
+  out.set(body.subarray(headBytes), replacement.length);
+  return out;
 }
 
 type Json = Record<string, unknown>;
@@ -148,97 +80,41 @@ const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && 
 export type CreditObserver = (credits: GeminiCreditBalance[]) => void;
 
 /**
- * The JSON text of an answer or of one stream event with the `response` envelope removed. Text without an envelope is returned as it is.
- * `remainingCredits` is not part of the public answer: it goes to `onCredits` and never to the client.
+ * A read-only tee of an answer: every byte passes unchanged. Each complete line (an SSE `data:` line, or the one JSON body) that holds
+ * `remainingCredits` outside its `response` is read, and the balances go to `onCredits`. A line over 8 MiB is passed and not read.
+ * An observer never changes the answer.
  */
-export function unwrapJsonText(text: string, onCredits?: CreditObserver): string {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return text;
-  }
-  if (!isObj(parsed) || !isObj(parsed.response)) return text;
-  if (onCredits) {
-    const credits = parseRemainingCredits(parsed.remainingCredits);
-    if (credits) {
-      try {
-        onCredits(credits);
-      } catch {
-        // an observer never changes the answer
-      }
-    }
-  }
-  return JSON.stringify(parsed.response);
-}
-
-/** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
-export const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
-
-/** The message of the SSE error event sent when one event is longer than the cap. */
-export const SSE_EVENT_TOO_LARGE_MESSAGE = "AIS gateway: the Gemini upstream sent one stream event that is too large; the stream ends here";
-
-/**
- * Unwraps each `data:` line of an SSE stream. Other lines (comments, blank lines) pass as they are. Lines end with LF, CRLF or a bare
- * CR (all three are SSE line ends) and each leaves with its own end. The stream keeps streaming: each complete line leaves as soon
- * as it is whole, and at most one unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one
- * SSE `error` event (Google error shape) and `onTooLarge` runs once, so the cause is logged.
- */
-export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void; onCredits?: CreditObserver } = {}): ReadableStream<Uint8Array> {
-  const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
+export function observeCredits(body: ReadableStream<Uint8Array>, onCredits: CreditObserver): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder();
   let held = "";
-  let scanFrom = 0;
-  let stopped = false;
-  const line = (raw: string): string => {
-    if (!raw.startsWith("data:")) return raw;
-    const value = raw.slice(5);
-    const lead = value.startsWith(" ") ? " " : "";
-    return `data:${lead}${unwrapJsonText(value.slice(lead.length), opts.onCredits)}`;
+  let skip = false;
+  const read = (line: string): void => {
+    const text = line.startsWith("data:") ? line.slice(5).trim() : line.trim();
+    if (!text.startsWith("{") || !text.includes("remainingCredits")) return;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      const credits = isObj(parsed) ? parseRemainingCredits(parsed.remainingCredits) : undefined;
+      if (credits) onCredits(credits);
+    } catch {
+      // not JSON, or an observer failed: the answer is not touched
+    }
   };
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
-        if (stopped) return;
-        held += decoder.decode(chunk, { stream: true });
-        let out = "";
-        let start = 0;
-        let i = scanFrom;
-        while (i < held.length) {
-          const ch = held[i];
-          if (ch === "\n") {
-            out += `${line(held.slice(start, i))}\n`;
-            start = i = i + 1;
-          } else if (ch === "\r") {
-            // A CR at the end of the text may be the first half of a CRLF split across chunks: wait for the next byte.
-            if (i + 1 >= held.length) break;
-            const end = held[i + 1] === "\n" ? "\r\n" : "\r";
-            out += `${line(held.slice(start, i))}${end}`;
-            start = i = i + end.length;
-          } else i++;
-        }
-        held = held.slice(start);
-        scanFrom = Math.min(i - start, held.length);
-        if (out) controller.enqueue(enc.encode(out));
-        if (held.length > max) {
-          stopped = true;
+        controller.enqueue(chunk);
+        const text = held + decoder.decode(chunk, { stream: true });
+        const parts = text.split(/\r\n|\n|\r/);
+        held = parts.pop() ?? "";
+        if (held.length > 8 * 1024 * 1024) {
           held = "";
-          try {
-            opts.onTooLarge?.();
-          } catch {
-            // Observation must never affect the stream.
-          }
-          controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify(googleError(502, SSE_EVENT_TOO_LARGE_MESSAGE))}\n\n`));
-          controller.terminate();
+          skip = true;
         }
+        for (const line of parts) if (!skip) read(line);
+        if (parts.length > 0) skip = false;
       },
-      flush(controller) {
-        if (stopped) return;
-        const rest = held + decoder.decode();
-        held = "";
-        if (!rest) return;
-        // A CR that ended the stream is a line end.
-        controller.enqueue(enc.encode(rest.endsWith("\r") ? `${line(rest.slice(0, -1))}\r` : line(rest)));
+      flush() {
+        if (!skip && held) read(held);
       },
     }),
   );
@@ -246,9 +122,6 @@ export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEve
 
 /** Largest upstream error body the gateway reads. */
 export const MAX_UPSTREAM_ERROR_BYTES = 1024 * 1024;
-
-/** Largest non-streamed answer that is unwrapped. */
-export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
 
 /**
  * True for an upstream refusal that says the account is suspended: an `ErrorInfo` with reason `TOS_VIOLATION` on a 403 or 412, a 403 whose
@@ -270,23 +143,6 @@ export const GEMINI_SUSPENDED_MESSAGE =
 export function googleError(status: number, message: string, reason?: string): { error: Json } {
   const grpc = status === 400 ? "INVALID_ARGUMENT" : status === 401 ? "UNAUTHENTICATED" : status === 403 ? "PERMISSION_DENIED" : status === 404 ? "NOT_FOUND" : status === 412 ? "FAILED_PRECONDITION" : status === 429 ? "RESOURCE_EXHAUSTED" : status === 503 ? "UNAVAILABLE" : "UNKNOWN";
   return { error: { code: status, message, status: grpc, ...(reason ? { details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason }] } : {}) } };
-}
-
-/**
- * An honest client error from an upstream error body. A Google error body (`{ error: { code, message, status, details } }`) is kept
- * as it is, so a client still reads RetryInfo and ErrorInfo. A suspension gets a plain message. A body that is not a Google error
- * (an HTML page from an edge, an empty body) becomes a Google error with the upstream status and a fixed sentence.
- */
-export function mapGeminiError(status: number, bytes: Uint8Array): { body: string; suspended: boolean } {
-  if (isGeminiSuspension(status, bytes)) return { body: JSON.stringify(googleError(status, GEMINI_SUSPENDED_MESSAGE, "TOS_VIOLATION")), suspended: true };
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    if (isObj(parsed) && isObj(parsed.error)) return { body: JSON.stringify(parsed), suspended: false };
-    if (isObj(parsed) && isObj(parsed.response)) return { body: JSON.stringify(parsed.response), suspended: false };
-  } catch {
-    // not JSON: fall through to the fixed sentence
-  }
-  return { body: JSON.stringify(googleError(status, `AIS gateway: the Gemini upstream answered ${status} without a readable error`)), suspended: false };
 }
 
 /** One entry of `fetchAvailableModels` in the public list shape. */

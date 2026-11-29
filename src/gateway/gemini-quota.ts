@@ -16,7 +16,7 @@ import {
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
-import { geminiUserAgent } from "./providers/gemini.ts";
+import { geminiUserAgent } from "./gemini-ua.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
 import type { ProviderCredential } from "./providers/shared.ts";
 import type { GatewayProvider } from "./types.ts";

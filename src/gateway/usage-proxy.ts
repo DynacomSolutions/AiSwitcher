@@ -50,6 +50,14 @@ export const INTERCEPTED_HOSTS: Readonly<Record<string, InterceptedHost>> = {
     servePath: (method, path, provider) => (provider === "claude" || (method === "GET" && LIMITS_ONLY.has(path)) ? path : undefined),
   },
   "opencode.ai": { providers: ["opencode"], servePath: (method, path) => (method === "GET" && path === "/zen/go/v1/usage" ? "/v1/usage" : undefined) },
+  // Gemini (Antigravity CLI in its own Google sign-in mode): a pass-through of every Code Assist call to the gemini app. The production
+  // host is marked with a `/_prod` prefix, so the app route knows which Google host the client asked for.
+  "daily-cloudcode-pa.googleapis.com": { providers: ["gemini"], servePath: (method, path) => (method === "POST" && /^\/v1internal:[A-Za-z0-9]+$/.test(path) ? path : undefined) },
+  "cloudcode-pa.googleapis.com": { providers: ["gemini"], servePath: (method, path) => (method === "POST" && /^\/v1internal:[A-Za-z0-9]+$/.test(path) ? `/_prod${path}` : undefined) },
+  // The CLI reads the signed-in account here; the gateway answers a placeholder (route `gemini-userinfo`).
+  "www.googleapis.com": { providers: ["gemini"], servePath: (method, path) => (method === "GET" && path === "/oauth2/v2/userinfo" ? path : undefined) },
+  // The CLI's telemetry carries its Bearer: with a gateway token it is refused here and never sent on to Google.
+  "play.googleapis.com": { providers: ["gemini"], servePath: () => undefined },
   "cli-chat-proxy.grok.com": { providers: ["grok"], servePath: (method, path) => (method === "GET" && path === "/v1/billing" ? "/v1/billing" : undefined) },
 };
 /** Why a plain HTTP request was refused: almost always a client with HTTPS_PROXY set and no NO_PROXY for its own (loopback) base URL. */

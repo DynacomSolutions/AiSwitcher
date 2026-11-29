@@ -26,11 +26,9 @@ import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
 import { listUrl, poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { GEMINI_PROD_BASE, classifyGeminiError, geminiCapacityRetrySecs, geminiRefusalLog, googleError, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, isGeminiSuspension, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { GEMINI_PROD_BASE, classifyGeminiError, geminiRefusalLog, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
-import { geminiUaKind, pinGeminiUserAgent } from "./gemini-ua.ts";
-import { formatResetIct, readModelQuota } from "./gemini-quota.ts";
-import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
+import { geminiUaKind } from "./gemini-ua.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
@@ -726,18 +724,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let quietRefusals = false;
   /** Gemini request log fields: the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
-  /** The reset of a model whose own quota is used up (`remainingFraction` 0), read now from the model list; undefined when it is not, or the read fails. */
-  const modelQuotaUsedUp = async (member: string, forModel: string, signal?: AbortSignal): Promise<{ resetsAt: string } | undefined> => {
-    try {
-      const cred = await deps.creds.get(app.provider, member);
-      const rows = await readModelQuota(cred, deps.fetch, deps.now().getTime(), signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000));
-      const want = forModel.replace(/^models\//, "").toLowerCase();
-      const row = rows.find((r) => r.model.replace(/^models\//, "").toLowerCase() === want);
-      return row && row.remaining !== undefined && row.remaining <= 0 && row.resetsAt !== undefined && Date.parse(row.resetsAt) > deps.now().getTime() ? { resetsAt: row.resetsAt } : undefined;
-    } catch {
-      return undefined;
-    }
-  };
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     // A replay of a held request, and a request that is about to be held, write no refusal row: the hold writes one row when it ends.
@@ -1520,78 +1506,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       init.duplex = "half";
     }
     let target = upstreamUrl;
-    let fallback: string | undefined;
-    let uaRetry = false;
-    if (adapter.prepare && route === undefined) {
-      // The provider rewrites the client's call (Gemini: the v1internal envelope, its own URL and its fallback host).
+    if (adapter.prepare && (route === undefined || (route.kind === "upstream" && route.models === undefined && app.provider === "gemini"))) {
+      // The provider adapts the client's call (Gemini: the member's own project in the leading `project` member; nothing else changes).
       const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) return Promise.resolve(refusal(providerError(style, prepared.refuse.status, prepared.refuse.message, prepared.refuse.slug), prepared.refuse.slug));
       target = prepared.url;
-      fallback = prepared.fallbackUrl;
       init.body = prepared.body;
-      uaRetry = app.provider === "gemini";
     }
-    let lastTarget = target;
     if (app.provider === "gemini") {
       geminiCall.project = cred.projectId;
       geminiCall.ua = geminiUaKind(headers.get("user-agent"));
+      geminiCall.host = target.startsWith(GEMINI_PROD_BASE) ? "prod" : "daily";
     }
-    const sendOnce = async (to: string): Promise<Response> => {
-      lastTarget = to;
-      if (app.provider === "gemini") geminiCall.host = to.startsWith(GEMINI_PROD_BASE) ? "prod" : "daily";
-      return deps.fetch(to, init);
-    };
-    const attemptSend = fallback === undefined ? sendOnce(target) : sendOnce(target).then(
-      async (res) => {
-        // The first host failed (not found, or a server fault that is not a model overload): the second host gets the same body once.
-        // A refusal about the account (401, 403, 412) or a rate limit never goes to the second host.
-        if (res.status !== 404 && res.status !== 500 && res.status !== 502 && res.status !== 504) return res;
-        await discard(res);
-        return sendOnce(fallback!);
-      },
-      (err: unknown) => {
-        if (signal.aborted) throw err;
-        return sendOnce(fallback!);
-      },
-    );
-    // A 403 for the Antigravity CLI string on a generation call: Google refuses that client string by name (also with VALIDATION_REQUIRED),
-    // while it accepts `antigravity/1.0`. The same body goes once more to the same host with `antigravity/1.0`. No byte has reached the
-    // client yet. A refusal for `antigravity/1.0` itself is about the account and is never retried.
-    const withUaRetry = uaRetry
-      ? attemptSend.then(async (res) => {
-          const sent = headers.get("user-agent");
-          if (res.status !== 403 || sent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim()) return res;
-          // A suspension says nothing about the string: it goes to the client unchanged, never retried.
-          const seen = await peek(res, 64 * 1024, signal);
-          if (isGeminiSuspension(403, seen.bytes)) return seen.res;
-          await discard(seen.res);
-          log(JSON.stringify({ event: "gemini-ua-retry", path: rest, status: 403 }));
-          const retryHeaders = new Headers(headers);
-          retryHeaders.set("user-agent", ANTIGRAVITY_USER_AGENT);
-          geminiCall.ua = geminiUaKind(ANTIGRAVITY_USER_AGENT);
-          const second = await deps.fetch(lastTarget, { ...init, headers: retryHeaders });
-          if (second.ok) pinGeminiUserAgent(ANTIGRAVITY_USER_AGENT);
-          return second;
-        })
-      : attemptSend;
-    // A Gemini answer that says the model has no room (MODEL_CAPACITY_EXHAUSTED, 429 or 503) with a short RetryInfo delay (under 10 s) is
-    // tried once more after that delay, on the same host, before any byte goes to the client. Once for each request, never for quota.
-    const withCapacityRetry = uaRetry
-      ? withUaRetry.then(async (res) => {
-          if ((res.status !== 429 && res.status !== 503) || geminiCall.capacityRetried) return res;
-          const seen = await peek(res, ERROR_PEEK_BYTES, signal);
-          const secs = seen.whole ? geminiCapacityRetrySecs(res.status, seen.bytes) : undefined;
-          if (secs === undefined) return seen.res;
-          geminiCall.capacityRetried = true;
-          await discard(seen.res);
-          log(JSON.stringify({ event: "gemini-capacity-retry", app: app.name, ...(model !== undefined ? { model } : {}), http: res.status, delaySecs: secs }));
-          await (deps.sleep ?? defaultSleep)(Math.ceil(secs * 1000), signal);
-          return deps.fetch(lastTarget, init);
-        })
-      : withUaRetry;
-    return withCapacityRetry.then((res) => {
+    return deps.fetch(target, init).then((res) => {
       if (autoReset && res.status === 429) {
         const receivedAt = performance.now();
         const provider429At = deps.now().getTime();
@@ -2240,24 +2169,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project) : undefined;
     if (google) geminiCall.google = google;
-    if (up.status === 429 && model !== undefined && limit.kind !== "capacity" && limit.kind !== "suspended") {
-      // Google refused one model with 429. When the model's own quota says nothing is left, the client gets that fact and the reset time
-      // instead of a bare "Resource has been exhausted". One read of the model list (no quota cost); a failed read changes nothing.
-      const used = await modelQuotaUsedUp(servedBy, model, ctrl.signal);
-      if (used) {
-        const until = formatResetIct(used.resetsAt);
-        const body = googleError(429, `AIS gateway: ${model} quota used up until ${until}`, "QUOTA_EXHAUSTED");
-        (body.error.details as Array<Record<string, unknown>>)[0]!.metadata = { model, quotaResetTimeStamp: used.resetsAt };
-        const h = new Headers(up.headers);
-        h.set("content-type", "application/json");
-        h.delete("content-length");
-        h.delete("content-encoding");
-        await discard(up);
-        up = new Response(JSON.stringify(body), { status: 429, statusText: up.statusText, headers: h });
-        geminiReason = "model_quota_exhausted";
-        geminiCall.google = { ...(geminiCall.google ?? {}), reason: "QUOTA_EXHAUSTED", metadata: { ...(geminiCall.google?.metadata ?? {}), quotaResetTimeStamp: used.resetsAt } };
-      }
-    }
     if (limit.kind === "capacity") {
       // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member.
       const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
@@ -2268,9 +2179,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       up = new Response(up.body, { status: up.status, statusText: up.statusText, headers: h });
       geminiReason = "model_capacity";
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
-    else if (geminiReason === "model_quota_exhausted") {
-      // set above: the model's own quota is used up
-    } else if (limit.kind === "quota") geminiReason = "provider_quota";
+    else if (limit.kind === "quota") geminiReason = "provider_quota";
     else if (limit.kind === "rate") geminiReason = "provider_rate_limit";
     // Google asks the owner to verify the account (403 VALIDATION_REQUIRED). Only reported: the answer passes through as it is, the
     // member is not held or blocked, and no call is repeated.
