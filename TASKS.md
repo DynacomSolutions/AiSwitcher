@@ -577,4 +577,4 @@ ETA: 2026-11-30 12:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 422 | Sign in to Google One AI (Antigravity) from the console and keep the login renewed | in_review | claude | gateway-gemini-login | | 2026-11-30 12:00 ICT | Route is the owner's choice against Google's terms (29 Nov).<br>PR: PR_LINK_PLACEHOLDER<br>The OAuth client id and secret come from the deployment, never from the repository. |
+| 422 | Sign in to Google One AI (Antigravity) from the console and keep the login renewed | in_review | claude | gateway-gemini-login | | 2026-11-30 12:00 ICT | Route is the owner's choice against Google's terms (29 Nov).<br>PR: https://github.com/DynacomSolutions/AiSwitcher/pull/960<br>The OAuth client id and secret come from the deployment, never from the repository. |
