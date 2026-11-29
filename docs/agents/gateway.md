@@ -251,8 +251,20 @@ already holds the admin credential and uses the same token delivery as `ais gate
   the delivery began means the mint answer was lost. The console never mints a second token for it. It reports a failure that
   names `ais gateway app rotate <app>`, and the pending entry clears once `~/.secrets` holds a token for the app.
 - A restart of the console loses a pending token. The next pass finds the app under its standard name with no deliverable
-  token (none, or only expired tokens and derived instance tokens) and an age of at least 5 minutes (so a second replica does
-  not mint while the first still delivers), and mints and delivers one. An app under another name is never minted for.
+  token (none, or only expired tokens and derived instance tokens) and an age of at least 5 minutes. It does NOT mint: a mint is a
+  rotation (it expires the tokens other holders use for 24 hours), and the create-only PUT does not guard a second mint by another
+  replica. It reports a failure that names `ais gateway app rotate <app>` (owner decision of 29 Nov 2026: no atomic mint guard
+  in the gateway, so the person rotates). A derived instance token is a token whose prefix starts with `z` AND that has an expiry
+  (every instance token has one); a real app token made before 26 Nov with a `z` prefix and no expiry counts as delivered. An
+  app under another name is never reported. The lost-mint check compares the prefix of the `~/.secrets` value with the prefixes of the tokens seen
+  (never the value); an older token of the app does not clear the report.
+- No kube access (a pod with no Role, no kubeconfig, no `kubectl`, or an API that refuses): the pass probes
+  `kubectl auth can-i create secrets` once per namespace and pass. In a pod (`KUBERNETES_SERVICE_HOST`) any refusal counts. Elsewhere
+  only a "connection refused", missing-config or forbidden text counts. In that mode the kube Secret is skipped. T3 pods do not need it: they
+  get a per-window token from `POST /apps/<app>/instance-token`. For an app that a T3 instance uses, the console creates the app and
+  mints no token (it would be thrown away). The status carries one info note per app (`notes`; `ensureNotes` on
+  `GET /api/gateway/apps`), never `ensureError`, and the app is not reported as empty. An app that no T3 instance uses is minted only when the
+  secrets file can be written.
 - A console with no gateway admin configured does nothing: no `ensureError` and no log line (the explicit route answers 503).
 - A member store that is missing in the console's home is reported once as one `ensureError`, not as silence.
 - Triggers: after a successful console sign-in (gemini, claude and codex) for that provider and identity, after a pool
@@ -365,7 +377,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env` only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google
   login). On a host the sync writes `.env` (base URL and app token, mode 0600; the model sync reads it). In a pod it writes no `.env`
   and removes a stale one, so no plaintext token stays on the pod disk (the CLI never reads it there, and the model sync finds no folder
-  to read, so a pod keeps the default model that the first sync set). It writes `settings.json`
+  to read; the sync itself checks the model on every run and moves a pod off a model the gateway stops serving). It writes `settings.json`
   (`security.auth.selectedType` and `enforcedType` = `"gateway"`, `model.name`). Auth type `gateway` of the CLI 0.67.0 uses
   `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`. The ACP `authenticate` handler
   ignores `enforcedType`, so the audit checks `selectedType` itself. Known CLI 0.67.0 behaviour: at start it logs

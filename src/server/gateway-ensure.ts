@@ -1,8 +1,9 @@
-import { existsSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { dirname } from "node:path";
 import { userInfo } from "node:os";
 import { Admin, mintedToken, proxyUrl, type GatewayCliDeps } from "../cli/gateway/apps.ts";
-import { runKubectl, writeAppSecret } from "../cli/gateway/kube-secret.ts";
-import { appTokenKey, appendSecretsFile, readSecretsKey } from "../cli/gateway/secrets-file.ts";
+import { runKubectl, writeAppSecret, type KubectlRunner } from "../cli/gateway/kube-secret.ts";
+import { appTokenKey, appendSecretsFile, defaultSecretsPath, readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { refreshRegisteredCodexHomes } from "../identities/codex-gateway-home.ts";
 import { hasMemberCopy, memberStoreRoot } from "../identities/gateway-members.ts";
@@ -13,7 +14,8 @@ import { appPoolMemberNames, isSwapPool } from "../identities/pool/swap-pool.ts"
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
-import { isInstancePrefix } from "../gateway/tokens.ts";
+import { isInstancePrefix, parseToken } from "../gateway/tokens.ts";
+import { instanceIdsForApp } from "../t3/instances/plan.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -36,7 +38,11 @@ import { HttpError } from "./types.ts";
  *    10-minute timer or a trigger), so the real gap is the next pass at or after the due time. A token is never minted twice for one
  *    create: before a mint the app is read again, and a token made after the delivery began (a lost mint answer) stops the mint.
  *  - Each try starts with a read of the app: a revoked or removed app drops its pending delivery at once.
- *  - An app with the standard name that lists no deliverable token (a restart lost the pending one) gets a mint and a delivery.
+ *  - An app with the standard name that lists no deliverable token is reported, never minted for (a mint is a rotation).
+ *  - A console without kube access (a pod with no Role, no kubeconfig, no kubectl, or an API that refuses) skips the kube Secret.
+ *    T3 pods do not need it: they get a per-window token from POST /apps/<app>/instance-token. For an app that only T3 uses the
+ *    console mints no token at all (it would be thrown away) and creates the app only. One info note per app goes to `status()`
+ *    (`notes`), never to `ensureError`. A token is minted only when some delivery target (kube Secret or the secrets file) works.
  */
 
 export interface EnsureTarget {
@@ -95,6 +101,8 @@ export interface EnsureDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath
   /** Info and warning log (default console.error). Never gets a token. */
   log?: (line: string) => void;
   timeoutMs?: number;
+  /** Environment for the pod check (KUBERNETES_SERVICE_HOST). Default process.env. */
+  env?: Record<string, string | undefined>;
 }
 
 /** Gemini eligibility: a stored login, a live identity in at least one registry, and no Google block. */
@@ -183,10 +191,17 @@ function parseTokens(raw: unknown): { tokens?: StoredToken[] } {
 }
 
 /**
- * Tokens that a console delivery could have made and that still work. A derived instance token (prefix starts with `z`, minted by a
- * pod's t3-instances sync) is not a delivered app token: a pod holds it, `~/.secrets` and the kube Secret do not.
+ * A derived instance token, minted by a pod's t3-instances sync: its prefix starts with `z` AND it has an expiry (every instance token
+ * is made with one). Before 26 Nov 2026 `generateToken` also made `z` prefixes, so a real app token with a `z` prefix and no expiry is
+ * a delivered token, never an instance token.
  */
-const deliverableTokens = (tokens: StoredToken[], at: number): StoredToken[] => tokens.filter((t) => !isInstancePrefix(t.prefix) && (t.expiresAt === undefined || !(Date.parse(t.expiresAt) <= at)));
+const isInstanceToken = (t: StoredToken): boolean => isInstancePrefix(t.prefix) && t.expiresAt !== undefined;
+
+/**
+ * Tokens that a console delivery could have made and that still work. A derived instance token is not a delivered app token: a pod
+ * holds it, `~/.secrets` and the kube Secret do not.
+ */
+const deliverableTokens = (tokens: StoredToken[], at: number): StoredToken[] => tokens.filter((t) => !isInstanceToken(t) && (t.expiresAt === undefined || !(Date.parse(t.expiresAt) <= at)));
 
 const sameTarget = (a: EnsureTarget, b: EnsureTarget): boolean => a.kind === b.kind && (a.kind === "pool" || a.identity?.toLowerCase() === b.identity?.toLowerCase());
 
@@ -231,8 +246,30 @@ export const pinAppName = (provider: string, identity: string): string => `t3-${
 
 const APP_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
+/** The first line of a text, at most 200 characters. */
+const firstLine = (text: string): string => (text.split(/\r?\n/).find((l) => l.trim() !== "") ?? "").trim().slice(0, 200);
+
 /** The text of an error with any token removed. */
 const clean = (e: unknown, secrets: string[] = []): string => secrets.reduce((m, s) => (s ? m.split(s).join("[redacted]") : m), (e instanceof Error ? e.message : String(e)).replace(/\baisg?_[A-Za-z0-9_-]{8,}/g, "[redacted]"));
+
+/** kubectl failures that mean "this process has no kube access", as opposed to a failure of one apply. */
+const NO_KUBE = /connection refused|was refused|no configuration has been provided|current-context is not set|unable to load in-cluster|couldn't get current server API|forbidden|unauthorized|executable file not found|ENOENT|no such host|i\/o timeout/i;
+
+const noKubeNote = (app: string): string => `no kube access in this pod; T3 gets the token through /apps/${app}/instance-token`;
+
+/** True when a T3 instance uses the app, so T3 reaches it through the instance-token route and needs no delivered token. */
+const t3Uses = (p: { name: string; provider: string; target: EnsureTarget }): boolean => instanceIdsForApp({ name: p.name, provider: p.provider, target: p.target, state: "active" } as never).length > 0;
+
+/** True when the secrets file (or its folder, when it does not exist yet) can be written. */
+function secretsWritable(path: string | undefined): boolean {
+  const file = path ?? defaultSecretsPath();
+  try {
+    accessSync(existsSync(file) ? file : dirname(file), fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export class GatewayAppsEnsurer {
   private chain: Promise<unknown> = Promise.resolve();
@@ -241,14 +278,18 @@ export class GatewayAppsEnsurer {
   private lastLogged: string | undefined;
   /** Apps created whose token is not delivered yet, by name. */
   private readonly pending = new Map<string, PendingDelivery>();
+  /** Info notes by app (no kube access: T3 uses the instance-token route). One per app, kept while the condition holds. */
+  private readonly notes = new Map<string, string>();
+  /** The kube probe of the current pass, by namespace. */
+  private kubeProbes = new Map<string, Promise<boolean>>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private retry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly deps: EnsureDeps = {}) {}
 
   /** What the last run did, and why it failed when it did. Names only. */
-  status(): { last?: EnsureResult; error?: string; pendingDelivery: string[] } {
-    return { ...(this.last ? { last: this.last } : {}), ...(this.lastError ? { error: this.lastError } : {}), pendingDelivery: [...this.pending.keys()].sort() };
+  status(): { last?: EnsureResult; error?: string; pendingDelivery: string[]; notes?: string[] } {
+    return { ...(this.last ? { last: this.last } : {}), ...(this.lastError ? { error: this.lastError } : {}), pendingDelivery: [...this.pending.keys()].sort(), ...(this.notes.size > 0 ? { notes: [...this.notes.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map((e) => e[1]) } : {}) };
   }
 
   /** One run at a time in this process; a second call waits for the first, then runs again with its own scope. */
@@ -335,6 +376,7 @@ export class GatewayAppsEnsurer {
       now: this.now.bind(this),
     };
     const result: EnsureResult = { at: new Date().toISOString(), created: [], existing: [], failed: [] };
+    this.kubeProbes = new Map();
 
     // Apps created earlier whose token is not delivered: retry only the step that failed, when its backoff has passed.
     for (const p of [...this.pending.values()]) {
@@ -372,6 +414,30 @@ export class GatewayAppsEnsurer {
     return result;
   }
 
+  /** One info note per app, logged once. Not an error. */
+  private note(app: string, t3 = true): void {
+    if (this.notes.has(app)) return;
+    const text = t3 ? noKubeNote(app) : `no kube access in this pod; the kube Secret of ${app} was skipped and its token is in the secrets file only`;
+    this.notes.set(app, text);
+    this.log(`[ais] gateway apps ensure: ${text}`);
+  }
+
+  /** True when this console has no usable kube access for the namespace. Probed once per pass and namespace. */
+  private noKube(cli: GatewayCliDeps, namespace: string): Promise<boolean> {
+    let probe = this.kubeProbes.get(namespace);
+    if (!probe) {
+      const inPod = (this.deps.env ?? process.env).KUBERNETES_SERVICE_HOST !== undefined && (this.deps.env ?? process.env).KUBERNETES_SERVICE_HOST !== "";
+      probe = cli
+        .kubectl(["auth", "can-i", "create", "secrets", "--namespace", namespace], "")
+        // Exit 0 is "yes". Another exit is "no kube access" in a pod (no Role, no in-cluster credentials, an API that refuses) or when the
+        // text says the API or the config is not there; elsewhere the apply gets its own try and its own error.
+        .then((res) => res.code !== 0 && (inPod || NO_KUBE.test(res.stderr)))
+        .catch(() => true);
+      this.kubeProbes.set(namespace, probe);
+    }
+    return probe;
+  }
+
   /** One delivery try. Returns a failure reason, or undefined when the token is fully delivered (or the app is gone). */
   private async deliver(admin: Admin, cli: GatewayCliDeps, p: PendingDelivery): Promise<string | undefined> {
     let step = "app check";
@@ -383,12 +449,24 @@ export class GatewayAppsEnsurer {
         return undefined;
       }
       if (p.token === undefined) {
+        // No kube access here: T3 gets its token through /apps/<app>/instance-token, so a minted token for a T3 app would be thrown away.
+        // An app with another user is minted only when the secrets file can take the token.
+        if (await this.noKube(cli, p.namespace)) {
+          if (t3Uses(p) || !secretsWritable(cli.secretsPath)) {
+            this.pending.delete(p.name);
+            this.note(p.name);
+            return undefined;
+          }
+        } else this.notes.delete(p.name);
         step = "token mint";
         // A mint whose answer was lost (timeout) may have worked. A token made after this delivery began means: never mint again.
         const seen = deliverableTokens(parseTokens(cur.json.tokens).tokens ?? [], this.now()).filter((t) => t.createdAt === undefined || Date.parse(t.createdAt) >= p.startedAt - CLOCK_SKEW_MS);
         if (seen.length > 0) {
-          if ((await readSecretsKey(appTokenKey(p.name), cli.secretsPath).catch(() => undefined)) !== undefined) {
-            // A person (ais gateway app rotate) already delivered a token for this app.
+          // A person (ais gateway app rotate) already delivered a token for this app only when the stored value is one of the tokens seen
+          // (same prefix). An older value (a previous token of the app) proves nothing. Only prefixes are compared, never logged.
+          const stored = await readSecretsKey(appTokenKey(p.name), cli.secretsPath).catch(() => undefined);
+          const storedPrefix = stored === undefined ? undefined : parseToken(stored)?.prefix;
+          if (storedPrefix !== undefined && seen.some((t) => t.prefix === storedPrefix)) {
             this.pending.delete(p.name);
             return undefined;
           }
@@ -401,7 +479,21 @@ export class GatewayAppsEnsurer {
       }
       step = "kube Secret";
       if (!p.kubeDone) {
-        await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, cli.kubectl);
+        // The error names the Secret, the namespace and the first line of kubectl's stderr (its long openapi text stays out).
+        const short: KubectlRunner = async (args, stdin) => {
+          const res = await cli.kubectl(args, stdin);
+          return { ...res, stderr: firstLine(res.stderr) };
+        };
+        if (await this.noKube(cli, p.namespace)) this.note(p.name, t3Uses(p));
+        else {
+          try {
+            await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, short);
+          } catch (e) {
+            // A connection-refused answer on the first try means there is no kube access here: skip the Secret, keep the token in the file.
+            if (!NO_KUBE.test(e instanceof Error ? e.message : String(e))) throw e;
+            this.note(p.name, t3Uses(p));
+          }
+        }
         p.kubeDone = true;
       }
       step = "secrets file";
@@ -461,12 +553,15 @@ export class GatewayAppsEnsurer {
       const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
       if (found) {
         result.existing.push({ name: found.name, provider, target });
-        // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart: mint and deliver.
+        // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart. Never mint here: a mint
+        // is a rotation (it expires the tokens other holders use), and two replicas could both do it. A person rotates by hand.
         if (found.name === name && !this.pending.has(name) && this.emptyAndOld(found)) {
-          if (!found.namespace) return fail(`app ${name} has no token and no namespace is known`);
-          this.log(`[ais] gateway apps ensure: ${name} has no deliverable token, minting one`);
-          const failure = await this.startDelivery(admin, cli, name, provider, target, found.namespace, await proxyUrl(cli, {}, name));
-          if (failure) fail(`app ${name} has no token, ${failure}`);
+          // With no kube access here, a T3 app is expected to hold no delivered token: T3 uses the instance-token route.
+          if (t3Uses({ name, provider, target }) && found.namespace && (await this.noKube(cli, found.namespace))) {
+            this.note(name);
+            return;
+          }
+          fail(`app ${name} has no deliverable token (the console that made it stopped before delivery); no token is minted automatically, so run: ais gateway app rotate ${name}`);
         }
         return;
       }
