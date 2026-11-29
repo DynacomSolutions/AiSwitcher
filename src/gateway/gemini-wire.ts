@@ -56,19 +56,60 @@ const enc = new TextEncoder();
  * `requestId` or any other envelope field, and a body that is not one JSON object (for example one with trailing members after
  * its closing brace) is refused. Returns undefined when the body is not a JSON object.
  */
-export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId()): Uint8Array | undefined {
-  const request = parseJsonObject(body);
+export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId(), creditTypes: readonly string[] = []): Uint8Array | undefined {
+  const request = validatedRequest(body);
   if (!request) return undefined;
-  return enc.encode(JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", request }));
+  // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It comes from the owner setting only, never from the client body.
+  const head = JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
+  // The envelope is joined from bytes: the head, `"request":`, the validated request bytes and a closing brace. The body is not written out again.
+  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
+  const out = new Uint8Array(prefix.length + request.length + 1);
+  out.set(prefix, 0);
+  out.set(request, prefix.length);
+  out[out.length - 1] = 0x7d;
+  return out;
 }
 
-function parseJsonObject(bytes: Uint8Array): Record<string, unknown> | undefined {
+/**
+ * Keys that mean something to `v1internal` at the top of its envelope. A client body must not carry them inside `request`: the upstream
+ * may read them from there. They are removed before the body is sent. `enabledCreditTypes` comes from the owner setting only.
+ */
+export const GEMINI_ENVELOPE_KEYS: readonly string[] = ["model", "project", "requestId", "request_id", "userAgent", "user_agent", "requestType", "request_type", "enabledCreditTypes", "enabled_credit_types"];
+
+const ENVELOPE_KEYS_LOWER: ReadonlySet<string> = new Set(GEMINI_ENVELOPE_KEYS.map((k) => k.toLowerCase()));
+const isEnvelopeKey = (key: string): boolean => ENVELOPE_KEYS_LOWER.has(key.toLowerCase());
+
+/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
+const validated = new WeakMap<Uint8Array, Uint8Array | null>();
+
+/**
+ * The bytes to send as `request`, or undefined when the body is not one JSON object. The body is parsed once for each request (the
+ * result is cached on the body's bytes) and the parsed object is not kept. A body with no envelope key goes as it came, byte for byte.
+ * Only a body that carries an envelope key is written out again, without those keys.
+ */
+function validatedRequest(body: Uint8Array): Uint8Array | undefined {
+  const known = validated.get(body);
+  if (known !== undefined) return known ?? undefined;
+  let result: Uint8Array | null = null;
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (isObj(parsed)) {
+      // Matched without regard to case: the upstream may read `RequestId` or `ENABLEDCREDITTYPES` as the envelope key.
+      const clean = Object.keys(parsed).some(isEnvelopeKey);
+      if (clean) {
+        const rest: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(parsed)) if (!isEnvelopeKey(k)) rest[k] = v;
+        result = enc.encode(JSON.stringify(rest));
+      } else {
+        // A byte order mark is valid before JSON text but not inside the envelope.
+        result = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? body.subarray(3) : body;
+      }
+    }
   } catch {
-    return undefined;
+    result = null;
   }
+  validated.set(body, result);
+  return result ?? undefined;
 }
 
 /** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
@@ -103,15 +144,32 @@ export function upstreamQuery(search: string, method: GeminiMethod): string {
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The JSON text of an answer or of one stream event with the `response` envelope removed. Text without an envelope is returned as it is. */
-export function unwrapJsonText(text: string): string {
+/** Called with the credit balances (`remainingCredits`) that an answer or stream event carried outside its `response`. */
+export type CreditObserver = (credits: GeminiCreditBalance[]) => void;
+
+/**
+ * The JSON text of an answer or of one stream event with the `response` envelope removed. Text without an envelope is returned as it is.
+ * `remainingCredits` is not part of the public answer: it goes to `onCredits` and never to the client.
+ */
+export function unwrapJsonText(text: string, onCredits?: CreditObserver): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return text;
   }
-  return isObj(parsed) && isObj(parsed.response) ? JSON.stringify(parsed.response) : text;
+  if (!isObj(parsed) || !isObj(parsed.response)) return text;
+  if (onCredits) {
+    const credits = parseRemainingCredits(parsed.remainingCredits);
+    if (credits) {
+      try {
+        onCredits(credits);
+      } catch {
+        // an observer never changes the answer
+      }
+    }
+  }
+  return JSON.stringify(parsed.response);
 }
 
 /** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
@@ -126,7 +184,7 @@ export const SSE_EVENT_TOO_LARGE_MESSAGE = "AIS gateway: the Gemini upstream sen
  * as it is whole, and at most one unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one
  * SSE `error` event (Google error shape) and `onTooLarge` runs once, so the cause is logged.
  */
-export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void } = {}): ReadableStream<Uint8Array> {
+export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void; onCredits?: CreditObserver } = {}): ReadableStream<Uint8Array> {
   const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
   const decoder = new TextDecoder();
   let held = "";
@@ -136,7 +194,7 @@ export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEve
     if (!raw.startsWith("data:")) return raw;
     const value = raw.slice(5);
     const lead = value.startsWith(" ") ? " " : "";
-    return `data:${lead}${unwrapJsonText(value.slice(lead.length))}`;
+    return `data:${lead}${unwrapJsonText(value.slice(lead.length), opts.onCredits)}`;
   };
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
@@ -200,8 +258,9 @@ export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
 export function isGeminiSuspension(status: number, bytes: Uint8Array): boolean {
   if (status !== 403 && status !== 412) return false;
   if (errorInfos(bytes).some((d) => d.reason === "TOS_VIOLATION")) return true;
+  // A 403 blocks a member only on the ErrorInfo reason, never on body text that holds the word: a client can echo text into an error.
+  if (status === 403) return false;
   const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
-  if (status === 403) return /TOS_VIOLATION/.test(text);
   return /FAILED_PRECONDITION/.test(text) && /suspended Antigravity access/i.test(text);
 }
 
@@ -301,3 +360,168 @@ export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | u
   }
   return undefined;
 }
+
+/** The `RetryInfo.retryDelay` of a Google error body in seconds (any detail that carries a `retryDelay`), or undefined. */
+export function geminiRetryDelaySecs(bytes: Uint8Array): number | undefined {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+    const details = isObj(parsed) && isObj(parsed.error) && Array.isArray(parsed.error.details) ? parsed.error.details : [];
+    for (const d of details) {
+      if (!isObj(d)) continue;
+      const secs = parseGoogleDuration(d.retryDelay);
+      if (secs !== undefined && secs >= 0) return secs;
+    }
+  } catch {
+    // not a Google error body
+  }
+  return undefined;
+}
+
+/**
+ * What an upstream refusal means for the member and the model:
+ * - `suspended`: 403 TOS_VIOLATION or 412 (hard stop, the member is blocked).
+ * - `quota`: 429 with ErrorInfo `QUOTA_EXHAUSTED` (long hold until `resetAtSec`).
+ * - `rate`: any other 429 (`RESOURCE_EXHAUSTED`, with or without `RetryInfo`): a short hold of `retryAfterSec`.
+ * - `capacity`: 503 `MODEL_CAPACITY_EXHAUSTED`: the model has no room. It is no fault of the member.
+ * - `other`: anything else.
+ */
+export type GeminiLimit =
+  | { kind: "suspended" | "other" }
+  | { kind: "quota"; resetAtSec?: number; retryAfterSec?: number }
+  | { kind: "rate"; retryAfterSec?: number }
+  | { kind: "capacity"; retryAfterSec?: number };
+
+export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: number): GeminiLimit {
+  if (isGeminiSuspension(status, bytes)) return { kind: "suspended" };
+  const retry = geminiRetryDelaySecs(bytes);
+  if (status === 429) {
+    if (geminiQuotaExhausted(bytes)) {
+      const resetAtSec = geminiQuotaResetAt(bytes, nowMs);
+      return { kind: "quota", ...(resetAtSec !== undefined ? { resetAtSec } : {}), ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
+    }
+    return { kind: "rate", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
+  }
+  if (status === 503 && errorInfos(bytes).some((d) => d.reason === "MODEL_CAPACITY_EXHAUSTED")) {
+    return { kind: "capacity", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
+  }
+  return { kind: "other" };
+}
+
+/** One credit balance of the SSE `remainingCredits` list. */
+export interface GeminiCreditBalance {
+  creditType: string;
+  amount: number;
+}
+
+/** `remainingCredits: [{ creditType, creditAmount }]` of one answer or stream event (before the envelope is removed). Undefined when absent or malformed. */
+export function parseRemainingCredits(v: unknown): GeminiCreditBalance[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: GeminiCreditBalance[] = [];
+  for (const e of v) {
+    if (!isObj(e) || typeof e.creditType !== "string" || e.creditType === "") continue;
+    const raw = e.creditAmount;
+    const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
+    if (Number.isFinite(n) && n >= 0) out.push({ creditType: e.creditType, amount: n });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** The credit balances an upstream JSON answer or stream event carries at its top level. */
+export function creditsOfEnvelope(text: string): GeminiCreditBalance[] | undefined {
+  if (!text.includes("remainingCredits")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isObj(parsed) ? parseRemainingCredits(parsed.remainingCredits) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Bucket scope of the quota summary: which models a window limits. */
+export type GeminiScope = "Gemini" | "Third-party" | "Argon";
+
+export interface GeminiQuotaBucket {
+  id: string;
+  /** `5h`, `weekly` or the raw window text. */
+  window: string;
+  scope?: GeminiScope;
+  /** Share still free, 0 to 1. */
+  remaining: number;
+  resetsAt?: string;
+}
+
+export function geminiScopeOfBucket(id: string): GeminiScope | undefined {
+  if (/argon/i.test(id)) return "Argon";
+  if (/^3p/i.test(id)) return "Third-party";
+  if (/^gemini/i.test(id)) return "Gemini";
+  return undefined;
+}
+
+/**
+ * The family of a model id, for the scope of a window: Claude and GPT-OSS models are "Third-party", an id with `argon` is
+ * Argon (which a Gemini window also limits), the rest is Gemini.
+ */
+export function geminiFamilyOf(model: string): "Gemini" | "Third-party" | "Argon" {
+  const m = model.toLowerCase();
+  if (/claude|gpt|oss|llama|mistral/.test(m)) return "Third-party";
+  if (m.includes("argon")) return "Argon";
+  return "Gemini";
+}
+
+/** True when a window scope (`Gemini`, `Third-party`, `Argon`) limits requests for `model`. */
+export function geminiScopeApplies(scope: string, model: string | undefined): boolean {
+  if (model === undefined) return false;
+  const family = geminiFamilyOf(model);
+  if (scope === "Third-party") return family === "Third-party";
+  if (scope === "Argon") return family === "Argon";
+  if (scope === "Gemini") return family === "Gemini" || family === "Argon";
+  return false;
+}
+
+export const GEMINI_SCOPES: readonly string[] = ["Gemini", "Third-party", "Argon"];
+
+const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
+
+/**
+ * The buckets of `retrieveUserQuotaSummary` (`groups[].buckets[]`: bucketId, window, resetTime, remainingFraction, disabled).
+ * A bucket with no number or a disabled bucket is left out: an unknown share is never read as zero. Undefined when the body has no group list.
+ */
+export function parseQuotaSummary(body: unknown): GeminiQuotaBucket[] | undefined {
+  if (!isObj(body) || !Array.isArray(body.groups)) return undefined;
+  const out: GeminiQuotaBucket[] = [];
+  for (const g of body.groups) {
+    if (!isObj(g) || !Array.isArray(g.buckets)) continue;
+    for (const b of g.buckets) {
+      if (!isObj(b) || typeof b.bucketId !== "string" || b.bucketId === "" || b.disabled === true) continue;
+      const frac = typeof b.remainingFraction === "number" ? b.remainingFraction : typeof b.remainingFraction === "string" ? Number(b.remainingFraction) : Number.NaN;
+      if (!Number.isFinite(frac)) continue;
+      const scope = geminiScopeOfBucket(b.bucketId);
+      out.push({
+        id: b.bucketId,
+        window: typeof b.window === "string" && b.window !== "" ? b.window : /weekly/i.test(b.bucketId) ? "weekly" : /5h/i.test(b.bucketId) ? "5h" : "",
+        ...(scope ? { scope } : {}),
+        remaining: clamp01(frac),
+        ...(typeof b.resetTime === "string" && Number.isFinite(Date.parse(b.resetTime)) ? { resetsAt: new Date(b.resetTime).toISOString() } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+/** The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served. */
+export function parseModelQuota(body: unknown): Array<{ model: string; remaining: number; resetsAt?: string }> | undefined {
+  if (!isObj(body) || !isObj(body.models)) return undefined;
+  const out: Array<{ model: string; remaining: number; resetsAt?: string }> = [];
+  for (const [key, value] of Object.entries(body.models)) {
+    if (!isObj(value) || !isObj(value.quotaInfo)) continue;
+    const q = value.quotaInfo;
+    const frac = typeof q.remainingFraction === "number" ? q.remainingFraction : Number.NaN;
+    if (!Number.isFinite(frac)) continue;
+    const model = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
+    out.push({ model, remaining: clamp01(frac), ...(typeof q.resetTime === "string" && Number.isFinite(Date.parse(q.resetTime)) ? { resetsAt: new Date(q.resetTime).toISOString() } : {}) });
+  }
+  return out;
+}
+
+/** The upstream request of the quota summary. */
+export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";

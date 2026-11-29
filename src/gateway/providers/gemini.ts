@@ -17,6 +17,7 @@ import {
   wrapCountTokens,
   wrapGenerate,
 } from "../gemini-wire.ts";
+import { geminiCreditTypes } from "../gemini-settings.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
 
 /**
@@ -97,7 +98,7 @@ export const geminiAdapter: ProviderAdapter = {
     if (!parsed || method.toUpperCase() !== "POST") return undefined;
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
-    const wrapped = parsed.method === "countTokens" ? wrapCountTokens(parsed.model, body) : wrapGenerate(parsed.model, cred.projectId, body);
+    const wrapped = parsed.method === "countTokens" ? wrapCountTokens(parsed.model, body) : wrapGenerate(parsed.model, cred.projectId, body, undefined, geminiCreditTypes());
     if (!wrapped) return { refuse: { status: 400, message: "the request body is not a Gemini request", slug: "body_invalid" } };
     const query = upstreamQuery(search, parsed.method);
     // Without alt=sse the public API answers a JSON array stream, a shape the unwrap does not rewrite: refused, never forced.
@@ -122,11 +123,11 @@ export const geminiAdapter: ProviderAdapter = {
     headers.delete("content-length");
     if (SSE_TYPE.test(res.headers.get("content-type") ?? "")) {
       const onTooLarge = (): void => ctx?.log(JSON.stringify({ event: "gemini_stream_event_too_large", message: "event too large", provider: "gemini", limit: MAX_SSE_EVENT_BYTES }));
-      return new Response(unwrapSseStream(res.body, { onTooLarge }), { status: res.status, statusText: res.statusText, headers });
+      return new Response(unwrapSseStream(res.body, { onTooLarge, ...(ctx?.onCredits ? { onCredits: ctx.onCredits } : {}) }), { status: res.status, statusText: res.statusText, headers });
     }
     const read = await readCapped(res, MAX_JSON_ANSWER_BYTES);
     if (read.kind !== "ok") return upstreamFailure(read.kind);
-    return new Response(unwrapJsonText(new TextDecoder().decode(read.bytes)), { status: res.status, statusText: res.statusText, headers });
+    return new Response(unwrapJsonText(new TextDecoder().decode(read.bytes), ctx?.onCredits), { status: res.status, statusText: res.statusText, headers });
   },
   listRequest: (cred, url) => {
     if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;

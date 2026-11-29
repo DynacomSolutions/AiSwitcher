@@ -1,6 +1,6 @@
 import { recordAdapterFor } from "../../identities/pool/record-adapter.ts";
 import type { Identity, ToolConfig } from "../../identities/types.ts";
-import type { ParsedArgs } from "../args.ts";
+import { stringFlag, type ParsedArgs } from "../args.ts";
 import { isRetired } from "../../identities/retired.ts";
 import { CliUsageError } from "../errors.ts";
 import { loadAll, TOOL_CONFIGS, toolConfigFromFlag } from "../identities/resolve-tool.ts";
@@ -10,6 +10,7 @@ import { fetchAwsBedrockLimits } from "./aws-bedrock-limits.ts";
 import { fetchClaudeLimits } from "./claude-limits.ts";
 import { fetchCodexLimits } from "./codex-limits.ts";
 import { fetchGrokLimits, fetchGrokLimitsFromLog } from "./grok-limits.ts";
+import { fetchGeminiLimits } from "./gemini-limits.ts";
 import { fetchKimiLimits } from "./kimi-limits.ts";
 import { fetchOpencodeLimits, pendingOpencodeProviders } from "./opencode-limits.ts";
 import { fetchPiLimits, pendingPiProviders } from "./pi-limits.ts";
@@ -19,12 +20,25 @@ import { canonicalPool, isSwapPool, poolsOf } from "../../identities/pool/swap-p
 import { annotateWithSpendGuard } from "../../spend/annotate.ts";
 import { loadSpendGuardConfig } from "../../spend/config.ts";
 import { loadSpendGuardCache } from "../../spend/cache.ts";
-import type { FetchedLimitResult, ToolLimitResult } from "./types.ts";
+import type { FetchedLimitResult, LimitsToolName, ToolLimitResult } from "./types.ts";
 
 export interface LimitTarget {
-  toolName: ToolConfig["toolName"];
+  toolName: LimitsToolName;
   identity: Identity;
 }
+
+/** `--tool=gemini`: Google One AI Ultra. It has no wrapper or registry, so it is not one of the tool configs (gemini-limits.ts). */
+export const isGeminiToolFlag = (flags: ParsedArgs["flags"]): boolean => stringFlag(flags, "tool") === "gemini";
+
+/** The one gateway target of Google One AI, or undefined when this query is not for it (another tool, or a named identity without `--tool=gemini`). */
+export function geminiLimitTarget(identityFilter: string | undefined, flags: ParsedArgs["flags"], defaultScan = true): LimitTarget | undefined {
+  const geminiOnly = isGeminiToolFlag(flags);
+  const scanAll = defaultScan && stringFlag(flags, "tool") === undefined && !identityFilter;
+  return geminiOnly || scanAll ? { toolName: "gemini", identity: { name: identityFilter ?? "*", label: "Google One AI", configDir: "" } } : undefined;
+}
+
+/** True when the user named one tool or source with `--tool=` (a wrapped tool or gemini). */
+export const explicitLimitsTool = (flags: ParsedArgs["flags"]): boolean => isGeminiToolFlag(flags) || toolConfigFromFlag(flags) !== undefined;
 
 // Partial, not a full Record: ToolConfig["toolName"]'s union can grow (e.g. a
 // tool added to the identities registry before its own limits fetcher exists
@@ -90,10 +104,12 @@ async function fetchCodexLimitsForIdentity(identity: Identity, explicitTool: boo
 export async function collectLimitTargets(
   identityFilter: string | undefined,
   flags: ParsedArgs["flags"],
-  configs: ToolConfig[] = Object.values(TOOL_CONFIGS),
+  configs?: ToolConfig[],
 ): Promise<LimitTarget[]> {
-  const toolFilter = toolConfigFromFlag(flags);
-  const targetConfigs = toolFilter ? [toolFilter] : configs;
+  const allConfigs = configs ?? Object.values(TOOL_CONFIGS);
+  const geminiOnly = isGeminiToolFlag(flags);
+  const toolFilter = geminiOnly ? undefined : toolConfigFromFlag(flags);
+  const targetConfigs = geminiOnly ? [] : toolFilter ? [toolFilter] : allConfigs;
   const loaded = await loadAll(targetConfigs);
 
   // Retired identities are never probed: no live provider or subprocess call.
@@ -125,6 +141,12 @@ export async function collectLimitTargets(
     }
   }
 
+  // Google One AI Ultra is read from the gateway: one target answers for every login it holds. A named identity is looked up in the
+  // wrapped tools' registries only, unless `--tool=gemini` names this source.
+  // Only the real scan adds it: a caller that passes its own tool configs (tests, one registry) asks for those tools alone.
+  const gemini = geminiLimitTarget(identityFilter, flags, configs === undefined);
+  if (gemini) targets.push(gemini);
+
   if (identityFilter && targets.length === 0 && skippedRetired) {
     throw new CliUsageError(
       `Identity "${skippedRetired}" is retired, so limits cannot be queried. Run "ais identities unretire ${skippedRetired}" to restore it.`,
@@ -146,7 +168,7 @@ export async function collectLimitTargets(
  * cached-mode row (it would do the same). Unscoped, they render nothing
  * until their real per-provider results land; an explicit --tool= still
  * gets an honest row. */
-const MULTI_PROVIDER_TOOLS: ReadonlySet<ToolConfig["toolName"]> = new Set(["pi", "opencode"]);
+const MULTI_PROVIDER_TOOLS: ReadonlySet<LimitsToolName> = new Set(["pi", "opencode"]);
 
 /** Seeds placeholder results for a not-yet-fetched target — what
  * limits/dispatch.ts's plain live render and limits/watch.ts's `--watch`
@@ -162,6 +184,8 @@ const MULTI_PROVIDER_TOOLS: ReadonlySet<ToolConfig["toolName"]> = new Set(["pi",
  * config.toml read). */
 export async function pendingLimitResult(target: LimitTarget): Promise<ToolLimitResult[]> {
   const { toolName, identity } = target;
+  // One gateway read answers for every Google One AI login: its rows appear when the read lands, so no placeholder row is shown.
+  if (toolName === "gemini") return [];
   if (MULTI_PROVIDER_TOOLS.has(toolName)) {
     const providers = toolName === "pi" ? await pendingPiProviders(identity) : await pendingOpencodeProviders(identity);
     return providers.map((provider) => ({ toolName, provider, identity, windows: [], status: "pending" as const }));
@@ -193,6 +217,9 @@ function unavailableCached(target: LimitTarget): ToolLimitResult {
  * "OpenCode") would be exactly the tool-shaped output the provider-first
  * views rule forbids. An explicit --tool= still gets the honest row. */
 function cachedResults(target: LimitTarget, explicitTool: boolean): ToolLimitResult[] | Promise<ToolLimitResult[]> {
+  if (target.toolName === "gemini") {
+    return explicitTool ? [{ toolName: "gemini", provider: "google", identity: target.identity, windows: [], status: "unavailable", error: "cached data not available for Google One AI (it is read from the gateway) - omit --cached to fetch live" }] : [];
+  }
   if (MULTI_PROVIDER_TOOLS.has(target.toolName)) {
     return explicitTool
       ? [
@@ -259,6 +286,7 @@ export async function runBatched<T, R>(
 }
 
 function fetchTarget(target: LimitTarget, explicitTool: boolean): Promise<ToolLimitResult[]> {
+  if (target.toolName === "gemini") return fetchGeminiLimits(target.identity.name === "*" ? undefined : target.identity.name, explicitTool);
   const fetcher = FETCHERS[target.toolName];
   if (!fetcher) {
     return Promise.resolve([
@@ -381,7 +409,7 @@ export async function runLimitsQuery(
   cached: boolean,
 ): Promise<ToolLimitResult[]> {
   const targets = await collectLimitTargets(identityFilter, flags);
-  const results = await fetchLimitResults(targets, cached, toolConfigFromFlag(flags) !== undefined);
+  const results = await fetchLimitResults(targets, cached, explicitLimitsTool(flags));
   // Spend-guard notes ride the shared cache (never fetched inline here):
   // breached accounts get the loud over-cap note (qualified by the
   // machine-local mode), degraded ones say why.

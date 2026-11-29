@@ -1,0 +1,124 @@
+import type { ExtraUsageInfo } from "../cli/limits/types.ts";
+import type { GeminiCreditBalance } from "./gemini-wire.ts";
+import { GEMINI_CREDIT_TYPE } from "./gemini-settings.ts";
+
+/**
+ * In-memory state of the Gemini provider that the limits read-out shows: the credit balances that answers carried
+ * (`remainingCredits`) and the holds the proxy set (a member held for a rate limit or a quota, a model with no capacity).
+ * Both are per replica and are lost on a restart: they are observations, not decisions. A hold also ends by itself at its time.
+ */
+
+export type GeminiHoldKind = "rate" | "quota" | "model_capacity";
+
+export interface GeminiHold {
+  kind: GeminiHoldKind;
+  /** Epoch ms when the hold ends. */
+  until: number;
+  /** The ErrorInfo reason or a short slug, never a message text from the upstream. */
+  reason: string;
+  /** Set for `model_capacity`: the model that has no room. */
+  model?: string;
+  /** Set for a quota hold: the model family that has no quota (`Gemini`, `Third-party`, `Argon`). Other families of the same member still serve. */
+  family?: string;
+}
+
+export interface GeminiCreditReading {
+  balances: GeminiCreditBalance[];
+  /** ISO time of the answer that carried them. */
+  at: string;
+}
+
+export class GeminiState {
+  /**
+   * `replica` names the gateway replica (pod) that owns this memory. Holds and credit balances are per replica and are not shared
+   * through the store, so every line the read-out builds from them says which replica saw it.
+   */
+  constructor(readonly replica?: string) {}
+
+  private readonly credits = new Map<string, GeminiCreditReading>();
+  private readonly holds = new Map<string, GeminiHold>();
+  private readonly capacity = new Map<string, GeminiHold>();
+
+  noteCredits(identity: string, balances: GeminiCreditBalance[], now: Date): void {
+    this.credits.set(identity, { balances, at: now.toISOString() });
+  }
+
+  creditsOf(identity: string): GeminiCreditReading | undefined {
+    return this.credits.get(identity);
+  }
+
+  private static key(identity: string, family: string | undefined): string {
+    return `${identity}\u0000${family ?? ""}`;
+  }
+
+  setHold(identity: string, hold: GeminiHold): void {
+    this.holds.set(GeminiState.key(identity, hold.family), hold);
+  }
+
+  /** Ends the member-wide hold and the hold of one family (the family a served request belonged to). */
+  clearHold(identity: string, family?: string): void {
+    this.holds.delete(GeminiState.key(identity, undefined));
+    if (family !== undefined) this.holds.delete(GeminiState.key(identity, family));
+  }
+
+  /** The holds that stand now for one member: its own holds (member-wide and per family) and every model with no capacity. */
+  holdsOf(identity: string, nowMs: number): GeminiHold[] {
+    const out: GeminiHold[] = [];
+    const prefix = `${identity}\u0000`;
+    for (const [k, h] of [...this.holds]) {
+      if (!k.startsWith(prefix)) continue;
+      if (h.until > nowMs) out.push(h);
+      else this.holds.delete(k);
+    }
+    return [...out, ...this.modelBackoffs(nowMs)];
+  }
+
+  /** The holds of one member as a limits row shows them: ISO times, the family of a quota hold and the replica that holds them. */
+  holdRowsOf(identity: string, nowMs: number): Array<{ kind: GeminiHoldKind; until: string; reason: string; model?: string; family?: string; replica?: string }> {
+    return this.holdsOf(identity, nowMs).map((h) => ({
+      kind: h.kind,
+      until: new Date(h.until).toISOString(),
+      reason: h.reason,
+      ...(h.model !== undefined ? { model: h.model } : {}),
+      ...(h.family !== undefined ? { family: h.family } : {}),
+      ...(this.replica ? { replica: this.replica } : {}),
+    }));
+  }
+
+  setModelBackoff(model: string, until: number, reason: string): void {
+    this.capacity.set(model, { kind: "model_capacity", until, reason, model });
+  }
+
+  /** The end of the backoff of one model, or undefined when it has none now. */
+  modelBackoffUntil(model: string | undefined, nowMs: number): number | undefined {
+    if (model === undefined) return undefined;
+    const b = this.capacity.get(model);
+    if (!b) return undefined;
+    if (b.until <= nowMs) {
+      this.capacity.delete(model);
+      return undefined;
+    }
+    return b.until;
+  }
+
+  modelBackoffs(nowMs: number): GeminiHold[] {
+    for (const [model, b] of [...this.capacity]) if (b.until <= nowMs) this.capacity.delete(model);
+    return [...this.capacity.values()];
+  }
+}
+
+/**
+ * The credit balance as "paid capacity past the plan windows" (the same block Claude extra usage and Codex credits use).
+ * `enabled` says whether the owner setting sends `enabledCreditTypes`: with it off the balance is shown but Google does not draw it.
+ */
+export function creditExtraUsage(reading: GeminiCreditReading | undefined, enabled: boolean, replica?: string): ExtraUsageInfo | undefined {
+  const balance = reading?.balances.find((b) => b.creditType === GEMINI_CREDIT_TYPE);
+  if (!reading || !balance) return undefined;
+  const amount = Number.isInteger(balance.amount) ? String(balance.amount) : String(Math.round(balance.amount * 100) / 100);
+  return {
+    enabled,
+    available: enabled && balance.amount > 0,
+    label: `${enabled ? `Google One AI credits: ${amount} left` : `Google One AI credits: ${amount} left (not drawn: the owner setting is off)`}${replica ? `; seen by gateway replica ${replica} only` : ""}`,
+    capturedAt: reading.at,
+  };
+}

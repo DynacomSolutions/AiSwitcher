@@ -127,8 +127,28 @@ export interface ExtraUsageInfo {
   capturedAt?: string;
 }
 
+/**
+ * A hold the gateway sets on a member or a model (Gemini): a rate or quota hold of the member, or a model with no capacity.
+ * It shows next to the windows, so a reader sees why a member rests and when it serves again.
+ */
+export interface LimitHold {
+  kind: "rate" | "quota" | "model_capacity";
+  /** ISO time when the hold ends. */
+  until: string;
+  /** A Google reason code or a short slug, never the upstream's message text. */
+  reason: string;
+  model?: string;
+  /** Quota holds: the model family that has no quota; the other families of the member still serve. */
+  family?: string;
+  /** The gateway replica (pod) that set this hold. Holds live in the memory of one replica, so a different replica may not show it. */
+  replica?: string;
+}
+
+/** The tool of a limits row: a wrapped tool, or `gemini` (Google One AI Ultra), which has no wrapper and is read from the gateway only. */
+export type LimitsToolName = ToolConfig["toolName"] | "gemini";
+
 export interface ToolLimitResult {
-  toolName: ToolConfig["toolName"];
+  toolName: LimitsToolName;
   /** The upstream provider these windows belong to — the report's grouping
    * key, per the provider-first views rule (the tool/wrapper is collection
    * provenance, not a reporting dimension). For the six 1:1 tools this is
@@ -163,6 +183,8 @@ export interface ToolLimitResult {
   loginRevoked?: true;
   /** See ExtraUsageInfo. Present only on a live fetch that reported it. */
   extraUsage?: ExtraUsageInfo;
+  /** Holds that stand now (Gemini). Absent when none. */
+  holds?: LimitHold[];
   /** Short human-readable account plan label, e.g. "Max 20x", "Pro", "Team",
    * "Plus", "Standard", "Go". Set only from real wire data the provider
    * exposes (claude's profile plan, codex's planType, kimi's membership level,

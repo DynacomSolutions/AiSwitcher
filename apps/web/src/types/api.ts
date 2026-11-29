@@ -368,8 +368,23 @@ export interface AccountInfo {
   sharedWith?: string[];
 }
 
+/** A hold the gateway set on a Google One AI member or model: why it rests and when it serves again. */
+export interface LimitHold {
+  kind: "rate" | "quota" | "model_capacity";
+  /** ISO time when the hold ends. */
+  until: string;
+  /** A Google reason code or a short slug, never the upstream's message text. */
+  reason: string;
+  model?: string;
+  /** Quota holds: the model family that has no quota; the other families of the member still serve. */
+  family?: string;
+  /** The gateway replica (pod) that set this hold. Holds live in the memory of one replica, so a different replica may not show it. */
+  replica?: string;
+}
+
 export interface ToolLimitResult {
-  toolName: ToolName;
+  /** `gemini` (Google One AI Ultra) has no wrapper: its rows come from the gateway only. */
+  toolName: ToolName | "gemini";
   /** The upstream provider these windows belong to — the grouping key for
    * provider-first views. A multi-provider client (pi, opencode) answers for
    * several providers from one identity, one result per provider. */
@@ -380,9 +395,11 @@ export interface ToolLimitResult {
   error?: string;
   capturedAt?: string;
   overage?: OverageInfo;
-  /** Codex credits and Claude extra usage. */
+  /** Codex credits, Claude extra usage and the Google One AI credits. */
   extraUsage?: ExtraUsageInfo;
   manualReset?: ManualResetInfo;
+  /** Holds that stand now (Google One AI). */
+  holds?: LimitHold[];
   /** True when the Gateway credential store owns this provider identity. */
   gatewayManaged?: boolean;
   account?: AccountInfo;
