@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
@@ -55,6 +56,11 @@ const SUMMARY = {
     { buckets: [bucket("3p-5h", "5h", 0.2, "2026-11-29T11:00:00Z"), bucket("3p-weekly", "weekly", 0, "2026-12-02T00:00:00Z"), bucket("gemini-argon-wtu-weekly", "weekly", 0.9, "2026-12-04T00:00:00Z")] },
   ],
 };
+
+/** The Gemini group alone (an account that Google gives Gemini windows). */
+const SUMMARY_GEMINI = { groups: [SUMMARY.groups[0]!] };
+/** The real shape of the summary for one account (29 Nov 2026): ONE group, "Claude and GPT models", and no Gemini buckets. Synthetic values. */
+const SUMMARY_3P = { groups: [{ buckets: [bucket("3p-5h", "5h", 0.6, "2026-11-29T11:00:00Z"), bucket("3p-weekly", "weekly", 0.9, "2026-12-02T00:00:00Z")] }] };
 
 const errBody = (code: number, status: string, details: unknown[], message = "m") => JSON.stringify({ error: { code, status, message, details } });
 const RETRY = (delay: string) => ({ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: delay });
@@ -252,7 +258,7 @@ describe("gemini limits: reading the quota from Google", () => {
     const calls: Array<{ url: string; body: string; auth: string | null }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(input), body: String(init?.body), auth: new Headers(init?.headers).get("authorization") });
-      return json(SUMMARY);
+      return json(SUMMARY_GEMINI);
     }) as unknown as typeof fetch;
     const usage = await fetchGeminiUsage(cred, fake, () => T0);
     expect(calls.map((c) => c.url)).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
@@ -286,7 +292,7 @@ describe("gemini limits: reading the quota from Google", () => {
     const seen: Array<{ url: string; body: string; headers: Headers }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       seen.push({ url: String(input), body: String(init?.body), headers: new Headers(init?.headers) });
-      return json(SUMMARY);
+      return json(SUMMARY_GEMINI);
     }) as unknown as typeof fetch;
     await fetchGeminiUsage(cred, fake, () => T0);
     expect(seen).toHaveLength(1);
@@ -294,11 +300,48 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(seen.some((c) => c.url.includes("//cloudcode-pa.") || c.url.endsWith(":retrieveUserQuota"))).toBe(false);
     expect(summary.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
     expect(JSON.parse(summary.body)).toEqual({ project: PROJECT });
-    expect(summary.headers.get("user-agent")).toMatch(/^antigravity\/cli\/\d+\.\d+\.\d+ \(aidev_client; os_type=\w+; arch=\w+; cl=\d{6,}; auth_method=consumer\)$/);
-    expect(summary.headers.get("user-agent")).not.toContain("GeminiCLI");
+    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
+    expect(summary.headers.get("user-agent")).toBe("antigravity/1.0");
     expect(summary.headers.get("accept-encoding")).toBe("gzip");
     expect(summary.headers.has("accept")).toBe(false);
     expect([...summary.headers.keys()].sort()).toEqual(["accept-encoding", "authorization", "content-type", "user-agent"]);
+  });
+
+  test("the real summary of one account: one group, Claude and GPT models, with 5-hour and weekly windows labelled by that group", async () => {
+    const usage = await fetchGeminiUsage(cred, route(() => json(SUMMARY_3P)), () => T0);
+    expect(usage.status).toBe("live");
+    expect(usage.windows).toEqual([
+      { label: "five-hour", utilization: 40, resetsAt: "2026-11-29T11:00:00.000Z", model: "Third-party" },
+      { label: "seven-day", utilization: 10, resetsAt: "2026-12-02T00:00:00.000Z", model: "Third-party" },
+    ]);
+    expect(usage.note).toBeUndefined();
+    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
+    expect(row.windows.map((w) => [w.label, w.category, w.usedPercent])).toEqual([
+      ["Current usage (5 hours), Claude and GPT models", "session", 40],
+      ["Weekly limit, Claude and GPT models", "week", 10],
+    ]);
+  });
+
+  test("when Google sends a Gemini group and a third-party group, both show their 5-hour and weekly windows; Argon stays out", async () => {
+    const usage = await fetchGeminiUsage(cred, route(() => json(SUMMARY)), () => T0);
+    expect(usage.windows!.map((w) => [w.model, w.label, w.utilization])).toEqual([
+      ["Gemini", "five-hour", 25],
+      ["Gemini", "seven-day", 50],
+      ["Third-party", "five-hour", 80],
+      ["Third-party", "seven-day", 100],
+    ]);
+    // A full third-party window does not turn the whole login into a rate-limited one: the status follows the Gemini windows.
+    expect(usage.status).toBe("live");
+    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
+    expect(row.windows.map((w) => w.label)).toEqual(["Current usage (5 hours)", "Weekly limit", "Current usage (5 hours), Claude and GPT models", "Weekly limit, Claude and GPT models"]);
+  });
+
+  test("with a third-party group but no 5-hour bucket the reading stays honestly unavailable", async () => {
+    const weeklyOnly = { groups: [{ buckets: [bucket("3p-weekly", "weekly", 0.9, "2026-12-02T00:00:00Z")] }] };
+    const usage = await fetchGeminiUsage(cred, route(() => json(weeklyOnly)), () => T0);
+    expect(usage.status).toBe("unavailable");
+    expect(usage.windows).toEqual([]);
+    expect(usage.error).toContain("Google gave no 5-hour limit");
   });
 
   test("a label that appears twice keeps one window, the one with the highest use", async () => {
@@ -441,7 +484,7 @@ describe("gemini limits: reading the quota from Google", () => {
   });
 
   test("the reading shows as the two web page windows on the console row, and a missing weekly limit gets a note", async () => {
-    const usage = await fetchGeminiUsage(cred, route(() => json(SUMMARY)), () => T0);
+    const usage = await fetchGeminiUsage(cred, route(() => json(SUMMARY_GEMINI)), () => T0);
     const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
     expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
     expect(row.windows.every((w) => w.resetsAtMs !== undefined)).toBe(true);
@@ -469,8 +512,8 @@ describe("gemini limits: reading the quota from Google", () => {
     const empty = await fetchGeminiUsage(cred, (async () => json({ groups: [] })) as unknown as typeof fetch, () => T0);
     expect(empty.status).toBe("unavailable");
     expect(empty.windows).toEqual([]);
-    // Only a weekly or third-party bucket: no 5-hour limit to show.
-    const weeklyOnly = await fetchGeminiUsage(cred, route(() => json({ groups: [{ buckets: [bucket("gemini-weekly", "weekly", 0.5, "2026-12-03T00:00:00Z"), bucket("3p-5h", "5h", 0.5, "2026-11-29T12:00:00Z")] }] })), () => T0);
+    // Only weekly buckets (Gemini and third-party): no 5-hour limit to show.
+    const weeklyOnly = await fetchGeminiUsage(cred, route(() => json({ groups: [{ buckets: [bucket("gemini-weekly", "weekly", 0.5, "2026-12-03T00:00:00Z"), bucket("3p-weekly", "weekly", 0.5, "2026-12-02T00:00:00Z")] }] })), () => T0);
     expect(weeklyOnly.status).toBe("unavailable");
     expect(weeklyOnly.error).toContain("Google gave no 5-hour limit");
     const noProject = await fetchGeminiUsage({ identity: "a", accessToken: "x" }, down, () => T0);
@@ -482,7 +525,7 @@ describe("gemini limits: reading the quota from Google", () => {
     const state = new GeminiState();
     state.noteCredits("a", [{ creditType: "GOOGLE_ONE_AI", amount: 77 }], new Date(T0));
     const base = (async () => undefined) as unknown as Parameters<typeof withGeminiUsage>[2];
-    const fake = route(() => json(SUMMARY));
+    const fake = route(() => json(SUMMARY_GEMINI));
     const ok = withGeminiUsage({ get: async () => cred }, state, base, fake, () => T0);
     const usage = (await ok("gemini", "a"))!;
     expect(usage.windows).toHaveLength(2);
@@ -552,7 +595,7 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
     expect(mapped.provider).toBe("google");
     expect(mapped.windows.map((w) => [w.label, w.category, w.usedPercent, w.model])).toEqual([
       ["Current usage (5 hours)", "session", 25, "Gemini"],
-      ["Weekly limit (Third-party)", "week", 100, "Third-party"],
+      ["Weekly limit, Claude and GPT models", "week", 100, "Third-party"],
     ]);
     expect(mapped.windows[0]!.resetsAtMs).toBe(Date.parse("2026-11-29T12:00:00.000Z"));
     expect(mapped.holds).toEqual([{ kind: "quota", until: "2026-11-29T09:00:00.000Z", reason: "QUOTA_EXHAUSTED" }]);
@@ -580,7 +623,7 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
       const text = formatLimitsReport(rows, new Date(T0)).replace(/\x1b\[[0-9;]*m/g, "");
       expect(text).toContain("Google One AI");
       expect(text).toContain("Current usage (5 hours)");
-      expect(text).toContain("Weekly limit (Third-party)");
+      expect(text).toContain("Weekly limit, Claude and GPT models");
       expect(text).toContain("resets");
       expect(text).toContain("held: Google rate limit (RESOURCE_EXHAUSTED), serves again");
       expect(text).toContain("Google One AI credits: 12 left");
@@ -1133,7 +1176,8 @@ describe("gemini wire: the envelope body (re-review follow-ups)", () => {
     const body = enc.encode(JSON.stringify({ contents: [], model: "other", project: "other-project", requestId: "x", userAgent: "u", requestType: "t", enabledCreditTypes: ["GOOGLE_ONE_AI"], user_agent: "u", request_type: "t", generationConfig: { temperature: 0.1 } }));
     const off = JSON.parse(dec.decode(wrapGenerate("m", PROJECT, body, "agent/id/1/id/1")!)) as Record<string, unknown>;
     expect(off.request).toEqual({ contents: [], generationConfig: { temperature: 0.1 } });
-    expect(off).toMatchObject({ project: PROJECT, model: "m", requestId: "agent/id/1/id/1", userAgent: "antigravity", requestType: "agent" });
+    expect(off).toMatchObject({ project: PROJECT, model: "m", requestId: "agent/id/1/id/1" });
+    expect(Object.keys(off).sort()).toEqual(["model", "project", "request", "requestId"]); // no client-identity field in the envelope
     expect("enabledCreditTypes" in off).toBe(false); // the client's own value never reaches the envelope
     const on = JSON.parse(dec.decode(wrapGenerate("m", PROJECT, enc.encode(JSON.stringify({ contents: [], enabledCreditTypes: ["OTHER"] })), "agent/id/1/id/1", ["GOOGLE_ONE_AI"])!)) as Record<string, unknown>;
     expect(on.enabledCreditTypes).toEqual(["GOOGLE_ONE_AI"]);
@@ -1365,19 +1409,19 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
   });
 
   test("an unknown bucket is a line of the note with the reset in ICT, and never a window", async () => {
-    const summary = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z"), { bucketId: "3p-weekly", window: "weekly", resetTime: FUTURE, remainingAmount: 0.7 }] }] };
+    const summary = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z"), { bucketId: "gemini-argon-wtu-weekly", window: "weekly", resetTime: FUTURE, remainingAmount: 0.7 }] }] };
     const fake = (async (input: string | URL | Request) => (String(input).endsWith(":retrieveUserQuotaSummary") ? json(summary) : json({ buckets: [] }))) as unknown as typeof fetch;
     const usage = await fetchGeminiUsage(cred, fake, () => T0);
     expect(usage.windows).toEqual([{ label: "five-hour", utilization: 25, resetsAt: "2026-11-29T12:00:00.000Z", model: "Gemini" }]);
     expect(usage.windows!.every((w) => typeof w.utilization === "number" && w.utilization < 100)).toBe(true);
-    // A bucket that is not shown (third-party) never reaches the note either, not even as a window name; an unknown 5-hour bucket would.
+    // A bucket that is not shown (Argon) never reaches the note either, not even as a window name; an unknown 5-hour bucket would.
     expect(usage.note).toBe("Google gave no weekly limit (its answer names: 5-hour); only the 5-hour limit is shown");
     expect(usage.note).not.toContain("unknown");
     const unknownFive = { groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", resetTime: FUTURE, unlimited: true }, { bucketId: "gemini-monthly", window: "monthly", resetTime: FUTURE, remainingAmount: 0.7 }, bucket("gemini-weekly", "weekly", 0.5, FUTURE)] }] };
     const none = await fetchGeminiUsage(cred, (async (input: string | URL | Request) => (String(input).endsWith(":retrieveUserQuotaSummary") ? json(unknownFive) : json({ buckets: [] }))) as unknown as typeof fetch, () => T0);
     expect(none.status).toBe("unavailable");
     expect(none.windows).toEqual([]);
-    expect(none.error).toContain("gave no trusted 5-hour figure for Gemini");
+    expect(none.error).toContain("gave no trusted 5-hour figure");
     expect(usage.status).toBe("live");
   });
 

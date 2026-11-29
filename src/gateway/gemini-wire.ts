@@ -60,7 +60,7 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
   const request = validatedRequest(body);
   if (!request) return undefined;
   // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It comes from the owner setting only, never from the client body.
-  const head = JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
+  const head = JSON.stringify({ project, requestId, model, ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
   // The envelope is joined from bytes: the head, `"request":`, the validated request bytes and a closing brace. The body is not written out again.
   const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
   const out = new Uint8Array(prefix.length + request.length + 1);

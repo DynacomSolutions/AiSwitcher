@@ -22,9 +22,9 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
 /**
  * The quota windows of one Google One AI Ultra login, read from Google. The Gemini web usage page shows exactly two limits: "Current
  * usage" (the 5-hour pool) and "Weekly limit" (owner fact, 29 Nov 2026; there is no monthly limit). So the reading holds at most two
- * windows: the 5-hour and the weekly window. No monthly, third-party, Argon or per-model window is shown. The one source is
+ * windows per group: the 5-hour and the weekly window of the Gemini group and of the third-party group (Claude and GPT models), whichever Google sends. No monthly, Argon or per-model window is shown. The one source is
  * `retrieveUserQuotaSummary {"project"}` on the daily host (an Antigravity method): groups of buckets (`gemini-5h`, `gemini-weekly`,
- * `3p-5h`, ...) with `remainingFraction` and `resetTime`. Only its Gemini 5-hour and weekly buckets are windows. The Gemini CLI's own
+ * `3p-5h`, ...) with `remainingFraction` and `resetTime`. Only its Gemini and third-party 5-hour and weekly buckets are windows. The Gemini CLI's own
  * `retrieveUserQuota` call is NOT made (see `docs/agents/gateway.md`, "Gemini CLI quota call: not used"). The reading is real data
  * from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the usage source then keeps the last
  * good figure as stale and the limits page shows the reason. When Google gives no weekly limit, the reading says so in `note`; a
@@ -157,19 +157,24 @@ const SHOWN_WINDOWS: ReadonlySet<string> = new Set(["5h", "weekly"]);
 const FIVE_HOUR = "five-hour";
 const SEVEN_DAY = "seven-day";
 const windowText = (w: string): string => (w === "5h" ? "5-hour" : w === "weekly" ? "weekly" : w);
-/** One window for each label: when a label appears more than once, the one with the highest use stays. Order of first sight is kept. */
+/** One window for each label and group: when a label appears more than once in a group, the one with the highest use stays. Order of first sight is kept. */
 function onePerLabel(windows: Window[]): Window[] {
   const best = new Map<string, Window>();
   for (const w of windows) {
-    const have = best.get(w.label);
-    if (have === undefined || w.utilization > have.utilization) best.set(w.label, w);
+    const key = `${w.model ?? ""}\u0000${w.label}`;
+    const have = best.get(key);
+    if (have === undefined || w.utilization > have.utilization) best.set(key, w);
   }
   return [...best.values()];
 }
 const hasLabel = (windows: Window[], label: string): boolean => windows.some((w) => w.label === label);
 
-/** The Gemini-scope 5-hour and weekly buckets of the summary (a bucket with no scope counts as Gemini). */
-const isShown = (b: GeminiQuotaBucket): boolean => SHOWN_WINDOWS.has(b.window) && (b.scope === undefined || b.scope === "Gemini");
+/**
+ * The 5-hour and weekly buckets of the Gemini group and of the third-party group (Claude and GPT models) of the summary. A bucket with
+ * no scope counts as Gemini. Which groups Google sends depends on the account: one account gets only the third-party group
+ * (`3p-5h`, `3p-weekly`). Argon and other per-model buckets are left out.
+ */
+const isShown = (b: GeminiQuotaBucket): boolean => SHOWN_WINDOWS.has(b.window) && (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party");
 
 /** One log line with the whole `error.details` of a refused quota call, links cut to their host and ids and tokens removed. */
 function logRefusedDetails(log: ((line: string) => void) | undefined, method: string, r: PostResult, identity?: string): void {
@@ -196,12 +201,12 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   const summary = await postJson(cred, GEMINI_QUOTA_METHOD, projectBody, doFetch, signal);
   if (summary.ok) {
     const parsed = parseQuotaSummary(summary.json, now());
-    for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini") offered.add(b.window);
+    for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party") offered.add(b.window);
     const known = (parsed ?? []).filter((b): b is GeminiQuotaBucket & { remaining: number } => b.remaining !== undefined && isShown(b));
     for (const b of parsed ?? []) if (b.remaining === undefined && isShown(b)) unknown.push(unknownBucketText(b));
     windows = onePerLabel(known.map(bucketWindow));
     if (known.length === 0) {
-      why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour or weekly figure for Gemini` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
+      why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour or weekly figure` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
       log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
     }
   } else {
@@ -215,7 +220,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   // Google asks the owner to verify the account: the note says how (the link may carry account ids, so it stays out of every log line).
   const verify = summary.ok ? undefined : summary.detail?.validationRequired ? summary.detail : undefined;
   const verifyText = verify ? validationRequiredText(verify.validationUrl) : undefined;
-  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure for Gemini` : "Google gave no 5-hour limit")}${verifyText ? `. ${verifyText}` : ""}`);
+  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure` : "Google gave no 5-hour limit")}${verifyText ? `. ${verifyText}` : ""}`);
   const notes: string[] = [];
   if (!hasLabel(windows, SEVEN_DAY)) {
     const names = [...offered].sort().map(windowText).join(", ");
@@ -226,7 +231,9 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   const note = notes.length > 0 ? notes.join(". ") : undefined;
   // No `maxUtilization`: a window limits one family of models only. The reserve and the pick read the windows that apply to the
   // request's model (select.ts `usageForModel`).
-  const max = Math.max(...windows.map((w) => w.utilization));
+  // The status follows the Gemini windows when Google sent them, so a full third-party window does not block Gemini models.
+  const gemini = windows.filter((w) => w.model === undefined || w.model === "Gemini");
+  const max = Math.max(...(gemini.length > 0 ? gemini : windows).map((w) => w.utilization));
   return { status: max >= 100 ? "rate-limited" : "live", windows, ...(note ? { note } : {}), capturedAt };
 }
 
