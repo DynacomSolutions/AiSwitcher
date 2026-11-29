@@ -1319,6 +1319,31 @@ describe("ali ownership and shutdown", () => {
   });
 });
 
+describe("gemini keep-alive and shutdown", () => {
+  test("stop() waits for a Google One AI pass in flight before the store hooks go away", async () => {
+    const events: string[] = [];
+    let started = false;
+    let finish!: () => void;
+    const pass = new Promise<void>((r) => (finish = r));
+    const g = await boot({
+      geminiKeepAliveMs: 20,
+      geminiKeepAlive: (async () => {
+        started = true;
+        await pass;
+        events.push("pass-end");
+        return {};
+      }) as never,
+    });
+    await waitFor(() => started);
+    const stopped = g.stop().then(() => events.push("stopped"));
+    await Bun.sleep(150);
+    expect(events).toEqual([]);
+    finish();
+    await stopped;
+    expect(events).toEqual(["pass-end", "stopped"]);
+  });
+});
+
 describe("idle keep-alive", () => {
   test("a store read error found by the keep-alive raises the refresh-failed alert", async () => {
     const seen: string[] = [];

@@ -11,6 +11,7 @@ import { loadHerdrBridgeConfig, HerdrBridgeScheduler } from "./herdr-bridge.ts";
 import { PoolSwapScheduler } from "../identities/pool/scheduler.ts";
 import { allAdapters } from "../identities/pool/registry.ts";
 import { LoginFlowManager } from "./login-flows.ts";
+import { GeminiLoginManager } from "./gemini-login.ts";
 import { clearServerState, consoleWebDir, newConsoleToken, writeServerState } from "./state.ts";
 import { ensureUsableCwd } from "../shared/exec.ts";
 import type { ConsoleAppDeps } from "./app.ts";
@@ -149,6 +150,8 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   // stdio / a script PTY). AIS_AUTH_REFRESH_INTERVAL_MS=0 does not affect
   // these: a login flow is always user-initiated, never scheduled.
   const loginFlows = new LoginFlowManager();
+  // Google One AI (Antigravity) sign-in: the console runs the OAuth code flow itself (no CLI to spawn).
+  const geminiLogins = new GeminiLoginManager();
 
   // Daemon-side spend guard: periodic account-state cycle, cache writes for
   // the launch gate, and breach-transition session kills. The interval (and
@@ -216,6 +219,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     ...(claudeSwap ? { claudeSwap } : {}),
     ...(resetExpiryPush ? { resetExpiryPush } : {}),
     loginFlows,
+    geminiLogins,
     ...(browserAuth ? { browserAuth } : {}),
     ...(options.distDir ? { distDir: options.distDir } : {}),
   };
@@ -321,6 +325,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       claudeSwap?.stop();
       resetExpiryPush?.stop();
       loginFlows.stop();
+      geminiLogins.stop();
       void widgetsServer?.stop(false);
       void stopServerAfterDrain(server, lifecycle).then(finishShutdownWhenDrained);
     };
@@ -343,7 +348,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     }
   }
 
-  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); herdrBridge?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); void widgetsServer?.stop(true); server.stop(true); } };
+  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); herdrBridge?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); geminiLogins.stop(); void widgetsServer?.stop(true); server.stop(true); } };
 }
 
 /** Starts the widgets-only listener when AIS_WIDGETS_PORT is valid. A bad value logs an error and starts nothing; the main server is not affected. */

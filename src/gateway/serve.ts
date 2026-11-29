@@ -12,6 +12,7 @@ import { HomeMirror } from "./home-mirror.ts";
 import { importHome, STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
+import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
 import { getGatewaySql, releaseGatewaySql } from "./pg-pool.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
@@ -169,6 +170,10 @@ export interface GatewayHooks {
   alertCheckMs?: number;
   /** How often every managed login is refreshed ahead of expiry with no traffic (default 10 minutes). */
   keepAliveMs?: number;
+  /** Tick of the Google One AI keep-alive pass (tests). */
+  geminiKeepAliveMs?: number;
+  /** Tests: the Google One AI keep-alive pass (default geminiKeepAliveOnce). */
+  geminiKeepAlive?: typeof geminiKeepAliveOnce;
   /** Tests: the wait before kimi is renewed again after the guard was busy (default one minute). */
   kimiRetryMs?: number;
   keepAliveAccounts?(tool: string): Promise<Identity[]>;
@@ -1931,6 +1936,19 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       });
   }, hooks.keepAliveMs ?? KEEP_ALIVE_TICK_MS);
   keepAliveTimer.unref?.();
+  // Google One AI (Antigravity) logins: renewed on the leader only, apart from the claude/codex pass (its own lock rules, gemini-renewal.ts).
+  let geminiKeepAliveRunning = false;
+  let geminiKeepAliveRun: Promise<void> | undefined;
+  const geminiKeepAliveTimer = setInterval(() => {
+    if (geminiKeepAliveRunning || draining || !warmed || (leader && !leader.isLeader())) return;
+    geminiKeepAliveRunning = true;
+    geminiKeepAliveRun = (hooks.geminiKeepAlive ?? geminiKeepAliveOnce)({ metrics, shouldStop: () => draining || (leader !== undefined && !leader.isLeader()), log: (line) => console.warn(line) })
+      .then(() => undefined, () => undefined)
+      .finally(() => {
+        geminiKeepAliveRunning = false;
+      });
+  }, hooks.geminiKeepAliveMs ?? GEMINI_KEEP_ALIVE_TICK_MS);
+  geminiKeepAliveTimer.unref?.();
   // Side-panel chat: broker, frames, catalogue. Built after the server, because a test's MCP URL needs the bound port.
   let chat: { broker: ChatBroker; frames: ChatFrames; store: ChatStore } | undefined;
   if (chatOn) {
@@ -2092,6 +2110,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       wake?.();
       clearInterval(alertTimer);
       clearInterval(keepAliveTimer);
+      clearInterval(geminiKeepAliveTimer);
       clearInterval(gaugeTimer);
       clearInterval(pruneTimer);
       clearInterval(pingTimer);
@@ -2123,7 +2142,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       // A browser renewal is abandoned at once and the pass given a short ceiling, so the ledger below is always flushed inside the grace period.
       aliAbort.abort();
       await Promise.allSettled([...inflightRefreshes]);
-      await Promise.race([Promise.allSettled([keepAliveRun]), new Promise<void>((r) => setTimeout(r, hooks.stopCeilingMs ?? 10_000).unref?.())]);
+      await Promise.race([Promise.allSettled([keepAliveRun, geminiKeepAliveRun]), new Promise<void>((r) => setTimeout(r, hooks.stopCeilingMs ?? 10_000).unref?.())]);
       // A keep-alive account that was already past its stop check may have started a refresh meanwhile: wait for it too.
       await Promise.allSettled([...inflightRefreshes]);
       // The ledger flush, the relay and the leader lock do not wait for chat turns: a long turn must not hold them until the kill ceiling.

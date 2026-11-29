@@ -142,3 +142,28 @@ export async function pushOwnerLogin(tool: MemberStoreTool, name: string, opts: 
     if (own) await store?.close().catch(() => undefined);
   }
 }
+
+/**
+ * Puts one file that is not a claude or codex member login (the Google One AI grant, row kind login, or a marker beside it, row
+ * kind marker) into the credential store through the same admin route, by compare-and-swap. `abs` must lie under HOME so the row path can be formed. The note
+ * never holds a token.
+ */
+export async function pushLoginFile(account: string, abs: string, opts: OwnerPushOptions, kind: "login" | "marker" = "login"): Promise<FirstLoginPush> {
+  const home = opts.home ?? homedir();
+  let opened: { store?: HomeStoreClient; own: boolean } = { own: false };
+  try {
+    const open = await openStore(opts);
+    if (!open.store) return { ok: false, note: open.reason ?? "no store" };
+    opened = open;
+    const content = await readFile(abs).catch(() => undefined);
+    if (!content || content.length === 0) return { ok: false, note: "the login file is empty or missing" };
+    const rel = relative(home, abs);
+    if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return { ok: false, note: "the login path is outside HOME, so the store row path cannot be formed" };
+    if (!(await putRow(open.store, rel.split(sep).join("/"), content, account, kind))) return { ok: false, note: "the store row kept changing" };
+    return { ok: true, note: "pushed 1 file to the PostgreSQL store" };
+  } catch (err) {
+    return { ok: false, note: `could not reach the store (${err instanceof Error ? err.name : "error"})` };
+  } finally {
+    if (opened.own) await opened.store?.close().catch(() => undefined);
+  }
+}

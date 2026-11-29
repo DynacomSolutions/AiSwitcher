@@ -232,3 +232,35 @@ Verification should cover aggregation when native and multi-provider clients
 share a credential, fallback to an available result when one source fails,
 and omission of empty sources unless explicitly requested.
 
+## Google One AI (Antigravity) login, provider "gemini"
+
+- Route: the Antigravity desktop OAuth client, code flow with PKCE S256. Scopes: cloud-platform, userinfo.email,
+  userinfo.profile, cclog, experimentsandconfigs. Token endpoint `oauth2.googleapis.com/token`. Using it is against Google's
+  terms; Thomas chose it knowingly (29 Nov 2026). A 403 TOS_VIOLATION or 412 "suspended" answer is a hard stop that is shown, never retried.
+- One credential per (identity, provider): `<member store>/gemini/<identity>/antigravity.json` with `accessToken`,
+  `refreshToken`, `expiresAt` (milliseconds since the epoch), `projectId`, and optional `tier`, `email`, `mintedAt`,
+  `refreshedAt`. `projectId` comes from `loadCodeAssist` (`cloudaicompanionProject` as a string or `{id}`). Readers use
+  `readGeminiGrant` and `ensureFreshGeminiGrant` (`src/identities/gemini-grant.ts`), never the file directly.
+- Refresh: `ensureFreshGeminiGrant(identity, opts)` runs under the identity folder's refresh lock and re-reads the file inside
+  it, so a pool, the keep-alive and a 401 never fork the token. Pass `rejectedAccessToken` after a 401: if the stored token
+  already differs, no request is sent. The gateway keep-alive (`src/gateway/gemini-renewal.ts`, leader only, every 5 minutes,
+  metric `ais_gateway_keepalive_total{provider="gemini"}`, outcomes renewed, fresh, dead, blocked, failed) renews tokens with
+  less than 10 minutes left. It skips retired identities and pools (no call, no counter): `src/identities/gemini-eligibility.ts`
+  follows the per-registry retirement of every other provider, so a name is usable when at least one registry holds it live, and
+  refused when every registry that holds it has it retired or as a pool. A name in no registry is NOT skipped (a gateway pod may
+  lack the registry files). The pass stops between identities on a drain or when the leader lock is lost, and `stop()` awaits it
+  before the store hook and the mirror close. Under the lock, a lock lost before the token request refuses the refresh, and a lock
+  lost during it never overwrites a newer file unless the answer rotated the refresh token.
+- Blocked account: a 403 TOS_VIOLATION or 412 at sign-in or at refresh writes `login-blocked.json` (`at`, `code`, `httpStatus`,
+  `suspended`; no token). While it stands, the keep-alive makes no call for the identity and the console shows "blocked by Google"
+  with the time. A sign-in whose grant is minted after `at` ends it with no deletion (so it also holds across the store sync).
+  The gateway needs `AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET` (or the config file) on its own pods: without
+  them the keep-alive fails every pass and the console shows the login as expired once the access token is past its expiry.
+- Dead login: `invalid_grant` writes `login-revoked.json` bound to the refresh token's fingerprint. Nothing refreshes that
+  token again (`login_dead`), and the console shows the row as expired with a sign-in action. A new sign-in has another
+  token, so the marker ends at once. Other failures (network, 5xx) mark nothing.
+- The OAuth client id and secret come from the deployment (`AIS_GEMINI_OAUTH_CLIENT_ID`, `AIS_GEMINI_OAUTH_CLIENT_SECRET`, or
+  `~/.ais/config/gemini-oauth.json`). Never put them in the repository, a fixture or a log. Tests use SYNTHETIC_FIXTURE values.
+- This work does not change `GatewayProvider` or `MEMBER_STORE_TOOLS`: the provider code lives in the "gemini" provider PR.
+  The only shared edit is `LocalWriteKind` ("login" added) so the store hook can push a refreshed grant.
+
