@@ -105,6 +105,17 @@ export interface GatewayAgentGroupDto {
   lastSeen: string;
 }
 
+/** One running agent session. */
+export interface GatewayAgentSessionDto {
+  sessionId: string;
+  app: string;
+  provider: string;
+  identity: string;
+  startedAt: string;
+  lastRequestAt: string;
+  requests: number;
+}
+
 /**
  * The count of running agents (see `server/gateway-agents.ts` for the rule). `total` is null exactly when `error` is set:
  * a gateway that cannot be read gives an error, never 0.
@@ -116,6 +127,8 @@ export interface GatewayAgentsDto {
   windowMinutes: number;
   total: number | null;
   groups: GatewayAgentGroupDto[];
+  /** Every running agent session, newest request first. The same sessions as the groups. */
+  sessions: GatewayAgentSessionDto[];
   /** True when the admin cut its session list: `total` is still complete, `groups` cover the newest sessions only. */
   truncated: boolean;
   error: string | null;
@@ -405,4 +418,41 @@ export class HttpError extends Error {
   ) {
     super(message);
   }
+}
+
+/** One agent session of the gateway session ledger: active or finished, from any node. */
+export interface GatewaySessionRowDto {
+  /** The id the agent tool sends to the gateway. For Claude Code it is the transcript file name. */
+  sessionId: string;
+  app: string;
+  provider: string;
+  /** The account that served the latest request. */
+  identity: string;
+  /** Every account that served the session, newest first, with its requests. */
+  identities: Array<{ identity: string; requests: number; firstSeen: string; lastSeen: string }>;
+  client: string | null;
+  startedAt: string;
+  lastRequestAt: string;
+  /** Served requests (all accounts). */
+  requests: number;
+  failedRequests: number;
+  /** True when the newest request is inside the agent window (`AGENT_ACTIVE_RULE`). */
+  active: boolean;
+  transcript: { status: "available" } | { status: "unsupported" | "not-mounted"; note: string };
+}
+
+/** The answer of `GET /api/sessions/gateway`. `error` is set exactly when the ledger cannot be read; `sessions` is then empty and `total` null. */
+export interface GatewaySessionsDto {
+  sessions: GatewaySessionRowDto[];
+  /** Sessions in the window after the filters (all of them, also those cut from the list). Null on error. */
+  total: number | null;
+  /** Sessions among them that are active now. Null on error. */
+  activeCount: number | null;
+  truncated: boolean;
+  days: number;
+  rule: string;
+  /** The number of mounted transcript roots (`AIS_AGENT_TRANSCRIPT_ROOTS`). */
+  transcriptRoots: number;
+  error: string | null;
+  asOf: string;
 }

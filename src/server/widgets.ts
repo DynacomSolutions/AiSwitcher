@@ -110,8 +110,6 @@ export interface WidgetSources {
   limitsDegraded?(): boolean;
   /** The `/api/auth` payload (`{ entries }`). */
   auth(): Promise<{ entries: AuthEntryLike[] }>;
-  /** The console pod's own agent processes (`/api/processes` `processes`). Shown as an extra table, never counted. */
-  processes(): Promise<{ processes: ProcessLike[] }>;
   /** The running agents from the gateway session ledger (`/api/processes` `gateway`). The one source of the count. */
   gatewayAgents(): Promise<GatewayAgentsDto>;
   /** The `/api/gateway/usage` payload for a window of days. */
@@ -366,47 +364,20 @@ function groupIdentitiesText(g: GatewayAgentGroupDto): string {
   return g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ");
 }
 
-/** The console pod's own agent processes as a table. They never enter the count: agent sessions run in other pods. */
-function localProcessesTable(processes: ProcessLike[], now: Date): PanelTable {
-  return {
-    title: "Local processes (not counted)",
-    columns: [
-      { key: "pool", label: "Pool", align: "left" },
-      { key: "identity", label: "Identity", align: "left" },
-      { key: "tool", label: "Tool", align: "left" },
-      { key: "identitySource", label: "Source", align: "left" },
-      { key: "accounts", label: "Accounts", align: "left" },
-      { key: "age", label: "Age", align: "right" },
-    ],
-    // Only the tool, pool, login and age leave this panel: no cwd, no command line, no pid.
-    rows: processes.map((p) => ({
-      pool: p.pool ?? "",
-      identity: p.identity ?? "",
-      tool: p.tool ?? "agent",
-      identitySource: p.identitySource ?? (p.identity === null ? "unresolved" : "session-marker"),
-      accounts: accountsText(p.identities ?? []),
-      age: ageText(p.startedAt, now),
-    })),
-  };
-}
-
 /**
  * Running agents, counted from the gateway session ledger (`server/gateway-agents.ts`), the same number `/api/processes`
- * gives. A gateway that cannot be read gives an error row, never 0. The console pod's own processes are an extra table.
+ * gives. A gateway that cannot be read gives an error row, never 0. No process of the console pod is ever counted or shown.
  */
 async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody> {
-  const [gateway, local] = await Promise.all([
-    sources.gatewayAgents().catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, groups: [], truncated: false, error: "gateway sessions unreadable", asOf: now.toISOString() })),
-    sources.processes().then((r) => r.processes, (): ProcessLike[] => []),
-  ]);
-  const localTables = local.length > 0 ? [localProcessesTable(local, now)] : [];
+  const gateway = await sources
+    .gatewayAgents()
+    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, groups: [], sessions: [], truncated: false, error: "gateway sessions unreadable", asOf: now.toISOString() }));
   if (gateway.total === null) {
     return {
       status: "crit",
       summary: `Agent count unavailable: ${gateway.error ?? "gateway sessions unreadable"}`,
       stats: [],
       rows: [{ label: "Gateway sessions", detail: gateway.error ?? "unreadable", value: "error", status: "crit" }],
-      ...(localTables.length > 0 ? { tables: localTables } : {}),
     };
   }
   const byProvider = new Map<string, number>();
@@ -440,7 +411,6 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
         ],
         rows: gateway.groups.flatMap((g) => g.identities.map((i) => ({ app: g.app, provider: g.provider, identity: i.identity, sessions: i.sessions, lastSeen: ageText(g.lastSeen, now) }))),
       },
-      ...localTables,
     ],
   };
 }

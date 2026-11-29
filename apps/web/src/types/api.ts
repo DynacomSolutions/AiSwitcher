@@ -138,6 +138,35 @@ export interface GatewayAgents {
   asOf: string;
 }
 
+/** One agent session of the gateway ledger, active or finished, from any node. */
+export interface GatewaySessionRow {
+  sessionId: string;
+  app: string;
+  provider: string;
+  identity: string;
+  identities: Array<{ identity: string; requests: number; firstSeen: string; lastSeen: string }>;
+  client: string | null;
+  startedAt: string;
+  lastRequestAt: string;
+  requests: number;
+  failedRequests: number;
+  active: boolean;
+  transcript: { status: "available" } | { status: "unsupported" | "not-mounted"; note: string };
+}
+
+/** `GET /api/sessions/gateway`. `error` is set exactly when the ledger cannot be read; `total` is then null. */
+export interface GatewaySessionsResponse {
+  sessions: GatewaySessionRow[];
+  total: number | null;
+  activeCount: number | null;
+  truncated: boolean;
+  days: number;
+  rule: string;
+  transcriptRoots: number;
+  error: string | null;
+  asOf: string;
+}
+
 export interface ProcessesResponse {
   /** The agent processes of the console pod only. Never part of the count. */
   processes: ProcessInfo[];

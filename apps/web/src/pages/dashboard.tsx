@@ -120,8 +120,8 @@ function ProcessesTable() {
   if (processes.length === 0) {
     return (
       <EmptyState
-        title="No local agent processes"
-        description="Agents that run in this pod appear here within a few seconds. Agents in other pods show in the count above."
+        title="No agent processes on the console node"
+        description="Agent sessions in other pods are not here. They show in the count above and on the Sessions page."
       />
     );
   }
@@ -494,7 +494,7 @@ export function DashboardPage() {
       <Card className="gap-4">
         <CardHeader>
           <CardTitle className="text-base">
-            Local processes (not counted){" "}
+            Processes on the console node (not counted){" "}
             <span className="ml-1 align-middle font-normal text-muted-foreground">
               {processes.data ? `(${processes.data.processes.length})` : ""}
             </span>
@@ -502,10 +502,10 @@ export function DashboardPage() {
           <CardDescription>
             {processes.data?.scannedAt ? (
               <>
-                Process table of this pod scanned <RelativeTime iso={processes.data.scannedAt} />.
+                Process table of the console node scanned <RelativeTime iso={processes.data.scannedAt} />.
               </>
             ) : (
-              "Process table of this pod, attributed to AIS identities via session markers."
+              "Process table of the console node, attributed to AIS identities via session markers."
             )}
           </CardDescription>
         </CardHeader>

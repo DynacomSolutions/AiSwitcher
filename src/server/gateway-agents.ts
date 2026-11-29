@@ -1,5 +1,5 @@
 import { loadGatewaySessions, type GatewaySessionsView } from "../gateway/usage-view.ts";
-import type { GatewayAgentGroupDto, GatewayAgentsDto } from "./types.ts";
+import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
 
 /**
  * The one definition of "an agent is running". The console (`/api/processes`) and the widget panel "agents" both count
@@ -38,15 +38,17 @@ function failureReason(view: GatewaySessionsView): string | undefined {
 export function summariseGatewayAgents(view: GatewaySessionsView, now: Date): GatewayAgentsDto {
   const base = { source: "gateway-sessions" as const, rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, asOf: now.toISOString() };
   const reason = failureReason(view);
-  if (reason !== undefined) return { ...base, total: null, groups: [], truncated: false, error: reason };
+  if (reason !== undefined) return { ...base, total: null, groups: [], sessions: [], truncated: false, error: reason };
 
   const since = now.getTime() - AGENT_ACTIVE_WINDOW_MS;
   const byGroup = new Map<string, { app: string; provider: string; sessions: number; lastAt: number; identities: Map<string, number> }>();
   let counted = 0;
+  const sessions: GatewayAgentSessionDto[] = [];
   for (const s of view.sessions) {
     const at = Date.parse(s.lastTs);
     if (!Number.isFinite(at) || at < since) continue;
     counted += 1;
+    sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns });
     const key = `${s.app}\u0000${s.provider}`;
     let g = byGroup.get(key);
     if (!g) {
@@ -70,7 +72,8 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date): Ga
   // The admin cuts a very long list. Then the groups cover the newest sessions only, and the total comes from the admin totals.
   const truncated = view.truncated === true;
   const total = truncated && view.totalSessions !== undefined ? Math.max(view.totalSessions, counted) : counted;
-  return { ...base, total, groups, truncated, error: null };
+  sessions.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.sessionId.localeCompare(b.sessionId));
+  return { ...base, total, groups, sessions, truncated, error: null };
 }
 
 export interface GatewayAgentsSourceDeps {

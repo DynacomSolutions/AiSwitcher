@@ -125,11 +125,16 @@ id is not in the ledger and is not counted.
   `sessions`, `identities` (the account that served the latest request of each session,
   with the sessions it serves now, most first) and `lastSeen`. The sessions of all
   groups add up to `total`.
+- `gateway.sessions`: the running sessions themselves, newest request first: `sessionId`, `app`,
+  `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`
+  and `requests`. It is the list behind `total` and `groups`.
 - `gateway.truncated`: true when the admin cut its session list (at 1000 sessions).
   `total` stays complete; `groups` then cover the newest sessions only.
 - `gateway.asOf`: when the count was read. One read serves every caller for 10 seconds.
 
-**`processes` and `scannedAt` stay as before** and describe the console pod only. They
+**`processes` and `scannedAt` stay as before** and describe the console node only. The
+console pod shares the process table of its node (`hostPID`), so the rows are the agent
+processes of that one node, and never the gateway, the console or a session sidecar. They
 are never part of `gateway.total`. A client that read `processes.length` as the number
 of running agents must read `gateway.total` instead.
 
@@ -178,7 +183,7 @@ session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
     "error": null,
     "asOf": "2026-11-30T02:00:00.000Z"
   },
-  "processes": [             // the console pod only, never counted
+  "processes": [             // the console node only, never counted
     {
       "pid": 4242,
       "tool": "claude",          // best-effort binary basename match
@@ -623,7 +628,7 @@ group: every row and every stat shows at its real size.
 |---|---|---|
 | `limits` | 5-hour, weekly, monthly and other windows per provider and identity (from `/api/limits`). Pools and retired identities are left out. Warn at 0.8, crit at 0.95. A failed read is a row with status `unknown`. | 300 |
 | `identities` | Login state per identity (from `/api/auth`). Stats count logged in, expiring, expired and not logged in. Retired identities and swap pools are left out. | 300 |
-| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. A second entry "Local processes (not counted)" lists the console pod's own agent processes with the columns pool, identity, tool, identitySource, accounts and age; it is absent when there are none. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
+| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
@@ -974,6 +979,57 @@ decoded by walking the host filesystem; a folder that no longer exists keeps
 
 Same shape as `ais resume --json`: `ToolResumeResult[]` flattened into
 `{ results: [...] }`.
+
+### Agent sessions of every node
+
+`GET /api/sessions/gateway?days=7&active=1&provider=&identity=`
+
+Active and historical agent sessions from the gateway session ledger (admin
+`GET /usage/sessions`), from every node. The folders of the console pod hold no
+transcript of an agent that runs in another pod, so the ledger is the list. `days` is the
+lookback (default 7, clamped to 1 to 30). `active=1` keeps the sessions with a request in
+the agent window (`rule`, 10 minutes, the same rule as the running-agent count).
+`provider` filters by provider; `identity` matches the account that served the latest
+request or any account that served the session.
+
+```jsonc
+{
+  "sessions": [                      // newest request first
+    {
+      "sessionId": "6cc07c23-4501-42cb-ba6e-3c14d864219e",  // the id the tool sends to the gateway
+      "app": "agents-claude", "provider": "claude",
+      "identity": "alice",           // the account that served the latest request
+      "identities": [{ "identity": "alice", "requests": 4, "firstSeen": "...", "lastSeen": "..." }],
+      "client": "claude-cli",        // or null
+      "startedAt": "2026-11-30T01:28:00.000Z",
+      "lastRequestAt": "2026-11-30T01:58:00.000Z",
+      "requests": 4, "failedRequests": 1,
+      "active": true,
+      "transcript": { "status": "available" }
+      // or { "status": "not-mounted" | "unsupported", "note": "<why>" }
+    }
+  ],
+  "total": 1, "activeCount": 1, "truncated": false,
+  "days": 7, "rule": "gateway sessions active in the last 10 min",
+  "transcriptRoots": 1,              // the number of mounted roots
+  "error": null,                     // set, with total null and no sessions, when the ledger cannot be read
+  "asOf": "2026-11-30T02:00:00.000Z"
+}
+```
+
+The answer is HTTP 200 also when the ledger fails, so a client shows the `error` and never an
+empty list.
+
+**Transcript roots.** The transcript of an agent session is a file on the node of its agent
+pod. `AIS_AGENT_TRANSCRIPT_ROOTS` (colon-separated absolute paths) lists read-only mounts of
+that tree. The console reads them in addition to its own identity folders; it never writes
+or copies. Each root holds `claude/<identity>/projects/<project-key>/<session id>.jsonl` or
+`claude/<identity>.projects/<project-key>/<session id>.jsonl`. A session is found by its id,
+so a pool folder name need not match the account in the ledger. Only Claude Code
+transcripts are read this way. With no root, or when the file is not under a root, the row
+has `transcript.status` `not-mounted` and a `note` that says why (the ledger does not record
+the node, so the note names the cause and not a node). `GET /api/sessions/transcript` with
+`tool=claude` falls back to these roots when the identity folders hold no such session.
 
 ### Session trees
 

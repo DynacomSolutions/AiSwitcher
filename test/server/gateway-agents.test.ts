@@ -78,6 +78,15 @@ describe("running agents from the gateway session ledger", () => {
     expect(two.groups.map((g) => [g.app, g.provider, g.sessions])).toEqual([["shared", "claude", 1], ["shared", "codex", 1]]);
   });
 
+  test("the list holds every running session, newest request first, with its account and request count", () => {
+    const dto = summariseGatewayAgents(view(LEDGER), NOW);
+    expect(dto.sessions.map((s) => s.sessionId)).toEqual(["sess-0001-synthetic", "sess-0005-synthetic", "sess-0002-synthetic", "sess-0004-synthetic", "sess-0003-synthetic"]);
+    expect(dto.sessions[0]).toMatchObject({ app: "agents-claude", provider: "claude", identity: "alice", requests: 1, lastRequestAt: ago(0) });
+    expect(dto.sessions).toHaveLength(dto.total as number);
+    // An unreadable ledger lists nothing and says why.
+    expect(summariseGatewayAgents({ configured: true, sessions: [], error: "admin unreachable" }, NOW).sessions).toEqual([]);
+  });
+
   test("an admin that cut its list: the total comes from the admin totals and the flag says so", () => {
     const cut = summariseGatewayAgents(view(LEDGER.slice(0, 3), { truncated: true, totalSessions: 1500 }), NOW);
     expect(cut.truncated).toBe(true);
@@ -169,7 +178,6 @@ describe("console API and widget give one number", () => {
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),
-      processes: scanAgents,
       gatewayAgents,
       gatewayUsage: async () => ({ configured: false, rows: [] }),
     }, () => NOW);
@@ -189,7 +197,8 @@ describe("console API and widget give one number", () => {
     expect(api.gateway.total).not.toBe(api.processes.length);
     expect(panel.summary).toBe(`5 agents running (${AGENT_ACTIVE_RULE})`);
     expect(panel.rows.reduce((n, r) => n + (r.sessions ?? 0), 0)).toBe(api.gateway.total as number);
-    expect(panel.tables?.[1]?.rows).toHaveLength(7);
+    expect(panel.tables).toHaveLength(1);
+    expect(JSON.stringify(panel)).not.toContain("pid");
   });
 
   test("a gateway with no active session says none, with the local processes still not counted", async () => {

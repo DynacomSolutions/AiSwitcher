@@ -6,7 +6,8 @@ import { CliUsageError } from "../cli/errors.ts";
 import { isKnownToolName } from "../cli/identities/resolve-tool.ts";
 import { hasTreeReader, readSessionTrees } from "../cli/sessions/tree.ts";
 import { ACTIVE_WINDOW_MS } from "../cli/sessions/shared.ts";
-import { DEFAULT_TAIL_TURNS, readTranscript } from "../cli/sessions/transcript.ts";
+import { DEFAULT_TAIL_TURNS, MAX_TAIL_TURNS, readTranscript } from "../cli/sessions/transcript.ts";
+import { buildTranscriptIndex, ownClaudeProjectsDirs, readIndexedTranscript } from "./agent-transcripts.ts";
 import { readTranscriptWithSource, readTreeSlices, sourceForScan } from "./sessions-db/read.ts";
 import type { SessionsSourceHandle } from "./sessions-db/source.ts";
 import { isDbSessionTool, UNASSIGNED_IDENTITY } from "./sessions-db/db-source.ts";
@@ -51,7 +52,7 @@ const treeCache = new PollCache(15_000);
 // lines within one poll interval (the reads themselves stream to EOF).
 const transcriptCache = new PollCache(4_000);
 
-export type ScanKind = "usage" | "usageSnapshotRefresh" | "limits" | "sessions" | "breakdown" | "tree" | "transcript";
+export type ScanKind = "usage" | "usageSnapshotRefresh" | "limits" | "sessions" | "breakdown" | "tree" | "transcript" | "rootTranscript";
 
 export interface ScanRequest {
   kind: ScanKind;
@@ -194,6 +195,16 @@ export async function runScan<T>(req: ScanRequest): Promise<ScanResult<T>> {
         );
         // transcript === null => session not found (404 at the endpoint)
         payload = { transcript: value, cached };
+        break;
+      }
+      case "rootTranscript": {
+        // A Claude transcript that the registry identities do not hold: the console's own homes and the mounted
+        // `AIS_AGENT_TRANSCRIPT_ROOTS` (agent pods on other nodes). Found by session id; read only.
+        if (typeof req.id !== "string" || !req.id) throw new HttpError(400, '"id" is required');
+        const tail = typeof req.tail === "number" && Number.isFinite(req.tail) ? req.tail : DEFAULT_TAIL_TURNS;
+        const index = await buildTranscriptIndex({ ownProjectsDirs: ownClaudeProjectsDirs });
+        const transcript = await readIndexedTranscript(index, req.identity ?? "", req.id, Math.min(Math.max(1, tail), MAX_TAIL_TURNS));
+        payload = { transcript: transcript ?? null, cached: false };
         break;
       }
       default:

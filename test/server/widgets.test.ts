@@ -36,6 +36,7 @@ const GATEWAY_AGENTS: GatewayAgentsDto = {
     { app: "agents-claude", provider: "claude", sessions: 3, identities: [{ identity: "alice", sessions: 2 }, { identity: "bob", sessions: 1 }], lastSeen: "2026-11-20T09:58:00.000Z" },
     { app: "agents-codex", provider: "codex", sessions: 2, identities: [{ identity: "carol", sessions: 2 }], lastSeen: "2026-11-20T09:50:00.000Z" },
   ],
+  sessions: [],
   truncated: false,
   error: null,
   asOf: "2026-11-20T10:00:00.000Z",
@@ -76,22 +77,6 @@ function sources(overrides: Partial<WidgetSources> = {}): WidgetSources & { call
         { toolName: "kimi", identity: "erin", state: "retired" },
         { toolName: "claude", identity: "pool", state: "gateway" },
       ],
-    }),
-    processes: count("processes", {
-      processes: [
-        { tool: "claude", identity: "alice", startedAt: "2026-11-20T08:55:00.000Z", pid: 1, cwd: "/srv/synthetic/work", command: "claude --secret-flag" },
-        { tool: "claude", identity: null, startedAt: null },
-        { tool: "codex", identity: "bob", startedAt: "2026-11-18T05:00:00.000Z" },
-        { tool: "claude", identity: "carol", pool: "team-pool", identitySource: "gateway-ledger", startedAt: "2026-11-20T09:00:00.000Z" },
-        {
-          tool: "claude", identity: "bob", pool: "team-pool", identitySource: "gateway-session", startedAt: "2026-11-20T09:00:00.000Z",
-          sessionId: "6cc07c23-4501-42cb-ba6e-3c14d864219e", activeIdentity: "bob",
-          identities: [
-            { identity: "bob", turns: 1, inputTokens: 5, outputTokens: 2, cacheReadTokens: 50, cacheWriteTokens: 0, firstSeen: "2026-11-20T09:30:00.000Z", lastSeen: "2026-11-20T09:30:00.000Z" },
-            { identity: "alice", turns: 2, inputTokens: 20, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: "2026-11-20T09:00:00.000Z", lastSeen: "2026-11-20T09:20:00.000Z" },
-          ],
-        },
-      ] as never,
     }),
     gatewayAgents: count("gatewayAgents", GATEWAY_AGENTS),
     gatewayUsage: async (days) => {
@@ -252,7 +237,7 @@ describe("panel mapping", () => {
     expect(model.status).toBe("crit");
   });
 
-  test("agents: the count is the gateway sessions, with the rule as text; local processes are an extra table", async () => {
+  test("agents: the count is the gateway sessions, with the rule as text, and no local process is shown", async () => {
     const model = await panel("agents");
     expect(model.summary).toBe("5 agents running (gateway sessions active in the last 10 min)");
     expect(model.status).toBe("ok");
@@ -266,7 +251,7 @@ describe("panel mapping", () => {
       ["agents-codex / codex", "carol 2", "2"],
     ]);
     expect(model.rows[0]).toMatchObject({ app: "agents-claude", provider: "claude", sessions: 3 });
-    expect(model.tables).toHaveLength(2);
+    expect(model.tables).toHaveLength(1);
     expect(model.tables![0]!.title).toBe("Agents");
     expect(model.tables![0]!.columns.map((c) => c.key)).toEqual(["app", "provider", "identity", "sessions", "lastSeen"]);
     expect(model.tables![0]!.rows).toEqual([
@@ -274,19 +259,14 @@ describe("panel mapping", () => {
       { app: "agents-claude", provider: "claude", identity: "bob", sessions: 1, lastSeen: "2m" },
       { app: "agents-codex", provider: "codex", identity: "carol", sessions: 2, lastSeen: "10m" },
     ]);
-    // The five local processes of the console pod sit in their own table and are not in the count.
-    expect(model.tables![1]!.title).toBe("Local processes (not counted)");
-    expect(model.tables![1]!.columns.map((c) => c.key)).toEqual(["pool", "identity", "tool", "identitySource", "accounts", "age"]);
-    expect(model.tables![1]!.rows).toHaveLength(5);
-    expect(model.tables![1]!.rows[3]).toEqual({ pool: "team-pool", identity: "carol", tool: "claude", identitySource: "gateway-ledger", accounts: "", age: "1h 0m" });
-    expect(model.tables![1]!.rows[4]).toMatchObject({ identity: "bob", identitySource: "gateway-session", accounts: "bob 1 turn, alice 2 turns" });
+    // No process of the console pod is listed: the panel holds the gateway sessions only.
+    expect(model.tables).toHaveLength(1);
     const text = JSON.stringify(model);
     expect(text).not.toContain("/srv/");
-    expect(text).not.toContain("secret-flag");
   });
 
-  test("agents: one agent reads as singular, none as 'No agents running', and zero local processes leave no local table", async () => {
-    const one = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 1, groups: [GATEWAY_AGENTS.groups[1]!].map((g) => ({ ...g, sessions: 1, identities: [{ identity: "carol", sessions: 1 }] })) }), processes: async () => ({ processes: [] }) }));
+  test("agents: one agent reads as singular, none as 'No agents running'", async () => {
+    const one = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 1, groups: [GATEWAY_AGENTS.groups[1]!].map((g) => ({ ...g, sessions: 1, identities: [{ identity: "carol", sessions: 1 }] })) })}));
     expect(one.summary).toBe("1 agent running (gateway sessions active in the last 10 min)");
     expect(one.tables).toHaveLength(1);
     const none = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 0, groups: [] }) }));
@@ -295,22 +275,18 @@ describe("panel mapping", () => {
     expect(none.status).toBe("ok");
   });
 
-  test("agents: an unreadable ledger is an error row, never 0, and local processes still never count", async () => {
+  test("agents: an unreadable ledger is an error row, never 0", async () => {
     const down = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: null, groups: [], error: "admin unreachable" }) }));
     expect(down.status).toBe("crit");
     expect(down.summary).toBe("Agent count unavailable: admin unreachable");
     expect(down.summary).not.toMatch(/\b0\b/);
     expect(down.stats).toEqual([]);
     expect(down.rows).toEqual([expect.objectContaining({ label: "Gateway sessions", detail: "admin unreachable", value: "error", status: "crit" })]);
-    expect(down.tables?.[0]?.title).toBe("Local processes (not counted)");
+    expect(down.tables).toBeUndefined();
     // A source that throws is the same error row.
     const thrown = await panel("agents", sources({ gatewayAgents: async () => { throw new Error("boom with /srv/synthetic/path"); } }));
     expect(thrown.status).toBe("crit");
     expect(thrown.summary).toBe("Agent count unavailable: gateway sessions unreadable");
-    // A failed local read only drops the extra table; the count stays.
-    const noLocal = await panel("agents", sources({ processes: async () => { throw new Error("down"); } }));
-    expect(noLocal.summary).toContain("5 agents running");
-    expect(noLocal.tables).toHaveLength(1);
   });
 
   test("gateway-usage: rows per app with token share, and honest unknown when not configured", async () => {
@@ -455,13 +431,13 @@ describe("service behaviour", () => {
     try {
       const service = new WidgetService(src, () => new Date(now));
       await Promise.all([service.get("agents"), service.get("agents"), service.get("agents")]);
-      expect(src.calls.processes).toBe(1);
+      expect(src.calls.gatewayAgents).toBe(1);
       now += 59_000;
       await service.get("agents");
-      expect(src.calls.processes).toBe(1);
+      expect(src.calls.gatewayAgents).toBe(1);
       now += 2_000;
       await service.get("agents");
-      expect(src.calls.processes).toBe(2);
+      expect(src.calls.gatewayAgents).toBe(2);
       await service.get("limits");
       now += 200_000;
       await service.get("limits");
@@ -546,7 +522,7 @@ describe("widgets-only listener", () => {
     const shared = new WidgetService(src, () => NOW);
     await appWith({ widgets: shared }).request("/api/widgets/agents", { headers });
     await widgetsListenerFetch(shared, new Request("http://synthetic.invalid/api/widgets/agents", { headers: { Host: "192.0.2.7" } }));
-    expect(src.calls.processes).toBe(1);
+    expect(src.calls.gatewayAgents).toBe(1);
   });
 });
 
