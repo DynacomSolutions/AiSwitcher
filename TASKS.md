@@ -554,6 +554,7 @@ ETA: 2026-12-03 18:00 ICT
 | 414 | Auto-reset: no 5 min wait after a restored pool, media repair test | done | claude | autoreset-restored-no-wait | 21.413 | | https://github.com/DynacomSolutions/AiSwitcher/pull/952 merged 29 Nov, ships in v0.5.134.<br>A restored pool starts no 5 min wait after a failed replay. Only a proven quota replay holds the member and keeps the wait.<br>A proven Codex replay 429 holds until its body reset time.<br>Media repair test not added: only kimi is mediaAware and kimi has no auto-reset. |
 | 434 | Create identity and pool gateway apps automatically | done | claude | gateway-apps-ensure | | | Owner rule 29 Nov: identity and pool apps are created automatically.<br>PR: https://github.com/DynacomSolutions/AiSwitcher/pull/967 |
 | 429 | Route zai requests by path family so T3 pool ACP chat works | done | claude | zai-route-by-path | | | https://github.com/DynacomSolutions/AiSwitcher/pull/964<br>Fixes the Incomplete model stream failure of t3-zai-pool-acp. No gateway app changed (owner rule 29 Nov). |
+| 439 | Follow-ups from the Gemini release reviews | in_review | claude | review-followups-gemini | | | https://github.com/DynacomSolutions/AiSwitcher/pull/974<br>13 non-blocking findings of the reviews of #967, #970 and #971.<br>Ensure: empty app mint, lost mint answer, revoke stops retries, pool rule.<br>T3: no pod `.gemini/.env`, one key file. Console: exclusion reason. |
 
 ## 22. T3 question cards for ZCode threads
 - ZCode questions must show their options as buttons in T3, and every answer must reach the agent.
