@@ -226,7 +226,9 @@ already holds the admin credential and uses the same token delivery as `ais gate
 - Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
   codex login with a `login-revoked.json` marker for its current refresh token gets no app. A gemini login that is
   `blocked` (Google block) or `needs_signin` (dead refresh token) gets none (`src/identities/gemini-eligibility.ts`). A
-  pool app needs at least one live, signed-in member; members named by an alias count as the identity they name.
+  pool app needs at least one live, signed-in member; members named by an alias count as the identity they name. The pool
+  rule is the one the gateway uses for a pool app (`appPoolMemberNames`, `src/identities/pool/swap-pool.ts`): the allowed
+  accounts of the swap pools, and every real login when the registry has no swap pool record at all.
 - Aliases: a sign-in trigger and an existing app pinned by an alias are resolved to the identity name before pins are matched.
 - Apps are matched by TARGET (provider and pinned identity, or provider and pool), never by name. An app under any other
   name counts. Revoked apps do not count. An existing app is never changed, renamed or revoked.
@@ -241,8 +243,16 @@ already holds the admin credential and uses the same token delivery as `ais gate
   Only the replica that gets 201 mints and delivers the token. A plain `PUT` without the header still updates as before.
 - A minted token stays in memory until it is delivered. A failed delivery retries only the step that failed (a failed mint, then
   the kube Secret, then the `~/.secrets` key) and never mints twice. If the kube write worked, the app is never rotated. The
-  retry of each app backs off from 1 minute, doubling to 1 hour. A retry that finds the right `~/.secrets` value writes no
-  `.bak` copy. A restart of the console loses the pending token: rotate that app by hand (`ais gateway app rotate`).
+  retry of each app backs off from 1 minute, doubling to 1 hour. The backoff is a floor, not a timer: a retry runs only on a
+  pass (the 10-minute timer or a trigger), so the real gap is the next pass at or after the due time. A retry that finds the
+  right `~/.secrets` value writes no `.bak` copy.
+- Every delivery try first reads the app. A revoked or removed app drops its pending delivery, so a revoke stops the kube and
+  `~/.secrets` retries too. Before a mint the app's token list is read again: a token (not a derived instance token) made after
+  the delivery began means the mint answer was lost. The console never mints a second token for it. It reports a failure that
+  names `ais gateway app rotate <app>`, and the pending entry clears once `~/.secrets` holds a token for the app.
+- A restart of the console loses a pending token. The next pass finds the app under its standard name with no deliverable
+  token (none, or only expired tokens and derived instance tokens) and an age of at least 5 minutes (so a second replica does
+  not mint while the first still delivers), and mints and delivers one. An app under another name is never minted for.
 - A console with no gateway admin configured does nothing: no `ensureError` and no log line (the explicit route answers 503).
 - A member store that is missing in the console's home is reported once as one `ensureError`, not as silence.
 - Triggers: after a successful console sign-in (gemini, claude and codex) for that provider and identity, after a pool

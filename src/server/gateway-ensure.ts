@@ -9,10 +9,11 @@ import { hasMemberCopy, memberStoreRoot } from "../identities/gateway-members.ts
 import { readLoginRevoked } from "../identities/gateway-revoked.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import { geminiLoginStatus, listGeminiBlockedIdentities, listGeminiIdentities } from "../identities/gemini-grant.ts";
-import { allowedAccounts, isSwapPool } from "../identities/pool/swap-pool.ts";
+import { appPoolMemberNames, isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
+import { isInstancePrefix } from "../gateway/tokens.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -31,7 +32,11 @@ import { HttpError } from "./types.ts";
  *    the gateway store answers with an atomic insert that does nothing when the name exists (409). Only the replica whose PUT
  *    answers 201 mints the token.
  *  - A minted token stays in memory until it is delivered. Only the failed step is retried (the kube Secret, then ~/.secrets),
- *    with a per-app backoff of 1 minute doubling to 1 hour. A token is never minted twice for one create.
+ *    with a per-app backoff of 1 minute doubling to 1 hour. The backoff is a floor, not a timer: a retry runs only on a pass (the
+ *    10-minute timer or a trigger), so the real gap is the next pass at or after the due time. A token is never minted twice for one
+ *    create: before a mint the app is read again, and a token made after the delivery began (a lost mint answer) stops the mint.
+ *  - Each try starts with a read of the app: a revoked or removed app drops its pending delivery at once.
+ *  - An app with the standard name that lists no deliverable token (a restart lost the pending one) gets a mint and a delivery.
  */
 
 export interface EnsureTarget {
@@ -116,7 +121,8 @@ export async function geminiCandidates(root: string = memberStoreRoot(), registr
 /**
  * Default eligibility: the same rules each provider already uses elsewhere. A claude or codex identity is eligible when it is live
  * (not retired, not a swap pool), holds a refreshable login in the member store and that login is not marked revoked
- * (login-revoked.json). A pool app needs at least one such live, signed-in member.
+ * (login-revoked.json). A pool app needs at least one such live, signed-in member, by the same rule the gateway uses for the pool
+ * app's members: a registry with swap pools lists the allowed accounts, a registry without any swap pool uses every real login.
  */
 export async function defaultCandidates(provider: string, over: { root?: string; registryPath?: string } = {}): Promise<ProviderCandidates> {
   const root = over.root ?? memberStoreRoot();
@@ -127,8 +133,9 @@ export async function defaultCandidates(provider: string, over: { root?: string;
   const signedIn = (name: string): boolean => hasMemberCopy(provider, name, root) && readLoginRevoked(provider, name, root) === undefined;
   const pins = file.identities.filter((i) => !isRetired(i) && !isSwapPool(i) && signedIn(i.name)).map((i) => i.name);
   const live = new Set(pins);
-  const member = (m: string): boolean => live.has(findIdentityByNameOrAlias(file.identities, m)?.name ?? m);
-  const pool = file.identities.some((i) => !isRetired(i) && isSwapPool(i) && allowedAccounts(i).some(member));
+  // The pool rule of the gateway (appPoolMemberNames): the allowed accounts of the swap pools, and every real login when the
+  // registry has no swap pool record. A pool app needs at least one such member with a live login.
+  const pool = appPoolMemberNames(file).some((m) => live.has(m));
   const canonical = async (identity: string): Promise<string> => findIdentityByNameOrAlias(file.identities, identity)?.name ?? identity;
   return { pins: pins.sort(), pool, canonical };
 }
@@ -140,6 +147,16 @@ interface StoredApp {
   namespace: string;
   owner: string;
   target: EnsureTarget;
+  /** ISO time the app was created, when the gateway tells. */
+  createdAt?: string;
+  /** Token metadata as the admin list shows it (never a token). Undefined when the gateway sends none, which never counts as "no tokens". */
+  tokens?: StoredToken[];
+}
+
+interface StoredToken {
+  prefix: string;
+  createdAt?: string;
+  expiresAt?: string;
 }
 
 const mostCommon = (values: string[]): string | undefined => {
@@ -155,9 +172,21 @@ function parseApps(json: Record<string, unknown>): StoredApp[] {
     if (typeof a.name !== "string" || typeof a.provider !== "string" || !t) return [];
     const target: EnsureTarget | undefined = t.kind === "pool" ? { kind: "pool" } : t.kind === "pin" && typeof t.identity === "string" ? { kind: "pin", identity: t.identity } : undefined;
     if (!target) return [];
-    return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", target }];
+    return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", target, ...(typeof a.createdAt === "string" ? { createdAt: a.createdAt } : {}), ...parseTokens(a.tokens) }];
   });
 }
+
+function parseTokens(raw: unknown): { tokens?: StoredToken[] } {
+  if (!Array.isArray(raw)) return {};
+  const tokens = (raw as Array<Record<string, unknown>>).flatMap((t) => (t && typeof t.prefix === "string" ? [{ prefix: t.prefix, ...(typeof t.createdAt === "string" ? { createdAt: t.createdAt } : {}), ...(typeof t.expiresAt === "string" ? { expiresAt: t.expiresAt } : {}) }] : []));
+  return { tokens };
+}
+
+/**
+ * Tokens that a console delivery could have made and that still work. A derived instance token (prefix starts with `z`, minted by a
+ * pod's t3-instances sync) is not a delivered app token: a pod holds it, `~/.secrets` and the kube Secret do not.
+ */
+const deliverableTokens = (tokens: StoredToken[], at: number): StoredToken[] => tokens.filter((t) => !isInstancePrefix(t.prefix) && (t.expiresAt === undefined || !(Date.parse(t.expiresAt) <= at)));
 
 const sameTarget = (a: EnsureTarget, b: EnsureTarget): boolean => a.kind === b.kind && (a.kind === "pool" || a.identity?.toLowerCase() === b.identity?.toLowerCase());
 
@@ -173,10 +202,22 @@ interface PendingDelivery {
   kubeDone: boolean;
   fileDone: boolean;
   homesDone: boolean;
+  /** Time (ms) the console began this delivery. A token the gateway made after it is ours or another replica's, never a reason to mint again. */
+  startedAt: number;
+  /** A token exists on the app but its value never reached this console (a lost mint answer). Never mint again; a person rotates by hand. */
+  lost?: boolean;
   attempts: number;
   /** Earliest time (ms) of the next try. */
   nextAt: number;
 }
+
+/**
+ * An app that has no deliverable token for this long is due for a mint (a console that restarted between the create and the
+ * delivery loses its pending token). The grace stops a second console replica from minting while the first still delivers.
+ */
+export const EMPTY_APP_GRACE_MS = 5 * 60_000;
+/** Clock difference allowed between this console and the gateway when a token's creation time is compared with the start of a delivery. */
+const CLOCK_SKEW_MS = 60_000;
 
 export const RETRY_MIN_MS = 60_000;
 export const RETRY_MAX_MS = 3_600_000;
@@ -191,7 +232,7 @@ export const pinAppName = (provider: string, identity: string): string => `t3-${
 const APP_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /** The text of an error with any token removed. */
-const clean = (e: unknown, secrets: string[] = []): string => secrets.reduce((m, s) => (s ? m.split(s).join("[redacted]") : m), (e instanceof Error ? e.message : String(e)).replace(/\bais_[A-Za-z0-9_-]{8,}\b/g, "[redacted]"));
+const clean = (e: unknown, secrets: string[] = []): string => secrets.reduce((m, s) => (s ? m.split(s).join("[redacted]") : m), (e instanceof Error ? e.message : String(e)).replace(/\baisg?_[A-Za-z0-9_-]{8,}/g, "[redacted]"));
 
 export class GatewayAppsEnsurer {
   private chain: Promise<unknown> = Promise.resolve();
@@ -333,14 +374,28 @@ export class GatewayAppsEnsurer {
 
   /** One delivery try. Returns a failure reason, or undefined when the token is fully delivered (or the app is gone). */
   private async deliver(admin: Admin, cli: GatewayCliDeps, p: PendingDelivery): Promise<string | undefined> {
-    let step = "token mint";
+    let step = "app check";
     try {
+      // Every try starts with the app: a revoke after the mint must stop the kube and secrets retries too, not only the mint.
+      const cur = await admin.call("GET", `/apps/${p.name}`, undefined, [404]);
+      if (cur.status === 404 || cur.json.state === "revoked") {
+        this.pending.delete(p.name);
+        return undefined;
+      }
       if (p.token === undefined) {
-        // Never mint for an app that was revoked or removed meanwhile.
-        const cur = await admin.call("GET", `/apps/${p.name}`, undefined, [404]);
-        if (cur.status === 404 || cur.json.state === "revoked") {
-          this.pending.delete(p.name);
-          return undefined;
+        step = "token mint";
+        // A mint whose answer was lost (timeout) may have worked. A token made after this delivery began means: never mint again.
+        const seen = deliverableTokens(parseTokens(cur.json.tokens).tokens ?? [], this.now()).filter((t) => t.createdAt === undefined || Date.parse(t.createdAt) >= p.startedAt - CLOCK_SKEW_MS);
+        if (seen.length > 0) {
+          if ((await readSecretsKey(appTokenKey(p.name), cli.secretsPath).catch(() => undefined)) !== undefined) {
+            // A person (ais gateway app rotate) already delivered a token for this app.
+            this.pending.delete(p.name);
+            return undefined;
+          }
+          p.lost = true;
+          p.attempts += 1;
+          p.nextAt = this.now() + backoffMs(p.attempts);
+          return `a token of ${p.name} was minted but its value never reached this console, so none is delivered and no second one is minted; rotate it by hand (ais gateway app rotate ${p.name})`;
         }
         p.token = mintedToken((await admin.call("POST", `/apps/${p.name}/tokens`, {})).json);
       }
@@ -371,6 +426,21 @@ export class GatewayAppsEnsurer {
     }
   }
 
+  /** Begin the delivery of one app's token and try it once. Returns a failure reason, or undefined. */
+  private async startDelivery(admin: Admin, cli: GatewayCliDeps, name: string, provider: string, target: EnsureTarget, namespace: string, url: string): Promise<string | undefined> {
+    const p: PendingDelivery = { name, provider, target, namespace, url, kubeDone: false, fileDone: false, homesDone: false, startedAt: this.now(), attempts: 0, nextAt: 0 };
+    this.pending.set(name, p);
+    return this.deliver(admin, cli, p);
+  }
+
+  /** True when the gateway lists the app's tokens, none of them works for a delivery, and the app is older than the grace. */
+  private emptyAndOld(app: StoredApp): boolean {
+    if (app.tokens === undefined) return false;
+    if (deliverableTokens(app.tokens, this.now()).length > 0) return false;
+    const created = app.createdAt === undefined ? NaN : Date.parse(app.createdAt);
+    return Number.isNaN(created) || this.now() - created >= EMPTY_APP_GRACE_MS;
+  }
+
   private async ensureOne(admin: Admin, cli: GatewayCliDeps, canon: (identity: string) => Promise<string>, provider: string, target: EnsureTarget, result: EnsureResult): Promise<void> {
     const fail = (reason: string): void => {
       result.failed.push({ provider, target, reason });
@@ -388,11 +458,18 @@ export class GatewayAppsEnsurer {
       // A fresh read before every create, so a replica that created the app a moment ago is seen.
       const apps = parseApps((await admin.call("GET", "/apps")).json);
       const found = await find(apps);
+      const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
       if (found) {
         result.existing.push({ name: found.name, provider, target });
+        // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart: mint and deliver.
+        if (found.name === name && !this.pending.has(name) && this.emptyAndOld(found)) {
+          if (!found.namespace) return fail(`app ${name} has no token and no namespace is known`);
+          this.log(`[ais] gateway apps ensure: ${name} has no deliverable token, minting one`);
+          const failure = await this.startDelivery(admin, cli, name, provider, target, found.namespace, await proxyUrl(cli, {}, name));
+          if (failure) fail(`app ${name} has no token, ${failure}`);
+        }
         return;
       }
-      const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
       if (!APP_NAME.test(name)) return fail(`"${name}" is not a valid app name`);
       const taken = apps.find((a) => a.name === name);
       if (taken) {
@@ -418,9 +495,7 @@ export class GatewayAppsEnsurer {
       }
       result.created.push({ name, provider, target });
       this.log(`[ais] gateway apps ensure: created ${name} (${provider}, ${target.kind === "pin" ? `pin ${target.identity}` : "pool"})`);
-      const p: PendingDelivery = { name, provider, target, namespace, url, kubeDone: false, fileDone: false, homesDone: false, attempts: 0, nextAt: 0 };
-      this.pending.set(name, p);
-      const failure = await this.deliver(admin, cli, p);
+      const failure = await this.startDelivery(admin, cli, name, provider, target, namespace, url);
       if (failure) fail(`app ${name} created, ${failure}`);
     } catch (e) {
       fail(clean(e));
