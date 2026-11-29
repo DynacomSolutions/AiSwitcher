@@ -337,7 +337,16 @@ export function geminiSettingsText(existing: string | undefined, model: string |
   const security = isObj(cur.security) ? cur.security : {};
   const auth = isObj(security.auth) ? security.auth : {};
   const modelObj = isObj(cur.model) ? cur.model : {};
-  const next: Json = { ...cur, security: { ...security, auth: { ...auth, selectedType: "gemini-api-key" } } };
+  const privacy = isObj(cur.privacy) ? cur.privacy : {};
+  const telemetry = isObj(cur.telemetry) ? cur.telemetry : {};
+  // enforcedType (schema of @google/gemini-cli 0.67.0, security.auth) makes the CLI refuse any other login, so it never falls back to the Google sign-in.
+  // Usage statistics and telemetry stay off: the gateway home must send nothing to Google besides the model calls.
+  const next: Json = {
+    ...cur,
+    security: { ...security, auth: { ...auth, selectedType: "gemini-api-key", enforcedType: "gemini-api-key" } },
+    privacy: { ...privacy, usageStatisticsEnabled: false },
+    telemetry: { ...telemetry, enabled: false },
+  };
   if (model !== undefined) next.model = { ...modelObj, name: model };
   return `${JSON.stringify(next, null, 2)}\n`;
 }

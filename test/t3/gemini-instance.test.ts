@@ -68,7 +68,7 @@ describe("gemini sync", () => {
     // No vendor key and no Google login.
     expect(Object.keys(env).filter((k) => /^(GOOGLE_API_KEY|ANTHROPIC_.*|OPENAI_.*|XAI_.*|.*OAUTH.*)$/.test(k))).toEqual([]);
     const gs = JSON.parse(await readFile(join(folder, ".gemini", "settings.json"), "utf8"));
-    expect(gs).toEqual({ security: { auth: { selectedType: "gemini-api-key" } }, model: { name: "gemini-synthetic-pro" } });
+    expect(gs).toEqual({ security: { auth: { selectedType: "gemini-api-key", enforcedType: "gemini-api-key" } }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false }, model: { name: "gemini-synthetic-pro" } });
     expect(await readFile(join(folder, ".gemini", ".env"), "utf8")).toBe(`GOOGLE_GEMINI_BASE_URL=${ROOT}/agents-gemini\nGEMINI_API_KEY=${APP_KEY}\nGOOGLE_GENAI_USE_VERTEXAI=false\n`);
     await expect(readFile(join(folder, ".gemini", "oauth_creds.json"), "utf8")).rejects.toThrow();
   });
@@ -87,8 +87,17 @@ describe("gemini sync", () => {
     expect(gs.model.name).toBe("gemini-user-choice");
     expect(gs.ui).toEqual({ theme: "x" });
     expect(gs.security.auth.selectedType).toBe("gemini-api-key");
+    expect(gs.security.auth.enforcedType).toBe("gemini-api-key");
+    expect(gs.privacy.usageStatisticsEnabled).toBe(false);
+    expect(gs.telemetry.enabled).toBe(false);
     expect(items[0]!.status).toBe("updated");
     expect((await run([POOL]))[0]!.status).toBe("current");
+  });
+  test("privacy: usage statistics and telemetry stay off, and a user value cannot turn them on", () => {
+    const gs = JSON.parse(geminiSettingsText(JSON.stringify({ privacy: { usageStatisticsEnabled: true, other: 1 }, telemetry: { enabled: true, target: "gcp" } }), undefined));
+    expect(gs.privacy).toEqual({ usageStatisticsEnabled: false, other: 1 });
+    expect(gs.telemetry).toEqual({ enabled: false, target: "gcp" });
+    expect(gs.security.auth.enforcedType).toBe("gemini-api-key");
   });
   test("a gateway without a model list still gives an instance", async () => {
     await run([POOL], {
@@ -97,7 +106,7 @@ describe("gemini sync", () => {
       },
     });
     const gs = JSON.parse(await readFile(join(home, ".t3", "gateway", "t3-gemini-pool-acp", ".gemini", "settings.json"), "utf8"));
-    expect(gs).toEqual({ security: { auth: { selectedType: "gemini-api-key" } } });
+    expect(gs).toEqual({ security: { auth: { selectedType: "gemini-api-key", enforcedType: "gemini-api-key" } }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false } });
   });
   test("an app with no key is skipped", async () => {
     await writeFile(store, "");
