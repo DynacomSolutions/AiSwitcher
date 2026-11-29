@@ -7,15 +7,18 @@ import { LIMITS_PROVIDERS } from "../src/gateway/admin.ts";
 import { PrometheusMetrics } from "../src/gateway/metrics.ts";
 import { adapterFor } from "../src/gateway/providers/index.ts";
 import { routeFor } from "../src/gateway/routes.ts";
-import type { ApiStyle, GatewayProvider } from "../src/gateway/types.ts";
+import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayProvider } from "../src/gateway/types.ts";
 import { UsageTap } from "../src/gateway/usage.ts";
 import { instanceIdsFor } from "../src/t3/instances/plan.ts";
 import { TOOL_CONFIGS } from "../src/cli/identities/resolve-tool.ts";
 import { LOGIN_FLOW_SPECS } from "../src/server/login-specs.ts";
+import { GATEWAY_ONLY_READERS } from "../src/server/registries.ts";
+import { validPoolRoute } from "../src/gateway/pool-reset-view.ts";
+import { MODELS_PROVIDERS } from "../apps/web/src/lib/models-check.ts";
 
 /**
  * Provider contract (owner rule "provider complete", 29 Nov 2026). Every GatewayProvider must carry every capability below, or sit in
- * the dated ALLOWLIST with a reason. The provider list is read from the union in src/gateway/types.ts, so a new provider joins the
+ * the dated ALLOWLIST with a reason. The provider list is GATEWAY_PROVIDERS in src/gateway/types.ts, so a new provider joins the
  * table with no edit here and fails until each cell passes. The table is printed to stdout.
  *
  * An allowlist entry that is no longer needed is printed as STALE and does not fail (remove it in the PR that closes the gap).
@@ -24,7 +27,7 @@ import { LOGIN_FLOW_SPECS } from "../src/server/login-specs.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const read = (rel: string): string => (existsSync(join(ROOT, rel)) ? readFileSync(join(ROOT, rel), "utf8") : "");
-const PROVIDERS = [...(/export type GatewayProvider = ([^;]+);/.exec(read("src/gateway/types.ts"))?.[1] ?? "").matchAll(/"([a-z]+)"/g)].map((m) => m[1]!) as GatewayProvider[];
+const PROVIDERS = [...GATEWAY_PROVIDERS] as GatewayProvider[];
 
 const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits", "usage-tap", "metrics", "page-identities", "page-limits", "page-usage", "page-models", "page-pools", "page-apps", "page-sessions", "page-auth"] as const;
 type Cap = (typeof CAPS)[number];
@@ -39,15 +42,15 @@ interface Allowed {
   date: string;
   reason: string;
 }
-const PENDING_ENSURE = "gateway apps are not made automatically yet: PR gateway-apps-ensure (ensureGatewayApps) is not on main and no branch exists (pending marker)";
+const PENDING_ENSURE = "gateway apps are not made automatically yet: ensureGatewayApps (PR #967, gateway-apps-ensure) is not on main (pending marker)";
+const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
-  ...(["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: PENDING_ENSURE })),
+  // PR #967 covers claude, codex and gemini only; the rest have no gateway login to make apps from.
+  ...(["claude", "codex", "gemini"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: PENDING_ENSURE })),
+  ...(["kimi", "grok", "zai", "ali", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
   { provider: "ali", cap: "t3", date: "2026-11-29", reason: "no T3 kind: Alibaba Token plan runs only through the crush wrapper (`ali`); no ACP agent is wired" },
   { provider: "gemini", cap: "limits", date: "2026-11-29", reason: "closed by PR #963 (gateway-gemini-limits): quota windows in LIMITS_PROVIDERS" },
-  // Console pages: a separate worker fixes them, row 25.437 (PR #963 also adds gemini to the limits lists).
-  { provider: "gemini", cap: "page-identities", date: "2026-11-29", reason: "closes in row 25.437: TOOL_CONFIGS has no gemini, so listRegistries never lists the Identities page rows" },
-  { provider: "gemini", cap: "page-limits", date: "2026-11-29", reason: "closes in row 25.437 (the lists also close in PR #963): LIMITS_PROVIDERS and the limits reader miss gemini" },
-  { provider: "gemini", cap: "page-pools", date: "2026-11-29", reason: "closes in row 25.437: pool-reset-view gatewayProviders misses gemini" },
+  { provider: "gemini", cap: "page-limits", date: "2026-11-29", reason: "closes in PR #963: LIMITS_PROVIDERS and the limits reader miss gemini" },
 ];
 
 interface Cell {
@@ -83,9 +86,12 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return no("refreshable but no renewer");
     }
     case "apps-ensure": {
-      const file = ["src/gateway/apps-ensure.ts", "src/cli/gateway/apps-ensure.ts"].find((f) => has(f, "ensureGatewayApps"));
+      const file = ["src/server/gateway-ensure.ts", "src/gateway/apps-ensure.ts", "src/cli/gateway/apps-ensure.ts"].find((f) => has(f, "ensureGatewayApps"));
       if (!file) return no("ensureGatewayApps not found");
-      return has(file, `"${p}"`) ? yes("ensureGatewayApps") : no(`ensureGatewayApps does not name ${p}`);
+      // PR #967 exports ENSURE_PROVIDERS (the providers that hold a gateway login); a file without it names the provider in plain text.
+      const list = /export const ENSURE_PROVIDERS[^=]*=\s*\{([\s\S]*?)\n\};/.exec(read(file))?.[1];
+      const named = list !== undefined ? new RegExp(`\\b${p}\\s*:`).test(list) : has(file, `"${p}"`);
+      return named ? yes(list !== undefined ? "ENSURE_PROVIDERS" : "ensureGatewayApps") : no(`ensureGatewayApps does not name ${p}`);
     }
     case "models": {
       const route = routeFor(p, NATIVE_STYLE[p], "GET", p === "gemini" ? "/v1beta/models" : "/v1/models");
@@ -112,7 +118,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       }
     }
     case "page-identities":
-      return p in TOOL_CONFIGS ? yes("listRegistries (TOOL_CONFIGS)") : no("not in TOOL_CONFIGS, so listRegistries never lists it");
+      return p in TOOL_CONFIGS || p in GATEWAY_ONLY_READERS ? yes(p in TOOL_CONFIGS ? "listRegistries (TOOL_CONFIGS)" : "listRegistries (GATEWAY_ONLY_READERS)") : no("in neither TOOL_CONFIGS nor GATEWAY_ONLY_READERS, so listRegistries never lists it");
     case "page-limits": {
       const set = /const LIMIT_TOOLS = new Set<string>\(\[([^\]]*)\]/.exec(read("src/identities/gateway-limits-reader.ts"))?.[1] ?? "";
       if (!LIMITS_PROVIDERS.includes(p)) return no("not in LIMITS_PROVIDERS");
@@ -123,9 +129,9 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return icon && namedOrNoList("src/server/gateway-usage.ts", p) ? yes("ledger rows, icon and label") : no("no provider icon or label, or a provider list without it");
     }
     case "page-models":
-      return new RegExp(`const PROVIDERS = \\[[^\\]]*"${p}"`).test(read("src/server/gateway-models.ts")) && new RegExp(`MODELS_PROVIDERS = \\[[^\\]]*"${p}"`).test(read("apps/web/src/lib/models-check.ts")) ? yes("server and web lists") : no("not in the Models server or web provider list");
+      return has("src/server/gateway-models.ts", "GATEWAY_PROVIDERS") && (MODELS_PROVIDERS as readonly string[]).includes(p) ? yes("server and web lists") : no("not in the Models server or web provider list");
     case "page-pools":
-      return new RegExp(`gatewayProviders[^=]*= \\[[^\\]]*"${p}"`).test(read("src/gateway/pool-reset-view.ts")) ? yes("pool-reset-view") : no("not in pool-reset-view gatewayProviders");
+      return validPoolRoute(p, "synthetic-pool") ? yes("validPoolRoute") : no("validPoolRoute rejects it");
     case "page-apps":
       return namedOrNoList("src/server/gateway-apps.ts", p) ? yes("generic over the app list") : no("a provider list without it");
     case "page-sessions":
@@ -173,9 +179,9 @@ describe("provider contract", () => {
     }
   });
 
-  test("gemini has no allowlisted gap except apps-ensure, PR #963 (limits) and the console pages of row 25.437", () => {
+  test("gemini has no allowlisted gap except apps-ensure and the limits gaps of PR #963", () => {
     const allowed = ALLOWLIST.filter((a) => a.provider === "gemini").map((a) => a.cap).sort();
-    expect(allowed).toEqual(["apps-ensure", "limits", "page-identities", "page-limits", "page-pools"]);
+    expect(allowed).toEqual(["apps-ensure", "limits", "page-limits"]);
   });
 
   test("the ali T3 gap is the only T3 gap", () => {
