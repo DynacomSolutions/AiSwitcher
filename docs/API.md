@@ -58,6 +58,7 @@ The server caches expensive reads.
 | `/api/usage/breakdown` | 300s (server caches 60s; heavy local JSONL scan) |
 | `/api/gateway/usage`, `/api/gateway/apps` | 60s |
 | `/api/logs/resets` | 60s, first page only (a page opened with "Load more" stops the poll) |
+| `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
 
 ## Endpoints
@@ -705,6 +706,50 @@ Answers 201 `{ tool, identity, pool?, registryVersion }`. Errors: 400 bad body
 or name, 404 no such pool or no registry in the store, 409 name taken or the
 row changed during the write (retry), 502 gateway store failed, 503 gateway
 admin or store key missing.
+
+### Models
+
+`GET /api/models` and `GET /api/models/{id}` show, for every identity and pool, the models the provider offers for the login (provider list),
+the models each gateway app lists on `GET /<app>/models` (gateway list), and the difference. Both routes are read-only.
+The console asks the gateway admin API (`GET /models-check`, query `provider` and `id`); the gateway computes the lists with the code of the real route.
+It calls model list endpoints only, so it spends nothing. Each provider read has an 8 second limit, one read runs at a time per login, and the gateway keeps a run for 30 seconds.
+After 60 seconds the provider reads that are not done show a `timeout` stage and the finished reads stay. Other work in a run (login, pool and store calls) has no own limit, so the gateway fails a run that is not done after 90 seconds with an error, drops it from its cache, and the next request starts a new run. An app over its daily token cap shows a 429 `route` stage, as the real route answers.
+Without a gateway admin, both routes answer `{ "configured": false }`.
+
+`id` is `<provider>.<identity>` for an identity and `pool.<provider>` for the pool of a provider that has a pool app. An identity key has no dot.
+A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `ali`, `opencode`.
+
+The index answers `{ configured, generatedAt, rows: [{ id, provider, kind, name, members?, upstreamOk, upstreamCount, upstreamFailedStage?, apps, mismatches }] }`.
+`mismatches` counts the apps whose list differs or fails (a revoked app is not counted). It counts a failed provider read once when the entry has no app to compare.
+The detail answers `{ configured, generatedAt, entry }`:
+
+```json
+{
+  "id": "zai.example-a", "provider": "zai", "kind": "identity", "name": "example-a", "fingerprint": "0123456789ab", "mismatches": 1,
+  "upstream": {
+    "ok": true, "models": ["glm-5.3", "glm-4.7"],
+    "stages": [
+      { "stage": "credential", "ok": true, "detail": "login found" },
+      { "stage": "upstream", "ok": true, "detail": "the provider answered", "status": 200 },
+      { "stage": "parse", "ok": true, "detail": "2 entries, 0 hidden, 0 without a name", "count": 2 }
+    ]
+  },
+  "apps": [{
+    "app": "app-example", "style": "anthropic", "state": "active", "target": "pin", "verdict": "app_error", "missing": [], "extra": [],
+    "list": { "ok": false, "models": [], "stages": [
+      { "stage": "credential", "ok": true, "detail": "login found" },
+      { "stage": "route", "ok": false, "detail": "permission_error: forbidden", "status": 403, "errorClass": "forbidden" }
+    ] }
+  }]
+}
+```
+
+Stages are `credential` (login found), `upstream` (the provider request: `status`, `errorClass`), `parse` (models in the answer), `union` (a pool: members that gave a list) and `route` (what `GET /<app>/models` answers).
+`errorClass` is one of `credential`, `unauthorised`, `forbidden`, `not_found`, `rate_limited`, `server_error`, `timeout`, `network`, `bad_body`, `other`. `detail` is a fixed sentence or the provider's own error text, redacted and cut to 300 characters.
+`verdict` is `match`, `diff` (`missing`: provider models the app does not list; `extra`: models the app lists and the provider does not offer), `app_error`, `upstream_error` (the provider list failed, so there is no comparison) or `revoked`.
+A failure is a row with its stage. A failed read never becomes an empty list. `fingerprint` is the first 12 hex characters of the SHA-256 of the access token. The answer holds no token, header or login path.
+For `ali` the provider has no list endpoint: both lists come from the AIS model list.
+The web page keeps `provider`, `diff=1` and `app` as query keys with history replace; the identity or pool is the path (`/models/<id>`).
 
 ### Usage
 

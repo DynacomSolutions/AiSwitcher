@@ -57,6 +57,7 @@ import { KubePodTransport } from "./chat/pod-transport.ts";
 import { MemoryChatStore } from "./chat/store.ts";
 import { chatTokenKey } from "./chat/token.ts";
 import type { ChatStore } from "./chat/types.ts";
+import { createModelsCheckCache, runModelsCheck } from "./models-check.ts";
 import { listAppModels } from "./models-union.ts";
 import { CachedGatewayStore } from "./cache-store.ts";
 import { CredentialCache, GatewayCredentialError, loginCommand, type RefreshFn } from "./credentials.ts";
@@ -1344,6 +1345,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   };
   // The renewal list must not look complete when a registry could not be read: the strict list throws, and the admin route answers 503.
   const renewalAccounts = hooks.keepAliveAccounts ?? ((tool: string) => listGatewayManagedAccountsStrict(undefined, tool));
+  const modelsCheckCache = createModelsCheckCache();
   const admin = createAdminApp({
     store,
     autoReset: autoResetConfig,
@@ -1408,6 +1410,16 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
     poolMembers,
     canonical,
+    modelsCheck: (filter) => {
+      const key = `${filter.provider ?? ""}|${filter.id ?? ""}`;
+      return modelsCheckCache(key, async () => {
+        const apps = await inner.listApps();
+        const identities = (await Promise.all(LIMITS_PROVIDERS.filter((p) => filter.provider === undefined || p === filter.provider).map(async (provider) => (await limitsIdentities({ poolMembers, canonical }, apps, provider)).map((identity) => ({ provider, identity }))))).flat();
+        // One run serves every caller of the cache window, so it stops on the gateway's drain, never on one caller's abort. Its own 60 s limit
+        // does not throw: the reads that are not done show a timeout stage and the finished ones stay (models-check.ts).
+        return runModelsCheck({ deps: appDeps, apps, identities, filter, signal: drainCtrl.signal });
+      });
+    },
     // The member's stored credential spends the grant; never refreshed here (the keep-alive owns rotation).
     // It shares the redemption lock with the automatic spend, and it waits for an unresolved automatic POST on the same member.
     spendReset: hooks.spendReset ?? ((identity, grantId) => withRedemptionLock(async () => {
