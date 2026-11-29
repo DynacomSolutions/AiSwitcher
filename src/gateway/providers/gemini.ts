@@ -17,7 +17,7 @@ import {
   wrapCountTokens,
   wrapGenerate,
 } from "../gemini-wire.ts";
-import { ANTIGRAVITY_USER_AGENT } from "../../identities/gemini-oauth.ts";
+import { geminiUserAgent } from "../gemini-ua.ts";
 import { geminiCreditTypes } from "../gemini-settings.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
 
@@ -32,8 +32,8 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } fr
  * - the access token lives about an hour. `refreshable` is true: the gateway's credential cache refreshes through `ensureFreshGeminiGrant`
  *   (the one refresh path, under its lock) before a send when the token is near expiry, and once after a 401.
  */
-/** The `User-Agent` of an Antigravity client. AIS_GATEWAY_GEMINI_USER_AGENT replaces it when the real client's version moves on. */
-export const geminiUserAgent = (env: Record<string, string | undefined> = process.env): string => env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() || ANTIGRAVITY_USER_AGENT;
+/** The `User-Agent` of an Antigravity call: calibrated once per process (`gemini-ua.ts`); `AIS_GATEWAY_GEMINI_USER_AGENT` replaces it. */
+export { geminiUserAgent };
 
 const SSE_TYPE = /text\/event-stream/i;
 

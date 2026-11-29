@@ -26,8 +26,10 @@ import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
 import { poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiFamilyOf, geminiValidationRequired, isGeminiSuspension, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
+import { pinGeminiUserAgent } from "./gemini-ua.ts";
+import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
@@ -1502,6 +1504,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     let target = upstreamUrl;
     let fallback: string | undefined;
+    let uaRetry = false;
     if (adapter.prepare && route === undefined) {
       // The provider rewrites the client's call (Gemini: the v1internal envelope, its own URL and its fallback host).
       const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined });
@@ -1511,8 +1514,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       target = prepared.url;
       fallback = prepared.fallbackUrl;
       init.body = prepared.body;
+      uaRetry = app.provider === "gemini";
     }
-    const sendOnce = async (to: string): Promise<Response> => deps.fetch(to, init);
+    let lastTarget = target;
+    const sendOnce = async (to: string): Promise<Response> => {
+      lastTarget = to;
+      return deps.fetch(to, init);
+    };
     const attemptSend = fallback === undefined ? sendOnce(target) : sendOnce(target).then(
       async (res) => {
         // The first host failed (not found, or a server fault that is not a model overload): the second host gets the same body once.
@@ -1526,7 +1534,25 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         return sendOnce(fallback!);
       },
     );
-    return attemptSend.then((res) => {
+    // A 403 for the Antigravity CLI string on a generation call: Google may refuse that client identity for generation while it accepts
+    // `antigravity/1.0`. The same body goes once more to the same host with the older string. No byte has reached the client yet.
+    const withUaRetry = uaRetry
+      ? attemptSend.then(async (res) => {
+          const sent = headers.get("user-agent");
+          if (res.status !== 403 || sent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim()) return res;
+          // A suspension or a "verify the account" refusal says nothing about the string: it goes to the client unchanged, never retried.
+          const seen = await peek(res, 64 * 1024, signal);
+          if (isGeminiSuspension(403, seen.bytes) || geminiValidationRequired(seen.bytes)) return seen.res;
+          await discard(seen.res);
+          log(JSON.stringify({ event: "gemini-ua-retry", path: rest, status: 403 }));
+          const retryHeaders = new Headers(headers);
+          retryHeaders.set("user-agent", ANTIGRAVITY_USER_AGENT);
+          const second = await deps.fetch(lastTarget, { ...init, headers: retryHeaders });
+          if (second.ok) pinGeminiUserAgent(ANTIGRAVITY_USER_AGENT);
+          return second;
+        })
+      : attemptSend;
+    return withUaRetry.then((res) => {
       if (autoReset && res.status === 429) {
         const receivedAt = performance.now();
         const provider429At = deps.now().getTime();

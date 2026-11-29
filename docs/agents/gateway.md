@@ -530,7 +530,13 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     `retrieveUserQuotaSummary` (an Antigravity method, not in gemini-cli; cortexkit antigravity-auth, cq, sub2api), which gives the
     5-hour and weekly buckets that match the web page. Per-model windows are dropped on purpose. A third-party window is scoped to Claude and GPT
     models (`geminiScopeApplies`), so it never limits a Gemini request.
-  - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
+  - *Hosts for the summary call (proved live, 30 Nov 2026).* With the one Antigravity `User-Agent`, the production host
+    `cloudcode-pa.googleapis.com` answers the summary 200 WITH `resetTime`. The daily host answers 200 with the shares but NO `resetTime`,
+    so a reading from it has no reset times. So the call goes to the production host first. The daily host is the fallback only when the
+    production call gets no answer (network error, timeout) or HTTP 404 or 5xx. A 401 or 403 is final and is not asked again on the daily
+    host. When both hosts fail, the error names the production answer. Generation and the model list stay on the daily host (see above).
+    The limits mapping turns the bucket reset into `resetsAt` (the label from `formatResetLabel`) and `resetsAtMs`.
+  - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the production host (daily host as fallback) with the member's own login. The
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h` and `3p-weekly` become windows (`gemini-argon-wtu-weekly` does not) with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
     The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
@@ -547,7 +553,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
     `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
     The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).
-  - *The one User-Agent (proved live, 29 Nov 2026).* `ANTIGRAVITY_USER_AGENT = "antigravity/1.0"` in `src/identities/gemini-oauth.ts` is the
+  - *The one User-Agent (proved live, 29 Nov 2026; superseded on 30 Nov 2026 by "The real client identity" below, which is the default now; `antigravity/1.0` is the last fallback).* `ANTIGRAVITY_USER_AGENT = "antigravity/1.0"` in `src/identities/gemini-oauth.ts` is the
     `User-Agent` of EVERY call to the Antigravity backend: generation (stream and not), the model list, `retrieveUserQuotaSummary`,
     `loadCodeAssist` and the user-info call. No other string may go out; `test/gateway/gemini.test.ts` checks the source and the
     calls. Proof: one token, one project and one host (`daily-cloudcode-pa`, `retrieveUserQuotaSummary`), only the `User-Agent` changed.
@@ -558,6 +564,32 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     by client identity. The earlier default (`antigravity/cli/1.5.8 (aidev_client; ... cl=...)`) was NOT proved and failed live. The
     older, longer strings of open-source clients are not used. The extra identity fields that the proved calls did not send
     (`Client-Metadata`, `x-goog-api-client`, `userAgent` and `requestType` in the body) are not sent. Only `AIS_GATEWAY_GEMINI_USER_AGENT` can replace the value for gateway calls.
+  - *The real client identity (row 24.447, 30 Nov 2026).* The gateway sends the identity of the real Antigravity CLI (`agy` 1.5.20) on
+    every call of the route (generation, model list, quota summary): `ANTIGRAVITY_CLIENT_USER_AGENT` in `src/identities/gemini-oauth.ts`,
+    `antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)`. Proof: the real binary was
+    run in a sandbox (own scratch folder, empty `HOME`, `env -i`, `HTTPS_PROXY` to a local capture proxy with a local CA in
+    `SSL_CERT_FILE`, a synthetic token; no real credential; folder deleted after). Its calls to `daily-cloudcode-pa` were `loadCodeAssist`
+    (body `{"metadata":{"ideType":"ANTIGRAVITY"}}`), `fetchAvailableModels`, `retrieveUserQuotaSummary`, `fetchUserInfo`,
+    `fetchAdminControls` and `listExperiments` (body `{"project":"<id>"}`), each with exactly this `User-Agent`, `Authorization: Bearer`,
+    `Content-Type: application/json` and `Accept-Encoding: gzip`, and no other header. So the list and summary bodies and headers of
+    AIS were already the real ones; only the `User-Agent` differed. The older real string `antigravity/cli/1.5.8 (...; cl=1020628950; ...)`
+    gave 41 models but 403 on the summary and generation; `antigravity/1.0` gave 200 but only 18 models. The catalogue and the 403
+    depend on the client version in the string. Login calls (`loadCodeAssist`, user info in `gemini-oauth.ts`) keep `antigravity/1.0`.
+  - *Fallback calibration (`src/gateway/gemini-ua.ts`).* The real identity is the default from the first call. Once per gateway process
+    (a background run from `serve.ts` with the first pool member that has a project) the gateway checks that Google accepts it: one
+    `fetchAvailableModels` call (daily host) and one `retrieveUserQuotaSummary` call (production host). Both 200: it stays, 2 calls.
+    Any failure that is not a 403 (no answer, timeout, 429, 5xx) also keeps it and tries nothing else, so a short fault at start never locks the
+    process onto an older catalogue. Only a 403 on one of its calls makes the gateway try `ANTIGRAVITY_UA_CANDIDATES` in order (`antigravity/1.5.20 linux/amd64`, then `antigravity/1.0`), at most 6 calls in
+    sequence with no retry, and the usable candidate with the most models wins (a tie goes to the earlier one). If none is usable or
+    the run fails, the real identity stays. One log line `gemini-ua-calibrated` (chosen string, model count, the status of each call; no
+    token or project). `AIS_GATEWAY_GEMINI_USER_AGENT` always wins and switches the calibration off. No string outside the candidate
+    list is ever sent (`test/gateway/gemini-ua.test.ts`, `gemini.test.ts`). The choice is one string for all calls, not one for each endpoint.
+    *Generation retry (`send()` in `src/gateway/app.ts`).* A generation call that answers 403 for the real client string is sent once more, with the same body to the same host and `antigravity/1.0`, before any byte goes to the client. The retry runs only when `AIS_GATEWAY_GEMINI_USER_AGENT` is unset, and never for a suspension (`TOS_VIOLATION`) or a `VALIDATION_REQUIRED` answer. It logs `gemini-ua-retry` (path and status only). A 2xx retry pins `antigravity/1.0` for the process (`pinGeminiUserAgent`); a second 403 is returned and pins nothing.
+  - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
+    (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
+    written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the
+    `models` map, any other top-level model map, `agentModelSorts[].groups[].modelIds` and `defaultAgentModelId`. The id lists of tab,
+    command, image, web search and commit message models are not chat models and are not read.
   - *Call headers and refusals.* The summary call (`retrieveUserQuotaSummary`) sends exactly the headers of the
     open-source clients (cortexkit `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token,
     `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. The `User-Agent` is the one constant (next item). A refused call (HTTP error) puts Google's `error.status`, the first

@@ -301,23 +301,48 @@ function listEntry(id: string, info: Json): Json {
   };
 }
 
+/** A model id as a catalogue names it: a plain token, never a sentence or a path. */
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
 /**
  * `fetchAvailableModels` (`{ models: { <key>: { displayName, modelName, quotaInfo } } }`) as the public list
- * (`{ models: [{ name: "models/<id>", displayName, supportedGenerationMethods }] }`). Undefined when the body is not a model map.
+ * (`{ models: [{ name: "models/<id>", displayName, supportedGenerationMethods }] }`). Undefined when the body names no model.
  * Quota figures are left out: this list names models only.
+ *
+ * Every model key of the answer is read, not only `models` (row 24.447, 30 Nov 2026: the catalogue differs by client version): the
+ * `models` map, any other top-level map of model objects (an entry with a `displayName` or `modelName`), the `agentModelSorts` groups
+ * (`groups[].modelIds[]`) and `defaultAgentModelId`. The lists of other uses (tab, command, image, web search and commit message
+ * models) are NOT read: they are no chat models. A model id appears once; the first entry wins.
  */
 export function mapAvailableModels(body: unknown): { models: Json[] } | undefined {
-  if (!isObj(body) || !isObj(body.models)) return undefined;
+  if (!isObj(body)) return undefined;
   const out: Json[] = [];
   const seen = new Set<string>();
-  for (const [key, value] of Object.entries(body.models)) {
-    if (!isObj(value)) continue;
-    const id = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
-    if (!id || seen.has(id)) continue;
+  const add = (id: string, info: Json): void => {
+    if (!id || seen.has(id)) return;
     seen.add(id);
-    out.push(listEntry(id, value));
+    out.push(listEntry(id, info));
+  };
+  const readMap = (map: Json): void => {
+    for (const [key, value] of Object.entries(map)) {
+      if (!isObj(value)) continue;
+      add(typeof value.modelName === "string" && value.modelName ? value.modelName : key, value);
+    }
+  };
+  const isModelMap = (v: unknown): v is Json => isObj(v) && Object.values(v).some((e) => isObj(e) && (typeof e.displayName === "string" || typeof e.modelName === "string"));
+  if (isObj(body.models)) readMap(body.models);
+  for (const [key, value] of Object.entries(body)) if (key !== "models" && isModelMap(value)) readMap(value);
+  const named = (id: unknown): void => {
+    if (typeof id === "string" && MODEL_ID.test(id)) add(id, {});
+  };
+  if (Array.isArray(body.agentModelSorts)) {
+    for (const sort of body.agentModelSorts) {
+      if (!isObj(sort) || !Array.isArray(sort.groups)) continue;
+      for (const group of sort.groups) if (isObj(group) && Array.isArray(group.modelIds)) for (const id of group.modelIds) named(id);
+    }
   }
-  return { models: out };
+  named(body.defaultAgentModelId);
+  return isObj(body.models) || out.length > 0 ? { models: out } : undefined;
 }
 
 /** The upstream request that lists a member's models. */

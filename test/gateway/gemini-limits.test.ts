@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
+import { ANTIGRAVITY_CLIENT_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
@@ -254,14 +254,14 @@ describe("gemini limits: reading the quota from Google", () => {
   const FIVE = { label: "five-hour", utilization: 25, resetsAt: "2026-11-29T12:00:00.000Z", model: "Gemini" };
   const WEEK = { label: "seven-day", utilization: 50, resetsAt: "2026-12-03T00:00:00.000Z", model: "Gemini" };
 
-  test("only the summary call is made, to the daily host; only the Gemini 5-hour and weekly buckets are windows", async () => {
+  test("only the summary call is made, to the production host; only the Gemini 5-hour and weekly buckets are windows", async () => {
     const calls: Array<{ url: string; body: string; auth: string | null }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(input), body: String(init?.body), auth: new Headers(init?.headers).get("authorization") });
       return json(SUMMARY_GEMINI);
     }) as unknown as typeof fetch;
     const usage = await fetchGeminiUsage(cred, fake, () => T0);
-    expect(calls.map((c) => c.url)).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
+    expect(calls.map((c) => c.url)).toEqual(["https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
     expect(calls[0]).toMatchObject({ body: JSON.stringify({ project: PROJECT }), auth: "Bearer tok-a-SYNTHETIC_FIXTURE" });
     expect(usage.status).toBe("live");
     expect(usage.capturedAt).toBe("2026-11-29T08:00:00.000Z");
@@ -288,7 +288,64 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(usage.note).not.toContain("monthly");
   });
 
-  test("the summary call sends the Antigravity headers to the daily host and no call goes to the production host", async () => {
+  test("the production host sends the reset times: each window carries its resetsAt", async () => {
+    const usage = await fetchGeminiUsage(cred, (async () => json(SUMMARY_GEMINI)) as unknown as typeof fetch, () => T0);
+    expect(usage.windows!.map((w) => [w.label, w.resetsAt])).toEqual([["five-hour", "2026-11-29T12:00:00.000Z"], ["seven-day", "2026-12-03T00:00:00.000Z"]]);
+  });
+
+  describe("daily host fallback", () => {
+    const hostOf = (input: string | URL | Request): string => new URL(String(input)).host;
+    const PROD = "cloudcode-pa.googleapis.com";
+    const DAILY = "daily-cloudcode-pa.googleapis.com";
+    /** The daily host answers the shares with no reset; the production host fails as `prod` says. */
+    const fakeWith = (prod: () => Response, hosts: string[]): typeof fetch => (async (input: string | URL | Request) => {
+      hosts.push(hostOf(input));
+      if (hostOf(input) === PROD) return prod();
+      return json({ groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.75 }, { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.5 }] }] });
+    }) as unknown as typeof fetch;
+
+    test.each([[503], [500], [404]])("production answers HTTP %i: the daily host is asked, its windows show with no reset", async (code) => {
+      const hosts: string[] = [];
+      const usage = await fetchGeminiUsage(cred, fakeWith(() => json({}, code), hosts), () => T0);
+      expect(hosts).toEqual([PROD, DAILY]);
+      expect(usage.status).toBe("live");
+      expect(usage.windows).toEqual([{ label: "five-hour", utilization: 25, model: "Gemini" }, { label: "seven-day", utilization: 50, model: "Gemini" }]);
+    });
+
+    test("production cannot be reached: the daily host is asked", async () => {
+      const hosts: string[] = [];
+      const fake = (async (input: string | URL | Request) => {
+        hosts.push(hostOf(input));
+        if (hostOf(input) === PROD) throw new Error("connect failed");
+        return json(SUMMARY_GEMINI);
+      }) as unknown as typeof fetch;
+      const usage = await fetchGeminiUsage(cred, fake, () => T0);
+      expect(hosts).toEqual([PROD, DAILY]);
+      expect(usage.windows).toEqual([FIVE, WEEK]);
+    });
+
+    test("a refusal from production (HTTP 403) is final: the daily host is not asked", async () => {
+      const hosts: string[] = [];
+      const usage = await fetchGeminiUsage(cred, fakeWith(() => new Response(refusal(), { status: 403 }), hosts), () => T0);
+      expect(hosts).toEqual([PROD]);
+      expect(usage.status).toBe("unavailable");
+      expect(usage.error).toContain("HTTP 403");
+    });
+
+    test("both hosts fail: the reading names the production answer", async () => {
+      const hosts: string[] = [];
+      const fake = (async (input: string | URL | Request) => {
+        hosts.push(hostOf(input));
+        return json({}, hostOf(input) === PROD ? 503 : 502);
+      }) as unknown as typeof fetch;
+      const usage = await fetchGeminiUsage(cred, fake, () => T0);
+      expect(hosts).toEqual([PROD, DAILY]);
+      expect(usage.status).toBe("unavailable");
+      expect(usage.error).toContain("503");
+    });
+  });
+
+  test("the summary call sends the Antigravity headers to the production host and makes no second call", async () => {
     const seen: Array<{ url: string; body: string; headers: Headers }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       seen.push({ url: String(input), body: String(init?.body), headers: new Headers(init?.headers) });
@@ -297,11 +354,11 @@ describe("gemini limits: reading the quota from Google", () => {
     await fetchGeminiUsage(cred, fake, () => T0);
     expect(seen).toHaveLength(1);
     const summary = seen[0]!;
-    expect(seen.some((c) => c.url.includes("//cloudcode-pa.") || c.url.endsWith(":retrieveUserQuota"))).toBe(false);
-    expect(summary.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
+    expect(seen.some((c) => c.url.includes("daily-cloudcode-pa") || c.url.endsWith(":retrieveUserQuota"))).toBe(false);
+    expect(summary.url).toBe("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
     expect(JSON.parse(summary.body)).toEqual({ project: PROJECT });
-    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
-    expect(summary.headers.get("user-agent")).toBe("antigravity/1.0");
+    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
+    expect(summary.headers.get("user-agent")).toBe("antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)");
     expect(summary.headers.get("accept-encoding")).toBe("gzip");
     expect(summary.headers.has("accept")).toBe(false);
     expect([...summary.headers.keys()].sort()).toEqual(["accept-encoding", "authorization", "content-type", "user-agent"]);

@@ -1,6 +1,7 @@
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import {
   GEMINI_DAILY_BASE,
+  GEMINI_PROD_BASE,
   GEMINI_QUOTA_METHOD,
   googleErrorDetail,
   jsonShape,
@@ -23,7 +24,7 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  * The quota windows of one Google One AI Ultra login, read from Google. The Gemini web usage page shows exactly two limits: "Current
  * usage" (the 5-hour pool) and "Weekly limit" (owner fact, 29 Nov 2026; there is no monthly limit). So the reading holds at most two
  * windows per group: the 5-hour and the weekly window of the Gemini group and of the third-party group (Claude and GPT models), whichever Google sends. No monthly, Argon or per-model window is shown. The one source is
- * `retrieveUserQuotaSummary {"project"}` on the daily host (an Antigravity method): groups of buckets (`gemini-5h`, `gemini-weekly`,
+ * `retrieveUserQuotaSummary {"project"}` on the production host, with the daily host as fallback (an Antigravity method): groups of buckets (`gemini-5h`, `gemini-weekly`,
  * `3p-5h`, ...) with `remainingFraction` and `resetTime`. Only its Gemini and third-party 5-hour and weekly buckets are windows. The Gemini CLI's own
  * `retrieveUserQuota` call is NOT made (see `docs/agents/gateway.md`, "Gemini CLI quota call: not used"). The reading is real data
  * from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the usage source then keeps the last
@@ -125,9 +126,9 @@ export function geminiQuotaHeaders(accessToken: string): Record<string, string> 
   return { "user-agent": geminiUserAgent(), authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
 }
 
-async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
+async function postJsonTo(base: string, cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
   try {
-    const res = await doFetch(`${GEMINI_DAILY_BASE}/v1internal:${method}`, {
+    const res = await doFetch(`${base}/v1internal:${method}`, {
       method: "POST",
       headers: geminiQuotaHeaders(cred.accessToken),
       body,
@@ -146,6 +147,22 @@ async function postJson(cred: ProviderCredential, method: string, body: string, 
     // The text of a network error can carry a URL: only its kind is kept.
     return { ok: false, error: `${method} could not be read (${err instanceof Error && err.name === "TimeoutError" ? "timeout" : "network error"})` };
   }
+}
+
+/**
+ * The summary call goes to the production host first: it is the only host that sends `resetTime` (proved live, 30 Nov 2026, with the
+ * one Antigravity `User-Agent`; the daily host answers 200 with the shares but no reset). The daily host is the fallback only when the
+ * production call fails in a way that another host may fix: no answer (network error or timeout) or HTTP 404 or 5xx. A refusal such as
+ * 401 or 403 is final: the same login and client identity get the same refusal on the daily host, so it is not asked twice.
+ */
+const retryOnOtherHost = (r: PostResult): boolean => !r.ok && (r.http === undefined || r.http === 404 || r.http >= 500);
+
+async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
+  const prod = await postJsonTo(GEMINI_PROD_BASE, cred, method, body, doFetch, signal);
+  if (!retryOnOtherHost(prod) || signal?.aborted) return prod;
+  const daily = await postJsonTo(GEMINI_DAILY_BASE, cred, method, body, doFetch, signal);
+  // When both hosts fail the first reason stays: it names the production host's answer, the one that sends the reset times.
+  return daily.ok ? daily : prod;
 }
 
 type Window = NonNullable<PoolUsage["windows"]>[number];
