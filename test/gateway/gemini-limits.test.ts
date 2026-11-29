@@ -14,6 +14,7 @@ import {
   creditsOfEnvelope,
   geminiFamilyOf,
   geminiScopeApplies,
+  jsonShape,
   parseModelQuota,
   parseQuotaSummary,
   parseRemainingCredits,
@@ -25,7 +26,7 @@ import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
-import { usageForModel, utilisationOf } from "../../src/gateway/select.ts";
+import { pickIdentity, scopedModelMatches, usageForModel, utilisationOf } from "../../src/gateway/select.ts";
 import type { GatewayApp } from "../../src/gateway/types.ts";
 import { fetchGeminiLimits } from "../../src/cli/limits/gemini-limits.ts";
 import { collectLimitTargets, geminiLimitTarget } from "../../src/cli/limits/collect.ts";
@@ -55,7 +56,7 @@ const INFO = (reason: string, metadata?: Record<string, string>) => ({ "@type": 
 
 describe("gemini limits: wire reading of Google's answers", () => {
   test("the quota summary gives one real window per bucket with its share and reset", () => {
-    const buckets = parseQuotaSummary(SUMMARY)!;
+    const buckets = parseQuotaSummary(SUMMARY, T0)!;
     expect(buckets.map((b) => [b.id, b.window, b.scope, b.remaining, b.resetsAt])).toEqual([
       ["gemini-5h", "5h", "Gemini", 0.75, "2026-11-29T12:00:00.000Z"],
       ["gemini-weekly", "weekly", "Gemini", 0.5, "2026-12-03T00:00:00.000Z"],
@@ -66,7 +67,7 @@ describe("gemini limits: wire reading of Google's answers", () => {
   });
 
   test("a bucket with no number or a disabled bucket is left out, never read as zero; a fraction is clamped", () => {
-    const out = parseQuotaSummary({ groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h" }, bucket("gemini-weekly", "weekly", 0.4, "2026-12-03T00:00:00Z", { disabled: true }), bucket("3p-5h", "5h", 1.7, "bad time")] }] })!;
+    const out = parseQuotaSummary({ groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h" }, bucket("gemini-weekly", "weekly", 0.4, "2026-12-03T00:00:00Z", { disabled: true }), bucket("3p-5h", "5h", 1.7, "bad time")] }] }, T0)!;
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({ id: "3p-5h", remaining: 1 });
     expect(out[0]!.resetsAt).toBeUndefined();
@@ -75,8 +76,8 @@ describe("gemini limits: wire reading of Google's answers", () => {
   });
 
   test("the model quota is the fallback shape", () => {
-    expect(parseModelQuota({ models: { k1: { modelName: "m-one", quotaInfo: { remainingFraction: 0.3, resetTime: "2026-11-29T10:00:00Z" } }, k2: { quotaInfo: { remainingFraction: "x" } }, k3: {} } })).toEqual([{ model: "m-one", remaining: 0.3, resetsAt: "2026-11-29T10:00:00.000Z" }]);
-    expect(parseModelQuota({})).toBeUndefined();
+    expect(parseModelQuota({ models: { k1: { modelName: "m-one", quotaInfo: { remainingFraction: 0.3, resetTime: "2026-11-29T10:00:00Z" } }, k2: { quotaInfo: { remainingFraction: "x" } }, k3: {} } }, T0)).toEqual([{ model: "m-one", remaining: 0.3, resetsAt: "2026-11-29T10:00:00.000Z" }]);
+    expect(parseModelQuota({}, T0)).toBeUndefined();
   });
 
   test("model families decide which windows limit a request", () => {
@@ -240,7 +241,7 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0]!)).toMatchObject({ event: "gemini-quota-summary-shape", outcome: "unknown-shape", keys: ["quotaSummary.SYNTHETIC_FIXTURE_secret:string", "quotaSummary.items[].level:number", "quotaSummary.items[].name:string"] });
     expect(lines[0]).not.toContain("tok-SYNTHETIC_FIXTURE");
-    // The usage fetcher logs the shape once per process, not on every poll.
+    // The usage fetcher logs the shape once for each fetcher (each gateway instance), not on every poll.
     const logged: string[] = [];
     const fetcher = withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, fake, () => T0, (l) => logged.push(l));
     await fetcher("gemini", "a");
@@ -256,14 +257,14 @@ describe("gemini limits: reading the quota from Google", () => {
           { buckets: [{ bucketId: "3p-weekly", window: "WEEKLY", usedFraction: 0.25, resetTime: 1795972986 }, { bucketId: "gemini-weekly", resetTime: "2026-12-03T00:00:00Z" }] },
         ],
       },
-    })!;
+    }, T0)!;
     expect(out.map((b) => [b.id, b.window, b.scope, b.remaining, b.resetsAt])).toEqual([
       ["gemini-5h", "5h", "Gemini", 0.5, "2026-11-29T17:23:06.000Z"],
       ["3p-weekly", "weekly", "Third-party", 0.75, "2026-11-29T17:23:06.000Z"],
-      // proto3 JSON omits a zero: a bucket with a reset and no figure is used up.
+      // proto3 JSON omits a zero: a bucket with a later reset and no figure is used up, here because other buckets prove `remainingFraction`.
       ["gemini-weekly", "weekly", "Gemini", 0, "2026-12-03T00:00:00.000Z"],
     ]);
-    expect(parseQuotaSummary({ groups: [{ buckets: [] }] })).toEqual([]);
+    expect(parseQuotaSummary({ groups: [{ buckets: [] }] }, T0)).toEqual([]);
     expect(parseQuotaSummary({ groups: [] })).toBeUndefined();
   });
 
@@ -1010,5 +1011,154 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     expect(env.request).toEqual({ contents: [], generationConfig: { temperature: 0.1 } });
     expect("enabledCreditTypes" in env).toBe(false);
     expect(env).toMatchObject({ project: PROJECT, model: "m" });
+  });
+});
+
+describe("gemini limits: a missing figure is never read as used up (re-review blocker)", () => {
+  const cred = { identity: "a", accessToken: "tok-a-SYNTHETIC_FIXTURE", projectId: PROJECT };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const FUTURE = "2026-12-03T00:00:00Z";
+  /** One bucket that states its figure, so the field name `remainingFraction` is proved for the answer. */
+  const proof = bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z");
+  const only = (extra: Record<string, unknown>) => parseQuotaSummary({ groups: [{ buckets: [proof, { bucketId: "3p-weekly", window: "weekly", resetTime: FUTURE, ...extra }] }] }, T0)!.find((b) => b.id === "3p-weekly")!;
+
+  test("the proved case: a later reset and no figure next to a bucket that states one is 0 left", () => {
+    expect(only({})).toMatchObject({ remaining: 0, resetsAt: "2026-12-03T00:00:00.000Z" });
+  });
+
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ["a figure under another name", { remainingAmount: 0.7 }],
+    ["a figure nested in an object", { quota: { remainingFraction: 0.9 } }],
+    ["an unlimited flag", { unlimited: true }],
+    ["a disabled flag as a string", { disabled: "true" }],
+    ["a disabled flag as a number", { disabled: 1 }],
+    ["an unknown flag", { exempt: true }],
+    ["a past reset", { resetTime: "2020-01-01T00:00:00Z" }],
+    ["an epoch 0 reset as {seconds}", { resetTime: { seconds: "0" } }],
+    ["an epoch 0 reset as a number", { resetTime: 0 }],
+  ];
+  for (const [name, extra] of cases) {
+    test(`${name} is an unknown share, never 0 left`, () => {
+      const b = only(extra);
+      // The bucket stays for display (its reset reads); it has no `remaining`.
+      expect(b).toBeDefined();
+      expect(b.remaining).toBeUndefined();
+    });
+  }
+
+  test("with no bucket that states a figure, a bucket with only a reset is unknown", () => {
+    const out = parseQuotaSummary({ groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", resetTime: FUTURE }, { bucketId: "3p-5h", window: "5h", resetTime: FUTURE }] }] }, T0)!;
+    expect(out.map((b) => [b.id, b.remaining])).toEqual([["gemini-5h", undefined], ["3p-5h", undefined]]);
+    expect(out[0]!.resetsAt).toBe("2026-12-03T00:00:00.000Z");
+  });
+
+  test("a used-fraction answer also proves the field name; a snake case one too", () => {
+    const out = parseQuotaSummary({ buckets: [{ bucketId: "gemini-5h", usedFraction: 0.1 }, { bucketId: "gemini-weekly", resetTime: FUTURE }] }, T0)!;
+    expect(out.map((b) => [b.id, b.remaining])).toEqual([["gemini-5h", 0.9], ["gemini-weekly", 0]]);
+    const snake = parseQuotaSummary({ buckets: [{ bucket_id: "gemini-5h", remaining_fraction: 0.4 }, { bucket_id: "gemini-weekly", reset_time: FUTURE }] }, T0)!;
+    expect(snake.map((b) => b.remaining)).toEqual([0.4, 0]);
+  });
+
+  test("an unknown bucket is a line of the note with the reset in ICT, and never a window", async () => {
+    const summary = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z"), { bucketId: "3p-weekly", window: "weekly", resetTime: FUTURE, remainingAmount: 0.7 }] }] };
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? json(summary) : json({ models: {} }))) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0);
+    expect(usage.windows).toEqual([{ label: "five-hour", utilization: 25, resetsAt: "2026-11-29T12:00:00.000Z", model: "Gemini" }]);
+    expect(usage.windows!.every((w) => typeof w.utilization === "number" && w.utilization < 100)).toBe(true);
+    expect(usage.note).toContain("Third-party seven-day: unknown, resets at 3 Dec 07:00 ICT (00:00 GMT)");
+    expect(usage.status).toBe("live");
+  });
+
+  test("an unknown bucket never blocks pickIdentity, never reads as full and keeps no hold", async () => {
+    // Every Gemini and third-party bucket is unknown (no figure anywhere): the old reader read all of them as 100% used.
+    const summary = { groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", resetTime: FUTURE, unlimited: true }, { bucketId: "3p-weekly", window: "weekly", resetTime: FUTURE, disabled: "true" }] }] };
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? json(summary) : json({ models: { x: { modelName: "gemini-4-neon", quotaInfo: { remainingFraction: 0.6, resetTime: "2026-11-29T10:00:00Z" } } } }))) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0);
+    expect(usage.status).toBe("live");
+    for (const model of ["gemini-4-neon", "claude-sonnet-5-5", "gemini-argon-1"]) expect(utilisationOf(usageForModel(usage, model)) ?? 0).toBeLessThan(100);
+    expect(usage.note).toContain("unknown");
+    const gemini: GatewayApp = { name: "g", owner: "o", namespace: "n", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" } as GatewayApp;
+    const deps = { usageFor: async () => usage, poolMembers: async () => ["a", "b"] };
+    for (const model of ["gemini-4-neon", "claude-sonnet-5-5", "gemini-argon-1"]) expect(await pickIdentity(gemini, deps, undefined, model)).toEqual({ identity: expect.any(String) });
+    expect(await pickIdentity({ ...gemini, target: { kind: "pin", identity: "a" } }, deps, undefined, "claude-sonnet-5-5")).toEqual({ identity: "a" });
+    // A member whose reading has no figure at all is allowed too: the reading is "unavailable" with no windows.
+    const none = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? json(summary) : json({ models: {} }))) as unknown as typeof fetch;
+    const bare = await fetchGeminiUsage(cred, none, () => T0);
+    expect(bare.status).toBe("unavailable");
+    expect(bare.windows).toEqual([]);
+    expect(await pickIdentity(gemini, { ...deps, usageFor: async () => bare }, undefined, "gemini-4-neon")).toEqual({ identity: expect.any(String) });
+  });
+
+  test("a bucket id found at two depths is one window", () => {
+    const out = parseQuotaSummary({ buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.5, resetTime: FUTURE }], quota: { buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.5, resetTime: FUTURE }, { bucketId: "gemini-weekly", remainingFraction: 0.2, resetTime: FUTURE }] } }, T0)!;
+    expect(out.map((b) => b.id)).toEqual(["gemini-5h", "gemini-weekly"]);
+    // A known figure wins over an unknown copy of the same id.
+    const mixed = parseQuotaSummary({ buckets: [{ bucketId: "gemini-weekly", resetTime: FUTURE, unlimited: true }], quota: { buckets: [{ bucketId: "gemini-weekly", remainingFraction: 0.2, resetTime: FUTURE }] } }, T0)!;
+    expect(mixed).toHaveLength(1);
+    expect(mixed[0]!.remaining).toBe(0.2);
+  });
+
+  test("the shape log never shows a map key that is not a plain identifier", () => {
+    const shape = jsonShape({ users: { "someone@example.test": { level: 3 }, "id-0123456789": { level: 4 } }, ok_key: 1, [`k${"x".repeat(60)}`]: 1 });
+    expect(shape.join(" ")).not.toContain("someone");
+    expect(shape.join(" ")).not.toContain("0123456789");
+    expect(shape).toContain("ok_key:number");
+    expect(shape).toContain("users.<key>.level:number");
+    expect(shape).toContain("<key>:number");
+  });
+
+  test("a window name is read from whole tokens only", () => {
+    const win = (id: string, window?: string) => parseQuotaSummary({ buckets: [{ bucketId: id, ...(window ? { window } : {}), remainingFraction: 0.5 }] }, T0)![0]!.window;
+    expect(win("gemini-1680")).toBe("");
+    expect(win("gemini-x", "168")).toBe("168");
+    expect(win("gemini-fivefold")).toBe("");
+    expect(win("gemini-x", "SEVEN7D")).toBe("SEVEN7D");
+    expect(win("gemini-x", "five")).toBe("5h");
+    expect(win("gemini-x", "FIVE_HOURS")).toBe("5h");
+    expect(win("gemini-x", "WINDOW_5H")).toBe("5h");
+    expect(win("gemini-x", "5 hours")).toBe("5h");
+    expect(win("gemini-x", "7d")).toBe("weekly");
+    expect(win("gemini-x", "168h")).toBe("weekly");
+    expect(win("3p-weekly")).toBe("weekly");
+    expect(win("gemini-5h")).toBe("5h");
+    expect(win("gemini-x", "WEEKLY")).toBe("weekly");
+  });
+
+  test("an epoch string uses the same seconds or milliseconds cut-off as a number", () => {
+    const at = (resetTime: unknown) => parseQuotaSummary({ buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5, resetTime }] }, T0)![0]!.resetsAt;
+    expect(at("99999999999")).toBe(new Date(99_999_999_999_000).toISOString());
+    expect(at(99_999_999_999)).toBe(new Date(99_999_999_999_000).toISOString());
+    expect(at("100000000000")).toBe(new Date(100_000_000_000).toISOString());
+    expect(at(100_000_000_000)).toBe(new Date(100_000_000_000).toISOString());
+    expect(at("1795972986")).toBe("2026-11-29T17:23:06.000Z");
+    expect(at("1795972986000")).toBe("2026-11-29T17:23:06.000Z");
+  });
+
+  test("a per-model window matches its own model id and no other that merely contains it", () => {
+    expect(scopedModelMatches("gemini-4-neon", "gemini-4-neon")).toBe(true);
+    expect(scopedModelMatches("gemini-4-neon", "models/Gemini-4-Neon")).toBe(true);
+    expect(scopedModelMatches("gemini-4", "gemini-4-neon")).toBe(false);
+    expect(scopedModelMatches("gemini-4-neon", "gemini-4-neon-lite")).toBe(false);
+    expect(scopedModelMatches("claude-sonnet-5-5", "claude-sonnet-5-5-thinking")).toBe(false);
+    // A display name still matches by containment (Claude's per-model windows).
+    expect(scopedModelMatches("Fable", "claude-fable-5-2")).toBe(true);
+  });
+
+  test("the model quota follows the same zero rule", () => {
+    const body = { models: { a: { modelName: "m-one", quotaInfo: { remainingFraction: 0.3, resetTime: "2026-11-29T10:00:00Z" } }, b: { modelName: "m-two", quotaInfo: { resetTime: FUTURE } }, c: { modelName: "m-three", quotaInfo: { resetTime: FUTURE, remainingAmount: 0.5 } }, d: { modelName: "m-four", quotaInfo: { resetTime: "2020-01-01T00:00:00Z" } }, e: { modelName: "m-five", quotaInfo: { remainingFraction: "x" } } } };
+    const out = parseModelQuota(body, T0)!;
+    expect(out.map((q) => [q.model, q.remaining])).toEqual([["m-one", 0.3], ["m-two", 0], ["m-three", undefined], ["m-four", undefined]]);
+    // No model states a figure: nothing proves the field name, so a reset alone is unknown.
+    expect(parseModelQuota({ models: { b: { modelName: "m-two", quotaInfo: { resetTime: FUTURE } } } }, T0)!.map((q) => q.remaining)).toEqual([undefined]);
+  });
+
+  test("an unknown model quota is counted in the note and never a window", async () => {
+    const fake = (async (input: string | URL | Request) =>
+      String(input).includes("retrieveUserQuotaSummary")
+        ? json({ error: { code: 404 } }, 404)
+        : json({ models: { a: { modelName: "m-one", quotaInfo: { remainingFraction: 0.3, resetTime: "2026-11-29T10:00:00Z" } }, c: { modelName: "m-three", quotaInfo: { resetTime: FUTURE, remainingAmount: 0.5 } } } })) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0);
+    expect(usage.windows!.map((w) => w.model)).toEqual(["m-one"]);
+    expect(usage.note).toContain("1 model quota share is unknown and not shown");
   });
 });

@@ -19,14 +19,25 @@ function normalisedModel(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-/** True when a scoped window's model (a display name such as "Fable") names the request model id (e.g. "claude-fable-5-2"). */
+/**
+ * True when a scoped window's model names the request model id (e.g. "claude-fable-5-2"). A display name such as "Fable" matches by
+ * containment. A model id such as "gemini-4-neon" matches only the same id.
+ */
 export function scopedModelMatches(windowModel: string, requestModel: string | undefined): boolean {
   if (requestModel === undefined) return false;
   // Gemini windows are scoped by model family (Gemini, Third-party, Argon), not by a name inside the model id.
   if (GEMINI_SCOPES.includes(windowModel)) return geminiScopeApplies(windowModel, requestModel);
+  // A window named by a model id (Gemini's per-model quota: `gemini-4-neon`, `claude-sonnet-5-5`) matches that id only: the same text,
+  // ignoring case and a `models/` prefix. A shorter id is never a prefix or a substring rule, so `gemini-4` does not limit `gemini-4-neon`.
+  if (MODEL_ID.test(windowModel)) return bareModelId(windowModel) === bareModelId(requestModel);
+  // A display name (`Fable`, `Opus 5`) matches any request model id that contains it, letters and digits only.
   const needle = normalisedModel(windowModel);
   return needle !== "" && normalisedModel(requestModel).includes(needle);
 }
+
+/** A model id as a quota window names it: lower case, hyphens, dots or colons, at least one hyphen, no spaces. A display name has none of these. */
+const MODEL_ID = /^(models\/)?[A-Za-z0-9][A-Za-z0-9._:]*(-[A-Za-z0-9._:]+)+$/;
+const bareModelId = (id: string): string => id.trim().toLowerCase().replace(/^models\//, "");
 
 /**
  * The reading as it applies to one request: per-model windows (a Fable weekly, say) are kept only when the request

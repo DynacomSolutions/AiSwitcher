@@ -7,6 +7,7 @@ import {
   jsonShape,
   parseModelQuota,
   parseQuotaSummary,
+  type GeminiModelQuota,
   type GeminiQuotaBucket,
 } from "./gemini-wire.ts";
 import { geminiUserAgent } from "./providers/gemini.ts";
@@ -34,9 +35,33 @@ interface Reading {
 
 const pct = (remaining: number): number => Math.round((1 - remaining) * 1000) / 10;
 
-function bucketWindow(b: GeminiQuotaBucket): NonNullable<PoolUsage["windows"]>[number] {
-  const label = b.window === "5h" ? "five-hour" : b.window === "weekly" ? "seven-day" : b.window || b.id;
-  return { label, utilization: pct(b.remaining), ...(b.resetsAt ? { resetsAt: b.resetsAt } : {}), ...(b.scope ? { model: b.scope } : {}) };
+const bucketLabel = (b: GeminiQuotaBucket): string => (b.window === "5h" ? "five-hour" : b.window === "weekly" ? "seven-day" : b.window || b.id);
+
+/** A bucket with a known share as a window. Only these feed utilisation, selection and holds. */
+function bucketWindow(b: GeminiQuotaBucket & { remaining: number }): NonNullable<PoolUsage["windows"]>[number] {
+  return { label: bucketLabel(b), utilization: pct(b.remaining), ...(b.resetsAt ? { resetsAt: b.resetsAt } : {}), ...(b.scope ? { model: b.scope } : {}) };
+}
+
+const ictParts = (ms: number, zone: string, name: "short" | undefined): string => {
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: zone, day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(name ? { timeZoneName: name } : {}) }).formatToParts(ms);
+  const get = (t: string): string => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("day")} ${get("month")} ${get("hour")}:${get("minute")}${name ? ` ${get("timeZoneName")}` : ""}`;
+};
+
+/** A reset instant as Bangkok time (ICT) with the UK time next to it, for example `29 Nov 14:30 ICT (07:30 GMT)`. */
+export function formatResetIct(iso: string): string {
+  const ms = Date.parse(iso);
+  const ict = ictParts(ms, "Asia/Bangkok", undefined);
+  return `${ict} ICT (${ictParts(ms, "Europe/London", "short").replace(/^\d+ \w+ /, "")})`;
+}
+
+/**
+ * A bucket with no trusted share as text for the reading's `note`: display only, with no number. It is never a window, so it can not
+ * feed a utilisation, a selection or a hold.
+ */
+function unknownBucketText(b: GeminiQuotaBucket): string {
+  const name = [b.scope, bucketLabel(b)].filter(Boolean).join(" ");
+  return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
 async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<{ ok: true; json: unknown } | { ok: false; error: string }> {
@@ -60,7 +85,7 @@ async function postJson(cred: ProviderCredential, method: string, body: string, 
 }
 
 /** The per-model windows (`quotaInfo` of each model): detail next to the summary buckets, and the only windows when the summary is not served. */
-function modelWindows(quota: Array<{ model: string; remaining: number; resetsAt?: string }>): NonNullable<PoolUsage["windows"]> {
+function modelWindows(quota: Array<GeminiModelQuota & { remaining: number }>): NonNullable<PoolUsage["windows"]> {
   return quota.map((q) => ({ label: "model quota", utilization: pct(q.remaining), model: q.model, ...(q.resetsAt ? { resetsAt: q.resetsAt } : {}) }));
 }
 
@@ -76,23 +101,30 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
   const summary = await postJson(cred, GEMINI_QUOTA_METHOD, JSON.stringify({ project: cred.projectId }), doFetch, signal);
   let buckets: NonNullable<PoolUsage["windows"]> = [];
+  const unknown: string[] = [];
   let why = "";
   if (summary.ok) {
-    const parsed = parseQuotaSummary(summary.json);
-    if (parsed && parsed.length > 0) buckets = parsed.map(bucketWindow);
+    const parsed = parseQuotaSummary(summary.json, now());
+    const known = (parsed ?? []).filter((b): b is GeminiQuotaBucket & { remaining: number } => b.remaining !== undefined);
+    for (const b of parsed ?? []) if (b.remaining === undefined) unknown.push(unknownBucketText(b));
+    if (known.length > 0) buckets = known.map(bucketWindow);
     else {
-      why = parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
+      why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted figure for any bucket` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
       log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
     }
   } else why = summary.error;
   const models = await postJson(cred, GEMINI_LIST_METHOD, availableModelsRequest(cred.projectId).body, doFetch, signal);
-  const quota = models.ok ? parseModelQuota(models.json) : undefined;
-  const detail = quota ? modelWindows(quota) : [];
+  const quota = models.ok ? parseModelQuota(models.json, now()) : undefined;
+  const detail = quota ? modelWindows(quota.filter((q): q is GeminiModelQuota & { remaining: number } => q.remaining !== undefined)) : [];
+  const unknownModels = quota ? quota.filter((q) => q.remaining === undefined).length : 0;
   if (buckets.length === 0 && detail.length === 0) return failed(models.ok ? `${why}; ${GEMINI_LIST_METHOD} carried no model quota` : `${why}; ${models.error}`);
   const windows = [...buckets, ...detail];
-  let note: string | undefined;
-  if (buckets.length === 0) note = `Google quota summary not read (${why}); showing per-model quota only`;
-  else if (!models.ok || !quota) note = `per-model quota not read (${models.ok ? `${GEMINI_LIST_METHOD} carried no model quota` : models.error})`;
+  const notes: string[] = [];
+  if (buckets.length === 0) notes.push(`Google quota summary not read (${why}); showing per-model quota only`);
+  else if (!models.ok || !quota) notes.push(`per-model quota not read (${models.ok ? `${GEMINI_LIST_METHOD} carried no model quota` : models.error})`);
+  if (unknown.length > 0) notes.push(`Share not given by Google, not used for any decision: ${unknown.join("; ")}`);
+  if (unknownModels > 0) notes.push(`${unknownModels} model quota ${unknownModels === 1 ? "share is" : "shares are"} unknown and not shown`);
+  const note = notes.length > 0 ? notes.join(". ") : undefined;
   // No `maxUtilization`: every window limits one family of models only, so the account has no single worst figure. The
   // reserve and the pick read the windows that apply to the request's model (select.ts `usageForModel`).
   const max = Math.max(...(buckets.length > 0 ? buckets : windows).map((w) => w.utilization));
@@ -108,7 +140,7 @@ export function withGeminiUsage(
   now: () => number = Date.now,
   log: (line: string) => void = (line) => console.log(line),
 ): FetchUsage {
-  // The shape of an unreadable summary is logged once per process: the poll repeats it every few minutes.
+  // The shape of an unreadable summary is logged once for each usage fetcher (one for each gateway instance, not once per process): the poll repeats it every few minutes.
   let shapeLogged = false;
   const logOnce = (line: string): void => {
     if (shapeLogged) return;
