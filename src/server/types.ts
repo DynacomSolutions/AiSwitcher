@@ -99,6 +99,8 @@ export interface GatewayAgentGroupDto {
   app: string;
   provider: string;
   sessions: number;
+  /** How many of `sessions` are agents with no session id (counted once per account). */
+  noSessionId: number;
   /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. */
   identities: Array<{ identity: string; sessions: number }>;
   /** The newest request of any session of this group, ISO 8601 UTC. */
@@ -107,13 +109,26 @@ export interface GatewayAgentGroupDto {
 
 /** One running agent session. */
 export interface GatewayAgentSessionDto {
-  sessionId: string;
+  /** The client session id, or null for an agent with no session id (then `noSessionId` is true). */
+  sessionId: string | null;
+  /** Set only for an agent with no session id: one entry per app and account. It is a floor, not an exact count. */
+  noSessionId?: true;
   app: string;
   provider: string;
   identity: string;
   startedAt: string;
   lastRequestAt: string;
   requests: number;
+}
+
+/** A group of requests (app, provider, account) in the request ledger that no listed session explains, when the admin cut its session list. It is not counted. */
+export interface GatewayAgentUnlistedDto {
+  app: string;
+  provider: string;
+  identity: string;
+  /** The requests of the group in the window. */
+  requests: number;
+  lastRequestAt: string;
 }
 
 /**
@@ -126,10 +141,17 @@ export interface GatewayAgentsDto {
   rule: string;
   windowMinutes: number;
   total: number | null;
+  /** How many of `total` are agents with no session id (one per app, provider and account). 0 on an error. */
+  noSessionId: number;
   groups: GatewayAgentGroupDto[];
   /** Every running agent session, newest request first. The same sessions as the groups. */
   sessions: GatewayAgentSessionDto[];
-  /** True when the admin cut its session list: `total` is still complete, `groups` cover the newest sessions only. */
+  /**
+   * Only when the admin cut its session list: groups of requests that no listed session names. They may be agents with no session id
+   * or sessions that the cut removed, so they are NOT in `total` or `noSessionId`. Empty otherwise.
+   */
+  unlisted: GatewayAgentUnlistedDto[];
+  /** True when the admin cut its session list: `total` comes from the admin totals, `groups` cover the newest sessions only. */
   truncated: boolean;
   error: string | null;
   asOf: string;

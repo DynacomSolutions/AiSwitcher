@@ -119,6 +119,8 @@ export interface GatewayAgentGroup {
   app: string;
   provider: string;
   sessions: number;
+  /** How many of `sessions` are agents with no session id (one per account). */
+  noSessionId: number;
   /** The account that served the latest request of each session, with the sessions it serves now. */
   identities: Array<{ identity: string; sessions: number }>;
   lastSeen: string;
@@ -127,11 +129,15 @@ export interface GatewayAgentGroup {
 /** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
 export interface GatewayAgents {
   source: "gateway-sessions";
-  /** The rule as text, for example "gateway sessions active in the last 10 min". */
+  /** The rule as text, for example "gateway sessions active in the last 10 min, plus one per app and account with requests but no session id". */
   rule: string;
   windowMinutes: number;
   total: number | null;
+  /** How many of `total` are agents with no session id (one per app, provider and account). */
+  noSessionId: number;
   groups: GatewayAgentGroup[];
+  /** Only when `truncated`: request groups that no listed session names. They are not in `total`. */
+  unlisted?: Array<{ app: string; provider: string; identity: string; requests: number; lastRequestAt: string }>;
   /** True when the gateway cut its session list: `total` is complete, `groups` cover the newest sessions. */
   truncated: boolean;
   error: string | null;

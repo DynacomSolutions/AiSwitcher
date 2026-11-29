@@ -437,7 +437,9 @@ export class PgGatewayStore implements GatewayStore {
         COALESCE(SUM(cache_write_tokens) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL), 0) AS null_cache_write_tokens,
         COUNT(*) FILTER (WHERE status = 'ok' AND est_cost_usd IS NULL AND input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0) AS null_requests,
         MIN(ts) FILTER (WHERE status = 'ok') AS first_ts,
-        MAX(ts) FILTER (WHERE status = 'ok') AS last_ts
+        MAX(ts) FILTER (WHERE status = 'ok') AS last_ts,
+        MIN(ts) AS first_any_ts,
+        MAX(ts) AS last_any_ts
       FROM gateway_usage
       WHERE ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
         AND session_key IS NOT NULL AND identity <> '-'
@@ -448,6 +450,8 @@ export class PgGatewayStore implements GatewayStore {
       GROUP BY session_key, provider, app, identity, model`;
     const by = new Map<string, SessionIdentityUsageRow>();
     const models = new Map<string, Set<string>>();
+    // Times of the requests of any status, per group: they date a group with failed requests only.
+    const anyTs = new Map<string, { first: string; last: string }>();
     for (const r of rows as Row[]) {
       const key = `${String(r.session_key)}\u0000${String(r.provider)}\u0000${String(r.app)}\u0000${String(r.identity)}`;
       let a = by.get(key);
@@ -457,6 +461,14 @@ export class PgGatewayStore implements GatewayStore {
         models.set(key, new Set());
       }
       a.failedRequests += Number(r.failed);
+      const anyFirst = iso(r.first_any_ts);
+      const anyLast = iso(r.last_any_ts);
+      const any = anyTs.get(key);
+      if (!any) anyTs.set(key, { first: anyFirst, last: anyLast });
+      else {
+        if (Date.parse(anyFirst) < Date.parse(any.first)) any.first = anyFirst;
+        if (Date.parse(anyLast) > Date.parse(any.last)) any.last = anyLast;
+      }
       const turns = Number(r.turns);
       if (turns === 0) continue;
       a.turns += turns;
@@ -488,11 +500,17 @@ export class PgGatewayStore implements GatewayStore {
       a.estCostUsd += priced.cost;
       a.unpricedRequests += priced.unpriced;
     }
-    // A group with no served request is not listed: it has no cost or tokens to show. Failures count only inside a listed group.
+    // A group with no served request is not listed: it has no cost or tokens to show. Failures count only inside a listed group,
+    // unless the caller asks for the groups with failures only (then they come with `turns` 0 and the times of their failed requests).
     const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0);
     const out: SessionIdentityUsageRow[] = [];
     for (const [key, a] of by) {
-      if (a.turns === 0) continue;
+      if (a.turns === 0) {
+        if (!filter.includeFailedOnly || a.failedRequests === 0) continue;
+        const any = anyTs.get(key)!;
+        a.firstTs = any.first;
+        a.lastTs = any.last;
+      }
       a.models = [...models.get(key)!].sort();
       out.push(a);
     }

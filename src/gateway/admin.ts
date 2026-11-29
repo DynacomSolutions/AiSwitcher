@@ -820,6 +820,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // `prefix` keeps the sessions whose id starts with that text (the answer echoes it, so a client can tell an older gateway that ignores it). Each id and the prefix are at most 128 characters with no control character (400 otherwise).
   // At most MAX_SESSION_ROWS sessions are listed, newest first. Then `truncated` is true and `totals` (per provider and all) still cover every session of the window. Each account entry and each session also carry the ESTIMATED cost
   // (never a bill), `unpricedRequests`, `failedRequests` (not ok, not counted in turns, tokens or cost), tool-call and tool-error counts, and `models`.
+  // `failedOnly` lists the (session, account) groups of the window with failed requests and no served request. They are no sessions and not in `totals`; each has the times of its failed requests.
   hono.get("/usage/sessions", async (c) => {
     const win = usageWindow((n) => c.req.query(n), deps.now());
     if (typeof win === "string") return err(400, win);
@@ -831,12 +832,15 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const app = c.req.query("app");
     const prefix = c.req.query("prefix");
     if (prefix !== undefined && !validSessionText(prefix)) return err(400, "prefix must be at most 128 characters with no control character");
-    const rows = await store.usageBySession(win.since, win.until, { ...(provider ? { provider } : {}), ...(app ? { app } : {}), ...(prefix ? { sessionPrefix: prefix } : {}), ...(sessionKeys && sessionKeys.length > 0 ? { sessionKeys } : {}) });
-    const all = foldSessionUsage(rows);
+    const rows = await store.usageBySession(win.since, win.until, { includeFailedOnly: true, ...(provider ? { provider } : {}), ...(app ? { app } : {}), ...(prefix ? { sessionPrefix: prefix } : {}), ...(sessionKeys && sessionKeys.length > 0 ? { sessionKeys } : {}) });
+    // A group with no served request is no session of the list and no part of `totals`. It comes apart as `failedOnly`, so a client can
+    // tell that its failed requests (they are in the request ledger) belong to a client session.
+    const all = foldSessionUsage(rows.filter((r) => r.turns > 0));
+    const failedOnly = rows.filter((r) => r.turns === 0).map((r) => ({ sessionKey: r.sessionKey, provider: r.provider, app: r.app, identity: r.identity, failedRequests: r.failedRequests, firstTs: r.firstTs, lastTs: r.lastTs }));
     // The cap keeps the newest sessions. The totals always cover every session of the window, so a client never adds up a cut list.
     const cap = deps.maxSessionRows ?? MAX_SESSION_ROWS;
     const truncated = all.length > cap;
-    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), sessions: truncated ? all.slice(0, cap) : all, truncated, totals: sessionUsageTotals(all), ...(prefix ? { prefix } : {}) });
+    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), sessions: truncated ? all.slice(0, cap) : all, truncated, totals: sessionUsageTotals(all), failedOnly, ...(prefix ? { prefix } : {}) });
   });
 
   // Per-day split of the same ledger (apps summed), bucketed in the IANA zone `tz` (default UTC), so the console can chart days.

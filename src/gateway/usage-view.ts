@@ -62,6 +62,8 @@ export interface LoadGatewayUsageDeps {
   fetch?: typeof fetch;
   secretsPath?: string;
   timeoutMs?: number;
+  /** Upper bound of the window (rows before it). Used by a caller that reads two ledgers, so both describe the same instants. */
+  until?: Date;
 }
 
 /**
@@ -191,7 +193,7 @@ export async function loadGatewayRecentUsage(since: Date, deps: LoadGatewayUsage
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
-    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/models?since=${encodeURIComponent(since.toISOString())}`, {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/models?since=${encodeURIComponent(since.toISOString())}${deps.until ? `&until=${encodeURIComponent(deps.until.toISOString())}` : ""}`, {
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
     });
@@ -209,7 +211,36 @@ export interface GatewaySessionsView {
   truncated?: boolean;
   /** The number of sessions the window holds, from the admin `totals` (every session, also those cut from the list). Set only for a read with no session filter. */
   totalSessions?: number;
+  /** Groups (session, account) of the window with failed requests and no served request. They are no sessions. */
+  failedOnly?: FailedOnlyGroup[];
   error?: string;
+}
+
+/** A (session, account) group whose requests all failed (the admin `GET /usage/sessions` `failedOnly` entry). The times are those of its failed requests. */
+export interface FailedOnlyGroup {
+  sessionKey: string;
+  provider: string;
+  app: string;
+  identity: string;
+  failedRequests: number;
+  firstTs: string;
+  lastTs: string;
+}
+
+/** Maps the `failedOnly` list of the admin `GET /usage/sessions` body, dropping malformed entries. An older admin has none. */
+export function mapFailedOnly(json: unknown): FailedOnlyGroup[] {
+  const list = (json as { failedOnly?: unknown } | null | undefined)?.failedOnly;
+  if (!Array.isArray(list)) return [];
+  const out: FailedOnlyGroup[] = [];
+  for (const raw of list) {
+    const r = raw as Record<string, unknown> | null;
+    if (!r || typeof r.sessionKey !== "string" || r.sessionKey === "" || typeof r.provider !== "string" || typeof r.identity !== "string" || r.identity === "") continue;
+    if (typeof r.lastTs !== "string" || !Number.isFinite(Date.parse(r.lastTs))) continue;
+    const failed = Number(r.failedRequests);
+    if (!Number.isFinite(failed) || failed <= 0) continue;
+    out.push({ sessionKey: r.sessionKey, provider: r.provider, app: typeof r.app === "string" ? r.app : "", identity: r.identity, failedRequests: failed, firstTs: typeof r.firstTs === "string" ? r.firstTs : r.lastTs, lastTs: r.lastTs });
+  }
+  return out;
 }
 
 /** Maps the admin `GET /usage/sessions` body to sessions, dropping malformed entries. */
@@ -282,17 +313,20 @@ export async function loadGatewaySessions(since: Date, sessionKeys: string[] = [
   const sessions: SessionUsage[] = [];
   let truncated: boolean | undefined;
   let totalSessions: number | undefined;
+  const failedOnly: FailedOnlyGroup[] = [];
+  const untilPart = deps.until ? `&until=${encodeURIComponent(deps.until.toISOString())}` : "";
   try {
     // At most 500 ids per call (the admin limit); a long list goes in several calls.
     for (let at = 0; at === 0 || at < sessionKeys.length; at += 500) {
       const part = sessionKeys.slice(at, at + 500).map((k) => `&session=${encodeURIComponent(k)}`).join("");
-      const res = await doFetch(`${base}/usage/sessions?since=${encodeURIComponent(since.toISOString())}${part}`, {
+      const res = await doFetch(`${base}/usage/sessions?since=${encodeURIComponent(since.toISOString())}${untilPart}${part}`, {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
       });
       if (!res.ok) return { configured: true, sessions: [], error: res.status === 404 ? "gateway admin has no session ledger yet (older version)" : `admin answered ${res.status}` };
       const body = await res.json();
       sessions.push(...mapGatewaySessions(body));
+      failedOnly.push(...mapFailedOnly(body));
       if (sessionKeys.length === 0) {
         const b = body as { truncated?: unknown; totals?: { all?: { sessions?: unknown } } } | null;
         truncated = b?.truncated === true;
@@ -300,7 +334,7 @@ export async function loadGatewaySessions(since: Date, sessionKeys: string[] = [
         if (Number.isFinite(total) && total >= 0) totalSessions = total;
       }
     }
-    return { configured: true, sessions, ...(truncated !== undefined ? { truncated } : {}), ...(totalSessions !== undefined ? { totalSessions } : {}) };
+    return { configured: true, sessions, ...(truncated !== undefined ? { truncated } : {}), ...(totalSessions !== undefined ? { totalSessions } : {}), ...(failedOnly.length > 0 ? { failedOnly } : {}) };
   } catch {
     return { configured: true, sessions: [], error: "admin unreachable" };
   }
