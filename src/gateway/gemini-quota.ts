@@ -14,6 +14,7 @@ import {
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
 import { geminiUserAgent } from "./providers/gemini.ts";
+import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
 import type { ProviderCredential } from "./providers/shared.ts";
 import type { GatewayProvider } from "./types.ts";
 import type { FetchUsage } from "./usage-source.ts";
@@ -122,15 +123,15 @@ export function describeRefusal(method: string, http: number, detail?: GoogleErr
  * The headers of an Antigravity CLI call, as the open-source clients send them (cortexkit antigravity-auth `fetchQuotaSummary`, OmniRoute
  * `getAntigravityContentHeaders`): the CLI `User-Agent`, the bearer token, JSON content and gzip. No `Accept` and no other header.
  */
-export function geminiQuotaHeaders(accessToken: string): Record<string, string> {
-  return { "user-agent": geminiUserAgent(), authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
+export function geminiQuotaHeaders(accessToken: string, userAgent: string = geminiUserAgent("summary")): Record<string, string> {
+  return { "user-agent": userAgent, authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
 }
 
-async function postJsonTo(base: string, cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
+async function postJsonTo(base: string, cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent?: string): Promise<PostResult> {
   try {
     const res = await doFetch(`${base}/v1internal:${method}`, {
       method: "POST",
-      headers: geminiQuotaHeaders(cred.accessToken),
+      headers: geminiQuotaHeaders(cred.accessToken, userAgent),
       body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) : AbortSignal.timeout(READ_TIMEOUT_MS),
       redirect: "manual",
@@ -157,12 +158,24 @@ async function postJsonTo(base: string, cred: ProviderCredential, method: string
  */
 const retryOnOtherHost = (r: PostResult): boolean => !r.ok && (r.http === undefined || r.http === 404 || r.http >= 500);
 
-async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
-  const prod = await postJsonTo(GEMINI_PROD_BASE, cred, method, body, doFetch, signal);
+async function postJsonOnce(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent?: string): Promise<PostResult> {
+  const prod = await postJsonTo(GEMINI_PROD_BASE, cred, method, body, doFetch, signal, userAgent);
   if (!retryOnOtherHost(prod) || signal?.aborted) return prod;
-  const daily = await postJsonTo(GEMINI_DAILY_BASE, cred, method, body, doFetch, signal);
+  const daily = await postJsonTo(GEMINI_DAILY_BASE, cred, method, body, doFetch, signal, userAgent);
   // When both hosts fail the first reason stays: it names the production host's answer, the one that sends the reset times.
   return daily.ok ? daily : prod;
+}
+
+/**
+ * One call with the summary User-Agent (`antigravity/1.0`). When the string sent is the Antigravity CLI one (a caller passes it) and
+ * Google answers 403 VALIDATION_REQUIRED, Google refuses the client string, not the account: the call goes once more with
+ * `antigravity/1.0`. A VALIDATION_REQUIRED answer for `antigravity/1.0` itself, or with the env override set, is final.
+ */
+export async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent: string = geminiUserAgent("summary")): Promise<PostResult> {
+  const first = await postJsonOnce(cred, method, body, doFetch, signal, userAgent);
+  if (first.ok || first.http !== 403 || !first.detail?.validationRequired || userAgent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() || signal?.aborted) return first;
+  const second = await postJsonOnce(cred, method, body, doFetch, signal, ANTIGRAVITY_USER_AGENT);
+  return second.ok || second.http !== 403 || !second.detail?.validationRequired ? second : first;
 }
 
 type Window = NonNullable<PoolUsage["windows"]>[number];

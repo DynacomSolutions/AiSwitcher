@@ -1534,15 +1534,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         return sendOnce(fallback!);
       },
     );
-    // A 403 for the Antigravity CLI string on a generation call: Google may refuse that client identity for generation while it accepts
-    // `antigravity/1.0`. The same body goes once more to the same host with the older string. No byte has reached the client yet.
+    // A 403 for the Antigravity CLI string on a generation call: Google refuses that client string by name (also with VALIDATION_REQUIRED),
+    // while it accepts `antigravity/1.0`. The same body goes once more to the same host with `antigravity/1.0`. No byte has reached the
+    // client yet. A refusal for `antigravity/1.0` itself is about the account and is never retried.
     const withUaRetry = uaRetry
       ? attemptSend.then(async (res) => {
           const sent = headers.get("user-agent");
           if (res.status !== 403 || sent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim()) return res;
-          // A suspension or a "verify the account" refusal says nothing about the string: it goes to the client unchanged, never retried.
+          // A suspension says nothing about the string: it goes to the client unchanged, never retried.
           const seen = await peek(res, 64 * 1024, signal);
-          if (isGeminiSuspension(403, seen.bytes) || geminiValidationRequired(seen.bytes)) return seen.res;
+          if (isGeminiSuspension(403, seen.bytes)) return seen.res;
           await discard(seen.res);
           log(JSON.stringify({ event: "gemini-ua-retry", path: rest, status: 403 }));
           const retryHeaders = new Headers(headers);

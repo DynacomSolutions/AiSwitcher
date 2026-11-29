@@ -153,6 +153,8 @@ export async function fetchMemberList(deps: Pick<GatewayDeps, "fetch">, adapter:
   const special = adapter.listRequest?.(cred, url);
   const headers = upstreamHeaders(adapter, cred, incoming);
   if (!special) return deps.fetch(url, { method: "GET", headers, signal, redirect: "manual" });
+  // The list call may carry its own headers (Gemini: the User-Agent of the model list).
+  for (const [k, v] of new Headers(special.init.headers)) headers.set(k, v);
   const res = await deps.fetch(special.url, { ...special.init, headers, signal, redirect: "manual" });
   if (!res.ok || !adapter.mapList) return res;
   const text = await res.text();

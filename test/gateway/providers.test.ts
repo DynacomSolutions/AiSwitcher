@@ -38,7 +38,7 @@ describe("provider adapters", () => {
       zai: { authorization: "Bearer SYNTHETIC_FIXTURE-zai-key-0001" },
       ali: { "x-api-key": "SYNTHETIC_FIXTURE-ali-key-0001" },
       opencode: { authorization: "Bearer SYNTHETIC_FIXTURE-opencode-key-0001" },
-      gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001", "content-type": "application/json", "user-agent": geminiUserAgent() },
+      gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001", "content-type": "application/json", "user-agent": geminiUserAgent("generation") },
     };
     for (const provider of Object.keys(expected) as GatewayProvider[]) {
       const cred = await cache.get(provider, "id1");

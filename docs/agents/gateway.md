@@ -575,16 +575,18 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     AIS were already the real ones; only the `User-Agent` differed. The older real string `antigravity/cli/1.5.8 (...; cl=1020628950; ...)`
     gave 41 models but 403 on the summary and generation; `antigravity/1.0` gave 200 but only 18 models. The catalogue and the 403
     depend on the client version in the string. Login calls (`loadCodeAssist`, user info in `gemini-oauth.ts`) keep `antigravity/1.0`.
-  - *Fallback calibration (`src/gateway/gemini-ua.ts`).* The real identity is the default from the first call. Once per gateway process
-    (a background run from `serve.ts` with the first pool member that has a project) the gateway checks that Google accepts it: one
-    `fetchAvailableModels` call (daily host) and one `retrieveUserQuotaSummary` call (production host). Both 200: it stays, 2 calls.
-    Any failure that is not a 403 (no answer, timeout, 429, 5xx) also keeps it and tries nothing else, so a short fault at start never locks the
-    process onto an older catalogue. Only a 403 on one of its calls makes the gateway try `ANTIGRAVITY_UA_CANDIDATES` in order (`antigravity/1.5.20 linux/amd64`, then `antigravity/1.0`), at most 6 calls in
-    sequence with no retry, and the usable candidate with the most models wins (a tie goes to the earlier one). If none is usable or
-    the run fails, the real identity stays. One log line `gemini-ua-calibrated` (chosen string, model count, the status of each call; no
-    token or project). `AIS_GATEWAY_GEMINI_USER_AGENT` always wins and switches the calibration off. No string outside the candidate
-    list is ever sent (`test/gateway/gemini-ua.test.ts`, `gemini.test.ts`). The choice is one string for all calls, not one for each endpoint.
-    *Generation retry (`send()` in `src/gateway/app.ts`).* A generation call that answers 403 for the real client string is sent once more, with the same body to the same host and `antigravity/1.0`, before any byte goes to the client. The retry runs only when `AIS_GATEWAY_GEMINI_USER_AGENT` is unset, and never for a suspension (`TOS_VIOLATION`) or a `VALIDATION_REQUIRED` answer. It logs `gemini-ua-retry` (path and status only). A 2xx retry pins `antigravity/1.0` for the process (`pinGeminiUserAgent`); a second 403 is returned and pins nothing.
+  - *One User-Agent for each kind of call (`src/gateway/gemini-ua.ts`; 30 Nov 2026, replaces the start-up calibration).* Google gates the
+    catalogue by client version and refuses by client string, and it does not do both for the same string. So: the model list
+    (`fetchAvailableModels`) sends the CLI 1.5.20 string (full catalogue). The quota summary (`retrieveUserQuotaSummary`) sends
+    `antigravity/1.0` (200 with the 5-hour and weekly buckets; with the CLI string it answered 403 VALIDATION_REQUIRED). Generation sends
+    the string that last succeeded, and starts with `antigravity/1.0`. `AIS_GATEWAY_GEMINI_USER_AGENT` wins for every kind and switches
+    all retries off. The gateway logs one line `gemini-ua-policy` at start (the three strings). The start-up probe is removed: the
+    kind of call decides, so no probe is needed.
+    *Retry of a client-string refusal.* When the string sent was the CLI string, a 403 on generation (`send()` in `src/gateway/app.ts`),
+    including 403 VALIDATION_REQUIRED, is sent once more with the same body to the same host and `antigravity/1.0`, before any byte
+    goes to the client. The summary call (`postJson` in `gemini-quota.ts`) does the same for 403 VALIDATION_REQUIRED. A suspension
+    (`TOS_VIOLATION`) is never retried. A VALIDATION_REQUIRED answer for `antigravity/1.0` is about the account and is never retried.
+    A 2xx generation retry pins `antigravity/1.0`. The generation retry logs `gemini-ua-retry` (path and status only).
   - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
     (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
     written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the

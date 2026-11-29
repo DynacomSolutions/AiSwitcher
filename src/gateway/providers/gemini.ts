@@ -32,7 +32,7 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } fr
  * - the access token lives about an hour. `refreshable` is true: the gateway's credential cache refreshes through `ensureFreshGeminiGrant`
  *   (the one refresh path, under its lock) before a send when the token is near expiry, and once after a 401.
  */
-/** The `User-Agent` of an Antigravity call: calibrated once per process (`gemini-ua.ts`); `AIS_GATEWAY_GEMINI_USER_AGENT` replaces it. */
+/** The `User-Agent` of an Antigravity call, chosen for each kind of call (`gemini-ua.ts`); `AIS_GATEWAY_GEMINI_USER_AGENT` replaces it. */
 export { geminiUserAgent };
 
 const SSE_TYPE = /text\/event-stream/i;
@@ -87,7 +87,7 @@ export const geminiAdapter: ProviderAdapter = {
   // An allowlist: the call carries exactly these headers and `accept-encoding: identity` (set by `upstreamHeaders`). Nothing of the
   // client's request is forwarded (no x-goog-fieldmask, origin, x-stainless-*, anthropic-*, cookie or any other header).
   ownHeadersOnly: true,
-  authHeaders: (cred) => ({ authorization: bearer(cred.accessToken), "content-type": "application/json", "user-agent": geminiUserAgent() }),
+  authHeaders: (cred) => ({ authorization: bearer(cred.accessToken), "content-type": "application/json", "user-agent": geminiUserAgent("generation") }),
   stripRequestHeaders: [...BASE_STRIP_HEADERS],
   refreshable: true,
   usageStyle: () => "gemini",
@@ -131,7 +131,7 @@ export const geminiAdapter: ProviderAdapter = {
   listRequest: (cred, url) => {
     if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
     // Built here, never from the caller's URL: a client query string (a key, a page size) cannot reach the upstream.
-    return { url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, init: { method: "POST", body: availableModelsRequest(cred.projectId).body } };
+    return { url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, init: { method: "POST", body: availableModelsRequest(cred.projectId).body, headers: { "user-agent": geminiUserAgent("list") } } };
   },
   mapList: (body) => mapAvailableModels(body),
 };

@@ -34,7 +34,7 @@ export const GEMINI_HTTP_TIMEOUT_MS = 15_000;
  * The one User-Agent of every call to the Antigravity backend (generation, model list, quota summary, loadCodeAssist). Proved live on
  * 29 Nov 2026 with one token, one project and one host: `antigravity/1.0` and `antigravity` answered 200; `GeminiCLI/0.67.0`,
  * `google-api-nodejs-client/9.15.1`, `node`, `bun` and `Antigravity/2.0.0 linux/amd64` answered 403 VALIDATION_REQUIRED. Google refuses
- * by client identity, so no other string may go out. The gateway may calibrate to a candidate below at start. AIS_GATEWAY_GEMINI_USER_AGENT can replace it (gateway calls).
+ * by client identity, so no other string may go out. The gateway picks the string for each kind of call (`src/gateway/gemini-ua.ts`). AIS_GATEWAY_GEMINI_USER_AGENT can replace it (gateway calls).
  */
 export const ANTIGRAVITY_USER_AGENT = "antigravity/1.0";
 /**
@@ -43,16 +43,9 @@ export const ANTIGRAVITY_USER_AGENT = "antigravity/1.0";
  * capture endpoint with synthetic credentials; see `docs/agents/gateway.md`, "The real client identity"): this `User-Agent`, `Bearer`
  * token, `Content-Type: application/json`, `Accept-Encoding: gzip`, and the bodies `{"project"}` (list, summary) and
  * `{"metadata":{"ideType":"ANTIGRAVITY"}}` (loadCodeAssist). `cl` is the build changelist of the release, `auth_method=consumer` is the
- * account kind. It is the one identity of the gateway's Antigravity calls (generation, model list, quota summary).
+ * account kind. The gateway sends it for the model list only; the quota summary and generation use `antigravity/1.0` (`src/gateway/gemini-ua.ts`).
  */
 export const ANTIGRAVITY_CLIENT_USER_AGENT = "antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)";
-/**
- * The FALLBACK identities, in the order the start-up calibration (`src/gateway/gemini-ua.ts`) tries them. The real client identity comes
- * first and wins at once when the list call and the summary call both answer 200. The other two are used only when Google refuses the
- * real one (30 Nov 2026: an older real string answered 403 VALIDATION_REQUIRED on the summary and generation, while `antigravity/1.0`
- * answered 200 with an older model catalogue). No other string is ever sent.
- */
-export const ANTIGRAVITY_UA_CANDIDATES: readonly string[] = [ANTIGRAVITY_CLIENT_USER_AGENT, "antigravity/1.5.20 linux/amd64", ANTIGRAVITY_USER_AGENT];
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
