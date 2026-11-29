@@ -13,7 +13,6 @@ import { fetchClaudeLimits } from "../limits/claude-limits.ts";
 import { fetchCodexLimits } from "../limits/codex-limits.ts";
 import { fetchKimiLimits } from "../limits/kimi-limits.ts";
 import type { OverageInfo } from "../limits/types.ts";
-import { fetchAliUsage } from "./ali-usage.ts";
 import { fetchAwsBedrockUsage, AwsNoProfileMappedError, type RealCostInfo } from "./aws-bedrock-usage.ts";
 import { OPENCODE_DEFAULT_PROFILE_IDENTITY, defaultOpencodeProfileDbPath, fetchOpencodeIdentityUsage, identityCredentialIndex, pickProviderAccount, readOpencodeProfileUsage, resolveOpencodeProfileIdentities, withoutEmptyProviders } from "./opencode-usage.ts";
 import { fetchPiUsage } from "./pi-usage.ts";
@@ -173,15 +172,6 @@ async function runZaiUsage(target: UsageTarget, suppression: UsageRowSuppression
   }
   const { dateSpan, ...report } = result;
   return [providerResult(target, "zai", { report, ...(dateSpan ? { dateSpan } : {}) })];
-}
-
-async function runAliUsage(target: UsageTarget, suppression: UsageRowSuppression): Promise<UsageResult[]> {
-  const result = await fetchAliUsage(target.identity).catch(() => undefined);
-  if (!result) {
-    return suppression.explicitTool ? [providerResult(target, "alibaba", { error: "no local Crush session data yet for this identity" })] : [];
-  }
-  const { dateSpan, ...report } = result;
-  return [providerResult(target, "alibaba", { report, ...(dateSpan ? { dateSpan } : {}) })];
 }
 
 async function runPiUsage(target: UsageTarget, suppression: UsageRowSuppression): Promise<UsageResult[]> {
@@ -368,7 +358,6 @@ async function runOne(target: UsageTarget, suppression: UsageRowSuppression, dep
     return runAwsBedrockUsage(target, suppression, deps.fetchAwsBedrockUsage);
   }
   if (target.toolName === "zai") return runZaiUsage(target, suppression);
-  if (target.toolName === "ali") return runAliUsage(target, suppression);
   if (target.toolName === "pi") return runPiUsage(target, suppression);
   if (target.toolName === "opencode") return runOpencodeUsage(target, suppression);
 
@@ -503,7 +492,7 @@ export function aggregateUsageResults(results: UsageResult[]): UsageResult[] {
 // so a fixed deadline here can discard valid results. Tokscale subprocesses
 // have their own timeout in tokscale.ts.
 
-/** Ceiling on targets fetched at once. Every non-zai/ali/pi target spawns a
+/** Ceiling on targets fetched at once. Every non-zai/pi target spawns a
  * tokscale child scanning that identity's whole history. A bounded pool
  * reduces disk contention, matches limits's own fan-out cap, and lets the
  * live render fill in as results arrive. */

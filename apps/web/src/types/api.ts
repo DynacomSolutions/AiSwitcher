@@ -1,7 +1,7 @@
 /** Shared API types for the AIS console server. Mirrors docs/API.md plus the
  * underlying CLI result shapes (limits/usage/resume) it forwards verbatim. */
 
-export type ToolName = "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "pi" | "opencode";
+export type ToolName = "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode";
 
 export interface Identity {
   name: string;
@@ -831,9 +831,9 @@ export interface AuthEntry {
   fixable: string[];
   /** ISO timestamp when the stored credential expires, when known. */
   expiresAt?: string;
-  /** ali only: last successful daemon-side console-cookie refresh. */
+  /** Last successful daemon-side refresh. */
   lastRefreshAt?: string;
-  /** ali only: last daemon-side refresh error, if any. */
+  /** Last daemon-side refresh error, if any. */
   refreshError?: string;
   account?: AccountInfo;
 }

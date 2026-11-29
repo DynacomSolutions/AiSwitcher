@@ -1,6 +1,6 @@
 import { IDENTITY_SESSION_MARKER, IDENTITY_SESSION_TOOL_MARKER } from "./exec.ts";
 import { adapterFor } from "../identities/pool/registry.ts";
-export type IdentitySessionTool = "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "pi" | "opencode";
+export type IdentitySessionTool = "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode";
 
 const TOOL_ENV_VARS: Record<IdentitySessionTool, string> = {
   claude: "CLAUDE_CONFIG_DIR",
@@ -8,7 +8,6 @@ const TOOL_ENV_VARS: Record<IdentitySessionTool, string> = {
   grok: "GROK_HOME",
   kimi: "KIMI_CODE_HOME",
   zai: "CRUSH_GLOBAL_CONFIG",
-  ali: "ALI_CONFIG_DIR",
   pi: "PI_CODING_AGENT_DIR",
   opencode: "OPENCODE_CONFIG_DIR",
 };
@@ -47,7 +46,7 @@ export function activeParentSession(
 }
 
 export function resolveNestedIdentity(
-  toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "pi" | "opencode",
+  toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode",
   parentIdentity: string | undefined,
   requestedIdentity: string | undefined,
 ): string | undefined {
@@ -170,17 +169,16 @@ export function stripOwnFlags(
  * TTY check, since TTY-ness alone can't distinguish `claude -p "..."` (still
  * a TTY, but semantically non-interactive) from a real interactive session.
  */
-export function detectNonInteractiveHint(toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "pi" | "opencode", cleanedArgv: string[]): boolean {
+export function detectNonInteractiveHint(toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode", cleanedArgv: string[]): boolean {
   if (toolName === "claude") {
     return cleanedArgv.some((a) => a === "-p" || a === "--print");
   }
-  if (toolName === "zai" || toolName === "ali") {
-    // zai's and ali's real binary is `crush` (github.com/charmbracelet/crush),
+  if (toolName === "zai") {
+    // zai's real binary is `crush` (github.com/charmbracelet/crush),
     // whose own non-interactive entrypoint is the `run` subcommand (confirmed
     // via `crush --help`: "run [prompt...] [--flags]  Run a single
     // non-interactive prompt", the direct analog of claude's -p/codex's
-    // exec/grok's agent/kimi's -p). Same real binary, same detection for both
-    // proxy names.
+    // exec/grok's agent/kimi's -p). 
     const firstPositional = cleanedArgv.find((a) => !a.startsWith("-"));
     return firstPositional === "run";
   }
@@ -218,7 +216,7 @@ export function detectNonInteractiveHint(toolName: "claude" | "codex" | "grok" |
   return firstPositional === "exec";
 }
 
-export function parseCliArgs(toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "pi" | "opencode", argv: string[]): ParsedCliArgs {
+export function parseCliArgs(toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode", argv: string[]): ParsedCliArgs {
   const { identityFlag, poolFlag, pickerMode, desktopFlag, cleanedArgv } = stripOwnFlags(argv, {
     pools: adapterFor(toolName) !== undefined,
   });

@@ -22,7 +22,7 @@ export const HELP: Record<string, HelpNode> = {
   identities: {
     usage: "ais identities [subcommand] [flags]",
     desc: "Manage identities",
-    flags: [[TOOL, "claude|codex|grok|kimi|zai|ali|pi|opencode; optional when the name is unique"]],
+    flags: [[TOOL, "claude|codex|grok|kimi|zai|pi|opencode; optional when the name is unique"]],
     examples: ["ais identities list --tool=claude", "ais identities create --tool=codex --name=work"],
     subs: {
       list: sub(`ais identities [list] [${TOOL}]`, "List identities (default)"),
@@ -69,14 +69,12 @@ export const HELP: Record<string, HelpNode> = {
     examples: ["ais limits --compact", "ais limits work --tool=claude --watch"],
   },
   auth: {
-    usage: "ais auth <login|enable|refresh|import> [identity] [flags]",
-    desc: "Credentials: login, renewal, import",
+    usage: "ais auth <refresh|import|sync> [identity] [flags]",
+    desc: "Credentials: renewal, import",
     examples: ["ais auth refresh work --tool=claude"],
     subs: {
-      login: sub("ais auth login <identity> --tool=ali", "Interactive SSH auth browser"),
-      enable: sub("ais auth enable <identity> --tool=ali", "Renew the ali cookie every 10 minutes"),
-      refresh: sub("ais auth refresh <identity> --tool=ali|codex|claude|grok|kimi|opencode", "Renew credentials without re-login"),
-      import: sub("ais auth import <pi-id> --tool=pi --claude=<id> [--codex= --grok= --kimi= --zai= --ali= --opencode-go]", "Merge provider credentials into a Pi identity"),
+      refresh: sub("ais auth refresh <identity> --tool=codex|claude|grok|kimi|opencode", "Renew credentials without re-login"),
+      import: sub("ais auth import <pi-id> --tool=pi --claude=<id> [--codex= --grok= --kimi= --zai= --opencode-go]", "Merge provider credentials into a Pi identity"),
     },
   },
   gateway: {

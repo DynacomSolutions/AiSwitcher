@@ -23,8 +23,8 @@ export function credentialPathsForTool(toolName: ToolConfig["toolName"], configD
       // data/opencode/.
       return [join(configDir, "data", "opencode", "auth.json"), join(configDir, "opencode", "auth.json")];
     default:
-      // zai (crush.json provider key) and ali (console-cookie.txt) are
-      // handled by their own probes; nothing else to watch.
+      // zai (crush.json provider key) is handled by its own probe; nothing
+      // else to watch.
       return [];
   }
 }

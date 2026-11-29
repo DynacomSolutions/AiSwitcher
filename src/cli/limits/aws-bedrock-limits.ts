@@ -212,8 +212,8 @@ export function isSsoAuthError(error: unknown): boolean {
 
 /** Transport-level failure signatures (DNS, reset, Bun's endpoint-resolution
  * error) — the same machine's connectivity blips under report load that
- * ali-limits.ts's fetchWithRetry and codex-limits.ts's transient pattern
- * both ride out. SSO/auth failures never match, so they stay un-retried and
+ * codex-limits.ts's transient pattern
+ * rides out. SSO/auth failures never match, so they stay un-retried and
  * honestly classified. Exported for tests. */
 const TRANSIENT_AWS_ERROR_PATTERN =
   /typo in the url|socket hang up|econn(reset|refused)|enotfound|etimedout|eai_again|connection (reset|closed|error)|premature close|aborted|timeout/i;

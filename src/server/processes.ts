@@ -16,10 +16,10 @@ export function isSessionSidecar(rawCommand: string): boolean {
   return rawCommand.split("\0")[1] === SIDECAR_ARGV1;
 }
 
-/** Binary names that count as "an AI agent is running". Shim names (zai/ali)
+/** Binary names that count as "an AI agent is running". Shim names (zai)
  * and real binaries (crush) both appear; the marker env var is what actually
  * attributes a process to an identity. */
-const AGENT_BINARIES = new Set(["claude", "codex", "grok", "kimi", "zai", "ali", "pi", "crush", "opencode"]);
+const AGENT_BINARIES = new Set(["claude", "codex", "grok", "kimi", "zai", "pi", "crush", "opencode"]);
 
 /** Every per-identity config-dir env var any tool wrapper sets (envVarName
  * plus each extraEnvVarNames entry). The spend guard reads these from a

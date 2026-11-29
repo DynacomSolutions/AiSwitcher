@@ -621,13 +621,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   app.post("/api/auth/zai-key", async (c) => {
     const body = await c.req.json();
-    const tool = requireOneOf(body.tool, ["zai", "ali"] as const, "tool");
+    const tool = requireOneOf(body.tool, ["zai"] as const, "tool");
     return c.json(await authApi.writeProviderKey(tool, requireString(body.identity, "identity"), String(body.apiKey ?? "")));
-  });
-
-  app.post("/api/auth/ali-cookie", async (c) => {
-    const body = await c.req.json();
-    return c.json(await authApi.writeAliConsoleCookie(requireString(body.identity, "identity"), String(body.cookie ?? "")));
   });
 
   app.post("/api/auth/kimi-refresh", async (c) => {

@@ -185,11 +185,9 @@ describe("admin api", () => {
   });
 
   test("provider and style combinations follow what the adapter supports", async () => {
-    expect((await put("x1", { provider: "ali", style: "openai" })).status).toBe(400);
     expect((await put("x2", { provider: "opencode", style: "anthropic" })).status).toBe(400);
     expect((await put("x3", { provider: "claude", style: "openai" })).status).toBe(400);
     expect((await put("x4", { provider: "codex", style: "anthropic" })).status).toBe(400);
-    expect((await put("x5", { provider: "ali", style: "anthropic" })).status).toBe(201);
     expect((await put("x6", { provider: "opencode", style: "openai" })).status).toBe(201);
     expect((await put("x7", { provider: "kimi", style: "openai" })).status).toBe(201);
     expect((await put("x8", { provider: "zai", style: "anthropic" })).status).toBe(201);

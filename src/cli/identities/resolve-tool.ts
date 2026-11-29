@@ -1,5 +1,4 @@
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -19,7 +18,6 @@ export const TOOL_CONFIGS = {
   grok: GROK_CONFIG,
   kimi: KIMI_CONFIG,
   zai: ZAI_CONFIG,
-  ali: ALI_CONFIG,
   pi: PI_CONFIG,
   opencode: OPENCODE_CONFIG,
 } as const;
@@ -67,7 +65,7 @@ export async function loadAll(configs: ToolConfig[] = Object.values(TOOL_CONFIGS
  * claude and codex) or in none. Mirrors resolve.ts's own stance on ambiguity:
  * never silently guess, but don't force disambiguation when there's nothing
  * to disambiguate. Written generically over N registries (currently seven:
- * claude/codex/grok/kimi/zai/ali/pi) rather than a hardcoded pair.
+ * claude/codex/grok/kimi/zai/pi) rather than a hardcoded pair.
  *
  * `configs` defaults to the real TOOL_CONFIGS values and is only ever
  * overridden by tests (see test/cli/resolve-tool.test.ts) — real callers

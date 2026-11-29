@@ -2,7 +2,6 @@ import { loadIdentitiesFile } from "./identities/store.ts";
 import { resolveChromeMcpTarget, type ChromeMcpTargetResolution } from "./identities/chrome-profile.ts";
 import { chromeMcpConfigFor, ensureChromeMcpRunning, openUrlInChromeMcp } from "./identities/chrome-mcp.ts";
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -14,14 +13,7 @@ import {
 import { resolveRealBinary } from "./shared/resolve-binary.ts";
 import { execReal, IDENTITY_SESSION_MARKER } from "./shared/exec.ts";
 
-// ALI_CONFIG must come BEFORE ZAI_CONFIG: an ali session sets BOTH
-// ALI_CONFIG_DIR (its own envVarName) and CRUSH_GLOBAL_CONFIG (mirrored via
-// its extraEnvVarNames, see tool-configs.ts's ALI_CONFIG), while a zai
-// session sets only CRUSH_GLOBAL_CONFIG. Checking ALI_CONFIG_DIR first is
-// what disambiguates the two: putting ZAI_CONFIG first would make
-// `.find()` below match every ali session as a zai one, since
-// CRUSH_GLOBAL_CONFIG is present in both.
-const TOOL_CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG, OPENCODE_CONFIG, ALI_CONFIG, ZAI_CONFIG];
+const TOOL_CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG, OPENCODE_CONFIG, ZAI_CONFIG];
 
 /**
  * Only ever intercept the single plain shape a link-opening OAuth/callback
@@ -42,11 +34,7 @@ function urlToOpenInBrowser(argv: string[]): string | undefined {
  * CRUSH_GLOBAL_CONFIG happen to be set" (which this project also treats as a
  * legitimate, permanent, user-exported override — see resolve.ts — so keying
  * off those alone would redirect unrelated `open` calls in any shell where an
- * identity is pinned that way). zai and ali share the same real binary
- * (`crush`) but have distinct envVarNames (CRUSH_GLOBAL_CONFIG vs.
- * ALI_CONFIG_DIR, see tool-configs.ts's ALI_CONFIG for why), so this
- * `.find()` still has no collision to worry about as long as ALI_CONFIG is
- * ordered before ZAI_CONFIG in TOOL_CONFIGS above.
+ * identity is pinned that way).
  */
 async function resolveActiveChromeMcpTarget(cwd: string): Promise<ChromeMcpTargetResolution | null> {
   if (!process.env[IDENTITY_SESSION_MARKER]) return null;

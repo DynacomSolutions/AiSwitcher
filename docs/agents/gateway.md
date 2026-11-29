@@ -5,7 +5,7 @@ _Read before wiring a cluster app to a provider, or before touching `src/cli/gat
 ## When to use it
 
 Use the gateway when a cluster app needs to call a provider that AIS already holds a
-subscription login for (Claude, Codex, Kimi, Grok, Z.AI, Alibaba, OpenCode Go, Google One AI Ultra). The
+subscription login for (Claude, Codex, Kimi, Grok, Z.AI, OpenCode Go, Google One AI Ultra). The
 app keeps the provider's real SDK and changes only its base URL and API key. AIS
 swaps in the live login and refreshes it, so one refresh in AIS fixes every app, and
 every request is recorded against the app that made it. Do not copy provider
@@ -340,10 +340,6 @@ back; meeting it is the app's job.
   `agents-zai` without a style change on the app. Before this rule the request went to
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
   `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
-- **ali** (anthropic style only): Alibaba Token Plan. UNPROVEN: the route is
-  written from the Anthropic-compatible base URL and an inferred `x-api-key`
-  header, and has never been run against the live endpoint (no ali identity on
-  the host, board row 4.111).
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
@@ -491,7 +487,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   `ensureGatewayApps` never revokes `t3-gemini-<identity>` pins, so a blocked or retired login can still have a row. Each row therefore
   carries `poolMember` (`limitsIdentitiesWithMembers`), and only `poolMember: true` rows are members. An older gateway omits the field:
   the host member store decides, else the row lists no member. A login cannot be named `agent-pool` (`isGeminiIdentityName`); `ais limits --tool=gemini` and `GET /api/limits?tool=gemini` show it as a pointer to the
-  members, like a mirrored claude pool). Provider contract: capability `agent-pool` (ali is the one dated gap).
+  members, like a mirrored claude pool). Provider contract: capability `agent-pool`.
   `GatewayProvider` and `ApiStyle` have `gemini`. `MEMBER_STORE_TOOLS` stays `claude` and `codex` on purpose: it means "a wrapped CLI
   whose login moves into the store" (`MEMBER_FILES`, `hasMemberCopy`, the sync guard), and Gemini has none of that.
 - **Eligibility errors.** When the eligibility check of a member fails (a registry cannot be read), the member is excluded, not offered, and
@@ -670,8 +666,7 @@ ledger and metrics. The model allowlist does not apply to them (a list, search o
 speech call is not a model call); the daily token cap does.
 
 - **Model lists**, `GET /models` or `/v1/models` (and `/models/<id>` where the
-  provider has it), for every provider. ali has no upstream list, so the gateway
-  lists the models AIS knows. An app gets what its allowed members can serve, not one
+  provider has it), for every provider. An app gets what its allowed members can serve, not one
   member's plan (`src/gateway/models-union.ts`, board 13.190): the list is the union of every member
   the app may use (matched by `slug` or `id`; "list" visibility beats "hide", and
   that entry's fields come from a member that lists it; Codex entries in `priority`
@@ -713,8 +708,7 @@ speech call is not a model call); the daily token cap does.
     and `auth.json` holds a placeholder ChatGPT login whose `access_token` is the app token (how T3 Code shows limits).
   - **kimi** `GET /usages` (`api.kimi.com/coding/v1/usages`), **zai** `GET /api/monitor/*` (`api.z.ai`), **opencode**
     `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`): forwarded
-    with the member's login. **ali** has no account endpoint AIS calls with the model key (ali usage needs a console
-    cookie, not the API key): `/usage`, `/usages` and `/billing` answer 404 and nothing is sent.
+    with the member's login.
   - **No usable login**: a pinned identity that is unknown, retired, logged out, unmanaged or without a credential, and a pool
     with no member (or with every member logged out), answer 409. A pinned app gets the reason; a pool app gets a generic text
     that names no member. A pool call skips logged-out members, as model calls do. An unknown app token is 401. Server-side
@@ -954,7 +948,7 @@ folder (`ok` or the problem).
 
 Automatic reset is a setting of a named pool, for every provider that has a reset credit or grant API.
 Today these are Codex (reset credits) and Claude (reset grants, the `cedar_ember` list behind Claude Code `/limit-reset`).
-Kimi, Z.ai, Grok, Ali and OpenCode have no reset API. The console and the CLI list them as not supported and give them no toggle.
+Kimi, Z.ai, Grok and OpenCode have no reset API. The console and the CLI list them as not supported and give them no toggle.
 No account has its own setting. An account card shows only the last claim that its pool made on it.
 The setting defaults to off. A setting change never spends a credit.
 
@@ -1045,7 +1039,7 @@ Free text goes through `redactText`. `grant_id` is a credit or grant ID only.
 
 `GET /models-check` on the admin API (admin token only; query `provider`, `id`) compares, for every managed identity and the pool of each provider that has a pool app, the provider's own model list with the list that each app serves. It reuses `routeFor`, `poolModels` and `mergeModelLists`, so it is the code path of `GET /<app>/models`, not a copy. It reads model list endpoints only, with a shared per-run fetch: one read per (URL, login), a global limit of 6, one at a time per login, an 8 s timeout, and a 30 s cache with single flight (a second request shares a run that is still going, and the cache age counts from the end of the run). A whole run has a 60 s deadline that never throws: reads that are not done show a `timeout` stage and finished reads stay; only the gateway drain aborts a run (admin answers 503 "the gateway is stopping"). Before it reads an app, the check applies the daily token cap of the real route (a read of `usageSince`, never a count); an app over its cap shows a 429 `route` stage. The daily count of list, search and speech calls is NOT checked: the store has no read-only reader for it, and `bumpSideCount` counts. The page shows a list that could not be read as "Not available: <stage> (<status>)", never as an empty list. A revoked app is listed and not read. The answer holds stage results, status codes, error classes and a 12 character login fingerprint, no token. The console serves it as `GET /api/models`. See `docs/API.md`.
 
-Codex lists models only for a named client. The real CLI sends `?client_version=`, and `listUrl` (`models-union.ts`) adds `CODEX_LIST_CLIENT_VERSION` (`providers/codex.ts`) when a caller sent none: the Models check, `listAppModels` and an OpenAI-style `GET /models`. Without it the check showed "Provider request failed" for every codex row (30 Nov 2026), while codex turns still worked. The index row carries `upstreamFailedStatus` and `upstreamFailedDetail`, so the page shows the HTTP status and a short cause. The cause passes `redactText`, `redactLinks` and a UUID filter. A provider whose list the gateway serves itself (ali) needs no member: its pool list is the AIS list, and a pool with no active member says "the gateway pool has no active member" instead of "no pool member answered".
+Codex lists models only for a named client. The real CLI sends `?client_version=`, and `listUrl` (`models-union.ts`) adds `CODEX_LIST_CLIENT_VERSION` (`providers/codex.ts`) when a caller sent none: the Models check, `listAppModels` and an OpenAI-style `GET /models`. Without it the check showed "Provider request failed" for every codex row (30 Nov 2026), while codex turns still worked. The index row carries `upstreamFailedStatus` and `upstreamFailedDetail`, so the page shows the HTTP status and a short cause. The cause passes `redactText`, `redactLinks` and a UUID filter. A pool with no active member says "the gateway pool has no active member" instead of "no pool member answered".
 
 ### Codex reset outcomes that need reconciliation
 
@@ -1108,19 +1102,6 @@ The path is matched after repeated percent-decoding, slash collapsing and lower-
 `%` escape) cannot be shown to be harmless, so on a public host it is treated as one of the operational paths and answers 404.
 Side-count database calls are limited to four at once; the rest queue for a slot within the same time limit, and only a
 database error or running out of time falls back to memory and raises the alert.
-
-### ali login ownership
-
-The gateway renews the Alibaba console session of every live ali identity on its keep-alive timer
-(`src/gateway/ali-session.ts`, `ais_gateway_keepalive_total{provider="ali"}`; failures raise an owner alert). The heartbeat
-names them as `ali/<identity>`; while it is fresh, the console daemon, the host timer `ais-ali-auth-refresh-<identity>` and
-`ais auth refresh --tool=ali` skip their run (the host timer stays installed, so the host resumes at once when the heartbeat stops naming the login; `--force` renews anyway). The gateway claims `ali/<identity>` only when the startup check found nothing missing and that login has been renewed successfully at least once. Renewals take a
-lock on the shared Chrome tab and never navigate away from a sign-in page a person is using. On shutdown a renewal in
-flight is abandoned and `stop()` waits at most 10 s for the pass.
-
-What the gateway pod needs for this, checked once at startup (alert `ali-setup-missing` lists what is absent):
-`kubectl` on the PATH; `AIS_K8S_API_SERVER` set to the in-cluster API address (no systemd in a pod); the permission
-`create pods/portforward` in the chrome-auth namespace; writable `~/.ais/auth-browser` and each ali identity directory.
 
 The live proof lives in `test/gateway-e2e/` (one script per provider using the
 unmodified official SDK, configured with `AIS_GATEWAY_URL` and `AIS_GATEWAY_TOKEN`
@@ -1360,7 +1341,7 @@ the source of truth.
 
 What is stored: an encrypted copy of exactly the files the file-based model uses, keyed by their HOME-relative path
 (table `gateway_home_files`): the identity registries, each account's credential files (member store copies with their
-`.claude.json`, identity-folder logins, swap pool copies, pi and kimi copies, zai/ali `crush.json`, opencode
+`.claude.json`, identity-folder logins, swap pool copies, pi and kimi copies, zai `crush.json`, opencode
 `auth.json`), revoked markers, the ownership heartbeat and the host home the registries were written on. Every replica
 writes the rows into its own HOME and follows changes (LISTEN `ais_gateway_files`, plus a 5 s poll), so the refresh, the
 guard and the credential cache work unchanged. Registry paths are translated with `AIS_HOST_HOME`, taken from the
@@ -1448,8 +1429,6 @@ Replicas:
 - Leader: a session advisory lock (`ais-gateway-leader`). Only the leader runs the idle keep-alive and writes the
   heartbeat (pushed to the store, so a file-store replica writes it back for the host). Every replica serves and refreshes
   on demand (401, expiry) through the guard.
-- ali console-session renewal does not run on the credential store (its browser profile is on the host); the heartbeat
-  never names ali, so the host timer and the console keep renewing it.
 - In-memory state that is per replica and safe to diverge: exhausted and short holds (each replica learns a 429 or a
   credential failure from the upstream itself, at the cost of one extra failed attempt per replica), the side-count
   fallback while the database is down, the 401 refresh cooldown, pairing rate limits and active-session counts. Shared:
@@ -1821,7 +1800,7 @@ adds five nullable columns to `gateway_usage` with no index (the same reason as 
 | `stop_reason` (`stopReason`) | Anthropic `stop_reason` (body, or `message_delta.delta`). Chat Completions `finish_reason`. Responses and Codex: the terminal `status` (`completed`, `incomplete`, `failed`, `cancelled`), or the `incomplete_details.reason` when `incomplete`. At most 64 characters, control characters removed. |
 | `tool_calls` (`toolCalls`) | Tool calls in the answer. 0 when the answer was read whole and held none; null when no answer was read, or when it was an error body (HTTP 400 and above), too large or not parseable. Anthropic `tool_use`, `server_tool_use`, `mcp_tool_use` blocks. Responses items whose type ends in `_call` (`function_call`, `custom_tool_call`, `web_search_call`, ...), counted once by item id, call id or output index across `output_item.added`, `.done` and the final `output`. Chat Completions `tool_calls`, once per choice and call index. |
 | `tool_names` (`toolNames`) | JSON array (stored as text, read with `tool_names::jsonb`) of the distinct tool names: at most 32 names, each at most 64 characters. `tool_calls` stays exact when the list is full. |
-| `tool_errors` (`toolErrors`) | `tool_result` blocks with `is_error: true` in the LAST message of the request. Anthropic-style apps only (`claude`, `ali`, Kimi and Z.AI in Anthropic style); null elsewhere because OpenAI bodies carry no such flag. Only the last message counts, because older messages repeat on every turn. Only `status = ok` rows on a `…/messages` path carry it (not `count_tokens`), because a client resends the same body after a refusal or a failure. |
+| `tool_errors` (`toolErrors`) | `tool_result` blocks with `is_error: true` in the LAST message of the request. Anthropic-style apps only (`claude`, Kimi and Z.AI in Anthropic style); null elsewhere because OpenAI bodies carry no such flag. Only the last message counts, because older messages repeat on every turn. Only `status = ok` rows on a `…/messages` path carry it (not `count_tokens`), because a client resends the same body after a refusal or a failure. |
 
 - Response fields come from `UsageTap.meta()` (`src/gateway/usage.ts`). The tap reads the same events it already parses
   for usage, so the streaming path stays pass-through and adds no per-chunk work beyond the existing tap. The request
@@ -1922,7 +1901,7 @@ folders. The default stays the files. Row 20.312 moves the default.
     reported to the console process, which tells the next scan children to use the files without probing for 60 s. A failed read, or a
     session that is not stored yet, falls back to the files for that request. The console logs the chosen source once at
     start (`sessions: reading db|files (...)`, no values).
-  - Every other tool (Pi, Grok, Kimi, Zai, Ali) reads files in every mode until its kind is shipped.
+  - Every other tool (Pi, Grok, Kimi, Zai) reads files in every mode until its kind is shipped.
 - Settings: `AIS_SESSIONS_DATABASE_URL` (else `AIS_GATEWAY_DATABASE_URL`), plus the object store and age settings of the
   enrichment loop (`AIS_SESSIONS_S3_ENDPOINT`, `_BUCKET`, `_PREFIX`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`,
   `AIS_SESSIONS_AGE_IDENTITY`). The key only needs read rights. `AIS_SESSIONS_ENRICH` is not needed.

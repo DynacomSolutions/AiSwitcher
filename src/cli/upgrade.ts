@@ -6,7 +6,6 @@ import { resolveHerdrBinary } from "../shared/herdr-bin.ts";
 import { spawnCaptured, spawnCapturedBounded, type BoundedSpawnResult, type CapturedRunResult } from "../shared/exec.ts";
 import { BinaryResolutionError } from "../identities/errors.ts";
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -186,16 +185,6 @@ export const UPGRADE_SPECS: UpgradeSpec[] = [
     allowedScriptPackages: ["@charmland/crush"],
     installer: "npm",
   },
-  // ali remains a separate shim/spec, but shares this physical installer
-  // with zai. planUpgrades keeps one leader per identical installer key and
-  // the follower awaits the shared result, so npm never reruns Crush's
-  // network-bound postinstall in the same upgrade.
-  {
-    cfg: ALI_CONFIG,
-    npmPackage: "@charmland/crush",
-    allowedScriptPackages: ["@charmland/crush"],
-    installer: "npm",
-  },
   {
     cfg: PI_CONFIG,
     npmPackage: "@earendil-works/pi-coding-agent",
@@ -350,7 +339,7 @@ function sharedInstallerKey(spec: UpgradeSpec): string | undefined {
   if (spec.installer !== "npm" || !spec.npmPackage) return undefined;
 
   // Include every field that changes installation or fallback behaviour.
-  // Only genuinely interchangeable specs (currently zai and ali) coalesce.
+  // Only genuinely interchangeable specs (none today) coalesce.
   return [
     spec.npmPackage,
     spec.cfg.realBinaryName,
@@ -360,7 +349,7 @@ function sharedInstallerKey(spec: UpgradeSpec): string | undefined {
 }
 
 /** One planned entry per installed spec. Specs sharing an installer key
- * (currently zai and ali) collapse onto a single leader whose physical
+ * (none today) collapse onto a single leader whose physical
  * installer runs exactly once; followers await the leader's result instead
  * of launching their own. Pure apart from the injected shim check. */
 export interface PlannedUpgrade {

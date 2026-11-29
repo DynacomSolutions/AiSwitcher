@@ -14,8 +14,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 33
   unless the caller explicitly supplies another hostname.
 - Provider credentials remain OpenCode-owned. In particular, never reuse
   Claude Pro/Max OAuth: Anthropic supports third-party clients with an API
-  key. OpenAI/xAI use OpenCode's OAuth flows; Kimi For Coding, Z.AI Coding
-  Plan, and Alibaba Token Plan use their dedicated product credentials.
+  key. OpenAI/xAI use OpenCode's OAuth flows; Kimi For Coding and Z.AI Coding
+  Plan use their dedicated product credentials.
 - OpenCode identities mirror the same account boundaries used by the other
   AIS wrappers. Never aggregate credentials from unrelated AIS identities
   into one catch-all OpenCode profile.

@@ -96,14 +96,13 @@ export interface IdentitiesFile {
 }
 
 export interface ToolConfig {
-  toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "pi" | "opencode";
+  toolName: "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode";
   /**
    * Literal binary name resolveRealBinary() searches PATH for — identical to
-   * toolName for every real wrapped CLI. "zai" and "ali" are the two
-   * exceptions: both are fake identity-switching proxy names for the real
-   * `crush` binary (github.com/charmbracelet/crush), configured against the
-   * ZAI/Z.ai provider and Alibaba Cloud Model Studio's Token plan
-   * respectively (see tool-configs.ts's ZAI_CONFIG/ALI_CONFIG).
+   * toolName for every real wrapped CLI. "zai" is the
+   * exception: a fake identity-switching proxy name for the real `crush`
+   * binary (github.com/charmbracelet/crush), configured against the ZAI/Z.ai
+   * provider (see tool-configs.ts's ZAI_CONFIG).
    */
   realBinaryName: "claude" | "codex" | "grok" | "kimi" | "crush" | "pi" | "opencode";
   /**
@@ -117,7 +116,6 @@ export interface ToolConfig {
     | "GROK_HOME"
     | "KIMI_CODE_HOME"
     | "CRUSH_GLOBAL_CONFIG"
-    | "ALI_CONFIG_DIR"
     | "PI_CODING_AGENT_DIR"
     | "OPENCODE_CONFIG_DIR";
   /**
@@ -126,10 +124,8 @@ export interface ToolConfig {
    * value is the resolved configDirValue, optionally joined with `subdir` —
    * NOT always the identical bare configDirValue. zai splits its config
    * (CRUSH_GLOBAL_CONFIG, envVarName above) from its session/model-cache
-   * data (CRUSH_GLOBAL_DATA); see tool-configs.ts's ZAI_CONFIG. ali needs
-   * BOTH of crush's real vars mirrored this way (its own envVarName,
-   * ALI_CONFIG_DIR, isn't one crush itself reads at all); see
-   * tool-configs.ts's ALI_CONFIG. Every other tool needs none. `subdir` is
+   * data (CRUSH_GLOBAL_DATA); see tool-configs.ts's ZAI_CONFIG. Every other
+   * tool needs none. `subdir` is
    * REQUIRED for CRUSH_GLOBAL_DATA specifically (not just tidiness):
    * confirmed live (2026-07-18) that pointing CRUSH_GLOBAL_CONFIG and
    * CRUSH_GLOBAL_DATA at the literal same directory causes crush to

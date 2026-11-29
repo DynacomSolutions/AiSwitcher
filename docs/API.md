@@ -351,7 +351,7 @@ Mutations (all return the updated registry entry; body is JSON):
 | `POST /api/identities/:tool/:name/retire` | – |
 | `POST /api/identities/:tool/:name/unretire` | – |
 
-`apiKey` (zai/ali create only) is forwarded to the respective auth writer and
+`apiKey` (zai create only) is forwarded to the respective auth writer and
 never persisted anywhere else. Registry edits persist atomically via the
 existing store. Deleting an identity never touches its configDir on disk.
 
@@ -484,7 +484,7 @@ A row carries `plan` (short display label, e.g. `"Max 20x"`, `"Pro"`,
 `"Team"`, `"Plus"`, `"Standard"`, `"Max"`, `"Go"`, `"Promax"`) only when
 real wire data names the account plan: claude's profile plan (type and
 rate-limit tier), codex's `planType`, kimi's `user.membership.level`, zai's
-quota `data.level`, or an active OpenCode Go quota read. Grok and ali expose
+quota `data.level`, or an active OpenCode Go quota read. Grok exposes
 no plan on their wires, so their rows never carry one.
 
 Codex maps its `planType` in three steps. A known name keeps its short
@@ -751,7 +751,7 @@ After 60 seconds the provider reads that are not done show a `timeout` stage and
 Without a gateway admin, both routes answer `{ "configured": false }`.
 
 `id` is `<provider>.<identity>` for an identity and `pool.<provider>` for the pool of a provider that has a pool app. An identity key has no dot.
-A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `ali`, `opencode`, `gemini`.
+A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `opencode`, `gemini`.
 
 The index answers `{ configured, generatedAt, rows: [{ id, provider, kind, name, members?, upstreamOk, upstreamCount, upstreamFailedStage?, apps, mismatches }] }`.
 `mismatches` counts the apps whose list differs or fails (a revoked app is not counted). It counts a failed provider read once when the entry has no app to compare.
@@ -782,7 +782,6 @@ Stages are `credential` (login found), `upstream` (the provider request: `status
 `errorClass` is one of `credential`, `unauthorised`, `forbidden`, `not_found`, `rate_limited`, `server_error`, `timeout`, `network`, `bad_body`, `other`. `detail` is a fixed sentence or the provider's own error text, redacted and cut to 300 characters.
 `verdict` is `match`, `diff` (`missing`: provider models the app does not list; `extra`: models the app lists and the provider does not offer), `app_error`, `upstream_error` (the provider list failed, so there is no comparison) or `revoked`.
 A failure is a row with its stage. A failed read never becomes an empty list. `fingerprint` is the first 12 hex characters of the SHA-256 of the access token. The answer holds no token, header or login path.
-For `ali` the provider has no list endpoint: both lists come from the AIS model list.
 The web page keeps `provider`, `diff=1` and `app` as query keys with history replace; the identity or pool is the path (`/models/<id>`).
 
 ### Usage
@@ -1005,7 +1004,7 @@ Contract notes (the WebUI codes against these):
   `sessions.updated_at`); it is best-effort by design.
 - Per-tool support: claude (subagent sidecar files), codex
   (`parent_thread_id` rollout threads, incl. guardian-review threads),
-  kimi (`agents/<dir>` wire files), crush-backed zai/ali
+  kimi (`agents/<dir>` wire files), crush-backed zai
   (`sessions.parent_session_id`, provider-scoped), pi and grok are FLAT
   (the tools record no parent links; all nodes are roots); opencode
   answers `unavailable` ("no session tree reader implemented").
@@ -1073,8 +1072,8 @@ Contract notes:
   (trailing ellipsis); `atMs` (epoch ms) is present only when the tool
   records per-entry times (grok records none); `tokens` (input+output)
   only where the tool records per-message usage (claude, pi).
-- Per-tool support matches the tree (claude, codex, pi, grok, kimi, zai,
-  ali); opencode answers `400` with an honest "no reader" message.
+- Per-tool support matches the tree (claude, codex, pi, grok, kimi, zai);
+  opencode answers `400` with an honest "no reader" message.
 
 ### Session ingest (gateway admin API)
 
@@ -1197,8 +1196,8 @@ Per identity/tool auth health. States: `ok` (logged in), `expiring`,
 (identity retired: not probed, `kind: "none"`, no fixes). `expiresAt` is
 an ISO timestamp read from the stored credential where its shape exposes one
 (claude `.credentials.json`, codex `auth.json` JWTs, kimi OAuth expiry,
-pi/opencode `auth.json`); ali's entry carries `lastRefreshAt`/`refreshError`
-from the daemon-side refresh scheduler instead.
+pi/opencode `auth.json`); an entry also carries `lastRefreshAt`/`refreshError`
+from the daemon-side refresh scheduler.
 
 ```jsonc
 {
@@ -1211,8 +1210,8 @@ from the daemon-side refresh scheduler instead.
       "detail": "token expires in 3h (refresh happens on next live fetch)",
       "fixable": ["refresh", "login"],
       "expiresAt": "2026-09-10T12:00:00.000Z",
-      "lastRefreshAt": "2026-09-10T02:00:00.000Z",  // ali only
-      "refreshError": null                           // ali only
+      "lastRefreshAt": "2026-09-10T02:00:00.000Z",
+      "refreshError": null                         
     }
   ]
 }
@@ -1222,8 +1221,7 @@ Actions (all POST, JSON bodies):
 
 | Route | Body | Effect |
 |---|---|---|
-| `POST /api/auth/zai-key` | `{ tool: "zai"\|"ali", identity, apiKey }` | writes crush.json provider entry |
-| `POST /api/auth/ali-cookie` | `{ identity, cookie }` | writes console-cookie.txt |
+| `POST /api/auth/zai-key` | `{ tool: "zai", identity, apiKey }` | writes crush.json provider entry |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
 | `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |
@@ -1248,8 +1246,7 @@ works on a headless machine. Per tool:
 - **pi / opencode** — no daemon-managed flow (pi has no login subcommand;
   opencode's prompts are not scriptable): the response is a terminal
   handoff instead.
-- **zai / ali** — no login flow by design: use the api-key / ali-cookie
-  actions.
+- **zai** — no login flow by design: use the api-key action.
 - **gemini** (Google One AI, Antigravity): run by the console itself, no CLI.
   `POST /api/auth/login {"tool":"gemini","identity":"<name>"}` answers
   `kind: "managed"` with a flow whose `toolName` is `"gemini"`, `mode` is
@@ -1310,8 +1307,7 @@ finishing. Flows time out after 15 minutes; error text is redacted
 (token-shaped runs are stripped). Poll `/api/auth/flows/:id` about every
 1.5s while a flow is active.
 
-Credential renewal (`AuthRefreshScheduler`, daemon-side; ali console cookies
-today):
+Credential renewal (`AuthRefreshScheduler`, daemon-side; OAuth grants):
 
 `GET /api/auth/refresh` returns one status row per refreshable identity:
 
@@ -1319,11 +1315,11 @@ today):
 {
   "results": [
     {
-      "tool": "ali",
+      "tool": "codex",
       "identity": "personal",
       "lastAttemptAt": "2026-09-10T01:38:14.927Z",
       "lastSuccessAt": "2026-09-05T10:30:56.178Z",
-      "lastError": "the auth browser is not signed in to the Alibaba console",
+      "lastError": "the login was revoked",
       "consecutiveFailures": 41,   // reset to 0 by any success; the UI escalates at >= 3
       "running": false
     }
@@ -1341,7 +1337,7 @@ Whitelisted editable roots:
 
 - `~/.ais` (shared skills, hooks, AGENTS.md, STANDING-DEFAULTS.md, config)
 - Each existing tool container dir (`~/.claude`, `~/.codex`, `~/.grok`,
-  `~/.kimi-code`, `~/.zai`, `~/.ali`, Pi dir)
+  `~/.kimi-code`, `~/.zai`, Pi dir)
 - Each registered identity's configDir (covers custom locations), retired
   identities included (labelled "(retired)")
 

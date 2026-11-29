@@ -38,7 +38,7 @@ const MAX_SESSION_ROWS = 1000;
 
 const PROVIDERS: readonly GatewayProvider[] = GATEWAY_PROVIDERS;
 /** Managed providers checked by GET /limits. Providers without a usage reader do not replace host data. Gemini reads its quota summary from Google. */
-export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
+export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"];
 /** Providers with a Gateway usage reader. Other providers must not replace host-derived rows with empty Gateway data. */
 const STYLES: readonly ApiStyle[] = ["anthropic", "openai", "gemini"];
 /** Paths the proxy port answers itself; an app of this name could never be reached. */
@@ -46,7 +46,7 @@ const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser"]);
 /** A DNS-1123 label: the name becomes a URL path segment and may become a Kubernetes label. */
 const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** Providers that speak one API style only; the others (kimi, zai) offer both. */
-const FIXED_STYLE: Partial<Record<GatewayProvider, ApiStyle>> = { claude: "anthropic", ali: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini" };
+const FIXED_STYLE: Partial<Record<GatewayProvider, ApiStyle>> = { claude: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini" };
 
 export type IdentityState = "ok" | "missing" | "retired" | "pool";
 

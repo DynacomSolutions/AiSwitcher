@@ -175,8 +175,8 @@ describe("readZaiSessions", () => {
     await makeCrushDb(dataDir, [{ id: "s1", title: "A zai session", createdAt: 1784300000, updatedAt: 1784300000 }]);
     const db = new Database(join(dataDir, "crush.db"));
     db.run("INSERT INTO sessions (id, parent_session_id, title, message_count, updated_at, created_at) " +
-      "VALUES ('s2', NULL, 'An alibaba session', 2, 1784300100, 1784300100)");
-    db.run("INSERT INTO messages (id, session_id, role, provider, created_at, updated_at) VALUES ('s2-msg', 's2', 'assistant', 'alibaba', 1000, 1000)");
+      "VALUES ('s2', NULL, 'A foreign-provider session', 2, 1784300100, 1784300100)");
+    db.run("INSERT INTO messages (id, session_id, role, provider, created_at, updated_at) VALUES ('s2-msg', 's2', 'assistant', 'other-provider', 1000, 1000)");
     db.close();
 
     const result = await readZaiSessions(identity(configDir), TARGET_CWD);

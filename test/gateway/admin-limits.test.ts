@@ -212,9 +212,8 @@ describe("admin GET /limits", () => {
     expect((await put(app, "solo", { target: { kind: "pin", identity: "solo" } })).status).toBe(201);
     expect((await put(app, "cx", { provider: "codex", style: "openai", target: { kind: "pin", identity: "c2" } })).status).toBe(201);
     expect((await put(app, "km", { provider: "kimi", style: "openai", target: { kind: "pin", identity: "k9" } })).status).toBe(201);
-    for (const provider of ["grok", "ali", "opencode"] as const) {
-      const style = provider === "ali" ? "anthropic" : "openai";
-      expect((await put(app, `${provider}-app`, { provider, style, target: { kind: "pin", identity: `${provider}-member` } })).status).toBe(201);
+    for (const provider of ["grok", "opencode"] as const) {
+      expect((await put(app, `${provider}-app`, { provider, style: "openai", target: { kind: "pin", identity: `${provider}-member` } })).status).toBe(201);
     }
     expect((await put(app, "poolapp", { target: { kind: "pool" } })).status).toBe(201); // a pool app pins nothing
     expect((await put(app, "dead", { target: { kind: "pin", identity: "dead" } })).status).toBe(201);
@@ -227,7 +226,7 @@ describe("admin GET /limits", () => {
       "claude/m1", "claude/m2", "claude/solo", "codex/c1", "codex/c2", "kimi/k9", "opencode/opencode-member",
     ]);
     // Every read used the canonical name, once per identity.
-    expect(asked.sort()).toEqual(["ali/ali-member", "claude/m1", "claude/m2", "claude/solo", "codex/c1", "codex/c2", "grok/grok-member", "kimi/k9", "opencode/opencode-member"]);
+    expect(asked.sort()).toEqual(["claude/m1", "claude/m2", "claude/solo", "codex/c1", "codex/c2", "grok/grok-member", "kimi/k9", "opencode/opencode-member"]);
 
     const m1 = limits[0]!;
     expect(m1).toMatchObject({ provider: "claude", identity: "m1", status: "live", maxUtilization: 100, capturedAt: STAMP });
@@ -237,7 +236,7 @@ describe("admin GET /limits", () => {
     // An identity with no reading does not replace host-side provider data.
     expect(limits.find((row) => row.identity === "solo")).toMatchObject({ status: "unavailable" });
     expect(limits.find((row) => row.identity === "c2")).toMatchObject({ status: "unavailable", error: "not authenticated" });
-    expect(limits.every((row) => !["grok", "ali"].includes(String(row.provider)))).toBe(true);
+    expect(limits.every((row) => !["grok"].includes(String(row.provider)))).toBe(true);
     // A row says whether its identity is a pool member: a pinned app lists an identity that the pool does not hold.
     expect(limits.filter((row) => row.poolMember === true).map((row) => `${row.provider}/${row.identity}`).sort()).toEqual(["claude/m1", "claude/m2", "codex/c1"]);
     expect(limits.find((row) => row.identity === "solo")).toMatchObject({ poolMember: false });
@@ -267,13 +266,12 @@ describe("admin GET /limits", () => {
       resetCreditsFor: async () => undefined,
     });
     await put(app, "grok-app", { provider: "grok", style: "openai", target: { kind: "pin", identity: "grok-member" } });
-    await put(app, "ali-app", { provider: "ali", style: "anthropic", target: { kind: "pin", identity: "ali-member" } });
     await put(app, "open-code", { provider: "opencode", style: "openai", target: { kind: "pin", identity: "oc1" } });
     const { limits } = await (await call(app, "/limits")).json() as { limits: Array<Record<string, unknown>> };
     expect(limits.find((row) => row.identity === "m1")?.manualReset).toMatchObject({ availableCount: 1 });
     expect(limits.find((row) => row.identity === "c1")?.windows).toEqual(readings.get("codex/c1")?.windows);
     expect(limits.find((row) => row.identity === "oc1")).toMatchObject({ status: "unavailable", error: "quota service failed" });
-    expect(limits.some((row) => row.identity === "grok-member" || row.identity === "ali-member")).toBe(false);
+    expect(limits.some((row) => row.identity === "grok-member")).toBe(false);
   });
 
   test("a failed Codex reset read does not delay the all-provider response or hide other figures", async () => {

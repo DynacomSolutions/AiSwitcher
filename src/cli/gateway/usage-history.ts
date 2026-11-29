@@ -27,7 +27,6 @@ const GATEWAY_PROVIDER_BY_USAGE: Record<string, string> = {
   xai: "grok",
   kimi: "kimi",
   zai: "zai",
-  alibaba: "ali",
   "opencode-go": "opencode",
 };
 

@@ -146,17 +146,6 @@ describe("model lists", () => {
     expect(seen[0]!.url).toContain("/v1/models/claude-x?limit=5");
   });
 
-  test("ali has no upstream list: the gateway lists the models AIS knows, with no upstream call", async () => {
-    await addApp("ali-app", "ali", "anthropic");
-    const res = await call("ali-app", "/v1/models", { method: "GET" });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { data: Array<{ id: string; type: string }>; has_more: boolean };
-    expect(body.data.map((m) => m.id)).toContain("qwen3.8-max");
-    expect(body.data.every((m) => m.type === "model")).toBe(true);
-    expect(seen).toHaveLength(0);
-    expect(requests.at(-1)).toMatchObject({ provider: "ali", status: "ok", httpStatus: 200 });
-  });
-
   test("a bad token still gets 401 on a list route", async () => {
     await addApp("app", "kimi", "openai");
     const res = await createGatewayApp(deps).request("http://gw.test/app/v1/models", { headers: { authorization: ["Bearer", "wrong"].join(" ") } });
@@ -1533,13 +1522,6 @@ describe("account API of the other providers", () => {
     deps.creds = { get: async () => { throw new GatewayCredentialError("login-dead", "claude", "a"); }, refreshAfter401: async () => { throw new Error("unused"); } } as unknown as GatewayDeps["creds"];
     const res = await call("cl", "/api/organizations/org-stale/reset_rate_limits", { method: "POST", body: '{"grant_id":"g"}' });
     expect(res.status).toBe(409);
-    expect(seen).toHaveLength(0);
-  });
-  test("ali has no account endpoint: usage and billing paths are 404, nothing goes upstream", async () => {
-    await addApp("app", "ali", "openai", { target: { kind: "pin", identity: "a" } });
-    for (const path of ["/usage", "/v1/usages", "/billing", "/v1/billing"]) {
-      expect((await call("app", path, { method: "GET" })).status).toBe(404);
-    }
     expect(seen).toHaveLength(0);
   });
   for (const [provider, path] of [["claude", "/api/oauth/usage"], ["codex", "/backend-api/accounts/settings"]] as const) {

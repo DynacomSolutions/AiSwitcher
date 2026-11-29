@@ -1020,14 +1020,13 @@ async function collectCodexBreakdown(
 /** Why each non-claude/codex tool cannot answer, verified against each
  * tool's real local store on this machine (2026-09-10): grok's
  * chat_history.jsonl names tool calls but carries zero usage fields; kimi's
- * user-history JSONL and Crush's crush.db (zai/ali) hold session/message
+ * user-history JSONL and Crush's crush.db (zai) hold session/message
  * totals with no per-call split; Pi's session JSONL and OpenCode's db record
  * per-message provider/token totals without per-tool attribution. */
 const UNAVAILABLE_REASONS: Partial<Record<ToolConfig["toolName"], string>> = {
   grok: "local session history records tool names but no token usage, so tokens cannot be attributed per call",
   kimi: "local history stores message totals without per-call token usage",
   zai: "Crush stores session totals only, with no per-call token data",
-  ali: "Crush stores session totals only, with no per-call token data",
   pi: "Pi's local logs carry per-message provider totals without per-tool attribution",
   opencode: "OpenCode's local store carries per-message provider totals without per-tool attribution",
 };

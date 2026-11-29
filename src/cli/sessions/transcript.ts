@@ -37,7 +37,6 @@ const READERS: Partial<Record<SessionTool, TranscriptReader>> = {
   grok: readGrokTranscript,
   kimi: readKimiTranscript,
   zai: (identity, id, opts) => readCrushTranscript("zai", identity, "data", "zai", id, opts),
-  ali: (identity, id, opts) => readCrushTranscript("ali", identity, "data", "alibaba", id, opts),
 };
 
 export function hasTranscriptReader(tool: SessionTool): boolean {

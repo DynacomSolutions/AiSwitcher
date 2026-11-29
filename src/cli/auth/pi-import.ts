@@ -5,7 +5,6 @@ import { isRetired } from "../../identities/retired.ts";
 import { importPiCredentials, type PiCredentialSourceDirs, type PiCredentialSourceNames } from "../../identities/pi-auth.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../../identities/store.ts";
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -23,7 +22,6 @@ const SOURCES = {
   grok: GROK_CONFIG,
   kimi: KIMI_CONFIG,
   zai: ZAI_CONFIG,
-  ali: ALI_CONFIG,
 } as const;
 
 async function resolveSource(cfg: ToolConfig, key: string): Promise<{ configDir: string; name: string }> {
@@ -107,7 +105,6 @@ export async function runPiAuthImport(positionals: string[], flags: ParsedArgs["
     console.log(`Left out (the cluster gateway owns and renews these logins, so pi never holds a copy): ${result.skippedOwned.join(", ")}.`);
   }
   console.log(`Credential store: ${result.authPath} (mode 0600).`);
-  if (result.modelsPath) console.log(`Alibaba provider catalogue: ${result.modelsPath} (mode 0600).`);
   const healed = preReconciliation.entries.filter(
     (entry) => entry.status === "rewrote-native" || entry.status === "rewrote-pi",
   );

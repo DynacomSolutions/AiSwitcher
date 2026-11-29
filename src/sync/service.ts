@@ -87,11 +87,10 @@ function homeRelative(path: string, home: string): string | undefined {
   return rel;
 }
 
-/** Generalized from a zai-only implementation once ali (the second
- * crush-backed tool) was added: scans every crush-backed registry
- * (CRUSH_BACKED_TOOL_CONFIGS: zai, ali) rather than hardcoding ZAI_CONFIG,
- * so a scope narrowed to `identity`/ali also gets its project data dirs
- * collected instead of silently returning nothing. */
+/** Scans every crush-backed registry (CRUSH_BACKED_TOOL_CONFIGS: zai) rather
+ * than hardcoding ZAI_CONFIG, so a scope narrowed to a crush-backed `identity`
+ * also gets its project data dirs collected instead of silently returning
+ * nothing. */
 function isCrushBacked(cfg: ToolConfig): boolean {
   return cfg.realBinaryName === "crush";
 }

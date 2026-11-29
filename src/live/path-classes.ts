@@ -41,7 +41,6 @@ export function classify(path: string): LivePathClass {
   if (root === ".opencode" && (relative === "data/opencode/auth.json" || relative === "opencode/auth.json")) return "auth";
   if (root === ".kimi-code" && identityRoot && relative.endsWith("/credentials/kimi-code.json")) return "auth";
   if (root === ".zai" && leaf === "crush.json" && (identityRoot || parts.length <= 2)) return "auth";
-  if (root === ".ali" && leaf === "console-cookie.txt" && (identityRoot || parts.length <= 2)) return "auth";
 
   if (identityRoot && leaf === "identities.json") return "config:identity";
   if (identityRoot && pathRules.identityConfigNames.includes(leaf)) return leaf === "identities.json" ? "config:identity" : "config:settings";

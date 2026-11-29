@@ -217,13 +217,10 @@ describe("token contract", () => {
 });
 
 describe("toolFromIdentityEnv", () => {
-  test("primary config var wins; ali beats zai because its own var scores higher", () => {
+  test("primary config var wins", () => {
     expect(toolFromIdentityEnv({ CLAUDE_CONFIG_DIR: "~/.claude/identities/work" })).toBe("claude");
     expect(toolFromIdentityEnv({ CODEX_HOME: "~/.codex/identities/work" })).toBe("codex");
     expect(toolFromIdentityEnv({ CRUSH_GLOBAL_CONFIG: "~/.zai", CRUSH_GLOBAL_DATA: "~/.zai/data" })).toBe("zai");
-    // ali mirrors crush's vars as EXTRAS plus its own ALI_CONFIG_DIR: the
-    // primary var (2 points) must outrank zai's extras.
-    expect(toolFromIdentityEnv({ ALI_CONFIG_DIR: "~/.ali", CRUSH_GLOBAL_CONFIG: "~/.ali", CRUSH_GLOBAL_DATA: "~/.ali/data" })).toBe("ali");
     expect(toolFromIdentityEnv({})).toBeUndefined();
   });
 });

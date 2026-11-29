@@ -39,7 +39,7 @@ const SNAPSHOT = [
 
 describe("provider mapping", () => {
   test("host providers map to gateway providers the way the console does", () => {
-    expect(["anthropic", "claude-cli", "openai", "openai-codex", "xai", "grok", "kimi", "moonshot", "zai", "alibaba", "opencode-go", "opencode_go"].map(gatewayProviderForHost)).toEqual(["claude", "claude", "codex", "codex", "grok", "grok", "kimi", "kimi", "zai", "ali", "opencode", "opencode"]);
+    expect(["anthropic", "claude-cli", "openai", "openai-codex", "xai", "grok", "kimi", "moonshot", "zai", "opencode-go", "opencode_go"].map(gatewayProviderForHost)).toEqual(["claude", "claude", "codex", "codex", "grok", "grok", "kimi", "kimi", "zai", "opencode", "opencode"]);
     // No gateway tool: the canonical host name stays, so nothing is merged or dropped.
     expect(gatewayProviderForHost("aws-bedrock")).toBe("aws-bedrock");
   });

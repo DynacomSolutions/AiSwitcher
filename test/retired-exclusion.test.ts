@@ -231,7 +231,7 @@ describe("auth refresh", () => {
     const scheduler = new AuthRefreshScheduler(
       0,
       {
-        ali: async () => {
+        zai: async () => {
           calls += 1;
           return "ok";
         },
@@ -242,7 +242,7 @@ describe("auth refresh", () => {
     expect((await scheduler.targets()).map((t) => t.identity.name)).toEqual(["active"]);
     await scheduler.tick();
     expect(calls).toBe(1);
-    await expect(scheduler.refreshNow("ali", "gone")).rejects.toThrow("retired");
+    await expect(scheduler.refreshNow("zai", "gone")).rejects.toThrow("retired");
     expect(calls).toBe(1);
   });
 

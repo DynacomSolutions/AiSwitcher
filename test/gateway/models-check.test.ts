@@ -441,12 +441,12 @@ describe("admin and console routes", () => {
   });
 });
 
-describe("codex and ali rows of the model list check", () => {
+describe("codex rows of the model list check", () => {
   const codexDeps = (reply: (url: string) => Response, poolMembers: string[] = ["synth-one"]): { deps: GatewayDeps; urls: string[] } => {
     const urls: string[] = [];
     const deps = {
       store: new MemoryGatewayStore(),
-      poolMembers: async (p: GatewayProvider) => (p === "codex" || p === "ali" ? poolMembers : []),
+      poolMembers: async (p: GatewayProvider) => (p === "codex" ? poolMembers : []),
       creds: {
         get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, accountId: "acct-SYNTHETIC_FIXTURE" }),
         refreshAfter401: async () => {
@@ -490,21 +490,7 @@ describe("codex and ali rows of the model list check", () => {
     expect(indexRow(entryOf(entries, "codex.synth-one"))).toMatchObject({ upstreamOk: false, upstreamFailedStage: "upstream", upstreamFailedStatus: 400, upstreamFailedDetail: "client_version is required" });
   });
 
-  test("an ali pool with no member is not a provider failure: the list is the AIS list and the pool says it has no member", async () => {
-    const { deps, urls } = codexDeps(() => new Response("{}", { status: 500 }), []);
-    const aliPool = app("agents-ali", "ali", { kind: "pool" }, { style: "anthropic" });
-    const { entries } = await runModelsCheck({ deps, apps: [aliPool], identities: [] });
-    const pool = entryOf(entries, "pool.ali");
-    expect(pool.members).toEqual([]);
-    expect(pool.upstream.ok).toBe(true);
-    expect(pool.upstream.models.length).toBeGreaterThan(0);
-    expect(pool.upstream.stages.find((s) => s.stage === "union")?.detail).toContain("no active member");
-    expect(pool.apps[0]).toMatchObject({ verdict: "match" });
-    expect(pool.mismatches).toBe(0);
-    expect(urls).toEqual([]);
-  });
-
-  test("a non-ali pool with no member says so instead of 'no member answered'", async () => {
+  test("a pool with no member says so instead of 'no member answered'", async () => {
     const { deps } = codexDeps(() => new Response("{}", { status: 500 }), []);
     const pool = app("agents-codex", "codex", { kind: "pool" });
     const { entries } = await runModelsCheck({ deps, apps: [pool], identities: [] });

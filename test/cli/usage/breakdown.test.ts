@@ -417,7 +417,7 @@ describe("unavailable tools", () => {
   });
 
   test("every tool without a reader answers unavailable", async () => {
-    for (const tool of ["kimi", "zai", "ali", "pi", "opencode"] as const) {
+    for (const tool of ["kimi", "zai", "pi", "opencode"] as const) {
       const result = await collectIdentityBreakdown(tool, identity(), 30, fakeDeps({}));
       expect(result.unavailable, tool).toBeDefined();
     }

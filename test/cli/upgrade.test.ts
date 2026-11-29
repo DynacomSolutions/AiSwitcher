@@ -25,6 +25,15 @@ function oneSpec(toolName: string) {
   return spec;
 }
 
+/**
+ * A second spec with zai's physical installer. No two real tools share one now, but the shared-installer
+ * logic stays generic, so the tests keep a synthetic twin.
+ */
+function twinSpec() {
+  const zai = oneSpec("zai");
+  return { ...zai, cfg: { ...zai.cfg, toolName: "twin" } } as unknown as typeof zai;
+}
+
 function fakeDeps(overrides: Partial<UpgradeDeps> = {}) {
   const spawns: Array<{ command: string; args: string[] }> = [];
   const logs: string[] = [];
@@ -55,14 +64,6 @@ function fakeDeps(overrides: Partial<UpgradeDeps> = {}) {
 }
 
 describe("UPGRADE_SPECS", () => {
-  test("ali gets its own spec with the same physical installer as zai", () => {
-    const zai = oneSpec("zai");
-    const ali = oneSpec("ali");
-    expect(ali.npmPackage).toBe("@charmland/crush");
-    expect(ali.npmPackage).toBe(zai.npmPackage);
-    expect(ali.installer).toBe("npm");
-  });
-
   test("pi is installed from the maintained Earendil package", () => {
     const pi = oneSpec("pi");
     expect(pi.npmPackage).toBe("@earendil-works/pi-coding-agent");
@@ -530,15 +531,15 @@ describe("runUpgradeWithDeps", () => {
     expect(spawns[0]?.args).toContain("--allow-scripts=@charmland/crush");
   });
 
-  test("installs the shared Crush CLI only once for zai and ali", async () => {
+  test("installs the shared Crush CLI only once for zai and its twin", async () => {
     const { deps, spawns, logs } = fakeDeps();
 
-    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), oneSpec("ali")]);
+    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), twinSpec()]);
 
     expect(summary).toEqual({ checked: 1, failed: 0, skipped: 0 });
     expect(spawns).toHaveLength(1);
     expect(spawns[0]?.args.at(-1)).toBe("@charmland/crush@latest");
-    expect(logs.some((line) => line.includes("ali shares") && line.includes("already installed/upgraded"))).toBe(
+    expect(logs.some((line) => line.includes("twin shares") && line.includes("already installed/upgraded"))).toBe(
       true,
     );
   });
@@ -552,19 +553,19 @@ describe("runUpgradeWithDeps", () => {
       },
     });
 
-    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), oneSpec("ali")]);
+    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), twinSpec()]);
 
     expect(summary).toEqual({ checked: 0, failed: 1, skipped: 0 });
     expect(spawnCount).toBe(1);
-    expect(logs.some((line) => line.includes("ali shares") && line.includes("already failed"))).toBe(true);
+    expect(logs.some((line) => line.includes("twin shares") && line.includes("already failed"))).toBe(true);
   });
 
-  test("installs Crush for ali when the zai shim is absent", async () => {
+  test("installs Crush for the twin when the zai shim is absent", async () => {
     const { deps, spawns } = fakeDeps({
-      shimExists: async (toolName) => toolName === "ali",
+      shimExists: async (toolName) => toolName === "twin",
     });
 
-    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), oneSpec("ali")]);
+    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), twinSpec()]);
 
     expect(summary).toEqual({ checked: 1, failed: 0, skipped: 1 });
     expect(spawns).toHaveLength(1);
@@ -774,23 +775,23 @@ describe("npm post-install verification gate", () => {
 
 describe("planUpgrades", () => {
   test("keeps every installed spec, with later identical installers as followers", async () => {
-    const { planned, missingShims } = await planUpgrades([oneSpec("zai"), oneSpec("ali"), oneSpec("claude")], async () => true);
+    const { planned, missingShims } = await planUpgrades([oneSpec("zai"), twinSpec(), oneSpec("claude")], async () => true);
     expect(missingShims).toEqual([]);
     expect(planned.map((task) => [task.spec.cfg.toolName, task.followerOf])).toEqual([
       ["zai", undefined],
-      ["ali", "zai"],
+      ["twin", "zai"],
       ["claude", undefined],
     ]);
   });
 
   test("an absent leader shim promotes the follower to leader", async () => {
     const { planned, missingShims } = await planUpgrades(
-      [oneSpec("zai"), oneSpec("ali")],
-      async (toolName) => toolName === "ali",
+      [oneSpec("zai"), twinSpec()],
+      async (toolName) => toolName === "twin",
     );
     expect(missingShims.map((spec) => spec.cfg.toolName)).toEqual(["zai"]);
     expect(planned).toHaveLength(1);
-    expect(planned[0]?.spec.cfg.toolName).toBe("ali");
+    expect(planned[0]?.spec.cfg.toolName).toBe("twin");
     expect(planned[0]?.followerOf).toBeUndefined();
   });
 });
@@ -910,11 +911,11 @@ describe("parallel upgrade behaviour", () => {
   test("emits start then a terminal event per tool, and skip events for dedup followers", async () => {
     const { deps, hooks, events } = fakeDeps();
 
-    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), oneSpec("ali")], hooks);
+    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), twinSpec()], hooks);
 
     expect(summary).toEqual({ checked: 1, failed: 0, skipped: 0 });
-    const aliEvents = events.filter((event) => event.id === "ali");
-    expect(aliEvents.at(-1)).toEqual({ type: "skip", id: "ali", detail: "shares installer with zai" });
+    const twinEvents = events.filter((event) => event.id === "twin");
+    expect(twinEvents.at(-1)).toEqual({ type: "skip", id: "twin", detail: "shares installer with zai" });
     const zaiEvents = events.filter((event) => event.id === "zai");
     expect(zaiEvents[0]).toEqual({ type: "start", id: "zai" });
     const zaiLast = zaiEvents.at(-1);
@@ -943,11 +944,11 @@ describe("parallel upgrade behaviour", () => {
       spawn: async () => ({ exitCode: 1, stdout: "", stderr: "postinstall failed" }),
     });
 
-    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), oneSpec("ali")], hooks);
+    const summary = await runUpgradeWithDeps(deps, [oneSpec("zai"), twinSpec()], hooks);
 
     expect(summary).toEqual({ checked: 0, failed: 1, skipped: 0 });
-    const aliEvents = events.filter((event) => event.id === "ali");
-    const aliLast = aliEvents.at(-1);
+    const twinEvents = events.filter((event) => event.id === "twin");
+    const aliLast = twinEvents.at(-1);
     expect(aliLast?.type).toBe("finish");
     expect(aliLast?.type === "finish" && aliLast.ok).toBe(false);
   });

@@ -606,8 +606,6 @@ export async function purgeRetiredCredentialsAfterSync(
           toolName: cfg.toolName,
           identity,
           home,
-          // systemd units belong to the real home; never touch them for a relocated one.
-          ...(home === homedir() ? {} : { removeAliTimer: async () => false }),
         });
       } catch {
         // Best effort: the next sync retries.
@@ -641,7 +639,6 @@ async function scrubRetiredConflictCopies(configs: ToolConfig[], home: string, c
         if (rel) targets.set(rel, copy);
       };
       for (const path of credentialPathsForTool(cfg.toolName, configDir)) add(path, { kind: "delete" });
-      if (cfg.toolName === "ali") add(join(configDir, "console-cookie.txt"), { kind: "delete" });
       const crush = CRUSH_PROVIDER_FOR_TOOL[cfg.toolName];
       if (crush) add(join(configDir, "crush.json"), { kind: "crush", provider: crush });
       const pi = PI_PROVIDER_FOR_TOOL[cfg.toolName];

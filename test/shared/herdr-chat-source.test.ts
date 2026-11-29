@@ -125,7 +125,7 @@ describe("readHerdrChatTitle", () => {
     db.query("INSERT INTO messages VALUES (?, ?, ?, ?, ?)").run("SYNTHETIC_FIXTURE-crush-id", "zai", "assistant", "[]", 11);
     db.close();
     expect(await readHerdrChatTitle("zai", config, "/tmp/project", binding("crush", "SYNTHETIC_FIXTURE-crush-id"))).toBe("SYNTHETIC_FIXTURE improve the search results panel");
-    expect(await readHerdrChatTitle("ali", config, "/tmp/project", binding("crush", "SYNTHETIC_FIXTURE-crush-id"))).toBeNull();
+    expect(await readHerdrChatTitle("opencode", config, "/tmp/project", binding("crush", "SYNTHETIC_FIXTURE-crush-id"))).toBeNull();
   });
 
   test("reads the installed OpenCode message and text-part schema by exact session id", async () => {
