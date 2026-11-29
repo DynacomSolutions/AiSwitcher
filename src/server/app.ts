@@ -25,6 +25,7 @@ import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
 import type { LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
+import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
 import { accountKey, collectAccounts } from "../identities/account-info.ts";
 import { invalidateLimitsCache, runScanIsolated, scanTimeoutAboveTokscale } from "./workers.ts";
@@ -122,6 +123,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   /** Test seam for POST /api/gateway/identities/:tool; defaults to the gateway credential store over the admin API. */
   gatewayIdentityAdd?: (tool: string, body: unknown) => Promise<GatewayIdentityAddResult>;
   gatewayPoolMemberAdd?: typeof addGatewayPoolMember;
+  /** Creates the gateway identity and pool apps (POST /api/gateway/apps/ensure, and after a pool member is added). Absent: the route answers 503. */
+  gatewayEnsure?: GatewayEnsureLike;
   /** Test seam for the gateway renewal state on GET /api/auth/refresh; defaults to the gateway admin API. */
   gatewayRenewal?: () => Promise<GatewayRenewalView>;
   /** Test seam for GET /api/identities; defaults to the wrapped tools' registries plus the gateway-only providers (gemini). */
@@ -343,9 +346,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.post("/api/gateway/identities/:tool", async (c) =>
     c.json(await (deps.gatewayIdentityAdd ?? ((t, b) => addGatewayIdentity(t, b)))(decodeSegment(c.req.param("tool")), await c.req.json().catch(() => undefined)), 201),
   );
-  app.put("/api/gateway/pools/:tool/:pool/members/:member", async (c) =>
-    c.json(await (deps.gatewayPoolMemberAdd ?? addGatewayPoolMember)(decodeSegment(c.req.param("tool")), decodeSegment(c.req.param("pool")), decodeSegment(c.req.param("member")))),
-  );
+  app.put("/api/gateway/pools/:tool/:pool/members/:member", async (c) => {
+    const tool = decodeSegment(c.req.param("tool"));
+    const added = await (deps.gatewayPoolMemberAdd ?? addGatewayPoolMember)(tool, decodeSegment(c.req.param("pool")), decodeSegment(c.req.param("member")));
+    // A new pool member can make the pool app due. The app list shows a failure; the request does not fail for it.
+    deps.gatewayEnsure?.trigger({ provider: tool });
+    return c.json(added);
+  });
   app.post("/api/identities/:tool", async (c) => c.json(await createIdentityInRegistry(c.req.param("tool"), await c.req.json())));
   app.patch("/api/identities/:tool/:name", async (c) =>
     c.json(await updateIdentityInRegistry(c.req.param("tool"), decodeSegment(c.req.param("name")), await c.req.json())),
@@ -424,7 +431,24 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
   // Gateway apps (list, edit, rotate, revoke) through the admin API, server-side so the admin token never reaches the page.
   // The list answers "configured: false" when this process has no admin URL and token; mutations answer 503 then.
-  app.get("/api/gateway/apps", async (c) => c.json(await (deps.gatewayApps?.list ?? (() => gatewayApps.loadGatewayApps()))()));
+  app.get("/api/gateway/apps", async (c) => {
+    const view = await (deps.gatewayApps?.list ?? (() => gatewayApps.loadGatewayApps()))();
+    // The last automatic-app run, so a failed create shows on the console instead of staying in a log.
+    const ensure = deps.gatewayEnsure?.status();
+    return c.json(ensure && (ensure.error || ensure.pendingDelivery.length > 0) ? { ...view, ensureError: ensure.error ?? `token not delivered for: ${ensure.pendingDelivery.join(", ")}` } : view);
+  });
+  // Creates the identity and pool apps that are missing (no token in the answer). Safe to repeat.
+  app.post("/api/gateway/apps/ensure", async (c) => {
+    if (!deps.gatewayEnsure) throw new HttpError(503, "automatic gateway apps are not running");
+    const body = (await c.req.json().catch(() => ({}))) as { provider?: unknown; identity?: unknown };
+    const scope = { ...(typeof body.provider === "string" ? { provider: body.provider } : {}), ...(typeof body.identity === "string" ? { identity: body.identity } : {}) };
+    try {
+      return c.json(await deps.gatewayEnsure.run(scope));
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(502, e instanceof Error ? e.message.replace(/\s+/g, " ").slice(0, 300) : "gateway apps ensure failed");
+    }
+  });
   app.put("/api/gateway/apps/:name", async (c) => {
     const patch = gatewayApps.parseGatewayAppPatch(await c.req.json().catch(() => undefined));
     return c.json(await (deps.gatewayApps?.update ?? ((n, p) => gatewayApps.updateGatewayApp(n, p)))(decodeSegment(c.req.param("name")), patch));

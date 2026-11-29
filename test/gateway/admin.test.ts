@@ -51,6 +51,29 @@ describe("admin api", () => {
     expect(identities).toEqual([{ identity: "codex-member", requestId: redeemRequestId }]);
   });
 
+  test("a create-only PUT (If-None-Match: *) creates a free name and never changes an existing app", async () => {
+    const once = (name: string, over: object = {}) => call(`/apps/${name}`, { method: "PUT", headers: { "if-none-match": "*" }, body: JSON.stringify({ ...body, ...over }) });
+    expect((await once("co")).status).toBe(201);
+    const again = await once("co", { owner: "intruder", target: { kind: "pin", identity: "id2" } });
+    expect(again.status).toBe(409);
+    const view = (await (await call("/apps/co")).json()) as { owner: string; target: { identity: string } };
+    expect(view.owner).toBe("o");
+    expect(view.target.identity).toBe("id1");
+    // Without the header the same PUT still updates (the console edit and the CLI rely on it).
+    expect((await put("co", { owner: "o3" })).status).toBe(200);
+    // Two racing creators (the read of both saw no app): exactly one gets 201.
+    const results = await Promise.all([once("race"), once("race"), once("race")]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409, 409]);
+  });
+
+  test("a create-only PUT on a revoked name answers 409 and keeps it revoked", async () => {
+    expect((await put("gone")).status).toBe(201);
+    expect((await call("/apps/gone/revoke", { method: "POST" })).status).toBe(200);
+    const res = await call("/apps/gone", { method: "PUT", headers: { "if-none-match": "*" }, body: JSON.stringify(body) });
+    expect(res.status).toBe(409);
+    expect(((await (await call("/apps/gone")).json()) as { state: string }).state).toBe("revoked");
+  });
+
   test("a gemini app has the gemini style only", async () => {
     expect((await put("gem", { provider: "gemini", style: "gemini", target: { kind: "pool" } })).status).toBe(201);
     expect(((await (await call("/apps/gem")).json()) as { style: string }).style).toBe("gemini");

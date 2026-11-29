@@ -12,6 +12,7 @@ import { PoolSwapScheduler } from "../identities/pool/scheduler.ts";
 import { allAdapters } from "../identities/pool/registry.ts";
 import { LoginFlowManager } from "./login-flows.ts";
 import { GeminiLoginManager } from "./gemini-login.ts";
+import { GatewayAppsEnsurer } from "./gateway-ensure.ts";
 import { clearServerState, consoleWebDir, newConsoleToken, writeServerState } from "./state.ts";
 import { ensureUsableCwd } from "../shared/exec.ts";
 import type { ConsoleAppDeps } from "./app.ts";
@@ -149,9 +150,11 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   // Daemon-managed per-identity login flows (real CLI logins with piped
   // stdio / a script PTY). AIS_AUTH_REFRESH_INTERVAL_MS=0 does not affect
   // these: a login flow is always user-initiated, never scheduled.
-  const loginFlows = new LoginFlowManager();
+  // Automatic gateway apps (owner rule 29 Nov): a sign-in, a pool member, start-up and a 10-minute pass create the missing apps.
+  const gatewayEnsure = new GatewayAppsEnsurer();
+  const loginFlows = new LoginFlowManager({ onSignedIn: (provider, identity) => gatewayEnsure.trigger({ provider, identity }) });
   // Google One AI (Antigravity) sign-in: the console runs the OAuth code flow itself (no CLI to spawn).
-  const geminiLogins = new GeminiLoginManager();
+  const geminiLogins = new GeminiLoginManager({ onSignedIn: (provider, identity) => gatewayEnsure.trigger({ provider, identity }) });
 
   // Daemon-side spend guard: periodic account-state cycle, cache writes for
   // the launch gate, and breach-transition session kills. The interval (and
@@ -220,6 +223,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     ...(resetExpiryPush ? { resetExpiryPush } : {}),
     loginFlows,
     geminiLogins,
+    gatewayEnsure,
     ...(browserAuth ? { browserAuth } : {}),
     ...(options.distDir ? { distDir: options.distDir } : {}),
   };
@@ -297,6 +301,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
 
   if (options.managed !== false) {
     warmUsageCaches();
+    gatewayEnsure.start();
     const actualPort = server.port ?? port;
     await writeServerState({ pid: process.pid, port: actualPort, token, startedAt: new Date().toISOString() });
     // A detached daemon still belongs to the SPAWNING terminal's process
@@ -326,6 +331,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       resetExpiryPush?.stop();
       loginFlows.stop();
       geminiLogins.stop();
+      gatewayEnsure.stop();
       void widgetsServer?.stop(false);
       void stopServerAfterDrain(server, lifecycle).then(finishShutdownWhenDrained);
     };

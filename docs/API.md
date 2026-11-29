@@ -686,6 +686,16 @@ minted token with `deliveryError`.
 
 `POST /api/gateway/apps/:name/revoke` revokes the app at once (final).
 
+`POST /api/gateway/apps/ensure` creates the identity and pool apps that are missing (owner rule, 29 Nov). It uses the
+console mutation guard. Optional body `{ provider?, identity? }` limits the run. It answers `{ at, created[], existing[],
+failed[] }`. An entry is `{ name, provider, target }`; a failure is `{ provider, target, reason }`. No token appears in
+the answer. It is safe to repeat: a target that has an active app under any name is `existing`. A gateway that is not
+configured answers 503 and an unreachable one answers 502. `GET /api/gateway/apps` adds `ensureError` when the last
+run failed or left a token undelivered (never when no gateway admin is configured). The run creates apps with the
+gateway admin's create-only write: `PUT /apps/:name` with `If-None-Match: *` answers 201 for a free name and 409 for a
+name that exists, active or revoked, and changes nothing. The same run happens after a sign-in, after
+`PUT /api/gateway/pools/:tool/:pool/members/:member`, at console start-up and every 10 minutes.
+
 ### Gateway identities
 
 `PUT /api/gateway/pools/:tool/:pool/members/:member` adds an existing Claude or Codex identity by canonical name. It uses the console mutation guard and a version-checked registry write. Repeating it returns `changed: false` without a write. It neither creates a login nor changes the active account. A missing pool or member returns 404; retired, nested, Bedrock or disallowed members and concurrent edits return 409.

@@ -222,6 +222,22 @@ export class CachedGatewayStore implements GatewayStore {
     if (!this.tokens.has(app.name)) this.tokens.set(app.name, []);
   }
 
+  async createApp(app: GatewayApp): Promise<boolean> {
+    if (this.apps.has(app.name)) return false;
+    if (!(await this.inner.createApp(app))) {
+      // Another replica holds the name: learn its row (revoked included).
+      await this.refreshApp(app.name).catch(() => undefined);
+      return false;
+    }
+    // A revoke notice that arrived during the write wins: never put "active" over it.
+    if (this.apps.get(app.name)?.state !== "revoked") {
+      this.bump(app.name);
+      this.apps.set(app.name, { ...app });
+      if (!this.tokens.has(app.name)) this.tokens.set(app.name, []);
+    }
+    return true;
+  }
+
   async addToken(rec: TokenRecord): Promise<void> {
     if (this.apps.get(rec.app)?.state === "revoked") throw new AppRevokedError(rec.app);
     try {

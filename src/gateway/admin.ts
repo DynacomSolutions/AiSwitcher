@@ -669,6 +669,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // A fresh read from the database: a revoked app is final and never changed or reused.
     const existing = await read.getApp(name);
     if (existing?.state === "revoked") return err(409, revokedMessage(name));
+    // Create-only (`If-None-Match: *`): never changes an app that exists, so a racing replica cannot re-point it.
+    const createOnly = c.req.header("if-none-match")?.trim() === "*";
+    if (createOnly && existing) return err(409, `app "${name}" already exists`);
     try {
     for (const identity of parsed.target.kind === "pin" ? [parsed.target.identity] : []) {
       const state = (await deps.identityState?.(parsed.provider, identity)) ?? "ok";
@@ -688,7 +691,12 @@ export function createAdminApp(deps: AdminDeps): Hono {
       ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
     };
     try {
-      await store.putApp(app);
+      if (createOnly) {
+        // The store insert is atomic: of two racing creators exactly one gets true.
+        if (!(await store.createApp(app))) return err(409, `app "${name}" already exists`);
+      } else {
+        await store.putApp(app);
+      }
     } catch (e) {
       if (e instanceof AppRevokedError) return err(409, e.message);
       throw e;

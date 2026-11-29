@@ -29,6 +29,8 @@ export interface GatewayStore {
   listApps(): Promise<GatewayApp[]>;
   /** Creates or updates an app. Throws AppRevokedError when the stored app is revoked (a revoked app is never changed). */
   putApp(app: GatewayApp): Promise<void>;
+  /** Creates an app only when its name is free (active or revoked). False, and no change, when any app already holds the name. */
+  createApp(app: GatewayApp): Promise<boolean>;
   /** Adds a token only to an existing active app; throws AppRevokedError otherwise. */
   addToken(rec: TokenRecord): Promise<void>;
   tokensFor(app: string): Promise<TokenRecord[]>;
@@ -143,6 +145,13 @@ export class MemoryGatewayStore implements GatewayStore {
     if (this.apps.get(app.name)?.state === "revoked") throw new AppRevokedError(app.name);
     this.apps.set(app.name, { ...app });
     this.changed(app.name);
+  }
+
+  async createApp(app: GatewayApp): Promise<boolean> {
+    if (this.apps.has(app.name)) return false;
+    this.apps.set(app.name, { ...app });
+    this.changed(app.name);
+    return true;
   }
 
   async addToken(rec: TokenRecord): Promise<void> {

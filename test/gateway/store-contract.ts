@@ -52,6 +52,20 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect((await s.getApp("a"))?.state).toBe("revoked");
   });
 
+  test("createApp inserts only when the name is free and never changes an existing app", async () => {
+    const s = await makeStore();
+    expect(await s.createApp(base)).toBe(true);
+    // Two creators of one name: exactly one wins, the other changes nothing.
+    expect(await s.createApp({ ...base, owner: "other", target: { kind: "pool" } })).toBe(false);
+    expect(await s.getApp("a")).toEqual(base);
+    // A revoked app keeps its name too.
+    await s.revokeApp("a");
+    expect(await s.createApp(base)).toBe(false);
+    expect((await s.getApp("a"))?.state).toBe("revoked");
+    const racers = await Promise.all([1, 2, 3].map((n) => s.createApp({ ...base, name: "b", owner: `o${n}` })));
+    expect(racers.filter(Boolean)).toHaveLength(1);
+  });
+
   test("tokens add and list per app", async () => {
     const s = await makeStore();
     await s.putApp(base);
