@@ -3,7 +3,7 @@ export const AUTO_RESET_PROVIDERS = ["codex", "claude"] as const;
 export type AutoResetProvider = (typeof AUTO_RESET_PROVIDERS)[number];
 
 /** Gateway providers that have no reset API. The console shows them as not supported. */
-export const AUTO_RESET_UNSUPPORTED = ["kimi", "zai", "grok", "ali", "opencode"] as const;
+export const AUTO_RESET_UNSUPPORTED = ["kimi", "zai", "grok", "ali", "opencode", "gemini"] as const;
 export type AutoResetUnsupportedProvider = (typeof AUTO_RESET_UNSUPPORTED)[number];
 
 export const AUTO_RESET_UNSUPPORTED_REASON = "This provider has no reset credit or grant API.";

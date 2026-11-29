@@ -24,6 +24,7 @@ import {
 } from "../identities/tool-configs.ts";
 import type { Identity, ToolConfig } from "../identities/types.ts";
 import { readZaiApiKey } from "../identities/zai-auth.ts";
+import { GEMINI_GRANT_FILE, geminiRegistryPath, readGeminiGrant } from "./gemini-grant.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
@@ -91,6 +92,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `zai --identity=${identity} auth login`;
     case "opencode":
       return `opencode --identity=${identity}, then sign in when it asks`;
+    case "gemini":
+      return `sign in to Google again in the console (Gemini login for "${identity}")`;
   }
 }
 
@@ -114,7 +117,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<GatewayProvider, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -123,6 +126,12 @@ const TOOL_CONFIGS: Record<GatewayProvider, ToolConfig> = {
   ali: ALI_CONFIG,
   opencode: OPENCODE_CONFIG,
 };
+
+/**
+ * The registry file that lists a provider's identities. Gemini is not a wrapped tool: its members live in the gateway's own member
+ * store (gemini-grant.ts), so it has a registry of its own and no tool config.
+ */
+export const registryPathFor = (provider: GatewayProvider): string => (provider === "gemini" ? geminiRegistryPath() : TOOL_CONFIGS[provider].identitiesJsonPath);
 
 /** Files whose mtimes decide a reload. */
 function watchedFiles(provider: GatewayProvider, dir: string): string[] {
@@ -162,6 +171,8 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
       return join(dir, "crush.json");
     case "opencode":
       return join(dir, "data", "opencode", "auth.json");
+    case "gemini":
+      return join(dir, GEMINI_GRANT_FILE);
   }
 }
 
@@ -204,6 +215,10 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
     case "ali": {
       const key = await readAliApiKey(dir);
       return key ? { identity, accessToken: key } : undefined;
+    }
+    case "gemini": {
+      const grant = await readGeminiGrant(dir);
+      return grant ? { identity, accessToken: grant.accessToken, expiresAtMs: grant.expiresAt, projectId: grant.projectId } : undefined;
     }
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;
@@ -401,7 +416,7 @@ export class CredentialCache {
       const configDir = await this.deps.resolveConfigDir(provider, identity);
       if (configDir) found = { name: identity, label: identity, configDir };
     } else {
-      const file = await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
+      const file = await loadIdentitiesFile(registryPathFor(provider));
       found = findIdentityByNameOrAlias(file.identities, identity);
     }
     if (!found) throw new GatewayCredentialError("unknown-identity", provider, identity);

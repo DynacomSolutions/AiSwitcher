@@ -20,7 +20,10 @@ const MODEL_CALL_PATH = /^(?:\/v\d+|(?:\/backend-api)?\/codex|\/api\/(?:coding\/
 /**
  * True for inference calls that can replay after confirmed quota exhaustion. Create calls can have side effects.
  */
-export const isModelCall = (method: string, rest: string): boolean => method.toUpperCase() === "POST" && MODEL_CALL_PATH.test(rest);
+/** Gemini model calls: `/v1beta/models/<id>:generateContent` and `:streamGenerateContent`. `:countTokens` spends no quota and is not replayed. */
+const GEMINI_MODEL_CALL_PATH = /^\/(?:v1(?:beta|alpha)?\/)?models\/[^/:]+:(?:stream)?generateContent\/?$/;
+
+export const isModelCall = (method: string, rest: string): boolean => method.toUpperCase() === "POST" && (MODEL_CALL_PATH.test(rest) || GEMINI_MODEL_CALL_PATH.test(rest));
 
 /** What the bounded SSE prefix says. `pending`: pre-content events continue. `pass`: content starts. `error`: an error event starts. */
 export type FirstEvent = { state: "pending" } | { state: "pass" } | { state: "error"; errorType?: string; errorCode?: string; errorMessage?: string; requestId?: string };

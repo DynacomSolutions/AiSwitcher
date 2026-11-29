@@ -60,7 +60,7 @@ import type { ChatStore } from "./chat/types.ts";
 import { createModelsCheckCache, runModelsCheck } from "./models-check.ts";
 import { listAppModels } from "./models-union.ts";
 import { CachedGatewayStore } from "./cache-store.ts";
-import { CredentialCache, GatewayCredentialError, loginCommand, type RefreshFn } from "./credentials.ts";
+import { CredentialCache, GatewayCredentialError, loginCommand, registryPathFor, type RefreshFn } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, providerError } from "./errors.ts";
 import { errorTag, LedgerBuffer } from "./ledger-buffer.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
@@ -433,7 +433,7 @@ export async function onlyManaged(provider: string, names: string[], isManaged: 
 }
 
 async function defaultPoolMembers(provider: GatewayProvider): Promise<string[]> {
-  return appPoolMemberNames(await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath));
+  return appPoolMemberNames(await loadIdentitiesFile(registryPathFor(provider)));
 }
 
 /**
@@ -491,7 +491,7 @@ async function defaultBrowserIdentityExists(name: string): Promise<string | unde
 }
 
 async function defaultIdentityState(provider: GatewayProvider, name: string): Promise<IdentityState> {
-  const file = await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
+  const file = await loadIdentitiesFile(registryPathFor(provider));
   const found = findIdentityByNameOrAlias(file.identities, name);
   return !found ? "missing" : isRetired(found) ? "retired" : isSwapPool(found) ? "pool" : "ok";
 }
@@ -524,7 +524,7 @@ export function createCanonicalResolver(
   };
 }
 
-const canonicalResolver = () => createCanonicalResolver(async (provider) => (await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath)).identities);
+const canonicalResolver = () => createCanonicalResolver(async (provider) => (await loadIdentitiesFile(registryPathFor(provider))).identities);
 
 /** Reasons only: errors from the store or filesystem can carry connection strings or paths. */
 const describe = (err: unknown): string => {
@@ -1157,7 +1157,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
   const clock = () => now().getTime();
   async function namedPools(provider: GatewayProvider): Promise<NamedGatewayPool[]> {
-    const file = await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
+    const file = await loadIdentitiesFile(registryPathFor(provider));
     const members = await poolMembers(provider);
     const names = await Promise.all(members.map((name) => canonical(provider, name)));
     return namedGatewayPools(file, names).map(({ name, members }) => ({ tool: provider, pool: name, members }));

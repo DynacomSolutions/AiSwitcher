@@ -36,7 +36,7 @@ export interface ModelsDetail {
   entry?: ModelsCheckEntry;
 }
 
-const PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"];
+const PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
 
 export function indexRow(e: ModelsCheckEntry): ModelsIndexRow {
   const failed = e.upstream.stages.find((s) => !s.ok);

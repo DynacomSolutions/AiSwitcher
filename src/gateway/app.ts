@@ -26,6 +26,7 @@ import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
 import { poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
+import { geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { collapseSlashes, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
@@ -387,11 +388,12 @@ function subscriptionResetAt(bytes: Uint8Array): number | undefined {
     const top = JSON.parse(new TextDecoder().decode(bytes)) as { resets_at?: unknown; error?: { resets_at?: unknown }; response?: { error?: { resets_at?: unknown } } };
     const value = top.error?.resets_at ?? top.response?.error?.resets_at ?? top.resets_at;
     const reset = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
-    return Number.isFinite(reset) && reset > 0 ? Math.floor(reset) : undefined;
+    return Number.isFinite(reset) && reset > 0 ? Math.floor(reset) : geminiQuotaResetAt(bytes, Date.now());
   } catch { return undefined; }
 }
 
 function isSubscriptionUsageBody(bytes: Uint8Array): boolean {
+  if (geminiQuotaExhausted(bytes)) return true;
   try {
     const top = JSON.parse(new TextDecoder().decode(bytes)) as { type?: unknown; code?: unknown; message?: unknown; error?: { type?: unknown; code?: unknown; message?: unknown } };
     const error = top.error;
@@ -892,7 +894,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return out.res;
     }
     if (modelsList) {
-      const listed = await poolModels({ app, deps, style, url: modelsList.url + url.search, incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one" });
+      const listed = await poolModels({ app, deps, style, url: modelsList.url + url.search, incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
       req.signal.removeEventListener("abort", onAbort);
       if (listed.status < 400) {
         record(identityForRow, "ok", listed.status, undefined, false);
@@ -930,7 +932,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
-  model = requestModel(body);
+  model = adapter.modelFromPath?.(rest) ?? requestModel(body);
+  // A provider that rewrites the request (Gemini) needs the whole body: a body over the replay cap is not wrapped.
+  if (adapter.prepare && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
   if (!side && app.models && app.models.length > 0 && body.kind === "stream") {
@@ -1438,7 +1442,32 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       init.body = body.stream;
       init.duplex = "half";
     }
-    return deps.fetch(upstreamUrl, init).then((res) => {
+    let target = upstreamUrl;
+    let fallback: string | undefined;
+    if (adapter.prepare && route === undefined) {
+      // The provider rewrites the client's call (Gemini: the v1internal envelope, its own URL and its fallback host).
+      const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined });
+      if (!prepared) return Promise.resolve(providerError(style, 404, "this path is not available through the gateway", "path_denied"));
+      if ("refuse" in prepared) return Promise.resolve(providerError(style, prepared.refuse.status, prepared.refuse.message, prepared.refuse.slug));
+      target = prepared.url;
+      fallback = prepared.fallbackUrl;
+      init.body = prepared.body;
+    }
+    const sendOnce = async (to: string): Promise<Response> => deps.fetch(to, init);
+    const attemptSend = fallback === undefined ? sendOnce(target) : sendOnce(target).then(
+      async (res) => {
+        // The first host failed (not found, or a server fault that is not a model overload): the second host gets the same body once.
+        // A refusal about the account (401, 403, 412) or a rate limit never goes to the second host.
+        if (res.status !== 404 && res.status !== 500 && res.status !== 502 && res.status !== 504) return res;
+        await discard(res);
+        return sendOnce(fallback!);
+      },
+      (err: unknown) => {
+        if (signal.aborted) throw err;
+        return sendOnce(fallback!);
+      },
+    );
+    return attemptSend.then((res) => {
       if (autoReset && res.status === 429) {
         const receivedAt = performance.now();
         const provider429At = deps.now().getTime();
@@ -2042,6 +2071,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // The upstream has answered: no replay is possible or needed any more, so the request bytes can go.
   body = { kind: "none" };
   releaseBody?.();
+  // The provider's answer is rewritten for the client (Gemini: the envelope is removed, a suspension gets a plain message)
+  // after every quota and failover decision, so the tap and the client see the same bytes.
+  if (adapter.transformResponse) up = await adapter.transformResponse(up);
   const headers = new Headers(up.headers);
   headers.delete(SUBSCRIPTION_EXHAUSTED_HEADER);
   headers.delete(SUBSCRIPTION_RESET_HEADER);

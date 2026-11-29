@@ -73,7 +73,7 @@ interface AppBody {
 }
 
 /** Providers with one API style only; kimi and zai offer both, so the caller must choose. */
-const FIXED_STYLE: Record<string, string> = { claude: "anthropic", ali: "anthropic", codex: "openai", grok: "openai", opencode: "openai" };
+const FIXED_STYLE: Record<string, string> = { claude: "anthropic", ali: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini" };
 const CHOOSE_STYLE = new Set(["kimi", "zai"]);
 
 export class Admin {

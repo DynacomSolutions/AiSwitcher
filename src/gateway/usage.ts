@@ -322,6 +322,7 @@ export class UsageTap {
     this.noteError(root, eventName);
     if (this.style === "anthropic") this.applyAnthropic(root);
     else if (this.style === "openai-responses") this.applyResponses(root);
+    else if (this.style === "gemini") this.applyGemini(root);
     else this.applyChat(root);
   }
 
@@ -382,6 +383,32 @@ export class UsageTap {
     const prompt = num(u.input_tokens);
     if (prompt === undefined) return;
     this.setOpenAi(prompt, num(u.output_tokens), isObj(u.input_tokens_details) ? num(u.input_tokens_details.cached_tokens) : undefined);
+  }
+
+  /**
+   * Gemini (the answer after the gateway removed the v1internal envelope): `usageMetadata` is cumulative, so the latest event wins.
+   * `promptTokenCount` includes the cached tokens (as OpenAI's does); thinking tokens are billed as output, so they join the output.
+   * Tool-use prompt tokens are not read. `modelVersion` names the model; `finishReason` and `functionCall` parts give the metadata.
+   */
+  private applyGemini(root: Obj): void {
+    this.setModel(root.modelVersion);
+    this.noteGeminiMeta(root);
+    const u = root.usageMetadata;
+    if (!isObj(u)) return;
+    const prompt = num(u.promptTokenCount);
+    if (prompt === undefined) return;
+    this.setOpenAi(prompt, (num(u.candidatesTokenCount) ?? 0) + (num(u.thoughtsTokenCount) ?? 0), num(u.cachedContentTokenCount));
+  }
+
+  /** Gemini: `finishReason` of a candidate, and `functionCall` parts (name only; no arguments are read). */
+  private noteGeminiMeta(root: Obj): void {
+    if (!Array.isArray(root.candidates)) return;
+    for (const candidate of root.candidates) {
+      if (!isObj(candidate)) continue;
+      this.noteStop(candidate.finishReason);
+      const parts = isObj(candidate.content) && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+      for (const part of parts) if (isObj(part) && isObj(part.functionCall)) this.noteTool(part.functionCall.name);
+    }
   }
 
   private applyChat(root: Obj): void {

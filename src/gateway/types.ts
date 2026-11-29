@@ -1,7 +1,7 @@
-export type GatewayProvider = "claude" | "codex" | "kimi" | "grok" | "zai" | "ali" | "opencode";
+export type GatewayProvider = "claude" | "codex" | "kimi" | "grok" | "zai" | "ali" | "opencode" | "gemini";
 
 /** Kimi and Z.AI choose one style; the other providers have a fixed style. */
-export type ApiStyle = "anthropic" | "openai";
+export type ApiStyle = "anthropic" | "openai" | "gemini";
 
 export interface GatewayApp {
   name: string;
@@ -223,4 +223,16 @@ export interface UsageHistoryFilter {
 /** A stored history row, with the time of its latest import. */
 export interface UsageHistoryStored extends UsageHistoryRow {
   importedAt: string;
+}
+
+/**
+ * The stored login of one Gemini (Google One AI Ultra, Antigravity) member. The console login writes it, the gateway reads it
+ * (`gemini-grant.ts`). `expiresAt` is epoch milliseconds. `projectId` is the Cloud Code project that `loadCodeAssist` named for the
+ * account; every upstream call carries it. Never serialised into a log, an answer or an error.
+ */
+export interface GeminiGrant {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  projectId: string;
 }
