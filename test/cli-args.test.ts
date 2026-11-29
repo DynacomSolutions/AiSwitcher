@@ -113,12 +113,6 @@ describe("detectNonInteractiveHint", () => {
     expect(detectNonInteractiveHint("zai", ["-p", "hello"])).toBe(false);
   });
 
-  test("ali: a leading `run` subcommand is non-interactive (ali's real binary is also crush)", () => {
-    expect(detectNonInteractiveHint("ali", ["run", "hello"])).toBe(true);
-    expect(detectNonInteractiveHint("ali", ["hello"])).toBe(false);
-    expect(detectNonInteractiveHint("ali", ["-p", "hello"])).toBe(false);
-  });
-
   test("pi: print mode and package commands are non-interactive", () => {
     expect(detectNonInteractiveHint("pi", ["-p", "hello"])).toBe(true);
     expect(detectNonInteractiveHint("pi", ["install", "npm:extension"])).toBe(true);
@@ -158,11 +152,6 @@ describe("resolveNestedIdentity", () => {
   test("works the same for zai as every other tool", () => {
     expect(resolveNestedIdentity("zai", "identity-a", undefined)).toBe("identity-a");
     expect(() => resolveNestedIdentity("zai", "identity-a", "personal")).toThrow("active identity is 'identity-a'");
-  });
-
-  test("works the same for ali as every other tool", () => {
-    expect(resolveNestedIdentity("ali", "identity-a", undefined)).toBe("identity-a");
-    expect(() => resolveNestedIdentity("ali", "identity-a", "personal")).toThrow("active identity is 'identity-a'");
   });
 
   test("works the same for pi as every other tool", () => {

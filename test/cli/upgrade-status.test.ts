@@ -8,14 +8,14 @@ import {
   type UpgradeRow,
 } from "../../src/cli/upgrade-status.ts";
 
-const rows = (): UpgradeRow[] => createUpgradeRows(["claude", "zai", "ali"]);
+const rows = (): UpgradeRow[] => createUpgradeRows(["claude", "zai", "twin"]);
 
 describe("createUpgradeRows", () => {
   test("seeds every tool as a pending row in plan order", () => {
     expect(rows()).toEqual([
       { id: "claude", status: "pending" },
       { id: "zai", status: "pending" },
-      { id: "ali", status: "pending" },
+      { id: "twin", status: "pending" },
     ]);
   });
 });
@@ -36,8 +36,8 @@ describe("applyUpgradeEvent", () => {
   });
 
   test("skip records the reason, e.g. a deduped shared installer", () => {
-    const next = applyUpgradeEvent(rows(), { type: "skip", id: "ali", detail: "shares installer with zai" });
-    expect(next[2]).toEqual({ id: "ali", status: "skipped", detail: "shares installer with zai" });
+    const next = applyUpgradeEvent(rows(), { type: "skip", id: "twin", detail: "shares installer with zai" });
+    expect(next[2]).toEqual({ id: "twin", status: "skipped", detail: "shares installer with zai" });
   });
 
   test("is pure: the input array is never mutated and unknown ids are ignored", () => {

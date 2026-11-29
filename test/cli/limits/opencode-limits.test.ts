@@ -61,19 +61,17 @@ async function writeV2CredentialRows(identity: Identity, rows: V2CredentialFixtu
 }
 
 describe("fetchableOpencodeProviders", () => {
-  test("keeps providers with a usable key, dropping native-covered and unknown ones", () => {
+  test("keeps providers with a usable key, dropping unknown ones", () => {
     // Hyphenated ids are what OpenCode actually writes on disk (confirmed
     // live 2026-09-03); the underscore spellings appear in tokscale output
     // and are aliased separately in usage/providers.ts.
     const auth: OpencodeAuthFile = {
       "zai-coding-plan": { type: "api", key: "zai-key" },
       "opencode-go": { type: "api", key: "go-key" },
-      "alibaba-token-plan": { type: "api", key: "ali-key" },
       "some-future-provider": { type: "api", key: "k" },
       empty_key: { type: "api" },
     };
-    // alibaba is native-covered (ali's console-cookie fetch is the only
-    // path to its quota), unknown ids are never guessed at, and a keyless
+    // Unknown ids are never guessed at, and a keyless
     // entry has nothing to fetch with. zai and opencode-go both have live
     // quota endpoints.
     expect(fetchableOpencodeProviders(auth)).toEqual([
@@ -120,9 +118,9 @@ describe("fetchOpencodeLimits", () => {
     expect(explicit[0]!.error).toContain("no readable OpenCode auth.json");
   });
 
-  test("with only native-covered providers, an unscoped report contributes nothing; explicit still answers", async () => {
+  test("with only unknown providers, an unscoped report contributes nothing; explicit still answers", async () => {
     const identity = await makeIdentity({
-      alibaba_token_plan: { type: "api", key: "ali-key" },
+      other_plan: { type: "api", key: "k" },
     });
     expect(await fetchOpencodeLimits(identity)).toEqual([]);
     const explicit = await fetchOpencodeLimits(identity, true);
@@ -191,15 +189,15 @@ describe("fetchOpencodeLimits", () => {
     }
   });
 
-  test("a readable v2 db holding only a native-covered provider reports no fetchable providers, not an unreadable store", async () => {
+  test("a readable v2 db holding only an unknown provider reports no fetchable providers, not an unreadable store", async () => {
     // The store WAS read fine; it just has nothing this adapter can fetch
-    // (alibaba's quota comes from the ali tool's console-cookie path).
+    // (an unknown provider id is never guessed at).
     const identity = await makeIdentity(undefined);
     await writeV2CredentialRows(identity, [
       {
-        id: "cred-SYNTHETIC_FIXTURE-v2-alibaba",
-        integrationId: "alibaba-token-plan",
-        value: { type: "key", key: "SYNTHETIC_FIXTURE-v2-alibaba-key" },
+        id: "cred-SYNTHETIC_FIXTURE-v2-other",
+        integrationId: "other-plan",
+        value: { type: "key", key: "SYNTHETIC_FIXTURE-v2-other-key" },
         active: 1,
         timeUpdated: 1761000000000,
       },

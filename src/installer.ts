@@ -23,7 +23,6 @@ const TOOLS = [
   { value: "grok", label: "Grok", hint: "proxies the real `grok` CLI" },
   { value: "kimi", label: "Kimi Code", hint: "proxies the real `kimi` CLI" },
   { value: "zai", label: "ZAI", hint: "proxies the real `crush` CLI (github.com/charmbracelet/crush), pointed at the ZAI/Z.ai provider" },
-  { value: "ali", label: "Alibaba", hint: "proxies the real `crush` CLI (github.com/charmbracelet/crush), pointed at Alibaba Cloud Model Studio's Token plan" },
   { value: "pi", label: "Pi", hint: "proxies the multi-provider `pi` coding-agent CLI" },
   { value: "opencode", label: "OpenCode", hint: "proxies the multi-provider `opencode` coding-agent CLI" },
 ] as const;

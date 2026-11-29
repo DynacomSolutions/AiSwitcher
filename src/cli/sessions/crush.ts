@@ -17,8 +17,8 @@ import {
 import { TurnCollector } from "./turn-collector.ts";
 
 /**
- * Crush-backed session trees + normalized transcripts, shared by the two
- * crush-proxy tools (zai, ali) the same way resume/crush-resume.ts is.
+ * Crush-backed session trees + normalized transcripts, for the
+ * crush-proxy tool (zai) the same way resume/crush-resume.ts is.
  *
  * Storage: `<CRUSH_GLOBAL_DATA>/projects.json` maps project directories to
  * project-local `<data_dir>/crush.db` SQLite files (one dotdir per project,
@@ -139,7 +139,7 @@ async function newestDbMtimeMs(dbPath: string): Promise<number | undefined> {
 }
 
 export async function readCrushTree(
-  toolName: "zai" | "ali",
+  toolName: "zai",
   identity: Identity,
   dataSubdir: string,
   providerId: string,
@@ -241,7 +241,7 @@ async function locateCrushSession(
 }
 
 export async function readCrushTranscript(
-  toolName: "zai" | "ali",
+  toolName: "zai",
   identity: Identity,
   dataSubdir: string,
   providerId: string,

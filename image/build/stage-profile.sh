@@ -4,7 +4,7 @@
 # binary and the image build time. Optionally add the test-only
 # package list. Runs as the build user; mkarchiso fixes ownership later.
 # Usage: stage-profile.sh <profile-dir> <stage-dir>
-#   <stage-dir>/dist/{ais,claude,codex,grok,kimi,zai,ali,pi,opencode}
+#   <stage-dir>/dist/{ais,claude,codex,grok,kimi,zai,pi,opencode}
 #   <stage-dir>/herdr
 set -euo pipefail
 export LC_ALL=C
@@ -35,12 +35,12 @@ for file in "$repo"/image/lib/*; do
 done
 
 install -d -m 0755 "$root/usr/local/bin" "$root/usr/bin" "$root/usr/lib/ais-live/shims"
-for tool in ais claude codex grok kimi zai ali pi opencode; do
+for tool in ais claude codex grok kimi zai pi opencode; do
   [[ -f $stage/dist/$tool && -x $stage/dist/$tool ]] || die "missing compiled tool: $tool"
 done
 install -m 0755 "$stage/dist/ais" "$root/usr/local/bin/ais"
 ln -sfn ../local/bin/ais "$root/usr/bin/ais"
-for tool in claude codex grok kimi zai ali pi opencode; do
+for tool in claude codex grok kimi zai pi opencode; do
   install -m 0755 "$stage/dist/$tool" "$root/usr/lib/ais-live/shims/$tool"
 done
 

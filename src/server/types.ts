@@ -224,9 +224,9 @@ export interface AuthEntryDto {
   /** ISO timestamp when the stored credential expires, when its shape
    * exposes one. Absent for static keys and unreadable shapes. */
   expiresAt?: string;
-  /** ali only: last successful daemon-side console-cookie refresh. */
+  /** Last successful daemon-side refresh. */
   lastRefreshAt?: string;
-  /** ali only: last daemon-side refresh error, if any. */
+  /** Last daemon-side refresh error, if any. */
   refreshError?: string;
   /** The account this identity's login belongs to (email or label, never a secret). */
   account?: AccountWithShared;

@@ -4,7 +4,7 @@ import type { TokscaleEntry, TokscaleReport } from "../cli/usage/tokscale.ts";
 import { loadAll, type LoadedFile } from "../cli/identities/resolve-tool.ts";
 import { aisNativeTokscaleConfigDir, readTokscaleBucketTimezone, tokscalePinnedZone, addDailyTotals, mergeDailyTotals, type DailyTotals } from "../cli/usage/tokscale.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
-import { GATEWAY_REFRESH_TOOLS, listAliAccounts, listGatewayManagedAccounts } from "../identities/gateway-managed.ts";
+import { GATEWAY_REFRESH_TOOLS, listGatewayManagedAccounts } from "../identities/gateway-managed.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../gateway/usage-view.ts";
 
@@ -31,7 +31,6 @@ const PROVIDER_BY_TOOL: Record<string, string> = {
   grok: "xai",
   kimi: "kimi",
   zai: "zai",
-  ali: "alibaba",
   opencode: "opencode-go",
 };
 /** The reverse map, to find the registry a gateway-only identity belongs to. */
@@ -141,7 +140,7 @@ export interface ManagedUsageAccount {
 
 /**
  * The identities the gateway manages, from the host registries (the same set the host refreshers skip, see
- * identities/gateway-managed.ts): every live identity of a tool the gateway serves, plus its ali browser sessions.
+ * identities/gateway-managed.ts): every live identity of a tool the gateway serves.
  * The merge needs it when the gateway read fails, because there are no ledger rows to name them then.
  */
 export async function listManagedUsageAccounts(): Promise<ManagedUsageAccount[]> {
@@ -149,7 +148,6 @@ export async function listManagedUsageAccounts(): Promise<ManagedUsageAccount[]>
   for (const tool of GATEWAY_REFRESH_TOOLS) {
     for (const identity of await listGatewayManagedAccounts(undefined, tool).catch(() => [])) out.push({ provider: canonicalUsageProvider(PROVIDER_BY_TOOL[tool] ?? tool), name: identity.name });
   }
-  for (const identity of await listAliAccounts().catch(() => [])) out.push({ provider: canonicalUsageProvider(PROVIDER_BY_TOOL.ali ?? "ali"), name: identity.name });
   return out;
 }
 

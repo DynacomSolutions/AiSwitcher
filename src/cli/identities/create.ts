@@ -4,7 +4,6 @@ import * as clack from "@clack/prompts";
 import { expandPath, isValidIdentityKey } from "../../identities/match.ts";
 import { writeZaiAuthFile } from "../../identities/zai-auth.ts";
 import { ensureClaudeTranscriptRetention } from "../../identities/claude-settings.ts";
-import { writeAliAuthFile } from "../../identities/ali-auth.ts";
 import type { ParsedArgs } from "../args.ts";
 import { listFlag, stringFlag } from "../args.ts";
 import { bold, green } from "../colors.ts";
@@ -60,13 +59,10 @@ export async function runCreate(flags: ParsedArgs["flags"]): Promise<void> {
   const directoriesFlag = listFlag(flags, "directories");
   const aliasesFlag = listFlag(flags, "aliases");
   const apiKeyFlag = stringFlag(flags, "api-key");
-  // zai and ali both proxy `crush` and both need this same non-interactive
-  // API-key writer (see identities/zai-auth.ts / identities/ali-auth.ts):
-  // neither has a real login flow of its own to fall back on the way
-  // claude/codex/grok/kimi do.
-  const isZai = cfg.toolName === "zai";
-  const isAli = cfg.toolName === "ali";
-  const needsApiKey = isZai || isAli;
+  // zai proxies `crush` and needs a non-interactive API-key writer (see
+  // identities/zai-auth.ts): it has no real login flow of its own to fall
+  // back on the way claude/codex/grok/kimi do.
+  const needsApiKey = cfg.toolName === "zai";
 
   const willPrompt = [nameFlag, labelFlag, descriptionFlag, directoriesFlag, aliasesFlag].some(
     (v) => v === undefined,
@@ -94,20 +90,15 @@ export async function runCreate(flags: ParsedArgs["flags"]): Promise<void> {
     );
   const aliases = aliasesFlag ?? splitList(await promptText("Aliases (optional, comma-separated, e.g. wk)"));
 
-  // Neither zai nor ali has a real login flow of its own to fall back on the
-  // way the other four tools do; their real binary (crush) needs this key
-  // written into its own config before it can do anything, so it's worth
-  // asking for even though it's still optional (blank means "set it up
-  // manually later", see identities/zai-auth.ts / identities/ali-auth.ts
-  // for what this closes: no interactive `crush login` is ever needed once
+  // zai has no real login flow of its own to fall back on the way the other
+  // tools do; its real binary (crush) needs this key written into its own
+  // config before it can do anything, so it's worth asking for even though
+  // it's still optional (blank means "set it up manually later", see
+  // identities/zai-auth.ts: no interactive `crush login` is ever needed once
   // this is written).
   const apiKey = needsApiKey
     ? (apiKeyFlag ??
-        (await promptText(
-          isZai
-            ? "Z.ai API key (optional, leave blank to configure Crush manually later)"
-            : "Alibaba Cloud Model Studio API key (optional, leave blank to configure Crush manually later)",
-        )))
+        (await promptText("Z.ai API key (optional, leave blank to configure Crush manually later)")))
     : undefined;
 
   if (willPrompt) clack.outro(`Ready to create "${name}".`);
@@ -124,10 +115,7 @@ export async function runCreate(flags: ParsedArgs["flags"]): Promise<void> {
   });
 
   await mkdir(expandPath(configDir), { recursive: true });
-  if (apiKey) {
-    if (isZai) await writeZaiAuthFile(configDir, apiKey);
-    else if (isAli) await writeAliAuthFile(configDir, apiKey);
-  }
+  if (apiKey) await writeZaiAuthFile(configDir, apiKey);
   if (cfg.toolName === "claude") await ensureClaudeTranscriptRetention(configDir);
   await persist(loaded);
 

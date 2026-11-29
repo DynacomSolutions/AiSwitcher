@@ -399,7 +399,7 @@ function CreateIdentityDialog({ tool, onClose }: { tool: ToolName; onClose: () =
   const [directories, setDirectories] = useState("");
   const [aliases, setAliases] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const showApiKey = tool === "zai" || tool === "ali";
+  const showApiKey = tool === "zai";
 
   const mutation = useMutation({
     mutationFn: () => {
@@ -495,9 +495,7 @@ function CreateIdentityDialog({ tool, onClose }: { tool: ToolName; onClose: () =
                 id="create-apikey"
                 type="password"
                 autoComplete="new-password"
-                placeholder={
-                  tool === "zai" ? "Z.ai API key written to crush.json" : "Alibaba API key written to crush.json"
-                }
+                placeholder="Z.ai API key written to crush.json"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
               />

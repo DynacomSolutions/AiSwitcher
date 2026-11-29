@@ -79,7 +79,6 @@ export const STORE_TOOL_PROVIDER: Readonly<Record<string, string>> = {
   codex: "codex",
   grok: "grok",
   zai: "zai",
-  ali: "ali",
   kimi: "kimi",
   "kimi-code": "kimi",
 };

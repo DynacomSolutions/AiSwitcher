@@ -69,7 +69,7 @@ export async function runUnretire(rest: string[], flags: ParsedArgs["flags"], de
   console.log(
     dim(
       "Credentials were removed at retirement and are not restored: sign in again " +
-        `(ali: ais auth login ${name} --tool=ali; others: launch the tool through ais and log in, or use the web UI Auth page).`,
+        `(launch the tool through ais and log in, or use the web UI Auth page).`,
     ),
   );
 }

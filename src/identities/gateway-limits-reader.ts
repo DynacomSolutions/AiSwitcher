@@ -47,7 +47,7 @@ export interface GatewayLimitsView {
 }
 
 /** The providers whose subscription windows the gateway usage source reads. */
-const LIMIT_TOOLS = new Set<string>(["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"]);
+const LIMIT_TOOLS = new Set<string>(["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"]);
 
 /**
  * The console label and category of a gateway window, identical to the host adapters' rows.

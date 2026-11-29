@@ -26,13 +26,12 @@ function configFor(toolName: ToolConfig["toolName"], root: string): ToolConfig {
     grok: "GROK_HOME",
     kimi: "KIMI_CODE_HOME",
     zai: "CRUSH_GLOBAL_CONFIG",
-    ali: "ALI_CONFIG_DIR",
     pi: "PI_CODING_AGENT_DIR",
     opencode: "OPENCODE_CONFIG_DIR",
   };
   return {
     toolName,
-    realBinaryName: (toolName === "zai" || toolName === "ali" ? "crush" : toolName) as ToolConfig["realBinaryName"],
+    realBinaryName: (toolName === "zai" ? "crush" : toolName) as ToolConfig["realBinaryName"],
     envVarName: envVarNames[toolName] as ToolConfig["envVarName"],
     globalMemoryProjection: "claude-append-file",
     identitiesJsonPath: join(root, "identities.json"),
@@ -93,7 +92,6 @@ describe("credentialPathsForTool", () => {
     expect(credentialPathsForTool("pi", "/cfg")).toEqual(["/cfg/auth.json"]);
     expect(credentialPathsForTool("opencode", "/cfg")).toEqual(["/cfg/data/opencode/auth.json", "/cfg/opencode/auth.json"]);
     expect(credentialPathsForTool("zai", "/cfg")).toEqual([]);
-    expect(credentialPathsForTool("ali", "/cfg")).toEqual([]);
   });
 });
 
@@ -301,53 +299,6 @@ describe("opencode probe", () => {
     const refreshed = singleEntry(dto);
     expect(refreshed.state).toBe("expired");
     expect(refreshed.expiresAt).toBeDefined();
-  });
-});
-
-describe("ali probe with refresh scheduler status", () => {
-  test("refresh status is threaded into the entry", async () => {
-    const { entry, configDir } = await statusFor("ali");
-    await Bun.write(join(configDir, "console-cookie.txt"), "cna=x; t=y\n");
-    const refresh: RefreshStatusDto[] = [
-      {
-        tool: "ali",
-        identity: "work",
-        lastAttemptAt: "2026-09-10T00:00:00.000Z",
-        lastSuccessAt: "2026-09-10T00:00:01.000Z",
-        lastError: null,
-        lastDetail: null,
-        revoked: false,
-        consecutiveFailures: 0,
-        running: false,
-      },
-    ];
-    const dto = await authStatus([configFor("ali", join(configDir, ".."))], refresh);
-    const refreshed = singleEntry(dto);
-    expect(refreshed.state).toBe("unknown");
-    expect(refreshed.lastRefreshAt).toBe("2026-09-10T00:00:01.000Z");
-    expect(refreshed.refreshError).toBeUndefined();
-    expect(refreshed.detail).toContain("cookie written");
-  });
-
-  test("refresh errors are surfaced too", async () => {
-    const { entry, configDir } = await statusFor("ali");
-    await Bun.write(join(configDir, "console-cookie.txt"), "cna=x\n");
-    const refresh: RefreshStatusDto[] = [
-      {
-        tool: "ali",
-        identity: "work",
-        lastAttemptAt: "2026-09-10T00:00:00.000Z",
-        lastSuccessAt: null,
-        lastError: "browser unavailable",
-        lastDetail: null,
-        revoked: false,
-        consecutiveFailures: 1,
-        running: false,
-      },
-    ];
-    const dto = await authStatus([configFor("ali", join(configDir, ".."))], refresh);
-    const refreshed = singleEntry(dto);
-    expect(refreshed.refreshError).toBe("browser unavailable");
   });
 });
 

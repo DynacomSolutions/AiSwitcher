@@ -94,7 +94,7 @@ export const parseCodexConfig: Parser = (text) => {
   return rules;
 };
 
-/** Crush (zai, ali): `permissions.allowed_tools` is an allow list. */
+/** Crush (zai): `permissions.allowed_tools` is an allow list. */
 export const parseCrushConfig: Parser = (text) => {
   const doc: unknown = JSON.parse(text);
   const perms = isRecord(doc) ? doc.permissions : undefined;
@@ -133,7 +133,6 @@ function identitySpec(tool: string): { spec: IdentitySourceSpec } | { reason: st
     case "codex":
       return { spec: { file: "config.toml", parser: parseCodexConfig } };
     case "zai":
-    case "ali":
       return { spec: { file: "crush.json", parser: parseCrushConfig } };
     case "opencode":
       return { spec: { file: "opencode.json", parser: parseOpencodeConfig } };

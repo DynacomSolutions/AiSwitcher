@@ -361,10 +361,10 @@ describe("CredentialCache", () => {
     expect((err2 as Error).message).not.toContain("SYNTHETIC_FIXTURE-claude-access-0001");
   });
 
-  test("non-refreshable providers (zai, ali, opencode) surface a clear error", async () => {
+  test("non-refreshable providers (zai, opencode) surface a clear error", async () => {
     let calls = 0;
     const c = makeCache(async () => { calls++; return refreshed(); });
-    for (const p of ["zai", "ali", "opencode"] as const) {
+    for (const p of ["zai", "opencode"] as const) {
       const err = await c.refreshAfter401(p, "id1", "x").catch((e: Error) => e);
       expect(err).toBeInstanceOf(NotRefreshableError);
       expect((err as Error).message).toContain(p);

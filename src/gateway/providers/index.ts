@@ -1,5 +1,4 @@
 import type { GatewayProvider } from "../types.ts";
-import { aliAdapter } from "./ali.ts";
 import { claudeAdapter } from "./claude.ts";
 import { codexAdapter } from "./codex.ts";
 import { geminiAdapter } from "./gemini.ts";
@@ -17,7 +16,6 @@ const ADAPTERS: Record<GatewayProvider, ProviderAdapter> = {
   kimi: kimiAdapter,
   grok: grokAdapter,
   zai: zaiAdapter,
-  ali: aliAdapter,
   opencode: opencodeAdapter,
   gemini: geminiAdapter,
 };

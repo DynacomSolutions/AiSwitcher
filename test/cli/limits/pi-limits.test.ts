@@ -26,14 +26,13 @@ describe("fetchablePiProviders", () => {
       anthropic: { type: "oauth", access: "a", refresh: "r", expires: 1 },
       "openai-codex": { type: "oauth", access: "a", refresh: "r", expires: 1 },
       xai: { type: "oauth", access: "a", refresh: "r", expires: 1 },
-      "alibaba-plan": { type: "api_key", key: "k" },
       zai: { type: "api_key", key: "zai-key" },
       "kimi-coding": { type: "oauth", access: "a", refresh: "r", expires: 1750000000000 },
       "opencode-go": { type: "api_key", key: "go-key" },
       "some-future-provider": { type: "api_key", key: "k" },
     };
     // Native-covered providers get their limits branch from claude/codex/
-    // grok/ali instead of a duplicate Pi row; unknown providers are never
+    // grok instead of a duplicate Pi row; unknown providers are never
     // guessed at. opencode-go stays visible: the user holds the credential,
     // so it renders an honest "no public limits API" row (zai / kimi are
     // the only providers with a real live fetch from Pi today).

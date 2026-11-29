@@ -745,7 +745,7 @@ describe("usage read log", () => {
     expect(events(logs)).toEqual([{ event: "usage-read", provider: "claude", identity: "id1", outcome: "failed", error: "HTTP 500" }, { event: "usage-read", provider: "claude", identity: "id1", outcome: "recovered" }]);
   });
 
-  test("a Google verification link stays in the stored failure for the Limits page and never reaches the usage-read log", async () => {
+  test("a Google VALIDATION_REQUIRED refusal is stored and logged as the neutral text, with no link", async () => {
     const link = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH&sarp=1";
     const refused = (async () => new Response(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "Verify your account to continue.", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { validation_url: link } }] } }), { status: 403 })) as unknown as typeof fetch;
     const cred = { identity: "g1", accessToken: "tok-SYNTHETIC_FIXTURE", projectId: "SYNTHETIC_FIXTURE-proj" };
@@ -753,13 +753,13 @@ describe("usage read log", () => {
     const src = createUsageSource({ fetchUsage: async () => fetchGeminiUsage(cred, refused), log: (l) => void logs.push(l) });
     await src.prefill("gemini", "g1");
     const failure = src.lastFailure("gemini", "g1");
-    expect(failure?.error).toContain(link);
+    expect(failure?.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
     const lines = events(logs);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ event: "usage-read", provider: "gemini", identity: "g1", outcome: "failed" });
-    expect(lines[0]!.error).toContain("<link>");
+    expect(lines[0]).toMatchObject({ event: "usage-read", provider: "gemini", identity: "g1", outcome: "failed", error: "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)" });
     expect(logs[0]).not.toContain("plt");
-    expect(logs[0]).not.toContain("accounts.google.com/signin");
+    expect(logs[0]).not.toContain("accounts.google.com");
+    expect(logs[0]).not.toContain("Verify");
   });
 
   test("a thrown fetch logs a failure with the error text", async () => {

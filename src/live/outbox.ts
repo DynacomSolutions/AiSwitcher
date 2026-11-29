@@ -103,7 +103,7 @@ async function readBounded(root: FileHandle, path: string, maxBytes: number): Pr
   } finally { await file.close(); }
 }
 
-const TOOL_ROOT_NAMES = [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai", ".ali"];
+const TOOL_ROOT_NAMES = [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai"];
 
 function writeOctal(header: Uint8Array, start: number, length: number, value: number): void {
   const text = value.toString(8).padStart(length - 1, "0") + "\0";

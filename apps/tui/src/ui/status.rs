@@ -268,7 +268,6 @@ fn provider_label(provider: &str) -> String {
         "xai" => return "xAI".to_string(),
         "kimi" => return "Kimi".to_string(),
         "zai" => return "Z.ai".to_string(),
-        "alibaba" => return "Alibaba".to_string(),
         "opencode-go" => return "OpenCode Go".to_string(),
         "opencode" => return "OpenCode".to_string(),
         _ => {}

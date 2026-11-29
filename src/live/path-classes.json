@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "toolRoots": [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai", ".ali"],
+  "toolRoots": [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai"],
   "sshRoot": ".ssh",
   "protectedPaths": [".ais/memory/GLOBAL.md"],
   "authNames": [".credentials.json", "auth.json", "credentials.json", "auth.toml", "kimi-code.json", "crush.json", "console-cookie.txt"],
@@ -14,8 +14,7 @@
     ".kimi-code/identities.json": "config:identity",
     ".pi/identities.json": "config:identity",
     ".opencode/identities.json": "config:identity",
-    ".zai/identities.json": "config:identity",
-    ".ali/identities.json": "config:identity"
+    ".zai/identities.json": "config:identity"
   },
   "identityConfigNames": ["settings.json", "config.toml", "config.json", "models.json", "hooks.json", "identities.json"],
   "rootConfigPaths": {

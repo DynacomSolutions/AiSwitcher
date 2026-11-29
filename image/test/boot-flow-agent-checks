@@ -46,7 +46,7 @@ web_started=false
 printf 'AIS-LIVE-TEST: agent-checks=ok\n'
 
 if [[ -x /run/ais-live-test/vendor-upgrade ]]; then
-  for tool in claude codex grok kimi zai ali pi opencode; do
+  for tool in claude codex grok kimi zai pi opencode; do
     shim="/home/agent/.local/bin/$tool"
     [[ -x "$shim" && "$(/usr/bin/stat -c %U "$shim")" == agent ]] || fail "vendor-shim-$tool"
   done

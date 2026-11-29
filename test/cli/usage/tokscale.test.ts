@@ -280,11 +280,6 @@ describe("tokscaleInvocationFor", () => {
     expect(await tokscaleInvocationFor("zai", identity(configDir))).toBeUndefined();
   });
 
-  test("ali: always returns undefined (no tokscale client, no live quota API to key off either)", async () => {
-    const configDir = await makeConfigDir();
-    expect(await tokscaleInvocationFor("ali", identity(configDir))).toBeUndefined();
-  });
-
   test("pi: returns undefined because AIS reads Pi's provider-tagged JSONL directly", async () => {
     expect(await tokscaleInvocationFor("pi", identity("/Users/alice/.pi/identities/all"))).toBeUndefined();
   });

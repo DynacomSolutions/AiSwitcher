@@ -4,7 +4,6 @@ import { syncPiCredentials, type PiCredentialSourceDirs, type PiCredentialSource
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../../identities/store.ts";
 import { activeIdentities, isRetired } from "../../identities/retired.ts";
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -23,7 +22,6 @@ const SOURCES = {
   grok: GROK_CONFIG,
   kimi: KIMI_CONFIG,
   zai: ZAI_CONFIG,
-  ali: ALI_CONFIG,
 } as const;
 
 type SourceKey = keyof typeof SOURCES;
@@ -168,7 +166,6 @@ export async function runPiAuthSync(positionals: string[], flags: ParsedArgs["fl
   if (result.skippedOwned.length > 0) {
     console.log(`Left out (the cluster gateway owns and renews these logins, so pi never holds a copy): ${result.skippedOwned.join(", ")}.`);
   }
-  if (result.modelsPath) console.log(`Alibaba provider catalogue: ${result.modelsPath} (mode 0600).`);
   // One credential per (identity, provider): converge every projected OAuth
   // copy with its native store while we are here (the add-only sync above
   // deliberately never touches existing entries).

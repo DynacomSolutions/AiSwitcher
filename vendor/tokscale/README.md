@@ -198,7 +198,7 @@ message-cache scope to a hash of the tool and the scanned source directory
 export has used for 30 days is swept), enables the stat-only warm cache and
 asks for a cache checkpoint at most every 120 seconds. For default
 OpenCode it points `XDG_DATA_HOME` at the exact default profile's data root.
-Z.ai and Alibaba are unsupported for native batch capture and remain
+Z.ai is unsupported for native batch capture and remain
 explicitly outside this coverage.
 
 Build and install the patched binary with:

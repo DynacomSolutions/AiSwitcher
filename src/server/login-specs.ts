@@ -16,7 +16,7 @@ import type { ToolConfig } from "../identities/types.ts";
  *   and polls the provider itself, so no stdin injection is needed.
  * - pi has no headless login subcommand and opencode's login prompts proved
  *   non-injectable under a script PTY (verified live), so both stay on the
- *   terminal handoff. zai/ali are key/cookie writes by design.
+ *   terminal handoff. zai is a key write by design.
  */
 export interface LoginFlowSpec {
   args: string[];

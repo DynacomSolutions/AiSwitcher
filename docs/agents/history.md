@@ -121,9 +121,7 @@ formerly `sst/opencode`):
   identity's own `data/opencode/`) holds one static API credential per
   upstream plan, and the `zai_coding_plan` key is the SAME Z.ai account the
   zai tool queries, so `ais limits` reuses the same quota endpoint
-  (`fetchZaiQuotaForKey`). `alibaba_token_plan` is skipped as native-covered
-  (the Token plan has no API-key quota endpoint — only ali's console-cookie
-  path can answer), and unknown provider ids are ignored rather than guessed
+  (`fetchZaiQuotaForKey`). Unknown provider ids (including `alibaba_token_plan`, since the ali tool was removed on 30 Nov 2026) are ignored rather than guessed
   at. See "provider-first limits for the multi-provider clients" below.
 - **No migrate support**: `~/.zai` starts empty, same stance as grok/kimi —
   there's no pre-existing "default" opencode login worth preserving under an

@@ -169,20 +169,18 @@ once invoked:
    deliberately conservative (a wrong guess broadening it risks hijacking
    unrelated `open` calls) but untested against the real invocation shape.
 
-kimi, zai, and ali are wired identically (`src/open.ts`'s `TOOL_CONFIGS` now
-includes all three, so redirects resolve for wrapped kimi/zai/ali sessions
-too) but were never re-verified under either of the two assumptions above:
-treat all three as exactly as unverified as for the other tools. Moot for
-zai's and ali's CURRENT designs either way: crush's Z.ai/Alibaba auth (see
-"zai case study, take 3" and "ali case study") is a one-time file write
-(`identities/zai-auth.ts`/`identities/ali-auth.ts`), with no browser OAuth
-flow involved at all, so no auto-opened link is expected to fire for either
-session in the first place; this redirect mechanism simply has nothing to
-do for zai or ali. (Historical note: zai's take-1 real binary, opencode, DID
-have an interactive `opencode auth login` OAuth-style flow, never attempted
-through this project's `open` shim at the time — moot now that zai's auth
-model has changed entirely, and ali never had an equivalent design to begin
-with.)
+kimi and zai are wired identically (`src/open.ts`'s `TOOL_CONFIGS` includes
+both, so redirects resolve for wrapped kimi/zai sessions too) but were never
+re-verified under either of the two assumptions above: treat both as exactly
+as unverified as for the other tools. Moot for zai's CURRENT design either
+way: crush's Z.ai auth (see "zai case study, take 3") is a one-time file
+write (`identities/zai-auth.ts`), with no browser OAuth flow involved at all,
+so no auto-opened link is expected to fire for that session in the first
+place; this redirect mechanism simply has nothing to do for zai.
+(Historical note: zai's take-1 real binary, opencode, DID have an
+interactive `opencode auth login` OAuth-style flow, never attempted through
+this project's `open` shim at the time — moot now that zai's auth model has
+changed entirely.)
 
 If assumption 1 is wrong: drop the mechanism entirely, document that here,
 and fall back to `/login`'s manual "press `c` to copy the URL" flow. If only
