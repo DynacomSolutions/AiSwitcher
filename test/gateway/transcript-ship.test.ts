@@ -155,9 +155,11 @@ describe("config", () => {
     }
   });
 
-  test("a scan pause that reaches the stuck limit is refused at start", () => {
-    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "600", AIS_TRANSCRIPT_STUCK_MINUTES: "10" })).toThrow(/AIS_TRANSCRIPT_SCAN_SECONDS must be less than/);
-    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "599", AIS_TRANSCRIPT_STUCK_MINUTES: "10" }).scanSeconds).toBe(599);
+  test("a stuck limit no longer than the scan pause plus the call time limits is refused at start", () => {
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "600", AIS_TRANSCRIPT_STUCK_MINUTES: "10" })).toThrow(/AIS_TRANSCRIPT_STUCK_MINUTES times 60 must be more than/);
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "20", AIS_TRANSCRIPT_STUCK_MINUTES: "1" })).toThrow(/must be more than 350/);
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "20", AIS_TRANSCRIPT_STUCK_MINUTES: "10" })).not.toThrow();
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "269", AIS_TRANSCRIPT_STUCK_MINUTES: "10" }).scanSeconds).toBe(269);
   });
 
 });
