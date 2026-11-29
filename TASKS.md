@@ -305,6 +305,8 @@ ETA: 2026-11-12 12:00 ICT
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
 | 149 | Console image pulls Debian security updates so Trivy passes | done | claude | console-zlib-cve | | | Merged https://github.com/DynacomSolutions/AiSwitcher/pull/415. |
+| 420 | Build and publish the console image from this repository to GHCR | in_review | claude | ais-console-ghcr-v2 | | 2026-11-29 18:00 ICT | https://github.com/DynacomSolutions/AiSwitcher/pull/955<br>Image holds no secret or private config; audit gate added.<br>Cluster and DynacomDevWatcher patches are ready, not pushed.<br>Roll stays release-only (`release` tag). |
+| 421 | Make the GHCR package ais-console public | blocked_on_owner | claude | | 9.420 | | After the first publish, set package `ais-console` to Public in the DynacomSolutions package settings (no API exists).<br>Then apply the cluster patch (digest step in its notes). |
 
 ## 10. Side panel: sessions on the current tab
 ETA: 2026-11-08 18:00 ICT

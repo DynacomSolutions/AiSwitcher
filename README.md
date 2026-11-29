@@ -708,6 +708,12 @@ external Host to that). Mutations still demand the `X-AIS-Console` header on
 every path in. `GET /api/health` is deliberately unauthenticated so probes
 work without the per-boot token; it leaks nothing beyond the version.
 
+A public console image builds from this repository for every release:
+`ghcr.io/dynacomsolutions/ais-console` (`release` and `vX.Y.Z` tags, plus one
+immutable tag per commit). It holds no secret or private configuration;
+everything else comes from the deployment's environment. See
+`docs/agents/release.md`.
+
 Development: see `apps/web/README.md` (pnpm) and `apps/tui/` (cargo); the API
 contract both frontends build against is `docs/API.md`.
 
