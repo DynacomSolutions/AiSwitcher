@@ -101,7 +101,9 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return route?.kind === "upstream" && route.models === "list" ? yes("models route") : no("no model list route");
     }
     case "cli": {
-      const spec = UPGRADE_SPECS.find((s) => s.cfg.toolName === p || s.cfg.realBinaryName === p);
+      // The gemini provider runs the Antigravity CLI (`agy acp`), so its upgrade spec is named agy.
+      const cli = p === "gemini" ? "agy" : p;
+      const spec = UPGRADE_SPECS.find((s) => s.cfg.toolName === cli || s.cfg.realBinaryName === cli);
       return spec ? yes(`UPGRADE_SPECS ${spec.cfg.toolName}`) : no("no UPGRADE_SPECS entry");
     }
     case "t3": {

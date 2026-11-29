@@ -18,14 +18,11 @@ import { t3Paths } from "./t3-anthropic-proxy.ts";
  *   `modelOrder` are set to the gateway's ids, and its `providerModelRules` gain one entry per gateway model. A rule that
  *   stays keeps its own keys. The config file is found from the ZCode ACP launcher named in T3 Code's settings.json.
  *
- * - Gemini CLI (`.gemini/settings.json` and `.gemini/.env` under GEMINI_CLI_HOME): the CLI has no model list setting, so only the
- *   default model (`model.name`) is written. It stays when the gateway still serves it, else it becomes the first served model.
- *   The list comes from `GET <base>/v1beta/models` (Gemini shape, `models[].name` as `models/<id>`, key in `x-goog-api-key`).
- *
  * Everything else in each file is left as it is. A list that cannot be read (network, 401, empty) changes nothing.
  * The host profile-sync daemon runs `syncT3GatewayModels` on a timer, so a new gateway model appears without a command.
  *
- * Clients that list models themselves are not written: grok-build fetches the gateway list into its own models_cache.json,
+ * Clients that list models themselves are not written: the Antigravity CLI (`agy acp`, the Gemini entries; it lists
+ * `GET <base>/v1beta/models` itself), grok-build fetches the gateway list into its own models_cache.json,
  * and Codex fetches it through its CLI. The glm-acp-agent advertises a built-in list (or `ACP_GLM_AVAILABLE_MODELS`), but
  * T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch that list.
  */
@@ -291,122 +288,6 @@ async function writeKeepingMode(path: string, text: string): Promise<void> {
 }
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-
-/** The gateway's Gemini model ids (`GET <base>/v1beta/models`): `models[].name` without the `models/` prefix, only models that can generate content. */
-export function parseGeminiModelList(body: unknown): string[] {
-  const list = isObj(body) && Array.isArray(body.models) ? body.models : undefined;
-  if (!list) throw new Error("model list has no models[]");
-  const ids: string[] = [];
-  for (const raw of list) {
-    if (!isObj(raw)) continue;
-    const name = str(raw.name);
-    if (!name) continue;
-    const methods = Array.isArray(raw.supportedGenerationMethods) ? raw.supportedGenerationMethods : undefined;
-    if (methods && !methods.some((m) => m === "generateContent" || m === "streamGenerateContent")) continue;
-    const id = name.replace(/^models\//, "");
-    if (!ids.includes(id)) ids.push(id);
-  }
-  return ids;
-}
-
-/** Reads the Gemini model ids of one gateway app. `base` has no `/v1beta`. Throws on a network or HTTP error and on an empty list. */
-export async function fetchGeminiModelIds(base: string, token: string, opts: Pick<SyncOptions, "fetch" | "timeoutMs"> = {}): Promise<string[]> {
-  const url = `${base.replace(/\/+$/, "")}/v1beta/models`;
-  const res = await (opts.fetch ?? fetch)(url, { headers: { "x-goog-api-key": token, accept: "application/json" }, signal: AbortSignal.timeout(opts.timeoutMs ?? FETCH_TIMEOUT_MS) });
-  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
-  const ids = parseGeminiModelList(await res.json());
-  if (ids.length === 0) throw new Error(`GET ${url}: empty model list`);
-  return ids;
-}
-
-/** The default model: the current one when the gateway still serves it, else the first served model. */
-export function chooseGeminiDefault(ids: readonly string[], current: string | undefined): string | undefined {
-  return current !== undefined && ids.includes(current) ? current : ids[0];
-}
-
-/** AuthType `gateway` of @google/gemini-cli 0.67.0 (base URL from GOOGLE_GEMINI_BASE_URL, key from GEMINI_API_KEY in the process environment). */
-export const GEMINI_AUTH_TYPE = "gateway";
-
-/**
- * The text of a Gemini CLI `settings.json` that selects the gateway auth type (AuthType `gateway` of @google/gemini-cli 0.67.0: the CLI
- * uses `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`; never the Google login) and,
- * when `model` is given, the default model. Every other key stays. An existing text that is not a JSON object is replaced.
- */
-export function geminiSettingsText(existing: string | undefined, model: string | undefined): string {
-  let cur: Json = {};
-  try {
-    const parsed: unknown = existing === undefined ? undefined : JSON.parse(existing);
-    if (isObj(parsed)) cur = parsed;
-  } catch {}
-  const security = isObj(cur.security) ? cur.security : {};
-  const auth = isObj(security.auth) ? security.auth : {};
-  const modelObj = isObj(cur.model) ? cur.model : {};
-  const privacy = isObj(cur.privacy) ? cur.privacy : {};
-  const telemetry = isObj(cur.telemetry) ? cur.telemetry : {};
-  // enforcedType (schema of @google/gemini-cli 0.67.0, security.auth) makes the interactive CLI refuse any other login. The ACP `authenticate`
-  // handler does NOT read enforcedType and can write another selectedType (oauth-personal), so the audit also checks selectedType and the
-  // absence of oauth_creds.json (src/t3/instances/audit.ts).
-  // Usage statistics and telemetry stay off: the gateway home must send nothing to Google besides the model calls.
-  const next: Json = {
-    ...cur,
-    security: { ...security, auth: { ...auth, selectedType: GEMINI_AUTH_TYPE, enforcedType: GEMINI_AUTH_TYPE } },
-    privacy: { ...privacy, usageStatisticsEnabled: false },
-    telemetry: { ...telemetry, enabled: false },
-  };
-  if (model !== undefined) next.model = { ...modelObj, name: model };
-  return `${JSON.stringify(next, null, 2)}\n`;
-}
-
-/** The KEY=VALUE pairs of a Gemini CLI `.env` file. */
-export function parseDotEnv(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
-    if (m) out[m[1]!] = m[2]!.replace(/^(["'])(.*)\1$/, "$2");
-  }
-  return out;
-}
-
-/** The text of the Gemini `.env` of a T3 instance folder: gateway base (no `/v1beta`) and app token. */
-export function geminiEnvText(baseUrl: string, token: string): string {
-  return `GOOGLE_GEMINI_BASE_URL=${baseUrl}\nGEMINI_API_KEY=${token}\nGOOGLE_GENAI_USE_VERTEXAI=false\n`;
-}
-
-/** The Gemini CLI settings file of a T3 instance folder (GEMINI_CLI_HOME is the folder; the CLI adds `.gemini`). */
-export const geminiSettingsPath = (folder: string): string => join(folder, ".gemini", "settings.json");
-export const geminiEnvPath = (folder: string): string => join(folder, ".gemini", ".env");
-
-async function syncGeminiFolder(dir: string, opts: SyncOptions): Promise<FolderResult[]> {
-  const file = geminiSettingsPath(dir);
-  let envText: string;
-  try {
-    envText = await readFile(geminiEnvPath(dir), "utf8");
-  } catch {
-    return [];
-  }
-  const env = parseDotEnv(envText);
-  const base = str(env.GOOGLE_GEMINI_BASE_URL);
-  const key = str(env.GEMINI_API_KEY);
-  if (!base || !key) return [];
-  const text = await readFile(file, "utf8").catch(() => undefined);
-  let current: string | undefined;
-  try {
-    const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
-    current = isObj(parsed) && isObj(parsed.model) ? str(parsed.model.name) : undefined;
-  } catch {}
-  try {
-    const ids = await fetchGeminiModelIds(base, key, opts);
-    const next = geminiSettingsText(text, chooseGeminiDefault(ids, current));
-    const same = text !== undefined && Bun.deepEquals(JSON.parse(next), JSON.parse(text), true);
-    if (!same && !opts.check) {
-      await writeFileAtomic(file, next);
-      await chmod(file, 0o600);
-    }
-    return [{ dir, file, provider: "gemini", status: same ? "current" : "updated", gatewayIds: ids, fileIds: current ? [current] : [] }];
-  } catch (e) {
-    return [{ dir, file, provider: "gemini", status: "failed", fileIds: current ? [current] : [], error: errText(e) }];
-  }
-}
 
 async function syncKimiFolder(dir: string, opts: SyncOptions): Promise<FolderResult[]> {
   const file = join(dir, "config.toml");
@@ -691,7 +572,7 @@ export async function syncT3GatewayModels(opts: SyncOptions = {}): Promise<Folde
   const results: FolderResult[] = [];
   for (const name of names) {
     const dir = join(root, name);
-    results.push(...(await syncKimiFolder(dir, opts)), ...(await syncOpencodeFolder(dir, opts)), ...(await syncGeminiFolder(dir, opts)));
+    results.push(...(await syncKimiFolder(dir, opts)), ...(await syncOpencodeFolder(dir, opts)));
   }
   results.push(...(await syncZcodeAcpInstances(opts)));
   return results;

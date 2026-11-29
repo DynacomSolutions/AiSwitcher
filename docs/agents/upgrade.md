@@ -53,6 +53,12 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 92
   reports X ... channel latest is Y". With the channel unreachable the row
   degrades to before/after version evidence ("already X" for an unchanged
   readable version, mirroring herdr) instead of a fabricated success.
+  The Antigravity CLI `agy` (runs the T3 Gemini entries, see gateway.md "Gemini") has no npm package and no
+  shim. `ais upgrade` installs it only when a gemini T3 instance exists (`presence`). The installer is `agy-tarball`
+  (`src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and SHA-256 in the source), never "latest". The archive
+  is checked against the pin before anything is unpacked; the single executable `antigravity` is saved as `agy` in the managed bin
+  folder (temporary name, atomic rename). The row is a failure unless `agy --version` reports the pinned version afterwards. Only
+  `linux-x64` has a pin: another platform fails with a clear reason. A new release needs a new pin in a pull request.
   Since the parallel-status redesign (2026-09), the upgrades themselves run
   CONCURRENTLY: `planUpgrades` checks every shim, then groups specs by
   installer key so identical physical installers (zai/ali) collapse onto one

@@ -124,11 +124,10 @@ describe("T3 instance audit, redacted keys", () => {
   /** A host instance as T3 leaves it: the key entry is redacted, and no plaintext key is left in the folder. */
   async function redacted(): Promise<void> {
     await writeFile(store, `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${KEY}\n`);
-    await syncT3Instances({ apps: [GEMINI], home, env: {}, secretsPath: store, gatewayRoot: ROOT, geminiModels: async () => ["gemini-synthetic-pro"] });
+    await syncT3Instances({ apps: [GEMINI], home, env: {}, secretsPath: store, gatewayRoot: ROOT });
     const s = JSON.parse(await readFile(settingsPath(), "utf8"));
-    s.providerInstances[id].environment = s.providerInstances[id].environment.map((e: { name: string }) => (e.name === "GEMINI_API_KEY" ? { name: e.name, value: "", sensitive: true, valueRedacted: true } : e));
+    s.providerInstances[id].environment = s.providerInstances[id].environment.map((e: { name: string }) => (e.name === "AGY_LLM_GATEWAY_API_KEY" ? { name: e.name, value: "", sensitive: true, valueRedacted: true } : e));
     await writeFile(settingsPath(), JSON.stringify(s));
-    await rm(join(folder(), ".gemini", ".env"));
     await rm(join(folder(), "token"), { force: true });
   }
 

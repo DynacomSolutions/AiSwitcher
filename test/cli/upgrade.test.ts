@@ -46,6 +46,7 @@ function fakeDeps(overrides: Partial<UpgradeDeps> = {}) {
     managedBinaryExists: async () => true,
     prepareManagedPrefix: async () => {},
     installGrok: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    installAgy: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     log: (message) => logs.push(message),
     ...overrides,
   };
@@ -794,8 +795,8 @@ describe("planUpgrades", () => {
   });
 });
 
-describe("gemini upgrade presence", () => {
-  const gemini = (present: boolean) => ({ ...oneSpec("gemini"), presence: async () => present });
+describe("agy upgrade presence", () => {
+  const gemini = (present: boolean) => ({ ...oneSpec("agy"), presence: async () => present });
 
   test("no gemini T3 instance: gemini is neither planned nor reported as a missing shim", async () => {
     const { planned, missingShims } = await planUpgrades([gemini(false), oneSpec("claude")], async (toolName) => toolName === "claude");
@@ -806,14 +807,85 @@ describe("gemini upgrade presence", () => {
   test("a gemini T3 instance plans gemini with no shim", async () => {
     const { planned, missingShims } = await planUpgrades([gemini(true)], async () => false);
     expect(missingShims).toEqual([]);
-    expect(planned.map((task) => task.spec.cfg.toolName)).toEqual(["gemini"]);
+    expect(planned.map((task) => task.spec.cfg.toolName)).toEqual(["agy"]);
   });
 
   test("the run prints nothing about gemini when no gemini T3 instance exists", async () => {
     const { deps, logs } = fakeDeps({ shimExists: async () => false });
     const summary = await runUpgradeWithDeps(deps, [gemini(false)]);
     expect(summary.skipped).toBe(0);
-    expect(logs.join("\n")).not.toMatch(/gemini|shim is not installed/);
+    expect(logs.join("\n")).not.toMatch(/agy|gemini|shim is not installed/);
+  });
+});
+
+describe("agy pinned tarball install", () => {
+  const agy = () => ({ ...oneSpec("agy"), presence: async () => true });
+  const version = (v: string) => ({ stdout: `${v}\n`, stderr: "", exitCode: 0, timedOut: false });
+
+  test("the spec is a pinned tarball, not an npm package", () => {
+    expect(oneSpec("agy")).toMatchObject({ installer: "agy-tarball", cfg: { toolName: "agy", realBinaryName: "agy" } });
+    expect(oneSpec("agy").npmPackage).toBeUndefined();
+  });
+
+  test("a missing agy is installed, and the version is read back from the binary", async () => {
+    let installed = false;
+    let installs = 0;
+    const { deps } = fakeDeps({
+      shimExists: async () => false,
+      managedBinaryExists: async () => installed,
+      capture: async () => version(installed ? "1.5.20" : "0.0.1"),
+      installAgy: async () => {
+        installs++;
+        installed = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const summary = await runUpgradeWithDeps(deps, [agy()]);
+    expect(installs).toBe(1);
+    expect(summary.failed).toBe(0);
+    expect(summary.checked).toBe(1);
+  });
+
+  test("a managed agy at the pinned version is left alone", async () => {
+    let installs = 0;
+    const { deps, logs } = fakeDeps({
+      shimExists: async () => false,
+      capture: async () => version("1.5.20"),
+      installAgy: async () => {
+        installs++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const summary = await runUpgradeWithDeps(deps, [agy()]);
+    expect(installs).toBe(0);
+    expect(summary.failed).toBe(0);
+    expect(logs.join("\n")).toContain("already up to date");
+  });
+
+  test("exit 0 with another version after the install is a failure, not a green row", async () => {
+    const reasons: string[] = [];
+    const { deps, hooks } = fakeDeps({
+      shimExists: async () => false,
+      managedBinaryExists: async () => false,
+      capture: async () => version("1.4.0"),
+    });
+    const summary = await runUpgradeWithDeps(deps, [agy()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
+    expect(summary.failed).toBe(1);
+    expect(reasons.join("\n")).toContain("reports 1.4.0 after installing 1.5.20");
+  });
+
+  test("a checksum failure of the installer is a failed row with its reason", async () => {
+    const reasons: string[] = [];
+    const { deps, hooks } = fakeDeps({
+      shimExists: async () => false,
+      managedBinaryExists: async () => false,
+      installAgy: async () => {
+        throw new Error("agy 1.5.20 archive checksum mismatch");
+      },
+    });
+    const summary = await runUpgradeWithDeps(deps, [agy()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
+    expect(summary.failed).toBe(1);
+    expect(reasons.join("\n")).toContain("checksum mismatch");
   });
 });
 
