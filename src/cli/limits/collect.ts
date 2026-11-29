@@ -30,6 +30,13 @@ export interface LimitTarget {
 /** `--tool=gemini`: Google One AI Ultra. It has no wrapper or registry, so it is not one of the tool configs (gemini-limits.ts). */
 export const isGeminiToolFlag = (flags: ParsedArgs["flags"]): boolean => stringFlag(flags, "tool") === "gemini";
 
+/** The one gateway target of Google One AI, or undefined when this query is not for it (another tool, or a named identity without `--tool=gemini`). */
+export function geminiLimitTarget(identityFilter: string | undefined, flags: ParsedArgs["flags"], defaultScan = true): LimitTarget | undefined {
+  const geminiOnly = isGeminiToolFlag(flags);
+  const scanAll = defaultScan && stringFlag(flags, "tool") === undefined && !identityFilter;
+  return geminiOnly || scanAll ? { toolName: "gemini", identity: { name: identityFilter ?? "*", label: "Google One AI", configDir: "" } } : undefined;
+}
+
 /** True when the user named one tool or source with `--tool=` (a wrapped tool or gemini). */
 export const explicitLimitsTool = (flags: ParsedArgs["flags"]): boolean => isGeminiToolFlag(flags) || toolConfigFromFlag(flags) !== undefined;
 
@@ -97,11 +104,12 @@ async function fetchCodexLimitsForIdentity(identity: Identity, explicitTool: boo
 export async function collectLimitTargets(
   identityFilter: string | undefined,
   flags: ParsedArgs["flags"],
-  configs: ToolConfig[] = Object.values(TOOL_CONFIGS),
+  configs?: ToolConfig[],
 ): Promise<LimitTarget[]> {
+  const allConfigs = configs ?? Object.values(TOOL_CONFIGS);
   const geminiOnly = isGeminiToolFlag(flags);
   const toolFilter = geminiOnly ? undefined : toolConfigFromFlag(flags);
-  const targetConfigs = geminiOnly ? [] : toolFilter ? [toolFilter] : configs;
+  const targetConfigs = geminiOnly ? [] : toolFilter ? [toolFilter] : allConfigs;
   const loaded = await loadAll(targetConfigs);
 
   // Retired identities are never probed: no live provider or subprocess call.
@@ -135,7 +143,9 @@ export async function collectLimitTargets(
 
   // Google One AI Ultra is read from the gateway: one target answers for every login it holds. A named identity is looked up in the
   // wrapped tools' registries only, unless `--tool=gemini` names this source.
-  if (geminiOnly || (!toolFilter && !identityFilter)) targets.push({ toolName: "gemini", identity: { name: identityFilter ?? "*", label: "Google One AI", configDir: "" } });
+  // Only the real scan adds it: a caller that passes its own tool configs (tests, one registry) asks for those tools alone.
+  const gemini = geminiLimitTarget(identityFilter, flags, configs === undefined);
+  if (gemini) targets.push(gemini);
 
   if (identityFilter && targets.length === 0 && skippedRetired) {
     throw new CliUsageError(

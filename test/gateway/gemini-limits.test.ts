@@ -28,7 +28,7 @@ import { generateToken } from "../../src/gateway/tokens.ts";
 import { usageForModel, utilisationOf } from "../../src/gateway/select.ts";
 import type { GatewayApp } from "../../src/gateway/types.ts";
 import { fetchGeminiLimits } from "../../src/cli/limits/gemini-limits.ts";
-import { collectLimitTargets } from "../../src/cli/limits/collect.ts";
+import { collectLimitTargets, geminiLimitTarget } from "../../src/cli/limits/collect.ts";
 import { formatLimitsReport } from "../../src/cli/limits/report.ts";
 import { mapGatewayLimitRow } from "../../src/identities/gateway-limits-reader.ts";
 import { mergeGatewayLimits } from "../../src/server/gateway-limits.ts";
@@ -392,13 +392,16 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
   });
 
   test("the limits scan adds Google One AI as one gateway target, alone for --tool=gemini and never for another tool or a named identity", async () => {
-    const all = await collectLimitTargets(undefined, {}, []);
-    expect(all.map((t) => t.toolName)).toEqual(["gemini"]);
-    const only = await collectLimitTargets(undefined, { tool: "gemini" }, []);
-    expect(only.map((t) => t.toolName)).toEqual(["gemini"]);
-    const named = await collectLimitTargets("a", { tool: "gemini" }, []);
-    expect(named[0]!.identity.name).toBe("a");
+    expect(geminiLimitTarget(undefined, {})?.toolName).toBe("gemini");
+    expect(geminiLimitTarget(undefined, { tool: "gemini" })?.toolName).toBe("gemini");
+    expect(geminiLimitTarget("a", { tool: "gemini" })?.identity.name).toBe("a");
+    expect(geminiLimitTarget(undefined, { tool: "claude" })).toBeUndefined();
+    expect(geminiLimitTarget("a", {})).toBeUndefined();
+    expect(geminiLimitTarget(undefined, {}, false)).toBeUndefined();
+    expect((await collectLimitTargets(undefined, { tool: "gemini" })).map((t) => t.toolName)).toEqual(["gemini"]);
+    expect(await collectLimitTargets(undefined, {}, [])).toEqual([]);
   });
+
 });
 
 /* ------------------------------ the proxy: holds, backoff, credits, errors ------------------------------ */
