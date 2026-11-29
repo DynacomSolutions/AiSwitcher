@@ -1245,3 +1245,70 @@ export interface ModelsDetailResponse {
   generatedAt?: string;
   entry?: ModelsCheckEntry;
 }
+
+/* Transcript archive (GET /api/transcripts/*, docs/API.md) */
+
+export interface ArchiveNodeProgress {
+  node: string;
+  filesTotal: number;
+  filesShipped: number;
+  bytesTotal: number;
+  bytesShipped: number;
+  filesDiverged: number;
+  failures: number;
+  lastShipAt: string | null;
+  lastScanAt: string | null;
+  lastError: string | null;
+  importComplete: boolean;
+  /** "import 120 of 4000 files" until the history import is complete, else null. */
+  importLabel: string | null;
+}
+
+export interface ArchiveLedger {
+  provider: string;
+  app: string;
+  activeIdentity: string;
+  turns: number;
+  tokens: number;
+  /** ESTIMATE from the gateway ledger, never a provider bill. */
+  estCostUsd: number;
+  firstTs: string;
+  lastTs: string;
+  estimate: true;
+}
+
+export interface ArchiveSession {
+  node: string;
+  tool: string;
+  identity: string;
+  projectKey: string;
+  sessionId: string;
+  generation: number;
+  bytes: number;
+  parts: number;
+  firstEventAt: string | null;
+  lastEventAt: string | null;
+  lastShippedAt: string | null;
+  divergedGenerations: number;
+  ledger: ArchiveLedger | null;
+}
+
+export interface ArchiveStatusResponse {
+  enabled: boolean;
+  missing?: string[];
+  nodes: ArchiveNodeProgress[];
+  generatedAt: string;
+}
+
+export interface ArchiveSessionsResponse {
+  enabled: boolean;
+  days: number;
+  sessions: ArchiveSession[];
+  nodes: ArchiveNodeProgress[];
+  generatedAt: string;
+}
+
+export interface ArchiveTranscriptResponse {
+  transcript: Transcript | { raw: string[]; session: { id: string; tool: string; identity: string }; truncated: boolean };
+  archive: { node: string; generation: number; bytes: number; parts: number; windowStart: number; windowed: boolean; lastShippedAt: string | null; ledger: ArchiveLedger | null };
+}

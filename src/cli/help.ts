@@ -78,7 +78,7 @@ export const HELP: Record<string, HelpNode> = {
     },
   },
   gateway: {
-    usage: "ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|favourites-token|instances-token ...",
+    usage: "ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|favourites-token|instances-token ...",
     desc: "AI Gateway: token-authenticated proxy over AIS logins",
     examples: ["AIS_GATEWAY_DATABASE_URL=postgres://... AIS_GATEWAY_ADMIN_TOKEN=... ais gateway serve"],
     subs: {
@@ -132,6 +132,10 @@ export const HELP: Record<string, HelpNode> = {
       "t3-instances": sub(
         "ais gateway t3-instances sync [--check] [--flavour=host|pod] [--binary-dir=<dir>] [--token-dir=<dir>] [--gateway-dir=<dir>] [--only-missing]",
         "Read the gateway app list now (GET /apps) and make T3 Code's provider instances match it: every active pool or pin app of claude, codex, grok, kimi, opencode and zai gets an instance (<claude|codex>-pool, t3-<provider>-pool, t3-<provider>-<identity>, ACP drivers end in -acp), an instance of a revoked or removed app is dropped, and every other instance (your own, ZCode, usage-only) is left alone; settings.json backup kept; no list of pools is stored anywhere, so a new pool app shows on the next run; an app without a token in ~/.secrets is skipped; the profile-sync daemon runs it every 5 minutes; --check writes nothing and fails on a difference; with the admin token (a host) the list and the app tokens come from the admin API and ~/.secrets; with only AIS_GATEWAY_INSTANCES_TOKEN (a pod) the list and each app token (valid 7 days, renewed on every run) come from the gateway now; --gateway-dir (or AIS_T3_GATEWAY_DIR) names the folder of the instance homes; --flavour=pod and --token-dir read tokens from a mounted folder (one file per app) and use the pod's agent binaries; --only-missing leaves every existing instance as it is and only adds the missing ones and removes the ones whose app is gone",
+      ),
+      "transcript-ship": sub(
+        "ais gateway transcript-ship",
+        "Run the transcript shipper (extra container of the ais-gateway-node DaemonSet). Reads the agent identity folders under AIS_TRANSCRIPT_ROOT read-only and ships every transcript, live and history, as append-only gzip parts to the HoardDB object store (AIS_TRANSCRIPT_STORE_URL, AIS_TRANSCRIPT_BUCKET, AIS_TRANSCRIPT_ACCESS_KEY_ID, AIS_TRANSCRIPT_SECRET_ACCESS_KEY), with an index in the gateway Postgres (AIS_GATEWAY_DATABASE_URL). AIS_TRANSCRIPT_NODE names the node. Serves GET /healthz and GET /metrics on AIS_TRANSCRIPT_HEALTH_PORT (default 9464). Never writes, renames or deletes a local file. Runs until SIGTERM",
       ),
       "favourites-token": sub(
         "ais gateway favourites-token",

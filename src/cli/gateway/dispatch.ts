@@ -84,13 +84,17 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     const { runFavouritesTokenCommand } = await import("./favourites-token.ts");
     return runFavouritesTokenCommand(rest, merged);
   }
+  if (sub === "transcript-ship") {
+    const { runTranscriptShipCommand } = await import("./transcript-ship.ts");
+    return runTranscriptShipCommand();
+  }
   if (sub === "store") return runStoreCommand(rest, flags, merged);
   if (sub === "release") return runReleaseCommand(rest, boolFlag(flags, "force"), merged);
   if (sub === "codex-home") {
     const { runCodexHomeCommand } = await import("./codex-home.ts");
     return runCodexHomeCommand(rest, flags, merged);
   }
-  if (sub !== "serve") throw new CliUsageError("Usage: ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|favourites-token|instances-token ...  (ais gateway --help)");
+  if (sub !== "serve") throw new CliUsageError("Usage: ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|favourites-token|instances-token ...  (ais gateway --help)");
   const databaseUrl = process.env.AIS_GATEWAY_DATABASE_URL;
   const adminToken = process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!databaseUrl) throw new CliUsageError("AIS_GATEWAY_DATABASE_URL is required");

@@ -31,6 +31,8 @@ export const qk = {
     ["sessions", "tree", tool, identity, days, active] as const,
   sessionTranscript: (tool: string, identity: string, id: string, tail: number) =>
     ["sessions", "transcript", tool, identity, id, tail] as const,
+  archiveSessions: (tool: string, identity: string, days: number) => ["sessions", "archive", tool, identity, days] as const,
+  archiveTranscript: (key: string, tail: number) => ["sessions", "archive-transcript", key, tail] as const,
   auth: ["auth"] as const,
   authRefresh: ["auth", "refresh"] as const,
   spendGuard: ["spend-guard"] as const,
@@ -283,6 +285,26 @@ export function useSessionTranscriptQuery(
     refetchInterval: (query) => (query.state.data?.transcript.inProgress ? POLL.transcript : false),
     placeholderData: keepPreviousData,
     // A mid-flight tail change races the refetchInterval probe; ignore it.
+    retry: 1,
+  });
+}
+
+/** The transcript archive: sessions of every node from the index and object store, with import progress per node. */
+export function useArchiveSessionsQuery(tool: string, identity: string, days: number) {
+  return useQuery({
+    queryKey: qk.archiveSessions(tool, identity, days),
+    queryFn: () => api.getArchiveSessions(tool || undefined, identity || undefined, days),
+    refetchInterval: POLL.tree,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useArchiveTranscriptQuery(session: Parameters<typeof api.getArchiveTranscript>[0] | null, tail: number) {
+  return useQuery({
+    queryKey: qk.archiveTranscript(session ? JSON.stringify(session) : "", tail),
+    queryFn: () => api.getArchiveTranscript(session!, tail),
+    enabled: session !== null,
+    placeholderData: keepPreviousData,
     retry: 1,
   });
 }
