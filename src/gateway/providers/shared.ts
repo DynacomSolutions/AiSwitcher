@@ -49,7 +49,7 @@ export interface ProviderAdapter {
    */
   prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined }): PreparedRequest | RequestRefusal | undefined;
   /** Rewrites the provider's answer for the client (Gemini: unwraps `response`, clears a suspension message). Runs after quota and failover decisions. */
-  transformResponse?(res: Response, ctx?: { log: (line: string) => void }): Promise<Response>;
+  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void }): Promise<Response>;
   /**
    * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for
    * every provider with a plain list.
