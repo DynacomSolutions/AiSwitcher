@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { Link, Navigate, useParams, useSearchParams } from "react-router-dom";
 import { qk } from "@/hooks/queries";
 import { api } from "@/lib/api";
+import { poolResetView } from "@/lib/pool-reset-view";
 import { formatResetTimes } from "@/lib/reset-time";
 import { ToolBadge } from "@/components/badges";
 import { ErrorBanner, PageHeader } from "@/components/page-header";
@@ -19,6 +20,12 @@ const availabilityMessage: Record<PoolResetReview["availability"], string> = {
   unsupported: "This provider has no supported pool reset credit.",
 };
 
+function withoutReset(search: URLSearchParams): string {
+  const next = new URLSearchParams(search);
+  next.delete("reset");
+  return next.toString();
+}
+
 function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
   const client = useQueryClient();
   const [search, setSearch] = useSearchParams();
@@ -29,7 +36,7 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
     else next.delete("reset");
     return next;
   }, { replace: true });
-  const key = ["pool-reset-review", tool, pool, open] as const;
+  const key = ["pool-reset-review", tool, pool] as const;
   const query = useQuery({
     queryKey: key,
     queryFn: () => api.getPoolResetReview(tool, pool),
@@ -63,6 +70,13 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
     inFlight.current = true;
     action.mutate(candidate);
   };
+  const view = poolResetView({
+    requested: open,
+    review,
+    fetching: query.isFetching,
+    failed: query.isError,
+    acting: action.isPending || action.isError || action.data !== undefined,
+  });
   const status = action.isError ? action.error.message
     : action.isPending ? "Checking the confirmed account and credit."
     : result === "changed" ? "The selection changed. Review the current details before confirming."
@@ -75,22 +89,26 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
     if (inFlight.current) return;
     action.reset();
     setOpen(value);
+    if (value) void query.refetch();
   };
 
   return (
     <div className="space-y-5">
       <PageHeader title={pool} description="Pool usage and reset review" />
       <Button asChild variant="outline" size="sm"><Link to="/limits">Back to Limits</Link></Button>
-      {query.isError && !open ? <ErrorBanner message={query.error.message} /> : null}
+      {view.dropParam ? <Navigate to={{ search: withoutReset(search) }} replace /> : null}
+      {query.isError ? <ErrorBanner message={query.error.message} /> : null}
       <Card>
         <CardContent className="space-y-3">
           <ToolBadge tool={tool} />
           <p className="text-sm">{review?.percent === undefined ? "Verified pool usage is unavailable." : `${review.percent.toFixed(1)}% used`}</p>
           {review?.members.length ? <p className="text-sm text-muted-foreground break-words">{review.members.join(", ")}</p> : null}
-          <Button ref={reviewButton} size="sm" onClick={() => changeOpen(true)}>Review reset</Button>
+          {query.isLoading ? <p className="text-sm text-muted-foreground">Checking reset availability.</p> : null}
+          {view.note ? <p className="text-sm text-muted-foreground">{view.note}</p> : null}
+          {view.canReview ? <Button ref={reviewButton} size="sm" onClick={() => changeOpen(true)}>Review reset</Button> : null}
         </CardContent>
       </Card>
-      <AlertDialog open={open} onOpenChange={changeOpen}>
+      <AlertDialog open={view.dialogOpen} onOpenChange={changeOpen}>
         <AlertDialogContent onCloseAutoFocus={(event) => {
           event.preventDefault();
           reviewButton.current?.focus();

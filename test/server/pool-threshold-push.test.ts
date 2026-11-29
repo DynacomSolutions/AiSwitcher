@@ -52,7 +52,7 @@ function setup(useStateDirectory = false) {
   const path = join(directory, useStateDirectory ? "pool-threshold-push.json" : "episodes.json");
   const messages: PushMessage[] = [];
   const row: PoolThreshold = { tool: "codex", pool: "sample pool", percent: 90, complete: true, observedAt: 1_000 };
-  const state = { enabled: true, rows: [row], canReset: true, failSend: false, stateAtSend: "", waitForScan: Promise.resolve() };
+  const state = { enabled: true, rows: [row], availability: "available" as PoolResetReview["availability"], review: "ok" as "ok" | "missing" | "throws", failSend: false, stateAtSend: "", waitForScan: Promise.resolve() };
   const scan = Promise.withResolvers<void>();
   const notifier = () => new ResetExpiryNotifier({
     ...(useStateDirectory ? {} : { poolStatePath: path }),
@@ -62,9 +62,12 @@ function setup(useStateDirectory = false) {
       await state.waitForScan;
       return state.rows;
     },
-    reviewPoolReset: async (): Promise<PoolResetReview> => ({
-      ...row, members: ["sample-a"], availability: state.canReset ? "available" : "no_credit",
-    }),
+    reviewPoolReset: async (tool, pool): Promise<PoolResetReview | undefined> => {
+      if (state.review === "throws") throw new Error("synthetic gateway failure");
+      if (state.review === "missing") return undefined;
+      const current = state.rows.find((candidate) => candidate.tool === tool && candidate.pool === pool) ?? row;
+      return { ...current, members: ["sample-a"], availability: state.availability };
+    },
     ...(useStateDirectory ? {} : { hasSubscribers: async () => state.enabled }),
     send: async (message) => {
       state.stateAtSend = readFileSync(path, "utf8");
@@ -269,13 +272,59 @@ test("verified reset replaces once while another window remains high", async () 
   expect(await notifier().tickPools()).toBe(1);
 });
 
-test("sends a threshold alert without a use action when there is no supported credit", async () => {
+test("sends no crossing alert while no reset is available and starts no episode", async () => {
+  const { state, row, notifier, messages, path } = setup();
+  const zai: PoolThreshold = { ...row, tool: "zai", pool: "agent-pool", percent: 92 };
+  state.rows = [zai, { ...row, tool: "claude" }];
+  state.availability = "unsupported";
+  expect(await notifier().tickPools()).toBe(0);
+  state.availability = "no_credit";
+  expect(await notifier().tickPools()).toBe(0);
+  state.availability = "unavailable";
+  expect(await notifier().tickPools()).toBe(0);
+  state.review = "missing";
+  expect(await notifier().tickPools()).toBe(0);
+  state.review = "throws";
+  expect(await notifier().tickPools()).toBe(0);
+  expect(messages).toEqual([]);
+  expect(existsSync(path)).toBe(false);
+});
+
+test("sends one review alert for a pool of any provider when the gateway offers a reset", async () => {
   const { state, row, notifier, messages } = setup();
-  state.canReset = false;
-  state.rows = [row, { ...row, tool: "claude" }];
-  expect(await notifier().tickPools()).toBe(2);
-  expect(messages.map(({ poolAlert }) => poolAlert)).toEqual(["dismiss", "dismiss"]);
-  expect(messages[1].url).toBe("/limits/pools/claude/sample%20pool?reset=1");
+  state.rows = [{ ...row, tool: "zai", pool: "agent-pool", percent: 92 }];
+  expect(await notifier().tickPools()).toBe(1);
+  expect(await notifier().tickPools()).toBe(0);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toMatchObject({ url: "/limits/pools/zai/agent-pool?reset=1", poolAlert: "review" });
+  expect(messages[0].body).toContain("92% used");
+});
+
+test("a reset that appears later in the same episode gets exactly one alert", async () => {
+  const { state, row, notifier, messages } = setup();
+  const scheduler = notifier();
+  state.rows = [{ ...row, tool: "zai", pool: "agent-pool", percent: 92 }];
+  state.availability = "unsupported";
+  expect(await scheduler.tickPools()).toBe(0);
+  expect(await scheduler.tickPools()).toBe(0);
+  state.availability = "available";
+  expect(await scheduler.tickPools()).toBe(1);
+  expect(await scheduler.tickPools()).toBe(0);
+  expect(await notifier().tickPools()).toBe(0);
+  expect(messages).toHaveLength(1);
+  expect(messages[0].poolAlert).toBe("review");
+});
+
+test("a pool that never had an alert sends no below or verified follow-up", async () => {
+  const { state, row, notifier, messages } = setup();
+  const scheduler = notifier();
+  state.availability = "no_credit";
+  expect(await scheduler.tickPools()).toBe(0);
+  state.rows = [{ ...row, percent: 96, complete: false, verifiedResetAt: 2_000, observedAt: 3_000 }];
+  expect(await scheduler.tickPools()).toBe(0);
+  state.rows = [{ ...row, percent: 70, observedAt: 4_000 }];
+  expect(await scheduler.tickPools()).toBe(0);
+  expect(messages).toEqual([]);
 });
 
 test("rolling Console daemons claim a shared crossing only once", async () => {

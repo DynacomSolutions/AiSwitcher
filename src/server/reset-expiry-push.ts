@@ -141,7 +141,7 @@ interface PoolEpisode {
   recovered?: true;
 }
 
-function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below" | "verified", canReset = false): PushMessage {
+function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below" | "verified"): PushMessage {
   const percent = row.percent;
   const usage = percent !== undefined && Number.isFinite(percent)
     ? `${percent >= POOL_RESET_THRESHOLD ? Math.round(percent) : Math.floor(percent)}% used`
@@ -153,7 +153,7 @@ function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below"
     body: `${providerLabel(row.tool, row.tool)} · ${row.pool} · ${detail}`,
     tag: `pool-threshold:${url}`,
     url: crossing ? `${url}?reset=1` : url,
-    ...(crossing ? { poolAlert: canReset ? "review" : "dismiss" } : {}),
+    ...(crossing ? { poolAlert: "review" as const } : {}),
   };
 }
 
@@ -320,13 +320,16 @@ export class ResetExpiryNotifier {
           await saveState(path, episodes);
           if (!episode.recovered && (await send(poolMessage(row, url, verified ? "verified" : "below"))).sent > 0) sent++;
         } else if (observed && percent >= POOL_RESET_THRESHOLD) {
-          const review = row.tool === "codex" && this.deps.reviewPoolReset
+          // A crossing is worth an alert only when a reset is really available. Without one, no
+          // episode starts and nothing is sent, so a reset that appears later in the same stay
+          // above the threshold still gets its one alert.
+          const review = this.deps.reviewPoolReset
             ? await this.deps.reviewPoolReset(row.tool, row.pool).catch(() => undefined)
             : undefined;
-          if (review?.availability === "below_threshold") continue;
+          if (review?.availability !== "available") continue;
           episodes[url] = { startedAt: row.observedAt };
           await saveState(path, episodes);
-          if ((await send(poolMessage(row, url, "crossing", review?.availability === "available"))).sent > 0) sent++;
+          if ((await send(poolMessage(row, url, "crossing"))).sent > 0) sent++;
         }
       }
       return sent;
