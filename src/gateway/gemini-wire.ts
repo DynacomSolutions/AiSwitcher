@@ -360,6 +360,11 @@ export interface GoogleErrorDetail {
  * `project `) and every run of 6 or more digits.
  */
 export function cleanGoogleMessage(text: string, projectId?: string): string {
+  return scrubGoogleText(text, projectId).slice(0, 200);
+}
+
+/** `cleanGoogleMessage` without the length cut: tokens, addresses, project references and long ids removed, on one line. */
+function scrubGoogleText(text: string, projectId?: string): string {
   let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
@@ -373,8 +378,7 @@ export function cleanGoogleMessage(text: string, projectId?: string): string {
     .replace(/[A-Za-z0-9_-]{32,}/g, "<id>")
     .replace(/\d{6,}/g, "<number>")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200);
+    .trim();
 }
 
 /**
@@ -554,7 +558,7 @@ function tokensOf(text: string): string[] {
 }
 
 /**
- * `5h` or `weekly` from a window name (`5h`, `WINDOW_5H`, `FIVE_HOURS`, `5 hours`, `weekly`, `WEEK`, `7d`) or a bucket id; else the raw
+ * `5h`, `weekly` or `monthly` from a window name (`5h`, `WINDOW_5H`, `FIVE_HOURS`, `5 hours`, `weekly`, `WEEK`, `7d`) or a bucket id; else the raw
  * text. Whole tokens only: `gemini-1680` is not weekly (168 must be a token of its own) and `five` counts only as a word.
  */
 function windowName(raw: unknown, id: string): string {
@@ -564,6 +568,7 @@ function windowName(raw: unknown, id: string): string {
     const has = (...names: string[]): boolean => w.some((x) => names.includes(x));
     const pair = (num: string, ...units: string[]): boolean => w.some((x, i) => x === num && units.includes(w[i + 1] ?? ""));
     if (has("week", "weeks", "weekly", "7d", "7days", "168h") || pair("7", "d", "day", "days") || pair("168", "h", "hour", "hours")) return "weekly";
+    if (has("month", "months", "monthly", "30d", "30days") || pair("30", "d", "day", "days") || pair("1", "month", "months")) return "monthly";
     if (has("5h", "5hr", "5hrs", "5hour", "5hours", "five", "18000", "18000s") || pair("5", "h", "hr", "hrs", "hour", "hours")) return "5h";
   }
   return text;
@@ -730,3 +735,92 @@ export function parseModelQuota(body: unknown, now: number = Date.now()): Gemini
 
 /** The upstream request of the quota summary. */
 export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";
+
+/** The method of the Gemini CLI's own quota call (`/stats`, `refreshUserQuota` in `@google/gemini-cli-core`): it answers `{ buckets: [...] }` for each model. */
+export const GEMINI_CLI_QUOTA_METHOD = "retrieveUserQuota";
+
+/** The version of `@google/gemini-cli` whose wire the quota call copies. */
+const GEMINI_CLI_VERSION = "0.67.0";
+
+/** The `User-Agent` of the CLI's own calls (`GeminiCLI/<version>/<model> (<platform>; <arch>; <surface>)`). `AIS_GATEWAY_GEMINI_CLI_USER_AGENT` replaces it. */
+export const geminiCliUserAgent = (env: Record<string, string | undefined> = process.env): string => env.AIS_GATEWAY_GEMINI_CLI_USER_AGENT?.trim() || `GeminiCLI/${GEMINI_CLI_VERSION}/gemini-2.5-pro (linux; x64; terminal)`;
+
+/**
+ * One bucket of the CLI quota answer (`BucketInfo`: `modelId`, `tokenType`, `remainingFraction`, `remainingAmount`, `resetTime`). `window` is set
+ * only when the bucket's own words (`tokenType` or `modelId`) name a 5h or weekly window; the CLI type names none, so the usual bucket is per model.
+ * `remaining` is absent when the share is unknown (display only, never a figure).
+ */
+export interface GeminiCliBucket {
+  model: string;
+  tokenType?: string;
+  window?: "5h" | "weekly" | "monthly";
+  remaining?: number;
+  resetsAt?: string;
+}
+
+/**
+ * The buckets of the CLI quota answer (top-level `buckets[]`, as the CLI reads it). A bucket needs a `modelId`. The share follows the same
+ * zero rule as the other readers (`inferRemaining`): never zero without proof. `remainingAmount` alone gives no share (the limit is unknown).
+ * Undefined when the body has no `buckets` list. A bucket named twice (same model and token type) is one bucket; a known share wins.
+ */
+export function parseCliQuota(body: unknown, now: number = Date.now()): GeminiCliBucket[] | undefined {
+  if (!isObj(body) || !Array.isArray(body.buckets)) return undefined;
+  const objects = body.buckets.filter(isObj);
+  const fieldProved = objects.some((b) => Number.isFinite(statedRemaining(b)));
+  const byKey = new Map<string, GeminiCliBucket>();
+  for (const b of objects) {
+    const model = typeof b.modelId === "string" ? b.modelId : typeof b.model_id === "string" ? b.model_id : "";
+    if (model === "") continue;
+    const tokenType = typeof b.tokenType === "string" ? b.tokenType : typeof b.token_type === "string" ? b.token_type : undefined;
+    const resetsAt = instantOf(b.resetTime ?? b.reset_time);
+    const frac = inferRemaining(b, resetsAt, fieldProved, now);
+    const known = Number.isFinite(frac);
+    if (!known && resetsAt === undefined) continue;
+    const named = windowName(tokenType, model);
+    const bucket: GeminiCliBucket = { model, ...(tokenType ? { tokenType } : {}), ...(named === "5h" || named === "weekly" || named === "monthly" ? { window: named } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) };
+    const key = `${model}\u0000${tokenType ?? ""}`;
+    const have = byKey.get(key);
+    if (have === undefined || (have.remaining === undefined && bucket.remaining !== undefined)) byKey.set(key, bucket);
+  }
+  return [...byKey.values()];
+}
+
+/** A key of an error detail that may be logged: a plain identifier, with a leading `@` allowed (`@type`). Any other key shows as `<key>`. */
+const SAFE_DETAIL_KEY = /^@?[A-Za-z_][A-Za-z0-9_]{0,40}$/;
+
+/** A link in text as its host only: the path, the query and the fragment (which may carry a token or an id) are dropped. */
+const linksToHost = (text: string): string => text.replace(/\bhttps?:\/\/([^\s/?#"'<>)\]\\]+)[^\s"'<>)\]\\]*/gi, "$1");
+
+/**
+ * The full `error.details` array of a Google error body, cleaned for one log line: every link is cut to its host, tokens, addresses,
+ * project references and long ids are removed (`scrubGoogleText`), a key that is not a plain identifier shows as `<key>`, a number of 6 or more digits
+ * shows as `<number>`. At most depth 6, 30 keys for each object, 20 entries for each list, 300 characters for each text and 4 KiB in all.
+ * Undefined when the body is not a Google error with a details list.
+ */
+export function redactedErrorDetails(text: string, projectId?: string): unknown[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(0, 64 * 1024));
+  } catch {
+    return undefined;
+  }
+  if (!isObj(parsed) || !isObj(parsed.error) || !Array.isArray(parsed.error.details)) return undefined;
+  const clean = (v: unknown, depth: number): unknown => {
+    if (typeof v === "string") return scrubGoogleText(linksToHost(v), projectId).slice(0, 300);
+    if (typeof v === "number") return Math.abs(v) >= 100000 ? "<number>" : v;
+    if (typeof v === "boolean" || v === null) return v;
+    if (depth >= 6) return "<deep>";
+    if (Array.isArray(v)) return v.slice(0, 20).map((n) => clean(n, depth + 1));
+    if (isObj(v)) return Object.fromEntries(Object.entries(v).slice(0, 30).map(([k, n]) => [SAFE_DETAIL_KEY.test(k) ? k : "<key>", clean(n, depth + 1)]));
+    return "<value>";
+  };
+  const out: unknown[] = [];
+  for (const d of parsed.error.details.slice(0, 20)) {
+    out.push(clean(d, 1));
+    if (JSON.stringify(out).length > 4096) {
+      out.pop();
+      break;
+    }
+  }
+  return out;
+}

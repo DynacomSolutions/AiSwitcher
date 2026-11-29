@@ -63,6 +63,7 @@ function windowDisplay(provider: string, label: string, model?: string): { label
   }
   if (provider === "gemini") {
     // Each window limits one family of models: the scope (Gemini, Third-party, Argon) rides in `model`. A per-model quota keeps its own label.
+    if (label === "monthly") return { label: `month (${model ?? "all"})`, category: "month", ...(model ? { model } : {}) };
     const span = label === "five-hour" ? "session (5h" : label === "seven-day" ? "week (" : undefined;
     if (span !== undefined) {
       const text = label === "five-hour" ? `${span}${model ? `, ${model}` : ""})` : `${span}${model ?? "all"})`;
