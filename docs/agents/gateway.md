@@ -1132,8 +1132,10 @@ throwaway pod outside the `dev` namespace.
 - The request log (one JSON line per request on stdout) says why a provider refused: an `upstream_error` line carries
   `upstream: {type, code, message}` from the provider's error body (first 64 KiB read, message cut to 300 characters,
   tokens, keys, e-mail addresses and long opaque runs removed; `src/gateway/upstream-error.ts`). A call that failed
-  before any answer has `reason` set to the failure's code or class (`ECONNRESET`, `TimeoutError`). Request bodies,
-  whole response bodies and headers are never logged. `kubectl -n <ns> logs deploy/ais-gateway | grep upstream_error`.
+  before any answer has `reason` set to the failure's code or class (`ECONNRESET`, `TimeoutError`). A line with status
+  400 or more also carries `method` and `path` (the app path without its query string, for every provider), so a 404
+  shows which path failed. Request bodies, whole response bodies and headers are never logged.
+  `kubectl -n <ns> logs deploy/ais-gateway | grep upstream_error`.
 - An error inside a 200 answer (the provider sent the HTTP status first, then failed in the body) is found while the bytes
   stream past, with no change to them and no added wait (`UsageTap.streamError()` in `src/gateway/usage.ts`). It covers
   the Responses `error` and `response.failed` events, a Chat Completions `{"error":...}` chunk, an Anthropic `event: error`
