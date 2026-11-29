@@ -51,6 +51,15 @@ describe("admin api", () => {
     expect(identities).toEqual([{ identity: "codex-member", requestId: redeemRequestId }]);
   });
 
+  test("a gemini app has the gemini style only", async () => {
+    expect((await put("gem", { provider: "gemini", style: "gemini", target: { kind: "pool" } })).status).toBe(201);
+    expect(((await (await call("/apps/gem")).json()) as { style: string }).style).toBe("gemini");
+    const wrong = await put("gem2", { provider: "gemini", style: "openai", target: { kind: "pool" } });
+    expect(wrong.status).toBe(400);
+    expect(JSON.stringify(await wrong.json())).toContain("gemini supports only the gemini style");
+    expect((await put("web2", { provider: "claude", style: "gemini" })).status).toBe(400);
+  });
+
   test("put creates an app, get returns it, bad input is 400", async () => {
     expect((await put("web")).status).toBe(201);
     const got = (await (await call("/apps/web")).json()) as any;

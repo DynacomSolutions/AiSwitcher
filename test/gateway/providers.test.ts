@@ -5,10 +5,12 @@ import { CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG } from
 import { join } from "node:path";
 import { CredentialCache } from "../../src/gateway/credentials.ts";
 import { adapterFor } from "../../src/gateway/providers/index.ts";
+import { geminiUserAgent } from "../../src/gateway/providers/gemini.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures", "gateway");
-const cache = new CredentialCache({ resolveConfigDir: async (provider) => join(FIXTURES, provider) });
+const cache = new CredentialCache({ resolveConfigDir: async (provider, identity) => (provider === "gemini" ? join(FIXTURES, "gemini", "gemini", identity) : join(FIXTURES, provider)) });
+// Gemini members live at <root>/gemini/<identity>/antigravity.json (the console sign-in's store), so its fixture root is fixtures/gateway/gemini.
 
 // Registries point at empty temp files so the cache never reads the real home directory.
 const CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, PI_CONFIG];
@@ -36,6 +38,7 @@ describe("provider adapters", () => {
       zai: { authorization: "Bearer SYNTHETIC_FIXTURE-zai-key-0001" },
       ali: { "x-api-key": "SYNTHETIC_FIXTURE-ali-key-0001" },
       opencode: { authorization: "Bearer SYNTHETIC_FIXTURE-opencode-key-0001" },
+      gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001", "content-type": "application/json", "user-agent": geminiUserAgent() },
     };
     for (const provider of Object.keys(expected) as GatewayProvider[]) {
       const cred = await cache.get(provider, "id1");
@@ -44,7 +47,7 @@ describe("provider adapters", () => {
   });
 
   test("gateway token headers are stripped", () => {
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"] as const) {
       const strip = adapterFor(provider).stripRequestHeaders;
       expect(strip).toContain("authorization");
       expect(strip).toContain("x-api-key");
@@ -62,8 +65,9 @@ describe("provider adapters", () => {
 
   test("strip list removes mixed-case credential headers from a real Headers object", () => {
     const headers = new Headers({
-      Authorization: "x", "X-Api-Key": "x", "API-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
+      Authorization: "x", "X-Api-Key": "x", "API-Key": "x", "X-Goog-Api-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
     });
+    // Gemini sets its own content type, so its strip list takes the client's too.
     for (const provider of ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"] as const) {
       const copy = new Headers(headers);
       for (const name of adapterFor(provider).stripRequestHeaders) copy.delete(name);
@@ -80,16 +84,20 @@ describe("provider adapters", () => {
     expect(adapterFor("kimi").upstreamBase("anthropic")).toBe("https://api.kimi.com/coding");
     expect(adapterFor("kimi").upstreamBase("openai")).toBe("https://api.kimi.com/coding/v1");
     expect(adapterFor("opencode").upstreamBase("openai")).toBe("https://opencode.ai/zen/go/v1");
+    expect(adapterFor("gemini").upstreamBase("gemini")).toBe("https://daily-cloudcode-pa.googleapis.com");
   });
 
   test("unsupported provider and style pairs throw a clear error", () => {
     expect(() => adapterFor("ali").upstreamBase("openai")).toThrow(/ali.*openai/);
     expect(() => adapterFor("opencode").upstreamBase("anthropic")).toThrow(/opencode.*anthropic/);
+    expect(() => adapterFor("gemini").upstreamBase("openai")).toThrow(/gemini.*openai/);
   });
 
   test("refreshable flag and usage style", () => {
-    expect(["claude", "codex", "kimi", "grok"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([true, true, true, true]);
+    // Gemini refreshes through the console sign-in's ensureFreshGeminiGrant (credentials.ts), so the 401 retry path applies to it.
+    expect(["claude", "codex", "kimi", "grok", "gemini"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([true, true, true, true, true]);
     expect(["zai", "ali", "opencode"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([false, false, false]);
+    expect(adapterFor("gemini").usageStyle("gemini")).toBe("gemini");
     expect(adapterFor("claude").usageStyle("anthropic")).toBe("anthropic");
     expect(adapterFor("codex").usageStyle("openai")).toBe("openai-responses");
     expect(adapterFor("zai").usageStyle("anthropic")).toBe("anthropic");

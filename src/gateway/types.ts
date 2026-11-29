@@ -1,7 +1,7 @@
-export type GatewayProvider = "claude" | "codex" | "kimi" | "grok" | "zai" | "ali" | "opencode";
+export type GatewayProvider = "claude" | "codex" | "kimi" | "grok" | "zai" | "ali" | "opencode" | "gemini";
 
 /** Kimi and Z.AI choose one style; the other providers have a fixed style. */
-export type ApiStyle = "anthropic" | "openai";
+export type ApiStyle = "anthropic" | "openai" | "gemini";
 
 export interface GatewayApp {
   name: string;

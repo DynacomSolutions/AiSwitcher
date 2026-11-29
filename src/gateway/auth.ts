@@ -12,7 +12,7 @@ function basicPassword(value: string, app: string): string | undefined {
 }
 
 /**
- * The gateway token from the request headers: Bearer, x-api-key, api-key or
+ * The gateway token from the request headers: Bearer, x-api-key, api-key, x-goog-api-key or
  * Basic (`<app>:<token>`). Never read from the query string. Returns the first
  * candidate shaped like a gateway token, or undefined.
  */
@@ -23,6 +23,7 @@ export function extractToken(req: Request, app: string): string | undefined {
     const m = /^(bearer|basic)\s+(\S+)$/i.exec(auth);
     if (m) candidates.push(m[1]!.toLowerCase() === "bearer" ? m[2] : basicPassword(m[2]!, app));
   }
-  candidates.push(req.headers.get("x-api-key")?.trim(), req.headers.get("api-key")?.trim());
+  // `x-goog-api-key` is what a Gemini SDK sends its key in.
+  candidates.push(req.headers.get("x-api-key")?.trim(), req.headers.get("api-key")?.trim(), req.headers.get("x-goog-api-key")?.trim());
   return candidates.find((c): c is string => c !== undefined && parseToken(c) !== undefined);
 }

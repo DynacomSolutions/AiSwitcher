@@ -247,8 +247,9 @@ and omission of empty sources unless explicitly requested.
   metric `ais_gateway_keepalive_total{provider="gemini"}`, outcomes renewed, fresh, dead, blocked, failed) renews tokens with
   less than 10 minutes left. It skips retired identities and pools (no call, no counter): `src/identities/gemini-eligibility.ts`
   follows the per-registry retirement of every other provider, so a name is usable when at least one registry holds it live, and
-  refused when every registry that holds it has it retired or as a pool. A name in no registry is NOT skipped (a gateway pod may
-  lack the registry files). The pass stops between identities on a drain or when the leader lock is lost, and `stop()` awaits it
+  refused when every registry that holds it has it retired or as a pool. A name in no registry was deleted (every gateway replica
+  imports all registries), so it is skipped too while at least one registry file exists; with no registry file at all nothing is
+  skipped for being unknown. An error in the check skips the renewal. The pass stops between identities on a drain or when the leader lock is lost, and `stop()` awaits it
   before the store hook and the mirror close. Under the lock, a lock lost before the token request refuses the refresh, and a lock
   lost during it never overwrites a newer file unless the answer rotated the refresh token.
 - Blocked account: a 403 TOS_VIOLATION or 412 at sign-in or at refresh writes `login-blocked.json` (`at`, `code`, `httpStatus`,
@@ -261,6 +262,8 @@ and omission of empty sources unless explicitly requested.
   token, so the marker ends at once. Other failures (network, 5xx) mark nothing.
 - The OAuth client id and secret come from the deployment (`AIS_GEMINI_OAUTH_CLIENT_ID`, `AIS_GEMINI_OAUTH_CLIENT_SECRET`, or
   `~/.ais/config/gemini-oauth.json`). Never put them in the repository, a fixture or a log. Tests use SYNTHETIC_FIXTURE values.
-- This work does not change `GatewayProvider` or `MEMBER_STORE_TOOLS`: the provider code lives in the "gemini" provider PR.
-  The only shared edit is `LocalWriteKind` ("login" added) so the store hook can push a refreshed grant.
+- The gateway provider "gemini" (gateway.md, "Gemini") adds `gemini` to `GatewayProvider` and reads this grant through
+  `readGeminiGrant` and `ensureFreshGeminiGrant` in `CredentialCache`. It keeps no grant type, store or registry of its own, and
+  `MEMBER_STORE_TOOLS` stays `claude` and `codex`. The only shared edit of the login is `LocalWriteKind` ("login" added) so the store
+  hook can push a refreshed grant.
 

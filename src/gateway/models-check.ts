@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { ALI_MODELS } from "../identities/ali-auth.ts";
 import type { GatewayDeps } from "./app.ts";
-import { upstreamHeaders } from "./app.ts";
 import { dayStartIct } from "./caps.ts";
 import { GatewayCredentialError } from "./credentials.ts";
-import { entryName, LIST_HEADERS, listOf, mergeModelLists, poolModels, visibilityRank } from "./models-union.ts";
+import { GEMINI_LIST_METHOD } from "./gemini-wire.ts";
+import { entryName, fetchMemberList, LIST_HEADERS, listOf, mergeModelLists, poolModels, visibilityRank } from "./models-union.ts";
 import { adapterFor } from "./providers/index.ts";
 import { bounded } from "./refresh-guard.ts";
 import { routeFor } from "./routes.ts";
@@ -102,7 +102,7 @@ export interface ModelsCheckInput {
 }
 
 /** The style that an identity's own list is read in: what the provider speaks natively. */
-const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", ali: "anthropic" };
+const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", ali: "anthropic", gemini: "gemini" };
 const READ_TIMEOUT_MS = 8_000;
 const RUN_DEADLINE_MS = 60_000;
 const CAP_READ_MS = 3_000;
@@ -151,7 +151,8 @@ const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
 
 /**
  * A `fetch` for one run: each (URL, authorisation) pair goes upstream once, with a timeout, behind a global gate and a
- * gate of one per login. Later callers get a copy of the same answer. Only GET is allowed.
+ * gate of one per login. Later callers get a copy of the same answer. Only GET is allowed, and the one POST that reads a Gemini
+ * member's model list (a read, not a call that spends quota).
  */
 function sharedFetch(inner: typeof fetch, opts: { timeoutMs: number; concurrency: number; signal?: AbortSignal; deadline: AbortSignal }): typeof fetch {
   const global = new Gate(opts.concurrency);
@@ -192,10 +193,11 @@ function sharedFetch(inner: typeof fetch, opts: { timeoutMs: number; concurrency
   };
   return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if ((init?.method ?? "GET").toUpperCase() !== "GET") throw new Error("the model list check only reads");
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method !== "GET" && !(method === "POST" && url.includes(`:${GEMINI_LIST_METHOD}`))) throw new Error("the model list check only reads");
     const auth = new Headers(init?.headers).get("authorization") ?? new Headers(init?.headers).get("x-api-key") ?? "";
     const login = sha(auth);
-    const key = `${sha(url)}:${login}`;
+    const key = `${sha(url)}:${login}:${method === "GET" ? "" : sha(String(init?.body ?? ""))}`;
     let hit = memo.get(key);
     if (!hit) {
       let gate = perLogin.get(login);
@@ -307,7 +309,7 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
     stages.push({ stage: "credential", ok: true, detail: "login found" });
     let res: Response;
     try {
-      res = await deps.fetch(route.url, { method: "GET", headers: upstreamHeaders(adapterFor(provider), cred, new Headers(LIST_HEADERS[style])), signal });
+      res = await fetchMemberList(deps, adapterFor(provider), cred, route.url, new Headers(LIST_HEADERS[style]), signal);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
       const cls = err instanceof ReadError ? err.errorClass : "network";
@@ -460,7 +462,7 @@ function finish(e: Omit<ModelsCheckEntry, "mismatches">): ModelsCheckEntry {
 
 /** Whether `v` is an entry id of the shape this module makes. */
 export function isEntryId(v: string): boolean {
-  return /^(?:pool\.(?:claude|codex|kimi|grok|zai|ali|opencode)|(?:claude|codex|kimi|grok|zai|ali|opencode)\.[a-z0-9][a-z0-9-]*)$/.test(v);
+  return /^(?:pool\.(?:claude|codex|kimi|grok|zai|ali|opencode|gemini)|(?:claude|codex|kimi|grok|zai|ali|opencode|gemini)\.[a-z0-9][a-z0-9-]*)$/.test(v);
 }
 
 /** A run that did not settle within the run limit. The admin route answers it with 504 and this text, not with a store fault. */

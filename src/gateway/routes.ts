@@ -7,6 +7,7 @@ import { CODEX_UPSTREAM_BASE } from "./providers/codex.ts";
 import { KIMI_ANTHROPIC_BASE } from "./providers/kimi.ts";
 import { allowedMembers, memberUsages, utilisationOf } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
+import { GEMINI_DAILY_BASE, GEMINI_LIST_METHOD, parseGeminiListPath, parseGeminiPath } from "./gemini-wire.ts";
 import { codexGatewayAccountId } from "../identities/codex-gateway-home.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 
@@ -43,7 +44,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  *   ChatGPT account detail: `deny`, answered 404 with no upstream call and no login.
  */
 export type Route =
-  | { kind: "upstream"; url: string; side: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one" }
+  | { kind: "upstream"; url: string; side: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
   | { kind: "serve"; name: ServedName }
   | { kind: "account"; op: AccountOp; url: string; /** false: not counted against the daily side limit (telemetry and the like). */ count?: false }
   | { kind: "deny"; status: 403 | 404 };
@@ -155,6 +156,9 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
       return id === "" ? { kind: "upstream", url: `${CODEX_UPSTREAM_BASE}/models`, side: true, models } : undefined;
     case "kimi":
       return { kind: "upstream", url: `${KIMI_V1}/models${id}`, side: true, models };
+    case "gemini":
+      // One POST of the project lists a member's models (the adapter's `listRequest`); the id only cuts one entry from it.
+      return { kind: "upstream", url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, side: true, models, ...(id === "" ? {} : { modelId: id.slice(1) }) };
     case "ali":
       return id === "" ? { kind: "serve", name: "ali-models" } : undefined;
     case "zai":
@@ -173,6 +177,14 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const strip = (p: string): string => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
   const orig = strip(collapseSlashes(rest));
   const strict = provider === "claude" || provider === "codex";
+  if (provider === "gemini") {
+    // Only the public Gemini model calls and lists are served. Every other path would reach a Google endpoint with a member's login.
+    if (m === "GET") {
+      const list = parseGeminiListPath(orig);
+      if (list) return modelsRoute(provider, style, list.id === "" ? "" : `/${list.id}`);
+    }
+    return m === "POST" && parseGeminiPath(orig) ? undefined : { kind: "deny", status: 404 };
+  }
   // A model list is a side route of its own (the id may carry an encoded slash, which pathAllowed has already vetted).
   if (m === "GET") {
     const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);

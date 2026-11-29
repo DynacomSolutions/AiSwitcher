@@ -49,8 +49,12 @@ export interface ExpiringReset {
 
 const PROVIDER_NAME: Record<string, string> = { anthropic: "Claude", openai: "Codex" };
 
+function providerLabel(provider: string, toolName: string): string {
+  return PROVIDER_NAME[provider] ?? (toolName === "claude" ? "Claude" : toolName === "codex" ? "Codex" : provider);
+}
+
 function providerName(result: Pick<ToolLimitResult, "provider" | "toolName">): string {
-  return PROVIDER_NAME[result.provider] ?? (result.toolName === "claude" ? "Claude" : result.toolName === "codex" ? "Codex" : result.provider);
+  return providerLabel(result.provider, result.toolName);
 }
 
 /** Every unspent reset with a known end in the future, from one limits payload. */
@@ -146,7 +150,7 @@ function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below"
   const crossing = kind === "crossing";
   return {
     title: crossing ? `Pool usage at ${POOL_RESET_THRESHOLD}% or higher` : "Pool usage update",
-    body: `${providerName({ provider: row.tool, toolName: row.tool })} · ${row.pool} · ${detail}`,
+    body: `${providerLabel(row.tool, row.tool)} · ${row.pool} · ${detail}`,
     tag: `pool-threshold:${url}`,
     url: crossing ? `${url}?reset=1` : url,
     ...(crossing ? { poolAlert: canReset ? "review" : "dismiss" } : {}),

@@ -1112,7 +1112,7 @@ export type ModelsVerdict = "match" | "diff" | "app_error" | "upstream_error" | 
 
 export interface ModelsCheckApp {
   app: string;
-  style: "anthropic" | "openai";
+  style: "anthropic" | "openai" | "gemini";
   state: "active" | "revoked";
   target: "pin" | "pool";
   list: ModelsList;

@@ -8,7 +8,7 @@ import { GeminiLoginError, isGoogleBlock } from "../identities/gemini-oauth.ts";
  * less than GEMINI_RENEW_BEFORE_MS left, through ensureFreshGeminiGrant, so the refresh lock and the single-use token rules
  * are the ones a request-time refresh follows. A dead login (invalid_grant) is marked and skipped on every later pass until a new
  * sign-in. An identity that Google blocked (403 TOS_VIOLATION or 412, marker login-blocked.json) is skipped with no call to Google
- * until a later sign-in. A retired identity or a pool is not touched at all (gemini-eligibility.ts): no call, no counter.
+ * until a later sign-in. A retired identity, a pool or an identity that no registry holds (deleted) is not touched at all (gemini-eligibility.ts): no call, no counter.
  * Outcomes go to the keep-alive counter with provider "gemini": renewed, fresh, dead, blocked, failed.
  */
 
@@ -23,7 +23,7 @@ export interface GeminiKeepAliveDeps {
   ensure?: (identity: string, opts: EnsureOptions) => ReturnType<typeof ensureFreshGeminiGrant>;
   metrics?: { keepAlive(provider: string, outcome: string): void };
   shouldStop?: () => boolean;
-  /** True when the identity must be left alone (retired or a pool). Default: the registries (isGeminiIdentityExcluded). */
+  /** True when the identity must be left alone (retired, a pool, or in no registry). Default: the registries (isGeminiIdentityExcluded). */
   excluded?: (identity: string) => Promise<boolean>;
   /** Logs a line without a token (identity, outcome, reason code). */
   log?: (line: string) => void;
@@ -38,7 +38,8 @@ export async function geminiKeepAliveOnce(deps: GeminiKeepAliveDeps = {}): Promi
   const out: Record<string, GeminiKeepAliveOutcome> = {};
   for (const identity of await listGeminiIdentities(root)) {
     if (deps.shouldStop?.()) break;
-    if (await excluded(identity).catch(() => false)) continue;
+    // An eligibility error skips the identity: a renewal must never run for a login that may be retired or deleted.
+    if (await excluded(identity).catch(() => true)) continue;
     let outcome: GeminiKeepAliveOutcome;
     if (await readGeminiRevoked(identity, root)) outcome = "dead";
     else if (await readGeminiBlocked(identity, root)) outcome = "blocked";

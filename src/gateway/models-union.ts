@@ -3,6 +3,7 @@ import { stripHopByHop, upstreamHeaders } from "./app.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
+import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
@@ -35,6 +36,8 @@ export interface PoolModelsInput {
   signal: AbortSignal;
   /** true: `/models/<id>` (first member that has it); false: the collection (union). */
   single: boolean;
+  /** The id of the one model asked for. Used by a provider whose single answer is cut from its list (Gemini). */
+  modelId?: string;
 }
 
 interface MemberAnswer {
@@ -74,7 +77,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const ask = async (name: string): Promise<MemberAnswer> => {
     try {
       const cred = await deps.creds.get(app.provider, name);
-      const res = await deps.fetch(url, { method: "GET", headers: upstreamHeaders(adapter, cred, incoming), signal, redirect: "manual" });
+      const res = await fetchMemberList(deps, adapter, cred, url, incoming, signal);
       if (!res.ok) return { name, res };
       const text = await res.text();
       let json: unknown;
@@ -92,10 +95,19 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
 
   if (input.single) {
     let first: Response | undefined;
+    let listed = false;
     const failed: MemberAnswer[] = [];
     for (const name of names) {
       const a = await ask(name);
       failed.push(a);
+      if (a.res?.ok && adapter.mapList) {
+        // The provider answers with its whole list: the one model is cut from it.
+        const entry = listOf(a.json)?.entries.find((e) => entryName(e) === input.modelId);
+        await a.res.body?.cancel().catch(() => undefined);
+        if (entry !== undefined) return new Response(JSON.stringify(entry), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
+        listed = true;
+        continue;
+      }
       if (a.res?.ok) {
         if (first) await first.body?.cancel().catch(() => undefined);
         return passThrough(a.res, app.provider);
@@ -103,6 +115,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
       if (!first && a.res) first = a.res;
       else await a.res?.body?.cancel().catch(() => undefined);
     }
+    if (listed && !first) return providerError(style, 404, "no pool member offers this model", "model_not_found");
     return first ? passThrough(first, app.provider) : (credentialFailure(style, failed) ?? providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable"));
   }
 
@@ -122,8 +135,29 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   return new Response(body, { status: 200, headers });
 }
 
+/**
+ * One member's model list answer. A provider with `listRequest` (Gemini) is asked in its own way, and a successful body is turned
+ * into the client's own list shape (`mapList`); every other provider is a plain GET of `url`. Shared with the model list check.
+ */
+export async function fetchMemberList(deps: Pick<GatewayDeps, "fetch">, adapter: ProviderAdapter, cred: ProviderCredential, url: string, incoming: Headers, signal: AbortSignal): Promise<Response> {
+  const special = adapter.listRequest?.(cred, url);
+  const headers = upstreamHeaders(adapter, cred, incoming);
+  if (!special) return deps.fetch(url, { method: "GET", headers, signal, redirect: "manual" });
+  const res = await deps.fetch(special.url, { ...special.init, headers, signal, redirect: "manual" });
+  if (!res.ok || !adapter.mapList) return res;
+  const text = await res.text();
+  let mapped: unknown;
+  try {
+    mapped = adapter.mapList(JSON.parse(text));
+  } catch {
+    mapped = undefined;
+  }
+  if (mapped === undefined) return new Response(text.slice(0, 1024), { status: 502, headers: { "content-type": "application/json" } });
+  return new Response(JSON.stringify(mapped), { status: 200, headers: { "content-type": "application/json" } });
+}
+
 /** Headers a provider needs on a model list when no client request supplies them. */
-export const LIST_HEADERS: Record<ApiStyle, Record<string, string>> = { anthropic: { "anthropic-version": "2023-06-01" }, openai: {} };
+export const LIST_HEADERS: Record<ApiStyle, Record<string, string>> = { anthropic: { "anthropic-version": "2023-06-01" }, openai: {}, gemini: {} };
 /** Model name fields, most specific first. */
 const NAME_FIELDS = ["display_name", "displayName", "name"] as const;
 
@@ -175,7 +209,8 @@ export function listOf(body: unknown): { key: "models" | "data"; entries: unknow
 
 export function entryName(e: unknown): string | undefined {
   if (!isObj(e)) return undefined;
-  const n = typeof e.slug === "string" ? e.slug : typeof e.id === "string" ? e.id : undefined;
+  // Gemini names an entry `models/<id>`.
+  const n = typeof e.slug === "string" ? e.slug : typeof e.id === "string" ? e.id : typeof e.name === "string" && e.name.startsWith("models/") ? e.name.slice(7) : undefined;
   return n && n.length > 0 ? n : undefined;
 }
 

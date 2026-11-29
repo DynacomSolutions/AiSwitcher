@@ -30,12 +30,20 @@ export function markGatewayError(res: Response, reason: string): Response {
   return res;
 }
 
+/** Google's own status names (`google.rpc.Code`) for the codes the gateway answers with. */
+function googleStatus(status: number): string {
+  const names: Record<number, string> = { 400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 413: "INVALID_ARGUMENT", 429: "RESOURCE_EXHAUSTED", 502: "UNAVAILABLE", 503: "UNAVAILABLE" };
+  return names[status] ?? (status >= 500 ? "INTERNAL" : "INVALID_ARGUMENT");
+}
+
 function build(style: ApiStyle, status: number, text: string, reason: string): Response {
   const type = typeFor(style, status);
   const body =
     style === "anthropic"
       ? { type: "error", error: { type, message: text } }
-      : { error: { message: text, type, param: null, code: status === 401 ? "invalid_api_key" : null } };
+      : style === "gemini"
+        ? { error: { code: status, message: text, status: googleStatus(status) } }
+        : { error: { message: text, type, param: null, code: status === 401 ? "invalid_api_key" : null } };
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: reason } });
 }
 
