@@ -13,7 +13,7 @@ import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
 const APP_KEY = "aisg_SYNTHETIC_FIXTURE_gemini";
 const ROOT = "https://gw.example/gateway";
-const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
+const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", style: "anthropic", target, state: "active" });
 const POOL = app("agents-gemini", { kind: "pool" });
 const PIN = app("t3-gemini-org", { kind: "pin", identity: "org" });
 let home: string;

@@ -3,18 +3,20 @@
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
 //   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
-//   kimi, zai, gemini: ACP only, `t3-<provider>-<x>-acp`
+//   kimi, zai, gemini: ACP only, `t3-<provider>-<x>-acp` (zai takes the openai-style app of its pool or identity)
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
- * The fields of one gateway app (`GET /apps`) that the plan reads. The plan works for either app style (anthropic or openai):
- * a zai app of either style gives the same `-acp` instance, because the gateway routes a Z.ai request by its path family
- * (`effectiveStyle` in `src/gateway/routes.ts`). The glm-acp-agent speaks OpenAI chat completions to `agents-zai`
- * (Anthropic style) and the gateway sends it to the OpenAI base. `t3-zcode-*` instances are never planned here.
+ * The fields of one gateway app (`GET /apps`) that the plan reads. A zai app of either style gives the same `-acp` instance
+ * id, so an app list that holds only an Anthropic-style zai app never removes the instance. The gateway forwards by app
+ * style, never by request path, and the glm-acp-agent speaks OpenAI chat completions, so the instance takes the
+ * openai-style app when the list has one. `t3-zcode-*` instances are never planned here.
  */
 export interface GatewayApp {
   name: string;
   provider: string;
+  /** The API style of the app: `anthropic` or `openai`. */
+  style: string;
   target: { kind: "pool" | "pin"; identity?: string; provider?: string };
   state: string;
 }
@@ -28,6 +30,8 @@ export interface PlannedInstance {
   app: string;
   /** `pool` or the pinned identity. */
   who: string;
+  /** The API style of `app`. A zai ACP instance is made only for an openai-style app. */
+  style: string;
 }
 
 interface ProviderShape {
@@ -76,13 +80,15 @@ export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] 
     const who = appWho(app);
     const shape = PROVIDERS[app.provider];
     if (!who || !shape) continue;
+    const named = (a: string): boolean => a === baseId(app.provider, shape, who) || (who === "pool" && a === `agents-${app.provider}`);
     for (const k of shape.kinds) {
       const id = `${baseId(app.provider, shape, who)}${k.suffix}`;
-      const next: PlannedInstance = { id, kind: k.kind, provider: app.provider, app: app.name, who };
+      const next: PlannedInstance = { id, kind: k.kind, provider: app.provider, app: app.name, who, style: app.style };
       const have = byId.get(id);
-      // Two active apps for one instance: the app named after the instance wins, then the first by name.
-      const named = (a: string): boolean => a === baseId(app.provider, shape, who) || (who === "pool" && a === `agents-${app.provider}`);
-      if (!have || (!named(have.app) && (named(app.name) || app.name < have.app))) byId.set(id, next);
+      // Two active apps for one instance: an openai-style zai app first (the glm-acp-agent speaks OpenAI), then the app
+      // named after the instance, then the first by name.
+      const rank = (p: PlannedInstance): number => (p.provider === "zai" && p.style !== "openai" ? 2 : 0) + (named(p.app) ? 0 : 1);
+      if (!have || rank(next) < rank(have) || (rank(next) === rank(have) && app.name < have.app)) byId.set(id, next);
     }
   }
   return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : 1));

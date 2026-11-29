@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { instanceIdsForApp, planT3Instances, isManagedInstanceId, type GatewayApp } from "../../src/t3/instances/plan.ts";
 
-const app = (name: string, provider: string, target: GatewayApp["target"], state = "active"): GatewayApp => ({ name, provider, target, state });
+const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = "anthropic"): GatewayApp => ({ name, provider, target, state, style });
 const pool = { kind: "pool" } as const;
 const pin = (identity: string) => ({ kind: "pin", identity }) as const;
 
@@ -55,6 +55,21 @@ describe("planT3Instances", () => {
     const plan = planT3Instances([app("t3-zai-org-openai", "zai", pin("org")), app("t3-zai-org", "zai", pin("org"))]);
     expect(plan).toHaveLength(1);
     expect(plan[0]!.app).toBe("t3-zai-org");
+  });
+
+  test("a zai ACP instance takes the openai-style app when the list holds both styles", () => {
+    const both = planT3Instances([app("agents-zai", "zai", pool, "active", "anthropic"), app("t3-zai-pool", "zai", pool, "active", "openai")]);
+    expect(both.map((p) => [p.id, p.app, p.style])).toEqual([["t3-zai-pool-acp", "t3-zai-pool", "openai"]]);
+    // An app named after the instance loses to the openai-style app of the same identity.
+    const pins = planT3Instances([app("t3-zai-org", "zai", pin("org"), "active", "anthropic"), app("t3-zai-org-openai", "zai", pin("org"), "active", "openai")]);
+    expect(pins.map((p) => [p.id, p.app])).toEqual([["t3-zai-org-acp", "t3-zai-org-openai"]]);
+    // Two openai-style apps: the app named after the instance wins, as for every provider.
+    const open = planT3Instances([app("t3-zai-org-b", "zai", pin("org"), "active", "openai"), app("t3-zai-org", "zai", pin("org"), "active", "openai")]);
+    expect(open.map((p) => p.app)).toEqual(["t3-zai-org"]);
+  });
+
+  test("a zai app list with only an Anthropic-style app still plans the instance, with its style", () => {
+    expect(planT3Instances([app("agents-zai", "zai", pool, "active", "anthropic")])).toEqual([{ id: "t3-zai-pool-acp", kind: "acp-zai", provider: "zai", app: "agents-zai", who: "pool", style: "anthropic" }]);
   });
 
   test("the plan holds the app that owns each instance", () => {

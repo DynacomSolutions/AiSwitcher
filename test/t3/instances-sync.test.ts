@@ -12,7 +12,7 @@ let settingsPath: string;
 const TOKEN = "aisg_testtoken123";
 const ROTATED = ["aisg", "rotated"].join("_");
 const LIVE = ["aisg", "live"].join("_");
-const app = (name: string, provider: string, target: GatewayApp["target"], state = "active"): GatewayApp => ({ name, provider, target, state });
+const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = "anthropic"): GatewayApp => ({ name, provider, target, state, style });
 const pool = { kind: "pool" } as const;
 const APPS: GatewayApp[] = [
   app("agents-claude", "claude", pool),
@@ -20,7 +20,7 @@ const APPS: GatewayApp[] = [
   app("t3-grok-pool", "grok", pool),
   app("t3-kimi-pool", "kimi", pool),
   app("t3-opencode-pool", "opencode", pool),
-  app("t3-zai-pool", "zai", pool),
+  app("t3-zai-pool", "zai", pool, "active", "openai"),
 ];
 let clock = 1_700_000_000_000;
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
@@ -195,7 +195,7 @@ test("accent colour follows the provider and the pool, and a colour set by hand 
 });
 
 describe("hardening", () => {
-  const zai = [app("t3-zai-pool", "zai", pool)];
+  const zai = [app("t3-zai-pool", "zai", pool, "active", "openai")];
   const redact = async () => {
     const s = await settings();
     for (const inst of Object.values(s.providerInstances) as { environment?: { sensitive?: boolean; value: string; valueRedacted?: boolean }[] }[])
@@ -285,5 +285,35 @@ describe("hardening", () => {
     const items = await run(APPS);
     expect(items.find((i) => i.id === POOL_CLAUDE)?.status).toBe("current");
     expect((await settings()).providerInstances[POOL_CLAUDE].config.homePath).toBe("/identities/pool");
+  });
+});
+
+describe("the zai ACP instance", () => {
+  const ANTHROPIC_STYLE = app("agents-zai", "zai", pool, "active", "anthropic");
+  const withAgentsZai = async (): Promise<void> => {
+    await writeFile(secrets, (await readFile(secrets, "utf8")) + `AIS_GATEWAY_APP_AGENTS_ZAI_TOKEN=${TOKEN}\n`);
+  };
+  const glmBase = async (): Promise<unknown> => (await settings()).providerInstances["t3-zai-pool-acp"]?.environment.find((e: { name: string }) => e.name === "ACP_GLM_BASE_URL")?.value;
+
+  test("uses the openai-style app when the list holds both styles for the pool", async () => {
+    await withAgentsZai();
+    const items = await run([...APPS, ANTHROPIC_STYLE]);
+    expect(items.filter((i) => i.status === "failed")).toEqual([]);
+    expect(await glmBase()).toBe("https://gw.example/gateway/t3-zai-pool");
+  });
+
+  test("with only an Anthropic-style app the instance is unchanged and the item says why", async () => {
+    await run(APPS);
+    await withAgentsZai();
+    const items = await run([...APPS.filter((a) => a.name !== "t3-zai-pool"), ANTHROPIC_STYLE]);
+    expect(items.find((i) => i.id === "t3-zai-pool-acp")).toEqual({ id: "t3-zai-pool-acp", status: "skipped", detail: "app agents-zai is anthropic style; the Z.AI ACP instance needs an openai-style app, so the instance is unchanged" });
+    expect(await glmBase()).toBe("https://gw.example/gateway/t3-zai-pool");
+  });
+
+  test("an Anthropic-style app alone makes no instance", async () => {
+    await withAgentsZai();
+    const items = await run([ANTHROPIC_STYLE]);
+    expect(items.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("skipped");
+    expect((await settings()).providerInstances["t3-zai-pool-acp"]).toBeUndefined();
   });
 });

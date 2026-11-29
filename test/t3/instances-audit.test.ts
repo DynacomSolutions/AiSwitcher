@@ -9,8 +9,8 @@ import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 const ROOT = "https://gw.example/gateway";
 const CLAUDE_KEY = "aisg_SYNTHETIC_FIXTURE_claude";
 const CODEX_KEY = "aisg_SYNTHETIC_FIXTURE_codex";
-const CLAUDE: GatewayApp = { name: "agents-claude", provider: "claude", target: { kind: "pool" }, state: "active" };
-const CODEX: GatewayApp = { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" };
+const CLAUDE: GatewayApp = { name: "agents-claude", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active" };
+const CODEX: GatewayApp = { name: "agents-codex", provider: "codex", style: "openai", target: { kind: "pool" }, state: "active" };
 const CLAUDE_ID = ["claude", "pool"].join("-");
 let home: string;
 let store: string;
@@ -115,7 +115,7 @@ describe("T3 instance audit, codex", () => {
 });
 
 describe("T3 instance audit, redacted keys", () => {
-  const GEMINI: GatewayApp = { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" };
+  const GEMINI: GatewayApp = { name: "agents-gemini", provider: "gemini", style: "anthropic", target: { kind: "pool" }, state: "active" };
   const KEY = "aisg_SYNTHETIC_FIXTURE_gemini";
   const id = "t3-gemini-pool-acp";
   const folder = () => join(home, ".t3", "gateway", id);
@@ -158,7 +158,7 @@ describe("T3 instance audit, redacted keys", () => {
 });
 
 describe("T3 instance audit, pod OpenCode", () => {
-  const OPENCODE: GatewayApp = { name: "t3-opencode-pool", provider: "opencode", target: { kind: "pool" }, state: "active" };
+  const OPENCODE: GatewayApp = { name: "t3-opencode-pool", provider: "opencode", style: "openai", target: { kind: "pool" }, state: "active" };
   const KEY = "aisg_SYNTHETIC_FIXTURE_opencode";
   test("the base URL is read from the usage folder; without it the audit fails", async () => {
     const tokens = join(home, "tokens");

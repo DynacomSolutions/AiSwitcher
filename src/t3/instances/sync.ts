@@ -164,6 +164,9 @@ async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   if (c.o.onlyMissing && (await hasInstance(c, p.id))) return { id: p.id, status: "current" };
+  // The glm-acp-agent speaks OpenAI chat completions and the gateway forwards by app style, so the instance needs an
+  // openai-style app. With only an Anthropic-style zai app in the list the instance stays as it is.
+  if (p.kind === "acp-zai" && p.style !== "openai") return { id: p.id, status: "skipped", detail: `app ${p.app} is ${p.style} style; the Z.AI ACP instance needs an openai-style app, so the instance is unchanged` };
   const url = `${c.o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
   const token = c.o.tokenFor ? (await c.o.tokenFor(p.app))?.trim() : c.o.tokenDir ? (await fileText(join(c.o.tokenDir, p.app)))?.trim() : await readSecretsKey(appTokenKey(p.app), c.o.secretsPath);
   if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) return { id: p.id, status: "skipped", detail: `no gateway token for app ${p.app}` };

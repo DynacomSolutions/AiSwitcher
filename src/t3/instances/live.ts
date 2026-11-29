@@ -18,6 +18,7 @@ export async function fetchGatewayApps(admin: Admin): Promise<GatewayApp[]> {
     return {
       name: str(a.name),
       provider: str(a.provider),
+      style: str(a.style),
       state: str(a.state),
       target: { kind: t.kind === "pin" ? "pin" : "pool", ...(typeof t.identity === "string" ? { identity: t.identity } : {}), ...(typeof t.provider === "string" ? { provider: t.provider } : {}) },
     } as GatewayApp;
