@@ -57,10 +57,39 @@ export function parseGeminiListPath(rest: string): { id: string } | undefined {
 }
 
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+
+/** The bytes of a body that are read as text to find the leading member. A body can be 20 KiB or more, and the member is named in its first bytes. */
+const HEAD_BYTES = 512;
 
 /** The leading `"project"` member of a Code Assist body. agy writes it first in every body it sends (observed, agy 1.5.20). */
 const PROJECT_FIRST = /^(\s*\{\s*"project"\s*:\s*")((?:[^"\\]|\\.)*)(")/;
+
+/**
+ * What `withMemberProject` did to a body. `refuse`: the body cannot take the member's project safely (a byte order mark, bytes that are
+ * not UTF-8, or a top-level `project` that is not the leading member), so the call gets no upstream.
+ */
+export type MemberProjectResult = { kind: "unchanged" | "rewritten"; body: Uint8Array } | { kind: "refuse" };
+
+const REFUSE: MemberProjectResult = { kind: "refuse" };
+
+/** The bytes decoded as UTF-8, or undefined when a byte of them is not UTF-8. `stream` holds back a character that the cut of the head splits. */
+function utf8(bytes: Uint8Array): string | undefined {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: true });
+  } catch {
+    return undefined;
+  }
+}
+
+/** The text as one JSON object, or undefined when it is not one. */
+function parseObject(text: string): Json | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isObj(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The ONE body field that the gateway changes: `project`. agy caches the project of its latest `loadCodeAssist` answer, and the pool
@@ -71,36 +100,51 @@ const PROJECT_FIRST = /^(\s*\{\s*"project"\s*:\s*")((?:[^"\\]|\\.)*)(")/;
  * after the opening brace: agy sends a generate envelope without `project` when `loadCodeAssist` gave it none (R7b). Any other body
  * without a `project` (loadCodeAssist, onboardUser, writeTrajectoryAcls) is returned as it came, the same array; so is every body
  * for a member with no project.
+ *
+ * Three bodies are refused and never changed: one that starts with a byte order mark, one whose head is not UTF-8 (a replacement
+ * character would move the bytes that follow), and one with a top-level `project` that is not the leading member (the gateway cannot
+ * pair the token with that project). agy 1.5.20 sends none of them: its capture shows the leading member in every body.
  */
-export function withMemberProject(body: Uint8Array, project: string | undefined, insert = false): Uint8Array {
-  if (!project || body.length === 0) return body;
-  // Only the head of the body is read as text: a body can be 20 KiB or more, and the member is named in its first bytes.
-  const head = dec.decode(body.subarray(0, Math.min(body.length, 512)));
+export function withMemberProject(body: Uint8Array, project: string | undefined, insert = false): MemberProjectResult {
+  const unchanged: MemberProjectResult = { kind: "unchanged", body };
+  if (!project || body.length === 0) return unchanged;
+  if (body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf) return REFUSE;
+  const head = utf8(body.subarray(0, Math.min(body.length, HEAD_BYTES)));
+  if (head === undefined) return REFUSE;
   const m = PROJECT_FIRST.exec(head);
-  if (!m) return insert ? insertProject(body, head, project) : body;
-  if (m[2] === project) return body;
-  const headBytes = enc.encode(m[1] as string).length + enc.encode(m[2] as string).length + 1;
-  const replacement = enc.encode(`${m[1]}${JSON.stringify(project).slice(1, -1)}"`);
-  const out = new Uint8Array(replacement.length + body.length - headBytes);
-  out.set(replacement, 0);
-  out.set(body.subarray(headBytes), replacement.length);
-  return out;
+  if (m) {
+    if (m[2] === project) return unchanged;
+    const headBytes = enc.encode(m[1] as string).length + enc.encode(m[2] as string).length + 1;
+    const replacement = enc.encode(`${m[1]}${JSON.stringify(project).slice(1, -1)}"`);
+    const out = new Uint8Array(replacement.length + body.length - headBytes);
+    out.set(replacement, 0);
+    out.set(body.subarray(headBytes), replacement.length);
+    return { kind: "rewritten", body: out };
+  }
+  // No leading project member. A top-level `project` elsewhere in the object cannot be replaced where it stands: the call is refused.
+  // A head of whitespace only (the object starts after the head) is read the same way.
+  if (OBJECT_OPEN.test(head) || /^\s*$/.test(head)) {
+    const text = utf8(body);
+    const parsed = text === undefined ? undefined : parseObject(text);
+    if (parsed && typeof parsed.project === "string") return REFUSE;
+  }
+  return insert ? insertProject(body, head, project) : unchanged;
 }
 
 const OBJECT_OPEN = /^\s*\{/;
 
 /** `"project":"<id>"` as the first member of a plain JSON object; an empty object gets its closing brace after it. The same array when the body is no object. */
-function insertProject(body: Uint8Array, head: string, project: string): Uint8Array {
+function insertProject(body: Uint8Array, head: string, project: string): MemberProjectResult {
   const open = OBJECT_OPEN.exec(head)?.[0];
-  if (!open) return body;
+  if (!open) return { kind: "unchanged", body };
   const at = enc.encode(open).length;
-  const empty = /^\s*\}\s*$/.test(dec.decode(body.subarray(at, Math.min(body.length, at + 64))));
+  const empty = /^\s*\}\s*$/.test(utf8(body.subarray(at, Math.min(body.length, at + 64))) ?? "");
   const member = enc.encode(`"project":${JSON.stringify(project)}${empty ? "" : ","}`);
   const out = new Uint8Array(member.length + body.length);
   out.set(body.subarray(0, at));
   out.set(member, at);
   out.set(body.subarray(at), at + member.length);
-  return out;
+  return { kind: "rewritten", body: out };
 }
 
 /**

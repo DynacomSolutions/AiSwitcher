@@ -72,12 +72,19 @@ export const geminiAdapter: ProviderAdapter = {
   usageStyle: () => "gemini",
   /** The model of the envelope (`model`, `models/<id>` or `<id>`), as the bare id the list, the allowlist and the ledger use. */
   modelFromBody: (bytes) => (bytes ? envelopeModel(bytes) : undefined),
-  /** The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving member's project. */
+  /**
+   * The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving
+   * member's project. A member with no project, and a body that cannot take the project safely, get a refusal and make no call.
+   */
   prepare: ({ cred, method, rest, search, body }) => {
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
+    // A member with no project makes no call: its token must never go out with a body that can hold another member's project.
+    if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.
-    return { url: codeAssistUrl(call, search), body: withMemberProject(body ?? new Uint8Array(0), cred.projectId, call.model) };
+    const result = withMemberProject(body ?? new Uint8Array(0), cred.projectId, call.model);
+    if (result.kind === "refuse") return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
+    return { url: codeAssistUrl(call, search), body: result.body };
   },
   transformResponse: async (res, ctx) => {
     if (res.status >= 400) {
