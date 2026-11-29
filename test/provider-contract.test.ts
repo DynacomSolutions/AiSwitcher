@@ -13,6 +13,9 @@ import { instanceIdsFor } from "../src/t3/instances/plan.ts";
 import { TOOL_CONFIGS } from "../src/cli/identities/resolve-tool.ts";
 import { LOGIN_FLOW_SPECS } from "../src/server/login-specs.ts";
 import { GATEWAY_ONLY_READERS } from "../src/server/registries.ts";
+import { adapterFor as poolAdapterFor } from "../src/identities/pool/registry.ts";
+import { recordAdapterFor } from "../src/identities/pool/record-adapter.ts";
+import { GEMINI_POOL_NAME } from "../src/identities/pool/gemini-pool.ts";
 import { validPoolRoute } from "../src/gateway/pool-reset-view.ts";
 import { MODELS_PROVIDERS } from "../apps/web/src/lib/models-check.ts";
 
@@ -29,7 +32,7 @@ const ROOT = join(import.meta.dir, "..");
 const read = (rel: string): string => (existsSync(join(ROOT, rel)) ? readFileSync(join(ROOT, rel), "utf8") : "");
 const PROVIDERS = [...GATEWAY_PROVIDERS] as GatewayProvider[];
 
-const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits", "usage-tap", "metrics", "page-identities", "page-limits", "page-usage", "page-models", "page-pools", "page-apps", "page-sessions", "page-auth"] as const;
+const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits", "usage-tap", "metrics", "page-identities", "page-limits", "page-usage", "page-models", "agent-pool", "page-pools", "page-apps", "page-sessions", "page-auth"] as const;
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
@@ -46,6 +49,7 @@ const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
   // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
   ...(["kimi", "grok", "zai", "ali", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
+  { provider: "ali", cap: "agent-pool", date: "2026-11-29", reason: "no pool adapter and no record-only pool for the ali tool: pool apps list every login" },
   { provider: "ali", cap: "t3", date: "2026-11-29", reason: "no T3 kind: Alibaba Token plan runs only through the crush wrapper (`ali`); no ACP agent is wired" },
 ];
 
@@ -128,6 +132,12 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
     }
     case "page-models":
       return has("src/server/gateway-models.ts", "GATEWAY_PROVIDERS") && (MODELS_PROVIDERS as readonly string[]).includes(p) ? yes("server and web lists") : no("not in the Models server or web provider list");
+    case "agent-pool": {
+      // A pool the surfaces can list: a pool adapter (claude, codex, kimi), a record-only adapter (grok, opencode, zai), or Gemini's derived pool.
+      if (poolAdapterFor(p as never)) return yes("PoolAdapter");
+      if (recordAdapterFor(p)) return yes("record-only pool adapter");
+      return p === "gemini" && has("src/server/pools-usage.ts", "loadGatewayOnlyPoolRefs") && GEMINI_POOL_NAME === "agent-pool" ? yes("derived pool (gemini-pool.ts)") : no("no pool adapter, no record-only pool and no derived pool");
+    }
     case "page-pools":
       return validPoolRoute(p, "synthetic-pool") ? yes("validPoolRoute") : no("validPoolRoute rejects it");
     case "page-apps":

@@ -119,6 +119,8 @@ export interface IdentityDto {
    * pool holds the name), `unknown` (no registry holds it) or `unreadable` (the registries could not be read, so the login is left alone).
    */
   excluded?: IdentityExclusion;
+  /** Present only on a pool row: the logins the pool offers. Gemini's `agent-pool` is derived from the member store (identities/pool/gemini-pool.ts), not stored. */
+  swapPool?: { accounts: string[]; active?: string };
 }
 
 export type IdentityExclusion = "retired" | "pool" | "unknown" | "unreadable";

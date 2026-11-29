@@ -4,6 +4,7 @@ import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolN
 import { providerForTool } from "../cli/usage/providers.ts";
 import { claudePlanLabel, resetGrantKind } from "./claude-usage-api.ts";
 import type { Identity } from "./types.ts";
+import { GEMINI_POOL_NAME, withGeminiPoolRow } from "./pool/gemini-pool.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
 
 /**
@@ -269,9 +270,13 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
+    // The Gemini agent-pool is derived from the member rows (gemini-pool.ts): the gateway has no row for it, so a read of the pool
+    // reads every member and keeps the pool row.
+    const poolOnly = deps.identity === GEMINI_POOL_NAME && (deps.provider === undefined || deps.provider === "gemini");
+    const withPool = poolOnly || (deps.identity === undefined && (deps.provider === undefined || deps.provider === "gemini"));
     const query = new URLSearchParams();
     if (deps.provider) query.set("provider", deps.provider);
-    if (deps.identity) query.set("identity", deps.identity);
+    if (deps.identity && !poolOnly) query.set("identity", deps.identity);
     if (deps.fresh) query.set("fresh", "1");
     const qs = query.size > 0 ? `?${query}` : "";
     const res = await doFetch(`${url.replace(/\/+$/, "")}/limits${qs}`, {
@@ -279,7 +284,9 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
       signal: AbortSignal.timeout(deps.timeoutMs ?? 15_000),
     });
     if (!res.ok) return { configured: true, rows: [], error: res.status === 404 ? "gateway admin has no limits route yet (older version)" : `admin answered ${res.status}` };
-    return { configured: true, rows: mapGatewayLimits(await res.json()) };
+    const mapped = mapGatewayLimits(await res.json());
+    const rows = withPool ? withGeminiPoolRow(mapped) : mapped;
+    return { configured: true, rows: poolOnly ? rows.filter((r) => r.toolName === "gemini" && r.identity.name === GEMINI_POOL_NAME) : rows };
   } catch {
     return { configured: true, rows: [], error: "admin unreachable" };
   }

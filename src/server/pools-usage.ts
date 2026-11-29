@@ -1,5 +1,7 @@
 import { TOOL_CONFIGS, loadAll } from "../cli/identities/resolve-tool.ts";
 import { poolsOf } from "../identities/pool/swap-pool.ts";
+import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
+import { geminiPoolMemberNames } from "../gateway/credentials.ts";
 import { loadGatewayIdentityUsage, type GatewayIdentityUsageView } from "../gateway/usage-view.ts";
 import { accountKey, collectAccounts, type AccountWithShared } from "../identities/account-info.ts";
 import type { IdentityUsageRow } from "../gateway/types.ts";
@@ -36,6 +38,15 @@ export interface PoolsUsageDeps {
   accounts?: () => Promise<Map<string, AccountWithShared>>;
 }
 
+/**
+ * Pool refs of the gateway-only providers. Gemini keeps no registry: its `agent-pool` is the set of eligible logins in the member
+ * store, the same list the gateway pool app offers (gemini-pool.ts). A store that cannot be read gives no pool, never an error.
+ */
+export async function loadGatewayOnlyPoolRefs(members: () => Promise<string[]> = () => geminiPoolMemberNames()): Promise<PoolRef[]> {
+  const names = await members().catch(() => [] as string[]);
+  return names.length > 0 ? [{ tool: "gemini", name: GEMINI_POOL_NAME, members: names.map((name) => ({ name, allowed: true })) }] : [];
+}
+
 export async function loadPoolRefs(): Promise<PoolRef[]> {
   const files = await loadAll(Object.values(TOOL_CONFIGS));
   const out: PoolRef[] = [];
@@ -50,7 +61,7 @@ export async function loadPoolRefs(): Promise<PoolRef[]> {
       });
     }
   }
-  return out;
+  return [...out, ...(await loadGatewayOnlyPoolRefs())];
 }
 
 /** Pool membership plus the gateway ledger by identity for today and the last 7 calendar days (server local time). */

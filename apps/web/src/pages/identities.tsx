@@ -744,6 +744,11 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                         </Badge>
                       ) : null;
                     })()}
+                    {identity.swapPool ? (
+                      <Badge variant="secondary" title={`Pool of ${identity.swapPool.accounts.join(", ")}`}>
+                        Pool
+                      </Badge>
+                    ) : null}
                   </span>
                 </TableCell>
                 <TableCell className="max-w-44 truncate text-muted-foreground" title={identity.description}>
