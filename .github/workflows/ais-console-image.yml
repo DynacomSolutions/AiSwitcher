@@ -17,8 +17,10 @@ name: AIS console image
 # Tags:
 #   <full commit sha>  immutable, pushed on every push to main that changes an image input
 #                      (ci.yml selects) and on a release. Never overwritten.
-#   release            the channel the cluster follows. Moves only for a release (or a manual
-#                      run with `promote`). A push to main never moves it.
+#   release            the channel the cluster follows. Moves only for a stable release (never for a
+#                      prerelease or a draft) or a manual run with `promote`. A push to main never
+#                      moves it. It never moves backwards: the revision of the current image must be
+#                      an ancestor of the commit that moves it (only a manual `promote` may skip this).
 #   vX.Y.Z             the release version, pushed for a release. Never overwritten.
 # Pull requests build, audit and scan, and push nothing.
 #
@@ -31,6 +33,11 @@ name: AIS console image
 #
 # One-time owner step: a new GHCR package is private. Make it public once, in the package
 # settings (there is no API for it), so that the cluster pulls it without credentials.
+#
+# Serialisation: all runs of one commit share one concurrency group, and every run that moves
+# `release` also shares the publish group `ais-console-release-channel` (never cancelled).
+# GitHub keeps one pending run per group: a third run for the same commit replaces the pending
+# one. If a release run shows as cancelled, run it again by hand (see release.md).
 # The publish job warns until an anonymous pull works.
 
 on:
@@ -45,7 +52,7 @@ on:
         default: false
 
 concurrency:
-  group: ais-console-image-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ais-console-image-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -66,6 +73,8 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       push: ${{ steps.plan.outputs.push }}
       tags: ${{ steps.plan.outputs.tags }}
+      moves_release: ${{ steps.plan.outputs.moves_release }}
+      manual_promote: ${{ steps.plan.outputs.manual_promote }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -85,6 +94,8 @@ jobs:
           SHA: ${{ github.sha }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           PROMOTE: ${{ inputs.promote }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          DRAFT: ${{ github.event.release.draft }}
         run: bun scripts/ci/console-image-plan.ts
 
       # A tag or a manual run could name a commit that is not on main. Such a commit never reaches the channel.
@@ -102,6 +113,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.export.outputs.digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -145,6 +158,7 @@ jobs:
             --file "$RUNNER_TEMP/context/Dockerfile" "$RUNNER_TEMP/context"
 
       - name: Export the image as an OCI layout
+        id: export
         run: |
           set -euo pipefail
           sudo buildah push --signature-policy "$RUNNER_TEMP/policy.json" --format oci \
@@ -152,6 +166,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/image-oci"
           digest="$(jq -r '.manifests[0].digest' "$RUNNER_TEMP/image-oci/index.json")"
           echo "Image digest: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           sudo buildah rmi --all >/dev/null 2>&1 || true
 
       # Fails the job when the image holds a baked-in secret, credential, private host or private config.
@@ -183,14 +198,43 @@ jobs:
     if: needs.plan.outputs.push == 'true' && github.repository == 'DynacomSolutions/AiSwitcher'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Every run that moves the release channel queues in one group and is never cancelled. Other
+    # runs get their own group (the workflow group already holds the commit).
+    concurrency:
+      group: ${{ needs.plan.outputs.moves_release == 'true' && 'ais-console-release-channel' || format('ais-console-publish-{0}', github.run_id) }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     steps:
+      # The full history is needed: the release channel must not move to a commit that is not newer.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ais-console-image-oci
           path: ${{ runner.temp }}/image-oci
+
+      # The digest of the downloaded layout must equal the digest that the build job exported, audited
+      # and scanned. The audit runs again on the downloaded bytes, because this job holds the push right.
+      - name: Check the downloaded image
+        env:
+          BUILT_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          got="$(jq -r '.manifests[0].digest' "$RUNNER_TEMP/image-oci/index.json")"
+          if [ -z "$BUILT_DIGEST" ] || [ "$got" != "$BUILT_DIGEST" ]; then
+            echo "::error::The downloaded image is $got, the build job exported $BUILT_DIGEST."
+            exit 1
+          fi
+          bun scripts/ci/console-image-audit.ts "$RUNNER_TEMP/image-oci"
 
       - name: Log in to the registry
         env:
@@ -201,31 +245,89 @@ jobs:
             | skopeo login --username "$GITHUB_ACTOR" --password-stdin --authfile "$RUNNER_TEMP/registry-auth.json" ghcr.io
 
       # Order matters: the version tag comes last, so a version tag proves that the earlier tags are set.
-      # The sha tag and the version tag are immutable: an existing one is kept, never overwritten.
+      # The sha tag and the version tag are immutable: a tag that exists is never overwritten.
+      # Only "manifest unknown" (or "name unknown", the package does not exist yet) means that a tag
+      # is absent. Any other registry error fails the job.
+      # If the sha tag exists with another digest (an earlier run of the same commit built a different,
+      # also audited and scanned, image), that digest is the image of the commit: the other tags point to
+      # it and no new digest is pushed.
       - name: Push the tags
         env:
           TAGS: ${{ needs.plan.outputs.tags }}
+          MANUAL_PROMOTE: ${{ needs.plan.outputs.manual_promote }}
         run: |
           set -euo pipefail
           auth="$RUNNER_TEMP/registry-auth.json"
-          source_ref="oci:$RUNNER_TEMP/image-oci:ais-console"
+          layout_ref="oci:$RUNNER_TEMP/image-oci:ais-console"
           want="$(jq -r '.manifests[0].digest' "$RUNNER_TEMP/image-oci/index.json")"
+          sha_ref="docker://$IMAGE:$GITHUB_SHA"
+          work="$RUNNER_TEMP/tag-check"
+          mkdir -p "$work"
+
+          # Prints the digest of a tag, or "absent". Any other error stops the job.
+          remote_digest() {
+            if skopeo inspect --authfile "$auth" --raw "$1" > "$work/manifest" 2> "$work/error"; then
+              echo "sha256:$(sha256sum "$work/manifest" | cut -d' ' -f1)"
+            elif grep -qiE 'manifest unknown|name unknown' "$work/error"; then
+              echo absent
+            else
+              echo "::error::The registry check of $1 failed: $(head -c 300 "$work/error")" >&2
+              return 1
+            fi
+          }
+
           {
             echo "### Console image"
-            echo "Digest: \`$want\`"
+            echo "Digest built: \`$want\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          have="$(remote_digest "$sha_ref")"
+          effective="$want"
+          source_ref="$layout_ref"
+          if [ "$have" != "absent" ] && [ "$have" != "$want" ]; then
+            echo "::notice::The sha tag exists with $have (this run built $want). The existing image is kept and used for the other tags."
+            echo "- The sha tag exists with \`$have\`: no new digest is pushed." >> "$GITHUB_STEP_SUMMARY"
+            effective="$have"
+            source_ref="$sha_ref"
+          fi
+
+          # Never move the release channel back: the revision of the current image must be an ancestor
+          # of this commit. Only an explicit manual promote may skip this (a rollback or a first publish).
+          for tag in $TAGS; do
+            if [ "$tag" = "release" ] && [ "$MANUAL_PROMOTE" != "true" ]; then
+              current="$(remote_digest "docker://$IMAGE:release")"
+              if [ "$current" != "absent" ] && [ "$current" != "$effective" ]; then
+                revision="$(skopeo inspect --authfile "$auth" --config "docker://$IMAGE:release" \
+                  | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
+                if ! [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || ! git merge-base --is-ancestor "$revision" "$GITHUB_SHA"; then
+                  echo "::error::The release channel is at revision \"$revision\", which is not an ancestor of $GITHUB_SHA. The channel does not move backwards. Run the workflow by hand with promote to force it."
+                  exit 1
+                fi
+              fi
+            fi
+          done
+
           pushed=""
           for tag in $TAGS; do
             ref="docker://$IMAGE:$tag"
-            if [ "$tag" != "release" ] && skopeo inspect --authfile "$auth" --raw "$ref" >/dev/null 2>&1; then
+            existing="$(remote_digest "$ref")"
+            if [ "$tag" != "release" ] && [ "$existing" != "absent" ]; then
+              if [ "$existing" != "$effective" ]; then
+                echo "::error::The immutable tag $tag points to $existing, expected $effective. It is not overwritten."
+                exit 1
+              fi
               echo "::notice::$tag exists already and is immutable: kept."
               echo "- \`$tag\`: kept (immutable, exists)" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
+            if [ "$tag" = "release" ] && [ "$existing" = "$effective" ]; then
+              echo "- \`$tag\`: already at the image" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             skopeo copy --authfile "$auth" --preserve-digests --retry-times 3 "$source_ref" "$ref"
-            got="sha256:$(skopeo inspect --authfile "$auth" --raw "$ref" | sha256sum | cut -d' ' -f1)"
-            if [ "$got" != "$want" ]; then
-              echo "::error::Tag $tag points to $got, expected $want."
+            got="$(remote_digest "$ref")"
+            if [ "$got" != "$effective" ]; then
+              echo "::error::Tag $tag points to $got, expected $effective."
               exit 1
             fi
             echo "- \`$tag\`: pushed" >> "$GITHUB_STEP_SUMMARY"

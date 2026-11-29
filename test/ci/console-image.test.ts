@@ -8,7 +8,7 @@ import { selectChanges } from "../../scripts/ci/affected.ts";
 import { planConsoleImage, type PlanInput } from "../../scripts/ci/console-image-plan.ts";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
-const base: PlanInput = { event: "push", refType: "branch", refName: "main", sha: SHA, releaseTag: "", promote: false };
+const base: PlanInput = { event: "push", refType: "branch", refName: "main", sha: SHA, releaseTag: "", promote: false, prerelease: false, draft: false };
 const plan = (over: Partial<PlanInput>) => planConsoleImage({ ...base, ...over });
 
 describe("console image plan", () => {
@@ -25,6 +25,20 @@ describe("console image plan", () => {
   test("a CLI release publishes the sha, the release channel and the version", () => {
     const result = plan({ event: "release", refType: "tag", refName: "v0.5.135", releaseTag: "v0.5.135" });
     expect(result).toMatchObject({ build: true, push: true, tags: [SHA, "release", "v0.5.135"] });
+  });
+  test("a prerelease or a draft publishes the sha tag only and never moves the channel or the version", () => {
+    for (const flags of [{ prerelease: true }, { draft: true }, { prerelease: true, draft: true }]) {
+      const result = plan({ event: "release", refType: "tag", refName: "v0.5.136", releaseTag: "v0.5.136", ...flags });
+      expect(result).toMatchObject({ build: true, push: true, tags: [SHA], movesRelease: false, manualPromote: false });
+    }
+  });
+  test("movesRelease and manualPromote mark exactly the runs that touch the channel", () => {
+    const release = plan({ event: "release", refType: "tag", refName: "v0.5.135", releaseTag: "v0.5.135" });
+    expect(release).toMatchObject({ movesRelease: true, manualPromote: false });
+    expect(plan({})).toMatchObject({ movesRelease: false, manualPromote: false });
+    expect(plan({ event: "workflow_dispatch" })).toMatchObject({ movesRelease: false, manualPromote: false });
+    expect(plan({ event: "workflow_dispatch", promote: true })).toMatchObject({ movesRelease: true, manualPromote: true });
+    expect(plan({ event: "pull_request", refName: "1/merge" })).toMatchObject({ movesRelease: false, manualPromote: false });
   });
   test("other releases (live image, host app) build no console image", () => {
     for (const releaseTag of ["live-v1.2.3", "host-v0.1.0", "v1.2", "v1.2.3-rc1", "0.5.135", ""]) {

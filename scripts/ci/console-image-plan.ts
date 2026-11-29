@@ -2,7 +2,8 @@
 //
 // Tags in the registry (the package is ghcr.io/<owner>/ais-console):
 // - `<full commit sha>`: immutable, one per built commit. Never overwritten.
-// - `release`: the channel the cluster follows. It moves only for a release.
+// - `release`: the channel the cluster follows. It moves only for a stable release
+//   (never for a prerelease or a draft) or an explicit manual promote.
 // - `vX.Y.Z`: the release version. Set once, for the release commit.
 // A pull request builds and scans but never pushes. A push to main pushes the sha
 // tag only, so a broken main shows at once but nothing rolls the cluster.
@@ -25,6 +26,10 @@ export type PlanInput = {
   releaseTag: string;
   /** workflow_dispatch input: also move the release channel. */
   promote: boolean;
+  /** github.event.release.prerelease, for a release event. */
+  prerelease: boolean;
+  /** github.event.release.draft, for a release event. */
+  draft: boolean;
 };
 
 export type Plan = {
@@ -34,13 +39,26 @@ export type Plan = {
   push: boolean;
   /** Tags to push, in order. The sha tag is always first. */
   tags: string[];
+  /** The tags include the release channel. The publish job serialises these runs. */
+  movesRelease: boolean;
+  /** An explicit manual promote: the only run that may skip the "not older" check of the channel. */
+  manualPromote: boolean;
   reason: string;
 };
 
 export function planConsoleImage(input: PlanInput): Plan {
-  const { event, refType, refName, sha, releaseTag, promote } = input;
+  const plan = decide(input);
+  return {
+    ...plan,
+    movesRelease: plan.tags.includes(RELEASE_CHANNEL),
+    manualPromote: input.event === "workflow_dispatch" && input.promote && plan.tags.includes(RELEASE_CHANNEL),
+  };
+}
+
+function decide(input: PlanInput): Omit<Plan, "movesRelease" | "manualPromote"> {
+  const { event, refType, refName, sha, releaseTag, promote, prerelease, draft } = input;
   if (!FULL_SHA.test(sha)) throw new Error(`The commit must be a full 40 character id, got "${sha}".`);
-  const buildOnly = (reason: string): Plan => ({ build: true, push: false, tags: [], reason });
+  const buildOnly = (reason: string): Omit<Plan, "movesRelease" | "manualPromote"> => ({ build: true, push: false, tags: [], reason });
 
   if (event === "pull_request") {
     if (promote) throw new Error("A pull request cannot promote.");
@@ -56,6 +74,9 @@ export function planConsoleImage(input: PlanInput): Plan {
   if (event === "release") {
     if (!VERSION_TAG.test(releaseTag)) {
       return { build: false, push: false, tags: [], reason: `Release "${releaseTag}" is not a CLI release (vX.Y.Z): no console image.` };
+    }
+    if (prerelease || draft) {
+      return { build: true, push: true, tags: [sha], reason: `Release ${releaseTag} is a ${draft ? "draft" : "prerelease"}: publish the sha tag only. The release channel and the version tag do not move.` };
     }
     return { build: true, push: true, tags: [sha, RELEASE_CHANNEL, releaseTag], reason: `Release ${releaseTag}: publish the sha tag, the release channel and the version tag.` };
   }
@@ -88,10 +109,12 @@ if (import.meta.main) {
     sha: env.SHA ?? "",
     releaseTag: env.RELEASE_TAG ?? "",
     promote: env.PROMOTE === "true",
+    prerelease: env.PRERELEASE === "true",
+    draft: env.DRAFT === "true",
   });
   console.log(JSON.stringify(plan));
   if (env.GITHUB_OUTPUT) {
-    appendFileSync(env.GITHUB_OUTPUT, `build=${plan.build}\npush=${plan.push}\ntags=${plan.tags.join(" ")}\n`);
+    appendFileSync(env.GITHUB_OUTPUT, `build=${plan.build}\npush=${plan.push}\ntags=${plan.tags.join(" ")}\nmoves_release=${plan.movesRelease}\nmanual_promote=${plan.manualPromote}\n`);
   }
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${plan.reason}\n`);
 }
