@@ -66,6 +66,9 @@ export class GeminiLoginError extends Error {
   }
 }
 
+/** True for Google's hard block of the account (403 TOS_VIOLATION or 412): the account is suspended or refused, so no call helps. */
+export const isGoogleBlock = (err: unknown): err is GeminiLoginError => err instanceof GeminiLoginError && (err.code === "tos_violation" || err.code === "precondition_failed");
+
 /** True when only a new sign-in helps (the refresh grant is dead). */
 export const needsSignIn = (err: unknown): boolean => err instanceof GeminiLoginError && (err.code === "invalid_grant" || err.code === "login_dead");
 
@@ -168,6 +171,7 @@ interface TokenWire {
   refresh_token?: unknown;
   expires_in?: unknown;
   error?: unknown;
+  error_description?: unknown;
 }
 
 async function postForm(fetchImpl: FetchLike, url: string, body: Record<string, string>): Promise<{ status: number; json: TokenWire }> {
@@ -236,6 +240,10 @@ export async function refreshAccessToken(client: GeminiClient, refreshToken: str
   if (status < 200 || status >= 300) {
     const code = oauthCode(json);
     if (code === "invalid_grant") throw new GeminiLoginError("invalid_grant", "Google rejected the saved login (invalid_grant): sign in again", status);
+    const text = `${code ?? ""} ${typeof json.error_description === "string" ? json.error_description : ""}`;
+    if (status === 412 || (status === 403 && /TOS_VIOLATION/i.test(text))) {
+      throw new GeminiLoginError(status === 412 ? "precondition_failed" : "tos_violation", `${/suspended/i.test(text) ? "Google has suspended Antigravity access for this account" : status === 412 ? "Google refused the account (FAILED_PRECONDITION)" : "Google blocked the account (TOS_VIOLATION)"}; the login cannot be renewed (HTTP ${status})`, status);
+    }
     throw new GeminiLoginError("exchange_failed", `Google's token endpoint rejected the refresh (HTTP ${status}${code ? ` ${code}` : ""})`, status);
   }
   return tokenSet(json, now);
@@ -282,7 +290,8 @@ export function parseLoadCodeAssist(body: unknown): CodeAssistInfo | undefined {
 /**
  * POST /v1internal:loadCodeAssist {"metadata":{"ideType":"ANTIGRAVITY"}}: the project the account's Code Assist calls run under.
  * Hosts are tried in order. 403 TOS_VIOLATION and 412 are hard stops (the account is blocked or suspended): no other host is
- * tried and the error is shown as Google sent it, trimmed.
+ * tried, and the error carries a fixed summary with the HTTP status (the answer body is read only to tell a suspension from a
+ * block, and is never copied into the message).
  */
 export async function loadCodeAssist(accessToken: string, deps: { fetchImpl?: FetchLike; hosts?: readonly string[] } = {}): Promise<CodeAssistInfo> {
   const fetchImpl = deps.fetchImpl ?? fetch;

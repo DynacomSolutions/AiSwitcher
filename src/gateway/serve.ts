@@ -172,6 +172,8 @@ export interface GatewayHooks {
   keepAliveMs?: number;
   /** Tick of the Google One AI keep-alive pass (tests). */
   geminiKeepAliveMs?: number;
+  /** Tests: the Google One AI keep-alive pass (default geminiKeepAliveOnce). */
+  geminiKeepAlive?: typeof geminiKeepAliveOnce;
   /** Tests: the wait before kimi is renewed again after the guard was busy (default one minute). */
   kimiRetryMs?: number;
   keepAliveAccounts?(tool: string): Promise<Identity[]>;
@@ -1936,11 +1938,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   keepAliveTimer.unref?.();
   // Google One AI (Antigravity) logins: renewed on the leader only, apart from the claude/codex pass (its own lock rules, gemini-renewal.ts).
   let geminiKeepAliveRunning = false;
+  let geminiKeepAliveRun: Promise<void> | undefined;
   const geminiKeepAliveTimer = setInterval(() => {
     if (geminiKeepAliveRunning || draining || !warmed || (leader && !leader.isLeader())) return;
     geminiKeepAliveRunning = true;
-    void geminiKeepAliveOnce({ metrics, shouldStop: () => draining, log: (line) => console.warn(line) })
-      .catch(() => undefined)
+    geminiKeepAliveRun = (hooks.geminiKeepAlive ?? geminiKeepAliveOnce)({ metrics, shouldStop: () => draining || (leader !== undefined && !leader.isLeader()), log: (line) => console.warn(line) })
+      .then(() => undefined, () => undefined)
       .finally(() => {
         geminiKeepAliveRunning = false;
       });
@@ -2139,7 +2142,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       // A browser renewal is abandoned at once and the pass given a short ceiling, so the ledger below is always flushed inside the grace period.
       aliAbort.abort();
       await Promise.allSettled([...inflightRefreshes]);
-      await Promise.race([Promise.allSettled([keepAliveRun]), new Promise<void>((r) => setTimeout(r, hooks.stopCeilingMs ?? 10_000).unref?.())]);
+      await Promise.race([Promise.allSettled([keepAliveRun, geminiKeepAliveRun]), new Promise<void>((r) => setTimeout(r, hooks.stopCeilingMs ?? 10_000).unref?.())]);
       // A keep-alive account that was already past its stop check may have started a refresh meanwhile: wait for it too.
       await Promise.allSettled([...inflightRefreshes]);
       // The ledger flush, the relay and the leader lock do not wait for chat turns: a long turn must not hold them until the kill ceiling.

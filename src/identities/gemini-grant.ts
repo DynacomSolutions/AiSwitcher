@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { withOauthRefreshLock } from "./claude-swap-lock.ts";
+import { withOauthRefreshLock, type LockHandle } from "./claude-swap-lock.ts";
 import { localWritten, memberDir, memberStoreRoot } from "./gateway-members.ts";
-import { GeminiLoginError, loadGeminiClient, refreshAccessToken, type FetchLike, type GeminiClient } from "./gemini-oauth.ts";
+import { GeminiLoginError, isGoogleBlock, loadGeminiClient, refreshAccessToken, type FetchLike, type GeminiClient } from "./gemini-oauth.ts";
 import { writeFileAtomic } from "./pool/fs.ts";
 
 /**
@@ -17,12 +17,15 @@ import { writeFileAtomic } from "./pool/fs.ts";
  * Refresh runs under the identity folder's refresh lock and re-reads the file inside it, so concurrent callers (the keep-alive,
  * a 401 on a request, a pool) send one refresh and never fork the token. invalid_grant writes a revoked marker bound to the
  * refresh token's fingerprint: nothing refreshes that token again, and a new sign-in (a different token) ends the marker.
+ * A 403 TOS_VIOLATION or 412 from Google writes a blocked marker (GEMINI_BLOCKED_FILE): the keep-alive makes no more calls for the
+ * identity and the console shows it as blocked, until a later sign-in (a grant minted after the marker) ends it.
  * Logs and errors carry the fingerprint only, never a token.
  */
 
 export const GEMINI_PROVIDER = "gemini";
 export const GEMINI_GRANT_FILE = "antigravity.json";
 export const GEMINI_REVOKED_FILE = "login-revoked.json";
+export const GEMINI_BLOCKED_FILE = "login-blocked.json";
 /** Refresh when less than this is left of the access token (Google's tokens live about an hour). */
 export const GEMINI_RENEW_BEFORE_MS = 10 * 60_000;
 
@@ -46,6 +49,15 @@ export interface GeminiRevoked {
   fingerprint: string;
 }
 
+/** Google blocked the account (403 TOS_VIOLATION or 412). Effective until a sign-in newer than `at`. */
+export interface GeminiBlocked {
+  at: string;
+  code: "tos_violation" | "precondition_failed";
+  httpStatus?: number;
+  /** Google's answer named a suspension. */
+  suspended: boolean;
+}
+
 const IDENTITY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const isGeminiIdentityName = (name: string): boolean => IDENTITY_NAME.test(name);
 
@@ -56,6 +68,7 @@ function dirFor(identity: string, root: string): string {
 
 export const geminiGrantPath = (identity: string, root: string = memberStoreRoot()): string => join(dirFor(identity, root), GEMINI_GRANT_FILE);
 export const geminiRevokedPath = (identity: string, root: string = memberStoreRoot()): string => join(dirFor(identity, root), GEMINI_REVOKED_FILE);
+export const geminiBlockedPath = (identity: string, root: string = memberStoreRoot()): string => join(dirFor(identity, root), GEMINI_BLOCKED_FILE);
 
 /** First 16 hex digits of the refresh token's sha256: the only way a token appears in logs, markers and the UI. */
 export const geminiFingerprint = (refreshToken: string): string => createHash("sha256").update(refreshToken).digest("hex").slice(0, 16);
@@ -123,6 +136,45 @@ export async function clearGeminiRevoked(identity: string, root: string = member
   await rm(geminiRevokedPath(identity, root), { force: true }).catch(() => undefined);
 }
 
+/**
+ * The blocked marker when it is still in force: it was written after the stored grant was minted (a later sign-in ends it with
+ * no deletion, so it also holds across the store sync). With no grant stored the marker stands (a sign-in that was blocked).
+ */
+export async function readGeminiBlocked(identity: string, root: string = memberStoreRoot()): Promise<GeminiBlocked | undefined> {
+  const [text, grant] = await Promise.all([readFile(geminiBlockedPath(identity, root), "utf8").catch(() => undefined), readGeminiGrant(identity, root)]);
+  if (text === undefined) return undefined;
+  try {
+    const m = JSON.parse(text) as Partial<GeminiBlocked>;
+    const at = typeof m.at === "string" ? Date.parse(m.at) : Number.NaN;
+    if (Number.isNaN(at) || (m.code !== "tos_violation" && m.code !== "precondition_failed")) return undefined;
+    if (grant && grant.mintedAt > at) return undefined;
+    return { at: m.at as string, code: m.code, ...(typeof m.httpStatus === "number" ? { httpStatus: m.httpStatus } : {}), suspended: m.suspended === true };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Records Google's block of the account (the error must pass isGoogleBlock). Never holds a token. Returns the marker path. */
+export async function writeGeminiBlocked(identity: string, err: GeminiLoginError, now: () => Date, root: string = memberStoreRoot()): Promise<string> {
+  const path = geminiBlockedPath(identity, root);
+  const code = err.code === "precondition_failed" ? "precondition_failed" : "tos_violation";
+  const marker: GeminiBlocked = { at: now().toISOString(), code, ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}), suspended: /suspended/i.test(err.message) };
+  await mkdir(dirFor(identity, root), { recursive: true, mode: 0o700 });
+  await writeFileAtomic(path, `${JSON.stringify(marker)}\n`);
+  await chmod(path, 0o600);
+  await localWritten(path, "marker", `${GEMINI_PROVIDER}/${identity}`);
+  return path;
+}
+
+/** Identities that hold a blocked marker (a folder with the marker file), sorted. */
+export async function listGeminiBlockedIdentities(root: string = memberStoreRoot()): Promise<string[]> {
+  const { readdir } = await import("node:fs/promises");
+  const names = await readdir(join(root, GEMINI_PROVIDER)).catch(() => [] as string[]);
+  const out: string[] = [];
+  for (const name of names) if (isGeminiIdentityName(name) && (await readGeminiBlocked(name, root))) out.push(name);
+  return out.sort();
+}
+
 export interface EnsureOptions {
   root?: string;
   now?: () => number;
@@ -137,6 +189,8 @@ export interface EnsureOptions {
   rejectedAccessToken?: string;
   /** Refresh whatever the expiry says (the console's "renew now"). */
   force?: boolean;
+  /** Tests: the lock runner (default withOauthRefreshLock). */
+  withLock?: <T>(dir: string, fn: (handle: LockHandle) => Promise<T>) => Promise<T>;
 }
 
 /**
@@ -153,7 +207,8 @@ export async function ensureFreshGeminiGrant(identity: string, opts: EnsureOptio
   const first = await readGeminiGrant(identity, root);
   if (!first) throw new GeminiLoginError("no_login", `no Google One AI login is stored for identity "${identity}"; sign in from the console`);
   if (!opts.force && opts.rejectedAccessToken === undefined && usable(first) && !(await readGeminiRevoked(identity, root))) return first;
-  return withOauthRefreshLock(dirFor(identity, root), async () => {
+  const withLock = opts.withLock ?? withOauthRefreshLock;
+  return withLock(dirFor(identity, root), async (lock) => {
     const grant = await readGeminiGrant(identity, root);
     if (!grant) throw new GeminiLoginError("no_login", `no Google One AI login is stored for identity "${identity}"; sign in from the console`);
     if (await readGeminiRevoked(identity, root)) throw new GeminiLoginError("login_dead", `the Google One AI login of identity "${identity}" is dead (${geminiFingerprint(grant.refreshToken)}); sign in again from the console`);
@@ -161,12 +216,20 @@ export async function ensureFreshGeminiGrant(identity: string, opts: EnsureOptio
     if (renewedByOther && grant.expiresAt - now() > 0) return grant;
     if (!opts.force && opts.rejectedAccessToken === undefined && usable(grant)) return grant;
     const client = opts.client ?? (await loadGeminiClient());
+    // Before the refresh token is spent: a lock broken by another process may mean that process is refreshing the same token.
+    if (lock.isLost()) throw new GeminiLoginError("exchange_failed", `the refresh lock of identity "${identity}" was lost before the token request; not refreshing (retry later)`);
     try {
       const fresh = await refreshAccessToken(client, grant.refreshToken, { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}), now });
       const next: GeminiGrant = { ...grant, accessToken: fresh.accessToken, expiresAt: fresh.expiresAt, refreshedAt: now(), ...(fresh.refreshToken ? { refreshToken: fresh.refreshToken } : {}) };
+      // A lock lost during the request: another writer may hold a newer file. Keep it unless this answer rotated the refresh token (that token must not be lost).
+      if (lock.isLost() && !fresh.refreshToken) {
+        const other = await readGeminiGrant(identity, root);
+        if (other && (other.accessToken !== grant.accessToken || other.refreshToken !== grant.refreshToken)) return other;
+      }
       await writeGeminiGrant(identity, next, root);
       return next;
     } catch (err) {
+      if (isGoogleBlock(err)) await writeGeminiBlocked(identity, err, () => new Date(now()), root).catch(() => undefined);
       if (err instanceof GeminiLoginError && err.code === "invalid_grant") {
         await writeGeminiRevoked(identity, grant.refreshToken, "invalid_grant", () => new Date(now()), root).catch(() => undefined);
         throw new GeminiLoginError("invalid_grant", `Google rejected the saved login of identity "${identity}" (invalid_grant, ${geminiFingerprint(grant.refreshToken)}): sign in again from the console`, err.httpStatus);
@@ -176,7 +239,8 @@ export async function ensureFreshGeminiGrant(identity: string, opts: EnsureOptio
   });
 }
 
-export type GeminiLoginState = "ok" | "expiring" | "needs_signin";
+/** ok; expired (the access token is past its expiry, so no renewal ran); needs_signin (dead refresh token); blocked (Google blocked the account). */
+export type GeminiLoginState = "ok" | "expired" | "needs_signin" | "blocked";
 
 export interface GeminiLoginStatus {
   identity: string;
@@ -188,15 +252,16 @@ export interface GeminiLoginStatus {
   tier?: { id?: string; name?: string };
   email?: string;
   revoked?: GeminiRevoked;
+  blocked?: GeminiBlocked;
 }
 
 /** Status of one stored login for the console, without any network call or token. */
 export async function geminiLoginStatus(identity: string, root: string = memberStoreRoot(), now: number = Date.now()): Promise<GeminiLoginStatus | undefined> {
   const grant = await readGeminiGrant(identity, root);
   if (!grant) return undefined;
-  const revoked = await readGeminiRevoked(identity, root);
-  // A token already past its expiry with no renewal for a long time means the keep-alive is not running.
-  const state: GeminiLoginState = revoked ? "needs_signin" : grant.expiresAt - now < 0 ? "expiring" : "ok";
+  const [revoked, blocked] = await Promise.all([readGeminiRevoked(identity, root), readGeminiBlocked(identity, root)]);
+  // A token already past its expiry means no renewal ran for at least the renewal margin: the keep-alive is not working.
+  const state: GeminiLoginState = blocked ? "blocked" : revoked ? "needs_signin" : grant.expiresAt - now < 0 ? "expired" : "ok";
   return {
     identity,
     state,
@@ -206,6 +271,7 @@ export async function geminiLoginStatus(identity: string, root: string = memberS
     ...(grant.tier ? { tier: grant.tier } : {}),
     ...(grant.email ? { email: grant.email } : {}),
     ...(revoked ? { revoked } : {}),
+    ...(blocked ? { blocked } : {}),
   };
 }
 
