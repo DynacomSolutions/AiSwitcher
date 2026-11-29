@@ -346,6 +346,52 @@ function errorInfos(bytes: Uint8Array): Json[] {
   }
 }
 
+/** What Google said in a refused call: the status word, the `ErrorInfo` reason and a short, cleaned message. Never a token. */
+export interface GoogleErrorDetail {
+  status?: string;
+  reason?: string;
+  message?: string;
+}
+
+/** A message with every token-shaped or address-shaped part removed, on one line, at most 200 characters. */
+export function cleanGoogleMessage(text: string): string {
+  return text
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\b(?:Bearer|Basic)\s+[\w.~+/=-]+/gi, "<token>")
+    .replace(/\bya29\.[\w-]+/g, "<token>")
+    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "<email>")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "<id>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+/**
+ * The `error.status`, the first `ErrorInfo.reason` and the first 200 characters of `error.message` of a Google error body. Returns
+ * undefined when the body is not a Google error with at least one of the three. Status and reason must be plain upper-case words.
+ */
+export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
+    const err = isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
+    if (!err) return undefined;
+    const word = (v: unknown): string | undefined => (typeof v === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(v) ? v : undefined);
+    const status = word(err.status);
+    const info = (Array.isArray(err.details) ? err.details : []).find((d): d is Json => isObj(d) && typeof d.reason === "string" && word(d.reason) !== undefined);
+    const reason = info ? word(info.reason) : undefined;
+    const message = typeof err.message === "string" ? cleanGoogleMessage(err.message) : "";
+    if (!status && !reason && !message) return undefined;
+    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when a refused call says the token lacks a scope: only a new sign-in helps. */
+export function missingScope(d: GoogleErrorDetail | undefined): boolean {
+  return d !== undefined && (d.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || /insufficient (?:authentication )?scopes?/i.test(d.message ?? ""));
+}
+
 /** True for the long quota refusal (ErrorInfo reason `QUOTA_EXHAUSTED`). A short `RetryInfo` rate limit is not one. */
 export function geminiQuotaExhausted(bytes: Uint8Array): boolean {
   return errorInfos(bytes).some((d) => d.reason === "QUOTA_EXHAUSTED");

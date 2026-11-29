@@ -481,6 +481,13 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   never an estimate (`model-pricing.ts` has no Gemini entry on purpose: the Ultra plan is flat and Google publishes no per-token
   price for this route, so a token cost would be invented).
   - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
+    The quota calls (`retrieveUserQuotaSummary`, `fetchAvailableModels`) send exactly the headers of the open-source clients (cortexkit
+    `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token, `Content-Type: application/json`,
+    `Accept-Encoding: gzip`, no `Accept`. The default `User-Agent` names a real CLI build (`1.5.8`, `cl=1020628950`), not the old stand-in
+    `1.0.0 cl=0`. A refused call (HTTP error) puts Google's `error.status`, the first `ErrorInfo.reason` and the first 200 characters of
+    `error.message` (tokens, addresses and long ids removed) in the note, `Google quota summary not read (HTTP 403 PERMISSION_DENIED:
+    <reason> (<message>)); showing per-model quota only`, and in one log line `gemini-quota-summary-refused` for each identity and gateway
+    instance. A missing scope (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` and `gemini-argon-wtu-weekly` become windows with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
     The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,

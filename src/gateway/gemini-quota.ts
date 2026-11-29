@@ -4,11 +4,14 @@ import {
   GEMINI_LIST_METHOD,
   GEMINI_QUOTA_METHOD,
   availableModelsRequest,
+  googleErrorDetail,
   jsonShape,
+  missingScope,
   parseModelQuota,
   parseQuotaSummary,
   type GeminiModelQuota,
   type GeminiQuotaBucket,
+  type GoogleErrorDetail,
 } from "./gemini-wire.ts";
 import { geminiUserAgent } from "./providers/gemini.ts";
 import type { ProviderCredential } from "./providers/shared.ts";
@@ -64,18 +67,41 @@ function unknownBucketText(b: GeminiQuotaBucket): string {
   return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
-async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<{ ok: true; json: unknown } | { ok: false; error: string }> {
+type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail };
+
+/**
+ * The text for a refused call. With Google's own words (status, reason, message) it reads `HTTP 403 PERMISSION_DENIED: <reason>`; with
+ * none it keeps the plain form `<method> answered HTTP <code>`. A token that lacks a scope adds the one step that helps.
+ */
+export function describeRefusal(method: string, http: number, detail?: GoogleErrorDetail): string {
+  if (!detail) return `${method} answered HTTP ${http}`;
+  const tail = [detail.reason, detail.message].filter((p): p is string => Boolean(p));
+  const words = `HTTP ${http}${detail.status ? ` ${detail.status}` : ""}${tail.length > 0 ? `: ${tail[0]}${tail[1] ? ` (${tail[1]})` : ""}` : ""}`;
+  return missingScope(detail) ? `${words}; the login lacks a Google scope, sign in again on the console Auth page` : words;
+}
+
+/**
+ * The headers of an Antigravity CLI call, as the open-source clients send them (cortexkit antigravity-auth `fetchQuotaSummary`, OmniRoute
+ * `getAntigravityContentHeaders`): the CLI `User-Agent`, the bearer token, JSON content and gzip. No `Accept` and no other header.
+ */
+export function geminiQuotaHeaders(accessToken: string): Record<string, string> {
+  return { "user-agent": geminiUserAgent(), authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
+}
+
+async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
   try {
     const res = await doFetch(`${GEMINI_DAILY_BASE}/v1internal:${method}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${cred.accessToken}`, "content-type": "application/json", "user-agent": geminiUserAgent(), accept: "application/json" },
+      headers: geminiQuotaHeaders(cred.accessToken),
       body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) : AbortSignal.timeout(READ_TIMEOUT_MS),
       redirect: "manual",
     });
     if (!res.ok) {
-      void res.body?.cancel().catch(() => undefined);
-      return { ok: false, error: `${method} answered HTTP ${res.status}` };
+      // Google's refusal names its status and reason; the body is read (capped) only for those and a cleaned message, never copied whole.
+      const text = await res.text().then((t) => t.slice(0, 64 * 1024), () => "");
+      const detail = text ? googleErrorDetail(text) : undefined;
+      return { ok: false, error: describeRefusal(method, res.status, detail), http: res.status, ...(detail ? { detail } : {}) };
     }
     return { ok: true, json: await res.json() };
   } catch (err) {
@@ -93,9 +119,9 @@ function modelWindows(quota: Array<GeminiModelQuota & { remaining: number }>): N
  * The quota windows of one login as a usage reading. Never throws: a failed read is a reading with status `unavailable` and the reason.
  * The summary buckets (5h and weekly) come first and the per-model windows follow as detail. When the summary is not read, the
  * per-model windows stand alone and `note` says why, so the fallback is never silent. `log` gets one line with the key paths (never
- * values) of an answer that held no usable bucket.
+ * values) of an answer that held no usable bucket, and one line with Google's status and reason when the summary call is refused.
  */
-export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void): Promise<PoolUsage> {
+export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
@@ -112,7 +138,12 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
       why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted figure for any bucket` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
       log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
     }
-  } else why = summary.error;
+  } else {
+    why = summary.error;
+    if (summary.http !== undefined) {
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}) }));
+    }
+  }
   const models = await postJson(cred, GEMINI_LIST_METHOD, availableModelsRequest(cred.projectId).body, doFetch, signal);
   const quota = models.ok ? parseModelQuota(models.json, now()) : undefined;
   const detail = quota ? modelWindows(quota.filter((q): q is GeminiModelQuota & { remaining: number } => q.remaining !== undefined)) : [];
@@ -140,11 +171,12 @@ export function withGeminiUsage(
   now: () => number = Date.now,
   log: (line: string) => void = (line) => console.log(line),
 ): FetchUsage {
-  // The shape of an unreadable summary is logged once for each usage fetcher (one for each gateway instance, not once per process): the poll repeats it every few minutes.
-  let shapeLogged = false;
+  // The shape of an unreadable summary and the refusal of the summary call are logged once for each distinct line and each usage fetcher
+  // (one for each gateway instance, not once per process): the poll repeats them every few minutes.
+  const logged = new Set<string>();
   const logOnce = (line: string): void => {
-    if (shapeLogged) return;
-    shapeLogged = true;
+    if (logged.has(line) || logged.size >= 64) return;
+    logged.add(line);
     log(line);
   };
   return async (provider, identity, opts) => {
@@ -157,7 +189,7 @@ export function withGeminiUsage(
       const code = (err as { code?: unknown } | null)?.code;
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
-    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce);
+    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce, identity);
     const extra = creditExtraUsage(state.creditsOf(identity), geminiCreditTypes().length > 0, state.replica);
     return extra && usage.status !== "unavailable" ? { ...usage, extraUsage: extra } : usage;
   };

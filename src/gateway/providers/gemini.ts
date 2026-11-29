@@ -31,7 +31,7 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } fr
  * - the access token lives about an hour. `refreshable` is true: the gateway's credential cache refreshes through `ensureFreshGeminiGrant`
  *   (the one refresh path, under its lock) before a send when the token is near expiry, and once after a 401.
  */
-const USER_AGENT_DEFAULT = "antigravity/cli/1.0.0 (aidev_client; os_type=linux; arch=amd64; cl=0; auth_method=consumer)";
+const USER_AGENT_DEFAULT = "antigravity/cli/1.5.8 (aidev_client; os_type=linux; arch=amd64; cl=1020628950; auth_method=consumer)";
 
 /** The `User-Agent` of an Antigravity client. AIS_GATEWAY_GEMINI_USER_AGENT replaces it when the real client's version moves on. */
 export const geminiUserAgent = (env: Record<string, string | undefined> = process.env): string => env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() || USER_AGENT_DEFAULT;
