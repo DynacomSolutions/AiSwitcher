@@ -91,12 +91,11 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   section of `/api/processes` and never enter the total; the widget does not list them. An unreadable ledger gives an error (`total: null`), never 0.
   The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
-  `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), so `/api/sessions` is empty for them. `GET /api/sessions/gateway`
-  (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger. Transcript content: the
-  optional env `AIS_AGENT_TRANSCRIPT_ROOTS` (colon-separated, read-only mounts of the node `identities` tree, for example
-  `.data/_host/identities`; `src/server/agent-transcripts.ts`) is scanned in addition to the console's own homes, by session id,
-  for Claude Code. No new store. A row without a transcript says why (`not-mounted` or `unsupported`), never empty. The ledger
-  records no node, so the note names the cause, not a node. `.cluster` mounts the root.
+  `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
+  /api/sessions/gateway` (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger.
+  The transcript cell says exactly `transcript on node <node>: not served yet` (`unknown node` when the ledger names none). No
+  transcript root, no new store, no new transcript reader (a root-mount plan was dropped on 30 Nov). The gateway admin does not
+  report a node yet; the console reads an optional `node` string on a session when it does.
 - The widgets listener (`AIS_WIDGETS_PORT`, `src/server/widgets.ts`) has no auth on purpose. It serves only `GET` and `HEAD`
   for the widget panel routes. Every panel is a masked read-only summary. No public route points at the port. In the
   cluster, any pod can reach `podIP:port`. The main console port is already reachable the same way. A Host check stops DNS

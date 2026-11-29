@@ -1,12 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import type { SessionUsage } from "../../src/gateway/types.ts";
-import type { GatewaySessionsView } from "../../src/gateway/usage-view.ts";
-import { buildTranscriptIndex, readIndexedTranscript, transcriptRoots, transcriptStatusFor, TRANSCRIPT_ROOTS_ENV } from "../../src/server/agent-transcripts.ts";
+import { mapGatewaySessions, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
 import { createApp } from "../../src/server/app.ts";
-import { createGatewaySessionsSource, summariseGatewaySessions } from "../../src/server/gateway-sessions.ts";
+import { createGatewaySessionsSource, summariseGatewaySessions, transcriptNote } from "../../src/server/gateway-sessions.ts";
 import type { GatewaySessionsDto } from "../../src/server/types.ts";
 
 const NOW = new Date("2026-11-30T02:00:00.000Z");
@@ -45,11 +41,10 @@ const LEDGER: SessionUsage[] = [
   session("sess-old-synthetic", "claude", "agents-claude", "alice", 60 * 24 * 20),
 ];
 const view = (sessions: SessionUsage[], over: Partial<GatewaySessionsView> = {}): GatewaySessionsView => ({ configured: true, sessions, ...over });
-const noIndex = { index: undefined, rootsConfigured: false, roots: 0 };
 
 describe("Sessions list from the gateway ledger", () => {
   test("lists active and historical sessions of every app, newest request first, with start, last request and request count", () => {
-    const dto = summariseGatewaySessions(view(LEDGER), NOW, { days: 7 }, noIndex);
+    const dto = summariseGatewaySessions(view(LEDGER), NOW, { days: 7 });
     expect(dto.error).toBeNull();
     expect(dto.sessions.map((s) => [s.sessionId, s.active])).toEqual([[ID_A, true], [ID_B, true], [ID_C, false]]);
     expect(dto.total).toBe(3);
@@ -59,19 +54,19 @@ describe("Sessions list from the gateway ledger", () => {
   });
 
   test("the window, the active filter, the provider and the identity narrow the list", () => {
-    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 30 }, noIndex).total).toBe(4);
-    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 7, active: true }, noIndex).sessions.map((s) => s.sessionId)).toEqual([ID_A, ID_B]);
-    expect(summariseGatewaySessions(view(LEDGER), NOW, { provider: "codex" }, noIndex).sessions.map((s) => s.sessionId)).toEqual([ID_B]);
-    expect(summariseGatewaySessions(view(LEDGER), NOW, { identity: "bob" }, noIndex).sessions.map((s) => s.sessionId)).toEqual([ID_C]);
+    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 30 }).total).toBe(4);
+    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 7, active: true }).sessions.map((s) => s.sessionId)).toEqual([ID_A, ID_B]);
+    expect(summariseGatewaySessions(view(LEDGER), NOW, { provider: "codex" }).sessions.map((s) => s.sessionId)).toEqual([ID_B]);
+    expect(summariseGatewaySessions(view(LEDGER), NOW, { identity: "bob" }).sessions.map((s) => s.sessionId)).toEqual([ID_C]);
     // An out-of-range window is clamped, never refused.
-    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 9999 }, noIndex).days).toBe(30);
-    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: -3 }, noIndex).days).toBe(1);
+    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 9999 }).days).toBe(30);
+    expect(summariseGatewaySessions(view(LEDGER), NOW, { days: -3 }).days).toBe(1);
   });
 
   test("an unreadable ledger is an error with a null total, never an empty list", () => {
-    const failed = summariseGatewaySessions({ configured: true, sessions: [], error: "admin answered 503" }, NOW, {}, noIndex);
+    const failed = summariseGatewaySessions({ configured: true, sessions: [], error: "admin answered 503" }, NOW, {});
     expect(failed).toMatchObject({ error: "admin answered 503", total: null, activeCount: null, sessions: [] });
-    expect(summariseGatewaySessions({ configured: false, sessions: [] }, NOW, {}, noIndex).error).toBe("gateway admin is not configured");
+    expect(summariseGatewaySessions({ configured: false, sessions: [] }, NOW, {}).error).toBe("gateway admin is not configured");
   });
 
   test("the loader turns a throw into the same error", async () => {
@@ -80,71 +75,20 @@ describe("Sessions list from the gateway ledger", () => {
   });
 });
 
-describe("transcripts of sessions on other nodes", () => {
-  let root: string;
-  beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "ais-agent-roots-"));
-    // A whole config folder of one login, and a projects folder kept apart from its config folder.
-    mkdirSync(join(root, "claude", "alice", "projects", "-srv-synthetic-proj"), { recursive: true });
-    mkdirSync(join(root, "claude", "pool.projects", "-srv-synthetic-other"), { recursive: true });
-    const user = { type: "user", message: { role: "user", content: "SYNTHETIC_FIXTURE hello agent" }, timestamp: ago(31), cwd: "/srv/synthetic/proj" };
-    const assistant = { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "SYNTHETIC_FIXTURE hello user" }] }, timestamp: ago(30) };
-    writeFileSync(join(root, "claude", "alice", "projects", "-srv-synthetic-proj", `${ID_A}.jsonl`), [user, assistant].map((l) => JSON.stringify(l)).join("\n") + "\n");
-    writeFileSync(join(root, "claude", "pool.projects", "-srv-synthetic-other", `${ID_C}.jsonl`), JSON.stringify(user) + "\n");
-    writeFileSync(join(root, "claude", "pool.projects", "-srv-synthetic-other", "notes.txt"), "not a transcript");
-  });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-  test("roots come from the environment: absolute paths only, colon separated, no duplicates", () => {
-    expect(transcriptRoots({ [TRANSCRIPT_ROOTS_ENV]: `/a/one:relative:/b/two::/a/one` })).toEqual(["/a/one", "/b/two"]);
-    expect(transcriptRoots({})).toEqual([]);
+describe("the transcript cell", () => {
+  test("says where the transcript is and that it is not served yet; the node comes from the ledger", () => {
+    const named = summariseGatewaySessions(view([session(ID_A, "claude", "agents-claude", "alice", 2, { node: "node-synthetic-1" })]), NOW, {});
+    expect(named.sessions[0]!.transcript).toEqual({ status: "not-served", node: "node-synthetic-1", note: "transcript on node node-synthetic-1: not served yet" });
+    // A ledger that names no node says so. It never leaves the cell empty.
+    const unnamed = summariseGatewaySessions(view(LEDGER), NOW, {});
+    for (const row of unnamed.sessions) expect(row.transcript).toEqual({ status: "not-served", node: null, note: "transcript on node unknown node: not served yet" });
+    expect(transcriptNote(undefined).note).toBe("transcript on node unknown node: not served yet");
   });
 
-  test("the index finds a session by id in both layouts and ignores other files", async () => {
-    const index = await buildTranscriptIndex({ roots: [root, join(root, "missing")] });
-    expect([...index.files.keys()].sort()).toEqual([ID_A, ID_C].sort());
-    expect(index.roots).toBe(2);
-    // The own homes are read in addition to the roots.
-    const own = join(root, "own", "projects", "-srv-synthetic-own");
-    mkdirSync(own, { recursive: true });
-    writeFileSync(join(own, `${ID_B}.jsonl`), "{}\n");
-    const both = await buildTranscriptIndex({ roots: [root], ownProjectsDirs: async () => [join(root, "own", "projects")] });
-    expect(both.files.has(ID_B)).toBe(true);
-    expect(both.files.has(ID_A)).toBe(true);
-  });
-
-  test("a transcript is read by session id; an unknown or path-shaped id finds nothing", async () => {
-    const index = await buildTranscriptIndex({ roots: [root] });
-    const t = await readIndexedTranscript(index, "alice", ID_A, 50);
-    expect(t?.session).toMatchObject({ id: ID_A, tool: "claude", identity: "alice", cwd: "/srv/synthetic/proj" });
-    expect(t?.turns.map((x) => [x.role, x.text])).toEqual([["user", "SYNTHETIC_FIXTURE hello agent"], ["assistant", "SYNTHETIC_FIXTURE hello user"]]);
-    expect(await readIndexedTranscript(index, "alice", "../../etc/passwd", 50)).toBeUndefined();
-    expect(await readIndexedTranscript(index, "alice", "no-such-session", 50)).toBeUndefined();
-  });
-
-  test("a row says why it has no transcript, never empty", async () => {
-    const index = await buildTranscriptIndex({ roots: [root] });
-    expect(transcriptStatusFor("claude", ID_A, index, true)).toEqual({ status: "available" });
-    const missing = transcriptStatusFor("claude", "no-such-session", index, true);
-    expect(missing.status).toBe("not-mounted");
-    expect((missing as { note: string }).note).toContain("not under the mounted roots");
-    const unmounted = transcriptStatusFor("claude", ID_A, undefined, false);
-    expect(unmounted.status).toBe("not-mounted");
-    expect((unmounted as { note: string }).note).toContain(TRANSCRIPT_ROOTS_ENV);
-    expect(transcriptStatusFor("codex", ID_B, index, true).status).toBe("unsupported");
-  });
-
-  test("the list marks each row with its transcript status", async () => {
-    const source = createGatewaySessionsSource({ now: () => NOW, sessions: async () => view(LEDGER), index: () => buildTranscriptIndex({ roots: [root] }) });
-    const dto = await source({ days: 7 });
-    expect(dto.transcriptRoots).toBe(1);
-    const by = new Map(dto.sessions.map((s) => [s.sessionId, s.transcript.status]));
-    expect(by.get(ID_A)).toBe("available");
-    expect(by.get(ID_C)).toBe("available");
-    expect(by.get(ID_B)).toBe("unsupported");
-    const bare = await createGatewaySessionsSource({ now: () => NOW, sessions: async () => view(LEDGER), index: () => buildTranscriptIndex({ roots: [] }) })({ days: 7 });
-    expect(bare.sessions.find((s) => s.sessionId === ID_A)?.transcript.status).toBe("not-mounted");
-    expect(bare.transcriptRoots).toBe(0);
+  test("the admin node field is read when the admin sends one", () => {
+    const body = { sessions: [{ sessionKey: ID_A, provider: "claude", app: "agents-claude", node: "node-synthetic-2", turns: 1, identities: [{ identity: "alice", turns: 1, firstTs: ago(2), lastTs: ago(1) }] }] };
+    expect(mapGatewaySessions(body)[0]!.node).toBe("node-synthetic-2");
+    expect(mapGatewaySessions({ sessions: [{ ...body.sessions[0], node: 5 }] })[0]!.node).toBeUndefined();
   });
 });
 
@@ -154,7 +98,7 @@ describe("GET /api/sessions/gateway", () => {
 
   test("passes the filters to the source and answers its payload", async () => {
     const seen: unknown[] = [];
-    const dto: GatewaySessionsDto = summariseGatewaySessions(view(LEDGER), NOW, { days: 7 }, noIndex);
+    const dto: GatewaySessionsDto = summariseGatewaySessions(view(LEDGER), NOW, { days: 7 });
     const app = createApp({ ...base, gatewaySessions: async (q) => (seen.push(q), dto) });
     const res = await app.request("/api/sessions/gateway?days=3&active=1&provider=claude&identity=alice", { headers });
     expect(res.status).toBe(200);
@@ -163,7 +107,7 @@ describe("GET /api/sessions/gateway", () => {
   });
 
   test("an unreadable ledger answers 200 with the error, so the page can show it", async () => {
-    const dto = summariseGatewaySessions({ configured: true, sessions: [], error: "admin unreachable" }, NOW, {}, noIndex);
+    const dto = summariseGatewaySessions({ configured: true, sessions: [], error: "admin unreachable" }, NOW, {});
     const res = await createApp({ ...base, gatewaySessions: async () => dto }).request("/api/sessions/gateway", { headers });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ error: "admin unreachable", total: null, sessions: [] });

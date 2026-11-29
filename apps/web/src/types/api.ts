@@ -151,7 +151,7 @@ export interface GatewaySessionRow {
   requests: number;
   failedRequests: number;
   active: boolean;
-  transcript: { status: "available" } | { status: "unsupported" | "not-mounted"; note: string };
+  transcript: { status: "not-served"; node: string | null; note: string };
 }
 
 /** `GET /api/sessions/gateway`. `error` is set exactly when the ledger cannot be read; `total` is then null. */
@@ -162,7 +162,6 @@ export interface GatewaySessionsResponse {
   truncated: boolean;
   days: number;
   rule: string;
-  transcriptRoots: number;
   error: string | null;
   asOf: string;
 }

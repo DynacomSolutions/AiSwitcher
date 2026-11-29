@@ -250,6 +250,7 @@ export function mapGatewaySessions(json: unknown): SessionUsage[] {
       provider: r.provider,
       app: typeof r.app === "string" ? r.app : "",
       client: typeof r.client === "string" && r.client !== "" ? r.client : null,
+      ...(typeof r.node === "string" && r.node !== "" ? { node: r.node } : {}),
       // The first entry is the newest, as the admin sorts them; the field is re-derived so a stray value never disagrees with the list.
       activeIdentity: identities[0]!.identity,
       identities,

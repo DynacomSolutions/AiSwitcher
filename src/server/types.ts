@@ -438,7 +438,8 @@ export interface GatewaySessionRowDto {
   failedRequests: number;
   /** True when the newest request is inside the agent window (`AGENT_ACTIVE_RULE`). */
   active: boolean;
-  transcript: { status: "available" } | { status: "unsupported" | "not-mounted"; note: string };
+  /** Fixed in this release: the transcript is on the node of the agent pod and is not served yet. `node` is null when the ledger names none. */
+  transcript: { status: "not-served"; node: string | null; note: string };
 }
 
 /** The answer of `GET /api/sessions/gateway`. `error` is set exactly when the ledger cannot be read; `sessions` is then empty and `total` null. */
@@ -451,8 +452,6 @@ export interface GatewaySessionsDto {
   truncated: boolean;
   days: number;
   rule: string;
-  /** The number of mounted transcript roots (`AIS_AGENT_TRANSCRIPT_ROOTS`). */
-  transcriptRoots: number;
   error: string | null;
   asOf: string;
 }

@@ -63,7 +63,6 @@ import {
 import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createGatewaySessionsSource, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
-import { createTranscriptIndexSource, ownClaudeProjectsDirs } from "./agent-transcripts.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
 import { buildPermissions } from "./permissions.ts";
@@ -177,8 +176,8 @@ async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): 
 const scanAgents = createAgentScanner();
 /** The running agents from the gateway session ledger: the one count behind `/api/processes` and the widget panel "agents". */
 const defaultGatewayAgents = createGatewayAgentsSource();
-/** Active and historical agent sessions from the gateway ledger, with the transcript status of each (mounted roots: `AIS_AGENT_TRANSCRIPT_ROOTS`). */
-const defaultGatewaySessions = createGatewaySessionsSource({ index: createTranscriptIndexSource({ ownProjectsDirs: ownClaudeProjectsDirs }) });
+/** Active and historical agent sessions from the gateway ledger, all nodes. */
+const defaultGatewaySessions = createGatewaySessionsSource();
 
 /** "tool/identity" of every swap pool in the registries (pools hold no login). */
 async function registryPoolKeys(): Promise<Set<string>> {
@@ -627,19 +626,17 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
 
   app.get("/api/sessions/transcript", async (c) => {
-    const tool = requireString(queryValue(c, "tool") ?? "", "tool");
-    const identity = requireString(queryValue(c, "identity") ?? "", "identity");
-    const id = requireString(queryValue(c, "id") ?? "", "id");
-    const tail = numberQuery(c, "tail", 500);
-    const result = await runScanIsolated("transcript", { tool, identity, id, tail }, 30_000);
-    if (result.ok && (result.payload as { transcript?: unknown } | null)?.transcript != null) return c.json(result.payload);
-    // A Claude session of an agent pod on another node: its transcript is found by id in the mounted roots.
-    if (tool === "claude") {
-      const mounted = await runScanIsolated("rootTranscript", { tool, identity, id, tail }, 30_000);
-      if (mounted.ok && (mounted.payload as { transcript?: unknown } | null)?.transcript != null) return c.json(mounted.payload);
-    }
+    const result = await runScanIsolated("transcript", {
+      tool: requireString(queryValue(c, "tool") ?? "", "tool"),
+      identity: requireString(queryValue(c, "identity") ?? "", "identity"),
+      id: requireString(queryValue(c, "id") ?? "", "id"),
+      tail: numberQuery(c, "tail", 500),
+    }, 30_000);
     if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "transcript read failed");
-    throw new HttpError(404, "session not found");
+    if (result.payload === null || (result.payload as { transcript?: unknown })?.transcript == null) {
+      throw new HttpError(404, "session not found");
+    }
+    return c.json(result.payload);
   });
 
   /* ---------------------------------- auth --------------------------------- */

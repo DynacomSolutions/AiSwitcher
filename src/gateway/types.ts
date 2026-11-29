@@ -109,6 +109,8 @@ export interface SessionUsage {
   provider: string;
   app: string;
   client: string | null;
+  /** The node of the agent pod, when the admin reports one. Today it does not, so this is usually absent. */
+  node?: string;
   /** The account that served the session's latest request. */
   activeIdentity: string;
   /** Every account the session used, newest first. */

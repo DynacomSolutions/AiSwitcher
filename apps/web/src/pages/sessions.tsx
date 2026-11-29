@@ -452,7 +452,6 @@ export function SessionsPage() {
         identity={identity}
         days={days}
         activeOnly={!showAll}
-        onOpen={(row) => setParam("chat", `${row.provider}:${row.identity}:${row.sessionId}`)}
       />
 
       <h2 className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>

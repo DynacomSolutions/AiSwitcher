@@ -4,34 +4,30 @@ import { IdentityChip } from "@/components/badges";
 import { EmptyState, ErrorBanner } from "@/components/page-header";
 import { ProviderLabel } from "@/components/provider-icon";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { RelativeTime } from "@/components/updated-ago";
 import { useGatewaySessionsQuery } from "@/hooks/queries";
 import { shortId } from "@/lib/format";
-import type { GatewaySessionRow } from "@/types/api";
 
 /** The gateway keeps at most this many days of the list the page asks for. */
 const MAX_DAYS = 30;
 
 /**
  * Agent sessions of every node, from the gateway session ledger: active now and finished. The folders of this pod
- * hold no transcript of an agent that runs in another pod, so the ledger is the list. A row opens its chat when
- * the transcript is readable here, and says why when it is not.
+ * hold no transcript of an agent that runs in another pod, so the ledger is the list. The transcript cell says where the
+ * transcript is. This release does not serve it.
  */
 export function GatewaySessionsCard({
   provider,
   identity,
   days,
   activeOnly,
-  onOpen,
 }: {
   provider: string;
   identity: string;
   days: number;
   activeOnly: boolean;
-  onOpen: (row: GatewaySessionRow) => void;
 }) {
   const query = useGatewaySessionsQuery(provider, identity, Math.min(days, MAX_DAYS), activeOnly);
   const data = query.data;
@@ -107,13 +103,7 @@ export function GatewaySessionsCard({
                     {s.failedRequests > 0 ? <span className="text-xs text-muted-foreground"> (+{s.failedRequests} failed)</span> : null}
                   </TableCell>
                   <TableCell className="text-xs">
-                    {s.transcript.status === "available" ? (
-                      <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => onOpen(s)}>
-                        Open chat
-                      </Button>
-                    ) : (
-                      <span className="text-muted-foreground">{s.transcript.note}</span>
-                    )}
+                    <span className="text-muted-foreground">{s.transcript.note}</span>
                   </TableCell>
                 </TableRow>
               ))}

@@ -1,7 +1,14 @@
 import { loadGatewaySessions, type GatewaySessionsView } from "../gateway/usage-view.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
-import { transcriptStatusFor, type TranscriptIndex } from "./agent-transcripts.ts";
 import type { GatewaySessionRowDto, GatewaySessionsDto } from "./types.ts";
+
+/**
+ * What a row says about its transcript. The transcript is a file on the node of the agent pod and this release does not
+ * serve it. The text is fixed; the node comes from the ledger, and is "unknown node" when the ledger names none.
+ */
+export function transcriptNote(node: string | undefined): GatewaySessionRowDto["transcript"] {
+  return { status: "not-served", node: node ?? null, note: `transcript on node ${node ?? "unknown node"}: not served yet` };
+}
 
 /** The lookback of the Sessions page list: default and largest. The ledger keeps history, the list is cut for the page. */
 export const SESSION_LIST_DEFAULT_DAYS = 7;
@@ -29,10 +36,9 @@ export function summariseGatewaySessions(
   view: GatewaySessionsView,
   now: Date,
   query: GatewaySessionsQuery,
-  transcripts: { index: TranscriptIndex | undefined; rootsConfigured: boolean; roots: number },
 ): GatewaySessionsDto {
   const days = clampSessionDays(query.days);
-  const base = { days, rule: AGENT_ACTIVE_RULE, transcriptRoots: transcripts.roots, asOf: now.toISOString() };
+  const base = { days, rule: AGENT_ACTIVE_RULE, asOf: now.toISOString() };
   const reason = !view.configured ? "gateway admin is not configured" : view.error;
   if (reason !== undefined) return { ...base, sessions: [], total: null, activeCount: null, truncated: false, error: reason };
 
@@ -58,7 +64,7 @@ export function summariseGatewaySessions(
       requests: s.turns,
       failedRequests: s.failedRequests,
       active,
-      transcript: transcriptStatusFor(s.provider, s.sessionKey, transcripts.index, transcripts.rootsConfigured),
+      transcript: transcriptNote(s.node),
     });
   }
   rows.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.sessionId.localeCompare(b.sessionId));
@@ -70,7 +76,6 @@ export function summariseGatewaySessions(
 
 export interface GatewaySessionsSourceDeps {
   sessions?: (since: Date) => Promise<GatewaySessionsView>;
-  index?: () => Promise<TranscriptIndex>;
   now?: () => Date;
 }
 
@@ -82,7 +87,6 @@ export function createGatewaySessionsSource(deps: GatewaySessionsSourceDeps = {}
     const at = now();
     const days = clampSessionDays(query.days);
     const view = await read(new Date(at.getTime() - days * 86_400_000)).catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" }));
-    const index = deps.index ? await deps.index().catch(() => undefined) : undefined;
-    return summariseGatewaySessions(view, at, query, { index, rootsConfigured: (index?.roots ?? 0) > 0, roots: index?.roots ?? 0 });
+    return summariseGatewaySessions(view, at, query);
   };
 }

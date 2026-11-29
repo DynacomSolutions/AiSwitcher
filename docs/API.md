@@ -1005,13 +1005,11 @@ request or any account that served the session.
       "lastRequestAt": "2026-11-30T01:58:00.000Z",
       "requests": 4, "failedRequests": 1,
       "active": true,
-      "transcript": { "status": "available" }
-      // or { "status": "not-mounted" | "unsupported", "note": "<why>" }
+      "transcript": { "status": "not-served", "node": null, "note": "transcript on node unknown node: not served yet" }
     }
   ],
   "total": 1, "activeCount": 1, "truncated": false,
   "days": 7, "rule": "gateway sessions active in the last 10 min",
-  "transcriptRoots": 1,              // the number of mounted roots
   "error": null,                     // set, with total null and no sessions, when the ledger cannot be read
   "asOf": "2026-11-30T02:00:00.000Z"
 }
@@ -1020,16 +1018,12 @@ request or any account that served the session.
 The answer is HTTP 200 also when the ledger fails, so a client shows the `error` and never an
 empty list.
 
-**Transcript roots.** The transcript of an agent session is a file on the node of its agent
-pod. `AIS_AGENT_TRANSCRIPT_ROOTS` (colon-separated absolute paths) lists read-only mounts of
-that tree. The console reads them in addition to its own identity folders; it never writes
-or copies. Each root holds `claude/<identity>/projects/<project-key>/<session id>.jsonl` or
-`claude/<identity>.projects/<project-key>/<session id>.jsonl`. A session is found by its id,
-so a pool folder name need not match the account in the ledger. Only Claude Code
-transcripts are read this way. With no root, or when the file is not under a root, the row
-has `transcript.status` `not-mounted` and a `note` that says why (the ledger does not record
-the node, so the note names the cause and not a node). `GET /api/sessions/transcript` with
-`tool=claude` falls back to these roots when the identity folders hold no such session.
+**Transcript.** The transcript of an agent session is a file on the node of its agent pod. The
+console does not serve it in this release. Every row has `transcript` with `status`
+`not-served`, `node` (the node when the ledger names one, else `null`) and `note`, exactly
+`transcript on node <node>: not served yet` (`unknown node` when `node` is `null`). The gateway
+admin does not report a node today; the console reads an optional `node` string on a session
+when the admin sends one.
 
 ### Session trees
 
