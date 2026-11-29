@@ -260,7 +260,11 @@ already holds the admin credential and uses the same token delivery as `ais gate
   (never the value); an older token of the app does not clear the report.
 - No kube access (a pod with no Role, no kubeconfig, no `kubectl`, or an API that refuses): the pass probes
   `kubectl auth can-i create secrets` once per namespace and pass. In a pod (`KUBERNETES_SERVICE_HOST`) any refusal counts. Elsewhere
-  only a "connection refused", missing-config or forbidden text counts. In that mode the kube Secret is skipped. T3 pods do not need it: they
+  only a "connection refused", missing-config or forbidden text of the probe counts. The Secret write follows the same split: only in a
+  pod does a no-kube refusal of the apply (such as Forbidden) skip the Secret. On a host (no `KUBERNETES_SERVICE_HOST`) a Forbidden or any other
+  kube failure of the apply is a real failure in `ensureError` and retries with backoff, because a consumer would get no Secret and no error.
+  Every kube call of the ensurer carries `--request-timeout=10s`, and `runKubectl` kills the process after 20 s, so a hung API server cannot
+  stall the serial queue. In that mode the kube Secret is skipped. T3 pods do not need it: they
   get a per-window token from `POST /apps/<app>/instance-token`. For an app that a T3 instance uses, the console creates the app and
   mints no token (it would be thrown away). The status carries one info note per app (`notes`; `ensureNotes` on
   `GET /api/gateway/apps`), never `ensureError`, and the app is not reported as empty. An app that no T3 instance uses is minted only when the

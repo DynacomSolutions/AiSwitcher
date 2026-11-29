@@ -235,6 +235,9 @@ export function extraUsageFromCredits(snapshot: RateLimitSnapshotWire): ExtraUsa
   return { enabled, available, label };
 }
 
+/** A wire epoch-seconds value that is a finite number, else undefined (a string or NaN never reaches a date or label). */
+const finiteSeconds = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
 /**
  * Pure mapping from the `rateLimitResetCredits` sibling of the rateLimits
  * snapshot to a ManualResetInfo — the account's manually-spendable "wipe my
@@ -256,10 +259,7 @@ export function manualResetFromWire(wire: RateLimitResetCreditsWire | undefined)
       : available.length;
   if (count <= 0) return undefined;
   const first = available[0];
-  const expiresAt =
-    first?.expiresAt !== undefined
-      ? formatResetLabel(first.expiresAt * 1000)
-      : undefined;
+  const expiresAt = finiteSeconds(first?.expiresAt) !== undefined ? formatResetLabel(first!.expiresAt! * 1000) : undefined;
   const creditExpiries = available.flatMap((c, i) =>
     typeof c.expiresAt === "number" && Number.isFinite(c.expiresAt)
       ? [{ id: c.id ?? `credit-${i}`, ...(c.title ? { label: c.title } : {}), endsAt: new Date(c.expiresAt * 1000).toISOString() }]
@@ -273,7 +273,7 @@ export function manualResetFromWire(wire: RateLimitResetCreditsWire | undefined)
   };
 }
 
-function buildWindows(snapshot: RateLimitSnapshotWire): LimitWindow[] {
+export function buildWindows(snapshot: RateLimitSnapshotWire): LimitWindow[] {
   const note = deriveNote(snapshot);
   const windows: LimitWindow[] = [];
   for (const raw of [snapshot.primary, snapshot.secondary]) {
@@ -283,11 +283,8 @@ function buildWindows(snapshot: RateLimitSnapshotWire): LimitWindow[] {
       label,
       category,
       usedPercent: raw.usedPercent,
-      resetsAt:
-        raw.resetsAt !== undefined
-          ? formatResetLabel(raw.resetsAt * 1000)
-          : undefined,
-      ...(raw.resetsAt !== undefined ? { resetsAtMs: raw.resetsAt * 1000 } : {}),
+      resetsAt: finiteSeconds(raw.resetsAt) !== undefined ? formatResetLabel(raw.resetsAt! * 1000) : undefined,
+      ...(finiteSeconds(raw.resetsAt) !== undefined ? { resetsAtMs: raw.resetsAt! * 1000 } : {}),
       ...(note ? { note } : {}),
     });
   }

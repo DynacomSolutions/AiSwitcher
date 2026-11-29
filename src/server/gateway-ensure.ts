@@ -2,7 +2,7 @@ import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { userInfo } from "node:os";
 import { Admin, mintedToken, proxyUrl, type GatewayCliDeps } from "../cli/gateway/apps.ts";
-import { runKubectl, writeAppSecret, type KubectlRunner } from "../cli/gateway/kube-secret.ts";
+import { KUBECTL_REQUEST_TIMEOUT as REQUEST_TIMEOUT, runKubectl, writeAppSecret, type KubectlRunner } from "../cli/gateway/kube-secret.ts";
 import { appTokenKey, appendSecretsFile, defaultSecretsPath, readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { refreshRegisteredCodexHomes } from "../identities/codex-gateway-home.ts";
@@ -40,6 +40,7 @@ import { HttpError } from "./types.ts";
  *  - Each try starts with a read of the app: a revoked or removed app drops its pending delivery at once.
  *  - An app with the standard name that lists no deliverable token is reported, never minted for (a mint is a rotation).
  *  - A console without kube access (a pod with no Role, no kubeconfig, no kubectl, or an API that refuses) skips the kube Secret.
+ *    On a host (no KUBERNETES_SERVICE_HOST) a failed apply, Forbidden included, is a real failure.
  *    T3 pods do not need it: they get a per-window token from POST /apps/<app>/instance-token. For an app that only T3 uses the
  *    console mints no token at all (it would be thrown away) and creates the app only. One info note per app goes to `status()`
  *    (`notes`), never to `ensureError`. A token is minted only when some delivery target (kube Secret or the secrets file) works.
@@ -422,13 +423,19 @@ export class GatewayAppsEnsurer {
     this.log(`[ais] gateway apps ensure: ${text}`);
   }
 
+  /** True in a pod (`KUBERNETES_SERVICE_HOST` is set). */
+  private inPod(): boolean {
+    const host = (this.deps.env ?? process.env).KUBERNETES_SERVICE_HOST;
+    return host !== undefined && host !== "";
+  }
+
   /** True when this console has no usable kube access for the namespace. Probed once per pass and namespace. */
   private noKube(cli: GatewayCliDeps, namespace: string): Promise<boolean> {
     let probe = this.kubeProbes.get(namespace);
     if (!probe) {
-      const inPod = (this.deps.env ?? process.env).KUBERNETES_SERVICE_HOST !== undefined && (this.deps.env ?? process.env).KUBERNETES_SERVICE_HOST !== "";
+      const inPod = this.inPod();
       probe = cli
-        .kubectl(["auth", "can-i", "create", "secrets", "--namespace", namespace], "")
+        .kubectl(["auth", "can-i", "create", "secrets", "--namespace", namespace, REQUEST_TIMEOUT], "")
         // Exit 0 is "yes". Another exit is "no kube access" in a pod (no Role, no in-cluster credentials, an API that refuses) or when the
         // text says the API or the config is not there; elsewhere the apply gets its own try and its own error.
         .then((res) => res.code !== 0 && (inPod || NO_KUBE.test(res.stderr)))
@@ -489,8 +496,9 @@ export class GatewayAppsEnsurer {
           try {
             await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, short);
           } catch (e) {
-            // A connection-refused answer on the first try means there is no kube access here: skip the Secret, keep the token in the file.
-            if (!NO_KUBE.test(e instanceof Error ? e.message : String(e))) throw e;
+            // In a pod a refusal on the apply (no Role, API refuses) means there is no kube access here: skip the Secret, keep the token in the file.
+            // On a host (no KUBERNETES_SERVICE_HOST) Forbidden or any other kube failure is a real failure: the consumer would get no Secret.
+            if (!this.inPod() || !NO_KUBE.test(e instanceof Error ? e.message : String(e))) throw e;
             this.note(p.name, t3Uses(p));
           }
         }

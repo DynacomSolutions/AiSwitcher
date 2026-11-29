@@ -383,6 +383,36 @@ describe("ensureGatewayApps", () => {
       expect(minted).toEqual([]);
     });
 
+    const forbidden = 'Error from server (Forbidden): secrets is forbidden: User "system:serviceaccount:x:y" cannot patch resource "secrets"';
+    const canIThenForbid = (calls: string[][]) => async (args: string[]) => (calls.push(args), args[0] === "auth" ? { code: 0, stderr: "yes" } : { code: 1, stderr: forbidden });
+
+    test("on a host a Forbidden apply is a real failure, never an info note", async () => {
+      const calls: string[][] = [];
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: canIThenForbid(calls), env: {} });
+      const r = await e.run();
+      expect(r.failed).toHaveLength(1);
+      expect(r.failed[0]!.reason).toContain("kube Secret failed");
+      expect(r.failed[0]!.reason).toContain("Forbidden");
+      expect(e.status().notes).toBeUndefined();
+      expect(e.status().pendingDelivery).toHaveLength(1);
+    });
+
+    test("in a pod a Forbidden apply skips the Secret with an info note", async () => {
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: canIThenForbid([]), env: { KUBERNETES_SERVICE_HOST: "kubernetes.default.svc.invalid" } });
+      expect((await e.run()).failed).toEqual([]);
+      expect(e.status().notes).toHaveLength(1);
+    });
+
+    test("the access probe and the apply both carry a request timeout", async () => {
+      const calls: string[][] = [];
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async (args) => (calls.push(args), { code: 0, stderr: "" }) });
+      await e.run();
+      const auth = calls.find((c) => c[0] === "auth")!;
+      const apply = calls.find((c) => c[0] === "apply")!;
+      expect(auth).toContain("--request-timeout=10s");
+      expect(apply).toContain("--request-timeout=10s");
+    });
+
     test("with kube access the note goes away and the token is delivered as before", async () => {
       const e = ensurer({ gemini: { pins: [], pool: true } });
       expect((await e.run()).failed).toEqual([]);

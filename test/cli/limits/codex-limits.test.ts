@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CODEX_WHAM_USAGE_URL,
+  buildWindows,
   codexPlanLabel,
   fetchCodexLimits,
   fetchCodexLimitsViaStore,
@@ -293,6 +294,24 @@ describe("manualResetFromWire", () => {
   test("credits with a non-available status never count or supply title/expiry", () => {
     const wire: RateLimitResetCreditsWire = { availableCount: 1, credits: [{ status: "used", title: "Full reset" }] };
     expect(manualResetFromWire(wire)).toEqual({ availableCount: 1 });
+  });
+});
+
+describe("malformed reset times", () => {
+  test("a non-numeric credit expiry gives no label and does not fail the read", () => {
+    const wire = { availableCount: 1, credits: [{ status: "available", title: "Full reset", expiresAt: "soon" }] } as unknown as RateLimitResetCreditsWire;
+    expect(manualResetFromWire(wire)).toEqual({ availableCount: 1, label: "Full reset" });
+    expect(manualResetFromWire({ availableCount: 1, credits: [{ status: "available", expiresAt: Number.NaN }] })).toEqual({ availableCount: 1 });
+  });
+
+  test("a non-numeric window resetsAt keeps the window without a label", () => {
+    const snapshot = { primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: "tomorrow" }, secondary: { usedPercent: 3, windowDurationMins: 10080, resetsAt: 1702592000 } } as unknown as RateLimitSnapshotWire;
+    const windows = buildWindows(snapshot);
+    expect(windows).toHaveLength(2);
+    expect(windows[0]!.resetsAt).toBeUndefined();
+    expect(windows[0]!.resetsAtMs).toBeUndefined();
+    expect(windows[1]!.resetsAt).toBe(formatResetLabel(1702592000 * 1000));
+    expect(windows[1]!.resetsAtMs).toBe(1702592000 * 1000);
   });
 });
 

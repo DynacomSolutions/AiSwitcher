@@ -56,4 +56,11 @@ describe("formatResetLabel (the resetsAt label of a limits window)", () => {
       else process.env.TZ = saved;
     }
   });
+
+  test("a non-finite instant has no label and does not throw", () => {
+    expect(formatResetLabel(Number.NaN)).toBeUndefined();
+    expect(formatResetLabel(Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(formatResetLabel(8.64e15 + 1)).toBeUndefined();
+    expect(formatResetLabel(undefined)).toBeUndefined();
+  });
 });
