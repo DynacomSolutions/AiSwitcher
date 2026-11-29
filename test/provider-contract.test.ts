@@ -42,15 +42,11 @@ interface Allowed {
   date: string;
   reason: string;
 }
-const PENDING_ENSURE = "gateway apps are not made automatically yet: ensureGatewayApps (PR #967, gateway-apps-ensure) is not on main (pending marker)";
 const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
-  // PR #967 covers claude, codex and gemini only; the rest have no gateway login to make apps from.
-  ...(["claude", "codex", "gemini"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: PENDING_ENSURE })),
+  // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
   ...(["kimi", "grok", "zai", "ali", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
   { provider: "ali", cap: "t3", date: "2026-11-29", reason: "no T3 kind: Alibaba Token plan runs only through the crush wrapper (`ali`); no ACP agent is wired" },
-  { provider: "gemini", cap: "limits", date: "2026-11-29", reason: "closed by PR #963 (gateway-gemini-limits): quota windows in LIMITS_PROVIDERS" },
-  { provider: "gemini", cap: "page-limits", date: "2026-11-29", reason: "closes in PR #963: LIMITS_PROVIDERS and the limits reader miss gemini" },
 ];
 
 interface Cell {
@@ -181,9 +177,8 @@ describe("provider contract", () => {
     }
   });
 
-  test("gemini has no allowlisted gap except apps-ensure and the limits gaps of PR #963", () => {
-    const allowed = ALLOWLIST.filter((a) => a.provider === "gemini").map((a) => a.cap).sort();
-    expect(allowed).toEqual(["apps-ensure", "limits", "page-limits"]);
+  test("gemini has no allowlisted gap", () => {
+    expect(ALLOWLIST.filter((a) => a.provider === "gemini")).toEqual([]);
   });
 
   test("a missing source file fails the list probes instead of passing", () => {

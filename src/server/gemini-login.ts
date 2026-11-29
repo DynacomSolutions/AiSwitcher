@@ -39,6 +39,8 @@ export interface GeminiLoginDeps {
   persist?: (identity: string, path: string, kind: "login" | "marker") => Promise<{ ok: boolean; note: string }>;
   persistOptions?: Pick<OwnerPushOptions, "store" | "config" | "env" | "secretsPath" | "home">;
   pkce?: () => Pkce;
+  /** Called after a sign-in that the gateway store took (the gateway apps trigger). Must not throw; the flow does not wait for it. */
+  onSignedIn?: (provider: string, identity: string) => void;
   flowTimeoutMs?: number;
   keepEndedMs?: number;
 }
@@ -271,6 +273,15 @@ export class GeminiLoginManager {
       : { outcome: "error", message: `signed in (login ${fp}), but the gateway store did not take it: ${pushed.note}` };
     if (!pushed.ok) record.dto.note = record.dto.gateway.message;
     this.end(record, "completed");
+    if (pushed.ok) this.signedIn(identity);
+  }
+
+  private signedIn(identity: string): void {
+    try {
+      this.deps.onSignedIn?.(GEMINI_PROVIDER, identity);
+    } catch {
+      // A trigger failure never changes the sign-in result.
+    }
   }
 
   private expire(record: FlowRecord): void {

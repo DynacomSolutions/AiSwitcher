@@ -500,6 +500,15 @@ Host rows the gateway does not cover stay unchanged, and an unconfigured or
 unreachable gateway leaves the host scan as it is. The `tool` and `identity`
 filters apply to both sources.
 
+`tool: "gemini"` (Google One AI Ultra, provider `google`) has no wrapper and no
+host registry: its rows come from the gateway only. Each window is a real reading
+of Google's `retrieveUserQuotaSummary` (or the model quota when the summary is not
+served) and limits one family of models: `session (5h, Gemini)`, `week (Third-party)`.
+`extraUsage.label` carries the Google One AI credit balance from the last answers.
+`holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.
+A failed read, a blocked login or a dead login is a row with `status: "unavailable"`
+and the reason in `error` (`loginRevoked: true` for a dead login), never a zero.
+
 ```jsonc
 {
   "results": [ /* ToolLimitResult[] */ ],
@@ -685,6 +694,16 @@ token appears in this response only. A failed delivery step still returns the
 minted token with `deliveryError`.
 
 `POST /api/gateway/apps/:name/revoke` revokes the app at once (final).
+
+`POST /api/gateway/apps/ensure` creates the identity and pool apps that are missing (owner rule, 29 Nov). It uses the
+console mutation guard. Optional body `{ provider?, identity? }` limits the run. It answers `{ at, created[], existing[],
+failed[] }`. An entry is `{ name, provider, target }`; a failure is `{ provider, target, reason }`. No token appears in
+the answer. It is safe to repeat: a target that has an active app under any name is `existing`. A gateway that is not
+configured answers 503 and an unreachable one answers 502. `GET /api/gateway/apps` adds `ensureError` when the last
+run failed or left a token undelivered (never when no gateway admin is configured). The run creates apps with the
+gateway admin's create-only write: `PUT /apps/:name` with `If-None-Match: *` answers 201 for a free name and 409 for a
+name that exists, active or revoked, and changes nothing. The same run happens after a sign-in, after
+`PUT /api/gateway/pools/:tool/:pool/members/:member`, at console start-up and every 10 minutes.
 
 ### Gateway identities
 

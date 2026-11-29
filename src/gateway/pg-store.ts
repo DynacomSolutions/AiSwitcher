@@ -314,6 +314,23 @@ export class PgGatewayStore implements GatewayStore {
     await this.notifyApp(a.name);
   }
 
+  async createApp(a: GatewayApp): Promise<boolean> {
+    const models = a.models === undefined ? null : JSON.stringify(a.models);
+    // DO NOTHING: of two replicas that insert the same name at once, exactly one row is written and one caller sees true.
+    const rows = await this.sql`
+      INSERT INTO gateway_apps
+        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, created_at, last_used_at)
+      VALUES
+        (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
+         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state},
+         ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
+      ON CONFLICT (name) DO NOTHING
+      RETURNING name`;
+    if (rows.length === 0) return false;
+    await this.notifyApp(a.name);
+    return true;
+  }
+
   async addToken(t: TokenRecord): Promise<void> {
     // FOR SHARE blocks a concurrent revoke until this insert commits, so the revoke then expires the new token too.
     const rows = await this.sql`

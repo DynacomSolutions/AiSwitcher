@@ -16,7 +16,7 @@ import { adapterFor } from "./providers/index.ts";
 import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
-import type { ApiStyle, GatewayApp, GatewayProvider, TokenRecord, UsageHistoryRow } from "./types.ts";
+import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -36,9 +36,9 @@ const MAX_USAGE_DAYS = 90;
 /** Sessions that `GET /usage/sessions` lists at most (newest first); `truncated` and `totals` tell a client about the rest. */
 const MAX_SESSION_ROWS = 1000;
 
-const PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
-/** Managed providers checked by GET /limits. Providers without a usage reader do not replace host data. Gemini has no limits reader yet (its quota summary is a later step), so it is absent here. */
-export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"];
+const PROVIDERS: readonly GatewayProvider[] = GATEWAY_PROVIDERS;
+/** Managed providers checked by GET /limits. Providers without a usage reader do not replace host data. Gemini reads its quota summary from Google. */
+export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
 /** Providers with a Gateway usage reader. Other providers must not replace host-derived rows with empty Gateway data. */
 const STYLES: readonly ApiStyle[] = ["anthropic", "openai", "gemini"];
 /** Paths the proxy port answers itself; an app of this name could never be reached. */
@@ -103,6 +103,8 @@ export interface AdminDeps {
   loginRevokedFor?(provider: GatewayProvider, identity: string): Promise<boolean>;
   /** Why the newest usage read of one identity failed, or undefined when it worked (GET /limits shows it on a cached row). */
   usageFailureFor?(provider: GatewayProvider, identity: string): Promise<{ error: string; at: string } | undefined>;
+  /** The holds that stand now for one identity (Gemini: a rate or quota hold of the member, a model with no capacity). GET /limits shows them on the row. */
+  holdsFor?(provider: GatewayProvider, identity: string): Promise<LimitHoldRow[]>;
   /** Expires the cached Codex reset credits of one identity, so the next read asks OpenAI. A failed read keeps the last known credits. */
   refreshResetCreditsFor?(identity: string): Promise<void>;
   /** Codex reset credits for one managed identity. Undefined means the provider read failed. */
@@ -137,7 +139,19 @@ const FRESH_BUDGET_MS = 25_000;
 const ROW_PHASE_FLOOR_MS = 250;
 
 /** One GET /limits row: a managed identity plus the usage source's reading of it (no reading yet: unavailable). */
-type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; loginRevoked?: true };
+/** A hold on a row of GET /limits. `until` is ISO. `reason` is a Google reason code or a short slug, never the upstream's message text. */
+export interface LimitHoldRow {
+  kind: "rate" | "quota" | "model_capacity";
+  until: string;
+  reason: string;
+  model?: string;
+  /** Quota holds: the model family that has no quota; the other families of the member still serve. */
+  family?: string;
+  /** The gateway replica (pod) that set this hold. Holds live in the memory of one replica, so a different replica may not show it. */
+  replica?: string;
+}
+
+type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; loginRevoked?: true; holds?: LimitHoldRow[] };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -434,6 +448,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
           if (rowTimer) clearTimeout(rowTimer);
         }
         const manualReset = fetchedReset ?? usage?.manualReset;
+        const holds = deps.holdsFor ? await deps.holdsFor(provider, identity).catch(() => []) : [];
         const hasFigure = (usage?.windows?.length ?? 0) > 0 || typeof usage?.maxUtilization === "number";
         const shouldShowNoFigure = USAGE_READER_PROVIDERS.has(provider) && usage?.noPlan !== true;
         if (!hasFigure && !manualReset && !shouldShowNoFigure) continue;
@@ -441,7 +456,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const failure = await deps.usageFailureFor?.(provider, identity).catch(() => undefined);
         // A login the provider refused for good: the host reads this flag from here and never opens a login file itself.
         const loginRevoked = failure || !hasFigure ? await deps.loginRevokedFor?.(provider, identity).catch(() => false) : false;
-        limits[index] = { provider, identity, ...(usage ?? { status: "unavailable" as const, windows: [] }), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}) };
+        limits[index] = { provider, identity, ...(usage ?? { status: "unavailable" as const, windows: [] }), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
     await Promise.all(workers);
@@ -669,6 +684,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // A fresh read from the database: a revoked app is final and never changed or reused.
     const existing = await read.getApp(name);
     if (existing?.state === "revoked") return err(409, revokedMessage(name));
+    // Create-only (`If-None-Match: *`): never changes an app that exists, so a racing replica cannot re-point it.
+    const createOnly = c.req.header("if-none-match")?.trim() === "*";
+    if (createOnly && existing) return err(409, `app "${name}" already exists`);
     try {
     for (const identity of parsed.target.kind === "pin" ? [parsed.target.identity] : []) {
       const state = (await deps.identityState?.(parsed.provider, identity)) ?? "ok";
@@ -688,7 +706,12 @@ export function createAdminApp(deps: AdminDeps): Hono {
       ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
     };
     try {
-      await store.putApp(app);
+      if (createOnly) {
+        // The store insert is atomic: of two racing creators exactly one gets true.
+        if (!(await store.createApp(app))) return err(409, `app "${name}" already exists`);
+      } else {
+        await store.putApp(app);
+      }
     } catch (e) {
       if (e instanceof AppRevokedError) return err(409, e.message);
       throw e;

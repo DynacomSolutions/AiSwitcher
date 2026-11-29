@@ -36,6 +36,9 @@ const PROVIDER_ALIASES: Record<string, string> = {
   "aws-bedrock": "aws-bedrock",
   "aws_bedrock": "aws-bedrock",
   "party-cli": "unattributed",
+  // Google One AI Ultra through the Antigravity login (gateway provider "gemini").
+  gemini: "google",
+  antigravity: "google",
 };
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -48,6 +51,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   "opencode-go": "OpenCode Go",
   opencode: "OpenCode",
   "aws-bedrock": "AWS Bedrock",
+  google: "Google One AI",
   unattributed: "Unattributed",
   detecting: "Detecting providers",
 };
@@ -78,7 +82,7 @@ export function canonicalUsageProvider(provider: string): string {
 
 /** Fallback for a wrapper whose local usage source failed before it could
  * expose the provider recorded in its own session entries. */
-export function providerForTool(toolName: ToolConfig["toolName"]): string {
+export function providerForTool(toolName: ToolConfig["toolName"] | "gemini"): string {
   switch (toolName) {
     case "claude":
       return "anthropic";
@@ -99,6 +103,8 @@ export function providerForTool(toolName: ToolConfig["toolName"]): string {
       return "opencode";
     case "pi":
       return "detecting";
+    case "gemini":
+      return "google";
   }
 }
 

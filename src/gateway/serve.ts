@@ -6,6 +6,7 @@ import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPaths, GATEWAY_RENEW_FRACTION, KIMI_RENEW_BELOW_S, OAuthRefreshError, type IdentityGrantRefresh, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { ClusterBrowserHub, RELAY_PATH } from "./browser/cluster.ts";
 import { HomeMirror } from "./home-mirror.ts";
@@ -36,6 +37,9 @@ import type { SessionsIngestStore } from "./admin-sessions.ts";
 import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv } from "./sessions/enrich-config.ts";
 import { S3PartSource, type PartSource } from "./sessions/part-reader.ts";
 import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState } from "./admin.ts";
+import { GeminiState } from "./gemini-state.ts";
+import { readGeminiRevoked } from "../identities/gemini-grant.ts";
+import { withGeminiUsage } from "./gemini-quota.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
@@ -960,8 +964,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     metrics,
     now: () => now().getTime(),
   });
+  const geminiState = new GeminiState(process.env.HOSTNAME?.trim() || hostname());
   const usage = createUsageSource({
-    fetchUsage: hooks.fetchUsage ?? withOpencodeUsage(creds, fetchPoolUsage),
+    fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, fetchPoolUsage), hooks.fetch ?? fetch, () => now().getTime()),
     shared: sharedReadings,
     onReading: (provider, identity, reading) => resetLogger.onReading(provider, identity, reading),
     onRead: (provider, source) => metrics.usageRead(provider, source),
@@ -1339,6 +1344,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     fetch: hooks.fetch ?? fetch,
     now,
     metrics: recoverOnSuccess(metrics, alerter),
+    geminiState,
   };
   const proxy = createGatewayApp(appDeps);
   /** The active app of one of the given providers that a gateway token belongs to, for the CONNECT proxy. */
@@ -1409,7 +1415,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity))),
     refreshUsageFor: async (provider, identity) => usage.refreshManual(provider, await canonical(provider, identity)),
     usageFailureFor: async (provider, identity) => usage.lastFailure(provider, await canonical(provider, identity)),
-    loginRevokedFor: async (provider, identity) => (memberStoreEnabled() && isMemberStoreTool(provider) ? readLoginRevoked(provider, await canonical(provider, identity)) !== undefined : false),
+    holdsFor: async (provider, identity) => (provider === "gemini" ? geminiState.holdRowsOf(await canonical(provider, identity), now().getTime()) : []),
+    loginRevokedFor: async (provider, identity) => provider === "gemini" ? (await readGeminiRevoked(await canonical(provider, identity))) !== undefined : (memberStoreEnabled() && isMemberStoreTool(provider) ? readLoginRevoked(provider, await canonical(provider, identity)) !== undefined : false),
     refreshResetCreditsFor: async (identity) => resetCredits.expire(await canonical("codex", identity)),
     resetCreditsFor: resetCredits,
     cachedResetCreditsFor: (identity) => resetCredits.peek(identity),

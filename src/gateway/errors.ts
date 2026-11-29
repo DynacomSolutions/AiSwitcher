@@ -56,6 +56,33 @@ export function providerError(style: ApiStyle, status: number, message: string, 
   return build(style, status, message.startsWith(GATEWAY_MESSAGE_PREFIX) ? message : `${GATEWAY_MESSAGE_PREFIX}${message}`, reason);
 }
 
+const RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
+
+/**
+ * The Gemini-shaped 429 the gateway built itself, with the `retry-after` delay also as a `google.rpc.RetryInfo` entry in
+ * `error.details` (Google SDKs read the delay there, not from the header). Any other answer, an upstream answer included, is
+ * returned as it is. Never throws: when the body cannot be read as the gateway's own Gemini shape the answer stays unchanged.
+ */
+export async function withRetryInfo(res: Response): Promise<Response> {
+  if (res.status !== 429 || !res.headers.has(GATEWAY_ERROR_HEADER)) return res;
+  const secs = Number(res.headers.get("retry-after"));
+  if (!Number.isFinite(secs) || secs <= 0) return res;
+  try {
+    const text = await res.clone().text();
+    const parsed = JSON.parse(text) as { error?: { code?: unknown; status?: unknown; type?: unknown; details?: unknown } };
+    const err = parsed.error;
+    if (!err || typeof err !== "object" || err.status !== "RESOURCE_EXHAUSTED" || err.type !== undefined) return res;
+    const details = Array.isArray(err.details) ? err.details : [];
+    if (details.some((d) => (d as { "@type"?: unknown } | null)?.["@type"] === RETRY_INFO_TYPE)) return res;
+    err.details = [...details, { "@type": RETRY_INFO_TYPE, retryDelay: `${Math.ceil(secs)}s` }];
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    return new Response(JSON.stringify(parsed), { status: res.status, statusText: res.statusText, headers });
+  } catch {
+    return res;
+  }
+}
+
 /**
  * A limit answer (429) in the provider's error shape. Its message keeps the form `You've hit your <kind> limit (...)`
  * that clients read to wait for the reset (see `limitMessage`), so it carries no prefix. It still names the gateway in

@@ -42,7 +42,7 @@ import { cn } from "@/lib/utils";
 import { canSpendCodexReset, creditReadAt, creditsAreLastKnown, spendCreditSentence } from "@/lib/codex-reset";
 import { formatResetTimes } from "@/lib/reset-time";
 import { AccountWarnings } from "@/components/account-line";
-import type { AutoResetLastClaim, LimitFetchStatus, LimitsResponse, LimitWindow, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult, UseCodexResetResult, UseResetResult } from "@/types/api";
+import type { AutoResetLastClaim, LimitFetchStatus, LimitHold, LimitsResponse, LimitWindow, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult, UseCodexResetResult, UseResetResult } from "@/types/api";
 
 function StatusBadge({ status }: { status: LimitFetchStatus }) {
   switch (status) {
@@ -411,6 +411,25 @@ function ManualResetBlock({ reset, result }: { reset: ManualResetInfo; result: T
   );
 }
 
+function holdText(h: LimitHold): string {
+  const what = h.kind === "model_capacity" ? `Model ${h.model ?? "(unknown)"} has no capacity at Google` : h.kind === "quota" ? `Held${h.family ? ` for ${h.family} models` : ""}: Google refused for quota` : "Held: Google rate limit";
+  // A hold lives in the memory of one gateway replica: say which, so a reader knows other replicas may not show it.
+  return `${what} (${h.reason})${h.replica ? `; seen by gateway replica ${h.replica} only` : ""}`;
+}
+
+/** The holds the gateway set: a member that rests after a refusal, or a model with no capacity. Each says when it serves again. */
+function HoldList({ holds }: { holds: LimitHold[] }) {
+  return (
+    <ul className="space-y-1 text-xs text-amber-600 dark:text-amber-400" data-slot="limit-holds">
+      {holds.map((h) => (
+        <li key={`${h.kind}/${h.family ?? ""}/${h.model ?? ""}`} className="break-words">
+          {holdText(h)}, serves again {formatResetTimes(Date.parse(h.until))}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function RefreshButton({ label, onClick, busy, disabled, text }: { label: string; onClick: () => void; busy: boolean; disabled?: boolean; text?: string }) {
   return (
     <Button variant="outline" size="sm" className={cn("shrink-0", text ? "h-8" : "size-7 p-0")} aria-label={label} aria-busy={busy} title={label} disabled={busy || disabled} onClick={onClick}>
@@ -487,6 +506,13 @@ function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result
             <span>{creditsNote(result.extraUsage)}</span>
           </div>
         ) : null}
+        {result.toolName === "gemini" && !unavailable && result.extraUsage ? (
+          <div className="flex items-start gap-2 text-xs text-muted-foreground" data-slot="gemini-credits">
+            <CreditCard aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+            <span>{result.extraUsage.label}</span>
+          </div>
+        ) : null}
+        {result.holds?.length ? <HoldList holds={result.holds} /> : null}
         {result.manualReset ? <ManualResetBlock reset={result.manualReset} result={result} /> : null}
         {supported ? <><Separator /><AutoResetMemberClaim claim={claim} /></> : null}
       </CardContent>

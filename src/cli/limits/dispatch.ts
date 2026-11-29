@@ -1,8 +1,7 @@
 import { boolFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
 import { spinnerChar, withLiveRender } from "../live.ts";
-import { aggregateLimitResults, collectLimitTargets, fetchLimitResults, pendingLimitResult, runLimitsQuery } from "./collect.ts";
-import { toolConfigFromFlag } from "../identities/resolve-tool.ts";
+import { aggregateLimitResults, collectLimitTargets, explicitLimitsTool, fetchLimitResults, pendingLimitResult, runLimitsQuery } from "./collect.ts";
 import { formatLimitsReport } from "./report.ts";
 import { annotateWithSpendGuard } from "../../spend/annotate.ts";
 import { loadSpendGuardCache } from "../../spend/cache.ts";
@@ -43,7 +42,7 @@ export async function runLimitsCommand(positionals: string[], flags: ParsedArgs[
   const cached = boolFlag(flags, "cached");
   const watch = boolFlag(flags, "watch");
   const compact = boolFlag(flags, "compact");
-  const explicitTool = toolConfigFromFlag(flags) !== undefined;
+  const explicitTool = explicitLimitsTool(flags);
 
   if (watch) {
     if (json) throw new CliUsageError("--watch and --json cannot be combined.");
