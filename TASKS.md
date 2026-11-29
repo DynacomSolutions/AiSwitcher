@@ -578,4 +578,4 @@ ETA: 2026-12-06 18:00 ICT
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
-| 422 | Gemini provider in the gateway: v1internal envelope, answer unwrap, usage tap, model lists, errors | in_review | claude | gateway-gemini-provider | | 2026-11-30 12:00 ICT | PR PENDING_PR_URL<br>Route is the owner's choice against Google's terms (29 Nov).<br>Adapter, `gemini-wire.ts`, models-check entry and docs. Login, refresh, limits and hold logic come in later steps. |
+| 422 | Gemini provider in the gateway: v1internal envelope, answer unwrap, usage tap, model lists, errors | in_review | claude | gateway-gemini-provider | | 2026-11-30 12:00 ICT | PR https://github.com/DynacomSolutions/AiSwitcher/pull/961.<br>Route is the owner's choice against Google's terms (29 Nov).<br>Adapter, `gemini-wire.ts`, models-check entry and docs. Login, refresh, limits and hold logic come in later steps. |
