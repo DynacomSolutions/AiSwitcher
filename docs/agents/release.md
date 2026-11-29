@@ -76,7 +76,7 @@ every build.
 - `/usr/local/bin/ais` (compiled from `src`), `bun`, `bunx` and `kubectl`.
 - `/web/dist` (the built WebUI) and an empty `/web/state`.
 - User `ais` (uid 1000) with `/home/ais/.local/bin/ais`.
-- Four environment variables: `HOME`, `AIS_WEB_HOST`, `AIS_WEB_PORT` and `AIS_WEB_DIST`.
+- Five environment variables: `PATH`, `HOME`, `AIS_WEB_HOST`, `AIS_WEB_PORT` and `AIS_WEB_DIST`.
 
 The image holds no secret, credential, token, private host or private config.
 Source, scripts, `mods`, `apps/web` sources, `node_modules` and the Go toolchain
@@ -99,6 +99,9 @@ image (rootful, through `sudo`) and `skopeo` copies it.
    builds the image, exports it as an OCI layout, audits it and scans it.
 3. `publish` is the only job with `packages: write`. It pushes the exact OCI
    layout that the audit and the scan read, so every tag has the scanned digest.
+   The build job exports that digest as a job output. Publish fails when the
+   downloaded layout has another digest, and it runs the audit again on the
+   downloaded layout before it logs in.
 
 The audit (`scripts/ci/console-image-audit.ts`) fails the build when the
 environment has any other variable, when the user is root, when the metadata
@@ -112,9 +115,10 @@ finding. Both run before any tag is pushed.
 | Tag | Set by | Rule |
 | --- | --- | --- |
 | `<full commit sha>` | a push to `main` that changes an image input, and every release | Immutable. An existing tag is kept. |
-| `release` | a published CLI release (`vX.Y.Z`), or a manual run with `promote` | The only tag that the cluster follows. |
+| `release` | a published stable CLI release (`vX.Y.Z`), or a manual run with `promote` | The only tag that the cluster follows. A prerelease or a draft never moves it. It never moves backwards (see below). |
 | `vX.Y.Z` | a published CLI release | Immutable. Pushed last. |
 
+A prerelease or a draft publishes the sha tag only: no `release` and no version tag.
 A pull request builds, audits and scans, and pushes nothing. A push to `main`
 never moves `release`, so only a release rolls the cluster. Releases of other
 kinds (`live-v*`, `host-v*`) build no console image.
@@ -125,6 +129,24 @@ token cannot). The tag commit must be on `main`, or the job fails. If a release
 publishes and no run starts, run the workflow by hand on the tag:
 `gh workflow run ais-console-image.yml --ref vX.Y.Z -f promote=true`.
 An urgent fix needs no release: run it by hand on `main` with `promote` ticked.
+
+Tag safety rules in the publish job:
+
+- All non-PR runs of one commit share the group `ais-console-image-<sha>`. Every run
+  that moves `release` also shares the publish group `ais-console-release-channel`.
+  Neither group cancels a running job. GitHub keeps one pending run per group, so a
+  third run replaces a pending one. If a release run shows as cancelled, run it again by
+  hand on the tag with `promote`.
+- Before it moves `release`, the job reads `org.opencontainers.image.revision` of the
+  current `release` image. That commit must be an ancestor of the commit that moves it.
+  Otherwise the job fails. Only a manual run with `promote` skips this check (a rollback
+  or a first publish).
+- An existing sha tag or version tag is never overwritten. If the sha tag exists with
+  another digest than this run built (a repeat run builds a different image), the job
+  keeps that digest, copies it to `release` and the version tag, and pushes no new digest.
+  A version tag with a digest that differs from the commit image fails the job.
+- Only "manifest unknown" or "name unknown" (the package does not exist yet) means that a
+  tag is absent. Any other registry error fails the job.
 
 ### CI selection
 
@@ -151,6 +173,10 @@ The cluster chart (a separate repository) follows `ghcr.io/dynacomsolutions/ais-
 through the Argo CD Image Updater, with the digest strategy. The cluster pulls GHCR directly, as
 it does for other public GHCR images. It rolls with the readiness gate and the drain that the
 gateway and console already have. This repository holds no cluster host name.
+The cluster repository pins the first digest by hand (the first publish has no release to
+follow). The pin must be a real `sha256:` digest of 64 hex digits. The gateway DaemonSet
+rolls with `maxSurge: 0` and `maxUnavailable: 1`, so an invalid pin leaves a node without a
+gateway (`InvalidImageName`). A policy check in that repository rejects any other value.
 
 ## CLI release history
 
