@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
-import { geminiUserAgent, resetGeminiUserAgentCalibration } from "../../src/gateway/gemini-ua.ts";
+import { geminiUserAgent, pinGeminiUserAgent, resetGeminiUserAgentPin } from "../../src/gateway/gemini-ua.ts";
 import {
   geminiQuotaExhausted,
   geminiQuotaResetAt,
@@ -396,7 +396,7 @@ describe("gateway: Gemini model call", () => {
     expect(c.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
     expect(c.method).toBe("POST");
     expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
-    expect(c.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
+    expect(c.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
     expect(c.headers.get("x-goog-api-key")).toBeNull();
     expect(c.headers.get("x-goog-api-client")).toBeNull();
     expect(c.headers.get("accept")).toBeNull();
@@ -829,7 +829,7 @@ describe("gateway: Gemini review fixes", () => {
       expect(c.headers.get("accept-encoding")).toBe("identity");
       expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
       expect(c.headers.get("content-type")).toBe("application/json");
-      expect(c.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
+      expect(c.headers.get("user-agent")).toBe(c.url.includes(":fetchAvailableModels") ? ANTIGRAVITY_CLIENT_USER_AGENT : ANTIGRAVITY_USER_AGENT);
     }
   });
 
@@ -974,15 +974,26 @@ describe("gateway: Gemini generation retry on a 403", () => {
   beforeEach(() => {
     saved = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
     delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
-    resetGeminiUserAgentCalibration();
+    resetGeminiUserAgentPin();
   });
   afterEach(() => {
     if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
     else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = saved;
-    resetGeminiUserAgentCalibration();
+    resetGeminiUserAgentPin();
+  });
+
+  const validation = (): Response => Response.json({ error: { code: 403, message: "SYNTHETIC_FIXTURE verify", status: "PERMISSION_DENIED", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED" }] } }, { status: 403 });
+  const suspended = (): Response => Response.json({ error: { code: 403, message: "SYNTHETIC_FIXTURE", status: "PERMISSION_DENIED", details: [{ reason: "TOS_VIOLATION" }] } }, { status: 403 });
+
+  test("generation sends antigravity/1.0 by default and makes one call", async () => {
+    const r = await rig(() => okAnswer());
+    expect((await r.call(GEN, { method: "POST", body: REQ })).status).toBe(200);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]!.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
   });
 
   test("a 403 for the CLI string is retried once with antigravity/1.0 and the string is pinned", async () => {
+    pinGeminiUserAgent(ANTIGRAVITY_CLIENT_USER_AGENT);
     const r = await rig((c) => (c.headers.get("user-agent") === ANTIGRAVITY_CLIENT_USER_AGENT ? refuse() : okAnswer()));
     const res = await r.call(GEN, { method: "POST", body: REQ });
     expect(res.status).toBe(200);
@@ -991,26 +1002,52 @@ describe("gateway: Gemini generation retry on a 403", () => {
     expect(r.calls[1]!.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
     expect(r.calls[1]!.url).toBe(r.calls[0]!.url);
     expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
-    expect(geminiUserAgent()).toBe(ANTIGRAVITY_USER_AGENT);
+    expect(geminiUserAgent("generation")).toBe(ANTIGRAVITY_USER_AGENT);
     await r.call(GEN, { method: "POST", body: REQ });
     expect(r.calls).toHaveLength(3);
     expect(r.calls[2]!.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
   });
 
+  test("a 403 VALIDATION_REQUIRED for the CLI string is a client-string refusal: retried once with antigravity/1.0", async () => {
+    pinGeminiUserAgent(ANTIGRAVITY_CLIENT_USER_AGENT);
+    const r = await rig((c) => (c.headers.get("user-agent") === ANTIGRAVITY_CLIENT_USER_AGENT ? validation() : okAnswer()));
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(200);
+    expect(r.calls.map((c) => c.headers.get("user-agent"))).toEqual([ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("a 403 VALIDATION_REQUIRED for antigravity/1.0 is about the account: one call, no retry", async () => {
+    const r = await rig(() => validation());
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(403);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]!.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
+  });
+
+  test("a suspension is never retried, whatever the string", async () => {
+    pinGeminiUserAgent(ANTIGRAVITY_CLIENT_USER_AGENT);
+    const r = await rig(() => suspended());
+    const res = await r.call(GEN, { method: "POST", body: REQ });
+    expect(res.status).toBe(403);
+    expect(r.calls).toHaveLength(1);
+  });
+
   test("a 403 for both strings returns the 403 after exactly two calls and pins nothing", async () => {
+    pinGeminiUserAgent(ANTIGRAVITY_CLIENT_USER_AGENT);
     const r = await rig(() => refuse());
     const res = await r.call(GEN, { method: "POST", body: REQ });
     expect(res.status).toBe(403);
     expect(r.calls).toHaveLength(2);
-    expect(geminiUserAgent()).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
+    expect(geminiUserAgent("generation")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
   });
 
-  test("with the override variable set a 403 is not retried", async () => {
-    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = ANTIGRAVITY_USER_AGENT;
+  test("with the override variable set the string wins and a 403 is not retried", async () => {
+    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = ANTIGRAVITY_CLIENT_USER_AGENT;
     const r = await rig(() => refuse());
     const res = await r.call(GEN, { method: "POST", body: REQ });
     expect(res.status).toBe(403);
     expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]!.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
   });
 });
 
@@ -1022,8 +1059,8 @@ describe("the one Antigravity User-Agent", () => {
       const text = readFileSync(new URL(`../../${f}`, import.meta.url), "utf8");
       // A string literal that looks like a client name and version is allowed only in the definition of the constant.
       const literals = [...text.matchAll(/["'](?:antigravity|GeminiCLI|google-api-nodejs-client|Antigravity)\/[^"']*["']/g)].map((m) => m[0]);
-      // The fallback constant, the real client identity and the one other calibration candidate.
-      expect(literals).toEqual(f === "src/identities/gemini-oauth.ts" ? ['"antigravity/1.0"', `"${ANTIGRAVITY_CLIENT_USER_AGENT}"`, '"antigravity/1.5.20 linux/amd64"'] : []);
+      // The two constants: antigravity/1.0 and the CLI string.
+      expect(literals).toEqual(f === "src/identities/gemini-oauth.ts" ? ['"antigravity/1.0"', `"${ANTIGRAVITY_CLIENT_USER_AGENT}"`] : []);
     }
   });
 });
