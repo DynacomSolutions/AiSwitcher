@@ -464,7 +464,10 @@ describe("gateway: Gemini model call", () => {
     const burst = await rig(() => new Response(retry, { status: 429 }));
     const out = await burst.call("/gem/v1beta/models/m:generateContent", { method: "POST", body: REQ });
     expect(out.status).toBe(429);
-    expect(JSON.stringify(await out.json())).toContain("RetryInfo");
+    // The only member rests for Google's delay: the client gets the gateway's Gemini-shaped answer with the delay in retry-after.
+    expect(out.headers.get("x-ais-gateway-error")).toBe("pool_members_held");
+    expect(out.headers.get("retry-after")).toBe("7");
+    expect(((await out.json()) as { error: { status: string } }).error.status).toBe("RESOURCE_EXHAUSTED");
   });
 
   test("honest gateway errors: no project, bad body, a path that is not served, no body stream", async () => {

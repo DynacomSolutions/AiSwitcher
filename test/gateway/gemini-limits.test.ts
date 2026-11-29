@@ -422,7 +422,8 @@ class Rig {
   refreshed: string[] = [];
 
   async call(model = "gemini-synthetic-1", body = '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}', method = "generateContent"): Promise<Response> {
-    const res = await this.gw.request(`http://gw.test/gem/v1beta/models/${model}:${method}`, { method: "POST", body, headers: { "x-goog-api-key": this.token, "content-type": "application/json" } });
+    const query = method === "streamGenerateContent" ? "?alt=sse" : "";
+    const res = await this.gw.request(`http://gw.test/gem/v1beta/models/${model}:${method}${query}`, { method: "POST", body, headers: { "x-goog-api-key": this.token, "content-type": "application/json" } });
     return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
   }
   who(): string[] {
