@@ -286,8 +286,8 @@ export function createCodexResetSource(opts: {
   });
 }
 
-/** The providers with a usage reader: `fetchPoolUsage` (claude, codex, kimi, zai) and the OpenCode Go read. Others (grok, ali) have no source. */
-export const USAGE_READER_PROVIDERS: ReadonlySet<GatewayProvider> = new Set(["claude", "codex", "kimi", "zai", "opencode"]);
+/** The providers with a usage reader: `fetchPoolUsage` (claude, codex, kimi, zai), the OpenCode Go read and the Gemini quota summary (gemini-quota.ts). Others (grok, ali) have no source. */
+export const USAGE_READER_PROVIDERS: ReadonlySet<GatewayProvider> = new Set(["claude", "codex", "kimi", "zai", "opencode", "gemini"]);
 
 /** `fresh`: read the source now, past any short-lived shared cache (claude's one-minute last-good file). */
 export type FetchUsage = (provider: GatewayProvider, identity: string, opts?: { fresh?: boolean }) => Promise<PoolUsage | undefined>;

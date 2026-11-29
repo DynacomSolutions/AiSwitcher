@@ -2,6 +2,7 @@ import { chooseBest } from "../identities/pool/ops.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
 import type { GatewayApp } from "./types.ts";
+import { GEMINI_SCOPES, geminiScopeApplies } from "./gemini-wire.ts";
 
 export const DEFAULT_RESERVE_PERCENT = 100;
 
@@ -20,6 +21,8 @@ function normalisedModel(name: string): string {
 /** True when a scoped window's model (a display name such as "Fable") names the request model id (e.g. "claude-fable-5-2"). */
 export function scopedModelMatches(windowModel: string, requestModel: string | undefined): boolean {
   if (requestModel === undefined) return false;
+  // Gemini windows are scoped by model family (Gemini, Third-party, Argon), not by a name inside the model id.
+  if (GEMINI_SCOPES.includes(windowModel)) return geminiScopeApplies(windowModel, requestModel);
   const needle = normalisedModel(windowModel);
   return needle !== "" && normalisedModel(requestModel).includes(needle);
 }

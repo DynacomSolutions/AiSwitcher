@@ -1,9 +1,9 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { categorizeByLabel, categorizeByMinutes } from "../cli/limits/bucket.ts";
-import type { ExtraUsageInfo, LimitCategory, LimitWindow, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
+import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolName, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
 import { providerForTool } from "../cli/usage/providers.ts";
 import { claudePlanLabel, resetGrantKind } from "./claude-usage-api.ts";
-import type { Identity, ToolConfig } from "./types.ts";
+import type { Identity } from "./types.ts";
 
 /**
  * The cluster gateway is the source of truth for the subscription limits of the identities it manages.
@@ -25,6 +25,8 @@ export interface GatewayLimitRow {
   manualReset?: ManualResetInfo;
   /** The gateway found the stored login dead (the provider refused its refresh token). */
   loginRevoked?: boolean;
+  /** Gemini: the holds that stand now (a member held for a rate limit or a quota, a model with no capacity). */
+  holds?: Array<{ kind: string; until: string; reason: string; model?: string }>;
   /** Claude: the profile plan the gateway reads hourly (type and rate-limit tier). */
   plan?: { type: string; tier?: string; checkedAt?: string; stale?: boolean };
   /** Other providers: the short plan display label from the limits fetch. */
@@ -41,7 +43,7 @@ export interface GatewayLimitsView {
 }
 
 /** The providers whose subscription windows the gateway usage source reads. */
-const LIMIT_TOOLS = new Set<string>(["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"]);
+const LIMIT_TOOLS = new Set<string>(["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"]);
 
 /**
  * The console label and category of a gateway window, identical to the host adapters' rows.
@@ -57,6 +59,15 @@ function windowDisplay(provider: string, label: string, model?: string): { label
     const name = model ?? scoped?.[1];
     if (scoped || model) return { label: `week (${name ?? "scoped"})`, category: "week", ...(name ? { model: name } : {}) };
     return { label, category: categorizeByLabel(label) };
+  }
+  if (provider === "gemini") {
+    // Each window limits one family of models: the scope (Gemini, Third-party, Argon) rides in `model`. A per-model quota keeps its own label.
+    const span = label === "five-hour" ? "session (5h" : label === "seven-day" ? "week (" : undefined;
+    if (span !== undefined) {
+      const text = label === "five-hour" ? `${span}${model ? `, ${model}` : ""})` : `${span}${model ?? "all"})`;
+      return { label: text, category: label === "five-hour" ? "session" : "week", ...(model ? { model } : {}) };
+    }
+    return { label: model ? `${label} (${model})` : label, category: categorizeByLabel(label), ...(model ? { model } : {}) };
   }
   const approx = /^~(\d+)([dh])$/.exec(label);
   if (approx) return { label, category: categorizeByMinutes(Number(approx[1]) * (approx[2] === "d" ? 1440 : 60)) };
@@ -163,12 +174,25 @@ function rowPlanLabel(r: Record<string, unknown>): string | undefined {
  * a reading with no figure shows as "unavailable" with an honest reason. The identity carries the name
  * only here; the merge fills the registry entry in when the host scan has none.
  */
+/** The holds block of a gateway row, keeping only well-formed entries. */
+function parseHolds(raw: unknown): LimitHold[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: LimitHold[] = [];
+  for (const v of raw) {
+    const h = v as Record<string, unknown> | null;
+    if (!h || (h.kind !== "rate" && h.kind !== "quota" && h.kind !== "model_capacity") || typeof h.until !== "string" || !Number.isFinite(Date.parse(h.until)) || typeof h.reason !== "string") continue;
+    out.push({ kind: h.kind, until: new Date(h.until).toISOString(), reason: h.reason, ...(typeof h.model === "string" && h.model ? { model: h.model } : {}) });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
   const r = raw as Record<string, unknown> | null;
   if (!r || typeof r.provider !== "string" || !LIMIT_TOOLS.has(r.provider) || typeof r.identity !== "string" || r.identity === "") return undefined;
-  const toolName = r.provider as ToolConfig["toolName"];
+  const toolName = r.provider as LimitsToolName;
   const identity: Identity = { name: r.identity, label: r.identity, configDir: "" };
-  const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}) };
+  const holds = parseHolds(r.holds);
+  const base = { toolName, provider: providerForTool(toolName), identity, gatewayManaged: true, ...(r.loginRevoked === true ? { loginRevoked: true as const } : {}), ...(holds ? { holds } : {}) };
   const windows: LimitWindow[] = [];
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;
@@ -209,7 +233,7 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
     // A cached reading says why it is not fresh (the gateway's newest failed read), so the card does not hide it.
     ...(r.stale === true && typeof r.error === "string" && r.error ? { error: r.error } : {}),
     ...(capturedAt ? { capturedAt } : {}),
-    ...(extraUsage ? { extraUsage, ...(r.provider === "codex" ? {} : { overage: overageFromExtraUsage(extraUsage) }) } : {}),
+    ...(extraUsage ? { extraUsage, ...(r.provider === "codex" || r.provider === "gemini" ? {} : { overage: overageFromExtraUsage(extraUsage) }) } : {}),
   };
 }
 

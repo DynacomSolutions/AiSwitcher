@@ -14,6 +14,7 @@ import {
   wrapCountTokens,
   wrapGenerate,
 } from "../gemini-wire.ts";
+import { geminiCreditTypes } from "../gemini-settings.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
 
 /**
@@ -50,12 +51,12 @@ export const geminiAdapter: ProviderAdapter = {
     if (!parsed || method.toUpperCase() !== "POST") return undefined;
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
-    const wrapped = parsed.method === "countTokens" ? wrapCountTokens(parsed.model, body) : wrapGenerate(parsed.model, cred.projectId, body);
+    const wrapped = parsed.method === "countTokens" ? wrapCountTokens(parsed.model, body) : wrapGenerate(parsed.model, cred.projectId, body, undefined, geminiCreditTypes());
     if (!wrapped) return { refuse: { status: 400, message: "the request body is not a Gemini request", slug: "body_invalid" } };
     const path = `/v1internal:${parsed.method}${upstreamQuery(search, parsed.method)}`;
     return { url: `${GEMINI_DAILY_BASE}${path}`, fallbackUrl: `${GEMINI_PROD_BASE}${path}`, body: wrapped };
   },
-  transformResponse: async (res) => {
+  transformResponse: async (res, ctx) => {
     if (res.status >= 400) {
       const bytes = new Uint8Array(await res.arrayBuffer());
       const mapped = mapGeminiError(res.status, bytes);
@@ -69,13 +70,13 @@ export const geminiAdapter: ProviderAdapter = {
     if (!res.body) return res;
     const headers = new Headers(res.headers);
     headers.delete("content-length");
-    if (SSE_TYPE.test(res.headers.get("content-type") ?? "")) return new Response(unwrapSseStream(res.body), { status: res.status, statusText: res.statusText, headers });
+    if (SSE_TYPE.test(res.headers.get("content-type") ?? "")) return new Response(unwrapSseStream(res.body, ctx?.onCredits), { status: res.status, statusText: res.statusText, headers });
     const declared = Number(res.headers.get("content-length"));
     if (Number.isFinite(declared) && declared > MAX_JSON_ANSWER_BYTES) {
       await res.body.cancel().catch(() => undefined);
       return new Response(mapGeminiError(502, new Uint8Array(0)).body, { status: 502, headers: { "content-type": "application/json" } });
     }
-    return new Response(unwrapJsonText(await res.text()), { status: res.status, statusText: res.statusText, headers });
+    return new Response(unwrapJsonText(await res.text(), ctx?.onCredits), { status: res.status, statusText: res.statusText, headers });
   },
   listRequest: (cred, url) => {
     if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;

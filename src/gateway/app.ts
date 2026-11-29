@@ -26,7 +26,8 @@ import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
 import { poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { GeminiState } from "./gemini-state.ts";
 import { collapseSlashes, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
@@ -60,6 +61,8 @@ export interface GatewayDeps {
   fetch: typeof fetch;
   now(): Date;
   metrics: GatewayMetrics;
+  /** Gemini holds and credit balances that the limits read-out shows. Absent: the app keeps its own (not visible outside it). */
+  geminiState?: GeminiState;
   /**
    * One JSON line per request (app, provider, identity, status, tap status). Never carries tokens, bodies or query strings. An
    * upstream error adds the provider's own error type, code and message, cut short and redacted (upstream-error.ts). Defaults to console.info.
@@ -637,10 +640,11 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
   const knownBad = new KnownBadFiles();
+  const geminiState = deps.geminiState ?? new GeminiState();
   const holdGate = new PoolHoldGate({ ...poolHoldFromEnv(), ...deps.poolHold });
   const hold: HoldCtl = { gate: holdGate, replay: (r) => handle(r) };
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold).catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
+    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold, geminiState).catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
   const browserDeps = { store: deps.store, now: deps.now, metrics: deps.metrics, ...(deps.browserPoolMembers ? { browserPoolMembers: deps.browserPoolMembers } : {}), ...(deps.browserIdentityExists ? { browserIdentityExists: deps.browserIdentityExists } : {}) };
   const chatDeps = deps.chat ? { chat: deps.chat } : {};
@@ -654,7 +658,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl, geminiState: GeminiState): Promise<Response> {
   const started = performance.now();
   const url = new URL(req.url);
   const slash = url.pathname.indexOf("/", 1);
@@ -1031,6 +1035,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       exhausted.set(exKey(name), burstHoldUntil(res.headers, nowMs));
       holds.set(exKey(name), { kind: "burst", long: false });
     }
+    if (app.provider === "gemini") noteGeminiHold(name, res);
+  };
+  /** The Gemini hold of a member as the limits read-out shows it: a quota hold lasts until the reset, any other 429 is a short rate hold. */
+  const noteGeminiHold = (name: string, res: Response): void => {
+    const until = exhausted.get(exKey(name));
+    if (until === undefined) return;
+    const quota = res.headers.get(GEMINI_LIMIT_HEADER) === "quota";
+    geminiState.setHold(name, { kind: quota ? "quota" : "rate", until, reason: quota ? "QUOTA_EXHAUSTED" : "RESOURCE_EXHAUSTED" });
   };
   /** Reads the member's usage from the source now (single-flight per member), so the next pick decides on real data. */
   const refreshFromSource = (name: string): Promise<void> =>
@@ -1053,6 +1065,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         exhausted.delete(key);
         provenQuota.delete(key);
         probes.delete(key);
+        if (app.provider === "gemini" && key === exKey(name)) {
+          // A "false 429": Google refused with a quota error while its own quota summary shows room. The long hold is wrong, but
+          // the refusal was real, so the member rests for a short time and then serves again.
+          const shortUntil = deps.now().getTime() + GEMINI_FALSE_429_HOLD_MS;
+          exhausted.set(key, shortUntil);
+          holds.set(key, { kind: "burst", long: false });
+          geminiState.setHold(name, { kind: "rate", until: shortUntil, reason: "false_429" });
+        }
       }
     });
   };
@@ -1080,6 +1100,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       holds.delete(k);
       probes.delete(k);
     }
+    if (app.provider === "gemini") geminiState.clearHold(name);
   };
   // While the pool still has headroom and only short holds (burst 429s, brief credential retries) stand in the way,
   // the gateway waits for the first hold to end instead of answering 429: a client CLI treats a 429 as a hard limit.
@@ -1301,6 +1322,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return AbortSignal.any([ctrl.signal, controller.signal]);
   };
 
+  if (app.provider === "gemini" && !side && isModelCall(req.method, rest)) {
+    // Google said this model has no capacity (503 MODEL_CAPACITY_EXHAUSTED). No member is to blame, so none is held: the model
+    // is left alone for a short time, and the client is told when to retry.
+    const now = deps.now().getTime();
+    const until = geminiState.modelBackoffUntil(model, now);
+    if (until !== undefined) {
+      const secs = Math.max(1, Math.ceil((until - now) / 1000));
+      deps.metrics.rejection(app.name, "no_headroom");
+      const res = reject(503, `Google reports no capacity for model ${model}; the gateway waits before it asks again, retry in about ${secs} s`, identityForRow, model, "model_capacity:backoff", "model_capacity");
+      res.headers.set("retry-after", String(secs));
+      return res;
+    }
+  }
   let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model);
   while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model);
   if (replaying && "reject" in picked && picked.reject === "no-headroom" && app.target.kind === "pool") {
@@ -1513,10 +1547,40 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return res;
   };
 
+  /**
+   * A Gemini 429. `QUOTA_EXHAUSTED` is the long refusal: the member is held until the reset that Google names. Any other 429
+   * (`RESOURCE_EXHAUSTED`, with a `RetryInfo` delay or without) is a short refusal: the member rests for that delay (at most a
+   * minute) and the pool serves the call from the next member. Both are quota answers for the failover: the next member gets the call.
+   */
+  const geminiQuota = async (res: Response, signal?: AbortSignal): Promise<{ quota: boolean; res: Response }> => {
+    const p = await peek(res, ERROR_PEEK_BYTES, signal);
+    if (ctrl.signal.aborted) {
+      void discard(p.res);
+      ctrl.signal.throwIfAborted();
+    }
+    if (!p.whole) return { quota: false, res: p.res };
+    const limit = classifyGeminiError(429, p.bytes, deps.now().getTime());
+    const headers = new Headers(p.res.headers);
+    if (limit.kind === "quota") {
+      headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
+      headers.set(GEMINI_LIMIT_HEADER, "quota");
+      if (limit.resetAtSec !== undefined) {
+        headers.set(SUBSCRIPTION_RESET_HEADER, String(limit.resetAtSec));
+        limitResets.push({ resetAtSec: limit.resetAtSec, claim: "long" });
+      }
+    } else {
+      const wait = limit.kind === "rate" ? limit.retryAfterSec : undefined;
+      headers.set("retry-after", String(Math.min(60, Math.max(1, Math.ceil(wait ?? GEMINI_RATE_HOLD_DEFAULT_S)))));
+      headers.set(GEMINI_LIMIT_HEADER, "rate");
+    }
+    return { quota: true, res: new Response(p.res.body, { status: p.res.status, statusText: p.res.statusText, headers }) };
+  };
+
   /** 429 is quota or rate limit. 402 is a payment-required signal some providers use for exhausted credit. A 403 counts only when its (bounded) JSON body names a quota error type or code. */
   const isQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response; relay?: true }> => {
     if (side) return { quota: false, res }; // a side route's 402/403/429 is its own, not a sign this login is out of quota
-    if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1") return { quota: true, res };
+    if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
+    if (app.provider === "gemini" && res.status === 429) return geminiQuota(res, signal);
     if (res.status === 402 || res.status === 429) {
       const receipt = quotaReceipts.get(res);
       // Claude proves an exhausted subscription with its headers, so no body is needed. Recovery needs a receipt for this response.
@@ -2073,12 +2137,31 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   releaseBody?.();
   // The provider's answer is rewritten for the client (Gemini: the envelope is removed, a suspension gets a plain message)
   // after every quota and failover decision, so the tap and the client see the same bytes.
-  if (adapter.transformResponse) up = await adapter.transformResponse(up);
+  /** Why a Gemini refusal was relayed (a request log reason); the provider's own words come from the error peek. */
+  let geminiReason: string | undefined;
+  if (app.provider === "gemini" && !side && up.status >= 400) {
+    const p = await peek(up, ERROR_PEEK_BYTES);
+    up = p.res;
+    const limit = p.whole ? classifyGeminiError(up.status, p.bytes, deps.now().getTime()) : { kind: "other" as const };
+    if (limit.kind === "capacity") {
+      // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member.
+      const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
+      if (model !== undefined) geminiState.setModelBackoff(model, deps.now().getTime() + secs * 1000, "MODEL_CAPACITY_EXHAUSTED");
+      const h = new Headers(up.headers);
+      if (!h.has("retry-after")) h.set("retry-after", String(secs));
+      up = new Response(up.body, { status: up.status, statusText: up.statusText, headers: h });
+      geminiReason = "model_capacity";
+    } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
+    else if (limit.kind === "quota") geminiReason = "provider_quota";
+    else if (limit.kind === "rate") geminiReason = "provider_rate_limit";
+  }
+  if (adapter.transformResponse) up = await adapter.transformResponse(up, { onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()) });
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
   if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended") await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
   const headers = new Headers(up.headers);
   headers.delete(SUBSCRIPTION_EXHAUSTED_HEADER);
   headers.delete(SUBSCRIPTION_RESET_HEADER);
+  headers.delete(GEMINI_LIMIT_HEADER);
   // A provider's answer passes through unchanged: this header only says whose answer it is. A limit answer the gateway made itself has its own header.
   if (!headers.has(GATEWAY_ERROR_HEADER)) headers.set(GATEWAY_UPSTREAM_HEADER, app.provider);
   if (mediaRemoved > 0) headers.set(MEDIA_REMOVED_HEADER, String(mediaRemoved));
@@ -2111,7 +2194,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const tapStatus = tap.status();
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, mediaRemoved > 0 ? "media_removed" : undefined, errorPeek?.summary(), meta);
+    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, mediaRemoved > 0 ? "media_removed" : geminiReason, errorPeek?.summary(), meta);
   };
 
   if (!up.body) {
@@ -2182,6 +2265,15 @@ async function credentialSignature(deps: GatewayDeps, provider: GatewayProvider,
 }
 
 const BURST_HOLD_DEFAULT_MS = 15_000;
+/** Internal marker on a Gemini 429 that the gateway classified (`quota` or `rate`); stripped before the client sees it. */
+const GEMINI_LIMIT_HEADER = "x-ais-gemini-limit";
+/** A Gemini 429 without a `RetryInfo` delay holds the member this long (seconds). */
+const GEMINI_RATE_HOLD_DEFAULT_S = 30;
+/** A member that Google refused for quota while its quota summary shows room rests this long (a false 429). */
+const GEMINI_FALSE_429_HOLD_MS = 60_000;
+/** A model with no capacity (503) is left alone this long when Google names no delay, and never longer than the cap. */
+const GEMINI_CAPACITY_BACKOFF_DEFAULT_S = 30;
+const GEMINI_CAPACITY_BACKOFF_MAX_S = 120;
 /** How often (per member, per replica) one request may probe a member held for quota while the pool has no headroom. */
 const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
 const FULL_POOL_PROBE_PREFIX = "full-pool:";

@@ -208,13 +208,23 @@ function poolPointer(result: ToolLimitResult): string {
   return `→ members: ${members.join(", ")}`;
 }
 
+/** One plain line per hold the gateway set (Gemini): what is held, why, and when it serves again. */
+function holdRows(result: ToolLimitResult, indent: string, now: Date): Row[] {
+  return (result.holds ?? []).map((h) => {
+    const until = Date.parse(h.until);
+    const when = Number.isFinite(until) ? resetText(until, undefined, now) : undefined;
+    const what = h.kind === "model_capacity" ? `model ${h.model ?? "(unknown)"} has no capacity at Google` : h.kind === "quota" ? "held: Google refused for quota" : "held: Google rate limit";
+    return { indent, label: "", plain: `${what} (${h.reason})${when ? `, serves again ${when}` : ""}` };
+  });
+}
+
 function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx): { branch: string; rows: Row[] } {
   const connector = isLast ? BRANCH_LAST : BRANCH;
   const continuation = isLast ? DETAIL_INDENT_LAST : DETAIL_INDENT;
   const branch = `${connector}${identityHeading(result)}`;
 
   const note = autoResetNote(result);
-  const statusRows: Row[] = note ? [{ indent: continuation, label: "", plain: note }] : [];
+  const statusRows: Row[] = [...(note ? [{ indent: continuation, label: "", plain: note }] : []), ...holdRows(result, continuation, ctx.now)];
   if (isMirroredPool(result, ctx.all)) {
     return { branch, rows: [{ indent: continuation, label: "", plain: poolPointer(result) }, ...statusRows] };
   }
@@ -244,6 +254,8 @@ function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx):
     const text = [noun, reset.label].filter(Boolean).join(": ") + (reset.expiresAt ? ` (expires ${reset.expiresAt})` : "");
     rows.push({ indent: continuation, label: "", plain: text });
   }
+  // Gemini: the purchased credits Google draws after the plan windows (the reset analogue), as the answers last reported them.
+  if (result.toolName === "gemini" && result.extraUsage) rows.push({ indent: continuation, label: "", plain: result.extraUsage.label });
   return { branch, rows: [...rows, ...statusRows] };
 }
 
@@ -272,7 +284,7 @@ function renderRow(row: Row, prefixWidth: number, ctx: Ctx): string {
 function compactLine(result: ToolLimitResult, nameWidth: number, labelWidth: number, ctx: Ctx): string {
   const name = result.identity.name.padEnd(nameWidth);
   const note = autoResetNote(result);
-  const autoReset = note ? `  ${gray(note)}` : "";
+  const autoReset = `${note ? `  ${gray(note)}` : ""}${result.holds?.length ? `  ${gray("held")}` : ""}`;
   if (isMirroredPool(result, ctx.all)) return `  ${bold(name)}  ${gray(poolPointer(result))}${autoReset}`;
   if (result.status === "pending") return `  ${bold(name)}  ${gray(`${ctx.spinnerFrame} loading…`)}`;
   if (result.status === "unavailable" || result.windows.length === 0) {
