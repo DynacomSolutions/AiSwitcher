@@ -36,7 +36,7 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "githubusercontent.com", reason: "release asset download redirects accepted by the host app fetcher (apps/host/crates/core/src/fetch.rs)" },
   { domain: "npmjs.org", reason: "npm registry version check (src/cli/upgrade.ts)" },
   { domain: "googleapis.com", reason: "Grok CLI's public build-artifact bucket (src/cli/upgrade.ts); Google OAuth token, userinfo and Code Assist hosts for the Google One AI (Antigravity) sign-in (src/identities/gemini-oauth.ts); Cloud Code API hosts (daily-cloudcode-pa, cloudcode-pa) of the Gemini gateway route (src/gateway/gemini-wire.ts, test/gateway/gemini.test.ts)" },
-  { domain: "google.com", reason: "Google OAuth authorisation host accounts.google.com for the Google One AI (Antigravity) sign-in (src/identities/gemini-oauth.ts)" },
+  { domain: "google.com", reason: "Google OAuth authorisation host accounts.google.com for the Google One AI (Antigravity) sign-in (src/identities/gemini-oauth.ts); the host check of the account verification link in a VALIDATION_REQUIRED answer (src/gateway/gemini-wire.ts, test/gateway/gemini-limits.test.ts)" },
   { domain: "kimi.com", reason: "Kimi provider API and OAuth (src/cli/limits/kimi-limits.ts, src/identities/oauth-refresh.ts)" },
   { domain: "chatgpt.com", reason: "Codex/OpenAI auth and rate-limit endpoint (src/cli/limits/codex-limits.ts, http.ts)" },
   { domain: "openai.com", reason: "OpenAI OAuth token endpoint (src/identities/oauth-refresh.ts)" },

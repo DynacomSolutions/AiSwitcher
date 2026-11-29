@@ -351,6 +351,73 @@ export interface GoogleErrorDetail {
   status?: string;
   reason?: string;
   message?: string;
+  /** True when Google asks the account owner to verify the account (`ErrorInfo.reason` `VALIDATION_REQUIRED`). */
+  validationRequired?: true;
+  /** The verification link of that answer. Only a Google host passes. It can carry account ids: show it in a note, never log it. */
+  validationUrl?: string;
+}
+
+const MAX_VALIDATION_URL_CHARS = 2048;
+
+/**
+ * The link as an absolute URL when it is a plain `https` link on a Google host (`google.com` or a subdomain such as
+ * `accounts.google.com`), else undefined. No credentials in the link, no port, no control characters or spaces. Any other host is
+ * never shown, because the text comes from an upstream answer.
+ */
+export function googleVerificationUrl(candidate: unknown): string | undefined {
+  if (typeof candidate !== "string") return undefined;
+  const text = candidate.replace(/\\\//g, "/").trim();
+  if (text.length === 0 || text.length > MAX_VALIDATION_URL_CHARS || /[\s\u0000-\u001f\u007f"'<>\\]/.test(text)) return undefined;
+  try {
+    const url = new URL(text);
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") return undefined;
+    if (host !== "google.com" && !host.endsWith(".google.com")) return undefined;
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The host of a verification link (never the path or query, which can carry account ids). */
+export function validationUrlHost(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Metadata keys under which the open-source Antigravity clients found the link (`validation_url`; the others are spelling variants). */
+const VALIDATION_URL_KEY = /^(?:validation|verify|verification)[_-]?url$/i;
+
+/**
+ * The verification link of a `VALIDATION_REQUIRED` answer. In order: a metadata key of an `error.details[]` entry
+ * (`validation_url`, as cortexkit antigravity-auth and OmniRoute read it), the `links[].url` of a Help detail, then the first Google
+ * link inside the message text. Undefined when none passes `googleVerificationUrl`.
+ */
+function findValidationUrl(err: Json): string | undefined {
+  const details = (Array.isArray(err.details) ? err.details : []).filter(isObj);
+  for (const d of details) {
+    const meta = isObj(d.metadata) ? d.metadata : undefined;
+    for (const [key, value] of Object.entries(meta ?? {})) {
+      const url = VALIDATION_URL_KEY.test(key) ? googleVerificationUrl(value) : undefined;
+      if (url) return url;
+    }
+  }
+  for (const d of details) {
+    for (const link of Array.isArray(d.links) ? d.links : []) {
+      const url = isObj(link) ? googleVerificationUrl(link.url) : undefined;
+      if (url) return url;
+    }
+  }
+  const text = typeof err.message === "string" ? err.message : "";
+  for (const match of text.matchAll(/https:\/\/[^\s"'<>)\]]{1,2048}/gi)) {
+    const url = googleVerificationUrl(match[0].replace(/[.,;:!?]+$/, ""));
+    if (url) return url;
+  }
+  return undefined;
 }
 
 /**
@@ -360,7 +427,8 @@ export interface GoogleErrorDetail {
  * `project `) and every run of 6 or more digits.
  */
 export function cleanGoogleMessage(text: string, projectId?: string): string {
-  let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ");
+  // A link in a message can carry an account id or a project id: it never stays (a verification link has its own field).
+  let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
   return out
@@ -393,7 +461,9 @@ export function googleErrorDetail(text: string, projectId?: string): GoogleError
     const reason = info ? word(info.reason) : undefined;
     const message = typeof err.message === "string" ? cleanGoogleMessage(err.message, projectId) : "";
     if (!status && !reason && !message) return undefined;
-    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}) };
+    const validationRequired = (Array.isArray(err.details) ? err.details : []).some((d) => isObj(d) && d.reason === "VALIDATION_REQUIRED") || /verify your account/i.test(typeof err.message === "string" ? err.message : "");
+    const validationUrl = validationRequired ? findValidationUrl(err) : undefined;
+    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}), ...(validationRequired ? { validationRequired: true as const } : {}), ...(validationUrl ? { validationUrl } : {}) };
   } catch {
     return undefined;
   }
@@ -402,6 +472,20 @@ export function googleErrorDetail(text: string, projectId?: string): GoogleError
 /** True when a refused call says the token lacks a scope: only a new sign-in helps. */
 export function missingScope(d: GoogleErrorDetail | undefined): boolean {
   return d !== undefined && (d.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || /insufficient (?:authentication )?scopes?/i.test(d.message ?? ""));
+}
+
+/** True when a Google error body is `VALIDATION_REQUIRED`: the account owner has to verify the account. Not a quota or a ban answer. */
+export function geminiValidationRequired(bytes: Uint8Array): boolean {
+  return errorInfos(bytes).some((d) => d.reason === "VALIDATION_REQUIRED");
+}
+
+/**
+ * The owner's next step for a `VALIDATION_REQUIRED` answer. With a Google link it names the link; without one it names the apps that
+ * can do the check. The link can carry account ids, so only a note for the owner may hold it, never a log line.
+ */
+export function validationRequiredText(url: string | undefined): string {
+  const step = url ? `open ${url} while signed in as this account` : "open the Antigravity or Gemini app as this account once to verify it";
+  return `Google wants the account verified: ${step}, then the 5h and weekly buckets show`;
 }
 
 /** True for the long quota refusal (ErrorInfo reason `QUOTA_EXHAUSTED`). A short `RetryInfo` rate limit is not one. */

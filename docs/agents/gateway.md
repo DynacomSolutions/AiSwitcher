@@ -511,6 +511,17 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts after
     a good read, and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
     (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
+    `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
+    `fetchAvailableModels` still worked) means Google wants the account owner to verify the account. The note then adds "Google wants the account
+    verified: open <url> while signed in as this account, then the 5h and weekly buckets show". The link comes from, in order, a metadata key
+    of an `error.details[]` entry (`validation_url`; also `verify_url` and `verification_url`), a `links[].url` of a Help detail, or the first
+    link in the message (cortexkit antigravity-auth and OmniRoute read the same places). Only `https` links on `google.com` or a subdomain pass
+    (`googleVerificationUrl`: no credentials, no port, at most 2048 characters); any other link is never shown. With no link the note says to open the
+    Antigravity or Gemini app as this account once. The link can carry account ids, so it appears in the note only: the
+    `gemini-quota-summary-refused` line has `validationRequired` and `validationUrlHost` (host only). `cleanGoogleMessage` replaces every link in a
+    message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
+    `upstream_validation_required`; the member is not held, blocked or retried (reporting only). The console Auth page shows the stored grant state
+    only, so the Limits page note is where the owner sees this.
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` (gemini-5h, gemini-weekly), `Third-party`
     (3p-*, Claude and GPT-OSS) and `Argon`. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason.
