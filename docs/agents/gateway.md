@@ -443,9 +443,11 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   starts with `"project":"..."`, the value becomes the project of the serving member. A model method (`streamGenerateContent`,
   `generateContent`, `countTokens`) always carries the serving member's project as its first member: agy sends a generate envelope
   with no `project` at all when `loadCodeAssist` gave it none (proved, R7b), so the member is inserted right after the opening brace.
-  Any other method without a `project` (`loadCodeAssist` is `{"metadata":{...}}`, `onboardUser`, `writeTrajectoryAcls`) and a member
-  with no project pass unchanged. The client's path and its own query string pass as
-  they came. The gateway adds no field: no `requestId`, no `userAgent`, no `requestType`, no `enabledCreditTypes` (the credit owner
+  Any other method without a `project` (`loadCodeAssist` is `{"metadata":{...}}`, `onboardUser`, `writeTrajectoryAcls`) passes
+  unchanged. A member with no project gets 502 `no_project` for every Code Assist call. Its token never goes out with a body that
+  can hold another member's project. Three bodies get 502 `unsupported_request_body` and no upstream call. The first starts with a
+  byte order mark. The second has a head that is not UTF-8. The third has a top-level `project` that is not the leading member.
+  The client's path and its own query string pass as they came. The gateway adds no field: no `requestId`, no `userAgent`, no `requestType`, no `enabledCreditTypes` (the credit owner
   setting now decides the pool pick only, see "Credits"). The model of a generation call is the top-level `model` of the envelope
   (`models/<id>` or `<id>`, both read as the bare id; `envelopeModel`), so an app's model allowlist, the ledger and the hold family
   see it. Headers: the client's own headers pass (User-Agent, content type, `x-goog-*`, ...). The gateway removes the hop-by-hop
@@ -457,7 +459,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
   rewritten. A line over 8 MiB is passed and not read. A suspension (403 or 412 `TOS_VIOLATION`) gets the marker header
-  `x-ais-gateway-error: upstream_suspended` and its body as it came.
+  `x-ais-gateway-error: upstream_suspended` and its body as it came. The answer headers pass unchanged too: on a capacity 503 the
+  gateway writes no `retry-after` into Google's answer (see "Holds").
 - **Usage.** The tap reads `response.usageMetadata` of a Code Assist answer (JSON or SSE `data:` line; cumulative, the last event
   wins): `promptTokenCount` includes the cached tokens, so input = prompt minus `cachedContentTokenCount`; output =
   `candidatesTokenCount` + `thoughtsTokenCount`. `modelVersion` names the model, `finishReason` is the stop reason, `functionCall`
@@ -485,14 +488,21 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   of the client's `User-Agent`: `client-1.5.20`, `antigravity-1.0` or `other`), `host` (`daily`) and, for a non-2xx answer,
   `google`: `status`, `reason`, `domain`, `ErrorInfo.metadata` (keys that name a project, consumer, account or key are dropped;
   timings such as `quotaResetDelay` stay), `retryDelaySecs` and the `QuotaFailure` violations (a project or account subject shows as
-  `project:<redacted>`). A 429 that a pool answers with the next member writes a `gemini_refusal` line and a ledger row with the
-  status only for the refused call (`upstream_error`, no tokens, no metric); the request writes its own row when it ends. The project
-  id and the token never reach a log. A request the gateway refuses before the call (a path that is not served 404, a body over the
-  replay cap 413) is logged as `rejected`, never as `upstream_error`, and it starts no failover.
-- **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota), mapped to
-  `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota` (`remainingFraction`, `resetTime`) inside the gateway only; `withoutAisQuota` removes it before any client answer. The console reads it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota) and `/api/limits` for gemini adds one window for each model with a share below 1 or a reset (label is the model's display name, `model` is the id; the account status ignores them). The pool list is the union by id
-  (`mergeModelLists`). The model list check (`models-check.ts`) has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the
-  same way; its fetch allows this one POST and memoises it by URL, login and body.
+  `project:<redacted>`). The `upstream` summary of the line has no `message`: Google's text can name the member's project, and
+  `google` holds the reason and the cleaned detail. A 429 that a pool answers with the next member writes a `gemini_refusal` line.
+  It also writes a ledger row with the status only for the refused call (`upstream_error`, no tokens, no metric). The request writes
+  its own row when it ends. The project id and the token never reach a log. A request the gateway refuses before the call is logged as
+  `rejected`, never as `upstream_error`, and it starts no failover. Four refusals exist. A path that is not served answers 404. A
+  body over the replay cap answers 413. A body that cannot take the member's project answers 502 `unsupported_request_body`. A login
+  with no project answers 502 `no_project`.
+- **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota). It maps to
+  `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota`
+  (`remainingFraction`, `resetTime`) inside the gateway only. `withoutAisQuota` removes it before any client answer. The console reads
+  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini adds one
+  window for each model with a share below 1 or a reset. The label of the window is the model's display name and `model` is the id.
+  The account status ignores them. The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
+  has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the same way. Its fetch allows this one POST and memoises it
+  by URL, login and body.
 - **Grant.** There is one grant store and one refresh path, both owned by the console sign-in (`provider-first.md`, "Google One AI
   (Antigravity) login"). The grant is `<members root>/gemini/<identity>/antigravity.json`
   `{accessToken, refreshToken, expiresAt (epoch ms), projectId, ...}`. The gateway has no grant type, store or helper of its own.
@@ -672,6 +682,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     (used under 100%), the long hold is replaced by a 60 s hold (reason `false_429`). `503 MODEL_CAPACITY_EXHAUSTED` is NOT a member hold:
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
     with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
+    Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
     A quota hold belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
     family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
     check reads only the windows of that family; a full window of another family does not hide room.
