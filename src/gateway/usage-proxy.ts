@@ -14,7 +14,7 @@ import { GATEWAY_TOKEN_PREFIX } from "../identities/claude-gateway-entry.ts";
  * Some clients ask for their limits at a fixed host, never at their configurable base URL, so with a gateway login they
  * get a refusal and show no limits. This proxy:
  * - tunnels every CONNECT untouched (plain TCP pipe, no TLS termination), except
- * - CONNECT to one of three hosts on port 443 (INTERCEPTED_HOSTS), whose TLS it terminates with the certificate the
+ * - CONNECT to one of the hosts on port 443 (INTERCEPTED_HOSTS), whose TLS it terminates with the certificate the
  *   cluster issues (cert-manager, mounted as `tls.crt`/`tls.key`/`ca.crt`; the proxy makes no certificates). A host is
  *   only intercepted when the loaded certificate covers its name. Otherwise it stays a plain tunnel, so a certificate
  *   that lags behind a rollout never breaks plain traffic.
@@ -25,10 +25,20 @@ import { GATEWAY_TOKEN_PREFIX } from "../identities/claude-gateway-entry.ts";
  *     the gateway answers itself; any other request gets a JSON 404 and is never forwarded.
  *   - opencode.ai (opencode): only `GET /zen/go/v1/usage`, served as `/v1/usage` for an opencode app.
  *   - cli-chat-proxy.grok.com (grok): only `GET /v1/billing` (query kept), served for a grok app.
- *   On opencode.ai and cli-chat-proxy.grok.com a gateway token on any other method or path is answered 403 and never
- *   sent on. A gateway token that is not valid for the host's provider is answered 401 and never sent on.
- *   A request with any other bearer, or none, is forwarded to the real host unchanged (headers, body, compressed answer).
+ *   On every intercepted host a gateway token on a method or path that is not served is answered 403 and never sent on,
+ *   and a gateway token that is not valid for the host's provider is answered 401 and never sent on.
+ *   A request with any other bearer, or none, is forwarded to the real host unchanged: the same method, path and query,
+ *   the client's headers after the hop-by-hop cleaning, the body bytes untouched, no token swap and no header added; the
+ *   compressed answer passes as it is.
  *   A request for a host that is not intercepted is answered 421.
+ * - CONNECT to a host in BLOCKED_CONNECT_HOSTS is answered `502 Bad Gateway` at once and opens no tunnel (no TLS, no
+ *   certificate), but only for the Antigravity CLI: the AIS sync gives agy the proxy URL `http://agy@<host:port>`, so
+ *   its CONNECT carries `Proxy-Authorization: Basic` with the user `agy` (`AGY_PROXY_USER`). agy calls
+ *   `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its bearer with it, which is the gateway app
+ *   token in a pod; agy tolerates the 502 and continues. Every other client of the proxy (no such header, or another
+ *   user) gets the plain tunnel to those hosts, exactly as before: the T3 server pods use this proxy for Anthropic too.
+ *   The Gemini route needs no intercepted host: the CLI runs with `--cloud_code_endpoint=<gateway app URL>`, so every
+ *   Code Assist call arrives at the gateway as a plain request.
  * No pool member login is read or sent by this file; the gateway route adds it.
  */
 export interface InterceptedHost {
@@ -50,16 +60,35 @@ export const INTERCEPTED_HOSTS: Readonly<Record<string, InterceptedHost>> = {
     servePath: (method, path, provider) => (provider === "claude" || (method === "GET" && LIMITS_ONLY.has(path)) ? path : undefined),
   },
   "opencode.ai": { providers: ["opencode"], servePath: (method, path) => (method === "GET" && path === "/zen/go/v1/usage" ? "/v1/usage" : undefined) },
-  // Gemini (Antigravity CLI in its own Google sign-in mode): a pass-through of every Code Assist call to the gemini app. The production
-  // host is marked with a `/_prod` prefix, so the app route knows which Google host the client asked for.
-  "daily-cloudcode-pa.googleapis.com": { providers: ["gemini"], servePath: (method, path) => (method === "POST" && /^\/v1internal:[A-Za-z0-9]+$/.test(path) ? path : undefined) },
-  "cloudcode-pa.googleapis.com": { providers: ["gemini"], servePath: (method, path) => (method === "POST" && /^\/v1internal:[A-Za-z0-9]+$/.test(path) ? `/_prod${path}` : undefined) },
-  // The CLI reads the signed-in account here; the gateway answers a placeholder (route `gemini-userinfo`).
-  "www.googleapis.com": { providers: ["gemini"], servePath: (method, path) => (method === "GET" && path === "/oauth2/v2/userinfo" ? path : undefined) },
-  // The CLI's telemetry carries its Bearer: with a gateway token it is refused here and never sent on to Google.
-  "play.googleapis.com": { providers: ["gemini"], servePath: () => undefined },
   "cli-chat-proxy.grok.com": { providers: ["grok"], servePath: (method, path) => (method === "GET" && path === "/v1/billing" ? "/v1/billing" : undefined) },
 };
+
+/**
+ * Hosts the Antigravity CLI may not reach through this proxy: for a CONNECT that carries its proxy user, the answer is
+ * `502 Bad Gateway` and no tunnel. agy calls `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its
+ * bearer with it, which is the gateway app token in a pod; the call would hand that token to Google, and these general
+ * Google hosts are not gateway routes. agy tolerates the 502 and continues. play.googleapis.com (telemetry with the same
+ * bearer) and oauth2.googleapis.com are blocked for the same reason. Other clients are not touched.
+ */
+export const BLOCKED_CONNECT_HOSTS: ReadonlySet<string> = new Set(["www.googleapis.com", "play.googleapis.com", "oauth2.googleapis.com"]);
+/** The proxy user of the Antigravity CLI: the AIS sync writes its proxy URL as `http://agy@<host:port>`. */
+export const AGY_PROXY_USER = "agy";
+
+/**
+ * The user of a `Proxy-Authorization: Basic` header of a CONNECT head, or undefined when there is none. Only the user is
+ * read: a password is ignored, and the value is never logged.
+ */
+export function proxyUserOf(head: string): string | undefined {
+  for (const line of head.split("\r\n").slice(1)) {
+    const m = /^proxy-authorization\s*:\s*basic\s+([A-Za-z0-9+/=]*)\s*$/i.exec(line);
+    if (!m) continue;
+    const decoded = Buffer.from(m[1] ?? "", "base64").toString("utf8");
+    const at = decoded.indexOf(":");
+    const user = at === -1 ? decoded : decoded.slice(0, at);
+    return user || undefined;
+  }
+  return undefined;
+}
 /** Why a plain HTTP request was refused: almost always a client with HTTPS_PROXY set and no NO_PROXY for its own (loopback) base URL. */
 export const NOT_CONNECT_BODY =
   "ais gateway CONNECT proxy: only CONNECT tunnels are accepted here, and this was a plain HTTP request. " +
@@ -289,6 +318,8 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       const host = m[1]!.replace(/^\[|\]$/g, "").toLowerCase();
       const port = Number(m[2]);
       if (port < 1 || port > 65535) return fail("400 Bad Request");
+      // A blocked host gets no tunnel for the Antigravity CLI, before any counting or probing; every other client passes.
+      if (BLOCKED_CONNECT_HOSTS.has(host) && proxyUserOf(head.subarray(0, end).toString("latin1")) === AGY_PROXY_USER) return fail("502 Bad Gateway");
       const probe = opts.isProbeTarget?.(host, port) === true;
       if (!probe) {
         lastArrivalAt = Date.now();

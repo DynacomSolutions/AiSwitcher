@@ -1,3 +1,5 @@
+import { scanModel } from "./app.ts";
+
 /**
  * Wire facts of the Gemini (Google One AI Ultra, Antigravity) route. The route is the owner's choice and is against Google's terms
  * (docs/agents/gateway.md, "gemini").
@@ -6,31 +8,38 @@
  * sign-in mode) builds every request (envelope, project, model, request id, User-Agent) and the gateway forwards it unchanged. It
  * replaces only `Authorization` with the member's token, and the one body field `project` with the member's own project (see
  * `withMemberProject`). This module holds that path logic and the read-only answer readers. It holds no secret and does no I/O.
+ *
+ * The wire facts come from a capture of the real client (`agy` 1.5.20 in its own Google sign-in mode, run with
+ * `--cloud_code_endpoint=<gateway app URL>`): it calls `POST /v1internal:<method>` on the daily Code Assist host, then
+ * `POST /v1internal:streamGenerateContent?alt=sse`. The envelope keys, in order, are `project`, `requestId`, `request`, `model`,
+ * `userAgent` and `requestType`; `request` holds the public request (`contents`, `systemInstruction`, `tools`, `generationConfig`,
+ * `sessionId`). Each answer is `{ response, traceId, remainingCredits? }`.
  */
 
-/** Upstream hosts, in the order tried. Quota reads stay on the first. */
+/** The daily Code Assist host: every client call of the pass-through and the gateway's own list read go here. */
 export const GEMINI_DAILY_BASE = "https://daily-cloudcode-pa.googleapis.com";
+/** The production Code Assist host: only the gateway's own quota summary read uses it (the one host that sends `resetTime`). */
 export const GEMINI_PROD_BASE = "https://cloudcode-pa.googleapis.com";
 
 /** Hostname of the upstream, for the models-check memo and tests. */
 export const GEMINI_LIST_METHOD = "fetchAvailableModels";
 
-/** The Code Assist methods that run a model (ledger, caps, pool failover). Every other method is a side call. */
+/** The Code Assist methods that run a model (allowlist, caps, token row). Every other method writes a status-only row. */
 const MODEL_METHODS: ReadonlySet<string> = new Set(["streamGenerateContent", "generateContent", "countTokens"]);
 
-/** `/v1internal:<method>` as a client sends it to an app; `/_prod/` in front names the production host (the proxy sets it). */
-const V1INTERNAL = /^(\/_prod)?\/v1internal:([A-Za-z][A-Za-z0-9]{0,63})\/?$/;
+/** `/v1internal:<method>` as the client sends it to an app. The method is a plain word (letters and digits). */
+const V1INTERNAL = /^\/v1internal:([A-Za-z][A-Za-z0-9]{0,63})\/?$/;
 
-/** The Code Assist call a path names: its method, whether it runs a model, and which host the client asked for. */
-export function parseCodeAssistPath(rest: string): { method: string; model: boolean; host: "prod" | "daily"; path: string } | undefined {
+/** The Code Assist call a path names: its method and whether it runs a model. */
+export function parseCodeAssistPath(rest: string): { method: string; model: boolean } | undefined {
   const m = V1INTERNAL.exec(rest);
   if (!m) return undefined;
-  return { method: m[2] as string, model: MODEL_METHODS.has(m[2] as string), host: m[1] ? "prod" : "daily", path: `/v1internal:${m[2]}` };
+  return { method: m[1] as string, model: MODEL_METHODS.has(m[1] as string) };
 }
 
-/** The upstream URL of a Code Assist call: the host the client asked for, the path and the client's own query. */
-export function codeAssistUrl(call: { host: "prod" | "daily"; path: string }, search: string): string {
-  return `${call.host === "prod" ? GEMINI_PROD_BASE : GEMINI_DAILY_BASE}${call.path}${search}`;
+/** The upstream URL of a Code Assist call: the daily host, the method and the client's own query. */
+export function codeAssistUrl(call: { method: string }, search: string): string {
+  return `${GEMINI_DAILY_BASE}/v1internal:${call.method}${search}`;
 }
 
 /** The model-list paths a client may call: the collection and one model, in any of the public version prefixes. */
@@ -71,6 +80,24 @@ export function withMemberProject(body: Uint8Array, project: string | undefined)
   out.set(replacement, 0);
   out.set(body.subarray(headBytes), replacement.length);
   return out;
+}
+
+/**
+ * The model of a Code Assist envelope: its top-level `model`, as a bare id (`models/<id>` and `<id>` both give `<id>`). The app model
+ * allowlist, the ledger and the hold family read it. Undefined for a body that names no model (loadCodeAssist, fetchAvailableModels).
+ */
+export function envelopeModel(body: Uint8Array): string | undefined {
+  const scanned = scanModel(body);
+  if (!scanned.ok) {
+    // Not a plain object for the scanner (an escaped key, a byte order mark): one parse decides.
+    try {
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+      return isObj(parsed) && typeof parsed.model === "string" ? parsed.model.replace(/^models\//, "") : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return scanned.model?.replace(/^models\//, "");
 }
 
 type Json = Record<string, unknown>;
@@ -137,8 +164,6 @@ export function isGeminiSuspension(status: number, bytes: Uint8Array): boolean {
   return /FAILED_PRECONDITION/.test(text) && /suspended Antigravity access/i.test(text);
 }
 
-export const GEMINI_SUSPENDED_MESSAGE =
-  "AIS gateway: Google has suspended this Antigravity login (terms of service). The gateway does not retry it. Check the Google account, then log in again";
 
 export function googleError(status: number, message: string, reason?: string): { error: Json } {
   const grpc = status === 400 ? "INVALID_ARGUMENT" : status === 401 ? "UNAUTHENTICATED" : status === 403 ? "PERMISSION_DENIED" : status === 404 ? "NOT_FOUND" : status === 412 ? "FAILED_PRECONDITION" : status === 429 ? "RESOURCE_EXHAUSTED" : status === 503 ? "UNAVAILABLE" : "UNKNOWN";
@@ -483,7 +508,7 @@ export interface GeminiCreditBalance {
   amount: number;
 }
 
-/** `remainingCredits: [{ creditType, creditAmount }]` of one answer or stream event (before the envelope is removed). Undefined when absent or malformed. */
+/** `remainingCredits: [{ creditType, creditAmount }]` of one answer or stream event. Undefined when absent or malformed. */
 export function parseRemainingCredits(v: unknown): GeminiCreditBalance[] | undefined {
   if (!Array.isArray(v)) return undefined;
   const out: GeminiCreditBalance[] = [];
@@ -857,17 +882,6 @@ export function geminiRefusalLog(bytes: Uint8Array, projectId?: string): GeminiR
   return out.status || out.reason || out.retryDelaySecs !== undefined || out.violations ? out : undefined;
 }
 
-/**
- * The wait before the ONE retry of a capacity refusal: a 429 or 503 whose `ErrorInfo.reason` is `MODEL_CAPACITY_EXHAUSTED` (the model
- * has no room; it is not the member's quota) and whose `RetryInfo.retryDelay` is under 10 seconds. Undefined for any other answer,
- * also for a capacity answer with no delay or a long one.
- */
-export function geminiCapacityRetrySecs(status: number, bytes: Uint8Array): number | undefined {
-  if (status !== 429 && status !== 503) return undefined;
-  if (!errorInfos(bytes).some((d) => d.reason === "MODEL_CAPACITY_EXHAUSTED")) return undefined;
-  const secs = geminiRetryDelaySecs(bytes);
-  return secs !== undefined && secs < 10 ? secs : undefined;
-}
 
 /** One model's quota as the console shows it (`fetchAvailableModels` `quotaInfo`). */
 export interface GeminiModelQuotaRow {

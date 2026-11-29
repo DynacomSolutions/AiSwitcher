@@ -1941,7 +1941,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       });
   }, hooks.geminiKeepAliveMs ?? GEMINI_KEEP_ALIVE_TICK_MS);
   geminiKeepAliveTimer.unref?.();
-  // Google One AI User-Agent: one string for each kind of call (gemini-ua.ts). No start-up probe is needed; one line says which strings go out.
+  // Google One AI User-Agent of the gateway's own reads (gemini-ua.ts): the model list and the quota summary. One line says which strings go out.
   console.warn(JSON.stringify({ event: "gemini-ua-policy", list: geminiUserAgent("list"), summary: geminiUserAgent("summary") }));
   // Side-panel chat: broker, frames, catalogue. Built after the server, because a test's MCP URL needs the bound port.
   let chat: { broker: ChatBroker; frames: ChatFrames; store: ChatStore } | undefined;

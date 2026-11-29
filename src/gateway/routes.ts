@@ -7,7 +7,7 @@ import { CODEX_UPSTREAM_BASE } from "./providers/codex.ts";
 import { KIMI_ANTHROPIC_BASE } from "./providers/kimi.ts";
 import { allowedMembers, memberUsages, utilisationOf } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
-import { GEMINI_DAILY_BASE as GEMINI_DAILY_BASE_URL, GEMINI_LIST_METHOD, codeAssistUrl, parseCodeAssistPath, parseGeminiListPath } from "./gemini-wire.ts";
+import { GEMINI_DAILY_BASE as GEMINI_DAILY_BASE_URL, GEMINI_LIST_METHOD, parseCodeAssistPath, parseGeminiListPath } from "./gemini-wire.ts";
 import { codexGatewayAccountId } from "../identities/codex-gateway-home.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 
@@ -61,7 +61,7 @@ export type Route =
  */
 export type AccountOp = "forward" | "claude-usage" | "claude-org" | "codex-consume";
 
-export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "ali-models" | "gemini-userinfo" | "claude-style-usage" | "claude-style-profile";
+export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "ali-models" | "claude-style-usage" | "claude-style-profile";
 
 /** Served names a pinned app gets forwarded to the provider instead (the real body of its one identity). */
 export const PIN_FORWARD: Partial<Record<ServedName, string>> = {
@@ -222,17 +222,15 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const { orig, n, path: classified } = classifiedPath(rest);
   const strict = provider === "claude" || provider === "codex";
   if (provider === "gemini") {
-    // A pass-through for the Code Assist calls of the Antigravity CLI (`POST /v1internal:<method>`; `/_prod/` names the production
-    // host). A model call is the model path (ledger, caps, pool failover); any other method is a side call. Everything else is denied:
-    // any other path would reach a Google endpoint with a member's login. The public model list is a gateway read for the console.
+    // The public model list is a read of the gateway: the union of the pool (the console, and the Antigravity CLI lists the models).
     if (m === "GET") {
       const list = parseGeminiListPath(orig);
       if (list) return modelsRoute(provider, style, list.id === "" ? "" : `/${list.id}`);
-      if (orig === "/oauth2/v2/userinfo") return { kind: "serve", name: "gemini-userinfo" };
     }
-    const call = m === "POST" ? parseCodeAssistPath(orig) : undefined;
-    if (!call) return { kind: "deny", status: 404 };
-    return call.model ? undefined : { kind: "upstream", url: codeAssistUrl(call, ""), side: true };
+    // A pass-through for every Code Assist call of the Antigravity CLI (`POST /v1internal:<method>`), on the model path: each method
+    // gets the member pick, the refresh after a 401 and the failover after a limit answer. Everything else is denied: any other
+    // path would reach a Google endpoint with a member's login.
+    return m === "POST" && parseCodeAssistPath(orig) ? undefined : { kind: "deny", status: 404 };
   }
   // A model list is a side route of its own (the id may carry an encoded slash, which pathAllowed has already vetted).
   if (m === "GET") {
@@ -339,10 +337,7 @@ export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<R
         first_id: ALI_MODELS[0]?.id ?? null,
         last_id: ALI_MODELS[ALI_MODELS.length - 1]?.id ?? null,
       });
-    case "gemini-userinfo":
-      // The Antigravity CLI reads the signed-in account at the Google userinfo host after its placeholder login. The gateway answers a
-      // fixed placeholder, never a member's account, and nothing goes to Google.
-      return json({ id: "0", email: "agy@example.invalid", verified_email: true, name: "AIS gateway" });
+
     case "claude-style-usage":
       return claudeStyleUsage(ctx);
     case "claude-style-profile":

@@ -3,6 +3,7 @@ import {
   GEMINI_LIST_METHOD,
   availableModelsRequest,
   codeAssistUrl,
+  envelopeModel,
   isGeminiSuspension,
   mapAvailableModels,
   observeCredits,
@@ -11,6 +12,7 @@ import {
   MAX_UPSTREAM_ERROR_BYTES,
 } from "../gemini-wire.ts";
 import { geminiUserAgent } from "../gemini-ua.ts";
+import { GATEWAY_ERROR_HEADER } from "../errors.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
 
 /**
@@ -20,10 +22,11 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } fr
  * `User-Agent`, envelope, project, model, request id). The gateway forwards the call to the Code Assist host the client asked for
  * and changes two things only: `Authorization` (the member's token) and, in the body, the leading `project` (the member's own
  * project, because agy caches the project of the latest `loadCodeAssist` answer, which any pool member may have given).
- * The gateway builds nothing and holds no static model list. It only READS the answer (usage tap, ledger, limit errors).
+ * The gateway builds nothing and holds no static model list. It only READS the answer (usage tap, credit balances, limit errors).
  *
  * - the credential is the member's OAuth access token and its Cloud Code project, from the grant the console sign-in stores
  *   (`src/identities/gemini-grant.ts`). `refreshable` is true: the credential cache refreshes through `ensureFreshGeminiGrant`.
+ * - `listRequest` and `mapList` serve the gateway's own list read (`GET /<app>/v1beta/models`, the union of the pool for the console).
  */
 
 /** Reads at most `cap` bytes of an error body, then cancels. Undefined when the read breaks. */
@@ -61,11 +64,15 @@ export const geminiAdapter: ProviderAdapter = {
     if (style !== "gemini") throw unsupportedStyle("gemini", style);
     return GEMINI_DAILY_BASE;
   },
-  // The client's own headers go on (User-Agent, content type, ...). Only the credential headers are removed and `Authorization` is set.
+  // The client's own headers go on as they are (User-Agent, content type, x-goog-*, ...). The gateway's credential headers are removed
+  // and `Authorization` is the one header that is set: the member's token.
   stripRequestHeaders: [...BASE_STRIP_HEADERS],
   authHeaders: (cred) => ({ authorization: bearer(cred.accessToken) }),
   refreshable: true,
   usageStyle: () => "gemini",
+  /** The model of the envelope (`model`, `models/<id>` or `<id>`), as the bare id the list, the allowlist and the ledger use. */
+  modelFromBody: (body) => (body.kind === "buffered" ? envelopeModel(body.bytes) : undefined),
+  /** The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving member's project. */
   prepare: ({ cred, method, rest, search, body }) => {
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
@@ -73,14 +80,15 @@ export const geminiAdapter: ProviderAdapter = {
   },
   transformResponse: async (res, ctx) => {
     if (res.status >= 400) {
-      // Read only: a suspension is marked (so the member is blocked), the body is never rewritten.
+      // Read only: a suspension gets the marker header (so the member is blocked), the body is never rewritten.
       if (res.status !== 403 && res.status !== 412) return res;
       const [peeked, kept] = res.body ? res.body.tee() : [undefined, undefined];
       const bytes = peeked ? await readCapped(new Response(peeked), MAX_UPSTREAM_ERROR_BYTES) : new Uint8Array(0);
       const headers = new Headers(res.headers);
-      if (bytes && isGeminiSuspension(res.status, bytes)) headers.set("x-ais-gateway-error", "upstream_suspended");
+      if (bytes && isGeminiSuspension(res.status, bytes)) headers.set(GATEWAY_ERROR_HEADER, "upstream_suspended");
       return new Response(kept ?? null, { status: res.status, statusText: res.statusText, headers });
     }
+    // Read only: the credit balances go to the state; every byte of the answer reaches the client.
     if (!res.body || !ctx?.onCredits) return res;
     return new Response(observeCredits(res.body, ctx.onCredits), { status: res.status, statusText: res.statusText, headers: res.headers });
   },

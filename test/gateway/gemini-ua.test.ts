@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { geminiUserAgent, pinGeminiUserAgent, resetGeminiUserAgentPin } from "../../src/gateway/gemini-ua.ts";
+import { geminiUaKind, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
 import { postJson } from "../../src/gateway/gemini-quota.ts";
 import { fetchMemberList } from "../../src/gateway/models-union.ts";
 import { availableModelsRequest, mapAvailableModels } from "../../src/gateway/gemini-wire.ts";
@@ -18,38 +18,44 @@ let saved: string | undefined;
 beforeEach(() => {
   saved = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
   delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
-  resetGeminiUserAgentPin();
 });
 afterEach(() => {
   if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
   else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = saved;
-  resetGeminiUserAgentPin();
 });
 
-describe("the User-Agent is chosen for each kind of call", () => {
+describe("the User-Agent of the gateway's own reads is chosen for each kind of call", () => {
   test("the constants are the proved strings", () => {
     expect(ANTIGRAVITY_CLIENT_USER_AGENT).toBe(CLI);
     expect(ANTIGRAVITY_USER_AGENT).toBe(OLD);
   });
 
-  test("list: the CLI string; summary: antigravity/1.0; generation: antigravity/1.0 until a retry pins another string", () => {
+  test("list: the CLI string (the full catalogue); summary: antigravity/1.0; there is no generation string", () => {
     expect(geminiUserAgent("list", {})).toBe(CLI);
     expect(geminiUserAgent("summary", {})).toBe(OLD);
-    expect(geminiUserAgent("generation", {})).toBe(OLD);
-    pinGeminiUserAgent(CLI);
-    expect(geminiUserAgent("generation", {})).toBe(CLI);
-    expect(geminiUserAgent("summary", {})).toBe(OLD);
-    expect(geminiAdapter.authHeaders(cred, new Headers())["user-agent"]).toBe(CLI);
+    expect(Object.keys(geminiAdapter.authHeaders(cred, new Headers()))).toEqual(["authorization"]);
   });
 
-  test("the env override wins for every kind", () => {
+  test("the env override wins for both kinds", () => {
     const env = { AIS_GATEWAY_GEMINI_USER_AGENT: " custom-client/9 " };
-    pinGeminiUserAgent(CLI);
-    for (const kind of ["list", "summary", "generation"] as const) expect(geminiUserAgent(kind, env)).toBe("custom-client/9");
+    for (const kind of ["list", "summary"] as const) expect(geminiUserAgent(kind, env)).toBe("custom-client/9");
   });
 
-  test("the model list call sends the CLI string, whatever the generation string is", async () => {
-    pinGeminiUserAgent(OLD);
+  test("a client call keeps the User-Agent of the client: the adapter sets the credential header and nothing else", async () => {
+    const { upstreamHeaders } = await import("../../src/gateway/app.ts");
+    for (const ua of [CLI, OLD, "some-other-client/3"]) {
+      const headers = upstreamHeaders(geminiAdapter, cred, new Headers({ "user-agent": ua }));
+      expect(headers.get("user-agent")).toBe(ua);
+      expect(headers.get("authorization")).toBe(`Bearer ${cred.accessToken}`);
+    }
+    // The request log names the kind of the client's string, never the string itself.
+    expect(geminiUaKind(CLI)).toBe("client-1.5.20");
+    expect(geminiUaKind(OLD)).toBe("antigravity-1.0");
+    expect(geminiUaKind("some-other-client/3")).toBe("other");
+    expect(geminiUaKind(undefined)).toBeUndefined();
+  });
+
+  test("the model list call sends the CLI string", async () => {
     const seen: string[] = [];
     const fake = (async (_url: string | URL | Request, init?: RequestInit) => {
       seen.push(new Headers(init?.headers).get("user-agent") ?? "");
