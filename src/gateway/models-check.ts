@@ -4,13 +4,13 @@ import type { GatewayDeps } from "./app.ts";
 import { dayStartIct } from "./caps.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GEMINI_LIST_METHOD } from "./gemini-wire.ts";
-import { entryName, fetchMemberList, LIST_HEADERS, listOf, mergeModelLists, poolModels, visibilityRank } from "./models-union.ts";
+import { entryName, fetchMemberList, LIST_HEADERS, listOf, listUrl, mergeModelLists, poolModels, visibilityRank } from "./models-union.ts";
 import { adapterFor } from "./providers/index.ts";
 import { bounded } from "./refresh-guard.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
-import { summariseUpstreamError } from "./upstream-error.ts";
+import { redactLinks, redactText, summariseUpstreamError } from "./upstream-error.ts";
 
 /**
  * Model list check: for every identity and pool, what the provider offers (upstream) against what each gateway app serves on
@@ -245,10 +245,14 @@ function idsOf(shape: { entries: unknown[] }): { ids: string[]; hidden: number; 
   return { ids: ids.slice(0, MAX_MODEL_IDS), hidden, unnamed };
 }
 
+const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+/** A short cause for the page: the provider's own error text, with tokens, links, e-mail addresses and ids removed. */
 function errorText(text: string): string {
   const s = summariseUpstreamError(new TextEncoder().encode(text.slice(0, 16_384)));
   if (!s) return "no error text";
-  return [s.type, s.code, s.message].filter((x): x is string => x !== undefined).join(": ").slice(0, 300);
+  const joined = [s.type, s.code, s.message].filter((x): x is string => x !== undefined).join(": ");
+  return redactText(redactLinks(joined.replace(UUID, "<id>")), 300);
 }
 
 /** One member's own list in one style. `json` stays in memory for the union; it is never part of the report. */
@@ -309,7 +313,7 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
     stages.push({ stage: "credential", ok: true, detail: "login found" });
     let res: Response;
     try {
-      res = await fetchMemberList(deps, adapterFor(provider), cred, route.url, new Headers(LIST_HEADERS[style]), signal);
+      res = await fetchMemberList(deps, adapterFor(provider), cred, listUrl(provider, route.url), new Headers(LIST_HEADERS[style]), signal);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
       const cls = err instanceof ReadError ? err.errorClass : "network";
@@ -352,6 +356,13 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
         return { list: { ok: false, models: [], stages }, members };
       }
     }
+    const route = routeFor(app.provider, app.style, "GET", "/models");
+    if (route?.kind === "serve") {
+      // The gateway answers from the AIS list and asks no member, so a pool with no member still has this list.
+      const ids = ALI_MODELS.map((m) => m.id);
+      stages.push({ stage: "route", ok: true, detail: "the gateway answers from the AIS model list", status: 200, count: ids.length });
+      return { list: { ok: true, models: ids, stages }, members };
+    }
     try {
       members = await allowedMembers(app, deps);
     } catch {
@@ -363,22 +374,16 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
       const good = memberReads.filter((r) => r.list.ok && r.json !== undefined);
       const merged = good.length > 0 ? listOf(mergeModelLists(good.map((r) => r.json))) : undefined;
       const count = merged ? idsOf(merged).ids.length : 0;
-      stages.push({ stage: "union", ok: good.length > 0, detail: `${good.length} of ${members.length} members gave a list`, count, ...(good.length === 0 ? { errorClass: "other" as const } : {}) });
+      stages.push({ stage: "union", ok: good.length > 0, detail: unionDetail(good.length, members.length), count, ...(good.length === 0 ? { errorClass: "other" as const } : {}) });
     } else {
       const only = await readMember(app.provider, members[0] ?? app.target.identity, app.style);
       stages.push(...only.list.stages);
-    }
-    const route = routeFor(app.provider, app.style, "GET", "/models");
-    if (route?.kind === "serve") {
-      const ids = ALI_MODELS.map((m) => m.id);
-      stages.push({ stage: "route", ok: true, detail: "the gateway answers from the AIS model list", status: 200, count: ids.length });
-      return { list: { ok: true, models: ids, stages }, members };
     }
     if (route?.kind !== "upstream" || route.models === undefined) {
       stages.push(failStage("route", "this app has no model list route"));
       return { list: { ok: false, models: [], stages }, members };
     }
-    const res = await poolModels({ app, deps, style: app.style, url: route.url, incoming: new Headers(LIST_HEADERS[app.style]), signal, single: false });
+    const res = await poolModels({ app, deps, style: app.style, url: listUrl(app.provider, route.url), incoming: new Headers(LIST_HEADERS[app.style]), signal, single: false });
     const text = await res.text().catch(() => "");
     if (!res.ok) {
       // A request that the run deadline stopped reaches the route code as a failed read, which it answers with a 5xx.
@@ -435,12 +440,15 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
   const poolEntries = [...providersWithPool].sort().filter((p) => wanted(poolEntryId(p), p)).map(async (provider): Promise<ModelsCheckEntry> => {
     const members = (await deps.poolMembers(provider).catch(() => [] as string[])).slice().sort();
     const style = UPSTREAM_STYLE[provider];
-    const reads2 = await Promise.all(members.map((m) => readMember(provider, m, style)));
+    // A provider whose list the gateway serves itself (ali) needs no member: its pool list is the AIS list, with or without members.
+    const served = routeFor(provider, style, "GET", "/models")?.kind === "serve";
+    const asked = members.length === 0 && served ? ["ais"] : members;
+    const reads2 = await Promise.all(asked.map((m) => readMember(provider, m, style)));
     const good = reads2.filter((r) => r.list.ok && r.json !== undefined);
-    const stages: ModelsStage[] = reads2.flatMap((r, i) => r.list.stages.map((s) => ({ ...s, detail: `${members[i]}: ${s.detail}` })));
+    const stages: ModelsStage[] = reads2.flatMap((r, i) => r.list.stages.map((s) => ({ ...s, detail: members.length === 0 ? s.detail : `${asked[i]}: ${s.detail}` })));
     const merged = good.length > 0 ? listOf(mergeModelLists(good.map((r) => r.json))) : undefined;
     const models = merged ? idsOf(merged).ids : [];
-    stages.push({ stage: "union", ok: good.length > 0, detail: `${good.length} of ${members.length} members gave a list`, count: models.length, ...(good.length === 0 ? { errorClass: "other" as const } : {}) });
+    stages.push({ stage: "union", ok: good.length > 0, detail: unionDetail(good.length, members.length, served), count: models.length, ...(good.length === 0 ? { errorClass: "other" as const } : {}) });
     const upstream: ModelsList = { ok: good.length > 0, models, stages };
     const poolApps = apps.filter((a) => a.provider === provider && a.target.kind === "pool").sort((a, b) => a.name.localeCompare(b.name));
     const rows = await Promise.all(poolApps.map(async (app) => compare(app, app.state === "revoked" ? { ok: false, models: [], stages: [] } : (await readApp(app)).list, upstream)));
@@ -450,6 +458,14 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
   const entries = await Promise.all([...identityEntries, ...poolEntries]);
   entries.sort((a, b) => a.provider.localeCompare(b.provider) || (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "pool" ? -1 : 1));
   return { generatedAt: deps.now().toISOString(), entries };
+}
+
+/** What the union stage says. A pool with no member says so, as that is the cause and "no member answered" is not. */
+function unionDetail(answered: number, members: number, served = false): string {
+  if (members > 0) return `${answered} of ${members} members gave a list`;
+  return served
+    ? "the gateway pool has no active member; the list is the AIS list, which needs no login"
+    : "the gateway pool has no active member (no login is signed in, managed by the gateway and not retired)";
 }
 
 function finish(e: Omit<ModelsCheckEntry, "mismatches">): ModelsCheckEntry {

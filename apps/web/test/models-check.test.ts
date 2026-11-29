@@ -11,6 +11,7 @@ import {
   needsCanonicalModelsSearch,
   readModelsFilters,
   unavailableNote,
+  failureCause,
   withModelsFilter,
 } from "../src/lib/models-check.ts";
 import type { ModelsCheckApp, ModelsIndexRow, ModelsList } from "../src/types/api.ts";
@@ -103,5 +104,13 @@ describe("a list that could not be read is unknown, not empty", () => {
   test("an app that failed counts as a problem in the index filter", () => {
     expect(filterIndexRows([row({ mismatches: 1 })], { provider: "", diff: true, app: "" })).toHaveLength(1);
     expect(filterApps([appRow({ verdict: "app_error", list: noRoute })], { provider: "", diff: true, app: "" })).toHaveLength(1);
+  });
+});
+
+describe("failureCause", () => {
+  test("names the status and the short cause of a failed provider read", () => {
+    expect(failureCause({ upstreamFailedStage: "upstream", upstreamFailedStatus: 400, upstreamFailedDetail: "client_version is required" })).toBe("Provider request failed: HTTP 400: client_version is required");
+    expect(failureCause({ upstreamFailedStage: "union", upstreamFailedDetail: "the gateway pool has no active member" })).toBe("No pool member answered: the gateway pool has no active member");
+    expect(failureCause({})).toBe("Provider request failed");
   });
 });

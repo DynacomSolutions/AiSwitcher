@@ -23,6 +23,7 @@ import {
   readModelsFilters,
   appColumnNotes,
   STAGE_FAILED_LABELS,
+  failureCause,
   STAGE_LABELS,
   unavailableNote,
   VERDICT_LABELS,
@@ -130,7 +131,14 @@ function ModelsIndex() {
                         {r.upstreamOk ? (
                           <span className="tabular-nums">{r.upstreamCount} models</span>
                         ) : (
-                          <Badge variant="destructive">{STAGE_FAILED_LABELS[r.upstreamFailedStage ?? "upstream"]}</Badge>
+                          <div className="space-y-1">
+                            <Badge variant="destructive">{STAGE_FAILED_LABELS[r.upstreamFailedStage ?? "upstream"]}</Badge>
+                            {r.upstreamFailedStatus !== undefined || r.upstreamFailedDetail ? (
+                              <p className="max-w-md text-xs text-muted-foreground" title={failureCause(r)}>
+                                {[r.upstreamFailedStatus !== undefined ? `HTTP ${r.upstreamFailedStatus}` : "", r.upstreamFailedDetail ?? ""].filter(Boolean).join(": ")}
+                              </p>
+                            ) : null}
+                          </div>
                         )}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{r.apps}</TableCell>

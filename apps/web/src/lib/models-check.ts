@@ -91,6 +91,15 @@ export const STAGE_FAILED_LABELS: Record<ModelsStage["stage"], string> = {
   route: "App route failed",
 };
 
+/** The cause under a failed provider read on the index: "HTTP 400: Missing client_version", or the stage label alone when there is no detail. */
+export function failureCause(row: Pick<ModelsIndexRow, "upstreamFailedStage" | "upstreamFailedStatus" | "upstreamFailedDetail">): string {
+  const label = STAGE_FAILED_LABELS[row.upstreamFailedStage ?? "upstream"];
+  const status = row.upstreamFailedStatus !== undefined ? `HTTP ${row.upstreamFailedStatus}` : "";
+  const detail = row.upstreamFailedDetail?.trim() ?? "";
+  const cause = [status, detail].filter(Boolean).join(": ");
+  return cause ? `${label}: ${cause}` : label;
+}
+
 export const VERDICT_LABELS: Record<ModelsCheckApp["verdict"], string> = {
   match: "Match",
   diff: "Differs",

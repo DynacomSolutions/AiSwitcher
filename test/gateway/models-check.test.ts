@@ -440,3 +440,76 @@ describe("admin and console routes", () => {
     expect(await (await none.request("/api/models", { headers })).json()).toEqual({ configured: false, rows: [] });
   });
 });
+
+describe("codex and ali rows of the model list check", () => {
+  const codexDeps = (reply: (url: string) => Response, poolMembers: string[] = ["synth-one"]): { deps: GatewayDeps; urls: string[] } => {
+    const urls: string[] = [];
+    const deps = {
+      store: new MemoryGatewayStore(),
+      poolMembers: async (p: GatewayProvider) => (p === "codex" || p === "ali" ? poolMembers : []),
+      creds: {
+        get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, accountId: "acct-SYNTHETIC_FIXTURE" }),
+        refreshAfter401: async () => {
+          throw new Error("not used");
+        },
+      },
+      fetch: (async (url: string) => {
+        urls.push(url);
+        return reply(url);
+      }) as unknown as typeof fetch,
+      now: () => NOW,
+    } as unknown as GatewayDeps;
+    return { deps, urls };
+  };
+  const codexApp = app("t3-codex-synth-one", "codex", { kind: "pin", identity: "synth-one" });
+
+  test("the codex list request carries client_version, as the real client sends it, in the provider read and in the app read", async () => {
+    const { deps, urls } = codexDeps((url) => (url.includes("client_version=") ? Response.json({ models: [{ slug: "gpt-x", visibility: "list" }] }) : new Response(JSON.stringify({ detail: "client_version is required" }), { status: 400 })));
+    const { entries } = await runModelsCheck({ deps, apps: [codexApp], identities: [{ provider: "codex", identity: "synth-one" }] });
+    const cx = entryOf(entries, "codex.synth-one");
+    expect(cx.upstream).toMatchObject({ ok: true, models: ["gpt-x"] });
+    expect(cx.apps[0]).toMatchObject({ verdict: "match" });
+    expect(urls.length).toBeGreaterThan(0);
+    for (const u of urls) expect(new URL(u).searchParams.get("client_version")).toMatch(/^\d+\.\d+\.\d+$/);
+  });
+
+  test("a provider refusal keeps its status and a redacted cause: no token, link, e-mail address or id", async () => {
+    const message = "denied for acct 123e4567-e89b-12d3-a456-426614174000 see https://example.invalid/x?s=1 mail a@example.invalid Bearer abcdef123456 token=SYNTHETIC_FIXTURE_abcdefghijkl";
+    const { deps } = codexDeps(() => new Response(JSON.stringify({ error: { type: "forbidden", message } }), { status: 403 }));
+    const { entries } = await runModelsCheck({ deps, apps: [codexApp], identities: [{ provider: "codex", identity: "synth-one" }] });
+    const failed = entryOf(entries, "codex.synth-one").upstream.stages.find((s) => !s.ok)!;
+    expect(failed).toMatchObject({ stage: "upstream", status: 403, errorClass: "forbidden" });
+    expect(failed.detail).toContain("denied for acct <id>");
+    for (const secret of ["123e4567", "example.invalid", "abcdef123456", "SYNTHETIC_FIXTURE_abcdefghijkl"]) expect(failed.detail).not.toContain(secret);
+  });
+
+  test("the console index carries the failed status and cause of a provider read", async () => {
+    const { deps } = codexDeps(() => new Response(JSON.stringify({ detail: "client_version is required" }), { status: 400 }));
+    const { indexRow } = await import("../../src/server/gateway-models.ts");
+    const { entries } = await runModelsCheck({ deps, apps: [codexApp], identities: [{ provider: "codex", identity: "synth-one" }] });
+    expect(indexRow(entryOf(entries, "codex.synth-one"))).toMatchObject({ upstreamOk: false, upstreamFailedStage: "upstream", upstreamFailedStatus: 400, upstreamFailedDetail: "client_version is required" });
+  });
+
+  test("an ali pool with no member is not a provider failure: the list is the AIS list and the pool says it has no member", async () => {
+    const { deps, urls } = codexDeps(() => new Response("{}", { status: 500 }), []);
+    const aliPool = app("agents-ali", "ali", { kind: "pool" }, { style: "anthropic" });
+    const { entries } = await runModelsCheck({ deps, apps: [aliPool], identities: [] });
+    const pool = entryOf(entries, "pool.ali");
+    expect(pool.members).toEqual([]);
+    expect(pool.upstream.ok).toBe(true);
+    expect(pool.upstream.models.length).toBeGreaterThan(0);
+    expect(pool.upstream.stages.find((s) => s.stage === "union")?.detail).toContain("no active member");
+    expect(pool.apps[0]).toMatchObject({ verdict: "match" });
+    expect(pool.mismatches).toBe(0);
+    expect(urls).toEqual([]);
+  });
+
+  test("a non-ali pool with no member says so instead of 'no member answered'", async () => {
+    const { deps } = codexDeps(() => new Response("{}", { status: 500 }), []);
+    const pool = app("agents-codex", "codex", { kind: "pool" });
+    const { entries } = await runModelsCheck({ deps, apps: [pool], identities: [] });
+    const union = entryOf(entries, "pool.codex").upstream.stages.find((s) => s.stage === "union")!;
+    expect(union).toMatchObject({ ok: false });
+    expect(union.detail).toContain("no active member");
+  });
+});

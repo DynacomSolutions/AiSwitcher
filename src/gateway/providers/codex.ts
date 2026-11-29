@@ -14,6 +14,13 @@ import { bearer, BASE_STRIP_HEADERS, type ProviderAdapter } from "./shared.ts";
  */
 export const CODEX_UPSTREAM_BASE = "https://chatgpt.com/backend-api/codex";
 
+/**
+ * `client_version` for a Codex model list that no client asked for (the Models check, `ais` listings, an OpenAI-style `GET /models`).
+ * The ChatGPT backend lists Codex models only for a named client version, and the real CLI always sends it. A client that sends its own
+ * `client_version` keeps it. The value is a request parameter, never a model list: the models still come from the provider.
+ */
+export const CODEX_LIST_CLIENT_VERSION = "0.167.2";
+
 export const codexAdapter: ProviderAdapter = {
   provider: "codex",
   upstreamBase: () => CODEX_UPSTREAM_BASE,
