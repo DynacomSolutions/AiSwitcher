@@ -453,8 +453,13 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` and `gemini-argon-wtu-weekly` become windows with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
-    When the summary is not served, `fetchAvailableModels` and the `quotaInfo` of each model are the fallback (one `model quota`
-    window per model). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
+    The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
+    accepts snake case, `usedFraction`, and a reset as text, epoch or `{seconds}`, and reads a bucket with a reset but no figure as used
+    up (proto3 JSON omits a zero). `fetchAvailableModels` and the `quotaInfo` of each model are read on every poll as detail after the
+    buckets (one `model quota` window per model) and stand alone when the summary is not read. A summary that is not read (HTTP error,
+    unknown shape, no usable bucket) sets `PoolUsage.note` (`ToolLimitResult.note`, shown under the windows in the console and
+    `ais limits`), never silently; an answer with no usable bucket logs one `gemini-quota-summary-shape` line per process with key
+    paths only (never values). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
     source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
     `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
     The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).

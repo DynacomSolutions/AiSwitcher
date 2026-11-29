@@ -4,6 +4,7 @@ import {
   GEMINI_LIST_METHOD,
   GEMINI_QUOTA_METHOD,
   availableModelsRequest,
+  jsonShape,
   parseModelQuota,
   parseQuotaSummary,
   type GeminiQuotaBucket,
@@ -19,7 +20,8 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  * The quota windows of one Google One AI Ultra login, read from Google:
  * 1. `retrieveUserQuotaSummary {"project"}` on the daily host: groups of buckets (`gemini-5h`, `gemini-weekly`, `3p-5h`,
  *    `3p-weekly`, `gemini-argon-wtu-weekly`), each with `remainingFraction` and `resetTime`.
- * 2. When that call is not served: `fetchAvailableModels` and the `quotaInfo` of each model (one window per model).
+ * 2. `fetchAvailableModels` and the `quotaInfo` of each model (one window per model): detail next to the buckets, and the only
+ *    windows when the summary is not served (the reading then carries a `note` that says why).
  * Both are real readings from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the
  * usage source then keeps the last good figure as stale and the limits page shows the reason.
  */
@@ -57,30 +59,44 @@ async function postJson(cred: ProviderCredential, method: string, body: string, 
   }
 }
 
-/** The quota windows of one login as a usage reading. Never throws: a failed read is a reading with status `unavailable` and the reason. */
-export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal): Promise<PoolUsage> {
+/** The per-model windows (`quotaInfo` of each model): detail next to the summary buckets, and the only windows when the summary is not served. */
+function modelWindows(quota: Array<{ model: string; remaining: number; resetsAt?: string }>): NonNullable<PoolUsage["windows"]> {
+  return quota.map((q) => ({ label: "model quota", utilization: pct(q.remaining), model: q.model, ...(q.resetsAt ? { resetsAt: q.resetsAt } : {}) }));
+}
+
+/**
+ * The quota windows of one login as a usage reading. Never throws: a failed read is a reading with status `unavailable` and the reason.
+ * The summary buckets (5h and weekly) come first and the per-model windows follow as detail. When the summary is not read, the
+ * per-model windows stand alone and `note` says why, so the fallback is never silent. `log` gets one line with the key paths (never
+ * values) of an answer that held no usable bucket.
+ */
+export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
   const failed = (error: string): PoolUsage => ({ status: "unavailable", windows: [], error, capturedAt });
   if (!cred.projectId) return failed("this Gemini login has no Cloud Code project; log in again");
   const summary = await postJson(cred, GEMINI_QUOTA_METHOD, JSON.stringify({ project: cred.projectId }), doFetch, signal);
-  let reading: Reading | undefined;
+  let buckets: NonNullable<PoolUsage["windows"]> = [];
   let why = "";
   if (summary.ok) {
-    const buckets = parseQuotaSummary(summary.json);
-    if (buckets && buckets.length > 0) reading = { windows: buckets.map(bucketWindow) };
-    else why = buckets ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
+    const parsed = parseQuotaSummary(summary.json);
+    if (parsed && parsed.length > 0) buckets = parsed.map(bucketWindow);
+    else {
+      why = parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
+      log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
+    }
   } else why = summary.error;
-  if (!reading) {
-    const models = await postJson(cred, GEMINI_LIST_METHOD, availableModelsRequest(cred.projectId).body, doFetch, signal);
-    if (!models.ok) return failed(`${why}; ${models.error}`);
-    const quota = parseModelQuota(models.json);
-    if (!quota || quota.length === 0) return failed(`${why}; ${GEMINI_LIST_METHOD} carried no model quota`);
-    reading = { windows: quota.map((q) => ({ label: "model quota", utilization: pct(q.remaining), model: q.model, ...(q.resetsAt ? { resetsAt: q.resetsAt } : {}) })) };
-  }
+  const models = await postJson(cred, GEMINI_LIST_METHOD, availableModelsRequest(cred.projectId).body, doFetch, signal);
+  const quota = models.ok ? parseModelQuota(models.json) : undefined;
+  const detail = quota ? modelWindows(quota) : [];
+  if (buckets.length === 0 && detail.length === 0) return failed(models.ok ? `${why}; ${GEMINI_LIST_METHOD} carried no model quota` : `${why}; ${models.error}`);
+  const windows = [...buckets, ...detail];
+  let note: string | undefined;
+  if (buckets.length === 0) note = `Google quota summary not read (${why}); showing per-model quota only`;
+  else if (!models.ok || !quota) note = `per-model quota not read (${models.ok ? `${GEMINI_LIST_METHOD} carried no model quota` : models.error})`;
   // No `maxUtilization`: every window limits one family of models only, so the account has no single worst figure. The
   // reserve and the pick read the windows that apply to the request's model (select.ts `usageForModel`).
-  const max = Math.max(...reading.windows.map((w) => w.utilization));
-  return { status: max >= 100 ? "rate-limited" : "live", windows: reading.windows, capturedAt };
+  const max = Math.max(...(buckets.length > 0 ? buckets : windows).map((w) => w.utilization));
+  return { status: max >= 100 ? "rate-limited" : "live", windows, ...(note ? { note } : {}), capturedAt };
 }
 
 /** The usage fetcher with the Gemini branch: the member's own credential reads its own quota; credits seen in answers join the reading. */
@@ -90,7 +106,15 @@ export function withGeminiUsage(
   base: FetchUsage,
   doFetch: typeof fetch = fetch,
   now: () => number = Date.now,
+  log: (line: string) => void = (line) => console.log(line),
 ): FetchUsage {
+  // The shape of an unreadable summary is logged once per process: the poll repeats it every few minutes.
+  let shapeLogged = false;
+  const logOnce = (line: string): void => {
+    if (shapeLogged) return;
+    shapeLogged = true;
+    log(line);
+  };
   return async (provider, identity, opts) => {
     if (provider !== "gemini") return base(provider, identity, opts);
     let cred: ProviderCredential;
@@ -101,7 +125,7 @@ export function withGeminiUsage(
       const code = (err as { code?: unknown } | null)?.code;
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
-    const usage = await fetchGeminiUsage(cred, doFetch, now);
+    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce);
     const extra = creditExtraUsage(state.creditsOf(identity), geminiCreditTypes().length > 0, state.replica);
     return extra && usage.status !== "unavailable" ? { ...usage, extraUsage: extra } : usage;
   };

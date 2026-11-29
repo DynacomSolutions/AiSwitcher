@@ -196,10 +196,12 @@ describe("gemini limits: reading the quota from Google", () => {
     const calls: Array<{ url: string; body: string; auth: string | null }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(input), body: String(init?.body), auth: new Headers(init?.headers).get("authorization") });
-      return json(SUMMARY);
+      return String(input).includes("retrieveUserQuotaSummary") ? json(SUMMARY) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } });
     }) as unknown as typeof fetch;
     const usage = await fetchGeminiUsage(cred, fake, () => T0);
-    expect(calls).toEqual([{ url: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", body: JSON.stringify({ project: PROJECT }), auth: "Bearer tok-a-SYNTHETIC_FIXTURE" }]);
+    expect(calls.map((c) => c.url)).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"]);
+    expect(calls[0]).toMatchObject({ body: JSON.stringify({ project: PROJECT }), auth: "Bearer tok-a-SYNTHETIC_FIXTURE" });
+    expect(usage.note).toBeUndefined();
     expect(usage.status).toBe("rate-limited"); // the third-party weekly window is at 100%
     expect(usage.capturedAt).toBe("2026-11-29T08:00:00.000Z");
     expect(usage.windows).toEqual([
@@ -208,6 +210,8 @@ describe("gemini limits: reading the quota from Google", () => {
       { label: "five-hour", utilization: 80, resetsAt: "2026-11-29T11:00:00.000Z", model: "Third-party" },
       { label: "seven-day", utilization: 100, resetsAt: "2026-12-02T00:00:00.000Z", model: "Third-party" },
       { label: "seven-day", utilization: 10, resetsAt: "2026-12-04T00:00:00.000Z", model: "Argon" },
+      // The per-model quota follows as detail.
+      { label: "model quota", utilization: 60, model: "m-one", resetsAt: "2026-11-29T10:00:00.000Z" },
     ]);
     // No single worst figure: each window limits one family of models only.
     expect(usage.maxUtilization).toBeUndefined();
@@ -223,6 +227,65 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(urls.map((u) => u.split(":").pop())).toEqual(["retrieveUserQuotaSummary", "fetchAvailableModels"]);
     expect(usage.status).toBe("live");
     expect(usage.windows).toEqual([{ label: "model quota", utilization: 60, model: "m-one", resetsAt: "2026-11-29T10:00:00.000Z" }]);
+    // The fallback is never silent: the reading says why the summary is missing.
+    expect(usage.note).toBe("Google quota summary not read (retrieveUserQuotaSummary answered HTTP 404); showing per-model quota only");
+  });
+
+  test("a summary that holds no usable bucket logs its key paths once, never a value, and the reading carries the note", async () => {
+    const odd = { quotaSummary: { SYNTHETIC_FIXTURE_secret: "tok-SYNTHETIC_FIXTURE", items: [{ name: "x", level: 3 }] } };
+    const lines: string[] = [];
+    const fake = (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? json(odd) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4 } } } }))) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0, undefined, (l) => lines.push(l));
+    expect(usage.note).toContain("answered an unknown shape");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ event: "gemini-quota-summary-shape", outcome: "unknown-shape", keys: ["quotaSummary.SYNTHETIC_FIXTURE_secret:string", "quotaSummary.items[].level:number", "quotaSummary.items[].name:string"] });
+    expect(lines[0]).not.toContain("tok-SYNTHETIC_FIXTURE");
+    // The usage fetcher logs the shape once per process, not on every poll.
+    const logged: string[] = [];
+    const fetcher = withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, fake, () => T0, (l) => logged.push(l));
+    await fetcher("gemini", "a");
+    await fetcher("gemini", "a");
+    expect(logged).toHaveLength(1);
+  });
+
+  test("the summary is read wherever Google nests it, with other window names, snake case and epoch or {seconds} resets", () => {
+    const out = parseQuotaSummary({
+      quotaSummary: {
+        groups: [
+          { buckets: [{ bucket_id: "gemini-5h", window: "WINDOW_5H", remaining_fraction: "0.5", reset_time: { seconds: "1795972986", nanos: 0 } }] },
+          { buckets: [{ bucketId: "3p-weekly", window: "WEEKLY", usedFraction: 0.25, resetTime: 1795972986 }, { bucketId: "gemini-weekly", resetTime: "2026-12-03T00:00:00Z" }] },
+        ],
+      },
+    })!;
+    expect(out.map((b) => [b.id, b.window, b.scope, b.remaining, b.resetsAt])).toEqual([
+      ["gemini-5h", "5h", "Gemini", 0.5, "2026-11-29T17:23:06.000Z"],
+      ["3p-weekly", "weekly", "Third-party", 0.75, "2026-11-29T17:23:06.000Z"],
+      // proto3 JSON omits a zero: a bucket with a reset and no figure is used up.
+      ["gemini-weekly", "weekly", "Gemini", 0, "2026-12-03T00:00:00.000Z"],
+    ]);
+    expect(parseQuotaSummary({ groups: [{ buckets: [] }] })).toEqual([]);
+    expect(parseQuotaSummary({ groups: [] })).toBeUndefined();
+  });
+
+  test("the summary read shows as session and week windows with resets on the console row, the models as detail, and the note", async () => {
+    const fake = (async (input: string | URL | Request) =>
+      String(input).includes("retrieveUserQuotaSummary") ? json(SUMMARY) : json({ models: { x: { modelName: "m-one", quotaInfo: { remainingFraction: 0.4, resetTime: "2026-11-29T10:00:00Z" } } } })) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0);
+    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
+    expect(row.windows.map((w) => [w.label, w.category])).toEqual([
+      ["session (5h, Gemini)", "session"],
+      ["week (Gemini)", "week"],
+      ["session (5h, Third-party)", "session"],
+      ["week (Third-party)", "week"],
+      ["week (Argon)", "week"],
+      ["model quota (m-one)", "other"],
+    ]);
+    expect(row.windows.every((w) => w.resetsAtMs !== undefined)).toBe(true);
+    expect(row.note).toBeUndefined();
+    const fallback = mapGatewayLimitRow({ provider: "gemini", identity: "a", status: "live", windows: [{ label: "model quota", utilization: 60, model: "m-one" }], note: "Google quota summary not read (retrieveUserQuotaSummary answered HTTP 404); showing per-model quota only" })!;
+    expect(fallback.note).toContain("summary not read");
+    const text = formatLimitsReport([fallback], new Date(T0)).replace(/\x1b\[[0-9;]*m/g, "");
+    expect(text).toContain("Google quota summary not read");
   });
 
   test("a failed read is an honest error reading: no windows, no zero, no token in the text", async () => {

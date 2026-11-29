@@ -257,6 +257,8 @@ function buildIdentityBlock(result: ToolLimitResult, isLast: boolean, ctx: Ctx):
   }
   // Gemini: the purchased credits Google draws after the plan windows (the reset analogue), as the answers last reported them.
   if (result.toolName === "gemini" && result.extraUsage) rows.push({ indent: continuation, label: "", plain: result.extraUsage.label });
+  // Gemini: a part of the reading is missing (the quota summary was not read): say why, never silently show the fallback.
+  if (result.toolName === "gemini" && result.note) rows.push({ indent: continuation, label: "", plain: result.note });
   return { branch, rows: [...rows, ...statusRows] };
 }
 

@@ -482,30 +482,95 @@ export const GEMINI_SCOPES: readonly string[] = ["Gemini", "Third-party", "Argon
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
 
+/** `5h` or `weekly` from a window name (`5h`, `WINDOW_5H`, `FIVE_HOURS`, `weekly`, `WEEK`, `7d`) or a bucket id; else the raw text. */
+function windowName(raw: unknown, id: string): string {
+  const text = typeof raw === "string" && raw !== "" ? raw : "";
+  for (const t of [text, id]) {
+    if (/week|(^|[^a-z0-9])7d|168/i.test(t)) return "weekly";
+    if (/(^|[^a-z0-9])5h|five|5[ _-]?hour|18000/i.test(t)) return "5h";
+  }
+  return text;
+}
+
+/** An instant as ISO text from an ISO string, epoch seconds or milliseconds, or a protobuf `{seconds, nanos}`; else undefined. */
+function instantOf(v: unknown): string | undefined {
+  let ms = Number.NaN;
+  if (typeof v === "string") ms = /^\d+$/.test(v) ? Number(v) * (v.length > 11 ? 1 : 1000) : Date.parse(v);
+  else if (typeof v === "number") ms = v < 1e11 ? v * 1000 : v;
+  else if (isObj(v) && (typeof v.seconds === "string" || typeof v.seconds === "number")) ms = Number(v.seconds) * 1000 + (typeof v.nanos === "number" ? Math.floor(v.nanos / 1e6) : 0);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+}
+
+const numberOf = (v: unknown): number => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : Number.NaN);
+
+/** The share still free of one bucket. A missing figure is left out, except next to a reset time: proto3 JSON omits a zero, and only a used bucket has a reset. */
+function bucketRemaining(b: Json, hasReset: boolean): number {
+  const left = numberOf(b.remainingFraction ?? b.remaining_fraction);
+  if (Number.isFinite(left)) return left;
+  const used = numberOf(b.usedFraction ?? b.used_fraction);
+  if (Number.isFinite(used)) return 1 - used;
+  return hasReset && !("remainingFraction" in b) && !("remaining_fraction" in b) ? 0 : Number.NaN;
+}
+
 /**
  * The buckets of `retrieveUserQuotaSummary` (`groups[].buckets[]`: bucketId, window, resetTime, remainingFraction, disabled).
- * A bucket with no number or a disabled bucket is left out: an unknown share is never read as zero. Undefined when the body has no group list.
+ * The reader is tolerant: it finds the bucket lists wherever they sit (a wrapper object, groups, camel or snake case), reads the
+ * window from its name or the bucket id, and reads a reset as text, epoch or `{seconds}`. A bucket with no number or a disabled
+ * bucket is left out: an unknown share is never read as zero. Undefined when the body holds no bucket list at all.
  */
 export function parseQuotaSummary(body: unknown): GeminiQuotaBucket[] | undefined {
-  if (!isObj(body) || !Array.isArray(body.groups)) return undefined;
   const out: GeminiQuotaBucket[] = [];
-  for (const g of body.groups) {
-    if (!isObj(g) || !Array.isArray(g.buckets)) continue;
-    for (const b of g.buckets) {
-      if (!isObj(b) || typeof b.bucketId !== "string" || b.bucketId === "" || b.disabled === true) continue;
-      const frac = typeof b.remainingFraction === "number" ? b.remainingFraction : typeof b.remainingFraction === "string" ? Number(b.remainingFraction) : Number.NaN;
-      if (!Number.isFinite(frac)) continue;
-      const scope = geminiScopeOfBucket(b.bucketId);
-      out.push({
-        id: b.bucketId,
-        window: typeof b.window === "string" && b.window !== "" ? b.window : /weekly/i.test(b.bucketId) ? "weekly" : /5h/i.test(b.bucketId) ? "5h" : "",
-        ...(scope ? { scope } : {}),
-        remaining: clamp01(frac),
-        ...(typeof b.resetTime === "string" && Number.isFinite(Date.parse(b.resetTime)) ? { resetsAt: new Date(b.resetTime).toISOString() } : {}),
-      });
+  let seen = false;
+  const addBucket = (b: unknown): void => {
+    const id = isObj(b) ? (typeof b.bucketId === "string" ? b.bucketId : typeof b.bucket_id === "string" ? b.bucket_id : typeof b.id === "string" ? b.id : "") : "";
+    if (!isObj(b) || id === "" || b.disabled === true) return;
+    const resetsAt = instantOf(b.resetTime ?? b.reset_time);
+    const frac = bucketRemaining(b, resetsAt !== undefined);
+    if (!Number.isFinite(frac)) return;
+    const scope = geminiScopeOfBucket(id);
+    out.push({ id, window: windowName(b.window, id), ...(scope ? { scope } : {}), remaining: clamp01(frac), ...(resetsAt ? { resetsAt } : {}) });
+  };
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n, depth + 1);
+      return;
     }
-  }
-  return out;
+    if (!isObj(node)) return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "buckets" && Array.isArray(value)) {
+        seen = true;
+        for (const b of value) addBucket(b);
+      } else walk(value, depth + 1);
+    }
+  };
+  walk(body, 0);
+  return seen ? out : undefined;
+}
+
+/**
+ * The key paths of a JSON body (`groups[].buckets[].bucketId`), never a value: the log line that says what shape Google sent when the
+ * quota summary could not be read. Sorted, at most 80 paths, depth 6.
+ */
+export function jsonShape(body: unknown): string[] {
+  const paths = new Set<string>();
+  const walk = (node: unknown, path: string, depth: number): void => {
+    if (paths.size >= 80) return;
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n, `${path}[]`, depth);
+      if (node.length === 0) paths.add(`${path}[]`);
+      return;
+    }
+    if (isObj(node) && depth < 6) {
+      const keys = Object.keys(node);
+      if (keys.length === 0) paths.add(`${path}{}`);
+      for (const k of keys) walk(node[k], path === "" ? k : `${path}.${k}`, depth + 1);
+      return;
+    }
+    paths.add(`${path === "" ? "(root)" : path}:${node === null ? "null" : Array.isArray(node) ? "array" : typeof node}`);
+  };
+  walk(body, "", 0);
+  return [...paths].sort().map((p) => p.replace(/[^\w.\[\]{}:()-]/g, "?").slice(0, 80));
 }
 
 /** The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served. */
