@@ -140,7 +140,7 @@ export function nativeBinaryForNodeLauncher(realCandidate: string): string | nul
  * `grok` invocations, unlike claude/codex.
  */
 export function resolveRealBinary(
-  name: "claude" | "codex" | "grok" | "kimi" | "crush" | "pi" | "opencode" | "open",
+  name: "claude" | "codex" | "grok" | "kimi" | "crush" | "pi" | "opencode" | "gemini" | "open",
   deps: ResolveDeps = {},
 ): string {
   const env = deps.env ?? process.env;

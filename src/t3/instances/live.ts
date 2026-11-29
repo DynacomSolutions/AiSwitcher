@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
 import { readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
+import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { planT3Instances, type GatewayApp } from "./plan.ts";
 import { syncT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
 
@@ -23,7 +24,11 @@ export async function fetchGatewayApps(admin: Admin): Promise<GatewayApp[]> {
   });
 }
 
-export type LiveSyncOptions = Omit<SyncT3InstancesOptions, "apps" | "gatewayRoot"> & { gatewayRoot?: string };
+export type LiveSyncOptions = Omit<SyncT3InstancesOptions, "apps" | "gatewayRoot"> & {
+  gatewayRoot?: string;
+  /** Receives one audit row per planned instance after the run (owner rule 29 Nov: every T3 provider goes through the gateway). */
+  onAudit?: (rows: AuditRow[]) => void;
+};
 
 /** The scoped credential of the t3-instances scope (`ais gateway instances-token`). It lists apps and hands out app tokens, nothing else. */
 export const INSTANCES_TOKEN_KEY = "AIS_GATEWAY_INSTANCES_TOKEN";
@@ -46,7 +51,8 @@ export async function syncT3InstancesLive(deps: GatewayCliDeps, opts: LiveSyncOp
   const root = opts.gatewayRoot ?? (await setting(deps, "AIS_GATEWAY_PROXY_URL"));
   if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
   const apps = await fetchGatewayApps(admin);
-  const out: LiveSyncOptions & { apps: GatewayApp[] } = { ...opts, apps };
+  const { onAudit, ...syncOpts } = opts;
+  const out: Omit<LiveSyncOptions, "onAudit"> & { apps: GatewayApp[] } = { ...syncOpts, apps };
   let extra: SyncItem[] = [];
   if (scoped && url) {
     // The apps the plan uses, asked one by one, now. A refused or unknown app has no token: the sync skips it and keeps its instance.
@@ -81,5 +87,17 @@ export async function syncT3InstancesLive(deps: GatewayCliDeps, opts: LiveSyncOp
     extra = failed;
   }
   const items = await syncT3Instances({ ...out, gatewayRoot: root, ...(deps.secretsPath ? { secretsPath: deps.secretsPath } : {}) });
+  if (onAudit) onAudit(await auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}) }));
   return [...items, ...extra];
+}
+
+/** `ais gateway t3-instances --audit`: reads the app list now and audits the instances it plans. Writes nothing. */
+export async function auditT3InstancesLive(deps: GatewayCliDeps, opts: Omit<LiveSyncOptions, "onAudit"> = {}): Promise<AuditRow[]> {
+  const scoped = (await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN")) ? undefined : await setting(deps, INSTANCES_TOKEN_KEY);
+  const url = scoped ? await setting(deps, "AIS_GATEWAY_ADMIN_URL") : undefined;
+  const admin = scoped && url ? new Admin(url.replace(/\/+$/, ""), scoped, deps.fetch) : (await connect(deps)).admin;
+  const root = opts.gatewayRoot ?? (await setting(deps, "AIS_GATEWAY_PROXY_URL"));
+  if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
+  const apps = await fetchGatewayApps(admin);
+  return auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}) });
 }

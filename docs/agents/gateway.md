@@ -340,6 +340,42 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
 - **App.** `ais gateway app add <name> --provider=gemini --pool` (or `--identity=`). The style is `gemini` and is filled in.
   A client uses the public Gemini API with the base URL `<proxy>/<app>/v1beta` and the gateway token in `x-goog-api-key`
   (or any header the gateway accepts). `?key=` is never read.
+- **T3 Code (owner rule 29 Nov 2026: every T3 provider goes through the gateway with its gateway app token, never direct).** A
+  gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
+  (pin app `t3-gemini-<identity>`), made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
+  The instance is the registry agent `gemini` (T3 starts it as `gemini --acp`; AIS only sets the executable): on a host the
+  relay launcher `~/.ais/t3/acp/gemini` (`ais gateway t3-acp`), in a pod the binary `gemini` of the toolset. Its environment is
+  `GEMINI_CLI_HOME=<instance folder>`, `GOOGLE_GEMINI_BASE_URL=<proxy>/<app>` (no `/v1beta`), `GOOGLE_GENAI_USE_VERTEXAI=false`
+  and, on a host, `GEMINI_API_KEY=<app token>` (sensitive). In a pod the instance holds no key: the command path is the
+  `t3-agent-adapter` of `.cluster`, which relays the session to an agent pod like grok, kimi and zai. The adapter reads the gateway app
+  from the last path segment of `GOOGLE_GEMINI_BASE_URL`, reads the live app token from its mounted token file and hands it to
+  `agent-run --gateway-app <app> --secret-env T3_MCP_AUTH_GATEWAY`; the agent pod then has `GEMINI_API_KEY` (provider `tokenEnv`) in the
+  process environment, never in argv or logs. This matters because the CLI reads the home `.env` only for a trusted workspace, and a
+  worktree is not trusted (folder trust stays on; AIS never sets `GEMINI_CLI_TRUST_WORKSPACE` and writes no `trustedFolders.json`). The CLI
+  reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env` only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google
+  login). The sync writes `.env` (base URL and app token, mode 0600, also in a pod) and `settings.json`
+  (`security.auth.selectedType` and `enforcedType` = `"gateway"`, `model.name`). Auth type `gateway` of the CLI 0.67.0 uses
+  `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`. The ACP `authenticate` handler
+  ignores `enforcedType`, so the audit checks `selectedType` itself. The CLI has no model list
+  setting, so only the default model is written: the model sync (`syncT3GatewayModels`, `GET <app>/v1beta/models`, key in
+  `x-goog-api-key`) keeps the current default while the gateway serves it, else it takes the first served model.
+  The Gemini CLI is `@google/gemini-cli` in `UPGRADE_SPECS` (managed npm prefix, binary `gemini`, no install script, no native updater).
+  `ais upgrade` installs it only when a gemini T3 instance exists (or a `gemini` shim). Pin: the registry entry in `.cluster` names the version.
+- **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
+  source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
+  and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
+  The audit reads only the keys the sync writes for each kind (`FILE_SPECS` in `audit.ts`): claude `ANTHROPIC_BASE_URL` in
+  `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
+  `[providers.gateway]`, gemini `.gemini/.env` and `.gemini/settings.json`. Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
+  A gemini instance also fails when `selectedType` is not `gateway` or `.gemini/oauth_creds.json` exists. A pod OpenCode chat instance has no
+  `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
+  redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
+  file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero
+  on anything but a pass.
+- **Gemini privacy.** The sync writes `.gemini/settings.json` with `security.auth.enforcedType` and `selectedType` `gateway`
+  (schema of `@google/gemini-cli` 0.67.0), `privacy.usageStatisticsEnabled: false` and `telemetry.enabled: false`.
+- **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
+  models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
 - **Routes served.** `POST /<app>/v1beta/models/<model>:streamGenerateContent?alt=sse`, `:generateContent` and `:countTokens`
   (`v1` and `v1alpha` prefixes work too). `streamGenerateContent` without `?alt=sse` is refused with 400 (`stream_needs_sse`):
   the route streams server-sent events only, and the public JSON-array stream would not be unwrapped. A model id with a slash, also an
@@ -1020,7 +1056,7 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-grok-pool-acp`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
-Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi and Z.ai use the ACP driver only (ids end in `-acp`); Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
 
 Instances token. A pod must not hold the admin token and needs no sealed token per app. The gateway accepts a derived `t3-instances` bearer token on two routes only: `GET /apps` (a reduced view: name, namespace, provider, style, state, target; never owner, models, limits or token data) and `POST /apps/<app>/instance-token`. Every other route answers 401 to it. The token is `HMAC-SHA256(adminToken, "ais-t3-instances-v1")` as hex (`src/gateway/instances-token.ts`); `ais gateway instances-token` prints it. The second route returns the token that the instance uses for that app. The gateway stores hashes only, so the token is derived from the admin token, the app and a 7 day window: the first call in a window adds its hash with an expiry of the window end plus 1 day, later calls in the window return the same token, and the next window gets a new one (every sync run asks again, so a token never runs out). Minted tokens have a prefix that starts with `z`, which the gateway never gives to other tokens. Rotating the app (`POST /apps/<app>/tokens`) caps every minted token at the rotation overlap and changes the next mint (the derivation holds the number of the app's own tokens), so after a leak rotate the app. Rotating the admin token also stops every derived token. A mint deletes the expired minted records of the app. Other tokens of the app are not touched. The route refuses an app outside `AIS_GATEWAY_INSTANCES_NAMESPACES` (default `dev`, empty turns the scope off), or an app that no T3 instance maps to, with 403, and the scope's `GET /apps` lists only those namespaces, answers 404 for a revoked or unknown app, and logs one JSON line per read (event `instance-token`, app, outcome, prefix; never the token). With `AIS_GATEWAY_INSTANCES_TOKEN` set, `ais gateway t3-instances sync` reads the list and every app token from the gateway at each run and writes them to `--token-dir` (mode 0600). The Kimi folder `config.toml` follows a changed token: only `base_url` and `api_key` of `[providers.gateway]` change, the model lines stay.
 

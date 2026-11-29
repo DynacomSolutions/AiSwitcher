@@ -3,7 +3,7 @@
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
 //   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
-//   kimi, zai:     ACP only, `t3-<provider>-<x>-acp`
+//   kimi, zai, gemini: ACP only, `t3-<provider>-<x>-acp`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
@@ -19,7 +19,7 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
 
 export interface PlannedInstance {
   id: string;
@@ -44,6 +44,7 @@ const PROVIDERS: Record<string, ProviderShape> = {
   grok: { kinds: [{ kind: "grok", suffix: "" }, { kind: "acp-grok", suffix: "-acp" }] },
   kimi: { kinds: [{ kind: "acp-kimi", suffix: "-acp" }] },
   zai: { kinds: [{ kind: "acp-zai", suffix: "-acp" }] },
+  gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
 };
 
 const baseId = (provider: string, shape: ProviderShape, who: string): string => (who === "pool" && shape.barePool ? `${provider}-pool` : `t3-${provider}-${who}`);
@@ -87,15 +88,15 @@ export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] 
   return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
 }
 
-const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
+const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
 /**
  * True for an instance id this tool owns: a pool id or `t3-<provider>-...` of a known provider. Usage-only (`-usage`) and
- * ZCode (`t3-zcode-*`) instances are never owned. A kimi or zai id must end in `-acp` (the sync only makes those).
+ * ZCode (`t3-zcode-*`) instances are never owned. A kimi, zai or gemini id must end in `-acp` (the sync only makes those).
  */
 export function isManagedInstanceId(id: string): boolean {
   if (!MANAGED.test(id) || id.endsWith("-usage")) return false;
-  if (/^t3-(?:kimi|zai)-/.test(id)) return id.endsWith("-acp");
+  if (/^t3-(?:kimi|zai|gemini)-/.test(id)) return id.endsWith("-acp");
   return true;
 }
 
@@ -112,7 +113,7 @@ export function instanceIdsFor(provider: string, who: string): string[] {
  */
 export function parseInstanceId(id: string): { provider: string; who: string } | undefined {
   // Lenient on the identity part (T3 and the favourites accept `+`, `:` and `@`): only the sync's removal rule is strict (`isManagedInstanceId`).
-  const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai)-/.test(id) && !id.endsWith("-acp"));
+  const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai|gemini)-/.test(id) && !id.endsWith("-acp"));
   if (!known || /^t3-claude-(?:kimi|zai)(?:-|$)/.test(id)) return undefined;
   for (const [provider, shape] of Object.entries(PROVIDERS)) {
     // Longest suffix first, so `t3-grok-x-acp` is the ACP twin of `t3-grok-x`.

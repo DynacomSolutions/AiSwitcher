@@ -19,6 +19,7 @@ import type { ToolConfig } from "../identities/types.ts";
 import { cyan, dim, green, red, yellow } from "./colors.ts";
 import { spinnerChar, withLiveRender } from "./live.ts";
 import { insideHerdrPane } from "./herdr.ts";
+import { hasGeminiT3Instance } from "../t3/instances/present.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import {
   applyUpgradeEvent,
@@ -128,8 +129,19 @@ async function awaitUpgradeStep<T>(promise: Promise<T>, label: string, log: (mes
   }
 }
 
+/** What the upgrade needs of a tool: its name and the binary it installs. A wrapped tool gives a whole ToolConfig. */
+export interface UpgradeCfg {
+  toolName: string;
+  realBinaryName: ToolConfig["realBinaryName"] | "gemini";
+}
+
+/** The Gemini CLI is not a wrapped tool (no shim, no identities): the gateway provider `gemini` runs it as a T3 Code ACP agent. */
+export const GEMINI_CLI_UPGRADE_CFG: UpgradeCfg = { toolName: "gemini", realBinaryName: "gemini" };
+
 interface UpgradeSpec {
-  cfg: ToolConfig;
+  cfg: UpgradeCfg;
+  /** True when the tool is meant to be installed here although it has no shim (for the Gemini CLI: a gemini T3 instance exists). */
+  presence?: () => Promise<boolean>;
   npmPackage?: string;
   allowedScriptPackages?: string[];
   nativeUpdateArgs?: string[];
@@ -195,12 +207,19 @@ export const UPGRADE_SPECS: UpgradeSpec[] = [
     nativeUpdateArgs: ["upgrade"],
     installer: "npm",
   },
+  // No install scripts exist in the package (checked 0.67.0 and 0.71.1), so no script package is allowed. The CLI has no native updater.
+  {
+    cfg: GEMINI_CLI_UPGRADE_CFG,
+    npmPackage: "@google/gemini-cli",
+    presence: hasGeminiT3Instance,
+    installer: "npm",
+  },
 ];
 
 export interface UpgradeDeps {
   shimExists(toolName: string): Promise<boolean>;
   which(command: string): string | null;
-  resolve(binaryName: ToolConfig["realBinaryName"]): string;
+  resolve(binaryName: UpgradeCfg["realBinaryName"]): string;
   /** herdr is not an AIS shim and has no installer spec: it rides the
    * upgrade list ONLY when already installed (the resolver returns its
    * path). Null = not installed = no row and never an install, so ais
@@ -351,10 +370,15 @@ export async function planUpgrades(
   specs: readonly UpgradeSpec[],
   shimExists: (toolName: string) => Promise<boolean>,
 ): Promise<{ planned: PlannedUpgrade[]; missingShims: UpgradeSpec[] }> {
-  const installed = await Promise.all(specs.map(async (spec) => await shimExists(spec.cfg.toolName)));
+  const installed = await Promise.all(specs.map(async (spec) => (await shimExists(spec.cfg.toolName)) || (spec.presence ? await spec.presence() : false)));
   const missingShims: UpgradeSpec[] = [];
   const present: UpgradeSpec[] = [];
-  specs.forEach((spec, i) => (installed[i] ? present : missingShims).push(spec));
+  // A spec with a presence check has no shim by design (the Gemini CLI): when it is not meant to be installed here it is not
+  // "missing a shim", so it is neither planned nor reported.
+  specs.forEach((spec, i) => {
+    if (installed[i]) present.push(spec);
+    else if (!spec.presence) missingShims.push(spec);
+  });
 
   const leaderFor = new Map<string, string>();
   const planned: PlannedUpgrade[] = present.map((spec) => {
