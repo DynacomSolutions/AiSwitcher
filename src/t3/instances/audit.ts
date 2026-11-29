@@ -4,7 +4,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
-import { planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { parse as parseTomlText } from "smol-toml";
+import { parseDotEnv } from "../../identities/t3-gateway-models.ts";
+import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 
 /**
  * Owner rule 29 Nov 2026: every T3 provider goes through the AIS gateway with its gateway app token, never direct. The audit reads
@@ -12,6 +14,7 @@ import { planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.t
  * named by a 6-character fingerprint at most.
  *
  * pass: every base URL of the instance has the gateway host, and every key the instance holds starts with the gateway prefix.
+ * Only the keys the sync writes for the instance kind are read (see FILE_SPECS), never a whole copied config.
  * fail: a base URL names another host (or none is found), a key has no gateway prefix, or the instance has no gateway token.
  */
 
@@ -33,7 +36,6 @@ const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== nu
 
 const BASE_KEY = /base_?url$/i;
 const SECRET_KEY = /(?:^|_)(?:api_?key|auth_?token|access_?token)$/i;
-const FILES = ["config.toml", "auth.json", "opencode.json", "settings.json", "token", ".env", join(".gemini", ".env")];
 
 export interface Evidence {
   urls: string[];
@@ -49,37 +51,76 @@ function addKeyValue(ev: Evidence, key: string, value: string): void {
   else if (SECRET_KEY.test(key)) ev.secrets.push(v);
 }
 
-function walkJson(ev: Evidence, node: unknown, depth = 0): void {
-  if (depth > 6) return;
-  const o = obj(node);
-  if (!o) {
-    if (Array.isArray(node)) for (const n of node) walkJson(ev, n, depth + 1);
-    return;
-  }
-  for (const [k, v] of Object.entries(o)) {
-    if (typeof v === "string") addKeyValue(ev, k, v);
-    else walkJson(ev, v, depth + 1);
+/**
+ * What the sync writes per kind, and only that is audited. A copied source `settings.json` (claude) or an identity `config.toml`
+ * (codex) can hold unrelated `*_API_KEY` values or MCP `base_url` keys of the user's own; those are not the instance's route to a
+ * provider and never count. Each reader gives the base URLs and keys of ONE file at fixed paths.
+ */
+type FileReader = (ev: Evidence, text: string) => void;
+interface FileSpec {
+  file: string;
+  read: FileReader;
+}
+
+function parseJson(text: string): Json | undefined {
+  try {
+    return obj(JSON.parse(text));
+  } catch {
+    return undefined;
   }
 }
 
-/** Reads one config file for base URLs and keys. JSON by parse, anything else (TOML, dotenv) line by line. */
-export function scanText(ev: Evidence, name: string, text: string): void {
-  if (name === "token") {
-    // A bare token file (grok, opencode folders).
-    if (text.trim() !== "") ev.secrets.push(text.trim());
-    return;
-  }
+function parseToml(text: string): Json | undefined {
   try {
-    walkJson(ev, JSON.parse(text));
-    return;
+    return obj(parseTomlText(text));
   } catch {
-    // not JSON
-  }
-  for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*?)\s*$/.exec(line);
-    if (m) addKeyValue(ev, m[1]!, m[2]!.replace(/^(["'])(.*)\1$/, "$2"));
+    return undefined;
   }
 }
+
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+const at = (root: Json | undefined, ...path: string[]): unknown => path.reduce<unknown>((n, k) => obj(n)?.[k], root);
+const url = (ev: Evidence, v: unknown): void => {
+  const t = str(v)?.trim();
+  if (t) ev.urls.push(t);
+};
+const secret = (ev: Evidence, v: unknown): void => {
+  const t = str(v)?.trim();
+  if (t) ev.secrets.push(t);
+};
+
+/** The bare token file every driver writes into the instance folder. */
+const TOKEN_FILE: FileSpec = { file: "token", read: (ev, text) => secret(ev, text) };
+
+const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
+  claude: [
+    // settings.json: only the gateway env keys the sync sets (ANTHROPIC_BASE_URL; the keys it removes must not hold a vendor key).
+    { file: "settings.json", read: (ev, t) => { const j = parseJson(t); url(ev, at(j, "env", "ANTHROPIC_BASE_URL")); secret(ev, at(j, "env", "ANTHROPIC_API_KEY")); secret(ev, at(j, "env", "ANTHROPIC_AUTH_TOKEN")); } },
+    // Claude keeps the gateway token in the credentials entry, not in settings.json.
+    { file: ".credentials.json", read: (ev, t) => secret(ev, at(parseJson(t), "claudeAiOauth", "accessToken")) },
+    TOKEN_FILE,
+  ],
+  codex: [
+    { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "chatgpt_base_url")); url(ev, at(j, "model_providers", "ais-gateway", "base_url")); } },
+    { file: "auth.json", read: (ev, t) => secret(ev, at(parseJson(t), "tokens", "access_token")) },
+    TOKEN_FILE,
+  ],
+  opencode: [
+    { file: "opencode.json", read: (ev, t) => { const j = parseJson(t); url(ev, at(j, "provider", "gateway", "options", "baseURL")); secret(ev, at(j, "provider", "gateway", "options", "apiKey")); } },
+    TOKEN_FILE,
+  ],
+  grok: [TOKEN_FILE],
+  "acp-grok": [TOKEN_FILE],
+  "acp-zai": [TOKEN_FILE],
+  "acp-kimi": [
+    { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "providers", "gateway", "base_url")); secret(ev, at(j, "providers", "gateway", "api_key")); } },
+    TOKEN_FILE,
+  ],
+  "acp-gemini": [
+    { file: join(".gemini", ".env"), read: (ev, t) => { const e = parseDotEnv(t); url(ev, e.GOOGLE_GEMINI_BASE_URL); secret(ev, e.GEMINI_API_KEY); } },
+    TOKEN_FILE,
+  ],
+};
 
 async function readIf(path: string): Promise<string | undefined> {
   try {
@@ -89,8 +130,8 @@ async function readIf(path: string): Promise<string | undefined> {
   }
 }
 
-/** The evidence of one instance: its settings entry (environment, config) and the config files of its folder. */
-export async function gatherEvidence(entry: Json | undefined, folders: readonly string[]): Promise<Evidence> {
+/** The evidence of one instance: its settings entry (environment, config) and the files its kind has in the instance folders. */
+export async function gatherEvidence(kind: InstanceKind, entry: Json | undefined, folders: readonly string[]): Promise<Evidence> {
   const ev: Evidence = { urls: [], secrets: [], redacted: 0 };
   for (const e of Array.isArray(entry?.environment) ? entry.environment : []) {
     const o = obj(e);
@@ -102,16 +143,11 @@ export async function gatherEvidence(entry: Json | undefined, folders: readonly 
     if (typeof o.value === "string") addKeyValue(ev, o.name, o.value);
   }
   const config = obj(entry?.config);
-  for (const f of folders) {
-    for (const name of FILES) {
-      const text = await readIf(join(f, name));
-      if (text !== undefined) scanText(ev, name, text);
-    }
-  }
-  if (typeof config?.homePath === "string") {
-    for (const name of FILES) {
-      const text = await readIf(join(config.homePath, name));
-      if (text !== undefined) scanText(ev, name, text);
+  const dirs = typeof config?.homePath === "string" ? [...folders, config.homePath] : [...folders];
+  for (const dir of dirs) {
+    for (const spec of FILE_SPECS[kind]) {
+      const text = await readIf(join(dir, spec.file));
+      if (text !== undefined) spec.read(ev, text);
     }
   }
   return ev;
@@ -183,7 +219,7 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       continue;
     }
     const folders = [join(root, p.id)];
-    const ev = await gatherEvidence(entry, folders);
+    const ev = await gatherEvidence(p.kind, entry, folders);
     if (o.tokenDir) {
       const t = (await readIf(join(o.tokenDir, p.app)))?.trim();
       if (t) ev.secrets.push(t);

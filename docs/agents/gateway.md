@@ -318,6 +318,11 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
 - **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
   source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
+  The audit reads only the keys the sync writes for each kind (`FILE_SPECS` in `audit.ts`): claude `ANTHROPIC_BASE_URL` in
+  `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
+  `[providers.gateway]`, gemini `.gemini/.env`. Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
+- **Gemini privacy.** The sync writes `.gemini/settings.json` with `security.auth.enforcedType` and `selectedType` `gemini-api-key`
+  (schema of `@google/gemini-cli` 0.67.0), `privacy.usageStatisticsEnabled: false` and `telemetry.enabled: false`.
 - **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
 - **Routes served.** `POST /<app>/v1beta/models/<model>:streamGenerateContent?alt=sse`, `:generateContent` and `:countTokens`
