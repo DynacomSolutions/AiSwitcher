@@ -340,6 +340,10 @@ back; meeting it is the app's job.
   `agents-zai` without a style change on the app. Before this rule the request went to
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
   `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
+- Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
+  `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`).
+  A request with none has no session row. The console count of running agents covers it through the request ledger (see
+  `console-web.md`, Running agents).
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is

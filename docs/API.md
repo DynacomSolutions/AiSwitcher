@@ -108,26 +108,35 @@ Gives the count of running agents and the agent processes of the console pod.
 
 **The count is `gateway`.** Agent sessions run in many pods, and the console sees only
 its own process table. So the console counts agents from the gateway session ledger
-(admin `GET /usage/sessions`). The rule is one exported constant,
+(admin `GET /usage/sessions`) and from the gateway request ledger (admin
+`GET /usage/models`). The rule is one exported constant,
 `AGENT_ACTIVE_WINDOW_MS` in `src/server/gateway-agents.ts`: an agent is running when
 the gateway served a request of its session in the last 10 minutes. The widget panel
 `agents` counts with the same code, so both show one number. The ledger writes a row
 when a request ends, and the admin API has no in-flight count (the
 `ais_gateway_inflight_requests` gauge is per replica on the proxy listener), so the
-window also covers a request that is still in flight. A client that sends no session
-id is not in the ledger and is not counted.
+window also covers a request that is still in flight. The session ledger holds only requests
+that carry a session id. The gateway reads an id from Claude Code, Codex and OpenCode requests, and from the
+`prompt_cache_key` of a request body. A client that sends no id (for example a grok, kimi or zai client)
+has requests in the request ledger only. Its requests in the window that no listed session explains count as
+one agent for each app, provider and account. This is a floor: the gateway cannot tell several agents of one
+app and account apart without an id. Such an entry has `sessionId: null` and `noSessionId: true`. A read
+of either ledger that fails gives an error, never a smaller count.
 
 - `gateway.total`: the number of running agents, or `null` when the ledger cannot be
   read. `null` always comes with `gateway.error`; a failed read is never `0`.
 - `gateway.rule` and `gateway.windowMinutes`: the rule as text, for example
-  `gateway sessions active in the last 10 min`, and its window.
+  `gateway sessions active in the last 10 min, plus one per app and account with requests but no session id`, and its window.
+- `gateway.noSessionId`: how many of `total` are agents with no session id (one per app,
+  provider and account). `0` when `error` is set.
 - `gateway.groups`: one entry per gateway app and provider: `app`, `provider`,
-  `sessions`, `identities` (the account that served the latest request of each session,
+  `sessions`, `noSessionId` (how many of the sessions have no session id), `identities` (the account that served the latest request of each session,
   with the sessions it serves now, most first) and `lastSeen`. The sessions of all
   groups add up to `total`.
-- `gateway.sessions`: the running sessions themselves, newest request first: `sessionId`, `app`,
+- `gateway.sessions`: the running sessions themselves, newest request first: `sessionId` (`null` for an agent with no
+  session id, which also has `noSessionId: true`), `app`,
   `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`
-  and `requests`. It is the list behind `total` and `groups`.
+  and `requests` (for an agent with no session id: the requests no session explains). It is the list behind `total` and `groups`.
 - `gateway.truncated`: true when the admin cut its session list (at 1000 sessions).
   `total` stays complete; `groups` then cover the newest sessions only.
 - `gateway.asOf`: when the count was read. One read serves every caller for 10 seconds.
@@ -168,14 +177,15 @@ session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
 {
   "gateway": {
     "source": "gateway-sessions",
-    "rule": "gateway sessions active in the last 10 min",
+    "rule": "gateway sessions active in the last 10 min, plus one per app and account with requests but no session id",
     "windowMinutes": 10,
-    "total": 5,                // null with "error" set when the ledger cannot be read
+    "total": 5,                // null with "error" set when a ledger cannot be read
+    "noSessionId": 1,          // agents with no session id, one per app, provider and account
     "groups": [
-      { "app": "agents-claude", "provider": "claude", "sessions": 3,
+      { "app": "agents-claude", "provider": "claude", "sessions": 3, "noSessionId": 0,
         "identities": [{ "identity": "alice", "sessions": 2 }, { "identity": "bob", "sessions": 1 }],
         "lastSeen": "2026-11-30T01:59:00.000Z" },
-      { "app": "agents-codex", "provider": "codex", "sessions": 2,
+      { "app": "agents-codex", "provider": "codex", "sessions": 2, "noSessionId": 1,
         "identities": [{ "identity": "carol", "sessions": 2 }],
         "lastSeen": "2026-11-30T01:55:00.000Z" }
     ],
@@ -628,7 +638,7 @@ group: every row and every stat shows at its real size.
 |---|---|---|
 | `limits` | 5-hour, weekly, monthly and other windows per provider and identity (from `/api/limits`). Pools and retired identities are left out. Warn at 0.8, crit at 0.95. A failed read is a row with status `unknown`. | 300 |
 | `identities` | Login state per identity (from `/api/auth`). Stats count logged in, expiring, expired and not logged in. Retired identities and swap pools are left out. | 300 |
-| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
+| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with requests but no session id)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, and "(n with no session id)" when some have none, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
@@ -987,7 +997,7 @@ Active and historical agent sessions from the gateway session ledger (admin
 `GET /usage/sessions`), from every node. The folders of the console pod hold no
 transcript of an agent that runs in another pod, so the ledger is the list. `days` is the
 lookback (default 7, clamped to 1 to 30). `active=1` keeps the sessions with a request in
-the agent window (`rule`, 10 minutes, the same rule as the running-agent count).
+the agent window (`rule`, 10 minutes, the same window as the running-agent count). The list holds sessions with an id only. An agent with no session id is in the running-agent count of `/api/processes` and not in this list.
 `provider` filters by provider; `identity` matches the account that served the latest
 request or any account that served the session.
 

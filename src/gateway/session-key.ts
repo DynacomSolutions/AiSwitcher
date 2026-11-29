@@ -3,16 +3,21 @@
  * The id is whatever the tool already keeps for its session, so a console can match it to a running agent:
  *   - Claude Code sends `x-claude-code-session-id`, and the same id as `session_id` inside `metadata.user_id` of the body
  *     (a JSON string in current versions, a `..._session_<id>` suffix in older ones). The transcript file is named for it.
- *   - Codex sends `session-id` (also `thread-id`). The rollout file name ends with it.
+ *   - Codex sends `session-id` (also `thread-id`). The rollout file name ends with it. Its Responses body also holds the same
+ *     conversation id as `prompt_cache_key`, near the end, so a request whose header a proxy dropped still gets an id.
+ *   - OpenCode sends `x-opencode-session`, one stable id per conversation (the OpenCode Go endpoint refuses a request without it).
+ *   - Tools that send neither (grok, kimi, zai chat clients) may still send `prompt_cache_key` in the body, the cache key of the
+ *     conversation. A request with no readable id stays out of the session ledger. The console counts such an agent once per
+ *     app and account from the request ledger (`server/gateway-agents.ts`).
  * Nothing here is a secret: the id names a conversation, never a login. Values are shape-checked and length-bound before
  * they reach the ledger.
  */
 
-const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id", "x-session-id"] as const;
+const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id", "x-session-id", "x-opencode-session"] as const;
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
-const BODY_PATTERNS = [/\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/, /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/];
+const BODY_PATTERNS = [/\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/, /\\?"prompt_cache_key\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/, /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/];
 
 /** A header value that looks like a session id, or undefined. */
 export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | undefined {

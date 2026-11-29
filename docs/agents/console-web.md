@@ -89,6 +89,12 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
   console node's own processes (`hostPID`: only that node, never the gateway, the console or a sidecar) stay as a labelled extra
   section of `/api/processes` and never enter the total; the widget does not list them. An unreadable ledger gives an error (`total: null`), never 0.
+  Cause of the 30 Nov miss (19 shown, all `agents-claude`): the session ledger holds only requests with a session id, and the gateway
+  reads an id only from Claude Code, Codex and OpenCode requests (`src/gateway/session-key.ts`). Codex, grok, kimi and zai apps showed
+  requests but no session row, so the gateway read no id from them (the tool sends none, or a proxy drops it). The count now also reads the request ledger (admin `GET /usage/models`)
+  in the same window. Requests of one (app, provider, account) that no listed session explains count as ONE agent with no session
+  id (`noSessionId`, a floor: the gateway cannot split several agents of one app and account). A failed read of either ledger is an
+  error, never a smaller count. The sessions page lists sessions with an id only.
   The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET

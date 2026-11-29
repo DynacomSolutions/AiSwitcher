@@ -38,6 +38,17 @@ describe("session key", () => {
     expect(sessionKeyFromBodyTail(new Uint8Array())).toBeUndefined();
   });
 
+  test("OpenCode header and the prompt cache key of a Responses or chat body are read as the session id", () => {
+    const enc = new TextEncoder();
+    expect(sessionKeyFromHeaders(new Headers({ "x-opencode-session": CODEX_SID }))).toBe(CODEX_SID);
+    const responses = JSON.stringify({ model: "m", input: [], stream: true, prompt_cache_key: CODEX_SID, text: { verbosity: "low" } });
+    expect(sessionKeyFromBodyTail(enc.encode(responses))).toBe(CODEX_SID);
+    // A Claude Code session id keeps priority when both are present, and a key that is not shaped like an id is ignored.
+    const both = JSON.stringify({ prompt_cache_key: CODEX_SID, metadata: { user_id: JSON.stringify({ session_id: SID }) } });
+    expect(sessionKeyFromBodyTail(enc.encode(both))).toBe(SID);
+    expect(sessionKeyFromBodyTail(enc.encode(JSON.stringify({ prompt_cache_key: "short" })))).toBeUndefined();
+  });
+
   test("client family from the user agent", () => {
     expect(clientFamily("claude-cli/2.1.321 (external, sdk-cli)")).toBe("claude-cli");
     expect(clientFamily("codex_exec/0.167.0 (Linux)")).toBe("codex_exec");
