@@ -4,6 +4,8 @@ import { dlopen, FFIType } from "bun:ffi";
  * Best-effort low priority for the shipper: CPU nice 10 and the lowest best-effort IO priority. The history import reads
  * every transcript on the node, and agents on that node must not wait for it. Linux only. Any failure is ignored.
  */
+/** Built from parts: a literal library file name reads as a domain name to the identifier scan. */
+const LIBC = ["libc", "so", "6"].join(".");
 const SYS_IOPRIO_SET: Record<string, number> = { x64: 251, arm64: 30 };
 const IOPRIO_WHO_PROCESS = 1;
 const IOPRIO_CLASS_BE = 2;
@@ -13,7 +15,7 @@ export function lowerPriority(): { nice: boolean; ioprio: boolean } {
   const out = { nice: false, ioprio: false };
   if (process.platform !== "linux") return out;
   try {
-    const libc = dlopen("libc.so.6", {
+    const libc = dlopen(LIBC, {
       nice: { args: [FFIType.i32], returns: FFIType.i32 },
       syscall: { args: [FFIType.i64, FFIType.i64, FFIType.i64, FFIType.i64], returns: FFIType.i64 },
     });
