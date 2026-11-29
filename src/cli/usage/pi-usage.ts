@@ -87,7 +87,6 @@ function partyMemberAttribution(member: string): Omit<PiAttribution, "fraction">
   if (normalised.startsWith("grok") || normalised.startsWith("xai")) return { provider: "xai" };
   if (normalised.startsWith("kimi") || normalised.startsWith("moonshot")) return { provider: "kimi" };
   if (normalised.startsWith("zai") || normalised.startsWith("z-ai") || normalised.startsWith("z.ai")) return { provider: "zai" };
-  if (normalised.startsWith("alibaba") || normalised.startsWith("qwen")) return { provider: "alibaba" };
   if (normalised.startsWith("anthropic")) return { provider: "anthropic" };
   return { provider: "unattributed" };
 }
@@ -164,7 +163,7 @@ export async function fetchPiUsage(identity: Identity): Promise<PiProviderUsage[
         const estimatedCost =
           recordedCost > 0
             ? recordedCost
-            : provider === "zai" || provider === "alibaba" || provider === "opencode-go"
+            : provider === "zai" || provider === "opencode-go"
               ? estimateDetailedModelTokenCost(provider, model, input, output, cacheRead, cacheWrite) ?? 0
               : 0;
         const aggregateKey = `${provider}\u0000${nativeCoverageTool ?? ""}`;

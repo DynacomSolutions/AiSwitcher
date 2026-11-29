@@ -6,28 +6,12 @@
  *
  * Z.ai prices are USD per million tokens from
  * https://docs.z.ai/guides/overview/pricing (checked 8 August 2026).
- * Alibaba's Token Plan endpoint is in Singapore. Its public Model Studio
- * Singapore prices are CNY per million tokens, converted at 6.7682 CNY/USD
- * (checked 8 August 2026). These are estimates, not Token Plan credit
- * deductions: Alibaba documents that credits also depend on request mode,
- * caching, and tool calls.
  */
 export interface ModelTokenPrice {
   cost_per_1m_in: number;
   cost_per_1m_out: number;
   cost_per_1m_in_cached: number;
   cost_per_1m_out_cached: number;
-}
-
-const USD_PER_CNY = 1 / 6.7682;
-
-function cnyPrice(input: number, output: number, cachedInput = input * 0.2): ModelTokenPrice {
-  return {
-    cost_per_1m_in: input * USD_PER_CNY,
-    cost_per_1m_out: output * USD_PER_CNY,
-    cost_per_1m_in_cached: cachedInput * USD_PER_CNY,
-    cost_per_1m_out_cached: 0,
-  };
 }
 
 export const ZAI_MODEL_PRICES: Record<string, ModelTokenPrice> = {
@@ -44,18 +28,6 @@ export const ZAI_MODEL_PRICES: Record<string, ModelTokenPrice> = {
   "glm-4.5": { cost_per_1m_in: 0.6, cost_per_1m_out: 2.2, cost_per_1m_in_cached: 0.11, cost_per_1m_out_cached: 0 },
   "glm-4.5-air": { cost_per_1m_in: 0.2, cost_per_1m_out: 1.1, cost_per_1m_in_cached: 0.03, cost_per_1m_out_cached: 0 },
   "glm-4.5v": { cost_per_1m_in: 0.6, cost_per_1m_out: 1.8, cost_per_1m_in_cached: 0.11, cost_per_1m_out_cached: 0 },
-};
-
-export const ALI_MODEL_PRICES: Record<string, ModelTokenPrice> = {
-  "qwen3.8-max": cnyPrice(14.988, 44.965),
-  // The preview model shares the same public qwen3.8-max estimate.
-  "qwen3.8-max-preview": cnyPrice(14.988, 44.965),
-  "qwen3.7-max": cnyPrice(14.988, 44.965),
-  "qwen3.7-plus": cnyPrice(2.998, 11.991),
-  "qwen3.6-plus": cnyPrice(3.7471, 22.4826),
-  "qwen3.6-flash": cnyPrice(1.87355, 11.2413),
-  "glm-5.2": cnyPrice(10.492, 32.974, 10.492 * 0.25),
-  "deepseek-v4-pro": cnyPrice(17.986, 35.972),
 };
 
 /** OpenCode Go plan models — USD per million tokens from the Go plan's own
@@ -124,9 +96,8 @@ function normaliseOpencodeGoModelId(model: string): string {
   return OPENCODE_GO_MODEL_ALIASES[base] ?? base;
 }
 
-const PROVIDER_PRICES: Partial<Record<"zai" | "alibaba" | "opencode-go", Record<string, ModelTokenPrice>>> = {
+const PROVIDER_PRICES: Partial<Record<"zai" | "opencode-go", Record<string, ModelTokenPrice>>> = {
   zai: ZAI_MODEL_PRICES,
-  alibaba: ALI_MODEL_PRICES,
   "opencode-go": OPENCODE_GO_MODEL_PRICES,
 };
 
@@ -138,8 +109,8 @@ function normaliseModelId(model: string): string {
 /** Returns an estimate for full, uncached input plus output tokens. Crush
  * persists session-level totals only, not the cached-token split, so applying
  * the discounted cached-input rate here would falsely imply that split. */
-export function estimateModelTokenCost(provider: "zai" | "alibaba", model: string, inputTokens: number, outputTokens: number): number | undefined {
-  const prices = provider === "zai" ? ZAI_MODEL_PRICES : ALI_MODEL_PRICES;
+export function estimateModelTokenCost(provider: "zai", model: string, inputTokens: number, outputTokens: number): number | undefined {
+  const prices = ZAI_MODEL_PRICES;
   const price = prices[normaliseModelId(model)];
   if (!price) return undefined;
   return (inputTokens * price.cost_per_1m_in + outputTokens * price.cost_per_1m_out) / 1_000_000;
@@ -309,7 +280,7 @@ export function estimateChatModelTokenCost(
  * new input at the ordinary input rate, while reads receive the provider's
  * cached-input rate. */
 export function estimateDetailedModelTokenCost(
-  provider: "zai" | "alibaba" | "opencode-go",
+  provider: "zai" | "opencode-go",
   model: string,
   inputTokens: number,
   outputTokens: number,

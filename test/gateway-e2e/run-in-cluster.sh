@@ -6,7 +6,7 @@
 #
 #   test/gateway-e2e/run-in-cluster.sh <script> [app]
 #
-#   <script>  claude | codex | kimi | grok | zai | ali | opencode | claude-long-stream
+#   <script>  claude | codex | kimi | grok | zai | opencode | claude-long-stream
 #   [app]     gateway app name, default e2e-<script> (claude-long-stream uses e2e-claude)
 #
 # The app's Secret ais-gateway-<app> must exist in the namespace (ais gateway app add

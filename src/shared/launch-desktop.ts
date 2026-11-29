@@ -18,9 +18,9 @@ import type { ToolConfig } from "../identities/types.ts";
  * (`/Applications/Grok.app` and `/Applications/Kimi*.app` don't exist here,
  * checked 2026-07-17) — so `--desktop` on those wrappers is unverified even
  * as a "best-effort" concept; it will simply fail resolving the app bundle
- * binary if none is installed. zai's and ali's real binary is `crush`, a
+ * binary if none is installed. zai's real binary is `crush`, a
  * terminal-only CLI with no known desktop app bundle either; `--desktop` on
- * zai/ali is wired up structurally for consistency but expected to just
+ * zai is wired up structurally for consistency but expected to just
  * fail resolving `/Applications/Crush.app`, same as grok/kimi.
  */
 export function launchDesktopApp(

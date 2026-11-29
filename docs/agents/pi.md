@@ -66,8 +66,7 @@ dist/core/model-registry.d.ts) rather than assumed:
   refreshed it (the same freshness law kimi-store.ts implements for
   kimi). Source resolution per tool registry: explicit `--<tool>=<name>`
   flag > same-named identity > a registry holding exactly one identity >
-  an honest skip note (never a guess). alibaba-plan rides the same
-  Crush-catalogue translation importPiCredentials uses. amazon-bedrock
+  an honest skip note (never a guess). amazon-bedrock
   gets a permanent honest gap note: pi speaks it, but its auth rides the
   ambient AWS credential chain and AIS holds no Bedrock credential to
   sync (aws-profile.ts is reporting-only by design).
@@ -126,7 +125,7 @@ and pi must remember the last-used model across launches. Design:
   aliases BOTH to its bundled copy in every runtime mode, verified in
   dist/core/extensions/loader.js), with every model remapped to the
   namespaced id and stream/streamSimple delegated to the native
-  implementation. Custom catalogues (alibaba-plan & co.) come from the
+  implementation. Custom catalogues come from the
   identity's models.json, streamed through compat's generic
   `stream`/`streamSimple`.
 - **The attribution law is what unlocked in-app switching.** The 2026-09-11

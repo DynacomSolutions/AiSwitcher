@@ -53,15 +53,6 @@ import { TOKSCALE_TIME_ZONE_NAMES } from "./tokscale-zones.ts";
  *     OPENCODE_CONFIG's extraEnvVarNames) scopes tokscale to exactly that
  *     identity's sessions; confirmed live 2026-09-03 against both storage
  *     formats with no cross-identity leakage.
- *   - ali: has NO tokscale support at all, unlike zai: tokscale has no
- *     "alibaba"/"ali" client id, AND Alibaba's Token plan API has no
- *     documented quota/usage endpoint for tokscale's own separate `usage`
- *     subcommand to hit either (confirmed: no equivalent of zai's
- *     `api.z.ai/api/monitor/usage/quota/limit` was found anywhere in
- *     Alibaba's Model Studio docs). So this always returns `undefined` for
- *     ali; real MESSAGES/INPUT/OUTPUT/COST still come from
- *     `usage/ali-usage.ts`'s local Crush-log reader (same mechanism as
- *     zai-usage.ts), just with no tokscale passthrough fallback available.
  */
 export async function tokscaleInvocationFor(
   toolName: ToolConfig["toolName"],
@@ -105,10 +96,6 @@ export async function tokscaleInvocationFor(
       if (!apiKey) return undefined;
       return { env: { ZAI_API_KEY: apiKey }, clientArgs };
     }
-    case "ali":
-      // No tokscale client, no live quota API to fall back on either (see
-      // this function's own doc comment above).
-      return undefined;
     case "opencode": {
       // tokscale's opencode client resolves its scan root through
       // XDG_DATA_HOME (`<data>/opencode/...`, covering both the legacy
@@ -218,7 +205,7 @@ export async function buildAisTokscaleExportInvocation(
 
 /** The env that points the native exporter at one source's data: the same
  * roots `tokscaleInvocationFor` uses, plus the default OpenCode profile and
- * Pi. Undefined for tools without native capture (Z.ai, Alibaba). */
+ * Pi. Undefined for tools without native capture (Z.ai). */
 export function aisNativeSourceEnv(toolName: ToolConfig["toolName"], identity: Identity | undefined): Record<string, string> | undefined {
   if (!identity) return toolName === "opencode" ? { XDG_DATA_HOME: join(homedir(), ".local", "share") } : undefined;
   switch (toolName) {

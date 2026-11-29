@@ -114,7 +114,7 @@ export async function collectImportEntries(home: string = homedir()): Promise<Im
           if (await exists(join(dir, REVOKED_MARKER_FILE))) add({ abs: join(dir, REVOKED_MARKER_FILE), account, kind: "marker" });
           if (await exists(join(dir, REPLACED_MARKER_FILE))) add({ abs: join(dir, REPLACED_MARKER_FILE), account, kind: "marker" });
         }
-      } else if (tool === "zai" || tool === "ali") {
+      } else if (tool === "zai") {
         const p = join(id.configDir, "crush.json");
         if (await exists(p)) add({ abs: p, account, kind: "hostfile" });
       } else if (tool === "opencode") {

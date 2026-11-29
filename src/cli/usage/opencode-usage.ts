@@ -61,15 +61,14 @@ export interface CredentialIndexEntry {
 }
 
 /** Every AIS identity that holds API credentials, mapped per canonical
- * provider -> key: the NATIVE zai/ali registries first (their crush.json key
+ * provider -> key: the NATIVE zai registry first (their crush.json key
  * makes them the canonical account for that provider), then the opencode
  * registry (data/opencode/auth.json) and the pi registry (auth.json api_key
  * entries — OAuth entries hold no comparable key). */
 export async function identityCredentialIndex(): Promise<CredentialIndexEntry[]> {
-  const { OPENCODE_CONFIG, PI_CONFIG, ZAI_CONFIG, ALI_CONFIG } = await import("../../identities/tool-configs.ts");
+  const { OPENCODE_CONFIG, PI_CONFIG, ZAI_CONFIG } = await import("../../identities/tool-configs.ts");
   const { loadIdentitiesFile } = await import("../../identities/store.ts");
   const { readZaiApiKey } = await import("../../identities/zai-auth.ts");
-  const { readAliApiKey } = await import("../../identities/ali-auth.ts");
   const index: CredentialIndexEntry[] = [];
 
   const nativeKey = (provider: string, read: (configDir: string) => Promise<string | undefined>) => async (configDir: string) => {
@@ -78,7 +77,6 @@ export async function identityCredentialIndex(): Promise<CredentialIndexEntry[]>
   };
   const registries = [
     { config: ZAI_CONFIG, read: nativeKey("zai", readZaiApiKey) },
-    { config: ALI_CONFIG, read: nativeKey("alibaba", readAliApiKey) },
     { config: OPENCODE_CONFIG, read: async (configDir: string) => readProfileCredentials(join(configDir, "data", "opencode", "auth.json")) },
     {
       config: PI_CONFIG,
@@ -112,9 +110,9 @@ export async function identityCredentialIndex(): Promise<CredentialIndexEntry[]>
   return index;
 }
 
-/** The providers whose account is a native identity (zai / ali) rather than
+/** The providers whose account is a native identity (zai) rather than
  * the multi-provider wrapper that happened to call them. */
-const NATIVE_PROVIDER_TOOL: Record<string, ToolConfig["toolName"]> = { zai: "zai", alibaba: "ali" };
+const NATIVE_PROVIDER_TOOL: Record<string, ToolConfig["toolName"]> = { zai: "zai" };
 
 /** The real account behind a pi/opencode per-provider row. The source
  * identity's name is the WRAPPER, not the account: (a) a native identity
@@ -272,7 +270,7 @@ export async function readOpencodeProfileUsage(dbPath: string): Promise<Opencode
       const estimatedCost =
         recordedCost > 0
           ? recordedCost
-          : provider === "zai" || provider === "alibaba" || provider === "opencode-go"
+          : provider === "zai" || provider === "opencode-go"
             ? estimateDetailedModelTokenCost(provider, model, input, output, cacheRead, cacheWrite) ?? 0
             : 0;
 

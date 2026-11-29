@@ -8,8 +8,7 @@ import type { Identity, ToolConfig } from "../../identities/types.ts";
  * never even attempted (binary not resolvable on PATH, or no doctor probe
  * exists yet for this tool; see collect.ts PROBES). "degraded" means the
  * tool itself is fine but its credential pipeline is failing on record
- * (today: ali's console-cookie auto-refresh, see probeAliDoctor): usable
- * right up until the current cookie expires, then not. */
+ * (for example codex's revoked login): usable only until it fails. */
 export type DoctorStatus = "responsive" | "hung" | "unavailable" | "degraded";
 
 export type DoctorToolName = ToolConfig["toolName"] | "aws-spend-guard";

@@ -1,7 +1,6 @@
 import { homedir } from "node:os";
 import { dirname, relative, sep } from "node:path";
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -14,9 +13,9 @@ import type { ToolConfig } from "../identities/types.ts";
 import { REPRODUCIBLE_JUNK_DIR_NAMES } from "../shared/reproducible-paths.ts";
 import type { SyncDirection, SyncScope } from "./types.ts";
 
-export const SYNC_TOOL_CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, ZAI_CONFIG, ALI_CONFIG, PI_CONFIG, OPENCODE_CONFIG];
+export const SYNC_TOOL_CONFIGS = [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, ZAI_CONFIG, PI_CONFIG, OPENCODE_CONFIG];
 
-/** Every tool proxying the `crush` binary: zai and ali today. Sync code that
+/** Every tool proxying the `crush` binary: zai today. Sync code that
  * needs to treat "any crush-backed identity" uniformly (project-local
  * `.crush` data, machine-local `projects.json` exclusion, SQLite snapshot
  * discovery) filters on this instead of hardcoding `toolName === "zai"`, so a
@@ -120,7 +119,7 @@ export function buildSyncFilterArgs(
   // project-local .crush data is synced separately through home-relative
   // include paths below; copying this index verbatim would install /Users
   // paths on Linux or /home paths on macOS. Applies to every crush-backed
-  // tool (zai, ali), not just zai.
+  // tool (zai).
   for (const cfg of CRUSH_BACKED_TOOL_CONFIGS) {
     filters.push(`--exclude=/${configHomeRoot(cfg, home)}/identities/*/data/projects.json`);
   }

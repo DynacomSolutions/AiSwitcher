@@ -352,9 +352,8 @@ export function tokenArgs(tokens: PaneTokens): string[] {
 }
 
 /** Maps the recognised config-dir env vars back to the wrapping tool.
- * Extra vars score lower than a tool's own primary var, so an ali session
- * (which carries crush's vars as extras PLUS ALI_CONFIG_DIR) attributes to
- * ali, not zai. Undefined when nothing matches. */
+ * Extra vars score lower than a tool's own primary var. Undefined when
+ * nothing matches. */
 export function toolFromIdentityEnv(identityEnv: Record<string, string>): string | undefined {
   let best: { tool: string; score: number } | undefined;
   for (const cfg of Object.values(TOOL_CONFIGS)) {

@@ -37,14 +37,13 @@ export function identity(configDir: string, name = "testa"): Identity {
 export function fakeConfig(toolName: ToolConfig["toolName"], registryPath: string): ToolConfig {
   const base: ToolConfig = {
     toolName,
-    realBinaryName: toolName === "zai" || toolName === "ali" ? "crush" : toolName,
+    realBinaryName: toolName === "zai" ? "crush" : toolName,
     envVarName:
       toolName === "claude" ? "CLAUDE_CONFIG_DIR"
       : toolName === "codex" ? "CODEX_HOME"
       : toolName === "grok" ? "GROK_HOME"
       : toolName === "kimi" ? "KIMI_CODE_HOME"
       : toolName === "zai" ? "CRUSH_GLOBAL_CONFIG"
-      : toolName === "ali" ? "ALI_CONFIG_DIR"
       : toolName === "pi" ? "PI_CODING_AGENT_DIR"
       : "OPENCODE_CONFIG_DIR",
     identitiesJsonPath: registryPath,
@@ -52,7 +51,7 @@ export function fakeConfig(toolName: ToolConfig["toolName"], registryPath: strin
     globalMemoryProjection:
       toolName === "claude" ? "claude-append-file"
       : toolName === "codex" ? "codex-developer-instructions"
-      : toolName === "zai" || toolName === "ali" ? "crush-global-context"
+      : toolName === "zai" ? "crush-global-context"
       : toolName === "kimi" ? "kimi-global-agents"
       : toolName === "pi" ? "pi-append-file"
       : "opencode-config-content",

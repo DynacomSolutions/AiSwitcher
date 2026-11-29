@@ -1678,7 +1678,6 @@ describe("native limit answers", () => {
       ["kimi", "openai", "/v1/chat/completions"],
       ["grok", "openai", "/v1/chat/completions"],
       ["zai", "openai", "/v1/chat/completions"],
-      ["ali", "anthropic", "/v1/messages"],
       ["opencode", "openai", "/v1/chat/completions"],
     ] as const;
     for (const [provider, style, path] of cases) {

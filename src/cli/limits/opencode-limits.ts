@@ -25,13 +25,10 @@ export interface OpencodeAuthEntry {
 
 export type OpencodeAuthFile = Record<string, OpencodeAuthEntry>;
 
-/** `zai_coding_plan`/`alibaba_token_plan` are OpenCode's ids for the same
- * upstream plans the zai/ali tools serve — canonicalUsageProvider already
- * aliases them onto zai/alibaba. alibaba is additionally native-covered: the
- * Token plan has no API-key quota endpoint (see ali-limits.ts), so its
- * provider branch comes from the ali tool's console-cookie fetch or not at
- * all. */
-const NATIVE_COVERED_OPENCODE_PROVIDERS = new Set(["alibaba"]);
+/** `zai_coding_plan` is OpenCode's id for the same upstream plan the zai tool
+ * serves — canonicalUsageProvider already aliases it onto zai. No provider is
+ * native-covered at present; the set stays so a future tool can claim one. */
+const NATIVE_COVERED_OPENCODE_PROVIDERS = new Set<string>();
 
 export async function readOpencodeAuth(configDir: string): Promise<OpencodeAuthFile | undefined> {
   try {
@@ -296,7 +293,7 @@ async function fetchableOpencodeCredentials(
  * both OpenCode stores: the v2 opencode.db `credential` table wins per
  * provider, legacy auth.json is the fallback (v2 never writes back to it, so
  * its keys can be stale). Everything else is
- * skipped: native-covered plans (alibaba) get their branch from the tool
+ * skipped: native-covered plans get their branch from the tool
  * that can actually answer, and unknown provider ids are ignored rather
  * than guessed at. With no readable credential store or no fetchable entries
  * the identity contributes nothing to an unscoped report; an explicit

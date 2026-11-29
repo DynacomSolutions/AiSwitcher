@@ -506,14 +506,14 @@ export class UsageTap {
 }
 
 /**
- * Estimated USD cost, or undefined for an unknown model. Z.AI and Ali price
+ * Estimated USD cost, or undefined for an unknown model. Z.AI prices
  * cache reads at their cached-input rate (writes at the input rate); other
  * providers use the chat list prices with separate cache rates.
  */
 export function estimateCost(provider: GatewayProvider, c: UsageCounts): number | undefined {
   if (!c.model) return undefined;
-  if (provider === "zai" || provider === "ali") {
-    return estimateDetailedModelTokenCost(provider === "zai" ? "zai" : "alibaba", c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+  if (provider === "zai") {
+    return estimateDetailedModelTokenCost("zai", c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
   }
   return estimateChatModelTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
 }

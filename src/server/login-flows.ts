@@ -654,7 +654,7 @@ export class LoginFlowManager {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (value === undefined) continue;
-      if (/^(CLAUDE|CODEX|GROK|AI_AGENT|CRUSH|ALI|OPENCODE_(?:SERVER_PASSWORD|SERVER_USERNAME|CLIENT))/i.test(key)) continue;
+      if (/^(CLAUDE|CODEX|GROK|AI_AGENT|CRUSH|OPENCODE_(?:SERVER_PASSWORD|SERVER_USERNAME|CLIENT))/i.test(key)) continue;
       if (key === "AI_PROFILE_SWITCHER_SESSION" || key === "GROK_MEMORY") continue;
       env[key] = value;
     }

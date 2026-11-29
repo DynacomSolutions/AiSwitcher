@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { open, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-export type HerdrChatTool = "claude" | "codex" | "grok" | "kimi" | "zai" | "ali" | "opencode";
+export type HerdrChatTool = "claude" | "codex" | "grok" | "kimi" | "zai" | "opencode";
 export interface HerdrAgentSession {
   agent: string;
   kind: "id" | "path";
@@ -253,10 +253,10 @@ async function findKimiSession(configDir: string, id: string): Promise<string | 
   return null;
 }
 
-async function crushDatabase(configDir: string, tool: "zai" | "ali", id: string): Promise<string | null> {
+async function crushDatabase(configDir: string, tool: "zai", id: string): Promise<string | null> {
   const projectsDoc = await boundedJson(join(configDir, "data", "projects.json"), MAX_PROJECTS_BYTES);
   const projects = Array.isArray(projectsDoc?.projects) ? projectsDoc.projects as { data_dir?: string }[] : [];
-  const provider = tool === "zai" ? "zai" : "alibaba";
+  const provider = tool;
   for (const project of projects.slice(0, MAX_CRUSH_PROJECTS)) {
     if (typeof project.data_dir !== "string") continue;
     const dbPath = join(project.data_dir, "crush.db");
@@ -271,8 +271,8 @@ async function crushDatabase(configDir: string, tool: "zai" | "ali", id: string)
   return null;
 }
 
-async function crushTitle(dbPath: string, tool: "zai" | "ali", id: string): Promise<string | null> {
-  const provider = tool === "zai" ? "zai" : "alibaba";
+async function crushTitle(dbPath: string, tool: "zai", id: string): Promise<string | null> {
+  const provider = tool;
   let db: Database | undefined;
   try {
     db = new Database(dbPath, { readonly: true, create: false });
@@ -316,13 +316,13 @@ export async function readHerdrChatTitle(
   cwd: string,
   session: HerdrAgentSession,
 ): Promise<string | null> {
-  if (!session.value || (session.agent !== tool && !(session.agent === "crush" && (tool === "zai" || tool === "ali")))) return null;
+  if (!session.value || (session.agent !== tool && !(session.agent === "crush" && tool === "zai"))) return null;
   const cacheKey = `${tool}\0${configDir}\0${session.agent}\0${session.kind}\0${session.value}`;
   if (tool === "opencode" && session.kind === "id") {
     const path = join(configDir, "data", "opencode", "opencode.db");
     return cachedTitle(cacheKey, path, async () => { const title = await openCodeTitle(configDir, session.value); if (title) sourceLocations.set(cacheKey, path); return title; });
   }
-  if ((tool === "zai" || tool === "ali") && session.kind === "id") {
+  if (tool === "zai" && session.kind === "id") {
     const path = sourceLocations.get(cacheKey) ?? await crushDatabase(configDir, tool, session.value);
     if (!path) return null;
     sourceLocations.set(cacheKey, path);
@@ -366,7 +366,7 @@ export async function readHerdrChatTitle(
     } catch { /* prompt can still be read */ }
     return lastJsonlPrompt(path!, kimiPrompt);
   }
-  if (tool === "zai" || tool === "ali") {
+  if (tool === "zai") {
     const line = await lastJsonlPrompt(path!, (row) => row.type === "user" ? crushText(row.parts) : null);
     return line;
   }

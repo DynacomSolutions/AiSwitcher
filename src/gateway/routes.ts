@@ -1,4 +1,3 @@
-import { ALI_MODELS } from "../identities/ali-auth.ts";
 import type { GatewayDeps } from "./app.ts";
 import { providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
@@ -25,8 +24,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  *
  * Sources for the provider paths:
  * - models: Anthropic `/v1/models`; Codex `<backend-api/codex>/models` (what the codex CLI calls); the OpenAI-style bases
- *   of kimi, zai, grok and opencode all expose `/models` under their base. ali's Token plan has no model-list endpoint
- *   (see ALI_MODELS in src/identities/ali-auth.ts), so the gateway lists the models AIS knows.
+ *   of kimi, zai, grok and opencode all expose `/models` under their base.
  * - kimi search and fetch: `<coding/v1>/search` and `<coding/v1>/fetch`, the services kimi-cli's SearchWeb and FetchURL
  *   tools call with the same OAuth bearer. Not proven live from this host (no kimi-cli installed): Task 9 style TODO.
  * - speech to text: ChatGPT's `backend-api/transcribe`, the endpoint behind ChatGPT dictation for a ChatGPT login (multipart
@@ -61,7 +59,7 @@ export type Route =
  */
 export type AccountOp = "forward" | "claude-usage" | "claude-org" | "codex-consume";
 
-export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "ali-models" | "claude-style-usage" | "claude-style-profile";
+export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile";
 
 /** Served names a pinned app gets forwarded to the provider instead (the real body of its one identity). */
 export const PIN_FORWARD: Partial<Record<ServedName, string>> = {
@@ -203,8 +201,6 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
     case "gemini":
       // One POST of the project lists a member's models (the adapter's `listRequest`); the id only cuts one entry from it.
       return { kind: "upstream", url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, side: true, models, ...(id === "" ? {} : { modelId: id.slice(1) }) };
-    case "ali":
-      return id === "" ? { kind: "serve", name: "ali-models" } : undefined;
     case "zai":
     case "grok":
     case "opencode": {
@@ -269,8 +265,6 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
     if (provider === "kimi" && /^(?:\/v1)?\/usages$/.test(path)) return { kind: "account", op: "forward", url: `${KIMI_V1}/usages` };
     if (provider === "zai" && /^\/api\/monitor\/.+/.test(path)) return { kind: "account", op: "forward", url: `https://api.z.ai${orig}` };
     if (provider === "opencode" && /^(?:\/v1)?\/usage$/.test(path)) return { kind: "account", op: "forward", url: "https://opencode.ai/zen/go/v1/usage" };
-    // ali has no account endpoint AIS can call with the model key: a clear 404, never a pass-through to the model host.
-    if (provider === "ali" && /^(?:\/v1)?\/(?:usages?|billing)$/.test(path)) return { kind: "deny", status: 404 };
     if (provider === "grok" && /^(?:\/v1)?\/billing$/.test(path)) return { kind: "account", op: "forward", url: "https://cli-chat-proxy.grok.com/v1/billing" };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)?\/rate-limit-reset-credits$/.test(path)) return { kind: "serve", name: "codex-reset-credits" };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)?\/accounts\/check(?:\/[^/]+)?$/.test(path)) return { kind: "serve", name: "codex-accounts-check" };
@@ -327,13 +321,6 @@ export interface ServeContext {
 /** Answers a `serve` route. The result never contains a token, a login identity or an upstream error body. */
 export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<Response> {
   switch (name) {
-    case "ali-models":
-      return json({
-        data: ALI_MODELS.map((m) => ({ type: "model", id: m.id, display_name: m.name, created_at: "1970-01-01T00:00:00Z" })),
-        has_more: false,
-        first_id: ALI_MODELS[0]?.id ?? null,
-        last_id: ALI_MODELS[ALI_MODELS.length - 1]?.id ?? null,
-      });
     case "claude-style-usage":
       return claudeStyleUsage(ctx);
     case "claude-style-profile":

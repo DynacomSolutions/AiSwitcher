@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import type * as React from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ResponsiveBar } from "@nivo/bar";
-import type { BarTooltipProps } from "@nivo/bar";
+import type { ComputedDatum } from "@nivo/bar";
 
 import { IdentityChip } from "@/components/badges";
 import { ProviderIcon, ProviderLabel } from "@/components/provider-icon";
@@ -38,6 +39,8 @@ import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/form
 import { applyPeriod, buildBuckets, periodLabel, providersByTokens, type Bucket, type ChartMetric, type Granularity, type SinceDays } from "@/lib/usage-period";
 import { classifyUsageError, hasPartialUsageCoverage, usageErrorLabel } from "@/lib/usage-summary";
 import { exclusionBadge } from "@/lib/exclusion";
+import { placeTooltip } from "@/lib/tooltip-position";
+import { cn } from "@/lib/utils";
 import type { GatewayUsageResponse, RealCostInfo, TokscaleEntry, UsageResult } from "@/types/api";
 
 
@@ -121,23 +124,24 @@ function StatCard({ label, value, sub }: { label: string; value: string; sub?: s
     <Card className="gap-1 py-4">
       <CardHeader className="px-4">
         <CardDescription>{label}</CardDescription>
-        <CardTitle className="text-xl tabular-nums">{value}</CardTitle>
+        <CardTitle className="text-lg tabular-nums sm:text-xl">{value}</CardTitle>
         {sub ? <p className="text-xs text-muted-foreground">{sub}</p> : null}
       </CardHeader>
     </Card>
   );
 }
 
-function FilterSelect({ label, value, onChange, options, width = "w-40" }: {
+function FilterSelect({ label, value, onChange, options, className = "sm:w-40" }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
   options: { value: string; label: string; provider?: boolean }[];
-  width?: string;
+  /** Width from the sm breakpoint up; below it the control fills its grid cell. */
+  className?: string;
 }) {
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className={`${width} h-8 text-xs`} aria-label={label}>
+      <SelectTrigger className={cn("h-8 w-full text-xs", className)} aria-label={label}>
         <SelectValue placeholder={label} />
       </SelectTrigger>
       <SelectContent>
@@ -166,8 +170,56 @@ const CHART_THEME = {
   grid: { line: { stroke: "var(--border)", strokeWidth: 1 } },
 };
 
+/** Where the pointer touched a bar, in viewport coordinates, and which bar segment it was. */
+interface ChartHover {
+  x: number;
+  y: number;
+  datum: ComputedDatum<Bucket>;
+}
+
+/** A tooltip that stays inside the viewport at every width. nivo's own tooltip
+ * is absolutely placed inside the chart and never checks the screen edge, so the
+ * chart draws its tooltip here: fixed to the viewport, measured, then clamped or
+ * flipped by `placeTooltip` before the browser paints it. */
+function ChartTooltip({ x, y, children }: { x: number; y: number; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    const { left, top } = placeTooltip({ x, y }, { width, height }, { width: document.documentElement.clientWidth, height: window.innerHeight });
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    el.style.visibility = "visible";
+  });
+  return (
+    <div
+      ref={ref}
+      role="tooltip"
+      style={{ left: 0, top: 0, visibility: "hidden" }}
+      className="pointer-events-none fixed z-50 w-max max-w-[calc(100vw-1rem)] rounded-lg border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md"
+    >
+      {children}
+    </div>
+  );
+}
+
 function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; providers: string[]; metric: ChartMetric }) {
   const formatValue = metric === "cost" ? formatMoney : formatTokens;
+  const [hover, setHover] = useState<ChartHover | null>(null);
+  // New data can remove the hovered bar without a mouseleave, so a data change clears the tooltip.
+  const [hoverData, setHoverData] = useState(buckets);
+  if (hoverData !== buckets) {
+    setHoverData(buckets);
+    setHover(null);
+  }
+  // The tooltip is fixed to the viewport, so a scroll would leave it behind its bar.
+  useEffect(() => {
+    if (!hover) return;
+    const hide = () => setHover(null);
+    window.addEventListener("scroll", hide, { capture: true, passive: true });
+    return () => window.removeEventListener("scroll", hide, { capture: true });
+  }, [hover]);
   const keys = useMemo(
     () => [...providers, ...(buckets.some((b) => (b.other as number) > 0) ? ["other"] : [])],
     [buckets, providers],
@@ -178,6 +230,11 @@ function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; provide
     return buckets.filter((_, i) => i % step === 0).map((b) => b.date);
   }, [buckets]);
   const colourOf = (key: string) => CHART_PALETTE[keys.indexOf(key) % CHART_PALETTE.length];
+
+  const rows = hover
+    ? keys.map((key) => ({ key, value: Number(hover.datum.data[key] ?? 0) })).filter((row) => row.value > 0)
+    : [];
+  const total = rows.reduce((sum, row) => sum + row.value, 0);
 
   return (
     <div className="h-72 w-full">
@@ -202,34 +259,31 @@ function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; provide
         enableGridY
         enableLabel={false}
         theme={CHART_THEME}
-        tooltip={(props: BarTooltipProps<Bucket>) => {
-          const rows = keys
-            .map((key) => ({ key, value: Number(props.data[key] ?? 0) }))
-            .filter((row) => row.value > 0);
-          const total = rows.reduce((sum, row) => sum + row.value, 0);
-          return (
-            <div className="w-max rounded-lg border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md">
-              <p className="whitespace-nowrap font-mono font-medium">{props.data.date}</p>
-              <ul className="mt-1.5 space-y-0.5">
-                {rows.map((row) => (
-                  <li
-                    key={row.key}
-                    className={`flex items-center gap-2 whitespace-nowrap ${row.key === String(props.id) ? "font-semibold" : "text-muted-foreground"}`}
-                  >
-                    <span className="size-2.5 shrink-0 rounded-sm" style={{ background: colourOf(row.key) }} />
-                    <span>{row.key}</span>
-                    <span className="ml-auto pl-4 tabular-nums">{formatValue(row.value)}</span>
-                  </li>
-                ))}
-              </ul>
-              <div className="mt-1.5 flex items-center gap-2 whitespace-nowrap border-t pt-1.5 font-bold">
-                <span>Total</span>
-                <span className="ml-auto pl-4 tabular-nums">{metric === "cost" ? `${formatMoney(total)} est.` : `${formatTokens(total)} tokens`}</span>
-              </div>
-            </div>
-          );
-        }}
+        tooltip={() => null}
+        onMouseEnter={(datum, event) => setHover({ x: event.clientX, y: event.clientY, datum })}
+        onMouseLeave={() => setHover(null)}
       />
+      {hover ? (
+        <ChartTooltip x={hover.x} y={hover.y}>
+          <p className="whitespace-nowrap font-mono font-medium">{hover.datum.data.date}</p>
+          <ul className="mt-1.5 space-y-0.5">
+            {rows.map((row) => (
+              <li
+                key={row.key}
+                className={`flex min-w-0 items-center gap-2 ${row.key === String(hover.datum.id) ? "font-semibold" : "text-muted-foreground"}`}
+              >
+                <span className="size-2.5 shrink-0 rounded-sm" style={{ background: colourOf(row.key) }} />
+                <span className="min-w-0 truncate">{row.key}</span>
+                <span className="ml-auto shrink-0 whitespace-nowrap pl-4 tabular-nums">{formatValue(row.value)}</span>
+              </li>
+            ))}
+          </ul>
+          <div className="mt-1.5 flex items-center gap-2 whitespace-nowrap border-t pt-1.5 font-bold">
+            <span>Total</span>
+            <span className="ml-auto pl-4 tabular-nums">{metric === "cost" ? `${formatMoney(total)} est.` : `${formatTokens(total)} tokens`}</span>
+          </div>
+        </ChartTooltip>
+      ) : null}
     </div>
   );
 }
@@ -472,17 +526,17 @@ export function UsagePage() {
       ) : null}
 
       {ready ? (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap">
           <FilterSelect label="Provider" value={provider} onChange={setProvider} options={[{ value: "all", label: "All providers" }, ...providerOptions.map((p) => ({ value: p, label: p, provider: true }))]} />
           <FilterSelect label="Identity" value={identity} onChange={setIdentity} options={[{ value: "all", label: "All identities" }, ...identityOptions.map((i) => ({ value: i, label: i }))]} />
-          <FilterSelect label="Model" value={model} onChange={setModel} options={[{ value: "all", label: "All models" }, ...modelOptions.map((m) => ({ value: m, label: m }))]} width="w-52" />
-          <FilterSelect label="Period" value={String(since)} onChange={(v) => setSince(Number(v) as SinceDays)} options={SINCE_OPTIONS.map((o) => ({ value: String(o.value), label: o.label }))} width="w-32" />
+          <FilterSelect label="Model" value={model} onChange={setModel} options={[{ value: "all", label: "All models" }, ...modelOptions.map((m) => ({ value: m, label: m }))]} className="col-span-2 sm:col-span-1 sm:w-52" />
+          <FilterSelect label="Period" value={String(since)} onChange={(v) => setSince(Number(v) as SinceDays)} options={SINCE_OPTIONS.map((o) => ({ value: String(o.value), label: o.label }))} className="sm:w-32" />
           {hasActiveFilter ? (
-            <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={reset}>
+            <Button variant="ghost" size="sm" className="h-8 justify-self-start text-xs" onClick={reset}>
               Reset filters
             </Button>
           ) : null}
-          <span className="ml-auto text-xs text-muted-foreground">
+          <span className="col-span-2 px-1 text-xs tabular-nums text-muted-foreground sm:ml-auto sm:px-0">
             {shown.length} of {results.length} series
           </span>
         </div>

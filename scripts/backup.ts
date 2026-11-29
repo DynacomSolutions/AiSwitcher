@@ -21,7 +21,6 @@ const BACKUP_GROUPS = {
   grok: [".grok"],
   kimi: [".kimi-code"],
   zai: [".zai"],
-  ali: [".ali"],
   pi: [".pi"],
   opencode: [".opencode"],
   // The AIS gateway's member store: once identities are routed through the gateway

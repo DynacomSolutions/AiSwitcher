@@ -61,7 +61,7 @@ const KEY_VALUE_CREDENTIAL_PATTERN =
   /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|password)\s*["']?\s*[:=]\s*["']([A-Za-z0-9_./+=-]{12,})["']/gi;
 
 // A plain lowercase, hyphen/underscore-joined run of short "words" (up to 5)
-// reads as a descriptive placeholder ("codex-access", "ali-plan-key"), not a
+// reads as a descriptive placeholder ("codex-access", "zai-plan-key"), not a
 // real credential: real tokens are effectively random, so a genuine one
 // only matches this by chance far less often than fixtures use this style.
 function looksLikePlaceholder(value: string): boolean {

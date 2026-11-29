@@ -78,9 +78,7 @@ export async function runPassthrough(flags: ParsedArgs["flags"], tokscaleArgs: s
     const reason =
       target.toolName === "zai"
         ? "no Z.ai API key configured for this identity yet — run `ais identities update --tool=zai --api-key=<key>`"
-        : target.toolName === "ali"
-          ? "tokscale has no client for ali, and Alibaba's Token plan has no documented quota API for its own `usage` subcommand to hit either"
-          : `tokscale has no client for "${target.toolName}" yet`;
+        : `tokscale has no client for "${target.toolName}" yet`;
     throw new CliUsageError(`${reason} — usage tracking not supported.`);
   }
   const { env, clientArgs } = invocation;

@@ -505,7 +505,6 @@ describe("swap pool attribution cache: appended transcripts", () => {
 describe("pi/opencode provider rows map to the real account", () => {
   const index: CredentialIndexEntry[] = [
     { tool: "zai", identity: id("zai-main"), credentials: new Map([["zai", "KEY_A"]]) },
-    { tool: "ali", identity: id("ali-main"), credentials: new Map([["alibaba", "KEY_B"]]) },
     { tool: "opencode", identity: id("wrapper-oc"), credentials: new Map() },
     { tool: "pi", identity: id("holder"), credentials: new Map([["zai", "KEY_A"]]) },
     { tool: "pi", identity: id("stranger"), credentials: new Map([["zai", "KEY_X"]]) },
@@ -513,7 +512,7 @@ describe("pi/opencode provider rows map to the real account", () => {
 
   test("keyless source with a single native account is re-attributed", () => {
     expect(pickProviderAccount(index, "opencode", id("wrapper-oc"), "zai").name).toBe("zai-main");
-    expect(pickProviderAccount(index, "pi", id("wrapper"), "alibaba").name).toBe("ali-main");
+    expect(pickProviderAccount(index, "pi", id("wrapper"), "zai").name).toBe("zai-main");
   });
   test("a matching key wins; a different key keeps the source; other providers untouched", () => {
     expect(pickProviderAccount(index, "pi", id("holder"), "zai").name).toBe("zai-main");
