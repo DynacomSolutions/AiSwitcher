@@ -59,6 +59,7 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "getambassador.io", reason: "Emissary-ingress Mapping API group used in apiVersion fields (k8s/*.yaml)" },
   { domain: "w3.org", reason: "SVG namespace URI required by the SVG spec, not a network endpoint (apps/web/index.html)" },
   { domain: "bigmodel.cn", reason: "Zhipu/Z.ai China-region API endpoint, alongside the global z.ai endpoint (AGENTS.md)" },
+  { domain: "libc.so", reason: "file name of the Linux C library, passed to dlopen in src/gateway/transcripts/io-priority.ts; not a host and never contacted" },
   { domain: "archlinux.org", reason: "Arch Linux Archive and mirrors pinned by the live image build recipe (image/pins.env, image/build/bootstrap.sh)" },
   { domain: "pkgbuild.com", reason: "Arch Linux infrastructure hosts: official ISO mirror (geo.mirror), used as the first download host for the bootstrap tarball by the live image build (image/pins.env, image/build/bootstrap.sh)" },
   { domain: "seblu.net", reason: "history only: an early commit of the live image download fix named this Arch Linux Archive mirror (ala.seblu.net), which did not resolve from CI and is no longer used; the per-commit scan reads old commits with this list" },
