@@ -184,6 +184,9 @@ src/
     gateway-models.ts      `GET /api/models` and `/api/models/:id`: read-only proxy of the gateway
                             `GET /models-check` (index counts and one entry; `configured: false`
                             without a gateway admin)
+    transcripts/           `GET /api/transcripts/status|sessions|transcript`: the transcript archive read
+                            side (archive.ts: Postgres index + object store + gateway ledger join, part
+                            checks; routes.ts). Reads no local folder. See gateway.md, "Transcript archive"
     serve.ts               Bun.serve wiring + server.json lifecycle (pid/port/token) +
                             findDistDir() discovery of the built WebUI
     guard.ts               request hardening: loopback Host allowlist (DNS-rebinding),
@@ -277,6 +280,10 @@ src/
                              pods, acp.ts, frames.ts extension frames, catalog.ts picker list, token.ts per-chat
                              MCP token), frame types in src/browser/chat-protocol.ts, wiring in src/gateway/serve.ts.
                              Feature guide: docs/agents/browser.md
+                           Transcript archive: src/gateway/transcripts/ (classify.ts which files, shipper.ts append-only
+                             parts with resume and divergence, index-store.ts Postgres index, object-store.ts S3 client,
+                             serve.ts loop plus /healthz and /metrics; run by `ais gateway transcript-ship` in
+                             src/cli/gateway/transcript-ship.ts; migration 0025_transcripts). See gateway.md, "Transcript archive"
                            Model list check: src/gateway/models-check.ts (per identity and pool: the
                              provider list against the list of each app, with the result of each
                              stage; reuses models-union.ts and routes.ts), admin route

@@ -1076,6 +1076,83 @@ Contract notes:
 - Per-tool support matches the tree (claude, codex, pi, grok, kimi, zai,
   ali); opencode answers `400` with an honest "no reader" message.
 
+### Transcript archive
+
+Sessions of every agent node, past and live, read from the Postgres index and the HoardDB object store (never from a local folder),
+joined with the gateway ledger. Design: `docs/agents/gateway.md`, "Transcript archive". All routes need the console guard, send
+`cache-control: no-store`, and are read only.
+
+`GET /api/transcripts/status`
+
+```jsonc
+{
+  "enabled": true,                  // false when the console has no archive settings
+  "missing": ["AIS_TRANSCRIPT_STORE_URL"],   // only when enabled is false: variable names, never values
+  "nodes": [
+    {
+      "node": "node-a",
+      "filesTotal": 4000, "filesShipped": 120, "bytesTotal": 912345678, "bytesShipped": 31234567,
+      "filesDiverged": 0,           // sessions with a newer generation after a rewrite
+      "failures": 2, "lastError": "object store put failed (EIO)",   // class and code only
+      "lastShipAt": "2026-11-30T03:10:00.000Z", "lastScanAt": "2026-11-30T03:10:20.000Z",
+      "importComplete": false,
+      "importLabel": "import 120 of 4000 files"   // null once importComplete is true
+    }
+  ],
+  "generatedAt": "2026-11-30T03:10:30.000Z"
+}
+```
+
+`GET /api/transcripts/sessions?tool=&identity=&node=&days=30&limit=200`
+
+All filters are optional. `days` 1 to 3650 (default 30) keeps the sessions whose last event (else last ship) is in the window. `limit`
+1 to 1000 (default 200). Newest first. One row for each node, tool, identity, project key and session id: the newest generation. Answers
+`503` when the archive is not configured.
+
+```jsonc
+{
+  "enabled": true, "days": 30,
+  "sessions": [
+    {
+      "node": "node-a", "tool": "claude", "identity": "work",
+      "projectKey": "-srv-example-repo",          // "_" when the tool has no grouping (codex, kimi)
+      "sessionId": "9b6f...",                     // a Claude or Kimi subagent is "<session>/<agent>"
+      "generation": 0,                            // 1 and above after a rewrite
+      "bytes": 123456, "parts": 3,
+      "firstEventAt": "2026-11-30T02:00:00.000Z", "lastEventAt": "2026-11-30T03:09:00.000Z", "lastShippedAt": "2026-11-30T03:10:00.000Z",
+      "divergedGenerations": 0,
+      "ledger": {                                  // null when the gateway ledger holds no served request for this session id
+        "provider": "claude", "app": "pool-a", "activeIdentity": "work",
+        "turns": 12, "tokens": 3456,
+        "estCostUsd": 1.5, "estimate": true,       // an ESTIMATE from the ledger, never a provider bill
+        "firstTs": "...", "lastTs": "..."
+      }
+    }
+  ],
+  "nodes": [ /* the same node rows as /status */ ],
+  "generatedAt": "..."
+}
+```
+
+`GET /api/transcripts/transcript?node=&tool=&identity=&project=&id=&generation=&tail=500`
+
+`node`, `tool`, `identity`, `project` (the `projectKey`) and `id` (the `sessionId`) are required and come from the sessions list. `generation`
+is optional (default: the newest). `tail` 1 to 2000 (default 500). The answer is the same `transcript` object as `/api/sessions/transcript`
+for Claude and Codex (`session`, `turns`, `totalTurns`, `truncated`, `inProgress`). Other tools answer `transcript: { raw: [...lines], session,
+truncated }`. A session larger than the read window (4 MiB by default) returns the newest part: `archive.windowed` is `true`,
+`truncated` is `true`, and `totalTurns` counts the window only.
+
+```jsonc
+{
+  "transcript": { /* as above */ },
+  "archive": { "node": "node-a", "generation": 0, "bytes": 123456, "parts": 3, "windowStart": 0, "windowed": false,
+               "lastShippedAt": "...", "ledger": { /* as in the list, or null */ } }
+}
+```
+
+Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
+object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
+
 ### Session ingest (gateway admin API)
 
 The shipper of `backup-client` sends the index rows of the session transcripts it stored as part objects. These routes

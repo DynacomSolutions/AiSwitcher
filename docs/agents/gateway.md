@@ -1908,6 +1908,107 @@ cwd, project, model, times, message count, parent). It is off by default.
   `ais_sessions_indexer_last_success_timestamp_seconds`, `ais_sessions_enrich_leader`, and, on the leader only,
   `ais_sessions_unindexed_files`, `ais_sessions_unindexed_bytes`, `ais_sessions_enrich_lag_seconds`.
 
+## Transcript archive (`src/gateway/transcripts/`, board row 23.451, release 2)
+
+Agent pods run on several nodes and write their transcripts under the host folder `.data/_host/identities` of their node. The
+console pod sees one node only. The transcript shipper moves every transcript to the HoardDB object store, and the console reads
+them back from there. It is a separate set of tables from the session store above (`ais_session_*`, age encrypted, shipped by
+`backup-client`): the archive tables are `ais_transcript_*` (migration `0025_transcripts`) and the objects are gzip only. Do not
+mix the two. Owner rule: transcripts and ledger live in HoardDB (Postgres for the index, the object store for the bytes), retention keeps all.
+
+### The shipper (`ais gateway transcript-ship`)
+
+One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on every node. Same binary as the gateway.
+
+- Read only. It opens every local file with `open(path, "r")` and never writes, renames, truncates or deletes one. It does not follow symlinks.
+  The mount must be read only too. A test makes the whole tree read only and checks that content, size, times and names stay the same.
+- Which files: `classify.ts`. `claude/<identity>/projects/<project-key>/<session>.jsonl` (also the sibling folder
+  `claude/<identity>.projects/<project-key>/`, and `subagents/**/agent-<id>.jsonl`), `codex/<identity>/sessions/**/rollout-*.jsonl`
+  (and `archived_sessions/`), `pi/<identity>/sessions/<bucket>/*.jsonl`, `grok/<identity>/sessions/<bucket>/<id>/chat_history.jsonl`,
+  `kimi/<identity>/sessions/**/agents/<agent>/wire.jsonl`. Tools that keep sessions in a database (zai, ali, opencode) ship nothing.
+  A new tool layout needs a new case in `classifyTranscript` and a `WALK_DIRS` entry.
+- Append only parts. A part is a byte range cut at a line end, at most `AIS_TRANSCRIPT_PART_BYTES` (4 MiB; one longer line goes over).
+  The object key is `<tool>/<identity>/<project-key>/<session-id>/<offset>-<end>.jsonl.gz` (`g<n>/` before the range for generation n > 0;
+  a segment holds only `A-Za-z0-9._-`, every other byte is `%XX`). A Claude or Kimi subagent session id is `<session>/<agent>`.
+  The object goes first, then the index row. A crash between the two leaves an object with no row: the next pass finds the key, checks that
+  the stored bytes hash the same, and adopts it. A key that holds other bytes is a conflict: the shipper starts a new generation. It never
+  overwrites an object and never deletes one (the store interface has no delete).
+- Index (Postgres, `PgTranscriptIndex`): `ais_transcript_file` (one row per node, tool, identity, project key, session id and generation, with the
+  relative path, the cursor `shipped_bytes`, head hash, first and last event time, `diverged_at`), `ais_transcript_part` (one row per
+  part: offsets, plain and stored bytes, line count, `sha256` of the plain bytes, tail hash, object key, first and last event time,
+  `shipped_at`) and `ais_transcript_node` (progress and health per node). The cursor moves forward only, by compare and set in one
+  transaction with the part row, so two shippers of one node never ship one range twice. The first and last event time come from the
+  `timestamp` of the first and last lines of the part (best effort, null when a line has none).
+- Resume: after a restart the shipper loads the cursors of its node from the index and ships from there. Before it appends, it reads the
+  head and the last shipped bytes again and compares their hashes.
+- Divergence: a file that is shorter than its cursor, or whose head or last shipped bytes changed, is `diverged`. The shipper logs it
+  (no content), sets `diverged_at` and `divergence` on the generation, opens the next generation and ships the file from byte 0 under `g<n>/`.
+  The old generation and its objects stay. The console reads the newest generation, and an older one with `?generation=`.
+  Not detected: a change in the middle of a shipped file that leaves the head and the last bytes as they were.
+- Live files: a file ships at most once per `AIS_TRANSCRIPT_FLUSH_GAP_SECONDS` (30), unless a whole part is waiting. A last line without a
+  line end waits, and ships alone when the file did not change for `AIS_TRANSCRIPT_SETTLE_SECONDS` (300).
+- History import: the first pass walks the whole root and ships everything, newest file first, with `AIS_TRANSCRIPT_CONCURRENCY` (3) files at
+  once. The process sets CPU nice 10 and the lowest best-effort IO class (`io-priority.ts`, Linux, best effort). The node row in
+  `ais_transcript_node` counts `files_total`, `files_shipped`, `bytes_total`, `bytes_shipped`, `failures` and `last_ship_at`, and sets
+  `import_complete_at` once, in the first pass that leaves nothing pending. A failed file waits (30 s, doubling, at most 15 minutes) and the
+  other files go on. The error text holds the class and the code only, never a path, an endpoint or a key.
+- Settings (environment; a missing required one stops the start and the error names the variable, never a value):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AIS_TRANSCRIPT_ROOT` | required | Read-only mount of the agent identity folders. `.cluster` mounts the host folder at `/agent-identities`. |
+| `AIS_TRANSCRIPT_NODE` | required | Node name, from the downward API (`spec.nodeName`). Labels index rows and metrics. |
+| `AIS_TRANSCRIPT_STORE_URL` | required | S3 endpoint of the HoardDB object store (Bun `S3Client`, SigV4). Set by `.cluster`, never hard-coded. |
+| `AIS_TRANSCRIPT_BUCKET` | `ais-agent-transcripts` | Bucket. |
+| `AIS_TRANSCRIPT_ACCESS_KEY_ID`, `AIS_TRANSCRIPT_SECRET_ACCESS_KEY` | required | Write key, from a Secret. |
+| `AIS_TRANSCRIPT_REGION` | `auto` | S3 region. |
+| `AIS_GATEWAY_DATABASE_URL` | required | The gateway Postgres. The shipper runs the migrations at start, like a gateway replica. |
+| `AIS_TRANSCRIPT_HEALTH_PORT` | `9464` | Port of `/healthz` and `/metrics` (all interfaces; the kubelet probes the pod address). |
+| `AIS_TRANSCRIPT_SCAN_SECONDS` | `20` | Pause between two passes. |
+| `AIS_TRANSCRIPT_CONCURRENCY` | `3` | Files shipped at once (1 to 16). |
+| `AIS_TRANSCRIPT_FLUSH_GAP_SECONDS`, `AIS_TRANSCRIPT_SETTLE_SECONDS`, `AIS_TRANSCRIPT_PART_BYTES`, `AIS_TRANSCRIPT_RETRY_SECONDS` | 30, 300, 4194304, 30 | See above. |
+| `AIS_TRANSCRIPT_STUCK_MINUTES`, `AIS_TRANSCRIPT_UNREACHABLE_MINUTES` | 10, 10 | Health limits (below). |
+
+### Health and metrics
+
+- `GET /healthz` answers 200 `ok`, or 503 with the reasons: the loop made no progress for `AIS_TRANSCRIPT_STUCK_MINUTES` (every file done, every
+  pass start and end counts as progress, so a long import is not "stuck"), or the object store or Postgres failed and had no success for
+  `AIS_TRANSCRIPT_UNREACHABLE_MINUTES`. Use it as the `livenessProbe` (generous timeout) and as the `readinessProbe`.
+- `GET /metrics` (Prometheus text, label `node`): `ais_transcript_files_pending`, `ais_transcript_bytes_pending`,
+  `ais_transcript_last_ship_timestamp_seconds` (0 before the first ship), `ais_transcript_ship_failures_total`, and the extras
+  `ais_transcript_files_total`, `ais_transcript_bytes_total`, `ais_transcript_files_diverged`, `ais_transcript_last_scan_timestamp_seconds`.
+  Scrape it into VictoriaMetrics next to the other node metrics.
+- Suggested alert rules for `.cluster` (watchdog):
+
+```
+- alert: AisTranscriptShipperBehind
+  expr: ais_transcript_bytes_pending > 0 and (time() - ais_transcript_last_ship_timestamp_seconds) > 900
+  for: 5m
+  annotations: { summary: "Transcript shipper on {{ $labels.node }} is more than 15 minutes behind" }
+- alert: AisTranscriptShipFailures
+  expr: increase(ais_transcript_ship_failures_total[30m]) > 10
+- alert: AisTranscriptShipperRestarting
+  expr: increase(kube_pod_container_status_restarts_total{container="transcript-ship"}[30m]) > 2
+```
+
+  A node with no transcript metric at all is also a gap: alert on `absent` per node, or on a node that runs `ais-gateway-node` and has no sample.
+
+### Console read (`src/server/transcripts/`)
+
+The console reads the archive through the index and the object store, never from a local folder. Routes: `GET /api/transcripts/status`,
+`/sessions` and `/transcript` (wire contract in `docs/API.md`, "Transcript archive"). The Sessions page shows the archive panel
+(`apps/web/src/components/transcript-archive.tsx`): per node "import x of y files" until `import_complete_at` is set, then the
+sessions of every node, past and live, joined with the gateway ledger (`gateway_usage` by `session_key`; cost is an ESTIMATE).
+
+- Settings: `AIS_TRANSCRIPT_DATABASE_URL` (else `AIS_GATEWAY_DATABASE_URL`), `AIS_TRANSCRIPT_STORE_URL`, `AIS_TRANSCRIPT_BUCKET`,
+  `AIS_TRANSCRIPT_REGION`, and the read key `AIS_TRANSCRIPT_READ_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY` (else the
+  shipper key names). Prefer a read-only key for the console. With a setting missing, `/status` answers `enabled: false` with the names
+  of the missing variables and the data routes answer 503. `AIS_TRANSCRIPT_READ_WINDOW_BYTES` (4 MiB, at most 16 MiB) is the tail window of a transcript.
+- A transcript read takes the last parts that fill the window, fetches each, gunzips it and checks its length and SHA-256 against the index
+  row, then gives the lines to the same normalisers as the file reader (Claude and Codex). Other tools return raw lines. A part that fails a
+  check is a 502, never short or wrong text. Parts must be contiguous and reach the cursor.
+- Do not add a path that reads a local root for this page. Do not delete or rewrite an archive object or row from the console.
+
 ## Console Sessions page from the database (`src/server/sessions-db/`)
 
 The console Sessions page (`/api/sessions/tree`, `/api/sessions/transcript`) can read the session store instead of the host

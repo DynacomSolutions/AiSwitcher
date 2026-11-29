@@ -30,6 +30,9 @@ import type {
   StatusResponse,
   ToolName,
   TranscriptResponse,
+  ArchiveSessionsResponse,
+  ArchiveStatusResponse,
+  ArchiveTranscriptResponse,
   GatewayUsageResponse,
   GatewayAppsResponse,
   GatewayAppDto,
@@ -269,6 +272,26 @@ export const api = {
       tool,
       identity,
       id,
+      tail: tail !== undefined ? String(tail) : undefined,
+    })),
+
+  getArchiveStatus: () => request<ArchiveStatusResponse>("/api/transcripts/status"),
+
+  getArchiveSessions: (tool?: string, identity?: string, days?: number) =>
+    request<ArchiveSessionsResponse>(withParams("/api/transcripts/sessions", {
+      tool,
+      identity,
+      days: days !== undefined ? String(days) : undefined,
+    })),
+
+  getArchiveTranscript: (s: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation: number }, tail?: number) =>
+    request<ArchiveTranscriptResponse>(withParams("/api/transcripts/transcript", {
+      node: s.node,
+      tool: s.tool,
+      identity: s.identity,
+      project: s.projectKey,
+      id: s.sessionId,
+      generation: String(s.generation),
       tail: tail !== undefined ? String(tail) : undefined,
     })),
 

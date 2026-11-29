@@ -1,0 +1,115 @@
+/**
+ * Settings of the transcript shipper and of the console reader, from the environment (board row 23.451, release 2).
+ * A missing setting throws an error that names the variable and never a value.
+ */
+
+export interface ObjectStoreConfig {
+  /** S3-compatible endpoint of the HoardDB object store. Set by the deployment, never hard-coded. */
+  endpoint: string;
+  bucket: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+export const DEFAULT_TRANSCRIPT_BUCKET = "ais-agent-transcripts";
+
+export interface ShipperConfig {
+  /** Read-only mount of the agent identity folders. */
+  root: string;
+  /** Name of this node. Labels the index rows and the metrics. */
+  node: string;
+  store: ObjectStoreConfig;
+  databaseUrl: string;
+  /** Seconds between two scans of the root. */
+  scanSeconds: number;
+  /** Files shipped at once. */
+  concurrency: number;
+  /** Least seconds between two parts of one live file (the first part of a file ships at once). */
+  flushGapSeconds: number;
+  /** A file that did not change for this long ships its last line even without a final newline. */
+  settleSeconds: number;
+  /** Plain bytes of one part (cut at a line end; one longer line goes over). */
+  partBytes: number;
+  healthPort: number;
+  /** The health check fails when the ship loop made no progress for this many minutes. */
+  stuckMinutes: number;
+  /** The health check fails when the store or Postgres failed for this many minutes with no success between. */
+  unreachableMinutes: number;
+  /** Seconds to wait between two attempts on a file that failed (doubles up to 15 minutes). */
+  retrySeconds: number;
+}
+
+const need = (env: Record<string, string | undefined>, name: string): string => {
+  const v = env[name]?.trim();
+  if (!v) throw new Error(`${name} is not set`);
+  return v;
+};
+
+const posInt = (v: string | undefined, fallback: number, min = 1, max = Number.MAX_SAFE_INTEGER): number => {
+  const n = v === undefined || !/^\s*\d+\s*$/.test(v) ? NaN : Number(v);
+  return Number.isSafeInteger(n) ? Math.min(Math.max(n, min), max) : fallback;
+};
+
+/** The bucket, endpoint and region, shared by the shipper and the console reader. The key comes from `keyFrom`. */
+function storeConfig(env: Record<string, string | undefined>, key: { id: string; secret: string }): ObjectStoreConfig {
+  return {
+    endpoint: need(env, "AIS_TRANSCRIPT_STORE_URL"),
+    bucket: env.AIS_TRANSCRIPT_BUCKET?.trim() || DEFAULT_TRANSCRIPT_BUCKET,
+    region: env.AIS_TRANSCRIPT_REGION?.trim() || "auto",
+    accessKeyId: key.id,
+    secretAccessKey: key.secret,
+  };
+}
+
+/** Throws, naming the variable, when a required setting is missing. */
+export function shipperConfigFromEnv(env: Record<string, string | undefined>): ShipperConfig {
+  const key = { id: need(env, "AIS_TRANSCRIPT_ACCESS_KEY_ID"), secret: need(env, "AIS_TRANSCRIPT_SECRET_ACCESS_KEY") };
+  return {
+    root: need(env, "AIS_TRANSCRIPT_ROOT"),
+    node: need(env, "AIS_TRANSCRIPT_NODE"),
+    store: storeConfig(env, key),
+    databaseUrl: need(env, "AIS_GATEWAY_DATABASE_URL"),
+    scanSeconds: posInt(env.AIS_TRANSCRIPT_SCAN_SECONDS, 20, 1, 3600),
+    concurrency: posInt(env.AIS_TRANSCRIPT_CONCURRENCY, 3, 1, 16),
+    flushGapSeconds: posInt(env.AIS_TRANSCRIPT_FLUSH_GAP_SECONDS, 30, 0, 3600),
+    settleSeconds: posInt(env.AIS_TRANSCRIPT_SETTLE_SECONDS, 300, 1, 86_400),
+    partBytes: posInt(env.AIS_TRANSCRIPT_PART_BYTES, 4 * 1024 * 1024, 4096, 64 * 1024 * 1024),
+    healthPort: posInt(env.AIS_TRANSCRIPT_HEALTH_PORT, 9464, 0, 65535),
+    stuckMinutes: posInt(env.AIS_TRANSCRIPT_STUCK_MINUTES, 10, 1, 1440),
+    unreachableMinutes: posInt(env.AIS_TRANSCRIPT_UNREACHABLE_MINUTES, 10, 1, 1440),
+    retrySeconds: posInt(env.AIS_TRANSCRIPT_RETRY_SECONDS, 30, 1, 3600),
+  };
+}
+
+export interface ReaderConfig {
+  store: ObjectStoreConfig;
+  databaseUrl: string;
+  /** Plain bytes of the transcript tail that one read decodes (default 4 MiB, at most 16 MiB). */
+  windowBytes: number;
+}
+
+/** Names (never values) of the console reader settings that are missing. */
+export function missingReaderSettings(env: Record<string, string | undefined>): string[] {
+  const missing: string[] = [];
+  if (!(env.AIS_TRANSCRIPT_DATABASE_URL?.trim() || env.AIS_GATEWAY_DATABASE_URL?.trim())) missing.push("AIS_TRANSCRIPT_DATABASE_URL");
+  if (!env.AIS_TRANSCRIPT_STORE_URL?.trim()) missing.push("AIS_TRANSCRIPT_STORE_URL");
+  if (!(env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID?.trim() || env.AIS_TRANSCRIPT_ACCESS_KEY_ID?.trim())) missing.push("AIS_TRANSCRIPT_READ_ACCESS_KEY_ID");
+  if (!(env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY?.trim() || env.AIS_TRANSCRIPT_SECRET_ACCESS_KEY?.trim())) missing.push("AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY");
+  return missing;
+}
+
+/**
+ * The console reader settings, or undefined when any is missing (`missingReaderSettings` names them). The read key is
+ * `AIS_TRANSCRIPT_READ_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY`; the shipper key is the fallback.
+ */
+export function readerConfigFromEnv(env: Record<string, string | undefined>): ReaderConfig | undefined {
+  if (missingReaderSettings(env).length > 0) return undefined;
+  const id = (env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID?.trim() || env.AIS_TRANSCRIPT_ACCESS_KEY_ID!.trim());
+  const secret = (env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY?.trim() || env.AIS_TRANSCRIPT_SECRET_ACCESS_KEY!.trim());
+  return {
+    store: storeConfig(env, { id, secret }),
+    databaseUrl: (env.AIS_TRANSCRIPT_DATABASE_URL?.trim() || env.AIS_GATEWAY_DATABASE_URL!.trim()),
+    windowBytes: posInt(env.AIS_TRANSCRIPT_READ_WINDOW_BYTES, 4 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
+  };
+}

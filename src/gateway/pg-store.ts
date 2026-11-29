@@ -30,6 +30,7 @@ import codexResetPending0021 from "./migrations/0021_codex_reset_pending.sql" wi
 import autoResetEveryPool0022 from "./migrations/0022_auto_reset_every_pool.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
+import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -60,6 +61,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0022_auto_reset_every_pool", sql: autoResetEveryPool0022 },
   { version: "0023_usage_tool_metadata", sql: usageToolMetadata0023 },
   { version: "0024_reset_log", sql: resetLog0024 },
+  { version: "0025_transcripts", sql: transcripts0025 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
