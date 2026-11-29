@@ -1,5 +1,5 @@
 import { loadGatewaySessions, type GatewaySessionsView } from "../gateway/usage-view.ts";
-import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, SOURCE_CACHE_MS } from "./gateway-agents.ts";
+import { AGENT_ACTIVE_SESSION_RULE, AGENT_ACTIVE_WINDOW_MS, SOURCE_CACHE_MS } from "./gateway-agents.ts";
 import type { GatewaySessionRowDto, GatewaySessionsDto } from "./types.ts";
 
 /**
@@ -38,7 +38,7 @@ export function summariseGatewaySessions(
   query: GatewaySessionsQuery,
 ): GatewaySessionsDto {
   const days = clampSessionDays(query.days);
-  const base = { days, rule: AGENT_ACTIVE_RULE, asOf: now.toISOString() };
+  const base = { days, rule: AGENT_ACTIVE_SESSION_RULE, asOf: now.toISOString() };
   const reason = !view.configured ? "gateway admin is not configured" : view.error;
   if (reason !== undefined) return { ...base, sessions: [], total: null, activeCount: null, truncated: false, error: reason };
 

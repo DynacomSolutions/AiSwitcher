@@ -3,6 +3,7 @@ import { providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
 import { upstreamHeaders } from "./app.ts";
 import { CODEX_UPSTREAM_BASE } from "./providers/codex.ts";
+import { GROK_CHAT_PROXY_BASE, GROK_XAI_BASE } from "./providers/grok.ts";
 import { KIMI_ANTHROPIC_BASE } from "./providers/kimi.ts";
 import { allowedMembers, memberUsages, utilisationOf } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
@@ -25,6 +26,10 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  * Sources for the provider paths:
  * - models: Anthropic `/v1/models`; Codex `<backend-api/codex>/models` (what the codex CLI calls); the OpenAI-style bases
  *   of kimi, zai, grok and opencode all expose `/models` under their base.
+ * - grok: two upstream hosts (grokHostOf). A bare app path goes to the chat proxy, as before. An app path under `/xai/`
+ *   goes to the xAI API, and one under `/cli-chat-proxy/` to the chat proxy. There, `GET /models` is the pool list of that
+ *   host, `GET /api-key` and `POST /tokenize-text` are side calls, and a POST of `/responses` or `/chat/completions` is a
+ *   model call. Source: the capture of grok 1.0.79 (docs/agents/tools-grok-kimi.md).
  * - kimi search and fetch: `<coding/v1>/search` and `<coding/v1>/fetch`, the services kimi-cli's SearchWeb and FetchURL
  *   tools call with the same OAuth bearer. Not proven live from this host (no kimi-cli installed): Task 9 style TODO.
  * - speech to text: ChatGPT's `backend-api/transcribe`, the endpoint behind ChatGPT dictation for a ChatGPT login (multipart
@@ -211,6 +216,32 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
   }
 }
 
+/** The grok host an app path prefix names, and the first segment of its tail. Undefined: the path has no host prefix. */
+export function grokHostOf(n: ReturnType<typeof normalisePath>): { base: string; from: number } | undefined {
+  if (!n) return undefined;
+  const seg = n.nsegs[1];
+  if (seg !== "xai" && seg !== "cli-chat-proxy") return undefined;
+  // Each base holds its version, so a `v1` segment of the client after the prefix is dropped.
+  return { base: seg === "xai" ? GROK_XAI_BASE : GROK_CHAT_PROXY_BASE, from: n.nsegs[2] === "v1" ? 3 : 2 };
+}
+
+/**
+ * A grok path under a host prefix. `path` is the normal form of the tail and `orig` the client's spelling of it. The list
+ * is the pool list of that host (models-union.ts), as `modelsRoute` gives it for a bare path. The side calls and billing
+ * are the bare rules on that host. Everything else is sent on as a bare path is, so a POST of `/responses` or
+ * `/chat/completions` takes the model path (ledger, caps, pool pick and failover).
+ */
+function grokHostRoute(m: string, path: string, orig: string, base: string): Route {
+  if (m === "GET") {
+    const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
+    if (models) return { kind: "upstream", url: `${base}/models${models[1] ?? ""}`, side: true, models: models[1] === undefined ? "list" : "one" };
+    if (/^(?:\/v1)?\/billing$/.test(path)) return { kind: "account", op: "forward", url: `${base}/billing` };
+    if (/^(?:\/v1)?\/api-key$/.test(path)) return { kind: "upstream", url: `${base}/api-key`, side: true };
+  }
+  if (m === "POST" && /^(?:\/v1)?\/tokenize-text$/.test(path)) return { kind: "upstream", url: `${base}/tokenize-text`, side: true };
+  return { kind: "upstream", url: `${base}${orig}`, side: false };
+}
+
 /** Decides whether `rest` (the path after the app name) is one of the special routes. Undefined: plain pass-through. */
 export function routeFor(provider: GatewayProvider, style: ApiStyle, method: string, rest: string): Route | undefined {
   const m = method.toUpperCase();
@@ -236,6 +267,15 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   if (!n) return strict ? { kind: "deny", status: 404 } : specialRoute(provider, style, m, orig, orig);
   let path = classified;
   let origPath = orig;
+  // Grok: the prefix names the host. The tail is classified in its normal form and sent on as the client wrote it.
+  const grok = provider === "grok" ? grokHostOf(n) : undefined;
+  if (grok) {
+    // The bare prefix names nothing.
+    if (n.nsegs.length <= grok.from) return { kind: "deny", status: 404 };
+    path = strip(n.nsegs.slice(grok.from).length > 0 ? `/${n.nsegs.slice(grok.from).join("/")}` : "");
+    origPath = strip(n.segs.slice(grok.from).length > 0 ? `/${n.segs.slice(grok.from).join("/")}` : "");
+    return grokHostRoute(m, path, origPath, grok.base);
+  }
   let backend = false;
   if (provider === "codex" && n.nsegs[1] === "backend-api") {
     // The prefix is matched in its normal form; the tail is classified in its normal form and forwarded as the client wrote it.
@@ -268,7 +308,7 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
     if (provider === "kimi" && /^(?:\/v1)?\/usages$/.test(path)) return { kind: "account", op: "forward", url: `${KIMI_V1}/usages` };
     if (provider === "zai" && /^\/api\/monitor\/.+/.test(path)) return { kind: "account", op: "forward", url: `https://api.z.ai${orig}` };
     if (provider === "opencode" && /^(?:\/v1)?\/usage$/.test(path)) return { kind: "account", op: "forward", url: "https://opencode.ai/zen/go/v1/usage" };
-    if (provider === "grok" && /^(?:\/v1)?\/billing$/.test(path)) return { kind: "account", op: "forward", url: "https://cli-chat-proxy.grok.com/v1/billing" };
+    if (provider === "grok" && /^(?:\/v1)?\/billing$/.test(path)) return { kind: "account", op: "forward", url: `${GROK_CHAT_PROXY_BASE}/billing` };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)?\/rate-limit-reset-credits$/.test(path)) return { kind: "serve", name: "codex-reset-credits" };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)?\/accounts\/check(?:\/[^/]+)?$/.test(path)) return { kind: "serve", name: "codex-accounts-check" };
     if (provider === "codex" && /^(?:\/api\/codex|\/wham)\/usage$/.test(path)) return { kind: "serve", name: "codex-usage" };

@@ -22,6 +22,12 @@ export interface SessionUsageFilter {
   sessionKeys?: string[];
   /** Keeps only sessions whose key starts with this text (plain prefix, never a pattern). Empty means no limit. */
   sessionPrefix?: string;
+  /**
+   * Also returns the groups with no served request (only rejected, failed or aborted ones) as rows with `turns` 0. Their first and last time are
+   * those of their failed requests. Off by default: a session list shows served requests only. The console reads them to explain the failed requests
+   * of the request ledger.
+   */
+  includeFailedOnly?: boolean;
 }
 
 export interface GatewayStore {
@@ -235,7 +241,7 @@ export class MemoryGatewayStore implements GatewayStore {
     const to = until?.getTime() ?? Infinity;
     const keys = filter.sessionKeys && filter.sessionKeys.length > 0 ? new Set(filter.sessionKeys) : undefined;
     const by = new Map<string, SessionIdentityUsageRow>();
-    const failed = new Map<string, number>();
+    const failed = new Map<string, { n: number; first: number; last: number; firstTs: string; lastTs: string; app: string }>();
     for (const r of this.usage) {
       const t = Date.parse(r.ts);
       if (t < from || t >= to || !r.sessionKey || r.identity === "-") continue;
@@ -243,7 +249,17 @@ export class MemoryGatewayStore implements GatewayStore {
       if (filter.sessionPrefix && !r.sessionKey.startsWith(filter.sessionPrefix)) continue;
       const key = `${r.sessionKey}\u0000${r.provider}\u0000${r.app}\u0000${r.identity}`;
       if (r.status !== "ok") {
-        failed.set(key, (failed.get(key) ?? 0) + 1);
+        const f = failed.get(key) ?? { n: 0, first: t, last: t, firstTs: r.ts, lastTs: r.ts, app: r.app };
+        f.n += 1;
+        if (t < f.first) {
+          f.first = t;
+          f.firstTs = r.ts;
+        }
+        if (t > f.last) {
+          f.last = t;
+          f.lastTs = r.ts;
+        }
+        failed.set(key, f);
         continue;
       }
       let a = by.get(key);
@@ -270,10 +286,15 @@ export class MemoryGatewayStore implements GatewayStore {
       if (t < Date.parse(a.firstTs)) a.firstTs = r.ts;
       if (t > Date.parse(a.lastTs)) a.lastTs = r.ts;
     }
-    // A group with no served request is not listed: it has no cost or tokens to show. Failures count only inside a listed group.
-    for (const [key, n] of failed) {
+    // A group with no served request is not listed: it has no cost or tokens to show. Failures count only inside a listed group,
+    // unless the caller asks for the groups with failures only (then they come with `turns` 0 and the times of their failed requests).
+    for (const [key, f] of failed) {
       const a = by.get(key);
-      if (a) a.failedRequests = n;
+      if (a) a.failedRequests = f.n;
+      else if (filter.includeFailedOnly) {
+        const [sessionKey, provider, app, identity] = key.split("\u0000") as [string, string, string, string];
+        by.set(key, { sessionKey, provider, app, client: null, identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: f.n, toolCalls: 0, toolErrors: 0, models: [], firstTs: f.firstTs, lastTs: f.lastTs });
+      }
     }
     for (const a of by.values()) a.models.sort();
     return [...by.values()].sort((x, y) => x.sessionKey.localeCompare(y.sessionKey) || x.identity.localeCompare(y.identity));

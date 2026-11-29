@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
-import { loadGatewaySessions, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
-import type { SessionUsage } from "../../src/gateway/types.ts";
-import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, createGatewayAgentsSource, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
+import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
+import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, createGatewayAgentsSource, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
 import type { AgentInfoDto, GatewayAgentsDto } from "../../src/server/types.ts";
 
@@ -34,6 +34,14 @@ const session = (key: string, app: string, provider: string, identity: string, m
   lastTs: ago(minutesAgo),
 });
 
+const NO_REQUESTS: GatewayRecentUsageView = { configured: true, rows: [] };
+
+/** One request ledger row (admin `/usage/models`): the requests of one account on one app and model, with first and last time. */
+const reqRow = (app: string, provider: string, identity: string, requests: number, firstAgo: number, lastAgo: number, model: string | null = "synthetic-model"): ModelUsageRow => ({
+  provider, identity, app, model, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests, firstTs: ago(firstAgo), lastTs: ago(lastAgo),
+});
+const reqView = (rows: ModelUsageRow[], over: Partial<GatewayRecentUsageView> = {}): GatewayRecentUsageView => ({ configured: true, rows, ...over });
+
 const view = (sessions: SessionUsage[], over: Partial<GatewaySessionsView> = {}): GatewaySessionsView => ({ configured: true, sessions, ...over });
 
 /** A synthetic ledger: five active sessions in two apps, and two sessions that stopped. */
@@ -50,55 +58,55 @@ const LEDGER = [
 describe("running agents from the gateway session ledger", () => {
   test("the rule: a session counts when its newest request is inside the window", () => {
     expect(AGENT_ACTIVE_WINDOW_MS).toBe(10 * 60_000);
-    expect(AGENT_ACTIVE_RULE).toBe("gateway sessions active in the last 10 min");
-    const dto = summariseGatewayAgents(view(LEDGER), NOW);
+    expect(AGENT_ACTIVE_RULE).toBe("gateway sessions active in the last 10 min, plus one per app and account with requests but no session id");
+    const dto = summariseGatewayAgents(view(LEDGER), NOW, NO_REQUESTS);
     expect(dto.total).toBe(5);
     expect(dto.error).toBeNull();
     expect(dto.rule).toBe(AGENT_ACTIVE_RULE);
     expect(dto.windowMinutes).toBe(10);
     // Exactly at the edge counts; one second older does not.
-    const edge = summariseGatewayAgents(view([session("sess-edge-synthetic", "a", "claude", "x", 10)]), NOW);
+    const edge = summariseGatewayAgents(view([session("sess-edge-synthetic", "a", "claude", "x", 10)]), NOW, NO_REQUESTS);
     expect(edge.total).toBe(1);
-    const past = summariseGatewayAgents(view([{ ...session("sess-past-synthetic", "a", "claude", "x", 10), lastTs: new Date(NOW.getTime() - AGENT_ACTIVE_WINDOW_MS - 1000).toISOString() }]), NOW);
+    const past = summariseGatewayAgents(view([{ ...session("sess-past-synthetic", "a", "claude", "x", 10), lastTs: new Date(NOW.getTime() - AGENT_ACTIVE_WINDOW_MS - 1000).toISOString() }]), NOW, NO_REQUESTS);
     expect(past.total).toBe(0);
     expect(past.error).toBeNull();
     // A session with an unreadable time never counts.
-    expect(summariseGatewayAgents(view([{ ...LEDGER[0]!, lastTs: "not a date" }]), NOW).total).toBe(0);
+    expect(summariseGatewayAgents(view([{ ...LEDGER[0]!, lastTs: "not a date" }]), NOW, NO_REQUESTS).total).toBe(0);
   });
 
   test("groups per app and provider, with the account that serves each session, busiest first", () => {
-    const dto = summariseGatewayAgents(view(LEDGER), NOW);
+    const dto = summariseGatewayAgents(view(LEDGER), NOW, NO_REQUESTS);
     expect(dto.groups).toEqual([
-      { app: "agents-claude", provider: "claude", sessions: 3, identities: [{ identity: "alice", sessions: 2 }, { identity: "bob", sessions: 1 }], lastSeen: ago(0) },
-      { app: "agents-codex", provider: "codex", sessions: 2, identities: [{ identity: "carol", sessions: 2 }], lastSeen: ago(1) },
+      { app: "agents-claude", provider: "claude", sessions: 3, noSessionId: 0, identities: [{ identity: "alice", sessions: 2 }, { identity: "bob", sessions: 1 }], lastSeen: ago(0) },
+      { app: "agents-codex", provider: "codex", sessions: 2, noSessionId: 0, identities: [{ identity: "carol", sessions: 2 }], lastSeen: ago(1) },
     ]);
     expect(dto.groups.reduce((n, g) => n + g.sessions, 0)).toBe(dto.total as number);
     // The same app under two providers is two groups.
-    const two = summariseGatewayAgents(view([session("sess-a-synthetic", "shared", "claude", "x", 1), session("sess-b-synthetic", "shared", "codex", "y", 1)]), NOW);
+    const two = summariseGatewayAgents(view([session("sess-a-synthetic", "shared", "claude", "x", 1), session("sess-b-synthetic", "shared", "codex", "y", 1)]), NOW, NO_REQUESTS);
     expect(two.groups.map((g) => [g.app, g.provider, g.sessions])).toEqual([["shared", "claude", 1], ["shared", "codex", 1]]);
   });
 
   test("the list holds every running session, newest request first, with its account and request count", () => {
-    const dto = summariseGatewayAgents(view(LEDGER), NOW);
+    const dto = summariseGatewayAgents(view(LEDGER), NOW, NO_REQUESTS);
     expect(dto.sessions.map((s) => s.sessionId)).toEqual(["sess-0001-synthetic", "sess-0005-synthetic", "sess-0002-synthetic", "sess-0004-synthetic", "sess-0003-synthetic"]);
     expect(dto.sessions[0]).toMatchObject({ app: "agents-claude", provider: "claude", identity: "alice", requests: 1, lastRequestAt: ago(0) });
     expect(dto.sessions).toHaveLength(dto.total as number);
     // An unreadable ledger lists nothing and says why.
-    expect(summariseGatewayAgents({ configured: true, sessions: [], error: "admin unreachable" }, NOW).sessions).toEqual([]);
+    expect(summariseGatewayAgents({ configured: true, sessions: [], error: "admin unreachable" }, NOW, NO_REQUESTS).sessions).toEqual([]);
   });
 
   test("an admin that cut its list: the total comes from the admin totals and the flag says so", () => {
-    const cut = summariseGatewayAgents(view(LEDGER.slice(0, 3), { truncated: true, totalSessions: 1500 }), NOW);
+    const cut = summariseGatewayAgents(view(LEDGER.slice(0, 3), { truncated: true, totalSessions: 1500 }), NOW, NO_REQUESTS);
     expect(cut.truncated).toBe(true);
     expect(cut.total).toBe(1500);
     expect(cut.groups.reduce((n, g) => n + g.sessions, 0)).toBe(3);
-    expect(summariseGatewayAgents(view(LEDGER, { truncated: false, totalSessions: 99 }), NOW).total).toBe(5);
+    expect(summariseGatewayAgents(view(LEDGER, { truncated: false, totalSessions: 99 }), NOW, NO_REQUESTS).total).toBe(5);
   });
 
   test("an unreadable ledger gives an error and a null total, never 0", () => {
-    const failed = summariseGatewayAgents({ configured: true, sessions: [], error: "admin unreachable" }, NOW);
+    const failed = summariseGatewayAgents({ configured: true, sessions: [], error: "admin unreachable" }, NOW, NO_REQUESTS);
     expect(failed).toMatchObject({ total: null, error: "admin unreachable", groups: [], truncated: false });
-    const off = summariseGatewayAgents({ configured: false, sessions: [] }, NOW);
+    const off = summariseGatewayAgents({ configured: false, sessions: [] }, NOW, NO_REQUESTS);
     expect(off.total).toBeNull();
     expect(off.error).toBe("gateway admin is not configured");
   });
@@ -114,6 +122,7 @@ describe("running agents from the gateway session ledger", () => {
         since.push(s);
         return view(LEDGER);
       },
+      requests: async () => NO_REQUESTS,
     });
     const [a, b] = await Promise.all([source(), source()]);
     expect(reads).toBe(1);
@@ -125,11 +134,210 @@ describe("running agents from the gateway session ledger", () => {
     await source();
     expect(reads).toBe(2);
 
-    const broken = createGatewayAgentsSource({ now: () => NOW, sessions: async () => { throw new Error("boom at /srv/synthetic/path"); } });
+    const broken = createGatewayAgentsSource({ now: () => NOW, sessions: async () => { throw new Error("boom at /srv/synthetic/path"); }, requests: async () => NO_REQUESTS });
     const dto = await broken();
     expect(dto.total).toBeNull();
     expect(dto.error).toBe("admin unreachable");
     expect(JSON.stringify(dto)).not.toContain("/srv/");
+  });
+});
+
+/** A claude session with its per-account entry filled, so the request ledger can be matched against it. */
+const claudeSession = (key: string, identity: string, minutesAgo: number, turns: number, failed = 0): SessionUsage => ({
+  ...session(key, "agents-claude", "claude", identity, minutesAgo),
+  turns,
+  identities: [{ identity, turns, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: failed, toolCalls: 0, toolErrors: 0, models: [], firstTs: ago(minutesAgo + 5), lastTs: ago(minutesAgo) }],
+});
+
+describe("agents with no session id", () => {
+  // The fault of 30 Nov: nineteen claude sessions had ids, and codex, grok, kimi and zai apps sent requests with none.
+  const sessions = view([claudeSession("sess-c001-synthetic", "personal", 1, 4), claudeSession("sess-c002-synthetic", "personal", 2, 3, 1)]);
+  const requests = reqView([
+    // Claude: 4 + 3 served and 1 failed turn are all explained by the two sessions.
+    reqRow("agents-claude", "claude", "personal", 5, 6, 1, "synthetic-model-a"),
+    reqRow("agents-claude", "claude", "personal", 3, 6, 2, "synthetic-model-b"),
+    // No session id in the ledger: counted once per app and account, however many requests.
+    reqRow("t3-codex-a", "codex", "carol", 40, 9, 0),
+    reqRow("t3-codex-a", "codex", "carol", 7, 8, 3, "synthetic-model-b"),
+    reqRow("t3-codex-a", "codex", "dave", 2, 4, 4),
+    reqRow("t3-grok-synthetic", "grok", "erin", 12, 7, 2),
+    reqRow("t3-kimi-pool", "kimi", "frank", 1, 1, 1),
+    reqRow("agents-zai", "zai", "gina", 6, 5, 5, null),
+    // Older than the window: not counted. Account "-" (refused before an account was chosen): not counted.
+    reqRow("t3-old", "codex", "hana", 9, 90, 80),
+    reqRow("t3-refused", "codex", "-", 9, 2, 1),
+  ]);
+
+  test("claude sessions plus codex, grok, kimi and zai with no session id: each app and account counts once", () => {
+    const dto = summariseGatewayAgents(sessions, NOW, requests);
+    expect(dto.error).toBeNull();
+    // Two claude sessions, plus codex carol, codex dave, grok erin, kimi frank, zai gina.
+    expect(dto.total).toBe(7);
+    expect(dto.noSessionId).toBe(5);
+    expect(dto.groups.map((g) => [g.app, g.provider, g.sessions, g.noSessionId])).toEqual([
+      ["agents-claude", "claude", 2, 0],
+      ["t3-codex-a", "codex", 2, 2],
+      ["agents-zai", "zai", 1, 1],
+      ["t3-grok-synthetic", "grok", 1, 1],
+      ["t3-kimi-pool", "kimi", 1, 1],
+    ]);
+    expect(dto.groups.find((g) => g.app === "t3-codex-a")!.identities).toEqual([{ identity: "carol", sessions: 1 }, { identity: "dave", sessions: 1 }]);
+    expect(dto.groups.reduce((n, g) => n + g.sessions, 0)).toBe(dto.total as number);
+    expect(dto.sessions).toHaveLength(dto.total as number);
+    expect(dto.sessions.filter((s) => s.noSessionId)).toHaveLength(5);
+    // The entry says what it is: no id, the request count the sessions do not explain, and the first and last request of the group.
+    const carol = dto.sessions.find((s) => s.identity === "carol")!;
+    expect(carol).toMatchObject({ sessionId: null, noSessionId: true, app: "t3-codex-a", provider: "codex", requests: 47, startedAt: ago(9), lastRequestAt: ago(0) });
+    // A session with an id has no such flag.
+    expect(dto.sessions.find((s) => s.sessionId === "sess-c001-synthetic")).not.toHaveProperty("noSessionId");
+    expect(dto.rule).toContain("plus one per app and account with requests but no session id");
+  });
+
+  test("requests that carry a session id never count a second time", () => {
+    const dto = summariseGatewayAgents(sessions, NOW, reqView([reqRow("agents-claude", "claude", "personal", 8, 6, 1)]));
+    expect(dto.total).toBe(2);
+    expect(dto.noSessionId).toBe(0);
+    // Requests beyond what the sessions explain in one account are a client with no id, once.
+    const more = summariseGatewayAgents(sessions, NOW, reqView([reqRow("agents-claude", "claude", "personal", 20, 6, 0)]));
+    expect(more.total).toBe(3);
+    expect(more.noSessionId).toBe(1);
+    expect(more.groups).toEqual([expect.objectContaining({ app: "agents-claude", sessions: 3, noSessionId: 1 })]);
+  });
+
+  test("a cut session list: a group no listed session names is reported apart and stays out of the total", () => {
+    const cut = summariseGatewayAgents({ ...sessions, truncated: true, totalSessions: 300 }, NOW, reqView([reqRow("agents-claude", "claude", "personal", 900, 6, 0), reqRow("t3-codex-a", "codex", "carol", 3, 6, 2)]));
+    // The codex group may be a session the cut removed, so it is not guessed to be an agent with no id.
+    expect(cut.noSessionId).toBe(0);
+    expect(cut.total).toBe(300);
+    expect(cut.truncated).toBe(true);
+    expect(cut.unlisted).toEqual([{ app: "t3-codex-a", provider: "codex", identity: "carol", requests: 3, lastRequestAt: ago(2) }]);
+    expect(cut.sessions.some((s) => s.noSessionId)).toBe(false);
+    // A list that is not cut has none.
+    expect(summariseGatewayAgents(sessions, NOW, reqView([reqRow("t3-codex-a", "codex", "carol", 3, 6, 2)])).unlisted).toEqual([]);
+  });
+
+  test("a session whose requests all failed explains its failed requests and is not read as a client with no id", () => {
+    const failedOnly = (key: string, identity: string, failed: number, firstAgo: number, lastAgo: number, app = "agents-claude") => ({ sessionKey: key, provider: "claude", app, identity, failedRequests: failed, firstTs: ago(firstAgo), lastTs: ago(lastAgo) });
+    const withFailed = view(sessions.sessions, { failedOnly: [failedOnly("sess-f001-synthetic", "personal", 3, 5, 2)] });
+    // The request ledger holds the 7 served and 1 failed turns of the two sessions, plus the 3 failed requests of the third session.
+    const dto = summariseGatewayAgents(withFailed, NOW, reqView([reqRow("agents-claude", "claude", "personal", 11, 6, 1)]));
+    expect(dto.noSessionId).toBe(0);
+    expect(dto.total).toBe(3);
+    expect(dto.sessions.find((s) => s.sessionId === "sess-f001-synthetic")).toMatchObject({ identity: "personal", requests: 3, startedAt: ago(5), lastRequestAt: ago(2) });
+    expect(dto.sessions.find((s) => s.sessionId === "sess-f001-synthetic")).not.toHaveProperty("noSessionId");
+    // The same requests without the failed-only list show the false agent (the fault of the review).
+    expect(summariseGatewayAgents(sessions, NOW, reqView([reqRow("agents-claude", "claude", "personal", 11, 6, 1)])).noSessionId).toBe(1);
+    // A session on two accounts that failed on both is one agent, on the account of its newest failed request.
+    const two = summariseGatewayAgents(view([], { failedOnly: [failedOnly("sess-f002-synthetic", "personal", 2, 6, 4), failedOnly("sess-f002-synthetic", "spare", 1, 3, 1)] }), NOW, reqView([reqRow("agents-claude", "claude", "personal", 2, 6, 4), reqRow("agents-claude", "claude", "spare", 1, 3, 1)]));
+    expect(two.total).toBe(1);
+    expect(two.noSessionId).toBe(0);
+    expect(two.sessions[0]).toMatchObject({ sessionId: "sess-f002-synthetic", identity: "spare", requests: 3, lastRequestAt: ago(1) });
+    // The failed-only account of a session that also has served turns on another account is not a new agent, and its requests are explained.
+    const mixed = summariseGatewayAgents(view(sessions.sessions, { failedOnly: [failedOnly("sess-c001-synthetic", "spare", 2, 4, 3)] }), NOW, reqView([reqRow("agents-claude", "claude", "personal", 8, 6, 1), reqRow("agents-claude", "claude", "spare", 2, 4, 3)]));
+    expect(mixed.total).toBe(2);
+    expect(mixed.noSessionId).toBe(0);
+    // Failed requests older than the window do not make a session.
+    expect(summariseGatewayAgents(view([], { failedOnly: [failedOnly("sess-f003-synthetic", "personal", 2, 40, 30)] }), NOW, NO_REQUESTS).total).toBe(0);
+  });
+
+  test("an unreadable request ledger is an error and a null total, never a smaller count", () => {
+    const down = summariseGatewayAgents(sessions, NOW, { configured: true, rows: [], error: "admin answered 503" });
+    expect(down).toMatchObject({ total: null, noSessionId: 0, error: "request ledger: admin answered 503", groups: [], sessions: [] });
+    const off = summariseGatewayAgents(sessions, NOW, { configured: false, rows: [] });
+    expect(off.total).toBeNull();
+    // A failed session read keeps its own reason.
+    expect(summariseGatewayAgents({ configured: true, sessions: [], error: "admin answered 500" }, NOW, requests)).toMatchObject({ total: null, error: "admin answered 500" });
+  });
+
+  test("the shared source reads both ledgers for the same window and turns a request read that throws into an error", async () => {
+    const asked: string[] = [];
+    const source = createGatewayAgentsSource({
+      now: () => NOW,
+      sessions: async (s) => {
+        asked.push(`sessions ${s.toISOString()}`);
+        return sessions;
+      },
+      requests: async (s) => {
+        asked.push(`requests ${s.toISOString()}`);
+        return requests;
+      },
+    });
+    expect((await source()).total).toBe(7);
+    expect(asked).toEqual([`sessions ${ago(10)}`, `requests ${ago(10)}`]);
+    // Both reads also get one shared upper bound, set back from now by the settle time (more than twice the 2 s flush of the gateway buffer).
+    expect(LEDGER_SETTLE_MS).toBeGreaterThanOrEqual(2 * 2_000);
+    const bounds: Date[] = [];
+    const bounded = createGatewayAgentsSource({ now: () => NOW, sessions: async (_s, until) => { bounds.push(until); return sessions; }, requests: async (_s, until) => { bounds.push(until); return requests; } });
+    await bounded();
+    expect(bounds).toHaveLength(2);
+    expect(bounds[0]!.getTime()).toBe(bounds[1]!.getTime());
+    expect(bounds[0]!.getTime()).toBe(NOW.getTime() - LEDGER_SETTLE_MS);
+    const broken = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => { throw new Error("boom at /srv/synthetic/path"); } });
+    const dto = await broken();
+    expect(dto.total).toBeNull();
+    expect(dto.error).toBe("request ledger: admin unreachable");
+    expect(JSON.stringify(dto)).not.toContain("/srv/");
+  });
+
+  test("a flush between the two reads does not make a false agent or hide a real one", async () => {
+    // A synthetic gateway: rows wait in a buffer and the buffer writes them to the ledger on a timer (the flush). A read sees the ledger only.
+    // One claude session answers a request now. The flush happens between the session read and the request read.
+    type Row = { ts: number; app: string; identity: string };
+    const ledger: Row[] = [{ ts: NOW.getTime() - 3 * 60_000, app: "agents-claude", identity: "personal" }];
+    const buffer: Row[] = [{ ts: NOW.getTime() - 1_000, app: "agents-claude", identity: "personal" }];
+    const flush = (): void => void ledger.push(...buffer.splice(0));
+    const inWindow = (since: Date, until: Date): Row[] => ledger.filter((r) => r.ts >= since.getTime() && r.ts < until.getTime());
+    const readSessions = async (since: Date, until: Date): Promise<GatewaySessionsView> => {
+      const rows = inWindow(since, until);
+      const last = Math.max(...rows.map((r) => r.ts));
+      flush();
+      return view([{ ...claudeSession("sess-r001-synthetic", "personal", (NOW.getTime() - last) / 60_000, rows.length), lastTs: new Date(last).toISOString() }]);
+    };
+    const readRequests = async (since: Date, until: Date): Promise<GatewayRecentUsageView> => {
+      const rows = inWindow(since, until);
+      return reqView([{ ...reqRow("agents-claude", "claude", "personal", rows.length, 5, 0), lastTs: new Date(Math.max(...rows.map((r) => r.ts))).toISOString() }]);
+    };
+    const dto = await createGatewayAgentsSource({ now: () => NOW, sessions: readSessions, requests: readRequests })();
+    // The request of one second ago is in neither read, so the two ledgers agree: one session, no agent with no id.
+    expect(dto.noSessionId).toBe(0);
+    expect(dto.total).toBe(1);
+    expect(dto.sessions[0]).toMatchObject({ sessionId: "sess-r001-synthetic", requests: 1 });
+    // Without the shared bound (the fault), the same flush shows the request in the second read only: a false agent.
+    ledger.length = 1;
+    buffer.push({ ts: NOW.getTime() - 1_000, app: "agents-claude", identity: "personal" });
+    const far = new Date(NOW.getTime() + 60_000);
+    const sessionsRead = await readSessions(new Date(NOW.getTime() - AGENT_ACTIVE_WINDOW_MS), new Date(NOW.getTime() - 500));
+    const requestsRead = await readRequests(new Date(NOW.getTime() - AGENT_ACTIVE_WINDOW_MS), far);
+    expect(summariseGatewayAgents(sessionsRead, NOW, requestsRead).noSessionId).toBe(1);
+  });
+
+  test("the API and the widget give the same number and say how many have no session id", async () => {
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => requests });
+    const widgets = new WidgetService({
+      limits: async () => ({ results: [] }),
+      auth: async () => ({ entries: [] }),
+      gatewayAgents,
+      gatewayUsage: async () => ({ configured: false, rows: [] }),
+    }, () => NOW);
+    const app = createApp({ token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), widgets, scanAgents: async () => ({ processes: [], scannedAt: NOW.toISOString() }), gatewayAgents });
+    const res = await app.request("/api/processes", { headers: { Host: "127.0.0.1:47129" } });
+    const api = (await res.json()) as { gateway: GatewayAgentsDto };
+    const panel = (await widgets.get("agents")).body as PanelModel;
+    expect(api.gateway.total).toBe(7);
+    expect(api.gateway.noSessionId).toBe(5);
+    expect(panel.summary).toBe(`7 agents running (${AGENT_ACTIVE_RULE})`);
+    expect(panel.rows.reduce((n, r) => n + (r.sessions ?? 0), 0)).toBe(7);
+    const codex = panel.rows.find((r) => r.app === "t3-codex-a")!;
+    expect(codex).toMatchObject({ value: "2", sessions: 2 });
+    expect(codex.detail).toBe("carol 1, dave 1 (2 with no session id)");
+    const claude = panel.rows.find((r) => r.app === "agents-claude")!;
+    expect(claude.detail).toBe("personal 2");
+    // The ledger error shows as an error in both.
+    const downAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => ({ configured: true, rows: [], error: "admin answered 503" }) });
+    const down = new WidgetService({ limits: async () => ({ results: [] }), auth: async () => ({ entries: [] }), gatewayAgents: downAgents, gatewayUsage: async () => ({ configured: false, rows: [] }) }, () => NOW);
+    const bad = (await down.get("agents")).body as PanelModel;
+    expect(bad.status).toBe("crit");
+    expect(bad.summary).toBe("Agent count unavailable: request ledger: admin answered 503");
   });
 });
 
@@ -156,6 +364,19 @@ describe("loadGatewaySessions reads the cut flag and the total", () => {
       expect(byId.truncated).toBeUndefined();
       expect(byId.totalSessions).toBeUndefined();
       expect(asked).toHaveLength(2);
+      // The upper bound goes to both ledger reads, and the failed-only list is read.
+      const until = new Date(ago(0));
+      const failedBody = { ...body, failedOnly: [{ sessionKey: "sess-f001-synthetic", provider: "claude", app: "agents-claude", identity: "alice", failedRequests: 2, firstTs: ago(3), lastTs: ago(2) }, { sessionKey: "", provider: "claude", identity: "alice", failedRequests: 1, lastTs: ago(1) }] };
+      const fakeFailed = (async (input: string | URL | Request) => {
+        asked.push(String(input));
+        return new Response(JSON.stringify(failedBody), { status: 200 });
+      }) as unknown as typeof fetch;
+      const bounded = await loadGatewaySessions(new Date(ago(10)), [], { fetch: fakeFailed, secretsPath: secrets, until });
+      expect(bounded.failedOnly).toEqual([{ sessionKey: "sess-f001-synthetic", provider: "claude", app: "agents-claude", identity: "alice", failedRequests: 2, firstTs: ago(3), lastTs: ago(2) }]);
+      await loadGatewayRecentUsage(new Date(ago(10)), { fetch: fakeFailed, secretsPath: secrets, until });
+      expect(asked.at(-2)).toContain(`&until=${encodeURIComponent(until.toISOString())}`);
+      expect(asked.at(-1)).toContain(`/usage/models?since=`);
+      expect(asked.at(-1)).toContain(`&until=${encodeURIComponent(until.toISOString())}`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -173,8 +394,8 @@ describe("console API and widget give one number", () => {
   const locals = Array.from({ length: 7 }, (_, i) => localAgent(100 + i));
   const scanAgents = async () => ({ processes: locals, scannedAt: NOW.toISOString() });
 
-  async function both(ledger: GatewaySessionsView): Promise<{ api: { processes: unknown[]; gateway: GatewayAgentsDto }; panel: PanelModel }> {
-    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger });
+  async function both(ledger: GatewaySessionsView, requests: GatewayRecentUsageView = NO_REQUESTS): Promise<{ api: { processes: unknown[]; gateway: GatewayAgentsDto }; panel: PanelModel }> {
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),

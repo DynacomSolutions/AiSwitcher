@@ -13,9 +13,10 @@ export interface RetryInfo {
 /**
  * `rest` is the path after the app name, as the client sends it. The provider base holds the version for the OpenAI-style
  * providers, so the client path may have none (`/responses`, `/chat/completions`) or a version (`/v1/...`, `/v4/...`). Codex
- * also sends `/backend-api/codex/...`, and Z.AI's own base path. Nothing else matches (`/v1/files`, `/messages/batches`).
+ * also sends `/backend-api/codex/...`, Z.AI's own base path, and grok's two host prefixes (`/xai/v1`, `/cli-chat-proxy/v1`,
+ * routes.ts `grokHostOf`). Nothing else matches (`/v1/files`, `/messages/batches`).
  */
-const MODEL_CALL_PATH = /^(?:\/v\d+|(?:\/backend-api)?\/codex|\/api\/(?:coding\/)?paas\/v\d+)?\/(?:messages|chat\/completions|responses(?:\/compact)?|completions)\/?$/;
+const MODEL_CALL_PATH = /^(?:\/v\d+|(?:\/backend-api)?\/codex|\/api\/(?:coding\/)?paas\/v\d+|\/(?:cli-chat-proxy|xai)(?:\/v\d+)?)?\/(?:messages|chat\/completions|responses(?:\/compact)?|completions)\/?$/;
 
 /**
  * True for inference calls that can replay after confirmed quota exhaustion. Create calls can have side effects.

@@ -361,7 +361,8 @@ function accountsText(list: AgentIdentityLike[]): string {
 
 /** "alice 3, bob 2": the accounts that serve the sessions of one group now, most sessions first. */
 function groupIdentitiesText(g: GatewayAgentGroupDto): string {
-  return g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ");
+  const text = g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ");
+  return g.noSessionId > 0 ? `${text} (${g.noSessionId} with no session id)` : text;
 }
 
 /**
@@ -371,7 +372,7 @@ function groupIdentitiesText(g: GatewayAgentGroupDto): string {
 async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody> {
   const gateway = await sources
     .gatewayAgents()
-    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, groups: [], sessions: [], truncated: false, error: "gateway sessions unreadable", asOf: now.toISOString() }));
+    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, error: "gateway sessions unreadable", asOf: now.toISOString() }));
   if (gateway.total === null) {
     return {
       status: "crit",

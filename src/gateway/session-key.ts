@@ -3,16 +3,29 @@
  * The id is whatever the tool already keeps for its session, so a console can match it to a running agent:
  *   - Claude Code sends `x-claude-code-session-id`, and the same id as `session_id` inside `metadata.user_id` of the body
  *     (a JSON string in current versions, a `..._session_<id>` suffix in older ones). The transcript file is named for it.
- *   - Codex sends `session-id` (also `thread-id`). The rollout file name ends with it.
- * Nothing here is a secret: the id names a conversation, never a login. Values are shape-checked and length-bound before
- * they reach the ledger.
+ *   - Codex sends `session-id` (also `thread-id`). The rollout file name ends with it. Its Responses body also holds the same
+ *     conversation id as `prompt_cache_key`, near the end, so a request whose header a proxy dropped still gets an id.
+ *   - OpenCode sends `x-opencode-session`, one stable id per conversation (the OpenCode Go endpoint refuses a request without it).
+ *   - Tools that send neither (grok, kimi, zai chat clients) may still send `prompt_cache_key` in the body, the cache key of the
+ *     conversation. A request with no readable id stays out of the session ledger. The console counts such an agent once per
+ *     app and account from the request ledger (`server/gateway-agents.ts`).
+ * Not every id is a conversation id. `prompt_cache_key` is chosen by the client: it can be one value per user or per project, so
+ * several conversations can share one id (the ledger then shows them as one session), and a client may put a user name or user id in
+ * it. The ledger stores the value and the console shows it as it is, so treat it as data about people, not as a random token. The id
+ * is never a login or a provider credential. Values are shape-checked and length-bound before they reach the ledger.
  */
 
-const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id", "x-session-id"] as const;
+const SESSION_HEADERS = ["x-claude-code-session-id", "session-id", "session_id", "x-session-id", "x-opencode-session"] as const;
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
-const BODY_PATTERNS = [/\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/, /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/];
+const SESSION_ID_PATTERN = /\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/;
+const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
+/**
+ * `prompt_cache_key` is a top-level field of the body. It is read only when written plain (no escaped quote), and the LAST match of the tail
+ * wins: a copy inside a message (a quoted request in a chat, a tool result) is a JSON string with escaped quotes, or comes earlier in the text.
+ */
+const PROMPT_CACHE_KEY = /"prompt_cache_key"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
 
 /** A header value that looks like a session id, or undefined. */
 export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | undefined {
@@ -27,11 +40,13 @@ export function sessionKeyFromHeaders(headers: Pick<Headers, "get">): string | u
 export function sessionKeyFromBodyTail(bytes: Uint8Array): string | undefined {
   if (bytes.length === 0) return undefined;
   const tail = new TextDecoder().decode(bytes.subarray(Math.max(0, bytes.length - BODY_TAIL_BYTES)));
-  for (const re of BODY_PATTERNS) {
-    const m = re.exec(tail);
-    if (m?.[1] && SHAPE.test(m[1])) return m[1];
-  }
-  return undefined;
+  const sid = SESSION_ID_PATTERN.exec(tail)?.[1];
+  if (sid && SHAPE.test(sid)) return sid;
+  let key: string | undefined;
+  for (const m of tail.matchAll(PROMPT_CACHE_KEY)) key = m[1];
+  if (key !== undefined && SHAPE.test(key)) return key;
+  const suffix = SESSION_SUFFIX_PATTERN.exec(tail)?.[1];
+  return suffix && SHAPE.test(suffix) ? suffix : undefined;
 }
 
 /** The tool family in a user agent, for example `claude-cli` from `claude-cli/2.1.321 (...)`, lower case, or undefined. */

@@ -329,7 +329,11 @@ back; meeting it is the app's job.
   matches your SDK. kimi-code (`type = "kimi"`) speaks the OpenAI-style API under `/v1` whatever style the app has.
 - **grok** (openai style): Chat Completions. The endpoint answers 426 to a caller
   with no Grok CLI version; send the header `x-grok-client-version: 1.0.70` (any
-  version from 1.0.13 up).
+  version from 1.0.13 up). Grok 1.0.79 talks to two upstream hosts
+  (`src/gateway/providers/grok.ts`): the chat proxy `https://cli-chat-proxy.grok.com/v1`
+  (`GROK_CHAT_PROXY_BASE`, the base of every bare app path) and the xAI API
+  `https://api.x.ai/v1` (`GROK_XAI_BASE`). The app path prefix selects the host. See
+  "grok, two upstream hosts" under "Extra routes".
 - **zai** (anthropic or openai): choose the style that matches your SDK. Z.ai serves both protocols
   with one key, so the gateway routes a POST by its path family (`effectiveStyle` in `src/gateway/routes.ts`),
   whatever the app's style is. `POST /chat/completions` and `/v1/chat/completions` go to
@@ -340,6 +344,10 @@ back; meeting it is the app's job.
   `agents-zai` without a style change on the app. Before this rule the request went to
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
   `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
+- Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
+  `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
+  A request with none has no session row. The console count of running agents covers it through the request ledger (see
+  `console-web.md`, Running agents).
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
@@ -692,6 +700,23 @@ speech call is not a model call); the daily token cap does.
   an upstream quota answer passes through unchanged.
 - **kimi** `POST /search` and `POST /fetch` (also under `/v1`), sent to the Kimi
   Coding `search` and `fetch` services. UNPROVEN live.
+- **grok, two upstream hosts** (`grokHostOf` and `grokHostRoute` in `src/gateway/routes.ts`).
+  Grok 1.0.79 keeps each of its two base URL variables as it is and appends one path segment:
+  `GROK_CLI_CHAT_PROXY_BASE_URL` is the chat proxy and `GROK_XAI_API_BASE_URL` the xAI API.
+  `ais gateway t3-instances sync` gives the ACP twin the values `<app URL>/cli-chat-proxy/v1`
+  and `<app URL>/xai/v1` (`src/t3/instances/sync.ts`). The app path prefix names the host:
+  `/xai/<rest>` goes to `https://api.x.ai/v1/<rest>` and `/cli-chat-proxy/<rest>` to
+  `https://cli-chat-proxy.grok.com/v1/<rest>`. A `v1` segment of the client after the prefix is
+  dropped, because each base holds its version. Under either prefix, `GET /models` (and
+  `/models/<id>`) is the pool list of that host, `GET /api-key` and `POST /tokenize-text` are
+  side calls (forwarded with the member's key, their errors never touch the pool, counted
+  against the side daily limit), `GET /billing` keeps its account rule, and a POST of
+  `/responses` or `/chat/completions` is a model call (model from the body, ledger, caps, pool
+  pick and failover). Any other path under a prefix is sent on as a bare path is. The bare
+  prefix names nothing (404). The bare form (an instance whose two variables are the app URL
+  itself) keeps its behaviour: every path goes to the chat proxy, and no path selects the xAI
+  API. The built-in grok driver (`t3-grok-<identity>`) keeps the bare app URL. Sources and the
+  open points: docs/agents/tools-grok-kimi.md, "grok 1.0.79 upstream capture".
 - **codex** `POST /v1/audio/transcriptions` (or `/transcribe`), sent to ChatGPT's
   `backend-api/transcribe` with the multipart body untouched. UNPROVEN live.
 - **Account API, forwarded with the member's login** (`kind: "account"`, `src/gateway/account.ts`). One rule for every
@@ -722,8 +747,8 @@ speech call is not a model call); the daily token cap does.
     Codex 0.166 reads `account/rateLimits/read` from `<chatgpt_base_url>/wham/usage` when its config sets `chatgpt_base_url`
     and `auth.json` holds a placeholder ChatGPT login whose `access_token` is the app token (how T3 Code shows limits).
   - **kimi** `GET /usages` (`api.kimi.com/coding/v1/usages`), **zai** `GET /api/monitor/*` (`api.z.ai`), **opencode**
-    `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`): forwarded
-    with the member's login.
+    `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`, or the xAI
+    host under the `/xai/` prefix): forwarded with the member's login.
   - **No usable login**: a pinned identity that is unknown, retired, logged out, unmanaged or without a credential, and a pool
     with no member (or with every member logged out), answer 409. A pinned app gets the reason; a pool app gets a generic text
     that names no member. A pool call skips logged-out members, as model calls do. An unknown app token is 401. Server-side
@@ -839,8 +864,8 @@ under `~/.t3/gateway/` (`T3CODE_HOME` honoured), and reads the ZCode ACP launche
   the gateway's context and output limits when present. Rules of other providers, `manualProviderModelRules` and every other
   key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model.
 
-Clients that list models themselves are not written. grok-build fetches the gateway list into its own `models_cache.json`,
-and Codex fetches it through its CLI (the pool list is the union of the members). The glm-acp-agent advertises a built-in
+Clients that list models themselves are not written. grok-build fetches the gateway list (`GET <xai base>/models`, the
+pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members). The glm-acp-agent advertises a built-in
 list (or `ACP_GLM_AVAILABLE_MODELS`), but T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch
 that list. It is left as it is.
 
@@ -1136,8 +1161,11 @@ throwaway pod outside the `dev` namespace.
 - The request log (one JSON line per request on stdout) says why a provider refused: an `upstream_error` line carries
   `upstream: {type, code, message}` from the provider's error body (first 64 KiB read, message cut to 300 characters,
   tokens, keys, e-mail addresses and long opaque runs removed; `src/gateway/upstream-error.ts`). A call that failed
-  before any answer has `reason` set to the failure's code or class (`ECONNRESET`, `TimeoutError`). Request bodies,
-  whole response bodies and headers are never logged. `kubectl -n <ns> logs deploy/ais-gateway | grep upstream_error`.
+  before any answer has `reason` set to the failure's code or class (`ECONNRESET`, `TimeoutError`). A line with status
+  400 or more also carries `method` and `path` (the app path without its query string, for every provider; a Gemini line
+  keeps `method` as its Code Assist method, see "Refusal details"), so a 404 shows which path failed. Request bodies,
+  whole response bodies and headers are never logged.
+  `kubectl -n <ns> logs deploy/ais-gateway | grep upstream_error`.
 - An error inside a 200 answer (the provider sent the HTTP status first, then failed in the body) is found while the bytes
   stream past, with no change to them and no added wait (`UsageTap.streamError()` in `src/gateway/usage.ts`). It covers
   the Responses `error` and `response.failed` events, a Chat Completions `{"error":...}` chunk, an Anthropic `event: error`
@@ -1231,6 +1259,8 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
 Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+The Grok ACP twin gets two base URLs, one per upstream host: `<app URL>/cli-chat-proxy/v1` for the chat proxy and
+`<app URL>/xai/v1` for the xAI API (see "grok, two upstream hosts" under "Extra routes").
 
 Instances token. A pod must not hold the admin token and needs no sealed token per app. The gateway accepts a derived `t3-instances` bearer token on two routes only: `GET /apps` (a reduced view: name, namespace, provider, style, state, target; never owner, models, limits or token data) and `POST /apps/<app>/instance-token`. Every other route answers 401 to it. The token is `HMAC-SHA256(adminToken, "ais-t3-instances-v1")` as hex (`src/gateway/instances-token.ts`); `ais gateway instances-token` prints it. The second route returns the token that the instance uses for that app. The gateway stores hashes only, so the token is derived from the admin token, the app and a 7 day window: the first call in a window adds its hash with an expiry of the window end plus 1 day, later calls in the window return the same token, and the next window gets a new one (every sync run asks again, so a token never runs out). Minted tokens have a prefix that starts with `z`, which the gateway never gives to other tokens. Rotating the app (`POST /apps/<app>/tokens`) caps every minted token at the rotation overlap and changes the next mint (the derivation holds the number of the app's own tokens), so after a leak rotate the app. Rotating the admin token also stops every derived token. A mint deletes the expired minted records of the app. Other tokens of the app are not touched. The route refuses an app outside `AIS_GATEWAY_INSTANCES_NAMESPACES` (default `dev`, empty turns the scope off), or an app that no T3 instance maps to, with 403, and the scope's `GET /apps` lists only those namespaces, answers 404 for a revoked or unknown app, and logs one JSON line per read (event `instance-token`, app, outcome, prefix; never the token). With `AIS_GATEWAY_INSTANCES_TOKEN` set, `ais gateway t3-instances sync` reads the list and every app token from the gateway at each run and writes them to `--token-dir` (mode 0600). The Kimi folder `config.toml` follows a changed token: only `base_url` and `api_key` of `[providers.gateway]` change, the model lines stay.
 
@@ -1780,7 +1810,9 @@ The same route also answers the cost view. No new route, table or query path exi
   a provider bill, and it never joins a real-spend column.
 - `failedRequests` counts rows with a real identity and a session key whose status is not `ok` (rejected, upstream
   error, client abort), in the same account group. They add no tokens and no cost and are not in `turns`. A group with
-  no served request is not listed, because it has nothing to cost. `tool_calls` and `tool_errors` (migration 0023) are
+  no served request is not listed in `sessions` and not in `totals`, because it has nothing to cost. The answer lists it apart in
+  `failedOnly` (`sessionKey`, `provider`, `app`, `identity`, `failedRequests`, `firstTs`, `lastTs` of its failed requests), so the
+  console can tell that those failed requests belong to a client session and not to a client with no id. `tool_calls` and `tool_errors` (migration 0023) are
   summed. Older rows hold null and add 0. Tool names are never returned.
 - Optional filter `prefix=<text>` (at most 128 characters, no control character) keeps the sessions whose key starts
   with the text. It is a plain prefix test (`starts_with`), never a pattern, so `%` and `_` match only themselves.
