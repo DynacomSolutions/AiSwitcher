@@ -1,6 +1,6 @@
 import type { AddGatewayIdentityBody } from "../types/api";
 
-/** Tools the console can add a login slot for through the gateway store. */
+/** Tools the console can add a login slot for through the gateway store. Gemini is absent on purpose: it has no registry, and the Auth page signs it in (same list as the server). */
 export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex"] as const;
 
 /** Same grammar the server holds names to: lowercase letters, digits and single hyphens. */

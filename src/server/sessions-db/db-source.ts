@@ -17,7 +17,7 @@ export interface SessionsReadStore {
   ping(): Promise<void>;
 }
 
-/** Tools whose sessions the database holds in v1 (the kinds the shipper ships). Every other tool reads files. */
+/** Tools whose sessions the database holds in v1 (the kinds the shipper ships). Every other tool reads files. Gemini has no sessions to ship: it is a gateway-only provider with no client, so no transcript exists on any host. */
 export const DB_SESSION_TOOLS = ["claude", "codex"] as const;
 export type DbSessionTool = (typeof DB_SESSION_TOOLS)[number];
 export const isDbSessionTool = (tool: string): tool is DbSessionTool => (DB_SESSION_TOOLS as readonly string[]).includes(tool);
