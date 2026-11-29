@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api } from "@/lib/api";
 import { adjustRefreshCounts, applyRefreshedLimits, isIdentityRefreshing, limitsRefetchInterval, POLL, reconcileLimits } from "@/lib/limits-reconciliation";
 import { resetLogPollMs, resetLogRequest, type ResetLogFilters } from "@/lib/reset-log";
+import { MODELS_POLL_MS } from "@/lib/models-check";
 import type { LimitsResponse, LoginFlowStatus, ResetLogResponse } from "@/types/api";
 
 export { POLL, reconcileLimits, limitsRefetchInterval } from "@/lib/limits-reconciliation";
@@ -23,6 +24,8 @@ export const qk = {
   breakdown: (identity: string, tool: string, days: number) => ["breakdown", identity, tool, days] as const,
   usageProjects: ["usage", "projects"] as const,
   resetLog: (filters: ResetLogFilters) => ["reset-log", filters] as const,
+  modelsIndex: ["models-index"] as const,
+  modelsDetail: (id: string) => ["models-detail", id] as const,
   sessions: (cwd: string) => ["sessions", cwd] as const,
   sessionTree: (tool: string, identity: string, days: number, active: boolean) =>
     ["sessions", "tree", tool, identity, days, active] as const,
@@ -329,5 +332,26 @@ export function useResetLogQuery(filters: ResetLogFilters) {
     staleTime: 0,
     refetchInterval: (query) => resetLogPollMs(query.state.data?.pages.length ?? 0, POLL.slow),
     placeholderData: keepPreviousData,
+  });
+}
+
+/** The model list check of every identity and pool: counts only. */
+export function useModelsIndexQuery() {
+  return useQuery({
+    queryKey: qk.modelsIndex,
+    queryFn: ({ signal }) => api.getModelsIndex(signal),
+    staleTime: 0,
+    refetchInterval: MODELS_POLL_MS,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** The model list check of one identity or pool, with the stages of every list. */
+export function useModelsDetailQuery(id: string) {
+  return useQuery({
+    queryKey: qk.modelsDetail(id),
+    queryFn: ({ signal }) => api.getModelsDetail(id, signal),
+    staleTime: 0,
+    refetchInterval: MODELS_POLL_MS,
   });
 }

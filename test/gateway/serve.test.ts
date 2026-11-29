@@ -2502,6 +2502,8 @@ describe("automatic Codex reset integration", () => {
       await followers.until(1);
       gone.abort();
       await expect(second).rejects.toThrow();
+      // The client side rejects at once. The release must wait until the server has seen the abort and stopped the follower wait timer.
+      await followers.untilLeft(1);
       expect(state.counts()).toMatchObject({ posts: 1, inferences: 1 });
       state.releasePost.resolve();
       expect(await (await first).json()).toEqual({ accepted: true });

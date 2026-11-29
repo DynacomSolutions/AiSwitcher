@@ -42,6 +42,8 @@ import type {
   PoolsUsageResponse,
   ResetLogQuery,
   ResetLogResponse,
+  ModelsDetailResponse,
+  ModelsIndexResponse,
   PoolResetConfirmation,
   PoolResetResult,
   PoolResetReview,
@@ -204,6 +206,9 @@ export const api = {
       limit: query.limit !== undefined ? String(query.limit) : undefined,
       before: query.before,
     }), { signal }),
+
+  getModelsIndex: (signal?: AbortSignal) => request<ModelsIndexResponse>("/api/models", { signal }),
+  getModelsDetail: (id: string, signal?: AbortSignal) => request<ModelsDetailResponse>(`/api/models/${encodeURIComponent(id)}`, { signal }),
 
   getUsage: (signal?: AbortSignal) => request<UsageResponse>("/api/usage", { signal }),
 
