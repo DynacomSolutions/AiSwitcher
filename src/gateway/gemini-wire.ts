@@ -60,7 +60,7 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
   const request = validatedRequest(body);
   if (!request) return undefined;
   // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It comes from the owner setting only, never from the client body.
-  const head = JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
+  const head = JSON.stringify({ project, requestId, model, ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
   // The envelope is joined from bytes: the head, `"request":`, the validated request bytes and a closing brace. The body is not written out again.
   const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
   const out = new Uint8Array(prefix.length + request.length + 1);
@@ -362,6 +362,20 @@ const MAX_VALIDATION_URL_CHARS = 2048;
 /** The only hosts a verification link may name. A wider rule (every `*.google.com`) would pass open redirectors such as `www.google.com/url` and user-content hosts. */
 const VERIFICATION_HOSTS: ReadonlySet<string> = new Set(["accounts.google.com", "support.google.com"]);
 
+/** A query or fragment key that names a secret (`access_token`, `id_token`, `refresh_token`, `token`, `key`, `password`, `code`, `secret`, or any `*_token`, `*_key`, `*_secret`). Case and `-` do not matter, and `accessToken` counts as `access_token`. */
+const SECRET_PARAM_KEY = /^(?:token|key|password|passwd|code|secret)$|_(?:token|key|secret|password)$/;
+const isSecretParam = (name: string): boolean => SECRET_PARAM_KEY.test(name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase());
+
+/** Removes every query key (and every `key=value` fragment part) that names a secret, so a kept link never stores or shows one. */
+function dropSecretParams(url: URL): void {
+  for (const name of [...new Set([...url.searchParams.keys()])]) if (isSecretParam(name)) url.searchParams.delete(name);
+  if (url.search === "?") url.search = "";
+  if (url.hash.includes("=")) {
+    const kept = url.hash.slice(1).split("&").filter((part) => !isSecretParam(decodeURIComponent(part.split("=")[0] ?? "").trim()));
+    url.hash = kept.join("&");
+  }
+}
+
 /**
  * The link as an absolute URL when it is a plain `https` link on `accounts.google.com` or `support.google.com`, else undefined. No
  * credentials in the link, no port, no control characters or spaces. Any other host is never shown, because the text comes from an
@@ -376,6 +390,7 @@ export function googleVerificationUrl(candidate: unknown): string | undefined {
     const host = url.hostname.toLowerCase();
     if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") return undefined;
     if (!VERIFICATION_HOSTS.has(host)) return undefined;
+    dropSecretParams(url);
     return url.href;
   } catch {
     return undefined;
@@ -433,7 +448,14 @@ function findValidationUrl(err: Json): string | undefined {
  * `project `) and every run of 6 or more digits.
  */
 export function cleanGoogleMessage(text: string, projectId?: string): string {
-  // A link in a message can carry an account id or a project id: it never stays (a verification link has its own field).
+  return scrubGoogleText(text, projectId).slice(0, 200);
+}
+
+/**
+ * `cleanGoogleMessage` without the length cut: tokens, addresses, project references and long ids removed, on one line. A link in a
+ * message can carry an account id or a project id: it never stays (a verification link has its own field).
+ */
+function scrubGoogleText(text: string, projectId?: string): string {
   let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
@@ -443,12 +465,14 @@ export function cleanGoogleMessage(text: string, projectId?: string): string {
     .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "<email>")
     .replace(/\bprojects\/[\w.-]+/gi, "projects/<project>")
     .replace(/\bproject=[^\s&"',;)]+/gi, "project=<project>")
+    .replace(/\b(project_?id)(\s*[:=]\s*|\s+(?=[\w.-]*[\d-]))(["'`]?)[\w.-]+\3/gi, "$1$2$3<project>$3")
+    .replace(/\bprojects:\s*(["'`]?)[\w.-]+\1/gi, "projects: $1<project>$1")
+    .replace(/(["'`]project["'`]\s*:\s*)(["'`])[^"'`]*\2/gi, "$1$2<project>$2")
     .replace(/\bproject((?:\s+|\s*[:#'"`]\s*)['"`]?)(?=[\w-]*[\d-])[\w-]{3,}/gi, "project$1<project>")
     .replace(/[A-Za-z0-9_-]{32,}/g, "<id>")
     .replace(/\d{6,}/g, "<number>")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200);
+    .trim();
 }
 
 /**
@@ -644,7 +668,7 @@ function tokensOf(text: string): string[] {
 }
 
 /**
- * `5h` or `weekly` from a window name (`5h`, `WINDOW_5H`, `FIVE_HOURS`, `5 hours`, `weekly`, `WEEK`, `7d`) or a bucket id; else the raw
+ * `5h`, `weekly` or `monthly` from a window name (`5h`, `WINDOW_5H`, `FIVE_HOURS`, `5 hours`, `weekly`, `WEEK`, `7d`) or a bucket id; else the raw
  * text. Whole tokens only: `gemini-1680` is not weekly (168 must be a token of its own) and `five` counts only as a word.
  */
 function windowName(raw: unknown, id: string): string {
@@ -654,6 +678,7 @@ function windowName(raw: unknown, id: string): string {
     const has = (...names: string[]): boolean => w.some((x) => names.includes(x));
     const pair = (num: string, ...units: string[]): boolean => w.some((x, i) => x === num && units.includes(w[i + 1] ?? ""));
     if (has("week", "weeks", "weekly", "7d", "7days", "168h") || pair("7", "d", "day", "days") || pair("168", "h", "hour", "hours")) return "weekly";
+    if (has("month", "months", "monthly", "30d", "30days") || pair("30", "d", "day", "days") || pair("1", "month", "months")) return "monthly";
     if (has("5h", "5hr", "5hrs", "5hour", "5hours", "five", "18000", "18000s") || pair("5", "h", "hr", "hrs", "hour", "hours")) return "5h";
   }
   return text;
@@ -820,3 +845,43 @@ export function parseModelQuota(body: unknown, now: number = Date.now()): Gemini
 
 /** The upstream request of the quota summary. */
 export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";
+
+/** A key of an error detail that may be logged: a plain identifier, with a leading `@` allowed (`@type`). Any other key shows as `<key>`. */
+const SAFE_DETAIL_KEY = /^@?[A-Za-z_][A-Za-z0-9_]{0,40}$/;
+
+/** A link in text as its host only: the path, the query and the fragment (which may carry a token or an id) are dropped. */
+const linksToHost = (text: string): string => text.replace(/\bhttps?:\/\/([^\s/?#"'<>)\]\\]+)[^\s"'<>)\]\\]*/gi, "$1");
+
+/**
+ * The full `error.details` array of a Google error body, cleaned for one log line: every link is cut to its host, tokens, addresses,
+ * project references and long ids are removed (`scrubGoogleText`), a key that is not a plain identifier shows as `<key>`, a number of 6 or more digits
+ * shows as `<number>`. At most depth 6, 30 keys for each object, 20 entries for each list, 300 characters for each text and 4 KiB in all.
+ * Undefined when the body is not a Google error with a details list.
+ */
+export function redactedErrorDetails(text: string, projectId?: string): unknown[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(0, 64 * 1024));
+  } catch {
+    return undefined;
+  }
+  if (!isObj(parsed) || !isObj(parsed.error) || !Array.isArray(parsed.error.details)) return undefined;
+  const clean = (v: unknown, depth: number): unknown => {
+    if (typeof v === "string") return scrubGoogleText(linksToHost(v), projectId).slice(0, 300);
+    if (typeof v === "number") return Math.abs(v) >= 100000 ? "<number>" : v;
+    if (typeof v === "boolean" || v === null) return v;
+    if (depth >= 6) return "<deep>";
+    if (Array.isArray(v)) return v.slice(0, 20).map((n) => clean(n, depth + 1));
+    if (isObj(v)) return Object.fromEntries(Object.entries(v).slice(0, 30).map(([k, n]) => [SAFE_DETAIL_KEY.test(k) ? k : "<key>", clean(n, depth + 1)]));
+    return "<value>";
+  };
+  const out: unknown[] = [];
+  for (const d of parsed.error.details.slice(0, 20)) {
+    out.push(clean(d, 1));
+    if (JSON.stringify(out).length > 4096) {
+      out.pop();
+      break;
+    }
+  }
+  return out;
+}

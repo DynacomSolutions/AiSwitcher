@@ -89,8 +89,6 @@ describe("gemini wire: paths and envelope", () => {
       project: PROJECT,
       requestId: "agent/id/1/id/1",
       model: "gemini-x",
-      userAgent: "antigravity",
-      requestType: "agent",
       request: JSON.parse(dec.decode(client)),
     });
     expect(wrapGenerate("m", PROJECT, enc.encode("[1]"))).toBeUndefined();
@@ -108,7 +106,7 @@ describe("gemini wire: paths and envelope", () => {
     // A valid object that names envelope keys loses them: the envelope itself is built from the path and the grant, and the upstream may read these keys inside `request` too.
     const sneaky = enc.encode(JSON.stringify({ contents: [], model: "not-allowed-model", project: "SYNTHETIC_FIXTURE-other", enabledCreditTypes: ["GOOGLE_ONE_AI"], request: { x: 1 } }));
     const out = JSON.parse(dec.decode(wrapGenerate("gemini-x", PROJECT, sneaky)!)) as Record<string, unknown>;
-    expect(Object.keys(out).sort()).toEqual(["model", "project", "request", "requestId", "requestType", "userAgent"]);
+    expect(Object.keys(out).sort()).toEqual(["model", "project", "request", "requestId"]);
     expect(out).toMatchObject({ model: "gemini-x", project: PROJECT });
     expect(out).not.toHaveProperty("enabledCreditTypes");
     expect(out.request).toEqual({ contents: [], request: { x: 1 } });
@@ -384,12 +382,12 @@ describe("gateway: Gemini model call", () => {
     expect(c.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
     expect(c.method).toBe("POST");
     expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
-    expect(c.headers.get("user-agent")).toMatch(/^antigravity\//);
+    expect(c.headers.get("user-agent")).toBe("antigravity/1.0");
     expect(c.headers.get("x-goog-api-key")).toBeNull();
     expect(c.headers.get("x-goog-api-client")).toBeNull();
     expect(c.headers.get("accept")).toBeNull();
     expect(c.body).not.toContain("SYNTHETIC_FIXTURE-leak");
-    expect(JSON.parse(c.body)).toMatchObject({ project: PROJECT, model: "gemini-synthetic-1", userAgent: "antigravity", requestType: "agent", request: JSON.parse(REQ) });
+    expect(JSON.parse(c.body)).toMatchObject({ project: PROJECT, model: "gemini-synthetic-1", request: JSON.parse(REQ) });
     const rows = await r.rows();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ provider: "gemini", identity: "a", model: "gemini-synthetic-1", inputTokens: 60, outputTokens: 25, cacheReadTokens: 40, status: "ok", streamed: true, stopReason: "STOP" });
@@ -809,7 +807,7 @@ describe("gateway: Gemini review fixes", () => {
       expect(c.headers.get("accept-encoding")).toBe("identity");
       expect(c.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
       expect(c.headers.get("content-type")).toBe("application/json");
-      expect(c.headers.get("user-agent")).toMatch(/^antigravity\//);
+      expect(c.headers.get("user-agent")).toBe("antigravity/1.0");
     }
   });
 
@@ -944,5 +942,18 @@ describe("gateway: Gemini review fixes", () => {
     expect(await geminiExcluded("a", ["/x"], async () => false, (l) => warns.push(l))).toBe(false);
     expect(await geminiExcluded("a", ["/x"], async () => true, (l) => warns.push(l))).toBe(true);
     expect(warns).toHaveLength(1);
+  });
+});
+
+describe("the one Antigravity User-Agent", () => {
+  test("no source file of the Gemini route names a User-Agent of its own: every call uses the constant", async () => {
+    const { readFileSync } = await import("node:fs");
+    const files = ["src/gateway/gemini-quota.ts", "src/gateway/gemini-wire.ts", "src/gateway/providers/gemini.ts", "src/identities/gemini-oauth.ts", "src/identities/gemini-grant.ts", "src/server/gemini-login.ts"];
+    for (const f of files) {
+      const text = readFileSync(new URL(`../../${f}`, import.meta.url), "utf8");
+      // A string literal that looks like a client name and version is allowed only in the definition of the constant.
+      const literals = [...text.matchAll(/["'](?:antigravity|GeminiCLI|google-api-nodejs-client|Antigravity)\/[^"']*["']/g)].map((m) => m[0]);
+      expect(literals).toEqual(f === "src/identities/gemini-oauth.ts" ? ['"antigravity/1.0"'] : []);
+    }
   });
 });

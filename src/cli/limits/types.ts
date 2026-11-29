@@ -187,7 +187,7 @@ export interface ToolLimitResult {
   extraUsage?: ExtraUsageInfo;
   /** Holds that stand now (Gemini). Absent when none. */
   holds?: LimitHold[];
-  /** Gemini: a live reading with a part missing, and why (the quota summary was not read, so only per-model quota shows). Shown next to the windows, never a failure. */
+  /** Gemini: a live reading with a part missing, and why (for example Google gave no weekly limit). Shown next to the windows, never a failure. */
   note?: string;
   /** Short human-readable account plan label, e.g. "Max 20x", "Pro", "Team",
    * "Plus", "Standard", "Go". Set only from real wire data the provider

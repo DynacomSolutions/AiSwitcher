@@ -4,8 +4,8 @@ import type { ToolLimitResult } from "./types.ts";
 
 /**
  * Google One AI Ultra (the gateway provider "gemini") has no wrapper tool and no local registry: its logins live in the
- * gateway, and the gateway reads their quota windows from Google (`retrieveUserQuotaSummary`, with the model quota as a
- * fallback). So `ais limits` reads this provider from the gateway admin API only (`GET /limits?provider=gemini`).
+ * gateway, and the gateway reads their quota windows from Google (the Gemini CLI quota call and
+ * `retrieveUserQuotaSummary`): the 5-hour limit ("Current usage") and the weekly limit. So `ais limits` reads this provider from the gateway admin API only (`GET /limits?provider=gemini`).
  *
  * The windows are real readings from Google, never estimates. A failed read is an honest row with its reason, never a zero.
  * With no gateway admin configured there is nothing to read: no row unless `--tool=gemini` asked for it, then one row that says why.

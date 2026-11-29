@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ANTIGRAVITY_REDIRECT_URI,
+  ANTIGRAVITY_USER_AGENT,
   buildAuthorizeUrl,
   exchangeAuthorizationCode,
   GeminiLoginError,
@@ -170,9 +171,9 @@ describe("loadCodeAssist", () => {
   });
 
   test("the request is the ANTIGRAVITY metadata call on the daily host first", async () => {
-    const calls: Array<{ url: string; body: unknown; auth: string | null }> = [];
+    const calls: Array<{ url: string; body: unknown; auth: string | null; agent: string | null }> = [];
     const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
-      calls.push({ url, body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get("authorization") });
+      calls.push({ url, body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get("authorization"), agent: new Headers(init?.headers).get("user-agent") });
       return json(200, { cloudaicompanionProject: { id: "proj-d" } });
     };
     expect(await loadCodeAssist("access-SYNTHETIC_FIXTURE", { fetchImpl })).toEqual({ projectId: "proj-d" });
@@ -180,6 +181,7 @@ describe("loadCodeAssist", () => {
     expect(calls[0]!.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
     expect(calls[0]!.body).toEqual({ metadata: { ideType: "ANTIGRAVITY" } });
     expect(calls[0]!.auth).toBe("Bearer access-SYNTHETIC_FIXTURE");
+    expect(calls[0]!.agent).toBe(ANTIGRAVITY_USER_AGENT); // the one proved User-Agent, "antigravity/1.0"
   });
 
   test("the next host is tried after a server error; the answer of the second host counts", async () => {

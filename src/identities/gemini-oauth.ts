@@ -30,8 +30,13 @@ export const ANTIGRAVITY_SCOPES: readonly string[] = [
 /** Code Assist hosts in the order the Antigravity tools probe them: daily first. */
 export const CODE_ASSIST_HOSTS: readonly string[] = ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"];
 export const GEMINI_HTTP_TIMEOUT_MS = 15_000;
-/** User-Agent of the Antigravity CLI as the open-source clients send it. */
-export const ANTIGRAVITY_USER_AGENT = "antigravity/cli/1.1.24 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)";
+/**
+ * The one User-Agent of every call to the Antigravity backend (generation, model list, quota summary, loadCodeAssist). Proved live on
+ * 29 Nov 2026 with one token, one project and one host: `antigravity/1.0` and `antigravity` answered 200; `GeminiCLI/0.67.0`,
+ * `google-api-nodejs-client/9.15.1`, `node`, `bun` and `Antigravity/2.0.0 linux/amd64` answered 403 VALIDATION_REQUIRED. Google refuses
+ * by client identity, so no other string may go out. Only AIS_GATEWAY_GEMINI_USER_AGENT can replace it (gateway calls).
+ */
+export const ANTIGRAVITY_USER_AGENT = "antigravity/1.0";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
