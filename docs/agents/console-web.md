@@ -93,3 +93,25 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   one `WidgetService` cache, built in `serve.ts`. A failed build is remembered for up to 60 seconds, and the last good model
   is served while a refresh fails. Panel `link` values are empty unless `AIS_WIDGETS_LINK_BASE` is set. Headlamp cannot resolve
   console-relative paths. Contract: docs/API.md (Widget panels).
+
+- Models page (`/models`, `/models/<provider>.<identity>`, `/models/pool.<provider>`; `src/gateway/models-check.ts`,
+  `src/server/gateway-models.ts`, `apps/web/src/pages/models.tsx`): for every identity and pool it shows the models the
+  provider offers for the login (upstream), the models each gateway app lists on `GET /<app>/models` (gateway), and the
+  difference. It is read-only and spends nothing: it calls model list endpoints only. The gateway runs it, because only the
+  gateway holds the logins and the app registry. The console asks the gateway admin API (`GET /models-check`) and never
+  holds a provider login. The gateway side runs `poolModels` (the code of the real route) over the same member reads.
+  Each (URL, login) pair is read once per run, behind a global gate of 6 reads and a gate of 1 per login, each with an 8 s
+  timeout; the gateway keeps the answer for 30 s and shares one run between callers. An error is a row with its stage
+  (login found, provider request, models parsed, pool union, app route), status and error class, never an empty list. The
+  report holds no token, header or login path: a login shows as a 12 character fingerprint of its access token. One URL
+  segment names one identity or pool (`pool.<provider>`; an identity key has no dot, so the forms never meet). Filters
+  (`provider`, `diff=1`, `app`) are query keys written with history replace. For `ali`, the provider has no list
+  endpoint, so both columns come from the AIS model list. An app of a style other than the provider's native style (for
+  example a Z.AI app in the Anthropic style) is read at its own URL, so a style difference shows as a diff.
+
+## Console image
+
+- The image builds in `.github/workflows/ais-console-image.yml` and publishes to `ghcr.io/dynacomsolutions/ais-console`. Read `release.md` ("AIS console image") first.
+- The image holds no secret, credential, private host or private config. Its environment is `HOME`, `AIS_WEB_HOST`, `AIS_WEB_PORT` and `AIS_WEB_DIST` only. The audit gate fails the build on any other variable.
+- Any new setting for the console or the gateway comes from the deployment (chart values or a Secret). Never add an `ENV`, a `COPY` of config or a build argument that carries a value to the Dockerfile.
+- When you add a `COPY` line, update the `git archive` list in the workflow and `IMAGE_PREFIXES` in `scripts/ci/affected.ts`. `test/ci/console-image.test.ts` fails until the three agree.

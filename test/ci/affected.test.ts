@@ -14,6 +14,7 @@ const summary = (paths: string[]) => {
     extension: selection.extension, web: selection.web, tests: selection.tests,
   };
 };
+const imageFor = (paths: string[], options: { hasDeletions?: boolean } = {}) => selectChanges(paths, options).image;
 
 describe("version-only package.json bumps", () => {
   const base = JSON.stringify({ name: "ai-profile-switcher", version: "0.5.75", scripts: { test: "bun test" } });
@@ -164,6 +165,35 @@ describe("change selection", () => {
   });
 });
 
+describe("console image selection", () => {
+  test("every path that the Dockerfile copies selects the image", () => {
+    for (const path of [
+      "src/gateway/serve.ts", "mods/ais-usage/.claude-plugin/plugin.json", "scripts/build.ts",
+      "apps/web/src/main.tsx", "apps/web/pnpm-lock.yaml", "package.json", "bun.lock", "tsconfig.json",
+      ".bun-version", "Dockerfile", ".dockerignore", ".github/workflows/ais-console-image.yml",
+    ]) expect(imageFor([path])).toBe(true);
+  });
+  test("paths outside the image context do not select it", () => {
+    for (const path of [
+      "docs/agents/release.md", "TASKS.md", "README.md", "test/gateway/serve.test.ts", "test/fixtures/pool-slow-claude.ts",
+      "apps/host/src/main.tsx", "apps/tui/src/main.rs", "image/build/build.sh", ".github/workflows/ci.yml",
+    ]) expect(imageFor([path])).toBe(false);
+  });
+  test("a deletion of an image input selects it, a deletion elsewhere does not", () => {
+    expect(imageFor(["src/old.ts"], { hasDeletions: true })).toBe(true);
+    expect(imageFor(["docs/old.md"], { hasDeletions: true })).toBe(false);
+  });
+  test("an unreadable diff fails open", () => {
+    expect(imageFor([], { hasDeletions: true })).toBe(true);
+    expect(imageFor([])).toBe(false);
+  });
+  test("a full run for another reason does not build the image", () => {
+    const selection = selectChanges(["test/setup-env.ts"]);
+    expect(selection.full).toBe(true);
+    expect(selection.image).toBe(false);
+  });
+});
+
 describe("diff parsing", () => {
   test("renames keep both paths and deletions force a full run", () => {
     const dir = mkdtempSync(join(tmpdir(), "ci-affected-"));
@@ -233,6 +263,7 @@ describe("github output mode", () => {
     expect(outputs.macos).toBe("true");
     expect(outputs.extension).toBe("true");
     expect(outputs.web).toBe("true");
+    expect(outputs.image).toBe("true");
     expect(outputs.tests).toBe("all");
   };
   test("push events with a readable diff select like a pull request", () => {
@@ -277,6 +308,7 @@ describe("github output mode", () => {
         expect(outputs.macos).toBe("true");
         expect(outputs.extension).toBe("true");
         expect(outputs.web).toBe("true");
+        expect(outputs.image).toBe("true");
         return;
       }
       const changed = filterVersionOnlyBump(diff.paths, showFile(base, "package.json", ROOT), showFile(head, "package.json", ROOT));
@@ -284,6 +316,7 @@ describe("github output mode", () => {
       expect(outputs.macos).toBe(String(expected.macos));
       expect(outputs.extension).toBe(String(expected.extension));
       expect(outputs.web).toBe(String(expected.web));
+      expect(outputs.image).toBe(String(expected.image));
       expect(outputs.tests).toBe(expected.full ? "all" : expected.tests.length === 0 ? "none" : expected.tests.join(" "));
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -62,6 +62,8 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "pkgbuild.com", reason: "Arch Linux infrastructure hosts: official ISO mirror (geo.mirror), used as the first download host for the bootstrap tarball by the live image build (image/pins.env, image/build/bootstrap.sh)" },
   { domain: "seblu.net", reason: "history only: an early commit of the live image download fix named this Arch Linux Archive mirror (ala.seblu.net), which did not resolve from CI and is no longer used; the per-commit scan reads old commits with this list" },
   { domain: "apache.org", reason: "licence-only: the standard licence URL inside the unmodified herdr licence text shipped in the live image (image/archiso/airootfs/usr/share/licenses/herdr/LICENSE); never used as an endpoint" },
+  { domain: "ghcr.io", reason: "GitHub container registry host of the public console image ghcr.io/dynacomsolutions/ais-console, pushed by .github/workflows/ais-console-image.yml with the job token" },
+  { domain: "docker.io", reason: "CI only: registries.conf search registry so that buildah resolves the short base image names of the Dockerfile in .github/workflows/ais-console-image.yml" },
   { domain: "ubuntu.com", reason: "CI only: scripts/ci/apt-install.sh matches the runner's Ubuntu archive and security mirror URLs to swap them for a fallback mirror; never called by the product" },
   { domain: "kernel.org", reason: "CI only: scripts/ci/apt-install.sh falls back to the public Ubuntu mirror on mirrors.edge.kernel.org when the runner cannot resolve the Ubuntu archive hosts; never called by the product" },
   { domain: "command.run", reason: "engine event name in mods/ais-usage, not a host" },

@@ -123,7 +123,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
 }
 
 /** Headers a provider needs on a model list when no client request supplies them. */
-const LIST_HEADERS: Record<ApiStyle, Record<string, string>> = { anthropic: { "anthropic-version": "2023-06-01" }, openai: {} };
+export const LIST_HEADERS: Record<ApiStyle, Record<string, string>> = { anthropic: { "anthropic-version": "2023-06-01" }, openai: {} };
 /** Model name fields, most specific first. */
 const NAME_FIELDS = ["display_name", "displayName", "name"] as const;
 
@@ -166,21 +166,21 @@ function passThrough(res: Response, provider: string): Response {
 }
 
 /** The model array of a list body and the field that names an entry: Codex `{ models: [{ slug }] }`, otherwise `{ data: [{ id }] }`. */
-function listOf(body: unknown): { key: "models" | "data"; entries: unknown[] } | undefined {
+export function listOf(body: unknown): { key: "models" | "data"; entries: unknown[] } | undefined {
   if (!isObj(body)) return undefined;
   if (Array.isArray(body.models)) return { key: "models", entries: body.models };
   if (Array.isArray(body.data)) return { key: "data", entries: body.data };
   return undefined;
 }
 
-function entryName(e: unknown): string | undefined {
+export function entryName(e: unknown): string | undefined {
   if (!isObj(e)) return undefined;
   const n = typeof e.slug === "string" ? e.slug : typeof e.id === "string" ? e.id : undefined;
   return n && n.length > 0 ? n : undefined;
 }
 
 /** "list" (or any explicit listing) beats no visibility field, which beats "hide". */
-function visibilityRank(e: unknown): number {
+export function visibilityRank(e: unknown): number {
   const v = isObj(e) ? e.visibility : undefined;
   if (v === undefined || v === null) return 1;
   if (v === "hide" || v === "hidden" || v === "none") return 0;

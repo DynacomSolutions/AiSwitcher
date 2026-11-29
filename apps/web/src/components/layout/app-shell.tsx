@@ -1,6 +1,7 @@
 import {
   ArrowLeftRight,
   BarChart3,
+  Boxes,
   Cpu,
   FolderOpen,
   Globe,
@@ -33,6 +34,7 @@ const NAV_ITEMS = [
   { to: "/identities", label: "Identities", icon: IdCard, end: false },
   { to: "/local-models", label: "Local Models", icon: Cpu, end: false },
   { to: "/limits", label: "Limits", icon: Gauge, end: false },
+  { to: "/models", label: "Models", icon: Boxes, end: false },
   { to: "/logs", label: "Logs", icon: ScrollText, end: false },
   { to: "/usage", label: "Usage", icon: BarChart3, end: false },
   { to: "/breakdown", label: "Breakdown", icon: PieChart, end: false },

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Identity } from "../../src/identities/types.ts";
 import type { ModelDailyUsageRow, ModelUsageRow } from "../../src/gateway/types.ts";
 import type { GatewayModelUsageView } from "../../src/gateway/usage-view.ts";
@@ -353,6 +353,17 @@ describe("host history before gateway coverage", () => {
     const added = ((await mergeGatewayUsage(payload([]), view(gwRows, { daily: gwDaily }), {}, noRegistries, noManaged)) as any).results[0];
     expect(added.report.totalCost).toBeCloseTo(3);
   });
+});
+
+// The splice buckets days in the machine's zone. The expected figures here assume UTC, so the file pins the zone and
+// does not depend on where the test runs (a machine in Bangkok moved the coverage start by seven hours).
+const savedTz = process.env.TZ;
+beforeAll(() => {
+  process.env.TZ = "UTC";
+});
+afterAll(() => {
+  if (savedTz === undefined) delete process.env.TZ;
+  else process.env.TZ = savedTz;
 });
 
 describe("host rows with no daily cost split", () => {

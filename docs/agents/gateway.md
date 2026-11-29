@@ -654,6 +654,10 @@ Free text goes through `redactText`. `grant_id` is a credit or grant ID only.
 `account` is set only where the credential is in hand (the pool route). It is `null` on the other paths. `pool` is set for automatic and pool-route rows.
 `GET /reset-log` on the gateway admin API reads the log (same admin token as the other routes). The console serves it as `GET /api/logs/resets`. See `docs/API.md`.
 
+### Model list check (`src/gateway/models-check.ts`)
+
+`GET /models-check` on the admin API (admin token only; query `provider`, `id`) compares, for every managed identity and the pool of each provider that has a pool app, the provider's own model list with the list that each app serves. It reuses `routeFor`, `poolModels` and `mergeModelLists`, so it is the code path of `GET /<app>/models`, not a copy. It reads model list endpoints only, with a shared per-run fetch: one read per (URL, login), a global limit of 6, one at a time per login, an 8 s timeout, and a 30 s cache with single flight (a second request shares a run that is still going, and the cache age counts from the end of the run). A whole run has a 60 s deadline that never throws: reads that are not done show a `timeout` stage and finished reads stay; only the gateway drain aborts a run (admin answers 503 "the gateway is stopping"). Before it reads an app, the check applies the daily token cap of the real route (a read of `usageSince`, never a count); an app over its cap shows a 429 `route` stage. The daily count of list, search and speech calls is NOT checked: the store has no read-only reader for it, and `bumpSideCount` counts. The page shows a list that could not be read as "Not available: <stage> (<status>)", never as an empty list. A revoked app is listed and not read. The answer holds stage results, status codes, error classes and a 12 character login fingerprint, no token. The console serves it as `GET /api/models`. See `docs/API.md`.
+
 ### Codex reset outcomes that need reconciliation
 
 Before a pool or automatic reset POST, the gateway commits an account guard in PostgreSQL under the shared redemption lock.
