@@ -114,7 +114,14 @@ export interface IdentityDto {
   retired?: true;
   /** ISO timestamp of the retirement, when recorded. */
   retiredAt?: string;
+  /**
+   * A gateway-only login (gemini) that is left out of selection and renewal, and why: `retired` (also sets `retired`), `pool` (only a swap
+   * pool holds the name), `unknown` (no registry holds it) or `unreadable` (the registries could not be read, so the login is left alone).
+   */
+  excluded?: IdentityExclusion;
 }
+
+export type IdentityExclusion = "retired" | "pool" | "unknown" | "unreadable";
 
 export interface RegistryDto {
   /** A gateway-only provider (gemini) has no wrapper and no tool config: its row is read-only (`readOnly`). */

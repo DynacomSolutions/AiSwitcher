@@ -316,7 +316,9 @@ highlight source for `aistui --overview`; at most one pane carries it.
           "directories": ["/home/user/Projects/acme/*"],
           "aliases": ["wk"],
           "retired": true,                // only when retired (absent means active)
-          "retiredAt": "2026-10-08T12:00:00.000Z"  // when the retirement was recorded
+          "retiredAt": "2026-10-08T12:00:00.000Z",  // when the retirement was recorded
+          "excluded": "retired"           // gateway-only logins (gemini) only: why the login is left out
+                                          // ("retired" | "pool" | "unknown" | "unreadable"); only "retired" sets `retired`
         }
       ],
       "chromeProfileOverrides": [
