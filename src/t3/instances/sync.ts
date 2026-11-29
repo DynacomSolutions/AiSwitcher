@@ -309,10 +309,12 @@ async function applyGeminiFolder(c: Ctx, folder: string, url: string, token: str
     current = typeof obj(parsed?.model)?.name === "string" ? (obj(parsed?.model)!.name as string) : undefined;
   } catch {}
   let model = current;
-  if (current === undefined) {
+  // A host leaves a set model to the model sync (it reads .env). A pod has no .env, but this sync has the token: it checks the model on
+  // every run, so a pod moves off a model the gateway stops serving. A failed or empty read keeps the current model.
+  if (current === undefined || !host) {
     try {
       const ids = await (c.o.geminiModels ?? ((u, t) => fetchGeminiModelIds(u, t, { timeoutMs: 8000 })))(url, token);
-      model = ids ? chooseGeminiDefault(ids, undefined) : undefined;
+      if (ids) model = chooseGeminiDefault(ids, current);
     } catch {
       // The model sync (`ais gateway t3-models`) sets the default later.
     }

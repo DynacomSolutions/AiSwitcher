@@ -96,6 +96,25 @@ describe("gemini sync", () => {
     expect(entry.config.commandPath).toBe("/opt/synthetic/gemini");
     expect(entry.environment.some((e: { name: string }) => e.name === "GEMINI_API_KEY")).toBe(false);
   });
+  test("a pod moves off a model the gateway stops serving on every sync, and keeps one it serves", async () => {
+    const file = join(home, ".t3", "gateway", "t3-gemini-org-acp", ".gemini", "settings.json");
+    const pod = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
+    await run([PIN], pod);
+    await writeFile(file, JSON.stringify({ model: { name: "gemini-synthetic-retired" } }), { mode: 0o600 });
+    await run([PIN], pod);
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-pro");
+    // A served model stays, even when it is not the first.
+    await writeFile(file, JSON.stringify({ model: { name: "gemini-synthetic-flash" } }), { mode: 0o600 });
+    await run([PIN], pod);
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-flash");
+    // A failed model read keeps the current model.
+    await run([PIN], { ...pod, geminiModels: async () => { throw new Error("offline"); } });
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-flash");
+    // A host leaves a set model to the model sync.
+    await writeFile(file, JSON.stringify({ model: { name: "gemini-synthetic-retired" } }), { mode: 0o600 });
+    await run([PIN]);
+    expect(JSON.parse(await readFile(file, "utf8")).model.name).toBe("gemini-synthetic-retired");
+  });
   test("a pod instance yields GEMINI_API_KEY in the launched process (adapter contract), never in settings or argv", async () => {
     // Model of the .cluster t3-agent-adapter for an ACP tool (`instance_app` + `_token_of`): the gateway app is the last path segment of the
     // instance URL variable (GOOGLE_GEMINI_BASE_URL for gemini), the token is the mounted file of that app, and agent-run puts it in the
