@@ -1,0 +1,210 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
+import { noopMetrics } from "../../src/gateway/metrics.ts";
+import { routeFor } from "../../src/gateway/routes.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { generateToken } from "../../src/gateway/tokens.ts";
+import type { GatewayApp, UsageRow } from "../../src/gateway/types.ts";
+
+// Z.ai serves OpenAI and Anthropic with one key. The gateway forwards by app: the app's style picks the upstream base, the
+// usage tap and the error shape. The request path never picks them. glm-acp-agent 1.18.0 sends `POST <base>/chat/completions`
+// (no /v1) to the base URL of an openai-style app, so the app base passes through as it is.
+const NOW = new Date("2026-11-29T10:00:00.000Z");
+const OPENAI_BASE = "https://api.z.ai/api/coding/paas/v4";
+const ANTHROPIC_BASE = "https://api.z.ai/api/anthropic";
+
+class RecordingStore extends MemoryGatewayStore {
+  readonly written: UsageRow[] = [];
+  override async appendUsage(rows: UsageRow[]): Promise<void> {
+    this.written.push(...rows);
+    await super.appendUsage(rows);
+  }
+}
+
+const app = (name: string, style: GatewayApp["style"]): GatewayApp => ({
+  name,
+  owner: "o",
+  namespace: "ns",
+  provider: "zai",
+  style,
+  target: { kind: "pool" },
+  state: "active",
+  createdAt: "2026-11-01T00:00:00.000Z",
+});
+
+const sseChunk = (d: unknown): string => `data: ${typeof d === "string" ? d : JSON.stringify(d)}\n\n`;
+const OPENAI_SSE = [
+  sseChunk({ id: "c1", model: "glm-fixture", choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] }),
+  sseChunk({ id: "c1", model: "glm-fixture", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 21, completion_tokens: 8 } }),
+  sseChunk("[DONE]"),
+].join("");
+const OPENAI_JSON = JSON.stringify({ id: "c2", object: "chat.completion", model: "glm-fixture", choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 7, total_tokens: 12 } });
+const ANTHROPIC_JSON = JSON.stringify({ type: "message", model: "glm-fixture", stop_reason: "end_turn", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 12, output_tokens: 34 } });
+const ANTHROPIC_NOT_FOUND = JSON.stringify({ type: "error", error: { type: "not_found_error", message: "Not Found" } });
+
+let store: RecordingStore;
+let ledger: LedgerBuffer;
+let urls: string[];
+let reply: () => Response;
+let deps: GatewayDeps;
+let tokens: Record<string, string>;
+let origInfo: typeof console.info;
+
+async function addApp(a: GatewayApp): Promise<void> {
+  await store.putApp(a);
+  const t = generateToken();
+  await store.addToken({ app: a.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
+  tokens[a.name] = t.token;
+}
+
+beforeEach(() => {
+  store = new RecordingStore();
+  ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
+  urls = [];
+  tokens = {};
+  origInfo = console.info;
+  console.info = () => {};
+  deps = {
+    sleep: async () => {},
+    store,
+    ledger,
+    creds: { get: async (_p: string, member: string) => ({ identity: member, accessToken: "SYNTHETIC_FIXTURE-zai-key-0001" }) } as unknown as GatewayDeps["creds"],
+    usageFor: async () => undefined,
+    poolMembers: async () => ["a"],
+    fetch: (async (input: string | URL | Request) => {
+      urls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      return reply();
+    }) as typeof fetch,
+    now: () => NOW,
+    metrics: noopMetrics,
+    log: () => {},
+  };
+});
+
+afterEach(async () => {
+  console.info = origInfo;
+  await ledger.close();
+});
+
+async function call(name: string, method: string, path: string, body?: unknown): Promise<Response> {
+  const res = await createGatewayApp(deps).request(`http://gw.test/${name}${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }), headers: { authorization: `Bearer ${tokens[name]}` } });
+  const bytes = await res.arrayBuffer();
+  return new Response(bytes, { status: res.status, headers: res.headers });
+}
+const post = (name: string, path: string, body: unknown): Promise<Response> => call(name, "POST", path, body);
+const rows = async (): Promise<UsageRow[]> => {
+  await ledger.flush();
+  return store.written;
+};
+
+describe("zai routes by app style", () => {
+  test("chat paths are plain pass-through: no route picks the upstream by path", () => {
+    for (const style of ["openai", "anthropic"] as const) {
+      for (const path of ["/chat/completions", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/Chat/Completions", "/%63hat/completions", "/chat/completions;x"]) {
+        expect(routeFor("zai", style, "POST", path), `${style} ${path}`).toBeUndefined();
+      }
+    }
+  });
+
+  test("model lists follow the app style", () => {
+    expect(routeFor("zai", "anthropic", "GET", "/v1/models")).toMatchObject({ kind: "upstream", url: `${ANTHROPIC_BASE}/v1/models`, models: "list" });
+    expect(routeFor("zai", "anthropic", "GET", "/models")).toMatchObject({ kind: "upstream", url: `${ANTHROPIC_BASE}/v1/models`, models: "list" });
+    expect(routeFor("zai", "openai", "GET", "/models")).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models`, models: "list" });
+    expect(routeFor("zai", "openai", "GET", "/v1/models/glm-fixture")).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models/glm-fixture`, models: "one" });
+  });
+
+  test("the Anthropic-style app keeps its Claude routes; both styles keep the monitor account calls", () => {
+    expect(routeFor("zai", "anthropic", "GET", "/api/oauth/usage")).toEqual({ kind: "serve", name: "claude-style-usage" });
+    expect(routeFor("zai", "anthropic", "GET", "/api/oauth/profile")).toEqual({ kind: "serve", name: "claude-style-profile" });
+    expect(routeFor("zai", "openai", "GET", "/api/oauth/usage")).toEqual({ kind: "deny", status: 404 });
+    for (const style of ["openai", "anthropic"] as const) {
+      expect(routeFor("zai", style, "GET", "/api/monitor/usage/quota/limit")).toEqual({ kind: "account", op: "forward", url: "https://api.z.ai/api/monitor/usage/quota/limit" });
+    }
+  });
+});
+
+describe("an OpenAI-style zai app", () => {
+  test("POST /chat/completions goes to the OpenAI base; SSE passes through unchanged and the openai-chat tap records usage", async () => {
+    await addApp(app("t3-zai-pool", "openai"));
+    reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
+    const res = await post("t3-zai-pool", "/chat/completions", { model: "glm-5.4", stream: true, messages: [{ role: "user", content: "hi" }] });
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${OPENAI_BASE}/chat/completions`]);
+    expect(await res.text()).toBe(OPENAI_SSE);
+    const r = await rows();
+    expect(r).toHaveLength(1);
+    expect(r[0]).toMatchObject({ app: "t3-zai-pool", provider: "zai", status: "ok", httpStatus: 200, streamed: true, inputTokens: 21, outputTokens: 8, stopReason: "stop" });
+  });
+
+  test("a JSON chat answer passes through and the openai-chat tap reads its usage", async () => {
+    await addApp(app("t3-zai-pool", "openai"));
+    reply = () => new Response(OPENAI_JSON, { headers: { "content-type": "application/json" } });
+    const res = await post("t3-zai-pool", "/chat/completions", { model: "glm-5.4", messages: [{ role: "user", content: "hi" }] });
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${OPENAI_BASE}/chat/completions`]);
+    expect(await res.text()).toBe(OPENAI_JSON);
+    expect((await rows())[0]).toMatchObject({ status: "ok", streamed: false, inputTokens: 5, outputTokens: 7, stopReason: "stop" });
+  });
+
+  test("POST /v1/chat/completions is not rewritten: it goes under the app base as the client wrote it", async () => {
+    await addApp(app("t3-zai-pool", "openai"));
+    reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
+    await post("t3-zai-pool", "/v1/chat/completions", { model: "glm-5.4", stream: true, messages: [] });
+    expect(urls).toEqual([`${OPENAI_BASE}/v1/chat/completions`]);
+  });
+
+  test("an error answer has the OpenAI shape", async () => {
+    await addApp(app("t3-zai-pool", "openai"));
+    const res = await createGatewayApp(deps).request("http://gw.test/t3-zai-pool/chat/completions", { method: "POST", body: "{}", headers: { authorization: "Bearer SYNTHETIC_FIXTURE-bad-token" } });
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { type?: string; error: { type: string; code: string | null } };
+    expect(body.type).toBeUndefined();
+    expect(body.error.type).toBeDefined();
+    expect(body.error.code).toBe("invalid_api_key");
+  });
+});
+
+describe("an Anthropic-style zai app", () => {
+  test("POST /v1/messages goes to the Anthropic base with the anthropic tap", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = () => new Response(ANTHROPIC_JSON, { headers: { "content-type": "application/json" } });
+    const res = await post("agents-zai", "/v1/messages", { model: "glm-fixture", messages: [{ role: "user", content: "hi" }] });
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/v1/messages`]);
+    expect(await res.text()).toBe(ANTHROPIC_JSON);
+    const r = await rows();
+    expect(r).toHaveLength(1);
+    expect(r[0]).toMatchObject({ status: "ok", inputTokens: 12, outputTokens: 34, stopReason: "end_turn" });
+  });
+
+  for (const path of ["/chat/completions", "/v1/chat/completions", "/Chat/Completions", "/%63hat/completions"]) {
+    test(`POST ${path} is no longer sent to the OpenAI base: the Anthropic base gets it and its answer passes through`, async () => {
+      await addApp(app("agents-zai", "anthropic"));
+      reply = () => new Response(ANTHROPIC_NOT_FOUND, { status: 404, headers: { "content-type": "application/json" } });
+      const res = await post("agents-zai", path, { model: "glm-5.4", stream: true, messages: [{ role: "user", content: "hi" }] });
+      expect(urls).toEqual([`${ANTHROPIC_BASE}${path}`]);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe(ANTHROPIC_NOT_FOUND);
+      expect((await rows())[0]).toMatchObject({ status: "upstream_error", httpStatus: 404, inputTokens: 0, outputTokens: 0 });
+    });
+  }
+
+  test("the usage tap follows the app style: an OpenAI stream on the Anthropic-style app records no OpenAI usage", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
+    const res = await post("agents-zai", "/chat/completions", { model: "glm-5.4", stream: true, messages: [] });
+    expect(res.status).toBe(200);
+    expect(urls).toEqual([`${ANTHROPIC_BASE}/chat/completions`]);
+    expect((await rows())[0]).toMatchObject({ status: "ok", streamed: true, inputTokens: 0, outputTokens: 0 });
+  });
+
+  test("an error answer has the Anthropic shape", async () => {
+    await addApp(app("agents-zai", "anthropic"));
+    const res = await createGatewayApp(deps).request("http://gw.test/agents-zai/chat/completions", { method: "POST", body: "{}", headers: { authorization: "Bearer SYNTHETIC_FIXTURE-bad-token" } });
+    expect(res.status).toBe(401);
+    const body = (await res.json()) as { type?: string; error: { type: string } };
+    expect(body.type).toBe("error");
+    expect(body.error.type).toBeDefined();
+  });
+});

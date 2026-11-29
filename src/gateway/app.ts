@@ -30,7 +30,7 @@ import { classifyGeminiError, geminiFamilyOf, geminiValidationRequired, isGemini
 import { GeminiState } from "./gemini-state.ts";
 import { pinGeminiUserAgent } from "./gemini-ua.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
-import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
+import { collapseSlashes, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
@@ -682,8 +682,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return providerError(guessStyle(url.pathname), 404, "no app of this name", "unknown_app");
   }
   const app: GatewayApp = found;
-  // The style of this request: the app's, except that zai routes a chat completions or messages POST by its path family.
-  const style = effectiveStyle(app.provider, app.style, req.method, rest);
+  // The style of this request is the app's style. A zai app of either style is a plain proxy to its own Z.AI base: the
+  // request path never picks the upstream (owner rule: the gateway is a proxy to the original APIs, not a custom harness).
+  const style = app.style;
   const adapter = adapterFor(app.provider);
 
   const token = queryCarriesToken(url.search) ? undefined : extractToken(req, app.name);

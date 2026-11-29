@@ -146,32 +146,12 @@ export function orgSegmentIndex(nsegs: string[]): number {
 }
 
 const CODEX_BACKEND = "https://chatgpt.com/backend-api";
-/** Z.ai's OpenAI-compatible base (zaiAdapter.upstreamBase("openai")); chat completions sit directly under it, with no /v1. */
-const ZAI_OPENAI_BASE = "https://api.z.ai/api/coding/paas/v4";
 const KIMI_V1 = `${KIMI_ANTHROPIC_BASE}/v1`;
-
-const ZAI_CHAT_PATH = /^(?:\/v1)?\/chat\/completions$/;
-const ZAI_MESSAGES_PATH = /^\/v1\/messages(?:\/count_tokens)?$/;
-
-/**
- * The API style that one request is served in. For every provider but zai this is the app's own style.
- *
- * Z.ai serves both protocols with the same key (OpenAI under /api/coding/paas/v4, Anthropic under /api/anthropic), and
- * an app of either style can be reached by a client of the other (the T3 ACP agent speaks OpenAI chat completions to the
- * pool app `agents-zai`, which is Anthropic style). A POST of a chat completions path is therefore OpenAI and a POST of
- * `/v1/messages` (or its `count_tokens`) is Anthropic, whatever the app says. The result picks the upstream base, the
- * usage tap and the error shape, so the request log, the ledger and the limits stay correct. Any other
- * path (model lists, account reads) keeps the app's style. Kimi has no such rule: its apps keep one style.
- */
-export function effectiveStyle(provider: GatewayProvider, appStyle: ApiStyle, method: string, rest: string): ApiStyle {
-  if (provider !== "zai" || method.toUpperCase() !== "POST") return appStyle;
-  return zaiPathFamily(classifiedPath(rest).path) ?? appStyle;
-}
 
 const stripTrailingSlash = (p: string): string => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
 
 /**
- * The one classification of a request path, used by routeFor and effectiveStyle alike so that the two cannot drift:
+ * The one classification of a request path:
  * `orig` is the client's spelling (slashes collapsed, one trailing `/` removed), `n` its normal form (decoded, lower case,
  * `;...` removed; undefined when it has none) and `path` the form that routes are matched on. A path whose last segment
  * is empty after normalising (`/chat/completions/;x/`) loses that trailing `/` here, in the one place.
@@ -180,16 +160,6 @@ export function classifiedPath(rest: string): { orig: string; n: ReturnType<type
   const orig = stripTrailingSlash(collapseSlashes(rest));
   const n = normalisePath(orig);
   return { orig, n, path: n ? stripTrailingSlash(n.norm) : orig };
-}
-
-/**
- * The upstream family of a zai POST path in its classified form. routeFor sends a chat path to the OpenAI base by this
- * function, and effectiveStyle takes the tap and error style from the same function, so base and tap always agree.
- */
-export function zaiPathFamily(path: string): ApiStyle | undefined {
-  if (ZAI_CHAT_PATH.test(path)) return "openai";
-  if (ZAI_MESSAGES_PATH.test(path)) return "anthropic";
-  return undefined;
 }
 
 /** The model-list URL for a provider, or "serve" when the gateway answers itself. `id` is "" or "/<model id>". */
@@ -326,8 +296,6 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
     }
   }
   if (m === "POST") {
-    // Chat completions go to Z.ai's OpenAI base whatever the app's style; `/v1` is not part of that base's path (see effectiveStyle).
-    if (provider === "zai" && zaiPathFamily(path) === "openai") return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/chat/completions`, side: false };
     if (provider === "kimi") {
       const k = /^(?:\/v1)?\/(search|fetch)$/.exec(path);
       if (k) return { kind: "upstream", url: `${KIMI_V1}/${k[1]}`, side: true };
