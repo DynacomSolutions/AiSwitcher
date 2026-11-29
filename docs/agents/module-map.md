@@ -156,8 +156,8 @@ src/
                           (`ais gateway t3-instances --audit`: every instance uses the gateway host
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
-                          `agy acp` command, environment names and settings text of the gemini
-                          instances). See gateway.md, "Gemini"
+                          `agy` arguments, environment names, login file path and placeholder
+                          login text of the gemini instances). See gateway.md, "Gemini"
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;
