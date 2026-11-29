@@ -83,8 +83,10 @@ export function shipperConfigFromEnv(env: Record<string, string | undefined>): S
     stuckMinutes: posInt(env.AIS_TRANSCRIPT_STUCK_MINUTES, 10, 1, 1440),
     retrySeconds: posInt(env.AIS_TRANSCRIPT_RETRY_SECONDS, 30, 1, 3600),
   };
-  // A scan pause as long as the stuck limit would make a healthy idle loop look stuck.
-  if (cfg.scanSeconds >= cfg.stuckMinutes * 60) throw new Error("AIS_TRANSCRIPT_SCAN_SECONDS must be less than AIS_TRANSCRIPT_STUCK_MINUTES times 60");
+  // The stuck limit must be longer than the longest healthy gap between beats: the scan pause plus the call time limits (a start
+  // attempt 90 s, a Postgres call 60 s, a store call 120 s) and a margin of 60 s. A shorter limit restarts a healthy container.
+  const longestGap = cfg.scanSeconds + 90 + 60 + 120 + 60;
+  if (cfg.stuckMinutes * 60 <= longestGap) throw new Error(`AIS_TRANSCRIPT_STUCK_MINUTES times 60 must be more than ${longestGap} (AIS_TRANSCRIPT_SCAN_SECONDS plus the call time limits)`);
   return cfg;
 }
 
