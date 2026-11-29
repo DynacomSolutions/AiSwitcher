@@ -56,11 +56,23 @@ const HOST_FILES = new Set(["image/release/minisign.pub", "LICENSE"]);
 const EXTENSION_PREFIXES = ["apps/chrome-extension/", "src/browser/"];
 const WEB_PREFIXES = ["apps/web/"];
 
+// AIS console image (ais-console-image.yml): exactly what the Dockerfile COPYs plus the
+// toolchain pin and the workflow itself. A change outside this set cannot change the image.
+const IMAGE_PREFIXES = ["src/", "mods/", "scripts/", "apps/web/"];
+const IMAGE_FILES = new Set([
+  "Dockerfile", ".dockerignore", "package.json", "bun.lock", "tsconfig.json", ".bun-version",
+  ".github/workflows/ais-console-image.yml",
+]);
+
 // The macOS job runs exactly these tests (execve, session sidecar, shim).
 export const MACOS_TESTS = ["test/shim-execve.test.ts", "test/shared/execve.test.ts", "test/shared/session-sidecar.test.ts"];
 
 export function isSharedInput(path: string): boolean {
   return SHARED_FILES.has(path) || SHARED_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+export function isImageInput(path: string): boolean {
+  return IMAGE_FILES.has(path) || IMAGE_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
 function knownPath(path: string): boolean {
@@ -158,6 +170,8 @@ export type Selection = {
   macos: boolean;
   extension: boolean;
   web: boolean;
+  /** The AIS console image build reads a changed file (the Dockerfile COPY set). */
+  image: boolean;
   /** Selected root test files; empty means none. full=true means the whole suite. */
   tests: string[];
 };
@@ -165,9 +179,11 @@ export type Selection = {
 /** Selects jobs and tests for a change set. hasDeletions forces a full run: a removed file may still be referenced. */
 export function selectChanges(changed: readonly string[], options: { root?: string; hasDeletions?: boolean } = {}): Selection {
   const root = options.root ?? ROOT;
-  const skip: Selection = { full: false, host: false, macos: false, extension: false, web: false, tests: [] };
+  // Fail open when the diff is unreadable (no changed paths, deletions flagged); otherwise exact.
+  const image = changed.length === 0 ? Boolean(options.hasDeletions) : changed.some(isImageInput);
+  const skip: Selection = { full: false, host: false, macos: false, extension: false, web: false, image, tests: [] };
   const testFiles = listTestFiles(root);
-  const full = (): Selection => ({ full: true, host: true, macos: true, extension: true, web: true, tests: testFiles });
+  const full = (): Selection => ({ full: true, host: true, macos: true, extension: true, web: true, image, tests: testFiles });
   if (options.hasDeletions) return full();
   if (changed.length === 0) return skip;
   if (changed.some((path) => !knownPath(path) || isSharedInput(path))) return full();
@@ -201,7 +217,7 @@ export function selectChanges(changed: readonly string[], options: { root?: stri
     && ![...EXTENSION_PREFIXES, ...WEB_PREFIXES, ...HOST_PREFIXES].some((prefix) => path.startsWith(prefix)));
   if (orphan) return full();
 
-  return { full: false, host, macos, extension, web, tests };
+  return { full: false, host, macos, extension, web, image, tests };
 }
 
 export type DiffChanges = { paths: string[]; hasDeletions: boolean };
@@ -274,8 +290,9 @@ if (import.meta.main) {
     writeOutput("macos", String(selection.macos));
     writeOutput("extension", String(selection.extension));
     writeOutput("web", String(selection.web));
+    writeOutput("image", String(selection.image));
     writeOutput("tests", selection.full ? "all" : selection.tests.length === 0 ? "none" : selection.tests.join(" "));
-    console.log(`full=${selection.full} host=${selection.host} macos=${selection.macos} extension=${selection.extension} web=${selection.web} tests=${selection.full ? "all" : selection.tests.length}`);
+    console.log(`full=${selection.full} host=${selection.host} macos=${selection.macos} extension=${selection.extension} web=${selection.web} image=${selection.image} tests=${selection.full ? "all" : selection.tests.length}`);
   } else {
     const selection = selectChanges(args);
     console.log(JSON.stringify(selection, null, 2));

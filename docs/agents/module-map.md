@@ -514,6 +514,9 @@ privileged operations. Read `host-app.md` before modifying these boundaries.
 executable. Local launches resolve it beside the app executable; configured
 SSH sources still invoke `ais host --stdio` remotely.
 
+`scripts/ci/console-image-plan.ts` decides which GHCR tags a console image run may push.
+`scripts/ci/console-image-audit.ts` audits the built image (environment, user, metadata, layer files)
+before any push. Both serve `.github/workflows/ais-console-image.yml` (`release.md`).
 `scripts/host/affected.ts` selects checks from changed dependencies.
 `check-workflows.ts` validates runner, permission and aggregate-gate policy.
 `build-release.ts` assembles native packages (`--windows` cross-builds on Linux);

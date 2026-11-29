@@ -200,6 +200,7 @@ then run the real command once. Full recipe: `docs/agents/adding-a-tool.md`.
 - `src/server/**`: console-web.md
 - `apps/host/**`, `src/host/**`, `scripts/host/**`, `test/host/**`: host-app.md
 - `.github/workflows/host-app.yml`, `.github/workflows/release-host-app.yml`: host-app.md, release.md
+- `.github/workflows/ais-console-image.yml`, `scripts/ci/console-image-*`, `Dockerfile`: release.md, console-web.md
 - `src/spend/**`: bedrock-spend.md
 - `src/identities/*auth*`, `src/identities/oauth-*`: provider-first.md, pi.md
 - `src/identities/claude-swap*`, `src/identities/pool/**`, `src/cli/claude-swap/**`, `src/cli/swap/**`: claude-swap-pools.md

@@ -1,0 +1,242 @@
+name: AIS console image
+
+# Builds the AIS web console image from this repository and publishes it to the
+# GitHub container registry (ghcr.io/dynacomsolutions/ais-console). The Argo CD
+# Image Updater follows the `release` tag, so the cluster rolls only for a release.
+# Owner decision, 29 Nov 2026: the image builds here, not in the cluster repository.
+#
+# Public repository: GitHub-hosted runners only, no schedule, no new secret.
+# The push uses the job token (`packages: write`, publish job only). Docker is not
+# used: buildah builds the image and skopeo copies it (both come with the runner image).
+#
+# Order, so that nothing reaches the registry before it is proven clean:
+#   plan (what this event may push) -> build -> content audit -> Trivy scan -> publish.
+# The publish job pushes the exact OCI layout that the audit and the scan read, so
+# every tag points to the scanned digest.
+#
+# Tags:
+#   <full commit sha>  immutable, pushed on every push to main that changes an image input
+#                      (ci.yml selects) and on a release. Never overwritten.
+#   release            the channel the cluster follows. Moves only for a release (or a manual
+#                      run with `promote`). A push to main never moves it.
+#   vX.Y.Z             the release version, pushed for a release. Never overwritten.
+# Pull requests build, audit and scan, and push nothing.
+#
+# Callers:
+#   ci.yml             pull requests and pushes to main, only when `changes` selects the image.
+#   release            a published CLI release (tag vX.Y.Z). release.yml creates the release
+#                      with an app token, so GitHub starts this workflow (the job token cannot).
+#   workflow_dispatch  by hand. On main or a vX.Y.Z tag, `promote` also moves the release channel
+#                      (urgent fix, or the first publish before a release exists).
+#
+# One-time owner step: a new GHCR package is private. Make it public once, in the package
+# settings (there is no API for it), so that the cluster pulls it without credentials.
+# The publish job warns until an anonymous pull works.
+
+on:
+  workflow_call:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      promote:
+        description: Also move the release channel (main branch or a vX.Y.Z tag only)
+        type: boolean
+        default: false
+
+concurrency:
+  group: ais-console-image-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/dynacomsolutions/ais-console
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      push: ${{ steps.plan.outputs.push }}
+      tags: ${{ steps.plan.outputs.tags }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      - name: Decide what this event may push
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PROMOTE: ${{ inputs.promote }}
+        run: bun scripts/ci/console-image-plan.ts
+
+      # A tag or a manual run could name a commit that is not on main. Such a commit never reaches the channel.
+      - name: The pushed commit must belong to main
+        if: steps.plan.outputs.push == 'true' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_SHA is not on main; the console image is not published."; exit 1; }
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      # The context is exactly the Dockerfile COPY set (test/ci/console-image.test.ts keeps
+      # this list, the Dockerfile and scripts/ci/affected.ts equal). Nothing else of the
+      # repository (docs, tests, the board, host and live image sources) reaches the build.
+      - name: Export the build context
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/context"
+          git archive HEAD -- .dockerignore Dockerfile package.json bun.lock tsconfig.json src mods scripts apps/web \
+            | tar -x -C "$RUNNER_TEMP/context"
+          find "$RUNNER_TEMP/context" -type f | wc -l
+
+      - name: Configure buildah
+        run: |
+          set -euo pipefail
+          printf 'unqualified-search-registries = ["docker.io"]\n' > "$RUNNER_TEMP/registries.conf"
+          printf '{"default":[{"type":"insecureAcceptAnything"}]}\n' > "$RUNNER_TEMP/policy.json"
+          df -h /
+          buildah --version
+
+      # Rootful buildah: the runner user cannot create user namespaces on the current runner image.
+      - name: Build the image
+        run: |
+          set -euo pipefail
+          sudo buildah --registries-conf "$RUNNER_TEMP/registries.conf" build \
+            --signature-policy "$RUNNER_TEMP/policy.json" \
+            --format oci --layers=false --retry 5 --retry-delay 15s \
+            --build-arg "BUN_VERSION=$(tr -d '[:space:]' < .bun-version)" \
+            --label "org.opencontainers.image.title=ais-console" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag localhost/ais-console:build \
+            --file "$RUNNER_TEMP/context/Dockerfile" "$RUNNER_TEMP/context"
+
+      - name: Export the image as an OCI layout
+        run: |
+          set -euo pipefail
+          sudo buildah push --signature-policy "$RUNNER_TEMP/policy.json" --format oci \
+            localhost/ais-console:build "oci:$RUNNER_TEMP/image-oci:ais-console"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/image-oci"
+          digest="$(jq -r '.manifests[0].digest' "$RUNNER_TEMP/image-oci/index.json")"
+          echo "Image digest: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo buildah rmi --all >/dev/null 2>&1 || true
+
+      # Fails the job when the image holds a baked-in secret, credential, private host or private config.
+      - name: Audit the image content
+        run: bun scripts/ci/console-image-audit.ts "$RUNNER_TEMP/image-oci"
+
+      # HIGH and CRITICAL findings that have a fix fail the job. Nothing is pushed before this passes.
+      - name: Scan the image (HIGH and CRITICAL, fixable only, fail closed)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          input: ${{ runner.temp }}/image-oci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Keep the scanned image for the publish job
+        if: needs.plan.outputs.push == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ais-console-image-oci
+          path: ${{ runner.temp }}/image-oci
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    # Never on a fork: its token cannot write this package.
+    if: needs.plan.outputs.push == 'true' && github.repository == 'DynacomSolutions/AiSwitcher'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ais-console-image-oci
+          path: ${{ runner.temp }}/image-oci
+
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_TOKEN" \
+            | skopeo login --username "$GITHUB_ACTOR" --password-stdin --authfile "$RUNNER_TEMP/registry-auth.json" ghcr.io
+
+      # Order matters: the version tag comes last, so a version tag proves that the earlier tags are set.
+      # The sha tag and the version tag are immutable: an existing one is kept, never overwritten.
+      - name: Push the tags
+        env:
+          TAGS: ${{ needs.plan.outputs.tags }}
+        run: |
+          set -euo pipefail
+          auth="$RUNNER_TEMP/registry-auth.json"
+          source_ref="oci:$RUNNER_TEMP/image-oci:ais-console"
+          want="$(jq -r '.manifests[0].digest' "$RUNNER_TEMP/image-oci/index.json")"
+          {
+            echo "### Console image"
+            echo "Digest: \`$want\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          pushed=""
+          for tag in $TAGS; do
+            ref="docker://$IMAGE:$tag"
+            if [ "$tag" != "release" ] && skopeo inspect --authfile "$auth" --raw "$ref" >/dev/null 2>&1; then
+              echo "::notice::$tag exists already and is immutable: kept."
+              echo "- \`$tag\`: kept (immutable, exists)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            skopeo copy --authfile "$auth" --preserve-digests --retry-times 3 "$source_ref" "$ref"
+            got="sha256:$(skopeo inspect --authfile "$auth" --raw "$ref" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::Tag $tag points to $got, expected $want."
+              exit 1
+            fi
+            echo "- \`$tag\`: pushed" >> "$GITHUB_STEP_SUMMARY"
+            pushed="${pushed:-$tag}"
+          done
+
+          # The cluster pulls without credentials, so the package must be public.
+          check="${pushed:-${TAGS%% *}}"
+          if skopeo inspect --no-creds --raw "docker://$IMAGE:$check" >/dev/null 2>&1; then
+            echo "- Anonymous pull works: the package is public." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::The package is not public yet. Make ais-console public in its package settings, once."
+            echo "- Anonymous pull FAILED: make the package public (one-time owner step)." >> "$GITHUB_STEP_SUMMARY"
+          fi
