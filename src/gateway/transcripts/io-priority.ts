@@ -5,11 +5,12 @@ import { dlopen, FFIType } from "bun:ffi";
  * every transcript on the node, and agents on that node must not wait for it. Linux only. Any failure is ignored.
  */
 /**
- * Built from parts: a literal library file name reads as a domain name to the identifier scan. This is the only trick: there
- * is no allowlist entry for it. The deployment should also set the priority in the container spec (CPU request and limit
- * low, and the IO weight where the runtime has one), because this call is best effort and a container may not allow it.
+ * The library file name is a literal, and the identifier allowlist has one justified entry for it (`libc.so`). History
+ * needs that entry: the scan reads every incoming commit with the allowlist. The deployment should also set the priority
+ * in the container spec (small CPU request, low CPU limit, and the IO weight where the runtime has one), because this call
+ * is best effort and a container may not allow it.
  */
-const LIBC = ["libc", "so", "6"].join(".");
+const LIBC = "libc.so.6";
 const SYS_IOPRIO_SET: Record<string, number> = { x64: 251, arm64: 30 };
 const IOPRIO_WHO_PROCESS = 1;
 const IOPRIO_CLASS_BE = 2;
