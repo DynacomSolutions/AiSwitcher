@@ -46,6 +46,7 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
     retry: false,
   });
   const reviewButton = useRef<HTMLButtonElement>(null);
+  const backLink = useRef<HTMLAnchorElement>(null);
   const inFlight = useRef(false);
   const action = useMutation({
     mutationFn: (candidate: PoolResetCandidate) =>
@@ -55,6 +56,8 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
       if (result.status === "changed") {
         client.setQueryData(key, result.review);
       } else {
+        // The credit may be spent: the card must not keep offering a reset from the old review.
+        void client.invalidateQueries({ queryKey: key });
         void client.invalidateQueries({ queryKey: qk.limits });
         void client.invalidateQueries({ queryKey: qk.poolsUsage });
       }
@@ -95,9 +98,14 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
   return (
     <div className="space-y-5">
       <PageHeader title={pool} description="Pool usage and reset review" />
-      <Button asChild variant="outline" size="sm"><Link to="/limits">Back to Limits</Link></Button>
+      <Button asChild variant="outline" size="sm"><Link ref={backLink} to="/limits">Back to Limits</Link></Button>
       {view.dropParam ? <Navigate to={{ search: withoutReset(search) }} replace /> : null}
-      {query.isError ? <ErrorBanner message={query.error.message} /> : null}
+      {query.isError ? (
+        <div className="flex flex-wrap items-start gap-2">
+          <div className="min-w-0 flex-1 basis-60"><ErrorBanner message={query.error.message} /></div>
+          <Button variant="outline" size="sm" disabled={query.isFetching} onClick={() => void query.refetch()}>Try again</Button>
+        </div>
+      ) : null}
       <Card>
         <CardContent className="space-y-3">
           <ToolBadge tool={tool} />
@@ -111,7 +119,8 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
       <AlertDialog open={view.dialogOpen} onOpenChange={changeOpen}>
         <AlertDialogContent onCloseAutoFocus={(event) => {
           event.preventDefault();
-          reviewButton.current?.focus();
+          // The review button is gone when no reset is left: focus the way back instead of the page body.
+          (reviewButton.current ?? backLink.current)?.focus();
         }}>
           <AlertDialogHeader>
             <AlertDialogTitle>Review pool reset</AlertDialogTitle>

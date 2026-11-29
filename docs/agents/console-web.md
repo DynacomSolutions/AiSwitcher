@@ -91,7 +91,11 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   pool at 92% pushed an alert whose `?reset=1` link opened "This provider has no supported pool reset credit." The review is asked
   for every provider, not only codex: the gateway decides. The pool page shows the `Review reset` button and opens the dialog only
   for `available`; `?reset=1` without a reset is removed with history replace and the card says "No reset is available for this
-  pool." Loading and error never claim that no reset exists.
+  pool." Loading and error never claim that no reset exists; an error shows `Try again`.
+  New episodes carry `alerted: 1`; `loadPoolEpisodes` drops older ones (old code saved every crossing, so a zai pool would get a
+  "Pool usage update"). A "not available" review is held 30 minutes per pool in memory (`POOL_REVIEW_RECHECK_MS`; the review
+  makes live provider calls); `available` is never held and a failed review is retried on the next tick. The pool page
+  invalidates the review after a confirmed reset and focuses "Back to Limits" when the review button is gone.
 - Running agents (owner fault 30 Nov): the console pod sees only its own `/proc`, but agent sessions run in other pods. So the count of
   running agents is the gateway session ledger (`src/server/gateway-agents.ts`, admin `GET /usage/sessions`): a session with a request
   in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
