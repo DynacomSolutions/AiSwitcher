@@ -1602,6 +1602,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * Recovery uses the member that supplied fresh headroom and sends one replay. `own` has the deadline and the drain but not the
    * client. A client that leaves stops the renewal until its spend is sent. After that the renewal runs on, because the credit is
    * spent and followers wait for the result. A restored pool then loses its holds, and `res` is absent as nobody waits for it.
+   * `res` is absent too when the pool is restored but the replay gives no answer for the client (the deadline, a replay that is
+   * not ok, not whole or not passing, an error). The member still returns, so the caller starts no wait on a pool that has room.
+   * A replay that is itself a quota refusal is the exception: a 402, a 429 that proves the quota (Claude: the headers; other
+   * providers: a usage-limit body), or a usage-limit event. The member is held again and `recover` returns nothing, so the wait
+   * starts as after a failed renewal. A short rate-limit 429 proves nothing: the member is kept and no wait starts.
    */
   const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string } | undefined> => {
     if (!autoReset) return undefined;
@@ -1612,6 +1617,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     ctrl.signal.addEventListener("abort", leave, { once: true });
     if (ctrl.signal.aborted) leave();
     const signal = AbortSignal.any([own, early.signal]);
+    /** Set once the pool is restored. Any later failure keeps it: the pool has room, so no wait may start. */
+    let kept: { identity: string; name: string } | undefined;
     try {
       return await untilStopped(signal, async () => {
         const members = await allowedMembers(app, deps);
@@ -1630,48 +1637,100 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (restored === undefined) return undefined;
         const name = names.get(restored);
         if (name === undefined) return undefined;
-        signal.throwIfAborted();
-        // The pool has room again, also when the client has left: no member stays held and no wait starts.
+        // The pool has room again, also when the client has left or a stop follows at once: no member stays held and no wait starts.
+        // The member is kept before any stop check, so a drain or the deadline here cannot start a wait.
+        kept = { identity: restored, name };
         releaseHolds(name);
-        if (ctrl.signal.aborted) return { identity: restored, name };
+        signal.throwIfAborted();
+        if (ctrl.signal.aborted) return kept;
         // The renewal is done and client-proof. The replay is for the client, so it stops when the client leaves.
         const replay = AbortSignal.any([own, ctrl.signal]);
         // A client that left after the renewal: the pool is restored and nobody waits for the replay.
-        const gone = (): { identity: string; name: string } | undefined => (ctrl.signal.aborted ? { identity: restored, name } : undefined);
         try {
           const credential = await deps.creds.get(app.provider, restored);
           replay.throwIfAborted();
           const res = await send(credential, replay);
           if (replay.aborted) {
             void discard(res);
-            return gone();
+            return kept;
           }
           unused = res;
-          if (!res.ok) return undefined;
+          if (!res.ok) {
+            // A 402 or a proven quota 429 means the member has no room after all: hold it and keep the wait (no `kept`).
+            // A short rate-limit 429 proves nothing about the quota: the pool stays restored and starts no wait.
+            if (res.status === 402) {
+              holdQuota(name, res);
+              return undefined;
+            }
+            if (res.status === 429) {
+              let headers = res.headers;
+              let proven = app.provider === "claude" && provesSubscriptionExhaustion(headers);
+              if (app.provider !== "claude") {
+                // Other providers prove it in the (bounded) body: only a usage-limit error counts.
+                const peeked = await peek(res, ERROR_PEEK_BYTES, replay);
+                unused = peeked.res;
+                if (replay.aborted) return kept;
+                proven = peeked.whole && (isCodexSubscription429(peeked.bytes) || isSubscriptionUsageBody(peeked.bytes));
+                if (proven) {
+                  // The marker gives the long exhaustion hold of an ordinary proven 429, not the short rate-limit hold.
+                  headers = new Headers(peeked.res.headers);
+                  headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
+                  // The body reset time makes the hold last until the real reset, as for a first proven quota 429.
+                  const reset = subscriptionResetAt(peeked.bytes);
+                  if (reset !== undefined) {
+                    headers.set(SUBSCRIPTION_RESET_HEADER, String(reset));
+                    limitResets.push({ resetAtSec: reset, claim: "long" });
+                  }
+                }
+              }
+              if (!proven) return kept;
+              holdQuota(name, new Response(null, { status: res.status, headers }));
+              return undefined;
+            }
+            return kept;
+          }
           if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
             // Codex events need the renewal reader. Other providers use the general first-event check.
             const peeked = await peekFirstEvent(res, ERROR_PEEK_BYTES, replay, app.provider === "codex");
             unused = peeked.res;
-            if (replay.aborted) return gone();
-            if (peeked.first.state !== "pass") return undefined;
+            if (replay.aborted) return kept;
+            if (peeked.first.state === "error") {
+              let fields: FirstEvent = peeked.first;
+              if (app.provider === "codex") {
+                // The Codex renewal reader names no error fields. The general reader finds them in the bytes it has already read.
+                const again = await peekFirstEvent(peeked.res, ERROR_PEEK_BYTES, replay);
+                unused = again.res;
+                if (replay.aborted) return kept;
+                fields = again.first;
+              }
+              if (fields.state === "error" && isSubscriptionUsageError(fields.errorType, fields.errorCode, fields.errorMessage)) {
+                // A usage-limit event in the replay stream is a quota refusal too: hold the member and keep the wait.
+                const headers = new Headers(peeked.res.headers);
+                headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
+                holdQuota(name, new Response(null, { status: res.status, headers }));
+                return undefined;
+              }
+            }
+            if (peeked.first.state !== "pass") return kept;
           } else if (res.body) {
             const peeked = await peek(res, REPLAY_LIMIT_BYTES, replay);
             unused = peeked.res;
-            if (replay.aborted) return gone();
-            if (!peeked.whole) return undefined;
+            if (replay.aborted) return kept;
+            if (!peeked.whole) return kept;
           }
-          if (performance.now() >= deadlineAt) return undefined;
+          if (performance.now() >= deadlineAt) return kept;
           const accepted = unused;
           unused = undefined;
           return { res: accepted, identity: restored, name };
-        } catch (err) {
-          // A replay that the client's leaving broke is no failed renewal. The `finally` below discards `unused`.
-          if (ctrl.signal.aborted) return gone();
-          throw err;
+        } catch {
+          // A replay that broke (the client left, the deadline, a send error) is no failed renewal. The `finally` below discards `unused`.
+          return kept;
         }
       });
     } catch {
-      return undefined;
+      // A stop after the restore (the deadline, the drain, also at once after it) keeps the restored member: `kept` is set before
+      // any stop check. A stop before the restore leaves nothing restored.
+      return kept;
     } finally {
       ctrl.signal.removeEventListener("abort", leave);
       if (unused) void discard(unused);
@@ -1892,11 +1951,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         else holdFullPoolProbe();
         if (ctrl.signal.aborted && restored?.res) void discard(restored.res);
         ctrl.signal.throwIfAborted();
+        // A restored pool without a replay answer (the deadline, a failed replay) gives the client the same error as a failed renewal.
         cur = restored?.res ?? new Response(original.bytes, { status: 429, statusText: original.statusText, headers: original.headers });
-        servedBy = restored?.name ?? original.name;
-        identity = restored?.identity ?? original.identity;
+        servedBy = restored?.res ? restored.name : original.name;
+        identity = restored?.res ? restored.identity : original.identity;
         // A Codex client gets the provider's own 429. A Claude client keeps the pool's out-of-capacity answer, with its reset times.
-        quota = restored === undefined && app.provider === "claude";
+        quota = restored?.res === undefined && app.provider === "claude";
       } else {
         releaseAutoReset?.();
         // A probe that the provider refused for quota without a recovery (a model window, a missing receipt) starts the wait at once.

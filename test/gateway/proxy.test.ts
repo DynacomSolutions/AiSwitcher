@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
-import { createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
+import { REPLAY_LIMIT_BYTES, createGatewayApp, isModelScopedRejection, scopedResetUntil, type GatewayDeps } from "../../src/gateway/app.ts";
 import { createAutoResetRecovery, type AutoResetRecovery } from "../../src/gateway/auto-reset.ts";
 import { MemoryAutoResetStore } from "../../src/gateway/auto-reset-store.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
@@ -2388,6 +2388,200 @@ describe("automatic Codex pool reset proxy", () => {
         release.resolve();
       }
     });
+
+    // The renewal restored the pool, but the replay gives the leader no answer. The pool has room, so no wait may start (row 21.414).
+    describe("a restored pool whose replay gives no answer starts no wait", () => {
+      const replays: Array<[string, (clock: { skew: number }) => Response]> = [
+        ["the deadline passed", (clock) => { clock.skew = 60_000; return new Response(accepted, { headers: { "content-type": "text/event-stream" } }); }],
+        ["the replay is not ok", () => new Response("{}", { status: 500 })],
+        ["the replay stream starts with an error event", () => new Response('event: error\ndata: {"type":"error","code":"server_error","message":"The model failed"}\n\n', { headers: { "content-type": "text/event-stream" } })],
+      ];
+
+      test.each(replays)("%s: followers are served, the leader gets the provider 429 and a later request probes again", async (_name, replay) => {
+        const clock = { skew: 0 };
+        const real = performance.now.bind(performance);
+        const timer = spyOn(performance, "now").mockImplementation(() => real() + clock.skew);
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let recoveries = 0;
+        const request = await setup(async () => {
+          recoveries++;
+          started.resolve();
+          await release.promise;
+          usage.b = live(10);
+          return "b";
+        });
+        handler = () => {
+          if (seen.length === 1) return refusal();
+          if (seen.length === 2) return replay(clock);
+          clock.skew = 0;
+          return new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+        };
+        const followers = watchFollowers();
+        try {
+          const leader = request();
+          await started.promise;
+          const others = [request(), request()];
+          await followers.until(2);
+          release.resolve();
+          const answer = await leader;
+          clock.skew = 0;
+          expect(answer.status).toBe(429);
+          expect(new Uint8Array(await answer.arrayBuffer())).toEqual(enc.encode(first429));
+          for (const other of await Promise.all(others)) {
+            expect(other.status).toBe(200);
+            expect(await other.text()).toBe(accepted);
+          }
+          // No wait stands: the pool is full again on the same reset times, and the next request probes at once.
+          usage.a = aged(fullWeek(), 600_000);
+          usage.b = aged(fullWeek(), 600_000);
+          handler = () => refusal();
+          await (await request()).arrayBuffer();
+          expect(recoveries).toBe(2);
+        } finally {
+          timer.mockRestore();
+          followers.restore();
+          release.resolve();
+        }
+      });
+    });
+
+    // The next request probes again only when no wait stands. Each case below runs one leader, then one more request.
+    const secondRequestProbes = async (request: (init?: RequestInit) => Promise<Response>, probesBefore: number): Promise<boolean> => {
+      handler = () => refusal();
+      await (await request()).arrayBuffer();
+      return seen.length > probesBefore;
+    };
+
+    test("a drain right after the restore keeps the restored member and starts no wait", async () => {
+      const drain = new AbortController();
+      deps.drainSignal = drain.signal;
+      let recoveries = 0;
+      const request = await setup(async () => {
+        recoveries++;
+        // The drain starts in the same step as the restore: the recovery signal stops before the engine reads the member.
+        drain.abort();
+        return "b";
+      });
+      await (await request()).arrayBuffer();
+      deps.drainSignal = undefined;
+      expect(recoveries).toBe(1);
+      const probesBefore = seen.length;
+      expect(await secondRequestProbes(request, probesBefore)).toBe(true);
+      expect(recoveries).toBe(2);
+    });
+
+    describe("a replay that is a quota refusal holds the member and keeps the wait", () => {
+      const refusals: Array<[string, () => Response]> = [
+        ["a 429", () => refusal()],
+        ["a usage-limit error event", () => new Response('event: error\ndata: {"type":"error","error":{"type":"usage_limit_reached","message":"Weekly limit"}}\n\n', { headers: { "content-type": "text/event-stream" } })],
+      ];
+
+      test.each(refusals)("%s: a later request makes no recovery and no provider call", async (_name, replay) => {
+        let recoveries = 0;
+        const request = await setup(async () => { recoveries++; return "b"; });
+        handler = () => seen.length === 1 ? refusal() : replay();
+        const leader = await request();
+        await leader.arrayBuffer();
+        expect(recoveries).toBe(1);
+        expect(seen).toHaveLength(2);
+        for (let i = 0; i < 3; i++) {
+          const next = await request();
+          expect(next.status).toBe(429);
+          await next.arrayBuffer();
+        }
+        expect(recoveries).toBe(1);
+        expect(seen).toHaveLength(2);
+      });
+    });
+
+    // The proven Codex 429 on the replay holds the member until the reset in its body, not for the short retry-after.
+    test("a proven Codex 429 on the replay holds the member until the body reset time", async () => {
+      let clock = NOW.getTime();
+      deps.now = () => new Date(clock);
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      const resetsAt = Math.floor(NOW.getTime() / 1000) + 2 * 3600;
+      const replay = () => new Response(`{"error":{"type":"usage_limit_reached","message":"Weekly limit","resets_at":${resetsAt}}}`, { status: 429, headers: { "retry-after": "30" } });
+      // The first member holds for 2 h on its own retry-after, so only the restored member's hold is under test.
+      handler = () => seen.length === 1 ? refusal(first429, "7200") : replay();
+      await (await request()).arrayBuffer();
+      expect(recoveries).toBe(1);
+      expect(seen).toHaveLength(2);
+      // Past the 30 s retry-after and the 60 s short hold, inside the 5 min wait and the source read interval, before the body reset time.
+      // The new readings show room, so the wait ends. Only the hold keeps the members out.
+      clock += 2 * 60_000;
+      usage.a = live(10);
+      usage.b = live(10);
+      handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+      const later = await request();
+      await later.arrayBuffer();
+      // Both members stay held until the real reset: no provider call and no second renewal.
+      expect(later.status).toBe(429);
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(1);
+    });
+
+    // A short rate limit says nothing about the quota: the pool was just restored, so no 5 min wait may start.
+    test("a short rate-limit 429 on the replay keeps the restored member and starts no wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      const rateLimit = () => new Response('{"error":{"type":"rate_limit_exceeded","message":"Too many requests"}}', { status: 429, headers: { "retry-after": "1" } });
+      handler = () => seen.length === 1 ? refusal() : rateLimit();
+      const leader = await request();
+      await leader.arrayBuffer();
+      expect(recoveries).toBe(1);
+      expect(seen).toHaveLength(2);
+      expect(await secondRequestProbes(request, seen.length)).toBe(true);
+      expect(recoveries).toBe(2);
+    });
+
+    test("a replay body that is not whole keeps the restored member and starts no wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      // A non-stream answer past the replay limit cannot be held back: the leader gets the 429, and no wait starts.
+      handler = () => seen.length === 1 ? refusal() : new Response(new Uint8Array(REPLAY_LIMIT_BYTES + 1), { headers: { "content-type": "application/json" } });
+      const leader = await request();
+      expect(leader.status).toBe(429);
+      expect(new Uint8Array(await leader.arrayBuffer())).toEqual(enc.encode(first429));
+      expect(recoveries).toBe(1);
+      expect(await secondRequestProbes(request, seen.length)).toBe(true);
+      expect(recoveries).toBe(2);
+    });
+
+    describe("an error after the replay starts keeps the restored member and starts no wait", () => {
+      test("the credential read fails", async () => {
+        let restored = false;
+        const get = deps.creds.get.bind(deps.creds);
+        deps.creds = { ...deps.creds, get: async (p: GatewayApp["provider"], id: string) => { if (restored && id === "b") throw new Error("credential store unavailable"); return get(p, id); } } as GatewayDeps["creds"];
+        let recoveries = 0;
+        const request = await setup(async () => { recoveries++; restored = true; return "b"; });
+        const leader = await request();
+        expect(leader.status).toBe(429);
+        expect(new Uint8Array(await leader.arrayBuffer())).toEqual(enc.encode(first429));
+        expect(recoveries).toBe(1);
+        restored = false;
+        expect(await secondRequestProbes(request, seen.length)).toBe(true);
+        expect(recoveries).toBe(2);
+      });
+
+      test("the send fails", async () => {
+        let recoveries = 0;
+        const request = await setup(async () => { recoveries++; return "b"; });
+        const send = deps.fetch;
+        let calls = 0;
+        deps.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+          if (++calls === 2) return Promise.reject(new Error("connection reset"));
+          return send(input, init);
+        }) as typeof fetch;
+        const leader = await request();
+        expect(leader.status).toBe(429);
+        expect(new Uint8Array(await leader.arrayBuffer())).toEqual(enc.encode(first429));
+        expect(recoveries).toBe(1);
+        expect(await secondRequestProbes(request, seen.length)).toBe(true);
+        expect(recoveries).toBe(2);
+      });
+    });
   });
 
   test("a pool that is off does not probe while another pool of the provider is on", async () => {
@@ -3119,6 +3313,76 @@ describe("automatic Claude pool reset proxy", () => {
     const response = await send(token);
     expect(response.status).toBe(429);
     await response.arrayBuffer();
+  });
+
+  test("a restored pool whose replay gives no answer gives the leader the pool's out-of-capacity answer and starts no wait", async () => {
+    const token = await addClaudePool();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    // Both members look full on their readings, so the request is the full-pool probe and the recovery runs.
+    // The reset time equals the one in the provider's 429, so the 429 changes no reading and the probe key stays the same.
+    const full = (): PoolUsage => ({ ...live(100), windows: [{ label: "seven-day", utilization: 100, resetsAt: new Date(1793622600 * 1000).toISOString() }] });
+    usage.a = full();
+    usage.b = full();
+    // The first call is the probe (a proven 429). The replay on the restored member fails with a 5xx.
+    handler = () => seen.length === 1 ? exhausted() : new Response("{}", { status: 503 });
+    // One gateway for both requests: the probe state lives in it.
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const leader = await call();
+    // The leader gets the pool's own answer, not the replay's 503 and not the member's raw 429.
+    expect(leader.status).toBe(429);
+    const out = await leader.text();
+    expect(out).not.toBe(limitBody);
+    expect(leader.headers.get("x-ais-gateway-error")).toBe("provider_limit");
+    expect(JSON.parse(out).error.message).toContain("all pool members are at their limit");
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    // No 5 min wait stands: the next request probes the provider again and runs a second recovery.
+    handler = () => exhausted();
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(2);
+    expect(seen.length).toBeGreaterThan(2);
+  });
+
+  test("a short rate-limit 429 on the replay keeps the restored member and starts no wait", async () => {
+    const token = await addClaudePool();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    const full = (): PoolUsage => ({ ...live(100), windows: [{ label: "seven-day", utilization: 100, resetsAt: new Date(1793622600 * 1000).toISOString() }] });
+    usage.a = full();
+    usage.b = full();
+    // The probe is a proven 429. The replay is a plain rate limit: only retry-after, no `rejected` status.
+    const rateLimit = () => new Response('{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}', { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
+    handler = () => seen.length === 1 ? exhausted() : rateLimit();
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    // No 5 min wait stands: the next request probes the provider again and runs a second recovery.
+    handler = () => exhausted();
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(2);
+    expect(seen.length).toBeGreaterThan(2);
+  });
+
+  test("a proven quota 429 on the replay holds the member and keeps the wait", async () => {
+    const token = await addClaudePool();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    const full = (): PoolUsage => ({ ...live(100), windows: [{ label: "seven-day", utilization: 100, resetsAt: new Date(1793622600 * 1000).toISOString() }] });
+    usage.a = full();
+    usage.b = full();
+    handler = () => exhausted();
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    for (let i = 0; i < 3; i++) await (await call()).arrayBuffer();
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
   });
 });
 
