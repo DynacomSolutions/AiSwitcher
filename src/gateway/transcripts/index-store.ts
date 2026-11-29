@@ -30,7 +30,12 @@ export interface PartRecord {
   plainBytes: number;
   objectBytes: number;
   lines: number;
+  /** SHA-256 of the plain bytes (checked after decrypt). */
   sha256: string;
+  /** SHA-256 of the stored (encrypted) object bytes (checked before decrypt). */
+  storedSha256: string;
+  /** True when the object is age encrypted (every new part). */
+  encrypted: boolean;
   tailSha256: string;
   tailLen: number;
   objectKey: string;
@@ -164,10 +169,12 @@ export class PgTranscriptIndex implements TranscriptIndex {
       if (moved.length === 0) return false;
       await tx.unsafe(
         `INSERT INTO ais_transcript_part
-           (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len, object_key, first_event_at, last_event_at)
+           (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len, object_key, first_event_at, last_event_at,
+            stored_sha256, encrypted)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                  CASE WHEN $11::double precision IS NULL THEN NULL ELSE to_timestamp($11::double precision / 1000) END,
-                 CASE WHEN $12::double precision IS NULL THEN NULL ELSE to_timestamp($12::double precision / 1000) END)`,
+                 CASE WHEN $12::double precision IS NULL THEN NULL ELSE to_timestamp($12::double precision / 1000) END,
+                 $13, $14)`,
         [
           fileId,
           part.startOffset,
@@ -181,6 +188,8 @@ export class PgTranscriptIndex implements TranscriptIndex {
           part.objectKey,
           part.firstEventAtMs,
           part.lastEventAtMs,
+          part.storedSha256,
+          part.encrypted,
         ],
       );
       return true;

@@ -4,7 +4,11 @@ import { dlopen, FFIType } from "bun:ffi";
  * Best-effort low priority for the shipper: CPU nice 10 and the lowest best-effort IO priority. The history import reads
  * every transcript on the node, and agents on that node must not wait for it. Linux only. Any failure is ignored.
  */
-/** Built from parts: a literal library file name reads as a domain name to the identifier scan. */
+/**
+ * Built from parts: a literal library file name reads as a domain name to the identifier scan. This is the only trick: there
+ * is no allowlist entry for it. The deployment should also set the priority in the container spec (CPU request and limit
+ * low, and the IO weight where the runtime has one), because this call is best effort and a container may not allow it.
+ */
 const LIBC = ["libc", "so", "6"].join(".");
 const SYS_IOPRIO_SET: Record<string, number> = { x64: 251, arm64: 30 };
 const IOPRIO_WHO_PROCESS = 1;

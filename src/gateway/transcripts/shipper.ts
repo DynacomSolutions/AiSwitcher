@@ -1,20 +1,22 @@
-import { createHash } from "node:crypto";
-import { open } from "node:fs/promises";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { randomBytes } from "node:crypto";
+import { stat, type FileHandle } from "node:fs/promises";
 import { partObjectKey, walkTranscripts, type TranscriptFile } from "./classify.ts";
 import type { NodeProgress, PartRecord, TranscriptFileRow, TranscriptIndex } from "./index-store.ts";
 import { ObjectStoreError, type ObjectStore } from "./object-store.ts";
+import { openTranscript, UnsafeFile } from "./safe-open.ts";
+import { MAX_PART_PLAIN_BYTES, sealPart, sha256Hex } from "./seal.ts";
 
 /**
  * The transcript shipper: ships the bytes of every transcript file under a read-only root to the object store, as append-only
  * parts, and records each part in the Postgres index (board row 23.451, release 2).
  *
  * Rules (never weaken):
- * - Local files are opened for reading only. The shipper never writes, renames, truncates or deletes one.
- * - A part is a byte range cut at a line end. The object goes first, the index row second, so the index names no missing
- *   object. A crash between the two leaves an object with no row: the next pass finds the same key and adopts the object
- *   when its bytes hash the same.
- * - Objects are never overwritten and never deleted. A key that holds other bytes is a conflict and starts a new generation.
+ * - Local files are opened for reading only (`safe-open.ts`: no write, no symlink, no FIFO, same inode as the listing, real
+ *   path under the root). The shipper never writes, renames, truncates or deletes one.
+ * - A part is a byte range cut at a line end, gzip, then age encrypted for the public recipient. The object goes first, the
+ *   index row second, so the index names no missing object. A crash between the two leaves an unreferenced object (its key
+ *   holds a random nonce), and the next pass ships the range again under a new key.
+ * - Objects are never overwritten and never deleted: every write has a fresh random key.
  * - A file that shrank, or whose head or last shipped bytes changed, is `diverged`: the old generation stays as it is, and the
  *   new content ships as the next generation from byte 0.
  */
@@ -29,17 +31,51 @@ export interface ShipperOptions {
   settleMs: number;
   partBytes: number;
   retryMs: number;
+  /** Public age recipient (`age1...`). The shipper never holds the private key. */
+  recipient: string;
   now?: () => number;
   log?: (message: string) => void;
 }
 
 const HEAD_BYTES = 4096;
-/** One line longer than this is cut at the limit, not at a line end. */
-const MAX_LINE_BYTES = 256 * 1024 * 1024;
+/** One line longer than this is cut at the limit, not at a line end. It is also the largest part. */
+const MAX_LINE_BYTES = MAX_PART_PLAIN_BYTES;
+/** Bytes of a part that the event time scan decodes at each end. */
+const TIME_WINDOW_BYTES = 64 * 1024;
+/** A dependency call that takes longer than this fails, so a hung connection is an error and not a stuck loop. */
+const PG_TIMEOUT_MS = 60_000;
 const MAX_RETRY_MS = 15 * 60_000;
 const SAVE_EVERY_MS = 10_000;
 
-const sha256 = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
+const sha256 = sha256Hex;
+
+/** A one-at-a-time lock. A part that outgrows the normal size takes it, so only one large buffer set is live. */
+class Mutex {
+  private tail: Promise<void> = Promise.resolve();
+  async lock(): Promise<() => void> {
+    let release!: () => void;
+    const next = new Promise<void>((r) => (release = r));
+    const prev = this.tail;
+    this.tail = prev.then(() => next);
+    await prev;
+    return release;
+  }
+}
+
+const withTimeout = async <T>(p: Promise<T>, ms: number): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })), ms)))]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+function countLines(b: Uint8Array): number {
+  let n = 0;
+  for (let i = b.indexOf(10); i !== -1; i = b.indexOf(10, i + 1)) n += 1;
+  return b[b.length - 1] === 10 ? n : n + 1;
+}
 
 export interface ScanResult extends NodeProgress {
   shippedParts: number;
@@ -52,11 +88,15 @@ export interface ShipperHealth {
   reasons: string[];
 }
 
+/** Why a file was skipped by the open checks, for the log and the metric. Never a path. */
+export interface SkipCounts {
+  total: number;
+}
+
 interface Tracked {
   row: TranscriptFileRow;
 }
 
-class KeyConflict extends Error {}
 class Diverged extends Error {
   constructor(readonly reason: string) {
     super(reason);
@@ -96,6 +136,16 @@ export function eventTimes(text: string): { first: number | null; last: number |
   return { first: eventTimeOf(head), last: eventTimeOf(tail) };
 }
 
+/** Event times of a part, from the first and last lines only. Decodes at most 64 KiB at each end. */
+export function eventTimesOfBytes(plain: Uint8Array): { first: number | null; last: number | null } {
+  if (plain.byteLength <= 2 * TIME_WINDOW_BYTES) return eventTimes(new TextDecoder().decode(plain));
+  const dec = new TextDecoder();
+  return {
+    first: eventTimes(dec.decode(plain.subarray(0, TIME_WINDOW_BYTES))).first,
+    last: eventTimes(dec.decode(plain.subarray(plain.byteLength - TIME_WINDOW_BYTES))).last,
+  };
+}
+
 export class TranscriptShipper {
   private readonly tracked = new Map<string, Tracked>();
   private loaded = false;
@@ -104,13 +154,19 @@ export class TranscriptShipper {
   private readonly now: () => number;
   private readonly log: (m: string) => void;
 
-  // Health and metrics state.
+  private readonly bigPart = new Mutex();
+  private stopping = false;
+
+  // Health and metrics state. Health reads the loop beat only. Store and index reachability are metrics, never liveness.
   private lastProgressMs: number;
-  private lastStoreOkMs: number;
-  private lastStoreFailMs = 0;
-  private lastPgOkMs: number;
-  private lastPgFailMs = 0;
+  /** Whether the last call to the store and to Postgres worked. They start as up: the first probe corrects them. */
+  storeUp = true;
+  indexUp = true;
   failuresTotal = 0;
+  /** Files skipped by the open checks (symlink, FIFO, swapped file, path outside the root). */
+  unsafeSkips = 0;
+  /** True when the last pass found no transcript file under the root (a missing or empty mount). */
+  rootEmpty = false;
   lastShipSeconds = 0;
   progress: NodeProgress | undefined;
   lastScanMs = 0;
@@ -119,10 +175,20 @@ export class TranscriptShipper {
   constructor(private readonly o: ShipperOptions) {
     this.now = o.now ?? Date.now;
     this.log = o.log ?? ((m) => console.warn(`transcript-ship: ${m}`));
-    const t = this.now();
-    this.lastProgressMs = t;
-    this.lastStoreOkMs = t;
-    this.lastPgOkMs = t;
+    this.lastProgressMs = this.now();
+  }
+
+  /** Asks the loop to end: it stops between files and between parts. In flight work finishes or is abandoned by the caller. */
+  requestStop(): void {
+    this.stopping = true;
+  }
+
+  get stopRequested(): boolean {
+    return this.stopping;
+  }
+
+  get lastBeatMs(): number {
+    return this.lastProgressMs;
   }
 
   /** A sign of life of the loop. Health reads it. */
@@ -130,22 +196,25 @@ export class TranscriptShipper {
     this.lastProgressMs = this.now();
   }
 
-  health(stuckMs: number, unreachableMs: number): ShipperHealth {
+  /**
+   * Liveness: the ship loop is not stuck. Nothing else. A store or Postgres outage is not a reason to restart this
+   * container (a restart cannot fix it, and a restart loop hides it), so it shows as the metrics `ais_transcript_store_up`
+   * and `ais_transcript_index_up` and an alert instead.
+   */
+  health(stuckMs: number): ShipperHealth {
     const t = this.now();
     const reasons: string[] = [];
     if (t - this.lastProgressMs > stuckMs) reasons.push(`no ship loop progress for ${Math.round((t - this.lastProgressMs) / 60_000)} min`);
-    if (this.lastStoreFailMs >= this.lastStoreOkMs && t - this.lastStoreOkMs > unreachableMs) reasons.push(`object store unreachable for ${Math.round((t - this.lastStoreOkMs) / 60_000)} min`);
-    if (this.lastPgFailMs >= this.lastPgOkMs && t - this.lastPgOkMs > unreachableMs) reasons.push(`index database unreachable for ${Math.round((t - this.lastPgOkMs) / 60_000)} min`);
     return { ok: reasons.length === 0, reasons };
   }
 
   private async pg<T>(fn: () => Promise<T>): Promise<T> {
     try {
-      const v = await fn();
-      this.lastPgOkMs = this.now();
+      const v = await withTimeout(fn(), PG_TIMEOUT_MS);
+      this.indexUp = true;
       return v;
     } catch (err) {
-      this.lastPgFailMs = this.now();
+      this.indexUp = false;
       throw err;
     }
   }
@@ -153,10 +222,10 @@ export class TranscriptShipper {
   private async st<T>(fn: () => Promise<T>): Promise<T> {
     try {
       const v = await fn();
-      this.lastStoreOkMs = this.now();
+      this.storeUp = true;
       return v;
     } catch (err) {
-      if (err instanceof ObjectStoreError) this.lastStoreFailMs = this.now();
+      if (err instanceof ObjectStoreError) this.storeUp = false;
       throw err;
     }
   }
@@ -176,7 +245,11 @@ export class TranscriptShipper {
       this.loaded = true;
     }
     const files: TranscriptFile[] = [];
-    for await (const f of walkTranscripts(this.o.root)) files.push(f);
+    for await (const f of walkTranscripts(this.o.root)) {
+      if (this.stopping) break;
+      files.push(f);
+    }
+    this.rootEmpty = files.length === 0 && !this.stopping;
     this.beat();
 
     const t0 = this.now();
@@ -186,6 +259,7 @@ export class TranscriptShipper {
     let next = 0;
     const worker = async (): Promise<void> => {
       for (;;) {
+        if (this.stopping) return;
         const f = work[next++];
         if (!f) return;
         try {
@@ -259,7 +333,8 @@ export class TranscriptShipper {
       if (row && row.generation > 0) diverged += 1;
     }
     const filesTotal = files.length;
-    const p: NodeProgress = { filesTotal, filesShipped, bytesTotal, bytesShipped, filesDiverged: diverged, lastScanAtMs: this.now(), complete: filesShipped === filesTotal };
+    const p: NodeProgress = { filesTotal, filesShipped, bytesTotal, bytesShipped, filesDiverged: diverged, lastScanAtMs: this.now(), // An empty or missing root never completes the import: it may be an unmounted folder, and the console shows "import 0 of 0".
+      complete: filesTotal > 0 && filesShipped === filesTotal };
     this.progress = p;
     this.lastScanMs = p.lastScanAtMs;
     await this.pg(() => this.o.index.saveNode(this.o.node, p, { failuresDelta: final ? r.failures : 0, ...(r.lastError !== undefined ? { lastError: r.lastError } : {}), shippedNow: r.shippedBytes > 0 }));
@@ -275,9 +350,14 @@ export class TranscriptShipper {
       try {
         return await this.shipFileOnce(f, key);
       } catch (err) {
-        if (attempts >= 4 || !(err instanceof Diverged || err instanceof KeyConflict)) throw err;
+        if (err instanceof UnsafeFile) {
+          this.unsafeSkips += 1;
+          this.log(`${f.tool}/${f.identity} ${f.sessionId}: skipped (${err.reason})`);
+          return { parts: 0, bytes: 0 };
+        }
+        if (attempts >= 4 || !(err instanceof Diverged)) throw err;
         const t = this.tracked.get(key)?.row;
-        const reason = err instanceof Diverged ? err.reason : "an object of another content holds the key";
+        const reason = err.reason;
         if (t) {
           this.log(`${f.tool}/${f.identity} ${f.sessionId}: diverged (${reason}); shipping a new generation`);
           await this.pg(() => this.o.index.markDiverged(t.id, reason));
@@ -289,12 +369,9 @@ export class TranscriptShipper {
   }
 
   private async shipFileOnce(f: TranscriptFile, key: string): Promise<{ parts: number; bytes: number }> {
-    // Read-only: the flag is the only way this process touches the file.
-    const fh = await open(f.path, "r");
+    // Read-only and symlink-safe: see `safe-open.ts`. A swapped file, a symlink or a FIFO throws `UnsafeFile`.
+    const { fh, size, mtimeMs } = await openTranscript(this.o.root, f.path, f);
     try {
-      const st = await fh.stat();
-      const size = st.size;
-      const mtimeMs = st.mtimeMs;
       let row = this.tracked.get(key)?.row;
       if (row && row.shippedBytes > 0) await this.verify(fh, row, size);
       if (!row) {
@@ -306,59 +383,63 @@ export class TranscriptShipper {
       let parts = 0;
       let bytes = 0;
       let conflicts = 0;
-      while (offset < size) {
-        const cut = await this.cut(fh, offset, size, settled);
-        if (cut === undefined) break; // an unfinished last line of a live file: wait for the line end
-        const plain = cut;
-        const end = offset + plain.byteLength;
-        const objectKey = partObjectKey(f, row.generation, offset, end);
-        const gz = gzipSync(plain, { level: 6 });
-        const plainHash = sha256(plain);
-        const objectBytes = await this.putObject(objectKey, gz, plainHash);
-        const text = new TextDecoder().decode(plain);
-        const times = eventTimes(text);
-        const tailLen = Math.min(HEAD_BYTES, plain.byteLength);
-        const part: PartRecord = {
-          startOffset: offset,
-          endOffset: end,
-          plainBytes: plain.byteLength,
-          objectBytes,
-          lines: text.split("\n").length - (text.endsWith("\n") ? 1 : 0),
-          sha256: plainHash,
-          tailSha256: sha256(plain.subarray(plain.byteLength - tailLen)),
-          tailLen,
-          objectKey,
-          firstEventAtMs: times.first,
-          lastEventAtMs: times.last,
-        };
-        const head: { sha256: string; len: number } | null = row.headSha256 === null ? { sha256: sha256(plain.subarray(0, Math.min(HEAD_BYTES, plain.byteLength))), len: Math.min(HEAD_BYTES, plain.byteLength) } : null;
-        const ok = await this.pg(() => this.o.index.commitPart(row!.id, part, head));
-        if (!ok) {
-          // The cursor moved under us (another shipper of this node). Take the stored cursor and go on from it.
-          const fresh = await this.pg(() => this.o.index.openFile(this.o.node, f, row!.generation, f.relPath));
-          this.tracked.set(key, { row: fresh });
-          row = fresh;
-          offset = fresh.shippedBytes;
-          if (++conflicts > 3) throw new Error("cursor conflict");
-          continue;
+      while (offset < size && !this.stopping) {
+        const { plain, release } = await this.cut(fh, offset, size, settled);
+        try {
+          if (plain === undefined) break; // an unfinished last line of a live file: wait for the line end
+          const end = offset + plain.byteLength;
+          const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"));
+          const plainHash = sha256(plain);
+          const sealed = await sealPart(plain, this.o.recipient);
+          await this.st(() => this.o.store.put(objectKey, sealed.stored));
+          const times = eventTimesOfBytes(plain);
+          const tailLen = Math.min(HEAD_BYTES, plain.byteLength);
+          const part: PartRecord = {
+            startOffset: offset,
+            endOffset: end,
+            plainBytes: plain.byteLength,
+            objectBytes: sealed.stored.byteLength,
+            lines: countLines(plain),
+            sha256: plainHash,
+            storedSha256: sealed.storedSha256,
+            encrypted: true,
+            tailSha256: sha256(plain.subarray(plain.byteLength - tailLen)),
+            tailLen,
+            objectKey,
+            firstEventAtMs: times.first,
+            lastEventAtMs: times.last,
+          };
+          const head: { sha256: string; len: number } | null = row.headSha256 === null ? { sha256: sha256(plain.subarray(0, Math.min(HEAD_BYTES, plain.byteLength))), len: Math.min(HEAD_BYTES, plain.byteLength) } : null;
+          const ok = await this.pg(() => this.o.index.commitPart(row!.id, part, head));
+          if (!ok) {
+            // The cursor moved under us (another shipper of this node). Take the stored cursor and go on from it.
+            const fresh = await this.pg(() => this.o.index.openFile(this.o.node, f, row!.generation, f.relPath));
+            this.tracked.set(key, { row: fresh });
+            row = fresh;
+            offset = fresh.shippedBytes;
+            if (++conflicts > 3) throw new Error("cursor conflict");
+            continue;
+          }
+          row = {
+            ...row,
+            shippedBytes: end,
+            headSha256: row.headSha256 ?? head!.sha256,
+            headLen: row.headLen || head?.len || 0,
+            tailSha256: part.tailSha256,
+            tailLen,
+            firstEventAtMs: minNull(row.firstEventAtMs, part.firstEventAtMs),
+            lastEventAtMs: maxNull(row.lastEventAtMs, part.lastEventAtMs),
+            lastShippedAtMs: this.now(),
+          };
+          this.tracked.set(key, { row });
+          this.lastShipSeconds = Math.floor(this.now() / 1000);
+          this.beat();
+          parts += 1;
+          bytes += plain.byteLength;
+          offset = end;
+        } finally {
+          release?.();
         }
-        row = {
-          ...row,
-          shippedBytes: end,
-          headSha256: row.headSha256 ?? head!.sha256,
-          headLen: row.headLen || head?.len || 0,
-          tailSha256: part.tailSha256,
-          tailLen,
-          firstEventAtMs: minNull(row.firstEventAtMs, part.firstEventAtMs),
-          lastEventAtMs: maxNull(row.lastEventAtMs, part.lastEventAtMs),
-          lastShippedAtMs: this.now(),
-        };
-        this.tracked.set(key, { row });
-        this.lastShipSeconds = Math.floor(this.now() / 1000);
-        this.beat();
-        parts += 1;
-        bytes += plain.byteLength;
-        offset = end;
       }
       this.lastCheck.set(key, { size, mtimeMs });
       return { parts, bytes };
@@ -368,7 +449,7 @@ export class TranscriptShipper {
   }
 
   /** Throws `Diverged` when the file no longer holds the bytes that were shipped. */
-  private async verify(fh: Awaited<ReturnType<typeof open>>, row: TranscriptFileRow, size: number): Promise<void> {
+  private async verify(fh: FileHandle, row: TranscriptFileRow, size: number): Promise<void> {
     if (size < row.shippedBytes) throw new Diverged(`shrank from ${row.shippedBytes} to ${size} bytes`);
     if (row.headSha256 && row.headLen > 0) {
       const head = await readAt(fh, 0, row.headLen);
@@ -381,43 +462,38 @@ export class TranscriptShipper {
   }
 
   /**
-   * The next part: up to `partBytes` from `offset`, cut at the last line end. A longer line extends the part to its end.
-   * Returns undefined when the only bytes left are an unfinished line of a file that is still being written.
+   * The next part: up to `partBytes` from `offset`, cut at the last line end. A longer line extends the part to its end, up
+   * to the line cap. That extension takes the large-part lock (held until `release` is called), so with all workers busy at
+   * most one large buffer set is live. Returns `plain` undefined when the only bytes left are an unfinished line of a file
+   * that is still being written.
    */
-  private async cut(fh: Awaited<ReturnType<typeof open>>, offset: number, size: number, settled: boolean): Promise<Uint8Array | undefined> {
+  private async cut(fh: FileHandle, offset: number, size: number, settled: boolean): Promise<{ plain: Uint8Array | undefined; release?: () => void }> {
     let want = Math.min(this.o.partBytes, size - offset);
-    for (;;) {
-      const buf = await readAt(fh, offset, want);
-      const nl = buf.lastIndexOf(10);
-      if (nl >= 0) return buf.subarray(0, nl + 1);
-      const reachedEnd = offset + buf.byteLength >= size;
-      if (reachedEnd) return settled ? buf : undefined;
-      if (want >= MAX_LINE_BYTES) return buf; // a line without an end for 256 MiB is cut here
-      want = Math.min(want * 2, MAX_LINE_BYTES, size - offset);
-    }
-  }
-
-  /** Puts the part object. Returns its stored size. An object with the same plain bytes is adopted. Other bytes are a conflict. */
-  private async putObject(key: string, gz: Uint8Array, plainHash: string): Promise<number> {
-    if (await this.st(() => this.o.store.exists(key))) {
-      const stored = await this.st(() => this.o.store.get(key));
-      if (stored) {
-        let same = false;
-        try {
-          same = sha256(gunzipSync(stored)) === plainHash;
-        } catch {
-          same = false;
-        }
-        if (same) return stored.byteLength;
+    let release: (() => void) | undefined;
+    try {
+      for (;;) {
+        const buf = await readAt(fh, offset, want);
+        const nl = buf.lastIndexOf(10);
+        const out = (plain: Uint8Array | undefined) => {
+          const r = release;
+          release = undefined;
+          return r ? { plain, release: r } : { plain };
+        };
+        if (nl >= 0) return out(buf.subarray(0, nl + 1));
+        const reachedEnd = offset + buf.byteLength >= size;
+        if (reachedEnd) return out(settled ? buf : undefined);
+        if (want >= MAX_LINE_BYTES) return out(buf); // a line without an end for 32 MiB is cut here
+        if (!release) release = await this.bigPart.lock();
+        want = Math.min(want * 2, MAX_LINE_BYTES, size - offset);
       }
-      throw new KeyConflict("object key holds other bytes");
+    } finally {
+      // Only reached with a held lock on a throw: the happy paths hand the lock to the caller through `out`.
+      release?.();
     }
-    await this.st(() => this.o.store.put(key, gz));
-    return gz.byteLength;
   }
 }
 
-async function readAt(fh: Awaited<ReturnType<typeof open>>, position: number, length: number): Promise<Uint8Array> {
+async function readAt(fh: FileHandle, position: number, length: number): Promise<Uint8Array> {
   const buf = new Uint8Array(length);
   let got = 0;
   while (got < length) {

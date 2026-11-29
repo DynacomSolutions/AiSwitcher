@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { gzipSync } from "node:zlib";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
 import { ArchiveReadError, TranscriptArchive, type ArchiveQuery, type ArchiveReadStore, type ArchiveSessionRow, type LedgerSession } from "../../src/server/transcripts/archive.ts";
-import { CLAUDE_A, CODEX_C, MemoryIndex, MemoryStore, UUID_A, UUID_C, claudeLines, makeRoot, writeRel } from "../gateway/transcript-kit.ts";
+import { AGE, CLAUDE_A, CODEX_C, MemoryIndex, MemoryStore, UUID_A, UUID_C, claudeLines, makeRoot, writeRel } from "../gateway/transcript-kit.ts";
 
 /** The reader over the in-memory index and store that the shipper wrote, so the two halves are tested together. */
 class FakeReadStore implements ArchiveReadStore {
@@ -48,7 +47,7 @@ class FakeReadStore implements ArchiveReadStore {
   }
 
   async parts(fileId: number) {
-    return (this.index.parts.get(fileId) ?? []).map((p) => ({ startOffset: p.startOffset, endOffset: p.endOffset, plainBytes: p.plainBytes, sha256: p.sha256, objectKey: p.objectKey }));
+    return (this.index.parts.get(fileId) ?? []).map((p) => ({ startOffset: p.startOffset, endOffset: p.endOffset, plainBytes: p.plainBytes, sha256: p.sha256, storedSha256: p.storedSha256, encrypted: p.encrypted, objectBytes: p.objectBytes, objectKey: p.objectKey }));
   }
 
   async session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }) {
@@ -63,6 +62,7 @@ class FakeReadStore implements ArchiveReadStore {
   }
 }
 
+const ARCHIVE_OPTS = { windowBytes: 4 * 1024 * 1024, ageIdentity: AGE.identity };
 const roots: string[] = [];
 afterEach(async () => {
   for (const r of roots.splice(0)) await rm(r, { recursive: true, force: true });
@@ -72,7 +72,7 @@ async function shipped(files: Record<string, string>, node = "node-a", index = n
   const dir = await makeRoot();
   roots.push(dir);
   for (const [rel, text] of Object.entries(files)) await writeRel(dir, rel, text);
-  const shipper = new TranscriptShipper({ root: dir, node, index, store, concurrency: 2, flushGapMs: 0, settleMs: 60_000, partBytes: 2048, retryMs: 1000, log: () => undefined });
+  const shipper = new TranscriptShipper({ root: dir, node, index, store, concurrency: 2, flushGapMs: 0, settleMs: 60_000, partBytes: 2048, retryMs: 1000, recipient: AGE.recipient, log: () => undefined });
   await shipper.scanOnce();
   return { dir, index, store, shipper };
 }
@@ -86,7 +86,7 @@ describe("TranscriptArchive", () => {
     expect(b.index).toBe(a.index);
     const read = new FakeReadStore(a.index);
     read.ledgerRows = [ledger];
-    const out = await new TranscriptArchive(read, a.store).sessions({ limit: 50 });
+    const out = await new TranscriptArchive(read, a.store, ARCHIVE_OPTS).sessions({ limit: 50 });
     expect(out.sessions.map((s) => `${s.node}/${s.tool}/${s.sessionId}`).sort()).toEqual([`node-a/claude/${UUID_A}`, `node-b/codex/${UUID_C}`]);
     const claude = out.sessions.find((s) => s.tool === "claude")!;
     expect(claude.ledger).toMatchObject({ provider: "claude", turns: 12, tokens: 3456, estCostUsd: 1.5, estimate: true });
@@ -98,7 +98,7 @@ describe("TranscriptArchive", () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 3).join("\n") + "\n", [CODEX_C]: claudeLines("c", 0, 3).join("\n") + "\n" });
     const read = new FakeReadStore(a.index);
     read.ledgerFails = true;
-    const archive = new TranscriptArchive(read, a.store);
+    const archive = new TranscriptArchive(read, a.store, ARCHIVE_OPTS);
     expect((await archive.sessions({ limit: 10, tool: "codex" })).sessions).toHaveLength(1);
     expect((await archive.sessions({ limit: 10, node: "node-z" })).sessions).toHaveLength(0);
     expect((await archive.sessions({ limit: 10, identity: "alpha" })).sessions).toHaveLength(1);
@@ -108,7 +108,7 @@ describe("TranscriptArchive", () => {
     const lines = claudeLines("a", 0, 30);
     const a = await shipped({ [CLAUDE_A]: lines.join("\n") + "\n" });
     expect(a.index.parts.get(1)!.length).toBeGreaterThan(1);
-    const out = await new TranscriptArchive(new FakeReadStore(a.index), a.store).transcript({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A });
+    const out = await new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS).transcript({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A });
     expect(out).toBeDefined();
     const t = out!.transcript as { turns: { role: string; text: string }[]; totalTurns: number; truncated: boolean };
     expect(t.totalTurns).toBe(30);
@@ -121,7 +121,7 @@ describe("TranscriptArchive", () => {
 
   test("a window that starts inside the session reads the last parts only and says it is cut", async () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 60).join("\n") + "\n" });
-    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, { windowBytes: 4096 });
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, { ...ARCHIVE_OPTS, windowBytes: 4096 });
     const out = (await archive.transcript({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A }))!;
     expect(out.archive.windowed).toBe(true);
     expect(out.archive.windowStart).toBeGreaterThan(0);
@@ -132,7 +132,7 @@ describe("TranscriptArchive", () => {
 
   test("tools without a normaliser return raw lines", async () => {
     const a = await shipped({ "pi/p1/sessions/b/2026-03-01_abc.jsonl": '{"a":1}\n{"a":2}\n' });
-    const out = (await new TranscriptArchive(new FakeReadStore(a.index), a.store).transcript({ node: "node-a", tool: "pi", identity: "p1", projectKey: "b", sessionId: "abc" }))!;
+    const out = (await new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS).transcript({ node: "node-a", tool: "pi", identity: "p1", projectKey: "b", sessionId: "abc" }))!;
     expect((out.transcript as { raw: string[] }).raw).toEqual(['{"a":1}', '{"a":2}']);
   });
 
@@ -140,7 +140,7 @@ describe("TranscriptArchive", () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("old", 0, 6).join("\n") + "\n" });
     await writeRel(a.dir, CLAUDE_A, claudeLines("new", 0, 2).join("\n") + "\n");
     await a.shipper.scanOnce();
-    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store);
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
     const key = { node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A };
     const newest = (await archive.transcript(key))!;
     expect(newest.archive.generation).toBe(1);
@@ -153,7 +153,7 @@ describe("TranscriptArchive", () => {
   test("a missing, damaged or altered part is an error, never short text", async () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 6).join("\n") + "\n" });
     const key = { node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A };
-    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store);
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
     const objectKey = a.index.parts.get(1)![0]!.objectKey;
     const good = a.store.objects.get(objectKey)!;
 
@@ -161,7 +161,7 @@ describe("TranscriptArchive", () => {
     await expect(archive.transcript(key)).rejects.toMatchObject({ kind: "missing" });
     a.store.objects.set(objectKey, new Uint8Array([1, 2, 3]));
     await expect(archive.transcript(key)).rejects.toMatchObject({ kind: "integrity" });
-    a.store.objects.set(objectKey, gzipSync(new TextEncoder().encode("{}\n")));
+    a.store.objects.set(objectKey, Bun.gzipSync(new TextEncoder().encode("{}\n")));
     await expect(archive.transcript(key)).rejects.toBeInstanceOf(ArchiveReadError);
     a.store.objects.set(objectKey, good);
     expect(await archive.transcript(key)).toBeDefined();
@@ -172,7 +172,7 @@ describe("TranscriptArchive", () => {
   test("shows import progress per node until the history import is complete", async () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 3).join("\n") + "\n" });
     a.index.nodes.set("node-b", { node: "node-b", filesTotal: 4000, filesShipped: 120, bytesTotal: 900, bytesShipped: 100, filesDiverged: 0, lastScanAtMs: Date.now(), complete: false, failures: 2, lastError: "object store put failed (EIO)", lastErrorAtMs: Date.now(), lastShipAtMs: Date.now(), importStartedAtMs: Date.now(), importCompleteAtMs: null });
-    const nodes = await new TranscriptArchive(new FakeReadStore(a.index), a.store).status();
+    const nodes = await new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS).status();
     const b = nodes.find((n) => n.node === "node-b")!;
     expect(b).toMatchObject({ importComplete: false, importLabel: "import 120 of 4000 files", failures: 2 });
     const done = nodes.find((n) => n.node === "node-a")!;
@@ -200,7 +200,7 @@ describe("GET /api/transcripts/*", () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 6).join("\n") + "\n" });
     const read = new FakeReadStore(a.index);
     read.ledgerRows = [ledger];
-    const app = appWith({ transcripts: { archive: new TranscriptArchive(read, a.store) } });
+    const app = appWith({ transcripts: { archive: new TranscriptArchive(read, a.store, ARCHIVE_OPTS) } });
 
     const status = (await (await app.request("/api/transcripts/status", { headers })).json()) as { enabled: boolean; nodes: { node: string; importComplete: boolean }[] };
     expect(status.enabled).toBe(true);
@@ -217,13 +217,13 @@ describe("GET /api/transcripts/*", () => {
     expect((await app.request("/api/transcripts/transcript?node=node-a", { headers })).status).toBe(400);
     expect((await app.request(`/api/transcripts/transcript?${q.replace(UUID_A, "nope")}`, { headers })).status).toBe(404);
     expect((await app.request(`/api/transcripts/transcript?${q}&generation=-1`, { headers })).status).toBe(400);
-    expect((await appWith({ peerAddress: "203.0.113.9", transcripts: { archive: new TranscriptArchive(read, a.store) } }).request("/api/transcripts/status", { headers })).status).toBe(401);
+    expect((await appWith({ peerAddress: "203.0.113.9", transcripts: { archive: new TranscriptArchive(read, a.store, ARCHIVE_OPTS) } }).request("/api/transcripts/status", { headers })).status).toBe(401);
   });
 
   test("an integrity failure answers 502 and never sends text", async () => {
     const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 6).join("\n") + "\n" });
     a.store.objects.set(a.index.parts.get(1)![0]!.objectKey, new Uint8Array([9]));
-    const app = appWith({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(a.index), a.store) } });
+    const app = appWith({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS) } });
     const res = await app.request(`/api/transcripts/transcript?node=node-a&tool=claude&identity=alpha&project=${encodeURIComponent("-srv-example-repo")}&id=${UUID_A}`, { headers });
     expect(res.status).toBe(502);
     expect(JSON.stringify(await res.json())).not.toContain("Prompt 0");

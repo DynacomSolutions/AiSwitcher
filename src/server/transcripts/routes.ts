@@ -26,7 +26,7 @@ function archiveFromEnv(env: Record<string, string | undefined>): TranscriptArch
   const key = `${cfg.databaseUrl}|${cfg.store.endpoint}|${cfg.store.bucket}|${cfg.store.accessKeyId}`;
   if (shared?.key === key) return shared.archive;
   const sql = new SQL(cfg.databaseUrl, { max: 2, idleTimeout: 30, connectionTimeout: 10 });
-  shared = { key, archive: new TranscriptArchive(new PgArchiveReadStore(sql), new S3ObjectStore(cfg.store), { windowBytes: cfg.windowBytes }) };
+  shared = { key, archive: new TranscriptArchive(new PgArchiveReadStore(sql), new S3ObjectStore(cfg.store), { windowBytes: cfg.windowBytes, ageIdentity: cfg.ageIdentity }) };
   return shared.archive;
 }
 

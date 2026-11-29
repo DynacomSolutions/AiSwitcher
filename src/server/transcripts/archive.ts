@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-import { gunzipSync } from "node:zlib";
 import type { SQL } from "bun";
 import { claudeTranscriptFromLines } from "../../cli/sessions/claude.ts";
 import { codexTranscriptFromLines } from "../../cli/sessions/codex.ts";
@@ -9,6 +7,7 @@ import type { SessionTool, TranscriptDto } from "../../cli/sessions/types.ts";
 import type { Identity } from "../../identities/types.ts";
 import { readNodeStates, type NodeStateRow } from "../../gateway/transcripts/index-store.ts";
 import type { ObjectStore } from "../../gateway/transcripts/object-store.ts";
+import { MAX_PART_PLAIN_BYTES, MAX_PART_STORED_BYTES, openPart, SealError } from "../../gateway/transcripts/seal.ts";
 
 /**
  * Console read side of the transcript archive (board row 23.451, release 2). It reads the Postgres index and the object
@@ -38,6 +37,11 @@ export interface ArchivePartRow {
   endOffset: number;
   plainBytes: number;
   sha256: string;
+  /** Hash of the stored (encrypted) object bytes; null for a part stored before encryption. */
+  storedSha256: string | null;
+  encrypted: boolean;
+  /** Stored object size from the index row; the reader checks it against its cap before it fetches. */
+  objectBytes: number;
   objectKey: string;
 }
 
@@ -125,8 +129,8 @@ export class PgArchiveReadStore implements ArchiveReadStore {
   }
 
   async parts(fileId: number): Promise<ArchivePartRow[]> {
-    const rows = (await this.sql.unsafe(`SELECT start_offset, end_offset, plain_bytes, sha256, object_key FROM ais_transcript_part WHERE file_id = $1 ORDER BY start_offset`, [fileId])) as Row[];
-    return rows.map((r) => ({ startOffset: num(r.start_offset), endOffset: num(r.end_offset), plainBytes: num(r.plain_bytes), sha256: String(r.sha256), objectKey: String(r.object_key) }));
+    const rows = (await this.sql.unsafe(`SELECT start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key FROM ais_transcript_part WHERE file_id = $1 ORDER BY start_offset`, [fileId])) as Row[];
+    return rows.map((r) => ({ startOffset: num(r.start_offset), endOffset: num(r.end_offset), plainBytes: num(r.plain_bytes), objectBytes: num(r.object_bytes), sha256: String(r.sha256), storedSha256: r.stored_sha256 === null || r.stored_sha256 === undefined ? null : String(r.stored_sha256), encrypted: r.encrypted === true, objectKey: String(r.object_key) }));
   }
 
   async session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }): Promise<ArchiveSessionRow | undefined> {
@@ -222,7 +226,6 @@ export interface ArchiveTranscriptDto {
 }
 
 const iso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
-const sha256 = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
 
 export function nodeProgressDto(n: NodeStateRow): NodeProgressDto {
   return {
@@ -245,7 +248,7 @@ export class TranscriptArchive {
   constructor(
     private readonly store: ArchiveReadStore,
     private readonly objects: ObjectStore,
-    private readonly opts: { windowBytes: number; now?: () => number } = { windowBytes: 4 * 1024 * 1024 },
+    private readonly opts: { windowBytes: number; ageIdentity?: string; now?: () => number } = { windowBytes: 4 * 1024 * 1024 },
   ) {}
 
   async status(): Promise<NodeProgressDto[]> {
@@ -317,6 +320,10 @@ export class TranscriptArchive {
       bytes += all[from]!.plainBytes;
     }
     const chosen = all.slice(from);
+    // Cap before any fetch: a row above the caps is refused, never downloaded or decoded (a part is at most 32 MiB plain).
+    for (const p of chosen) {
+      if (p.plainBytes > MAX_PART_PLAIN_BYTES || p.objectBytes > MAX_PART_STORED_BYTES) throw new ArchiveReadError("integrity", `a part is over the read limit (${p.startOffset}-${p.endOffset})`);
+    }
     const texts: string[] = [];
     for (const p of chosen) {
       let stored: Uint8Array | undefined;
@@ -328,11 +335,12 @@ export class TranscriptArchive {
       if (!stored) throw new ArchiveReadError("missing", `a part object is missing (${p.startOffset}-${p.endOffset})`);
       let plain: Uint8Array;
       try {
-        plain = gunzipSync(stored);
-      } catch {
-        throw new ArchiveReadError("integrity", `a part object is damaged (${p.startOffset}-${p.endOffset})`);
+        plain = await openPart(stored, p, this.opts.ageIdentity);
+      } catch (err) {
+        const kind = err instanceof SealError ? err.kind : "integrity";
+        const what = kind === "decrypt" ? "could not be decrypted" : kind === "too_large" ? "is over the read limit" : "failed its checksum";
+        throw new ArchiveReadError("integrity", `a part ${what} (${p.startOffset}-${p.endOffset})`);
       }
-      if (plain.byteLength !== p.plainBytes || sha256(plain) !== p.sha256) throw new ArchiveReadError("integrity", `a part failed its checksum (${p.startOffset}-${p.endOffset})`);
       texts.push(new TextDecoder().decode(plain));
     }
     const windowStart = chosen[0]!.startOffset;

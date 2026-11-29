@@ -1181,7 +1181,7 @@ joined with the gateway ledger. Design: `docs/agents/gateway.md`, "Transcript ar
 ```jsonc
 {
   "enabled": true,                  // false when the console has no archive settings
-  "missing": ["AIS_TRANSCRIPT_STORE_URL"],   // only when enabled is false: variable names, never values
+  "missing": ["AIS_TRANSCRIPT_READ_ACCESS_KEY_ID"],   // only when enabled is false: variable names, never values (no fallback to the shipper write key)
   "nodes": [
     {
       "node": "node-a",
@@ -1234,7 +1234,8 @@ All filters are optional. `days` 1 to 3650 (default 30) keeps the sessions whose
 is optional (default: the newest). `tail` 1 to 2000 (default 500). The answer is the same `transcript` object as `/api/sessions/transcript`
 for Claude and Codex (`session`, `turns`, `totalTurns`, `truncated`, `inProgress`). Other tools answer `transcript: { raw: [...lines], session,
 truncated }`. A session larger than the read window (4 MiB by default) returns the newest part: `archive.windowed` is `true`,
-`truncated` is `true`, and `totalTurns` counts the window only.
+`truncated` is `true`, and `totalTurns` counts the window only. Every part is age encrypted in the store: the console checks the stored hash,
+decrypts, and checks the plain length and hash before it decodes a line. A part over 32 MiB (plain) is refused with a 502, never decoded.
 
 ```jsonc
 {

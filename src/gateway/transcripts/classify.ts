@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
 
@@ -32,6 +32,9 @@ export interface TranscriptFile extends TranscriptRef {
   relPath: string;
   size: number;
   mtimeMs: number;
+  /** Device and inode at listing time. The shipper opens the file again and requires the same pair (no swap). */
+  dev: bigint;
+  ino: bigint;
 }
 
 const NO_PROJECT = "_";
@@ -102,12 +105,14 @@ export function keySegment(value: string): string {
 }
 
 /**
- * The key of one part. Generation 0 is `tool/identity/project-key/session-id/<offset>-<end>.jsonl.gz`. A later generation
- * (after a rewrite) sits under `g<n>/`, so a rewrite never meets an object of the earlier one.
+ * The key of one part. Generation 0 is `tool/identity/project-key/session-id/<offset>-<end>.<nonce>.jsonl.gz.age`. A later
+ * generation (after a rewrite) sits under `g<n>/`. The nonce is random for each write attempt: age encryption is not
+ * deterministic, and Bun's S3 client cannot send a conditional put, so a unique key is what keeps a write from ever
+ * replacing an object. A crash between the object and the index row leaves an unreferenced object, which is harmless.
  */
-export function partObjectKey(ref: TranscriptRef, generation: number, start: number, end: number): string {
+export function partObjectKey(ref: TranscriptRef, generation: number, start: number, end: number, nonce: string): string {
   const base = [ref.tool, ref.identity, ref.projectKey, ref.sessionId].map(keySegment).join("/");
-  return `${base}/${generation > 0 ? `g${generation}/` : ""}${start}-${end}.jsonl.gz`;
+  return `${base}/${generation > 0 ? `g${generation}/` : ""}${start}-${end}.${keySegment(nonce)}.jsonl.gz.age`;
 }
 
 /** Folders of an identity worth walking, by tool. Everything else (auth, caches, plugins) is skipped before any stat. */
@@ -161,12 +166,13 @@ export async function* walkTranscripts(root: string): AsyncGenerator<TranscriptF
           if (!ref) continue;
           let st;
           try {
-            st = await stat(f.path);
+            // lstat: a symlink is never a transcript, whatever it points at.
+            st = await lstat(f.path, { bigint: true });
           } catch {
             continue;
           }
           if (!st.isFile()) continue;
-          yield { ...ref, path: f.path, relPath: f.rel, size: st.size, mtimeMs: st.mtimeMs };
+          yield { ...ref, path: f.path, relPath: f.rel, size: Number(st.size), mtimeMs: Number(st.mtimeMs), dev: st.dev, ino: st.ino };
         }
       }
     }

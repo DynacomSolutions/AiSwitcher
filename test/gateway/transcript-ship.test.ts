@@ -2,12 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFile, chmod, readdir, readFile, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
 import { classifyTranscript, keySegment, partObjectKey } from "../../src/gateway/transcripts/classify.ts";
 import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
 import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
 import { TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
-import { CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, ts, writeRel } from "./transcript-kit.ts";
+import { AGE, CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, plainOfStored, ts, writeRel } from "./transcript-kit.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -46,6 +45,7 @@ function make(rootDir: string, index = new MemoryIndex(), store = new MemoryStor
     settleMs: 60_000,
     partBytes: 1024 * 1024,
     retryMs: 1000,
+    recipient: AGE.recipient,
     now: () => t,
     log: () => undefined,
     ...over,
@@ -72,7 +72,9 @@ async function snapshot(dir: string): Promise<string[]> {
   return out.sort();
 }
 
-const plainOf = (store: MemoryStore, keys: string[]): string => keys.map((k) => new TextDecoder().decode(gunzipSync(store.objects.get(k)!))).join("");
+const plainOf = async (store: MemoryStore, keys: string[]): Promise<string> => (await Promise.all(keys.map(async (k) => new TextDecoder().decode(await plainOfStored(store.objects.get(k)!))))).join("");
+/** A part key: `<prefix>/<start>-<end>.<nonce>.jsonl.gz.age`. */
+const KEY_RE = (prefix: string, start: number, end: number): RegExp => new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${start}-${end}\\.[0-9a-f]{24}\\.jsonl\\.gz\\.age$`);
 
 describe("classifyTranscript", () => {
   test("maps tool folders to tool, identity, project key and session", () => {
@@ -94,8 +96,8 @@ describe("classifyTranscript", () => {
 
   test("object keys follow tool/identity/project-key/session-id/offset-end", () => {
     const ref = { tool: "claude", identity: "alpha", projectKey: "-srv-p", sessionId: "s1" };
-    expect(partObjectKey(ref, 0, 0, 120)).toBe("claude/alpha/-srv-p/s1/0-120.jsonl.gz");
-    expect(partObjectKey(ref, 2, 120, 300)).toBe("claude/alpha/-srv-p/s1/g2/120-300.jsonl.gz");
+    expect(partObjectKey(ref, 0, 0, 120, "ab12")).toBe("claude/alpha/-srv-p/s1/0-120.ab12.jsonl.gz.age");
+    expect(partObjectKey(ref, 2, 120, 300, "ab12")).toBe("claude/alpha/-srv-p/s1/g2/120-300.ab12.jsonl.gz.age");
     expect(keySegment("a/b")).toBe("a%2Fb");
     expect(keySegment("..")).toBe("%2E%2E");
   });
@@ -106,6 +108,7 @@ describe("config", () => {
     AIS_TRANSCRIPT_ROOT: "/agent-identities",
     AIS_TRANSCRIPT_NODE: "node-a",
     AIS_TRANSCRIPT_STORE_URL: "http://store.example.com",
+    AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.recipient,
     AIS_TRANSCRIPT_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_id",
     AIS_TRANSCRIPT_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_key",
     AIS_GATEWAY_DATABASE_URL: "postgres://u:SYNTHETIC_FIXTURE@db.example.com/x",
@@ -124,14 +127,39 @@ describe("config", () => {
     expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SECRET_ACCESS_KEY: "" })).toThrow(/^AIS_TRANSCRIPT_SECRET_ACCESS_KEY is not set$/);
   });
 
-  test("the console reader prefers the read key and falls back to the shipper key", () => {
+  test("the console reader needs its own read key: there is no fallback to the shipper write key", () => {
     expect(missingReaderSettings({})).toContain("AIS_TRANSCRIPT_STORE_URL");
-    const shared = readerConfigFromEnv(env)!;
-    expect(shared.store.accessKeyId).toBe("SYNTHETIC_FIXTURE_id");
-    const ro = readerConfigFromEnv({ ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey" })!;
+    // Only the write key is set: the archive read stays off and the missing names include the read key.
+    expect(readerConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_IDENTITY: AGE.identity })).toBeUndefined();
+    expect(missingReaderSettings({ ...env, AIS_TRANSCRIPT_AGE_IDENTITY: AGE.identity })).toEqual(["AIS_TRANSCRIPT_READ_ACCESS_KEY_ID", "AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY"]);
+    const ro = readerConfigFromEnv({ ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey", AIS_TRANSCRIPT_AGE_IDENTITY: AGE.identity })!;
     expect(ro.store.accessKeyId).toBe("SYNTHETIC_FIXTURE_ro");
+    expect(ro.ageIdentity).toBe(AGE.identity);
     expect(readerConfigFromEnv({ AIS_TRANSCRIPT_STORE_URL: "x" })).toBeUndefined();
   });
+
+  test("the console decrypts with the session store identity when the archive has none of its own", () => {
+    const read = { ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey" };
+    expect(missingReaderSettings(read)).toEqual(["AIS_TRANSCRIPT_AGE_IDENTITY"]);
+    expect(readerConfigFromEnv({ ...read, AIS_SESSIONS_AGE_IDENTITY: AGE.identity })!.ageIdentity).toBe(AGE.identity);
+  });
+
+  test("the shipper needs a public age recipient and refuses a private key", () => {
+    const { AIS_TRANSCRIPT_AGE_RECIPIENT: _omit, ...rest } = env;
+    expect(() => shipperConfigFromEnv(rest)).toThrow("AIS_TRANSCRIPT_AGE_RECIPIENT is not set");
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity })).toThrow(/is not an age recipient/);
+    try {
+      shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity });
+    } catch (err) {
+      expect((err as Error).message).not.toContain(AGE.identity);
+    }
+  });
+
+  test("a scan pause that reaches the stuck limit is refused at start", () => {
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "600", AIS_TRANSCRIPT_STUCK_MINUTES: "10" })).toThrow(/AIS_TRANSCRIPT_SCAN_SECONDS must be less than/);
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "599", AIS_TRANSCRIPT_STUCK_MINUTES: "10" }).scanSeconds).toBe(599);
+  });
+
 });
 
 describe("transcript shipper", () => {
@@ -141,13 +169,18 @@ describe("transcript shipper", () => {
     await writeRel(r, CLAUDE_A, text);
     const { shipper, index, store } = make(r);
     const res = await shipper.scanOnce();
-    const key = `claude/alpha/-srv-example-repo/${UUID_A}/0-${Buffer.byteLength(text)}.jsonl.gz`;
-    expect([...store.objects.keys()]).toEqual([key]);
-    expect(plainOf(store, [key])).toBe(text);
+    const prefix = `claude/alpha/-srv-example-repo/${UUID_A}`;
+    const key = [...store.objects.keys()][0]!;
+    expect([...store.objects.keys()]).toHaveLength(1);
+    expect(key).toMatch(KEY_RE(prefix, 0, Buffer.byteLength(text)));
+    expect(await plainOf(store, [key])).toBe(text);
+    // The stored bytes are age encrypted (not gzip, not plain text), and the row holds both hashes.
+    expect(Buffer.from(store.objects.get(key)!.subarray(0, 7)).toString()).toBe("age-enc");
+    expect(Buffer.from(store.objects.get(key)!).includes(Buffer.from("Prompt 0"))).toBe(false);
     const f = index.files[0]!;
     expect(f).toMatchObject({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A, generation: 0, shippedBytes: Buffer.byteLength(text), relPath: CLAUDE_A });
     const part = index.parts.get(f.id)![0]!;
-    expect(part).toMatchObject({ startOffset: 0, endOffset: Buffer.byteLength(text), sha256: sha(text), lines: 6, objectKey: key });
+    expect(part).toMatchObject({ startOffset: 0, endOffset: Buffer.byteLength(text), sha256: sha(text), storedSha256: sha(store.objects.get(key)!), encrypted: true, lines: 6, objectKey: key, objectBytes: store.objects.get(key)!.byteLength });
     expect(part.firstEventAtMs).toBe(Date.parse(ts(0)));
     expect(part.lastEventAtMs).toBe(Date.parse(ts(5)));
     expect(res).toMatchObject({ shippedParts: 1, failures: 0, filesTotal: 1, filesShipped: 1, complete: true });
@@ -170,10 +203,12 @@ describe("transcript shipper", () => {
     await appendFile(path, more);
     const c = make(r, a.index, a.store);
     expect((await c.shipper.scanOnce()).shippedParts).toBe(1);
-    const k1 = `claude/alpha/-srv-example-repo/${UUID_A}/0-${Buffer.byteLength(first)}.jsonl.gz`;
-    const k2 = `claude/alpha/-srv-example-repo/${UUID_A}/${Buffer.byteLength(first)}-${Buffer.byteLength(first) + Buffer.byteLength(more)}.jsonl.gz`;
-    expect(a.store.puts).toEqual([k1, k2]);
-    expect(plainOf(a.store, [k1, k2])).toBe(first + more);
+    const prefix = `claude/alpha/-srv-example-repo/${UUID_A}`;
+    const [k1, k2] = a.store.puts as [string, string];
+    expect(a.store.puts).toHaveLength(2);
+    expect(k1).toMatch(KEY_RE(prefix, 0, Buffer.byteLength(first)));
+    expect(k2).toMatch(KEY_RE(prefix, Buffer.byteLength(first), Buffer.byteLength(first) + Buffer.byteLength(more)));
+    expect(await plainOf(a.store, [k1, k2])).toBe(first + more);
     expect(a.index.files[0]!.shippedBytes).toBe(Buffer.byteLength(first + more));
   });
 
@@ -189,10 +224,10 @@ describe("transcript shipper", () => {
     for (const p of parts) {
       expect(p.startOffset).toBe(at);
       at = p.endOffset;
-      expect(new TextDecoder().decode(gunzipSync(store.objects.get(p.objectKey)!)).endsWith("\n")).toBe(true);
+      expect(new TextDecoder().decode(await plainOfStored(store.objects.get(p.objectKey)!)).endsWith("\n")).toBe(true);
     }
     expect(at).toBe(Buffer.byteLength(text));
-    expect(plainOf(store, parts.map((p) => p.objectKey))).toBe(text);
+    expect(await plainOf(store, parts.map((p) => p.objectKey))).toBe(text);
   });
 
   test("holds an unfinished last line of a live file until it ends or the file settles", async () => {
@@ -250,7 +285,7 @@ describe("transcript shipper", () => {
     expect(g0!.diverged).toContain("shrank");
     expect(g0!.generation).toBe(0);
     expect(g1).toMatchObject({ generation: 1, shippedBytes: Buffer.byteLength(fresh) });
-    expect(a.store.objects.has(`claude/alpha/-srv-example-repo/${UUID_A}/g1/0-${Buffer.byteLength(fresh)}.jsonl.gz`)).toBe(true);
+    expect([...a.store.objects.keys()].some((k) => KEY_RE(`claude/alpha/-srv-example-repo/${UUID_A}/g1`, 0, Buffer.byteLength(fresh)).test(k))).toBe(true);
     for (const k of oldKeys) expect(sha(a.store.objects.get(k)!)).toBe(oldHash.get(k)!);
     expect(res.filesDiverged).toBe(1);
   });
@@ -281,22 +316,23 @@ describe("transcript shipper", () => {
     expect(a.index.files[0]!.diverged).toContain("shrank");
   });
 
-  test("an object that holds other bytes is never overwritten: the part moves to a new generation", async () => {
+  test("every write has a fresh key, so an existing object is never overwritten", async () => {
     const r = await root();
     const text = claudeLines("a", 0, 3).join("\n") + "\n";
     await writeRel(r, CLAUDE_A, text);
     const store = new MemoryStore();
-    const key = `claude/alpha/-srv-example-repo/${UUID_A}/0-${Buffer.byteLength(text)}.jsonl.gz`;
-    store.objects.set(key, new Uint8Array([1, 2, 3]));
+    // An object that sits where a key without a nonce would be: it stays as it is, and the part ships under its own key.
+    const old = `claude/alpha/-srv-example-repo/${UUID_A}/0-${Buffer.byteLength(text)}.jsonl.gz.age`;
+    store.objects.set(old, new Uint8Array([1, 2, 3]));
     const { shipper, index } = make(r, undefined, store);
     const res = await shipper.scanOnce();
     expect(res.failures).toBe(0);
-    expect([...store.objects.get(key)!]).toEqual([1, 2, 3]);
-    expect(index.files.map((f) => f.generation)).toEqual([0, 1]);
-    expect(store.puts).toEqual([`claude/alpha/-srv-example-repo/${UUID_A}/g1/0-${Buffer.byteLength(text)}.jsonl.gz`]);
+    expect([...store.objects.get(old)!]).toEqual([1, 2, 3]);
+    expect(index.files.map((f) => f.generation)).toEqual([0]);
+    expect(store.puts).toHaveLength(1);
   });
 
-  test("after a crash between the object and the index row, the next pass adopts the object", async () => {
+  test("after a crash between the object and the index row, the next pass ships the range again under a new key", async () => {
     const r = await root();
     const text = claudeLines("a", 0, 3).join("\n") + "\n";
     await writeRel(r, CLAUDE_A, text);
@@ -311,8 +347,11 @@ describe("transcript shipper", () => {
     b.clock.advance(60_000);
     const second = await b.shipper.scanOnce();
     expect(second.failures).toBe(0);
-    expect(store.puts).toHaveLength(1); // adopted, not written twice
+    // The first object is unreferenced and stays (nothing deletes); the second is the one the row names.
+    expect(store.puts).toHaveLength(2);
+    expect(store.puts[0]).not.toBe(store.puts[1]);
     expect(index.files[0]!.shippedBytes).toBe(Buffer.byteLength(text));
+    expect(index.parts.get(index.files[0]!.id)![0]!.objectKey).toBe(store.puts[1]!);
   });
 
   test("import progress counts files and bytes, keeps a failing file pending and retries it later", async () => {
@@ -358,43 +397,38 @@ describe("transcript shipper", () => {
     expect(store.puts).toHaveLength(2);
   });
 
-  test("health fails when the loop is stuck or the store or index stay unreachable", async () => {
+  test("health fails only when the loop is stuck; a store or index outage shows as up metrics and keeps liveness green", async () => {
     const r = await root();
     await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
     const { shipper, index, store, clock } = make(r);
     const min = 60_000;
     await shipper.scanOnce();
-    expect(shipper.health(10 * min, 10 * min).ok).toBe(true);
+    expect(shipper.health(10 * min).ok).toBe(true);
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_store_up{node="node-a"} 1');
 
     clock.advance(11 * min);
-    expect(shipper.health(10 * min, 10 * min).reasons.join()).toContain("no ship loop progress");
+    expect(shipper.health(10 * min).reasons.join()).toContain("no ship loop progress");
     shipper.beat();
-    expect(shipper.health(10 * min, 10 * min).ok).toBe(true);
+    expect(shipper.health(10 * min).ok).toBe(true);
 
+    // A long store outage: the loop still beats at every pass, liveness stays green, the metric says down.
     store.down = true;
-    await expect(shipper.scanOnce()).rejects.toThrow();
-    clock.advance(11 * min);
-    shipper.beat();
-    expect(shipper.health(10 * min, 10 * min).reasons.join()).toContain("object store unreachable");
+    for (let i = 0; i < 3; i += 1) {
+      clock.advance(11 * min);
+      await expect(shipper.scanOnce()).rejects.toThrow();
+      expect(shipper.health(10 * min).ok).toBe(true);
+    }
+    expect(shipper.storeUp).toBe(false);
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_store_up{node="node-a"} 0');
     store.down = false;
     await shipper.scanOnce();
-    expect(shipper.health(10 * min, 10 * min).ok).toBe(true);
+    expect(shipper.storeUp).toBe(true);
 
     index.down = true;
-    await expect(shipper.scanOnce()).rejects.toThrow();
     clock.advance(11 * min);
-    shipper.beat();
-    expect(shipper.health(10 * min, 10 * min).reasons.join()).toContain("index database unreachable");
-  });
-
-  test("a short outage does not fail the health check", async () => {
-    const r = await root();
-    const { shipper, store, clock } = make(r);
-    await shipper.scanOnce();
-    store.down = true;
     await expect(shipper.scanOnce()).rejects.toThrow();
-    clock.advance(2 * 60_000);
-    shipper.beat();
-    expect(shipper.health(10 * 60_000, 10 * 60_000).ok).toBe(true);
+    expect(shipper.health(10 * min).ok).toBe(true);
+    expect(shipper.indexUp).toBe(false);
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_index_up{node="node-a"} 0');
   });
 });

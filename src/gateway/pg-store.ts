@@ -31,6 +31,7 @@ import autoResetEveryPool0022 from "./migrations/0022_auto_reset_every_pool.sql"
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
+import transcriptEncryption0026 from "./migrations/0026_transcript_encryption.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -62,6 +63,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0023_usage_tool_metadata", sql: usageToolMetadata0023 },
   { version: "0024_reset_log", sql: resetLog0024 },
   { version: "0025_transcripts", sql: transcripts0025 },
+  { version: "0026_transcript_encryption", sql: transcriptEncryption0026 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

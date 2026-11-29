@@ -21,6 +21,8 @@ export interface ShipperConfig {
   node: string;
   store: ObjectStoreConfig;
   databaseUrl: string;
+  /** Public age recipient (`age1...`) that every part is encrypted for. The shipper never holds the private key. */
+  recipient: string;
   /** Seconds between two scans of the root. */
   scanSeconds: number;
   /** Files shipped at once. */
@@ -34,8 +36,6 @@ export interface ShipperConfig {
   healthPort: number;
   /** The health check fails when the ship loop made no progress for this many minutes. */
   stuckMinutes: number;
-  /** The health check fails when the store or Postgres failed for this many minutes with no success between. */
-  unreachableMinutes: number;
   /** Seconds to wait between two attempts on a file that failed (doubles up to 15 minutes). */
   retrySeconds: number;
 }
@@ -62,54 +62,68 @@ function storeConfig(env: Record<string, string | undefined>, key: { id: string;
   };
 }
 
-/** Throws, naming the variable, when a required setting is missing. */
+/** Throws, naming the variable, when a required setting is missing or invalid. */
 export function shipperConfigFromEnv(env: Record<string, string | undefined>): ShipperConfig {
   const key = { id: need(env, "AIS_TRANSCRIPT_ACCESS_KEY_ID"), secret: need(env, "AIS_TRANSCRIPT_SECRET_ACCESS_KEY") };
-  return {
+  const recipient = need(env, "AIS_TRANSCRIPT_AGE_RECIPIENT");
+  // Never accept a private key here: the shipper holds the public recipient only.
+  if (!/^age1[0-9a-z]{20,}$/.test(recipient)) throw new Error("AIS_TRANSCRIPT_AGE_RECIPIENT is not an age recipient (age1...)");
+  const cfg = {
     root: need(env, "AIS_TRANSCRIPT_ROOT"),
     node: need(env, "AIS_TRANSCRIPT_NODE"),
     store: storeConfig(env, key),
     databaseUrl: need(env, "AIS_GATEWAY_DATABASE_URL"),
+    recipient,
     scanSeconds: posInt(env.AIS_TRANSCRIPT_SCAN_SECONDS, 20, 1, 3600),
     concurrency: posInt(env.AIS_TRANSCRIPT_CONCURRENCY, 3, 1, 16),
     flushGapSeconds: posInt(env.AIS_TRANSCRIPT_FLUSH_GAP_SECONDS, 30, 0, 3600),
     settleSeconds: posInt(env.AIS_TRANSCRIPT_SETTLE_SECONDS, 300, 1, 86_400),
-    partBytes: posInt(env.AIS_TRANSCRIPT_PART_BYTES, 4 * 1024 * 1024, 4096, 64 * 1024 * 1024),
+    partBytes: posInt(env.AIS_TRANSCRIPT_PART_BYTES, 4 * 1024 * 1024, 4096, 16 * 1024 * 1024),
     healthPort: posInt(env.AIS_TRANSCRIPT_HEALTH_PORT, 9464, 0, 65535),
     stuckMinutes: posInt(env.AIS_TRANSCRIPT_STUCK_MINUTES, 10, 1, 1440),
-    unreachableMinutes: posInt(env.AIS_TRANSCRIPT_UNREACHABLE_MINUTES, 10, 1, 1440),
     retrySeconds: posInt(env.AIS_TRANSCRIPT_RETRY_SECONDS, 30, 1, 3600),
   };
+  // A scan pause as long as the stuck limit would make a healthy idle loop look stuck.
+  if (cfg.scanSeconds >= cfg.stuckMinutes * 60) throw new Error("AIS_TRANSCRIPT_SCAN_SECONDS must be less than AIS_TRANSCRIPT_STUCK_MINUTES times 60");
+  return cfg;
 }
 
 export interface ReaderConfig {
   store: ObjectStoreConfig;
   databaseUrl: string;
+  /** The private age identity (`AGE-SECRET-KEY-1...`) that decrypts parts. Never logged. */
+  ageIdentity: string;
   /** Plain bytes of the transcript tail that one read decodes (default 4 MiB, at most 16 MiB). */
   windowBytes: number;
 }
 
-/** Names (never values) of the console reader settings that are missing. */
+/** The age identity of the console: the archive's own variable, or the session store identity the console already holds. */
+const readerAgeIdentity = (env: Record<string, string | undefined>): string | undefined => env.AIS_TRANSCRIPT_AGE_IDENTITY?.trim() || env.AIS_SESSIONS_AGE_IDENTITY?.trim() || undefined;
+
+/**
+ * Names (never values) of the console reader settings that are missing. There is no fallback from the read key to the
+ * shipper write key: the console must hold its own read-only key, so a leaked console cannot write the archive.
+ */
 export function missingReaderSettings(env: Record<string, string | undefined>): string[] {
   const missing: string[] = [];
   if (!(env.AIS_TRANSCRIPT_DATABASE_URL?.trim() || env.AIS_GATEWAY_DATABASE_URL?.trim())) missing.push("AIS_TRANSCRIPT_DATABASE_URL");
   if (!env.AIS_TRANSCRIPT_STORE_URL?.trim()) missing.push("AIS_TRANSCRIPT_STORE_URL");
-  if (!(env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID?.trim() || env.AIS_TRANSCRIPT_ACCESS_KEY_ID?.trim())) missing.push("AIS_TRANSCRIPT_READ_ACCESS_KEY_ID");
-  if (!(env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY?.trim() || env.AIS_TRANSCRIPT_SECRET_ACCESS_KEY?.trim())) missing.push("AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY");
+  if (!env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID?.trim()) missing.push("AIS_TRANSCRIPT_READ_ACCESS_KEY_ID");
+  if (!env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY?.trim()) missing.push("AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY");
+  if (!readerAgeIdentity(env)) missing.push("AIS_TRANSCRIPT_AGE_IDENTITY");
   return missing;
 }
 
 /**
- * The console reader settings, or undefined when any is missing (`missingReaderSettings` names them). The read key is
- * `AIS_TRANSCRIPT_READ_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY`; the shipper key is the fallback.
+ * The console reader settings, or undefined when any is missing (`missingReaderSettings` names them). The key is
+ * `AIS_TRANSCRIPT_READ_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY` only.
  */
 export function readerConfigFromEnv(env: Record<string, string | undefined>): ReaderConfig | undefined {
   if (missingReaderSettings(env).length > 0) return undefined;
-  const id = (env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID?.trim() || env.AIS_TRANSCRIPT_ACCESS_KEY_ID!.trim());
-  const secret = (env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY?.trim() || env.AIS_TRANSCRIPT_SECRET_ACCESS_KEY!.trim());
   return {
-    store: storeConfig(env, { id, secret }),
+    store: storeConfig(env, { id: env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID!.trim(), secret: env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY!.trim() }),
     databaseUrl: (env.AIS_TRANSCRIPT_DATABASE_URL?.trim() || env.AIS_GATEWAY_DATABASE_URL!.trim()),
+    ageIdentity: readerAgeIdentity(env)!,
     windowBytes: posInt(env.AIS_TRANSCRIPT_READ_WINDOW_BYTES, 4 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
   };
 }

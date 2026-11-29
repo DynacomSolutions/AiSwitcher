@@ -5,7 +5,7 @@ import { migrate } from "../../src/gateway/pg-store.ts";
 import { PgTranscriptIndex, readNodeStates, type PartRecord } from "../../src/gateway/transcripts/index-store.ts";
 import { TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
 import { PgArchiveReadStore, TranscriptArchive } from "../../src/server/transcripts/archive.ts";
-import { CLAUDE_A, MemoryStore, UUID_A, claudeLines, makeRoot, writeRel } from "./transcript-kit.ts";
+import { AGE, CLAUDE_A, MemoryStore, UUID_A, claudeLines, makeRoot, writeRel } from "./transcript-kit.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
 const optOut = process.env.AIS_GATEWAY_TEST_NO_DATABASE === "1";
@@ -34,6 +34,8 @@ if (!url && process.env.CI && !optOut) {
     objectBytes: 10,
     lines: 2,
     sha256: sha("a"),
+    storedSha256: sha("d"),
+    encrypted: true,
     tailSha256: sha("b"),
     tailLen: Math.min(4096, end - start),
     objectKey: `claude/alpha/-srv-example-repo/${UUID_A}/${start}-${end}.jsonl.gz`,
@@ -121,7 +123,7 @@ if (!url && process.env.CI && !optOut) {
       const first = claudeLines("a", 0, 6).join("\n") + "\n";
       await writeRel(dir, CLAUDE_A, first);
       const store = new MemoryStore();
-      const make = () => new TranscriptShipper({ root: dir, node: "node-a", index: new PgTranscriptIndex(sql), store, concurrency: 2, flushGapMs: 0, settleMs: 60_000, partBytes: 2048, retryMs: 1000, log: () => undefined });
+      const make = () => new TranscriptShipper({ root: dir, node: "node-a", index: new PgTranscriptIndex(sql), store, concurrency: 2, flushGapMs: 0, settleMs: 60_000, partBytes: 2048, retryMs: 1000, recipient: AGE.recipient, log: () => undefined });
       const res = await make().scanOnce();
       expect(res).toMatchObject({ shippedParts: 1, filesTotal: 1, filesShipped: 1, complete: true });
       // A new shipper process: loads the cursor from Postgres and ships nothing again.
@@ -130,7 +132,7 @@ if (!url && process.env.CI && !optOut) {
 
       await admin`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, session_key)
                   VALUES (now(), 'pool-a', 'claude', 'alpha', 'model-a-1', 10, 20, 0, 0, 0.5, 'ok', 200, 100, true, ${UUID_A})`;
-      const archive = new TranscriptArchive(new PgArchiveReadStore(sql), store);
+      const archive = new TranscriptArchive(new PgArchiveReadStore(sql), store, { windowBytes: 4 * 1024 * 1024, ageIdentity: AGE.identity });
       const out = await archive.sessions({ limit: 10, sinceMs: Date.now() - 86_400_000 * 3650 });
       expect(out.sessions).toHaveLength(1);
       expect(out.sessions[0]).toMatchObject({ node: "node-a", tool: "claude", sessionId: UUID_A, generation: 0, parts: 1, divergedGenerations: 0 });

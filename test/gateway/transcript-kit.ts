@@ -4,6 +4,18 @@ import { dirname, join } from "node:path";
 import type { NodeProgress, NodeStateRow, PartRecord, TranscriptFileRow, TranscriptIndex } from "../../src/gateway/transcripts/index-store.ts";
 import type { TranscriptRef } from "../../src/gateway/transcripts/classify.ts";
 import { ObjectStoreError, type ObjectStore } from "../../src/gateway/transcripts/object-store.ts";
+import { Decrypter, generateIdentity, identityToRecipient } from "age-encryption";
+
+/** One synthetic age key pair for the whole test run. The private key exists in memory only. */
+const generated = await generateIdentity();
+export const AGE = { identity: generated, recipient: await identityToRecipient(generated) };
+
+/** The plain bytes of a stored part: age decrypt, then gunzip. */
+export async function plainOfStored(stored: Uint8Array): Promise<Uint8Array> {
+  const d = new Decrypter();
+  d.addIdentity(AGE.identity);
+  return Bun.gunzipSync(new Uint8Array(await d.decrypt(stored)));
+}
 
 /** Helpers for the transcript shipper and reader tests. All data is synthetic. */
 
