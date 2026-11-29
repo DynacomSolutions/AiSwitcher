@@ -136,6 +136,8 @@ export interface GatewayAgents {
   /** How many of `total` are agents with no session id (one per app, provider and account). */
   noSessionId: number;
   groups: GatewayAgentGroup[];
+  /** Only when `truncated`: request groups that no listed session names. They are not in `total`. */
+  unlisted?: Array<{ app: string; provider: string; identity: string; requests: number; lastRequestAt: string }>;
   /** True when the gateway cut its session list: `total` is complete, `groups` cover the newest sessions. */
   truncated: boolean;
   error: string | null;

@@ -255,6 +255,31 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(await s.usageBySession(new Date("2026-11-02T00:00:00.000Z"), undefined, { app: "a", sessionKeys: [sid] })).toHaveLength(3);
   });
 
+  test("usageBySession leaves out a group with failed requests only, and returns it with turns 0 and the failed times when asked", async () => {
+    const s = await makeStore();
+    const served = "6cc07c23-4501-42cb-ba6e-3c14d864219e";
+    const failedOnly = "7dd18d34-5612-43dc-8b7f-4d25e975320f";
+    await s.appendUsage([
+      { ...row("a", "2026-11-02T01:00:00.000Z", 3, 4), identity: "m1", sessionKey: served },
+      // The same session fails on a second account only.
+      { ...row("a", "2026-11-02T02:00:00.000Z", 0, 0), identity: "m2", sessionKey: served, status: "upstream_error", httpStatus: 502 },
+      // A session whose requests all failed, on one account, at two times.
+      { ...row("a", "2026-11-02T03:00:00.000Z", 0, 0), identity: "m1", sessionKey: failedOnly, status: "rejected" },
+      { ...row("a", "2026-11-02T05:00:00.000Z", 0, 0), identity: "m1", sessionKey: failedOnly, status: "upstream_error", httpStatus: 502 },
+    ]);
+    const since = new Date("2026-11-02T00:00:00.000Z");
+    const plain = await s.usageBySession(since);
+    expect(plain.map((r) => [r.sessionKey, r.identity, r.turns, r.failedRequests])).toEqual([[served, "m1", 1, 0]]);
+    const all = await s.usageBySession(since, undefined, { includeFailedOnly: true });
+    expect(all.map((r) => [r.sessionKey, r.identity, r.turns, r.failedRequests, r.firstTs, r.lastTs])).toEqual([
+      [served, "m1", 1, 0, "2026-11-02T01:00:00.000Z", "2026-11-02T01:00:00.000Z"],
+      [served, "m2", 0, 1, "2026-11-02T02:00:00.000Z", "2026-11-02T02:00:00.000Z"],
+      [failedOnly, "m1", 0, 2, "2026-11-02T03:00:00.000Z", "2026-11-02T05:00:00.000Z"],
+    ]);
+    // The upper bound applies to the failed-only groups too.
+    expect((await s.usageBySession(since, new Date("2026-11-02T04:00:00.000Z"), { includeFailedOnly: true })).map((r) => [r.identity, r.failedRequests, r.lastTs])).toEqual([["m1", 0, "2026-11-02T01:00:00.000Z"], ["m2", 1, "2026-11-02T02:00:00.000Z"], ["m1", 1, "2026-11-02T03:00:00.000Z"]]);
+  });
+
   test("usageByModelDaily buckets per day in the zone, sums apps, prices null costs and bounds the window", async () => {
     const s = await makeStore();
     await s.appendUsage([

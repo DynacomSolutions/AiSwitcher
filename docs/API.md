@@ -121,7 +121,12 @@ that carry a session id. The gateway reads an id from Claude Code, Codex and Ope
 has requests in the request ledger only. Its requests in the window that no listed session explains count as
 one agent for each app, provider and account. This is a floor: the gateway cannot tell several agents of one
 app and account apart without an id. Such an entry has `sessionId: null` and `noSessionId: true`. A read
-of either ledger that fails gives an error, never a smaller count.
+of either ledger that fails gives an error, never a smaller count. Both reads cover the same instants: one `since`
+and one `until`, 5 seconds before now, because the gateway writes finished requests to the ledger in batches (every 2
+seconds), and a batch between the two reads would otherwise show a false agent. A session whose requests in the window
+all failed is not in the session list; the admin lists it as `failedOnly`, and the console counts it as a session. A
+`prompt_cache_key` is chosen by the client. It may be one value per user, so several conversations can show as one
+session, and it can hold a user name or id, which the console shows as it is.
 
 - `gateway.total`: the number of running agents, or `null` when the ledger cannot be
   read. `null` always comes with `gateway.error`; a failed read is never `0`.
@@ -139,6 +144,9 @@ of either ledger that fails gives an error, never a smaller count.
   and `requests` (for an agent with no session id: the requests no session explains). It is the list behind `total` and `groups`.
 - `gateway.truncated`: true when the admin cut its session list (at 1000 sessions).
   `total` stays complete; `groups` then cover the newest sessions only.
+- `gateway.unlisted`: only when `truncated` is true. Groups (`app`, `provider`, `identity`, `requests`, `lastRequestAt`) of
+  the request ledger that no listed session names. They may be agents with no session id or sessions that the cut removed,
+  so they are NOT in `total` or `noSessionId`. Empty when the list is not cut.
 - `gateway.asOf`: when the count was read. One read serves every caller for 10 seconds.
 
 **`processes` and `scannedAt` stay as before** and describe the console node only. The

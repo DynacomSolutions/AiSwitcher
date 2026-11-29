@@ -341,7 +341,7 @@ back; meeting it is the app's job.
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
   `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
-  `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`).
+  `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
   `console-web.md`, Running agents).
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
@@ -1755,7 +1755,9 @@ The same route also answers the cost view. No new route, table or query path exi
   a provider bill, and it never joins a real-spend column.
 - `failedRequests` counts rows with a real identity and a session key whose status is not `ok` (rejected, upstream
   error, client abort), in the same account group. They add no tokens and no cost and are not in `turns`. A group with
-  no served request is not listed, because it has nothing to cost. `tool_calls` and `tool_errors` (migration 0023) are
+  no served request is not listed in `sessions` and not in `totals`, because it has nothing to cost. The answer lists it apart in
+  `failedOnly` (`sessionKey`, `provider`, `app`, `identity`, `failedRequests`, `firstTs`, `lastTs` of its failed requests), so the
+  console can tell that those failed requests belong to a client session and not to a client with no id. `tool_calls` and `tool_errors` (migration 0023) are
   summed. Older rows hold null and add 0. Tool names are never returned.
 - Optional filter `prefix=<text>` (at most 128 characters, no control character) keeps the sessions whose key starts
   with the text. It is a plain prefix test (`starts_with`), never a pattern, so `%` and `_` match only themselves.

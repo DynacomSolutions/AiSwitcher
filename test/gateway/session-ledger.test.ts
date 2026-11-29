@@ -49,6 +49,22 @@ describe("session key", () => {
     expect(sessionKeyFromBodyTail(enc.encode(JSON.stringify({ prompt_cache_key: "short" })))).toBeUndefined();
   });
 
+  test("the prompt cache key is the last plain top-level field of the tail, never text inside a message", () => {
+    const enc = new TextEncoder();
+    const REAL = "top-level-key-0001";
+    const INNER = "inside-message-0002";
+    // An escaped copy inside a message (a quoted request) comes before the real top-level field.
+    const quoted = JSON.stringify({ input: [{ role: "user", content: JSON.stringify({ prompt_cache_key: INNER }) }], prompt_cache_key: REAL, stream: true });
+    expect(quoted).toContain(`\\"prompt_cache_key\\":\\"${INNER}\\"`);
+    expect(sessionKeyFromBodyTail(enc.encode(quoted))).toBe(REAL);
+    // Only the escaped copy: it is not the field of the request, so there is no id.
+    const onlyInner = JSON.stringify({ input: [{ role: "user", content: JSON.stringify({ prompt_cache_key: INNER }) }], stream: true });
+    expect(sessionKeyFromBodyTail(enc.encode(onlyInner))).toBeUndefined();
+    // Two plain fields in the tail: the later one wins.
+    const twice = `{"a":{"prompt_cache_key":"${INNER}"},"prompt_cache_key":"${REAL}","stream":true}`;
+    expect(sessionKeyFromBodyTail(enc.encode(twice))).toBe(REAL);
+  });
+
   test("client family from the user agent", () => {
     expect(clientFamily("claude-cli/2.1.321 (external, sdk-cli)")).toBe("claude-cli");
     expect(clientFamily("codex_exec/0.167.0 (Linux)")).toBe("codex_exec");
@@ -172,6 +188,20 @@ describe("admin GET /usage/sessions", () => {
     const bob = s.identities.find((i: any) => i.identity === "bob");
     expect(bob).toMatchObject({ turns: 2, estCostUsd: 0.75, failedRequests: 1, toolCalls: 4, toolErrors: 1, models: ["ma", "mb"] });
     expect(JSON.stringify(body)).not.toContain("Bash");
+  });
+
+  test("a session with failed requests only is no session, and comes apart as failedOnly with the times of its failures", async () => {
+    await inner.appendUsage([
+      { ...base, ts: at(5), identity: "bob", sessionKey: TASK_A, status: "rejected", httpStatus: 429, inputTokens: 0, outputTokens: 0 },
+      { ...base, ts: at(6), identity: "bob", sessionKey: TASK_A, status: "upstream_error", httpStatus: 502, inputTokens: 0, outputTokens: 0 },
+    ]);
+    const body = (await (await call("/usage/sessions?days=1")).json()) as { sessions: Array<Record<string, any>>; totals: { all: { sessions: number } }; failedOnly: Array<Record<string, any>> };
+    expect(body.sessions.map((s) => s.sessionKey)).toEqual([CODEX_SID, SID]);
+    expect(body.totals.all.sessions).toBe(2);
+    expect(body.failedOnly).toEqual([{ sessionKey: TASK_A, provider: "claude", app: "pool-app", identity: "bob", failedRequests: 2, firstTs: at(5), lastTs: at(6) }]);
+    // The window bound applies to it, and it never leaks a prompt or a token count.
+    const before = (await (await call(`/usage/sessions?since=${encodeURIComponent(at(0))}&until=${encodeURIComponent(at(5))}`)).json()) as { failedOnly: unknown[] };
+    expect(before.failedOnly).toEqual([]);
   });
 
   test("a key prefix keeps only the sessions that start with it, as plain text", async () => {

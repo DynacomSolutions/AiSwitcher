@@ -38,6 +38,7 @@ const GATEWAY_AGENTS: GatewayAgentsDto = {
     { app: "agents-codex", provider: "codex", sessions: 2, noSessionId: 0, identities: [{ identity: "carol", sessions: 2 }], lastSeen: "2026-11-20T09:50:00.000Z" },
   ],
   sessions: [],
+  unlisted: [],
   truncated: false,
   error: null,
   asOf: "2026-11-20T10:00:00.000Z",

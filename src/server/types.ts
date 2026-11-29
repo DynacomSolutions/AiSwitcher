@@ -121,6 +121,16 @@ export interface GatewayAgentSessionDto {
   requests: number;
 }
 
+/** A group of requests (app, provider, account) in the request ledger that no listed session explains, when the admin cut its session list. It is not counted. */
+export interface GatewayAgentUnlistedDto {
+  app: string;
+  provider: string;
+  identity: string;
+  /** The requests of the group in the window. */
+  requests: number;
+  lastRequestAt: string;
+}
+
 /**
  * The count of running agents (see `server/gateway-agents.ts` for the rule). `total` is null exactly when `error` is set:
  * a gateway that cannot be read gives an error, never 0.
@@ -136,7 +146,12 @@ export interface GatewayAgentsDto {
   groups: GatewayAgentGroupDto[];
   /** Every running agent session, newest request first. The same sessions as the groups. */
   sessions: GatewayAgentSessionDto[];
-  /** True when the admin cut its session list: `total` is still complete, `groups` cover the newest sessions only. */
+  /**
+   * Only when the admin cut its session list: groups of requests that no listed session names. They may be agents with no session id
+   * or sessions that the cut removed, so they are NOT in `total` or `noSessionId`. Empty otherwise.
+   */
+  unlisted: GatewayAgentUnlistedDto[];
+  /** True when the admin cut its session list: `total` comes from the admin totals, `groups` cover the newest sessions only. */
   truncated: boolean;
   error: string | null;
   asOf: string;
