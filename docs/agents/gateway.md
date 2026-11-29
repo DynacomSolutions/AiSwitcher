@@ -380,15 +380,23 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
   (pin app `t3-gemini-<identity>`), made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
   The Gemini CLI is deprecated (Google stopped serving consumer requests on 18 June 2026), so the instance runs the Antigravity
-  CLI as an ACP server in its own Google sign-in mode: `agy` (version 1.5.20, closed source Go binary). It is a local command, not
-  a registry agent (`config: {source: "local", commandPath, commandArgs}`, as for ZCode), so the relay never wraps it. On a host
-  the command path is `~/.ais/npm/bin/agy`; in a pod it is the binary `agy` of the toolset. Both flavours write the same argument
-  list, in this order: `["acp", "--disable-telemetry", "--cloud_code_endpoint=<proxy>/<app>", "--gemini-dir=<instance folder>"]`
-  (`agyCommandArgs` in `src/t3/instances/agy.ts`). `--cloud_code_endpoint` points the Code Assist calls of agy (`POST
-  /v1internal:<method>`) at the gateway app, which forwards them (see "Request"). `--gemini-dir` moves the login file and the
-  settings of agy to `<instance folder>/antigravity-cli/`. agy ignores `GEMINI_HOME` for them. Without the flag it reads
-  `<HOME>/.gemini/antigravity-cli/`, where a personal Google login can be. The sync never writes there.
-  The environment is `GEMINI_HOME=<instance folder>` (the cluster adapter names the folder with it),
+  CLI as an ACP server: `agy` (version 1.5.20, closed source Go binary). It is a local command, not a registry agent
+  (`config: {source: "local", commandPath, commandArgs}`, as for ZCode), so the relay never wraps it. On a host the command path
+  is `~/.ais/npm/bin/agy`; in a pod it is the binary `agy` of the toolset. An entry has one of two forms (`AgyForm` in
+  `src/t3/instances/agy.ts`). **Google form** (agy in its own Google sign-in mode): a host always gets it. A pod gets it only with
+  `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync, which the cluster chart sets after the fixed cluster image is live
+  on that node. Both flavours then write the same argument list, in this order:
+  `["acp", "--disable-telemetry", "--cloud_code_endpoint=<proxy>/<app>", "--gemini-dir=<instance folder>"]` (`agyCommandArgs`).
+  The endpoint argument is `<gateway root>/<app>` with no trailing slash. The gateway root is the gateway proxy URL of the sync: its
+  in-cluster `http://` form in a T3 pod, its public `https://` form on a host. `--cloud_code_endpoint` points the Code Assist calls
+  of agy (`POST /v1internal:<method>`) at the gateway app, which forwards them (see "Pass-through"). `--gemini-dir` moves the login
+  file and the settings of agy to `<instance folder>/antigravity-cli/`. agy ignores `GEMINI_HOME` for them. Without the flag it
+  reads `<HOME>/.gemini/antigravity-cli/`, where a personal Google login can be. The sync never writes there.
+  **Gateway form** (v0.5.144, agy in its own gateway mode, the public Gemini API through the gateway app): a pod without the gate
+  keeps it unchanged. `commandArgs` is `["acp"]`; the environment is `GEMINI_HOME=<instance folder>`, `AGY_LLM_GATEWAY_URL=<proxy>/<app>`
+  and `AGY_ACP_FORCE_FILE_STORAGE=1`, with no key in the entry; the settings file `antigravity-acp/settings.json` selects auth type
+  `gateway`; no login file is written. The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
+  The environment of the google form is `GEMINI_HOME=<instance folder>` (the cluster adapter names the folder with it),
   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (agy reads the login file also where a D-Bus session bus exists; agy does not read
   `AGY_CLI_FORCE_FILE_STORAGE` or `AGY_ACP_FORCE_FILE_STORAGE`), `HTTPS_PROXY=http://agy@<connect proxy>` and `NO_PROXY=<host of the
   gateway URL>`. The proxy URL is the sync option `connectProxyUrl`, else the environment variable `AIS_GATEWAY_CONNECT_PROXY_URL`
@@ -402,11 +410,11 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   login file and holds no key: the command path is the `t3-agent-adapter` of `.cluster`, which relays the session to an agent pod
   like grok, kimi and zai. The adapter reads the gateway app from the last path segment of `--cloud_code_endpoint` and the folder
   from `GEMINI_HOME`. The pod shim writes the placeholder login file into that folder with the mounted app token. The pod process
-  holds no `AGY_LLM_GATEWAY_*` variable. **The cluster image must ship `agy` and the pod shim must write the placeholder before a
-  sync that writes these entries reaches a pod.**
-  The sync writes no settings file (agy reads none in this mode). It removes the `antigravity-acp/settings.json` of earlier syncs
-  (auth type `gateway`) and a stale `.gemini/.env` of the Gemini CLI era (a plaintext token) on a host and in a pod. agy has no
-  documented default-model setting, so AIS writes no model and the model sync (`syncT3GatewayModels`) does not touch Gemini folders.
+  holds no `AGY_LLM_GATEWAY_*` variable. **The cluster image must ship `agy` and the pod shim must write the placeholder before the
+  chart sets the gate for a node.**
+  The google form writes no settings file (agy reads none in that form). It removes the `antigravity-acp/settings.json` of the
+  gateway form. Both forms remove a stale `.gemini/.env` of the Gemini CLI era (a plaintext token). agy has no documented
+  default-model setting, so AIS writes no model and the model sync (`syncT3GatewayModels`) does not touch Gemini folders.
   `agy` is in `UPGRADE_SPECS` (installer `agy-tarball`, `src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and
   SHA-256 in the source; only `linux-x64` has a pin, any other platform fails with a clear row). The tarball holds one executable named
   `antigravity`; it is saved as `agy` in the managed bin folder by a temporary name and an atomic rename. A checksum mismatch unpacks
@@ -419,14 +427,18 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
   `[providers.gateway]`, gemini the login file `antigravity-cli/antigravity-oauth-token` of the instance folder (the base URL of a gemini
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
-  A gemini instance also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not
-  set; the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is set without the user `agy`; a file that
-  looks like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
+  The audit judges the form that `commandArgs` names; a mix of the two forms fails on the arguments. A gemini instance in the
+  google form also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set;
+  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is set without the user `agy`; a file that looks
+  like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
   `antigravity-acp/` or the legacy `.gemini/` folder of the instance; the placeholder holds a Google token (an access token that
   starts with `ya29.`, a refresh token that starts with `1//`) or is not the gateway placeholder (an access token with the `aisg_`
-  prefix, a refresh token equal to the marker); or the `antigravity-acp/settings.json` of an earlier sync selects the `gateway` auth
-  type. The access token of the placeholder is the token evidence of a host instance (fingerprint only). A pod holds no placeholder
-  in the instance folder: its token evidence is the token folder. A pod OpenCode chat instance has no
+  prefix, a refresh token equal to the marker); or the `antigravity-acp/settings.json` of the gateway form selects the `gateway`
+  auth type. The access token of the placeholder is the token evidence of a host instance (fingerprint only). A pod holds no
+  placeholder in the instance folder: its token evidence is the token folder. A gemini instance in the gateway form
+  (`commandArgs` `["acp"]`) fails when its `AGY_LLM_GATEWAY_URL` is not the gateway host and the planned app, when
+  `antigravity-acp/settings.json` does not select the `gateway` auth type, when any login file sits in an agy folder, or when the
+  entry holds a variable of the google form. A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
   redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
   file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero

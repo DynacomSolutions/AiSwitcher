@@ -18,6 +18,9 @@ const ROOT = "https://gw.example/gateway";
 const PROXY = "http://gw.example:47132";
 const PROXY_VALUE = "http://agy@gw.example:47132";
 const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME", "HTTPS_PROXY", "NO_PROXY"];
+const GATEWAY_ENV_NAMES = ["AGY_ACP_FORCE_FILE_STORAGE", "AGY_LLM_GATEWAY_URL", "GEMINI_HOME"];
+const GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
+const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
 const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
 const POOL = app("agents-gemini", { kind: "pool" });
 const PIN = app("t3-gemini-org", { kind: "pin", identity: "org" });
@@ -36,6 +39,7 @@ const resetSettings = async (): Promise<void> => {
   await writeFile(settingsPath, "{}\n", { mode: 0o600 });
 };
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
+const settingsFileOf = (id: string) => join(folderOf(id), "antigravity-acp", "settings.json");
 const loginFileOf = (id: string) => join(folderOf(id), "antigravity-cli", "antigravity-oauth-token");
 const loginOf = async (id: string) => JSON.parse(await readFile(loginFileOf(id), "utf8"));
 const argsOf = (app: string, folder: string): string[] => ["acp", "--disable-telemetry", `--cloud_code_endpoint=${ROOT}/${app}`, `--gemini-dir=${folder}`];
@@ -43,8 +47,20 @@ const envOf = (entry: Entry): Record<string, EnvVar> => Object.fromEntries(entry
 const podTokens = async (): Promise<string> => {
   const tokens = join(home, "mounted-tokens");
   await mkdir(tokens, { recursive: true });
-  await writeFile(join(tokens, "t3-gemini-org"), `${APP_KEY}\n`, { mode: 0o600 });
+  for (const name of ["agents-gemini", "t3-gemini-org"]) await writeFile(join(tokens, name), `${APP_KEY}\n`, { mode: 0o600 });
   return tokens;
+};
+/** Runs with no gate variable in the process environment, whatever the test machine holds. */
+const withGate = async (fn: () => Promise<void>, value?: string): Promise<void> => {
+  const saved = process.env[GATE];
+  if (value === undefined) delete process.env[GATE];
+  else process.env[GATE] = value;
+  try {
+    await fn();
+  } finally {
+    if (saved === undefined) delete process.env[GATE];
+    else process.env[GATE] = saved;
+  }
 };
 // Every run names the connect proxy, so the environment of the test machine changes nothing.
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
@@ -102,9 +118,12 @@ describe("agy proxy user", () => {
   });
 });
 
-describe("gemini sync (agy acp)", () => {
+describe("gemini sync, google form (a host, or a pod behind the gate)", () => {
   test("a host writes a local agy command with four arguments, four environment variables and the placeholder login file", async () => {
-    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "created" }]);
+    // The host has no gate: the variable changes nothing there.
+    await withGate(async () => {
+      expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "created", detail: "agy form: google" }]);
+    }, "0");
     const entry = await entryOf(POOL_ID);
     const folder = folderOf(POOL_ID);
     expect(entry.driver).toBe("acpRegistry");
@@ -118,25 +137,25 @@ describe("gemini sync (agy acp)", () => {
     expect(Object.keys(env).sort()).toEqual(ENV_NAMES);
     expect(await readFile(loginFileOf(POOL_ID), "utf8")).toBe(agyPlaceholderLoginText(APP_KEY));
     expect((await stat(loginFileOf(POOL_ID))).mode & 0o777).toBe(0o600);
-    // agy needs no settings file in Google mode.
-    await expect(readFile(join(folder, "antigravity-acp", "settings.json"), "utf8")).rejects.toThrow();
+    // agy needs no settings file in the google form.
+    await expect(readFile(settingsFileOf(POOL_ID), "utf8")).rejects.toThrow();
     await expect(readFile(join(home, ".gemini"), "utf8")).rejects.toThrow();
   });
 
   test("a second run changes nothing; a changed app token or mode rewrites the login file", async () => {
     await run([POOL]);
-    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "current" }]);
+    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "current", detail: "agy form: google" }]);
     const file = loginFileOf(POOL_ID);
     const before = await readFile(file, "utf8");
     await chmod(file, 0o644);
-    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "updated" }]);
+    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "updated", detail: "agy form: google" }]);
     expect((await stat(file)).mode & 0o777).toBe(0o600);
     expect(await readFile(file, "utf8")).toBe(before);
     await writeFile(store, `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${ROTATED_KEY}\n`);
-    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "updated" }]);
+    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "updated", detail: "agy form: google" }]);
     expect((await loginOf(POOL_ID)).token.access_token).toBe(ROTATED_KEY);
     expect((await stat(file)).mode & 0o777).toBe(0o600);
-    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "current" }]);
+    expect(await run([POOL])).toEqual([{ id: POOL_ID, status: "current", detail: "agy form: google" }]);
   });
 
   test("HTTPS_PROXY is the connect proxy URL with the user agy; the option wins over the variable, the variable over the gateway base", async () => {
@@ -162,6 +181,7 @@ describe("gemini sync (agy acp)", () => {
       // A gateway base that is no URL gives no proxy URL: no HTTPS_PROXY, and the item says why.
       const [item] = await syncT3Instances({ apps: [POOL], home, env: {}, secretsPath: store, gatewayRoot: "not a url" });
       expect(item!.status).toBe("created");
+      expect(item!.detail).toContain("agy form: google");
       expect(item!.detail).toContain("no connect proxy URL known");
       expect(Object.keys(envOf(await entryOf(POOL_ID))).sort()).toEqual(["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME"]);
     } finally {
@@ -170,8 +190,9 @@ describe("gemini sync (agy acp)", () => {
     }
   });
 
-  test("a pod uses the pod binary, the same argument list and environment names, and writes no login file and no key", async () => {
-    await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic", tokenDir: await podTokens() });
+  test("a pod behind the gate uses the pod binary, the same argument list and environment names, and writes no login file and no key", async () => {
+    const tokens = await podTokens();
+    expect(await run([PIN], { ...POD, tokenDir: tokens, env: { [GATE]: "1" } })).toEqual([{ id: PIN_ID, status: "created", detail: "agy form: google" }]);
     const entry = await entryOf(PIN_ID);
     expect(entry.config).toEqual({ source: "local", commandPath: "/opt/synthetic/agy", commandArgs: argsOf("t3-gemini-org", folderOf(PIN_ID)) });
     expect(Object.keys(envOf(entry)).sort()).toEqual(ENV_NAMES);
@@ -185,7 +206,7 @@ describe("gemini sync (agy acp)", () => {
     // Model of the .cluster t3-agent-adapter: the app is the last path segment of the endpoint argument, the token is the mounted
     // file of that app, and GEMINI_HOME is the folder where the pod shim writes the placeholder login file.
     const tokens = await podTokens();
-    await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic", tokenDir: tokens });
+    await run([PIN], { ...POD, tokenDir: tokens, env: { [GATE]: "1" } });
     const entry = await entryOf(PIN_ID);
     const endpoint = (entry.config.commandArgs as string[]).find((a) => a.startsWith("--cloud_code_endpoint="))!;
     expect(endpoint.replace(/\/+$/, "").split("/").pop()).toBe("t3-gemini-org");
@@ -194,16 +215,26 @@ describe("gemini sync (agy acp)", () => {
     expect(JSON.stringify(entry.config)).not.toContain(APP_KEY);
   });
 
-  test("a stale .gemini/.env and the settings file of an earlier sync are removed on a host and on a pod; another settings file stays", async () => {
+  test("the endpoint argument is <gateway root>/<app>, with no trailing slash, for an http root and for an https root", async () => {
+    for (const root of ["http://gateway.internal.example/gateway/", "https://gw.example/gateway"]) {
+      await resetSettings();
+      await rm(join(home, ".t3", "gateway"), { recursive: true, force: true });
+      await syncT3Instances({ apps: [POOL], home, env: {}, secretsPath: store, gatewayRoot: root, connectProxyUrl: PROXY });
+      const args = (await entryOf(POOL_ID)).config.commandArgs as string[];
+      expect(args[2]).toBe(`--cloud_code_endpoint=${root.replace(/\/+$/, "")}/agents-gemini`);
+    }
+  });
+
+  test("a stale .gemini/.env and the settings file of the gateway form are removed on a host and on a pod behind the gate; another settings file stays", async () => {
     for (const pod of [false, true]) {
       const folder = folderOf(PIN_ID);
       const envFile = join(folder, ".gemini", ".env");
-      const old = join(folder, "antigravity-acp", "settings.json");
+      const old = settingsFileOf(PIN_ID);
       await mkdir(join(folder, ".gemini"), { recursive: true });
       await mkdir(join(folder, "antigravity-acp"), { recursive: true });
       await writeFile(envFile, `GEMINI_API_KEY=${APP_KEY}\n`, { mode: 0o600 });
       await writeFile(old, JSON.stringify({ auth: { type: "gateway" }, ui: { theme: "x" } }), { mode: 0o600 });
-      const extra = pod ? { flavour: "pod" as const, binaryDir: "/opt/synthetic" } : {};
+      const extra = pod ? { ...POD, tokenDir: await podTokens(), env: { [GATE]: "1" } } : {};
       const check = await run([PIN], { ...extra, check: true });
       expect(check[0]!.status).not.toBe("current");
       expect(await readFile(envFile, "utf8")).toContain(APP_KEY);
@@ -211,7 +242,7 @@ describe("gemini sync (agy acp)", () => {
       await run([PIN], extra);
       await expect(readFile(envFile, "utf8")).rejects.toThrow();
       await expect(readFile(old, "utf8")).rejects.toThrow();
-      // Only the file of the earlier sync goes: a settings file with another auth type is not ours.
+      // Only the file of the gateway form goes: a settings file with another auth type is not ours.
       await writeFile(old, JSON.stringify({ auth: { type: "oauth-personal" } }), { mode: 0o600 });
       await run([PIN], extra);
       expect(JSON.parse(await readFile(old, "utf8")).auth.type).toBe("oauth-personal");
@@ -247,6 +278,73 @@ describe("gemini sync (agy acp)", () => {
   });
 });
 
+describe("gemini sync, gateway form (a pod with no gate: v0.5.144)", () => {
+  test("a pod without AIS_GATEWAY_AGY_PASSTHROUGH gets the gateway form: the acp argument, three environment variables, the settings file and no login file", async () => {
+    await withGate(async () => {
+      const tokens = await podTokens();
+      expect(await run([PIN], { ...POD, tokenDir: tokens })).toEqual([{ id: PIN_ID, status: "created", detail: `agy form: gateway (${GATE} is not set)` }]);
+      const entry = await entryOf(PIN_ID);
+      const folder = folderOf(PIN_ID);
+      expect(entry.config).toEqual({ source: "local", commandPath: "/opt/synthetic/agy", commandArgs: ["acp"] });
+      const env = envOf(entry);
+      expect(Object.keys(env).sort()).toEqual(GATEWAY_ENV_NAMES);
+      expect(env.GEMINI_HOME).toEqual({ name: "GEMINI_HOME", value: folder, sensitive: false });
+      expect(env.AGY_LLM_GATEWAY_URL).toEqual({ name: "AGY_LLM_GATEWAY_URL", value: `${ROOT}/t3-gemini-org`, sensitive: false });
+      expect(env.AGY_ACP_FORCE_FILE_STORAGE).toEqual({ name: "AGY_ACP_FORCE_FILE_STORAGE", value: "1", sensitive: false });
+      expect(JSON.parse(await readFile(settingsFileOf(PIN_ID), "utf8"))).toEqual({ auth: { type: "gateway" } });
+      expect((await stat(settingsFileOf(PIN_ID))).mode & 0o777).toBe(0o600);
+      await expect(readFile(loginFileOf(PIN_ID), "utf8")).rejects.toThrow();
+      expect(JSON.stringify(entry)).not.toContain(APP_KEY);
+      expect(await readFile(settingsPath, "utf8")).not.toContain(APP_KEY);
+    });
+  });
+
+  test("the settings file of the gateway form keeps unknown keys, and a second run changes nothing", async () => {
+    await withGate(async () => {
+      await run([PIN], POD);
+      await writeFile(settingsFileOf(PIN_ID), JSON.stringify({ auth: { type: "oauth-personal", extra: 1 }, ui: { theme: "x" } }), { mode: 0o600 });
+      expect((await run([PIN], POD))[0]!.status).toBe("updated");
+      expect(JSON.parse(await readFile(settingsFileOf(PIN_ID), "utf8"))).toEqual({ auth: { type: "gateway", extra: 1 }, ui: { theme: "x" } });
+      expect(await run([PIN], POD)).toEqual([{ id: PIN_ID, status: "current", detail: `agy form: gateway (${GATE} is not set)` }]);
+    });
+  });
+
+  test("the gate reads the env map first, then the process environment; only the value 1 opens it", async () => {
+    await withGate(async () => {
+      const tokens = await podTokens();
+      for (const value of ["true", "0", "yes"]) {
+        await resetSettings();
+        await run([PIN], { ...POD, tokenDir: tokens, env: { [GATE]: value } });
+        expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(["acp"]);
+      }
+      await resetSettings();
+      await run([PIN], { ...POD, tokenDir: tokens, env: { [GATE]: "1" } });
+      expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
+    });
+    await withGate(async () => {
+      await resetSettings();
+      const tokens = await podTokens();
+      const [item] = await run([PIN], { ...POD, tokenDir: tokens });
+      expect(item!.detail).toBe("agy form: google");
+      expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
+    }, "1");
+  });
+
+  test("when the gate opens, a pod entry moves from the gateway form to the google form: arguments, environment and files", async () => {
+    await withGate(async () => {
+      await run([PIN], POD);
+      expect(JSON.parse(await readFile(settingsFileOf(PIN_ID), "utf8")).auth.type).toBe("gateway");
+      const [item] = await run([PIN], { ...POD, env: { [GATE]: "1" } });
+      expect(item!).toEqual({ id: PIN_ID, status: "updated", detail: "agy form: google" });
+      const entry = await entryOf(PIN_ID);
+      expect(entry.config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
+      expect(Object.keys(envOf(entry)).sort()).toEqual(ENV_NAMES);
+      await expect(readFile(settingsFileOf(PIN_ID), "utf8")).rejects.toThrow();
+      await expect(readFile(loginFileOf(PIN_ID), "utf8")).rejects.toThrow();
+    });
+  });
+});
+
 describe("T3 instance audit, gemini", () => {
   const one = async (extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => (await audit([POOL], extra))[0]!;
   /** Changes the entry, audits it, then lets the sync write it again. */
@@ -259,8 +357,16 @@ describe("T3 instance audit, gemini", () => {
     return row;
   };
   const writeLogin = (value: unknown): Promise<void> => writeFile(loginFileOf(POOL_ID), JSON.stringify(value));
+  /** A pod in the gateway form, its token in the token folder. */
+  const gatewayPod = async (): Promise<string> => {
+    const tokens = await podTokens();
+    await withGate(async () => {
+      await run([POOL], { ...POD, tokenDir: tokens });
+    });
+    return tokens;
+  };
 
-  test("passes for a pool instance and a pin instance on a host, and prints no key", async () => {
+  test("passes for a pool instance and a pin instance on a host (google form), and prints no key", async () => {
     await run([POOL, PIN]);
     const rows = await audit([POOL, PIN]);
     expect(rows.map((r) => [r.id, r.verdict, r.host, r.tokenSource])).toEqual([
@@ -284,8 +390,7 @@ describe("T3 instance audit, gemini", () => {
 
   test("a pod instance without a placeholder takes its token evidence from the token folder", async () => {
     const tokens = await podTokens();
-    await writeFile(join(tokens, "agents-gemini"), `${APP_KEY}\n`, { mode: 0o600 });
-    await run([POOL], { flavour: "pod", binaryDir: "/opt/synthetic", tokenDir: tokens });
+    await run([POOL], { ...POD, tokenDir: tokens, env: { [GATE]: "1" } });
     expect(await one({ tokenDir: tokens })).toMatchObject({ verdict: "pass", tokenSource: "gateway app agents-gemini" });
     expect(await one()).toMatchObject({ verdict: "fail", tokenSource: "none" });
   });
@@ -328,23 +433,22 @@ describe("T3 instance audit, gemini", () => {
     expect((await one()).verdict).toBe("pass");
   });
 
-  test("fails while the settings file of an earlier sync selects the gateway auth type", async () => {
+  test("fails while the settings file of the gateway form selects the gateway auth type", async () => {
     await run([POOL]);
-    const file = join(folderOf(POOL_ID), "antigravity-acp", "settings.json");
-    await mkdir(join(file, ".."), { recursive: true });
-    await writeFile(file, JSON.stringify({ auth: { type: "gateway" } }));
+    await mkdir(join(settingsFileOf(POOL_ID), ".."), { recursive: true });
+    await writeFile(settingsFileOf(POOL_ID), JSON.stringify({ auth: { type: "gateway" } }));
     const row = await one();
     expect(row.verdict).toBe("fail");
     expect(row.reason).toContain("antigravity-acp/settings.json selects the gateway auth type");
-    await writeFile(file, JSON.stringify({ auth: { type: "oauth-personal" } }));
+    await writeFile(settingsFileOf(POOL_ID), JSON.stringify({ auth: { type: "oauth-personal" } }));
     expect((await one()).verdict).toBe("pass");
   });
 
-  test("fails for wrong arguments", async () => {
+  test("fails for wrong arguments (a mix of the two forms fails here)", async () => {
     await run([POOL]);
     const folder = folderOf(POOL_ID);
     const expected = "acp --disable-telemetry --cloud_code_endpoint=<URL> --gemini-dir=<instance folder>";
-    for (const commandArgs of [["acp"], argsOf("agents-gemini", folder).slice(0, 3), ["acp", "--cloud_code_endpoint=" + ROOT + "/agents-gemini", "--disable-telemetry", `--gemini-dir=${folder}`], argsOf("agents-gemini", join(home, "elsewhere"))]) {
+    for (const commandArgs of [["acp", "--disable-telemetry"], argsOf("agents-gemini", folder).slice(0, 3), ["acp", "--cloud_code_endpoint=" + ROOT + "/agents-gemini", "--disable-telemetry", `--gemini-dir=${folder}`], argsOf("agents-gemini", join(home, "elsewhere"))]) {
       const row = await withEntry((entry) => {
         entry.config = { ...entry.config, commandArgs };
       });
@@ -356,7 +460,7 @@ describe("T3 instance audit, gemini", () => {
 
   test("fails for a missing file-storage variable, a gateway variable, or a proxy URL without the user agy", async () => {
     await run([POOL]);
-    const without = (name: string) => async (entry: Entry): Promise<void> => {
+    const without = (name: string) => (entry: Entry): void => {
       entry.environment = entry.environment.filter((e) => e.name !== name);
     };
     let row = await withEntry(without("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
@@ -397,6 +501,48 @@ describe("T3 instance audit, gemini", () => {
       entry.config = { ...entry.config, commandArgs: argsOf("another-app", folderOf(POOL_ID)) };
     });
     expect(row.reason).toContain("base URL does not name app agents-gemini");
+  });
+
+  test("passes the gateway form of a pod: the URL variable names the app, the settings select gateway, no login file", async () => {
+    const tokens = await gatewayPod();
+    expect(await one({ tokenDir: tokens })).toMatchObject({ verdict: "pass", host: "gw.example", tokenSource: "gateway app agents-gemini" });
+    expect(await auditLine(await one({ tokenDir: tokens }))).not.toContain(APP_KEY);
+    // Without the token folder the instance has no token evidence.
+    expect(await one()).toMatchObject({ verdict: "fail", tokenSource: "none" });
+  });
+
+  test("fails the gateway form without the gateway auth type, with a login file (the placeholder path included), with a variable of the google form, or with another app in its URL", async () => {
+    const tokens = await gatewayPod();
+    const again = () => run([POOL], { ...POD, tokenDir: tokens });
+    const settingsFile = settingsFileOf(POOL_ID);
+    await writeFile(settingsFile, JSON.stringify({ auth: { type: "oauth-personal" } }));
+    let row = await one({ tokenDir: tokens });
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("auth type is not gateway (oauth-personal)");
+    await again();
+    for (const login of [loginFileOf(POOL_ID), join(folderOf(POOL_ID), "antigravity-acp", "oauth_creds.json")]) {
+      await mkdir(join(login, ".."), { recursive: true });
+      await writeFile(login, agyPlaceholderLoginText(APP_KEY));
+      row = await one({ tokenDir: tokens });
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain("a login file exists (the gateway form holds none)");
+      expect(row.reason).not.toContain("another Google login file");
+      await rm(login);
+    }
+    await again();
+    const s = await settings();
+    const entry = s.providerInstances[POOL_ID] as Entry;
+    s.providerInstances[POOL_ID] = { ...entry, environment: [...entry.environment, { name: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", value: "1", sensitive: false }, { name: "HTTPS_PROXY", value: PROXY_VALUE, sensitive: false }] };
+    await writeFile(settingsPath, JSON.stringify(s));
+    row = await one({ tokenDir: tokens });
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("the gateway form holds variables of the google form (AGY_CLI_FORCE_FILE_TOKEN_STORAGE, HTTPS_PROXY)");
+    await again();
+    row = await withEntry((e) => {
+      e.environment = e.environment.map((v) => (v.name === "AGY_LLM_GATEWAY_URL" ? { ...v, value: `${ROOT}/another-app` } : v));
+    });
+    expect(row.reason).toContain("base URL does not name app agents-gemini");
+    expect(await one({ tokenDir: tokens })).toMatchObject({ verdict: "pass" });
   });
 
   test("fails for an instance that is missing", async () => {

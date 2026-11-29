@@ -6,7 +6,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_VARS, AGY_LEGACY_AUTH_TYPE, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath } from "./agy.ts";
+import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -18,16 +18,20 @@ import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
  * pass: every base URL of the instance has the gateway host and names the planned app, and every key the instance holds starts with
  * the gateway prefix. Only the keys the sync writes for the instance kind are read (see FILE_SPECS), never a whole copied config.
  * fail: a base URL names another host (or none is found), a key has no gateway prefix, or the instance has no gateway token.
- *   A gemini instance (agy in its Google sign-in mode) also fails when:
- *   - `commandArgs` is not `agyCommandArgs` for its folder. Its endpoint argument is the base URL of the instance; the app is the
- *     last path segment of that URL.
- *   - `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set, or the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY` (agy
- *     then uses its gateway mode, the public Gemini API), or `HTTPS_PROXY` is set without the user `agy`.
- *   - a login file other than the placeholder exists in an agy folder, or the placeholder holds a Google token (`ya29.`, `1//`), or
- *     is not the gateway placeholder (access token with the gateway prefix, refresh token equal to the marker).
- *   - the settings file of earlier syncs (`antigravity-acp/settings.json`) selects the `gateway` auth type.
- *   The access token of the placeholder is the token evidence of a host instance (fingerprint only). A pod holds no placeholder in
- *   the instance folder: its token evidence is the token folder, as for every kind.
+ *   A gemini instance (agy) has one of two forms, and the audit judges the form it finds in `commandArgs`:
+ *   - google form (the four arguments of `agyCommandArgs`, agy in its own Google sign-in mode): it fails when the arguments are not
+ *     that list for its folder (a mix of the two forms fails here). Its endpoint argument is the base URL of the instance; the app
+ *     is the last path segment of that URL. It also fails when `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set, when the entry holds
+ *     `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY` (agy then uses its gateway mode, the public Gemini API), when `HTTPS_PROXY`
+ *     is set without the user `agy`, when a login file other than the placeholder exists in an agy folder, when the placeholder
+ *     holds a Google token (`ya29.`, `1//`) or is not the gateway placeholder (access token with the gateway prefix, refresh token
+ *     equal to the marker), or when the settings file of the gateway form selects the `gateway` auth type. The access token of the
+ *     placeholder is the token evidence of a host instance (fingerprint only). A pod holds no placeholder in the instance folder:
+ *     its token evidence is the token folder, as for every kind.
+ *   - gateway form (v0.5.144, `commandArgs` is `["acp"]`, agy in its own gateway mode): its `AGY_LLM_GATEWAY_URL` is its base URL
+ *     (the host and app rules above), `antigravity-acp/settings.json` must select the `gateway` auth type, no login file may exist
+ *     in an agy folder, and the entry holds no variable of the google form. Its token evidence is the key entry (redacted or not)
+ *     or the token folder.
  * unverified: the only token evidence is a redacted entry (T3 blanks a sensitive value after it reads it) and `.gateway-token-sha` is
  *   missing or no token is known to compare it with. A redacted entry whose hash differs from the current token is a fail.
  */
@@ -58,8 +62,10 @@ export interface Evidence {
   redacted: number;
   /** Redacted entries: `proved` (the folder hash equals the current token), `stale` (it differs), `unproved` (no hash or no token to compare). Set by the audit. */
   redactedProof?: "proved" | "stale" | "unproved";
-  /** Gemini only: `commandArgs` equals `agyCommandArgs` for the instance folder. */
+  /** Gemini only: `commandArgs` equals `agyCommandArgs` for the instance folder (the google form). */
   geminiArgsExact?: boolean;
+  /** Gemini only: `commandArgs` equals the argument list of the gateway form. */
+  geminiGatewayArgs?: boolean;
   /** Gemini only: the names of the environment variables of the entry, redacted entries included. */
   geminiEnvNames?: string[];
   /** Gemini only: the `HTTPS_PROXY` value of the entry. */
@@ -68,7 +74,7 @@ export interface Evidence {
   geminiLogin?: { access?: string; refresh?: string };
   /** Gemini only: a login file other than the placeholder exists in an agy folder. */
   geminiOtherLogin?: boolean;
-  /** Gemini only: the `auth.type` of the settings file of earlier syncs (undefined when the file or the key is missing). */
+  /** Gemini only: the `auth.type` of the settings file of the gateway form (undefined when the file or the key is missing). */
   geminiAuthType?: string;
 }
 
@@ -145,17 +151,18 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     TOKEN_FILE,
   ],
   "acp-gemini": [
-    // The settings file of earlier syncs. agy does not read it; it fails the audit only while it selects the `gateway` auth type.
+    // The settings file of the gateway form. The google form fails while it selects the `gateway` auth type; the gateway form needs it.
     { file: join("antigravity-acp", "settings.json"), read: (ev, t) => { const a = str(at(parseJson(t), "auth", "type")); if (a !== undefined) ev.geminiAuthType = a; } },
     TOKEN_FILE,
   ],
 };
 
 /**
- * The login files of an agy instance folder. The placeholder at its path gives its tokens (they count like the token file, never
- * printed). Any other file with a login name in an agy folder, or in the legacy Gemini CLI folder, is a fail.
+ * The login files of an agy instance folder. In the google form the placeholder at its path gives its tokens (they count like the
+ * token file, never printed); any other file with a login name in an agy folder, or in the legacy Gemini CLI folder, is a fail. In
+ * the gateway form every login file is a fail, the placeholder path included.
  */
-async function readGeminiLogin(ev: Evidence, folder: string): Promise<void> {
+async function readGeminiLogin(ev: Evidence, folder: string, placeholderIsOurs: boolean): Promise<void> {
   const placeholder = agyLoginFilePath(folder);
   for (const dir of agyLoginDirs(folder)) {
     let names: string[];
@@ -166,7 +173,7 @@ async function readGeminiLogin(ev: Evidence, folder: string): Promise<void> {
     }
     for (const name of names) {
       if (name === "settings.json" || !LOGIN_FILE.test(name)) continue;
-      if (join(dir, name) !== placeholder) ev.geminiOtherLogin = true;
+      if (!placeholderIsOurs || join(dir, name) !== placeholder) ev.geminiOtherLogin = true;
       else {
         const j = parseJson((await readIf(placeholder)) ?? "");
         const access = str(at(j, "token", "access_token"));
@@ -204,18 +211,21 @@ export async function gatherEvidence(kind: InstanceKind, entry: Json | undefined
   }
   const config = obj(entry?.config);
   const dirs = typeof config?.homePath === "string" ? [...folders, config.homePath] : [...folders];
+  const geminiArgs = Array.isArray(config?.commandArgs) ? config.commandArgs.filter((a): a is string => typeof a === "string") : [];
+  // The form is read from the arguments before the folders: the gateway form counts every login file, the google form has a placeholder.
+  const gatewayForm = kind === "acp-gemini" && JSON.stringify(geminiArgs) === JSON.stringify(AGY_GATEWAY_COMMAND_ARGS);
   for (const dir of dirs) {
     for (const spec of FILE_SPECS[kind]) {
       const text = await readIf(join(dir, spec.file));
       if (text !== undefined) spec.read(ev, text);
     }
-    if (kind === "acp-gemini") await readGeminiLogin(ev, dir);
+    if (kind === "acp-gemini") await readGeminiLogin(ev, dir, !gatewayForm);
   }
   if (kind === "acp-gemini") {
-    const args = Array.isArray(config?.commandArgs) ? config.commandArgs.filter((a): a is string => typeof a === "string") : [];
-    const base = args.find((a) => a.startsWith(AGY_ENDPOINT_FLAG))?.slice(AGY_ENDPOINT_FLAG.length) ?? "";
+    const base = geminiArgs.find((a) => a.startsWith(AGY_ENDPOINT_FLAG))?.slice(AGY_ENDPOINT_FLAG.length) ?? "";
     if (base !== "") ev.urls.push(base);
-    ev.geminiArgsExact = dirs.length > 0 && dirs.every((dir) => JSON.stringify(args) === JSON.stringify(agyCommandArgs(base, dir)));
+    ev.geminiGatewayArgs = gatewayForm;
+    ev.geminiArgsExact = dirs.length > 0 && dirs.every((dir) => JSON.stringify(geminiArgs) === JSON.stringify(agyCommandArgs(base, dir)));
     ev.geminiEnvNames = names;
   }
   return ev;
@@ -237,11 +247,19 @@ const proxyUser = (proxy: string): string | undefined => {
   }
 };
 
-/** The fail reasons of a gemini instance (agy in its Google sign-in mode). */
+/** The fail reasons of a gemini instance. The form is the one the arguments name: a mix is judged as the google form and fails on the arguments. */
 function geminiReasons(ev: Evidence): string[] {
   const out: string[] = [];
-  if (!ev.geminiArgsExact) out.push(`commandArgs is not ${agyCommandArgs("<URL>", "<instance folder>").join(" ")}`);
   const names = ev.geminiEnvNames ?? [];
+  if (ev.geminiGatewayArgs) {
+    // The gateway form (v0.5.144). Its URL variable is its base URL: the host and app rules of every instance apply to it.
+    const googleVars = AGY_GOOGLE_ENV_VARS.filter((v) => names.includes(v));
+    if (googleVars.length > 0) out.push(`the gateway form holds variables of the google form (${googleVars.join(", ")})`);
+    if (ev.geminiAuthType !== AGY_GATEWAY_AUTH_TYPE) out.push(`auth type is not ${AGY_GATEWAY_AUTH_TYPE} (${ev.geminiAuthType ?? "no settings.json"})`);
+    if (ev.geminiOtherLogin || ev.geminiLogin) out.push("a login file exists (the gateway form holds none)");
+    return out;
+  }
+  if (!ev.geminiArgsExact) out.push(`commandArgs is not ${agyCommandArgs("<URL>", "<instance folder>").join(" ")}`);
   if (!names.includes(AGY_ENV.fileStorage)) out.push(`${AGY_ENV.fileStorage} is not set`);
   const gatewayVars = AGY_GATEWAY_VARS.filter((v) => names.includes(v));
   if (gatewayVars.length > 0) out.push(`the entry holds ${gatewayVars.join(", ")} (agy then uses its gateway mode)`);
@@ -252,7 +270,7 @@ function geminiReasons(ev: Evidence): string[] {
     if (login.access?.startsWith("ya29.") || login.refresh?.startsWith("1//")) out.push("the login file holds a Google token");
     else if (!login.access?.startsWith(GATEWAY_TOKEN_PREFIX) || login.refresh !== AGY_PLACEHOLDER_REFRESH) out.push("the login file is not the gateway placeholder");
   }
-  if (ev.geminiAuthType === AGY_LEGACY_AUTH_TYPE) out.push(`antigravity-acp/settings.json selects the ${AGY_LEGACY_AUTH_TYPE} auth type`);
+  if (ev.geminiAuthType === AGY_GATEWAY_AUTH_TYPE) out.push(`antigravity-acp/settings.json selects the ${AGY_GATEWAY_AUTH_TYPE} auth type`);
   return out;
 }
 
