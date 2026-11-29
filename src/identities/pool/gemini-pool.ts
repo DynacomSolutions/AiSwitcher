@@ -30,30 +30,47 @@ export function geminiPoolIdentity(members: readonly string[], active?: string):
 
 const headroom = (r: ToolLimitResult): number => 100 - Math.max(...r.windows.map((w) => w.usedPercent));
 
+/** True when a hold or a revoked login keeps the whole member out of the gateway's choice. A hold for one model or one family leaves the member in. */
+function memberBlocked(r: ToolLimitResult, nowMs: number): boolean {
+  if (r.loginRevoked) return true;
+  return (r.holds ?? []).some((h) => h.model === undefined && h.family === undefined && Date.parse(h.until) > nowMs);
+}
+
 /**
  * The member the gateway tries first: the live one with the most headroom (select.ts). Display only: the gateway chooses again for
- * every request. Undefined when no member has a figure, so the pool never names a member it knows nothing about.
+ * every request. A member with a revoked login or a hold on the whole member is never named. Undefined when no member has a figure,
+ * so the pool never names a member it knows nothing about.
  */
-export function geminiPoolActive(memberRows: readonly ToolLimitResult[]): string | undefined {
+export function geminiPoolActive(memberRows: readonly ToolLimitResult[], nowMs: number = Date.now()): string | undefined {
   let best: ToolLimitResult | undefined;
   for (const r of memberRows) {
-    if (r.status === "unavailable" || r.windows.length === 0) continue;
+    if (r.status === "unavailable" || r.windows.length === 0 || memberBlocked(r, nowMs)) continue;
     if (best === undefined || headroom(r) > headroom(best)) best = r;
   }
   return best?.identity.name;
 }
 
 /**
- * The limits row of the Gemini pool, built from the member rows of the gateway (`GET /limits?provider=gemini`). Its windows are the
- * members' own, so the row never carries a figure of its own (the row of a mirrored claude or codex pool does the same): it lists
- * every member, and the report prints a pointer. No member rows: no pool row (a pool with no member is not a pool).
+ * The limits row of the Gemini pool, built from the Gemini rows of the gateway (`GET /limits?provider=gemini`). That answer lists the
+ * pool members AND the identity of every active pinned app, so a row alone does not make a member: a blocked or retired login with a
+ * pin would show. The gateway marks each row (`gatewayPoolMember`) and only the marked rows are members.
+ *
+ * An older gateway marks nothing. Then `localMembers` (the member store of this host, `geminiPoolMemberNames`) decides, and without
+ * it the row lists no member and says why. Its windows are the members' own, so the row never carries a figure of its own (the row
+ * of a mirrored claude or codex pool does the same). No Gemini row at all: no pool row.
  */
-export function geminiPoolRow(rows: readonly ToolLimitResult[]): ToolLimitResult | undefined {
-  const members = rows.filter((r) => r.toolName === "gemini" && r.identity.name !== GEMINI_POOL_NAME);
-  if (members.length === 0) return undefined;
+export function geminiPoolRow(rows: readonly ToolLimitResult[], localMembers?: readonly string[], nowMs: number = Date.now()): ToolLimitResult | undefined {
+  const gemini = rows.filter((r) => r.toolName === "gemini" && r.identity.name !== GEMINI_POOL_NAME);
+  if (gemini.length === 0) return undefined;
+  const marked = gemini.some((r) => r.gatewayPoolMember !== undefined);
+  const local = localMembers ? new Set(localMembers) : undefined;
+  const members = marked ? gemini.filter((r) => r.gatewayPoolMember === true) : local ? gemini.filter((r) => local.has(r.identity.name)) : [];
   const names = [...new Set(members.map((r) => r.identity.name))].sort();
-  const active = geminiPoolActive(members);
+  const active = geminiPoolActive(members, nowMs);
   const capturedAt = members.map((r) => r.capturedAt).filter((c): c is string => c !== undefined).sort().at(-1);
+  const error = names.length === 0
+    ? marked || local ? "pool: no member in the gateway pool" : "pool: this gateway does not say which logins are pool members (older version)"
+    : active !== undefined ? `pool: limits come from its members (the gateway tries ${active} first)` : "pool: limits come from its members (none has a figure yet)";
   return {
     toolName: "gemini",
     provider: "google",
@@ -61,14 +78,14 @@ export function geminiPoolRow(rows: readonly ToolLimitResult[]): ToolLimitResult
     gatewayManaged: true,
     windows: [],
     status: "unavailable",
-    error: active !== undefined ? `pool: limits come from its members (the gateway tries ${active} first)` : "pool: limits come from its members (none has a figure yet)",
+    error,
     ...(capturedAt ? { capturedAt } : {}),
   };
 }
 
 /** `rows` with the pool row added once (and no other change). A row list that already has the pool row is returned as it is. */
-export function withGeminiPoolRow(rows: ToolLimitResult[]): ToolLimitResult[] {
+export function withGeminiPoolRow(rows: ToolLimitResult[], localMembers?: readonly string[]): ToolLimitResult[] {
   if (rows.some((r) => r.toolName === "gemini" && r.identity.name === GEMINI_POOL_NAME)) return rows;
-  const pool = geminiPoolRow(rows);
+  const pool = geminiPoolRow(rows, localMembers);
   return pool ? [...rows, pool] : rows;
 }

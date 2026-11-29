@@ -72,7 +72,7 @@ export type GatewayOnlyReaders = Record<GatewayOnlyProvider, () => Promise<{ pat
 export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
   gemini: async () => {
     const root = memberStoreRoot();
-    return { path: join(root, "gemini"), file: await loadRegistryFor("gemini", root), poolMembers: await geminiPoolMemberNames(root) };
+    return { path: join(root, "gemini"), file: await loadRegistryFor("gemini", root), poolMembers: await geminiPoolMemberNames(root).catch(() => undefined) };
   },
 };
 

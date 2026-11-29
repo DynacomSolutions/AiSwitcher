@@ -546,7 +546,7 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
       const asked: string[] = [];
       const fake = (async (input: string | URL | Request) => {
         asked.push(String(input));
-        return new Response(JSON.stringify({ limits: [{ provider: "gemini", identity: "a", ...usageRow, holds: [{ kind: "rate", until: "2026-11-29T08:00:07.000Z", reason: "RESOURCE_EXHAUSTED" }] }, { provider: "gemini", identity: "b", status: "unavailable", windows: [], error: "Google blocked this login (terms of service): sign in again after checking the Google account" }] }), { status: 200 });
+        return new Response(JSON.stringify({ limits: [{ provider: "gemini", identity: "a", poolMember: true, ...usageRow, holds: [{ kind: "rate", until: "2026-11-29T08:00:07.000Z", reason: "RESOURCE_EXHAUSTED" }] }, { provider: "gemini", identity: "b", poolMember: true, status: "unavailable", windows: [], error: "Google blocked this login (terms of service): sign in again after checking the Google account" }] }), { status: 200 });
       }) as unknown as typeof fetch;
       const rows = await fetchGeminiLimits(undefined, false, { fetch: fake, secretsPath: secrets });
       expect(asked).toEqual(["http://admin.test/limits?provider=gemini"]);

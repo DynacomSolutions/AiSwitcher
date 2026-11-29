@@ -151,7 +151,7 @@ export interface LimitHoldRow {
   replica?: string;
 }
 
-type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; loginRevoked?: true; holds?: LimitHoldRow[] };
+type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -315,16 +315,33 @@ export async function limitsIdentities(
   apps: readonly GatewayApp[],
   provider: GatewayProvider,
 ): Promise<string[]> {
+  return (await limitsIdentitiesWithMembers(deps, apps, provider)).names;
+}
+
+/**
+ * `limitsIdentities` plus the canonical pool members among them. A pinned app lists its identity even when that login is blocked or
+ * retired, so a row alone does not say the identity is in the pool: the members set does.
+ */
+export async function limitsIdentitiesWithMembers(
+  deps: Pick<AdminDeps, "poolMembers" | "canonical">,
+  apps: readonly GatewayApp[],
+  provider: GatewayProvider,
+): Promise<{ names: string[]; members: ReadonlySet<string> }> {
   const names = new Set<string>();
+  const poolNames = new Set<string>();
   // One unreadable registry must not blank the other providers: keep this provider's pinned identities.
   const members = deps.poolMembers ? await deps.poolMembers(provider).catch(() => [] as string[]) : [];
-  for (const member of members) names.add((await deps.canonical?.(provider, member)) ?? member);
+  for (const member of members) {
+    const name = (await deps.canonical?.(provider, member)) ?? member;
+    names.add(name);
+    poolNames.add(name);
+  }
   for (const app of apps) {
     if (app.state === "active" && app.provider === provider && app.target.kind === "pin") {
       names.add((await deps.canonical?.(provider, app.target.identity)) ?? app.target.identity);
     }
   }
-  return [...names].sort();
+  return { names: [...names].sort(), members: poolNames };
 }
 
 export function createAdminApp(deps: AdminDeps): Hono {
@@ -392,12 +409,12 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const identityFilter = c.req.query("identity");
     const apps = await read.listApps();
     const providers = LIMITS_PROVIDERS.filter((provider) => providerFilter === undefined || provider === providerFilter);
-    const namesByProvider = await Promise.all(providers.map(async (provider) => ({ provider, names: await limitsIdentities(deps, apps, provider) })));
+    const namesByProvider = await Promise.all(providers.map(async (provider) => ({ provider, ...(await limitsIdentitiesWithMembers(deps, apps, provider)) })));
     const answerStarted = Date.now();
     const budgetMs = deps.freshBudgetMs ?? FRESH_BUDGET_MS;
-    const identities = namesByProvider.flatMap(({ provider, names }) => names
+    const identities = namesByProvider.flatMap(({ provider, names, members }) => names
       .filter((identity) => identityFilter === undefined || identity === identityFilter)
-      .map((identity) => ({ provider, identity })));
+      .map((identity) => ({ provider, identity, poolMember: members.has(identity) })));
     // A manual refresh (`fresh=1`) reads the provider again for every matching identity, past the 45 second caches. It needs a
     // provider, and an identity when one is named must be managed. Each read is bounded, and a failed read never fails the answer:
     // the row then carries the failure text.
@@ -433,7 +450,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const workers = Array.from({ length: Math.min(64, identities.length) }, async () => {
       while (next < identities.length) {
         const index = next++;
-        const { provider, identity } = identities[index]!;
+        const { provider, identity, poolMember } = identities[index]!;
         const usage = await deps.usageFor!(provider, identity).catch(() => undefined);
         // The whole answer stays inside the budget, this phase included: a credit read still running at the end of the budget
         // gives way to the cached credits (stale) and goes on in the background.
@@ -456,7 +473,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const failure = await deps.usageFailureFor?.(provider, identity).catch(() => undefined);
         // A login the provider refused for good: the host reads this flag from here and never opens a login file itself.
         const loginRevoked = failure || !hasFigure ? await deps.loginRevokedFor?.(provider, identity).catch(() => false) : false;
-        limits[index] = { provider, identity, ...(usage ?? { status: "unavailable" as const, windows: [] }), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
+        limits[index] = { provider, identity, ...(deps.poolMembers ? { poolMember } : {}), ...(usage ?? { status: "unavailable" as const, windows: [] }), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
     await Promise.all(workers);

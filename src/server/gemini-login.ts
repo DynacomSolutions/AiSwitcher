@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { recordLoginReplaced, replacedMarkerPath } from "../gateway/login-replaced.ts";
 import { pushLoginFile, type OwnerPushOptions } from "../gateway/owner-store-push.ts";
 import { memberStoreRoot } from "../identities/gateway-members.ts";
+import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import { clearGeminiRevoked, geminiFingerprint, geminiGrantPath, geminiLoginStatus, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant } from "../identities/gemini-grant.ts";
 import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchAccountEmail, GEMINI_CLIENT_ID_ENV, GEMINI_CLIENT_SECRET_ENV, generatePkce, GeminiLoginError, isGoogleBlock, loadCodeAssist, loadGeminiClient, parsePastedCode, type FetchLike, type GeminiClient, type Pkce } from "../identities/gemini-oauth.ts";
@@ -61,6 +62,7 @@ interface FlowRecord {
  * refused (gemini-eligibility.ts).
  */
 export async function resolveGeminiIdentity(name: string): Promise<string> {
+  if (name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; a login cannot use it`);
   if (!isGeminiIdentityName(name)) throw new HttpError(400, "the identity name is not valid");
   const v = await classifyGeminiIdentity(name);
   if (v.verdict === "retired") throw new HttpError(409, `identity "${name}" is retired; unretire it first`);

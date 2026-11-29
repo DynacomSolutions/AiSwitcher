@@ -9,7 +9,7 @@ import { CredentialCache, geminiPoolMemberNames } from "../../src/gateway/creden
 import { memberDir } from "../../src/identities/gateway-members.ts";
 import { loadGatewayLimits, mapGatewayLimitRow } from "../../src/identities/gateway-limits-reader.ts";
 import { GEMINI_POOL_NAME, geminiPoolActive, geminiPoolIdentity, geminiPoolRow, withGeminiPoolRow } from "../../src/identities/pool/gemini-pool.ts";
-import { writeGeminiGrant } from "../../src/identities/gemini-grant.ts";
+import { isGeminiIdentityName, writeGeminiGrant } from "../../src/identities/gemini-grant.ts";
 import { mergeGatewayLimits } from "../../src/server/gateway-limits.ts";
 import { loadGatewayOnlyPoolRefs } from "../../src/server/pools-usage.ts";
 
@@ -28,6 +28,7 @@ const row = (identity: string, used?: number, over: Record<string, unknown> = {}
   status: used === undefined ? "unavailable" : "live",
   windows: used === undefined ? [] : [{ label: "five-hour", utilization: used, resetsAt: "2026-11-29T13:00:00.000Z", model: "Gemini" }],
   capturedAt: "2026-11-29T08:00:00.000Z",
+  poolMember: true,
   ...(used === undefined ? { error: "no usage reading from the gateway yet" } : {}),
   ...over,
 });
@@ -65,7 +66,7 @@ describe("the Gemini agent-pool row", () => {
   test("a pool with no member row is no pool, and no member has a figure: no active member is named", () => {
     expect(geminiPoolRow([])).toBeUndefined();
     expect(withGeminiPoolRow([])).toEqual([]);
-    const only = [{ toolName: "gemini", provider: "google", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable" }] as unknown as ToolLimitResult[];
+    const only = [{ toolName: "gemini", provider: "google", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable", gatewayPoolMember: true }] as unknown as ToolLimitResult[];
     expect(geminiPoolRow(only)!.identity.swapPool).toEqual({ accounts: [MEMBER] });
     expect(geminiPoolRow(only)!.error).toContain("none has a figure yet");
   });
@@ -73,11 +74,56 @@ describe("the Gemini agent-pool row", () => {
   test("adds the row once and never for another provider", () => {
     const claude = [{ toolName: "claude", provider: "anthropic", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable" }] as unknown as ToolLimitResult[];
     expect(withGeminiPoolRow(claude)).toBe(claude);
-    const gem = [{ toolName: "gemini", provider: "google", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable" }] as unknown as ToolLimitResult[];
+    const gem = [{ toolName: "gemini", provider: "google", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable", gatewayPoolMember: true }] as unknown as ToolLimitResult[];
     const once = withGeminiPoolRow(gem);
     expect(once.map((r) => r.identity.name)).toEqual([MEMBER, GEMINI_POOL_NAME]);
     expect(withGeminiPoolRow(once)).toBe(once);
     expect(geminiPoolIdentity([MEMBER], MEMBER).swapPool).toEqual({ accounts: [MEMBER], active: MEMBER });
+  });
+});
+
+describe("the pool holds only the rows the gateway marks as pool members", () => {
+  const rowsOf = (...raw: Array<ReturnType<typeof row>>) => raw.map((r) => mapGatewayLimitRow(r)!);
+  const PINNED = "sample-pinned";
+
+  test("a pinned blocked or retired login is no member and is never named active", () => {
+    const mapped = rowsOf(row("sample-a", 50), row(PINNED, 5, { poolMember: false }));
+    const pool = geminiPoolRow(mapped)!;
+    expect(pool.identity.swapPool).toEqual({ accounts: ["sample-a"], active: "sample-a" });
+    expect(pool.error).toContain("sample-a");
+    expect(pool.error).not.toContain(PINNED);
+    // Only a pinned row: a gateway that marks rows but has no member gives an empty pool, with its reason.
+    const none = geminiPoolRow(rowsOf(row(PINNED, 5, { poolMember: false })))!;
+    expect(none.identity.swapPool).toEqual({ accounts: [] });
+    expect(none.error).toContain("no member in the gateway pool");
+  });
+
+  test("an older gateway marks nothing: the local member list decides, and without it the row lists none and says why", () => {
+    const mapped = rowsOf(row("sample-a", 50, { poolMember: undefined }), row(PINNED, 5, { poolMember: undefined }));
+    expect(geminiPoolRow(mapped, ["sample-a"])!.identity.swapPool).toEqual({ accounts: ["sample-a"], active: "sample-a" });
+    const blind = geminiPoolRow(mapped)!;
+    expect(blind.identity.swapPool).toEqual({ accounts: [] });
+    expect(blind.error).toContain("older version");
+  });
+
+  test("the active member skips a revoked login and a member held as a whole, and keeps one held for a single model", () => {
+    const now = Date.parse("2026-11-29T08:00:00.000Z");
+    const hold = (until: string, over: Record<string, unknown> = {}) => [{ kind: "rate", until, reason: "RATE_LIMIT_EXCEEDED", ...over }];
+    const mapped = rowsOf(
+      row("sample-a", 10, { loginRevoked: true }),
+      row("sample-b", 20, { holds: hold("2026-11-29T09:00:00.000Z") }),
+      row("sample-c", 30, { holds: hold("2026-11-29T07:00:00.000Z") }),
+      row("sample-d", 40, { holds: hold("2026-11-29T09:00:00.000Z", { model: "gemini-x" }) }),
+    );
+    // sample-a is revoked and sample-b is held: sample-c (its hold ended) has the most headroom of those left.
+    expect(geminiPoolActive(mapped, now)).toBe("sample-c");
+    expect(geminiPoolActive(mapped.filter((r) => r.identity.name === "sample-d" || r.identity.name === "sample-a"), now)).toBe("sample-d");
+    expect(geminiPoolActive(mapped.filter((r) => r.identity.name === "sample-a" || r.identity.name === "sample-b"), now)).toBeUndefined();
+  });
+
+  test("a Gemini login cannot be named like the pool", () => {
+    expect(isGeminiIdentityName(GEMINI_POOL_NAME)).toBe(false);
+    expect(isGeminiIdentityName(MEMBER)).toBe(true);
   });
 });
 
@@ -104,6 +150,17 @@ describe("ais limits and /api/limits read the pool from the gateway rows", () =>
     expect(pool.rows[0]!.identity.swapPool?.accounts).toEqual([MEMBER, OTHER]);
     // The named read through the CLI source answers the pool too.
     expect((await fetchGeminiLimits(GEMINI_POOL_NAME, true, { fetch, secretsPath })).map((r) => r.identity.name)).toEqual([GEMINI_POOL_NAME]);
+  });
+
+  test("an older gateway: the pool is the local member list, and the row says so when this host has none", async () => {
+    const secretsPath = await secretsFile();
+    const old = adminFetch([row(MEMBER, 30, { poolMember: undefined }), row(OTHER, 60, { poolMember: undefined })]);
+    const withLocal = await loadGatewayLimits({ fetch: old, secretsPath, provider: "gemini", geminiPoolMembers: async () => [MEMBER] });
+    expect(withLocal.rows.find((r) => r.identity.name === GEMINI_POOL_NAME)!.identity.swapPool?.accounts).toEqual([MEMBER]);
+    const failed = await loadGatewayLimits({ fetch: old, secretsPath, provider: "gemini", geminiPoolMembers: async () => { throw new Error("store unreadable"); } });
+    const pool = failed.rows.find((r) => r.identity.name === GEMINI_POOL_NAME)!;
+    expect(pool.identity.swapPool?.accounts).toEqual([]);
+    expect(pool.error).toContain("older version");
   });
 
   test("another provider's read never gains a pool row, and a read of all providers adds only Gemini's", async () => {
