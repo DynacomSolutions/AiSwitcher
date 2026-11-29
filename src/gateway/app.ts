@@ -1675,6 +1675,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                   // The marker gives the long exhaustion hold of an ordinary proven 429, not the short rate-limit hold.
                   headers = new Headers(peeked.res.headers);
                   headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
+                  // The body reset time makes the hold last until the real reset, as for a first proven quota 429.
+                  const reset = subscriptionResetAt(peeked.bytes);
+                  if (reset !== undefined) {
+                    headers.set(SUBSCRIPTION_RESET_HEADER, String(reset));
+                    limitResets.push({ resetAtSec: reset, claim: "long" });
+                  }
                 }
               }
               if (!proven) return kept;

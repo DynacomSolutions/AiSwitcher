@@ -2495,6 +2495,33 @@ describe("automatic Codex pool reset proxy", () => {
       });
     });
 
+    // The proven Codex 429 on the replay holds the member until the reset in its body, not for the short retry-after.
+    test("a proven Codex 429 on the replay holds the member until the body reset time", async () => {
+      let clock = NOW.getTime();
+      deps.now = () => new Date(clock);
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      const resetsAt = Math.floor(NOW.getTime() / 1000) + 2 * 3600;
+      const replay = () => new Response(`{"error":{"type":"usage_limit_reached","message":"Weekly limit","resets_at":${resetsAt}}}`, { status: 429, headers: { "retry-after": "30" } });
+      // The first member holds for 2 h on its own retry-after, so only the restored member's hold is under test.
+      handler = () => seen.length === 1 ? refusal(first429, "7200") : replay();
+      await (await request()).arrayBuffer();
+      expect(recoveries).toBe(1);
+      expect(seen).toHaveLength(2);
+      // Past the 30 s retry-after and the 60 s short hold, inside the 5 min wait and the source read interval, before the body reset time.
+      // The new readings show room, so the wait ends. Only the hold keeps the members out.
+      clock += 2 * 60_000;
+      usage.a = live(10);
+      usage.b = live(10);
+      handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+      const later = await request();
+      await later.arrayBuffer();
+      // Both members stay held until the real reset: no provider call and no second renewal.
+      expect(later.status).toBe(429);
+      expect(seen).toHaveLength(2);
+      expect(recoveries).toBe(1);
+    });
+
     // A short rate limit says nothing about the quota: the pool was just restored, so no 5 min wait may start.
     test("a short rate-limit 429 on the replay keeps the restored member and starts no wait", async () => {
       let recoveries = 0;
