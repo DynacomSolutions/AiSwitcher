@@ -1,4 +1,9 @@
-export type GatewayProvider = "claude" | "codex" | "kimi" | "grok" | "zai" | "ali" | "opencode" | "gemini";
+/**
+ * Every provider the gateway serves: the one runtime list. Console pages and APIs that list providers derive from it, so a new
+ * provider shows up everywhere at once. Add a provider here and the compiler lists every table that must answer for it.
+ */
+export const GATEWAY_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"] as const;
+export type GatewayProvider = (typeof GATEWAY_PROVIDERS)[number];
 
 /** Kimi and Z.AI choose one style; the other providers have a fixed style. */
 export type ApiStyle = "anthropic" | "openai" | "gemini";
