@@ -119,6 +119,38 @@ describe("zai effective style", () => {
 
 });
 
+// Spellings that must classify the same way in routeFor (upstream base) and effectiveStyle (usage tap, error shape).
+const SPELLINGS = [
+  "/chat/completions", "/v1/chat/completions", "/chat/completions/", "/v1/chat/completions/", "//chat//completions", "/v1//chat//completions//",
+  "/Chat/Completions", "/CHAT/COMPLETIONS", "/%43HAT/completions", "/%63hat/%43ompletions", "/%2563hat/completions", "/%252563hat/completions",
+  "/chat/completions;x", "/chat/completions/;x", "/chat/completions/;x/", "/chat/completions/%3B/", "/chat/completions/%3bx/", "/v1/chat/completions//;a//",
+  "/chat/completions/;a/;b/", "/chat/completions/;a/;b", "/%3Bx/chat/completions", "/;x/chat/completions", "/v1;a/chat/completions", "/v1/;a/chat/completions",
+  "/v1/messages", "/V1/Messages", "/v1/messages/", "/v1/messages;x", "/v1/messages/;x/", "/v1/messages/%3B/", "/v1/%6dessages", "/v1/messages/count_tokens",
+  "/v1/messages/count_tokens/", "/v1/MESSAGES/Count_Tokens", "/v1/messages/count_tokens/;x/", "/v1/messages//;a//", "/v1/other", "/v1/chat/completions/extra",
+  "/chat/completions/%2e", "/chat/completions/%2F", "/v1/chat/completions%00", "/v1/messages%3Bx/",
+];
+
+describe("zai base family and usage tap come from one classification", () => {
+  for (const appStyle of ["anthropic", "openai"] as const) {
+    test(`${appStyle} app: the route base and the style agree for every spelling`, () => {
+      expect(SPELLINGS.length).toBeGreaterThanOrEqual(30);
+      for (const path of SPELLINGS) {
+        const style = effectiveStyle("zai", appStyle, "POST", path);
+        const route = routeFor("zai", style, "POST", path);
+        const openaiBase = route?.kind === "upstream" && route.url.startsWith(OPENAI_BASE);
+        // A chat route is the OpenAI base with the openai tap. Anything else goes to the base of its style: the app's own, or Anthropic for a messages path.
+        const baseFamily = openaiBase ? "openai" : style;
+        expect({ path, style, baseFamily }).toEqual({ path, style, baseFamily: style });
+        if (openaiBase) expect({ path, style }).toEqual({ path, style: "openai" });
+        // The other way: a style that differs from the app's can only come from a path whose route agrees with it.
+        if (style !== appStyle) expect({ path, openaiBase }).toEqual({ path, openaiBase: style === "openai" });
+        // A GET never changes the style.
+        expect(effectiveStyle("zai", appStyle, "GET", path)).toBe(appStyle);
+      }
+    });
+  }
+});
+
 describe("zai chat completions on an Anthropic-style app", () => {
   for (const path of ["/chat/completions", "/v1/chat/completions"]) {
     test(`POST ${path} goes to the OpenAI base; SSE passes through unchanged and the openai-chat tap records usage`, async () => {
@@ -136,6 +168,20 @@ describe("zai chat completions on an Anthropic-style app", () => {
 
   for (const path of ["/Chat/Completions", "/chat/completions;x", "/%63hat/completions", "/v1/CHAT/completions"]) {
     test(`POST ${path} goes to the OpenAI base and records usage with the openai-chat tap`, async () => {
+      await addApp(app("agents-zai", "anthropic"));
+      reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
+      const res = await post("agents-zai", path, { model: "glm-fixture", stream: true, messages: [{ role: "user", content: "hi" }] });
+      expect(res.status).toBe(200);
+      expect(urls).toEqual([`${OPENAI_BASE}/chat/completions`]);
+      expect(await res.text()).toBe(OPENAI_SSE);
+      const r = await rows();
+      expect(r).toHaveLength(1);
+      expect(r[0]).toMatchObject({ status: "ok", inputTokens: 21, outputTokens: 8, stopReason: "stop" });
+    });
+  }
+
+  for (const path of ["/chat/completions/;x/", "/chat/completions/%3B/", "/v1/chat/completions//;a//"]) {
+    test(`POST ${path} goes to the OpenAI base and records 21/8 tokens (no ledger bypass)`, async () => {
       await addApp(app("agents-zai", "anthropic"));
       reply = () => new Response(OPENAI_SSE, { headers: { "content-type": "text/event-stream" } });
       const res = await post("agents-zai", path, { model: "glm-fixture", stream: true, messages: [{ role: "user", content: "hi" }] });

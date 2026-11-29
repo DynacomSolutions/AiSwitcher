@@ -162,14 +162,31 @@ const ZAI_MESSAGES_PATH = /^\/v1\/messages(?:\/count_tokens)?$/;
  */
 export function effectiveStyle(provider: GatewayProvider, appStyle: ApiStyle, method: string, rest: string): ApiStyle {
   if (provider !== "zai" || method.toUpperCase() !== "POST") return appStyle;
-  // The same normal form that routeFor gives specialRoute (decoded, lower case, `;...` removed), so a path that reaches an
-  // upstream base always gets the matching usage tap and error shape. A path that has no normal form keeps its own spelling.
-  const orig = collapseSlashes(rest);
+  return zaiPathFamily(classifiedPath(rest).path) ?? appStyle;
+}
+
+const stripTrailingSlash = (p: string): string => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+
+/**
+ * The one classification of a request path, used by routeFor and effectiveStyle alike so that the two cannot drift:
+ * `orig` is the client's spelling (slashes collapsed, one trailing `/` removed), `n` its normal form (decoded, lower case,
+ * `;...` removed; undefined when it has none) and `path` the form that routes are matched on. A path whose last segment
+ * is empty after normalising (`/chat/completions/;x/`) loses that trailing `/` here, in the one place.
+ */
+export function classifiedPath(rest: string): { orig: string; n: ReturnType<typeof normalisePath>; path: string } {
+  const orig = stripTrailingSlash(collapseSlashes(rest));
   const n = normalisePath(orig);
-  const path = (n ? n.norm : orig).replace(/(.)\/$/, "$1");
+  return { orig, n, path: n ? stripTrailingSlash(n.norm) : orig };
+}
+
+/**
+ * The upstream family of a zai POST path in its classified form. routeFor sends a chat path to the OpenAI base by this
+ * function, and effectiveStyle takes the tap and error style from the same function, so base and tap always agree.
+ */
+export function zaiPathFamily(path: string): ApiStyle | undefined {
   if (ZAI_CHAT_PATH.test(path)) return "openai";
   if (ZAI_MESSAGES_PATH.test(path)) return "anthropic";
-  return appStyle;
+  return undefined;
 }
 
 /** The model-list URL for a provider, or "serve" when the gateway answers itself. `id` is "" or "/<model id>". */
@@ -201,8 +218,8 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
 /** Decides whether `rest` (the path after the app name) is one of the special routes. Undefined: plain pass-through. */
 export function routeFor(provider: GatewayProvider, style: ApiStyle, method: string, rest: string): Route | undefined {
   const m = method.toUpperCase();
-  const strip = (p: string): string => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
-  const orig = strip(collapseSlashes(rest));
+  const strip = stripTrailingSlash;
+  const { orig, n, path: classified } = classifiedPath(rest);
   const strict = provider === "claude" || provider === "codex";
   if (provider === "gemini") {
     // Only the public Gemini model calls and lists are served. Every other path would reach a Google endpoint with a member's login.
@@ -217,9 +234,8 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
     const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
     if (models) return modelsRoute(provider, style, models[1] ?? "");
   }
-  const n = normalisePath(orig);
   if (!n) return strict ? { kind: "deny", status: 404 } : specialRoute(provider, style, m, orig, orig);
-  let path = strip(n.norm);
+  let path = classified;
   let origPath = orig;
   let backend = false;
   if (provider === "codex" && n.nsegs[1] === "backend-api") {
@@ -277,7 +293,7 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
   }
   if (m === "POST") {
     // Chat completions go to Z.ai's OpenAI base whatever the app's style; `/v1` is not part of that base's path (see effectiveStyle).
-    if (provider === "zai" && ZAI_CHAT_PATH.test(path)) return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/chat/completions`, side: false };
+    if (provider === "zai" && zaiPathFamily(path) === "openai") return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/chat/completions`, side: false };
     if (provider === "kimi") {
       const k = /^(?:\/v1)?\/(search|fetch)$/.exec(path);
       if (k) return { kind: "upstream", url: `${KIMI_V1}/${k[1]}`, side: true };
