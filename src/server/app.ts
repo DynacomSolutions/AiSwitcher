@@ -23,7 +23,7 @@ import { HttpError } from "./types.ts";
 import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli/usage/breakdown-snapshot.ts";
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
-import type { LoginFlowManagerLike } from "./types.ts";
+import type { LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
@@ -127,6 +127,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayEnsure?: GatewayEnsureLike;
   /** Test seam for the gateway renewal state on GET /api/auth/refresh; defaults to the gateway admin API. */
   gatewayRenewal?: () => Promise<GatewayRenewalView>;
+  /** Test seam for GET /api/identities; defaults to the wrapped tools' registries plus the gateway-only providers (gemini). */
+  registries?: () => Promise<RegistriesDto>;
   /** Test seam: "tool/identity" keys of pools (they hold no login); defaults to the registries. */
   poolKeys?: () => Promise<Set<string>>;
   /** Test seam for POST /api/limits/claude/:identity/resets/:grant; defaults to Anthropic's reset endpoint. */
@@ -339,7 +341,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   /* ------------------------------- identities ------------------------------ */
 
-  app.get("/api/identities", async (c) => c.json(await listRegistries()));
+  app.get("/api/identities", async (c) => c.json(await (deps.registries ?? (() => listRegistries()))()));
   // Adds a login slot through the gateway store (never a host file); the Auth page's Login button signs it in.
   app.post("/api/gateway/identities/:tool", async (c) =>
     c.json(await (deps.gatewayIdentityAdd ?? ((t, b) => addGatewayIdentity(t, b)))(decodeSegment(c.req.param("tool")), await c.req.json().catch(() => undefined)), 201),

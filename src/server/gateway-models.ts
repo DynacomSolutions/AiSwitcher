@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import type { ModelsCheckEntry, ModelsCheckReport } from "../gateway/models-check.ts";
 import { isEntryId } from "../gateway/models-check.ts";
 import { gatewayAdminConfig } from "./gateway-apps.ts";
+import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { HttpError } from "./types.ts";
 
 export interface GatewayModelsDeps {
@@ -36,7 +37,7 @@ export interface ModelsDetail {
   entry?: ModelsCheckEntry;
 }
 
-const PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"];
+const PROVIDERS: readonly string[] = GATEWAY_PROVIDERS;
 
 export function indexRow(e: ModelsCheckEntry): ModelsIndexRow {
   const failed = e.upstream.stages.find((s) => !s.ok);

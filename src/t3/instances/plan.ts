@@ -6,7 +6,12 @@
 //   kimi, zai:     ACP only, `t3-<provider>-<x>-acp`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
-/** The fields of one gateway app (`GET /apps`) that the plan reads. */
+/**
+ * The fields of one gateway app (`GET /apps`) that the plan reads. The plan works for either app style (anthropic or openai):
+ * a zai app of either style gives the same `-acp` instance, because the gateway routes a Z.ai request by its path family
+ * (`effectiveStyle` in `src/gateway/routes.ts`). The glm-acp-agent speaks OpenAI chat completions to `agents-zai`
+ * (Anthropic style) and the gateway sends it to the OpenAI base. `t3-zcode-*` instances are never planned here.
+ */
 export interface GatewayApp {
   name: string;
   provider: string;

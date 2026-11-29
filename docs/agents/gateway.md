@@ -293,7 +293,16 @@ back; meeting it is the app's job.
 - **grok** (openai style): Chat Completions. The endpoint answers 426 to a caller
   with no Grok CLI version; send the header `x-grok-client-version: 1.0.70` (any
   version from 1.0.13 up).
-- **zai** (anthropic or openai): choose the style that matches your SDK.
+- **zai** (anthropic or openai): choose the style that matches your SDK. Z.ai serves both protocols
+  with one key, so the gateway routes a POST by its path family (`effectiveStyle` in `src/gateway/routes.ts`),
+  whatever the app's style is. `POST /chat/completions` and `/v1/chat/completions` go to
+  `https://api.z.ai/api/coding/paas/v4/chat/completions` (OpenAI error shape, `openai-chat` usage tap).
+  `POST /v1/messages` and `/v1/messages/count_tokens` go to `https://api.z.ai/api/anthropic` (Anthropic
+  error shape, `anthropic` tap). Any other path keeps the app's style; model lists are unchanged. This lets the
+  T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI chat client) use the Anthropic-style pool app
+  `agents-zai` without a style change on the app. Before this rule the request went to
+  `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
+  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
 - **ali** (anthropic style only): Alibaba Token Plan. UNPROVEN: the route is
   written from the Anthropic-compatible base URL and an inferred `x-api-key`
   header, and has never been run against the live endpoint (no ali identity on

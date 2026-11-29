@@ -1,4 +1,4 @@
-import type { GatewayProvider } from "./types.ts";
+import { GATEWAY_PROVIDERS, type GatewayProvider } from "./types.ts";
 
 export const POOL_RESET_THRESHOLD = 90;
 export const POOL_THRESHOLDS_PATH = "/limits/pool-thresholds";
@@ -23,7 +23,7 @@ export function withPoolResetDeadline<T>(
   return Promise.race([deadline, operation(controller.signal)]).finally(() => clearTimeout(timer));
 }
 
-const gatewayProviders: ReadonlyArray<GatewayProvider> = ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode"];
+const gatewayProviders: ReadonlyArray<GatewayProvider> = GATEWAY_PROVIDERS;
 
 export function validPoolRoute(tool: string, pool: string): boolean {
   return gatewayProviders.some((provider) => provider === tool) &&

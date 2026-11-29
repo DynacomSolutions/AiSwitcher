@@ -221,7 +221,10 @@ export interface RetireResultDto extends RegistryDto {
 }
 
 export interface RegistryDto {
-  toolName: ToolName;
+  /** `gemini` is a gateway-only provider: no wrapper, so its row is read-only. */
+  toolName: ToolName | "gemini";
+  /** True when the identities come from the gateway member store and wrapper actions do not apply. */
+  readOnly?: true;
   path: string;
   identities: IdentityDto[];
   chromeProfileOverrides?: ChromeProfileOverrideDto[];

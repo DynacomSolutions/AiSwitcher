@@ -134,6 +134,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `~/.ais/config/gemini-oauth.json`) on the GATEWAY pods too, not only on the console host: the keep-alive cannot renew without
   them. Logs, DTOs and errors carry the 16 hex digit refresh-token fingerprint only.
 
+- Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
+  `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider
+  with no tool config (`GATEWAY_ONLY_READERS` in `src/server/registries.ts`, today gemini, read from the member store through
+  `loadRegistryFor`). The Identities page shows it without wrapper actions. A new gateway provider with no wrapper fails to compile until
+  it has a reader. `GATEWAY_IDENTITY_TOOLS`, `DB_SESSION_TOOLS` and `GATEWAY_REFRESH_TOOLS` stay wrapped-tool lists on purpose; each
+  carries a comment that says why gemini is not in it. `GATEWAY_PROVIDERS` also feeds `GET /api/models` and the pool limits routes.
+
 ## Console image
 
 - The image builds in `.github/workflows/ais-console-image.yml` and publishes to `ghcr.io/dynacomsolutions/ais-console`. Read `release.md` ("AIS console image") first.
