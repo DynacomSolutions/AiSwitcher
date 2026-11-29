@@ -509,7 +509,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     `GXU_FIVE_HOURLY` and `GXU_WEEKLY` only (CodexBar `gemini-web.ts` lines 86 to 87 and `docs/gemini.md`). No call AIS can make with an
     OAuth grant is needed for more. When Google sends no weekly figure the reading carries the note `Google gave no weekly limit (its
     answer names: 5-hour); only the 5-hour limit is shown`. A weekly figure is never invented. With no 5-hour figure (Gemini or third-party) the reading is
-    an `unavailable` row with the reasons (and the verification step when Google asked for it), not a per-model fallback.
+    an `unavailable` row with the reasons, not a per-model fallback.
   - *Gemini CLI quota call: not used (row 24.444).* The open-source `@google/gemini-cli` v0.67.0 reads quota with `retrieveUserQuota
     {"project"}` on the production host (`cloudcode-pa.googleapis.com`, method `v1internal:retrieveUserQuota`). It is the call behind
     `/stats`: `refreshUserQuota` in
@@ -605,23 +605,17 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
     `fetchAvailableModels` still worked) was first read as "the account owner must verify the account". That reading was wrong for the proved case: Google refused the
     client identity (see "The one User-Agent"), and the same account answered 200 with `antigravity/1.0`. If Google still answers it with
-    the proved `User-Agent`, the note carries the step that Google names. One rule detects it everywhere
+    the proved `User-Agent`, the reading says only what happened. One rule detects it everywhere
     (`googleErrorDetail` and `geminiValidationRequired`): an `ErrorInfo` detail with the reason `VALIDATION_REQUIRED`. The words of the
-    message alone never count. The note then adds "Google wants the account
-    verified: open <url> while signed in as this account, then the 5h and weekly buckets show". The link comes from, in order, a metadata key
-    of an `error.details[]` entry (`validation_url`; also `verify_url`, `verification_url` and `appeal_url`, in any case, with `_`, `-` or
-    no separator, so `appealUrl` counts), a `links[].url` of a Help detail, or the first link in the message (cortexkit antigravity-auth and
-    OmniRoute read the same places). Only `https` links on `accounts.google.com` or `support.google.com` pass
-    (`googleVerificationUrl`: no credentials, no port, at most 2048 characters; every query key, and every `key=value` fragment part, that names a secret is dropped before the link is stored or shown: `access_token`, `id_token`, `refresh_token`, `token`, `key`, `password`, `code`, `secret` and any `*_token`, `*_key`, `*_secret`). Every other host fails, `www.google.com/url` (an open
-    redirector) and `sites.google.com` (user content) included, and is never shown. With no link the note says to open the
-    Antigravity or Gemini app as this account once. The link can carry account ids. It appears in the note, in the `error` of an
-    `unavailable` reading and in the stored failure text that the Limits page shows (`lastFailure`; `redactKeepingVerificationLinks` in `usage-source.ts` keeps a verified link whole, while other text goes through `redactText`). It never reaches a log line.
-    The `gemini-quota-summary-refused` line has `validationRequired` and `validationUrlHost` (host only). The `usage-read` line and the
+    message alone never count. Owner order, 29 Nov 2026: no verification text anywhere, and nobody is asked to verify. The `error` of the
+    `unavailable` reading (and so the stored failure text that the Limits page shows, `lastFailure`) is the plain fact
+    `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)` (`describeRefusal`): no link, no step for the owner, no sign-in
+    instruction and no Google message text. `googleErrorDetail` keeps no link and no message for this reason. The
+    `gemini-quota-summary-refused` line has `validationRequired` and no host. The `usage-read` line and the
     request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
     the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
     link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
-    `upstream_validation_required`; the member is not held, blocked or retried (reporting only). The console Auth page shows the stored grant state
-    only, so the Limits page note is where the owner sees this.
+    `upstream_validation_required`; the member is not held, blocked or retried (reporting only).
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` or `Third-party` (the two scopes shown now; the
     `Third-party` group is Google's "Claude and GPT models"). `Argon` windows are not read; the scope code stays for model matching. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.

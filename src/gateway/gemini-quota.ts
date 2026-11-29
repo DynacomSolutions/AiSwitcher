@@ -8,8 +8,6 @@ import {
   missingScope,
   parseQuotaSummary,
   redactedErrorDetails,
-  validationRequiredText,
-  validationUrlHost,
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
@@ -30,8 +28,8 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  * `retrieveUserQuota` call is NOT made (see `docs/agents/gateway.md`, "Gemini CLI quota call: not used"). The reading is real data
  * from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the usage source then keeps the last
  * good figure as stale and the limits page shows the reason. When Google gives no weekly limit, the reading says so in `note`; a
- * weekly figure is never invented. When Google refuses the call with `VALIDATION_REQUIRED`, the note (or the error) holds the account
- * verification step.
+ * weekly figure is never invented. When Google refuses the call with `VALIDATION_REQUIRED`, the error is the plain fact
+ * `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)`: no link, no step for the owner and no Google text.
  */
 
 const READ_TIMEOUT_MS = 10_000;
@@ -101,11 +99,6 @@ function unknownBucketText(b: GeminiQuotaBucket): string {
   return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
-/** The host of the verification link in a refusal, for the log (the host only: the full link can carry account ids). */
-function hostOf(detail: GoogleErrorDetail | undefined): string | undefined {
-  return validationUrlHost(detail?.validationUrl);
-}
-
 type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: unknown[] };
 
 /**
@@ -114,6 +107,8 @@ type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http
  */
 export function describeRefusal(method: string, http: number, detail?: GoogleErrorDetail): string {
   if (!detail) return `${method} answered HTTP ${http}`;
+  // A VALIDATION_REQUIRED refusal is reported as a plain fact: no link, no step for the owner, no Google text.
+  if (detail.validationRequired) return `Google refused the ${method === GEMINI_QUOTA_METHOD ? "quota read" : "call"} (HTTP ${http} VALIDATION_REQUIRED)`;
   const tail = [detail.reason, detail.message].filter((p): p is string => Boolean(p));
   const words = `HTTP ${http}${detail.status ? ` ${detail.status}` : ""}${tail.length > 0 ? `: ${tail[0]}${tail[1] ? ` (${tail[1]})` : ""}` : ""}`;
   return missingScope(detail) ? `${words}; the login lacks a Google scope, sign in again on the console Auth page` : words;
@@ -242,21 +237,16 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   } else {
     why = summary.error;
     if (summary.http !== undefined) {
-      const urlHost = hostOf(summary.detail);
-      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true, ...(urlHost ? { validationUrlHost: urlHost } : {}) } : {}) }));
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true } : {}) }));
     }
     logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
   }
-  // Google asks the owner to verify the account: the note says how (the link may carry account ids, so it stays out of every log line).
-  const verify = summary.ok ? undefined : summary.detail?.validationRequired ? summary.detail : undefined;
-  const verifyText = verify ? validationRequiredText(verify.validationUrl) : undefined;
-  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure` : "Google gave no 5-hour limit")}${verifyText ? `. ${verifyText}` : ""}`);
+  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure` : "Google gave no 5-hour limit")}`);
   const notes: string[] = [];
   if (!hasLabel(windows, SEVEN_DAY)) {
     const names = [...offered].sort().map(windowText).join(", ");
     notes.push(`Google gave no weekly limit${names ? ` (its answer names: ${names})` : ""}; only the 5-hour limit is shown`);
   }
-  if (verifyText) notes.push(verifyText);
   if (unknown.length > 0) notes.push(`Share not given by Google, not used for any decision: ${unknown.join("; ")}`);
   const note = notes.length > 0 ? notes.join(". ") : undefined;
   // No `maxUtilization`: a window limits one family of models only. The reserve and the pick read the windows that apply to the
