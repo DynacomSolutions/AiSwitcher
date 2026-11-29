@@ -172,27 +172,62 @@ empirically on this machine, 2026-07-17:
   section of `docs/agents/claude-swap-pools.md`).
 
 
-### grok 1.0.79 upstream capture (2026-11-30, partial, unfinished)
+### grok 1.0.79 upstream capture (2026-11-30) and the two-host design
 
-Row 25.457. Method: the real `grok` binary ran in a sandbox (own `HOME` and
-`GROK_HOME`), with synthetic `XAI_API_KEY` and two local capture servers, one
-per base URL variable. No live call. Result for API-key mode:
+Row 25.457. Method: the `grok` binary (1.0.79) ran in a sandbox with its own `HOME`
+and `GROK_HOME`, a synthetic `XAI_API_KEY` and two local stub servers, one per base
+URL variable. No live call. The full report is outside the repository
+(`.data/DynacomSolutions/AiSwitcher/scratch/20261130-grok-capture/REPORT.md`).
+
+Proved facts (API-key mode):
+
+- grok keeps each base URL as it is and appends only the last path segment. It never
+  adds `/v1`. Both variables must end in `/v1`, and they must differ in path.
 
 | Base URL variable | Meant for | Paths seen |
 | --- | --- | --- |
-| `GROK_CLI_CHAT_PROXY_BASE_URL` (default `cli-chat-proxy.grok.com/v1`) | CLI chat proxy | `POST /responses` (title generation) |
-| `GROK_XAI_API_BASE_URL` (default `api.x.ai/v1`) | xAI API | `GET /`, `GET /api-key`, `GET /models`, `POST /chat/completions` |
+| `GROK_CLI_CHAT_PROXY_BASE_URL` (default `cli-chat-proxy.grok.com/v1`) | Chat proxy | `POST /responses` (SSE) |
+| `GROK_XAI_API_BASE_URL` (default `api.x.ai/v1`) | xAI API | `GET /models`, `GET /api-key`, `POST /chat/completions` (SSE), `POST /tokenize-text` |
 
+- `POST <chat proxy>/responses` makes the session title with the fixed model `grok-4.6`.
+  It also carries the whole chat turn when the model list fails.
+- `POST <xai>/chat/completions` is the chat turn. `GET <xai>/models` is an OpenAI model
+  list, and its first entry is the default model. `POST <xai>/tokenize-text` is telemetry
+  (only with telemetry on). `GET <xai origin>/` carries no key. `/billing` was not called.
 - Every call sends `Authorization: Bearer`. Chat calls also send `x-grok-client-version`
   and other `x-grok-*` headers.
-- T3 sets both variables to the same gateway app URL (`src/t3/instances/sync.ts`).
-  The gateway then sends every path it has no special route for to
-  `cli-chat-proxy.grok.com/v1` (`grokAdapter.upstreamBase`). So `GET /api-key` and
-  `GET /` reach the proxy host, where nginx answers 404. This is the cause of the
-  `upstream_error` 404 rows. `/responses`, `/chat/completions` and `/models` reach
-  a host that serves them.
-- Not done: sign-in (OAuth) mode capture (the sandbox `auth.json` was not accepted), the
-  gateway fix, tests, and the removal of `GROK_UPSTREAM_BASE_UNPROVEN`.
-- Open design point: both variables carry one URL, so the gateway cannot tell which base
-  a request used. A fix must route by path, or give the two variables different path
-  prefixes.
+- Errors on `POST /chat/completions`: a 429 gets one retry after about 2.3 s, then grok
+  exits 1. A 401, a 403 and a 404 get no retry. A 404 on `chat/completions` is the live
+  fault of row 25.457: T3 set both variables to the bare app URL, so the gateway sent the
+  xAI paths to the chat proxy host, where nginx answered 404.
+- Risk: when `GET <xai>/models` fails, grok falls back to its embedded `grok-4.6` and sends
+  the chat turn through `/responses` on the chat proxy. The xAI model list must work.
+
+Design (the gateway fix):
+
+- T3 sets two values (`src/t3/instances/sync.ts`, the `acp-grok` branch of `applyAcp`):
+  `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` and
+  `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`.
+- The gateway routes by app path prefix (`grokHostOf` and `grokHostRoute` in
+  `src/gateway/routes.ts`). `/xai/<rest>` goes to `https://api.x.ai/v1/<rest>` and
+  `/cli-chat-proxy/<rest>` to `https://cli-chat-proxy.grok.com/v1/<rest>`. The two bases are
+  the constants `GROK_XAI_BASE` and `GROK_CHAT_PROXY_BASE` in `src/gateway/providers/grok.ts`.
+- Under either prefix: `GET /models` is the pool list of that host (the union over the
+  app's members, `models-union.ts`); `GET /api-key` and `POST /tokenize-text` are side calls
+  (forwarded with the member's key, their errors never touch the pool, counted against the
+  side daily limit); a POST of `/responses` or `/chat/completions` is a model call (model
+  from the body, ledger, caps, pool pick and failover).
+- The bare form (an instance whose two variables are the bare app URL) keeps its behaviour:
+  every path goes to the chat proxy, and no path selects the xAI API. The built-in grok
+  driver (`t3-grok-<identity>`) keeps the bare app URL.
+- Tests: `test/gateway/grok-two-hosts.test.ts` and `test/t3/instances-sync-grok.test.ts`.
+
+Not proved:
+
+- Sign-in (OAuth) mode: the token and userinfo paths and bases were not seen on the wire.
+  The pods do not use that mode (`XAI_API_KEY` is the gateway app token).
+- The interactive TUI mode and the `grok agent` subcommands.
+- `Retry-After` behaviour (one sample each), the shape grok reads from `/api-key` and from
+  `/tokenize-text`, and whether the usage chunk of the SSE is required.
+- Behaviour against the two upstream hosts: no live call was made from the sandbox. Whether
+  the chat proxy accepts an API key for a chat turn (`/responses`) is not known.

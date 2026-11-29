@@ -329,7 +329,11 @@ back; meeting it is the app's job.
   matches your SDK. kimi-code (`type = "kimi"`) speaks the OpenAI-style API under `/v1` whatever style the app has.
 - **grok** (openai style): Chat Completions. The endpoint answers 426 to a caller
   with no Grok CLI version; send the header `x-grok-client-version: 1.0.70` (any
-  version from 1.0.13 up).
+  version from 1.0.13 up). Grok 1.0.79 talks to two upstream hosts
+  (`src/gateway/providers/grok.ts`): the chat proxy `https://cli-chat-proxy.grok.com/v1`
+  (`GROK_CHAT_PROXY_BASE`, the base of every bare app path) and the xAI API
+  `https://api.x.ai/v1` (`GROK_XAI_BASE`). The app path prefix selects the host. See
+  "grok, two upstream hosts" under "Extra routes".
 - **zai** (anthropic or openai): choose the style that matches your SDK. Z.ai serves both protocols
   with one key, so the gateway routes a POST by its path family (`effectiveStyle` in `src/gateway/routes.ts`),
   whatever the app's style is. `POST /chat/completions` and `/v1/chat/completions` go to
@@ -682,6 +686,23 @@ speech call is not a model call); the daily token cap does.
   an upstream quota answer passes through unchanged.
 - **kimi** `POST /search` and `POST /fetch` (also under `/v1`), sent to the Kimi
   Coding `search` and `fetch` services. UNPROVEN live.
+- **grok, two upstream hosts** (`grokHostOf` and `grokHostRoute` in `src/gateway/routes.ts`).
+  Grok 1.0.79 keeps each of its two base URL variables as it is and appends one path segment:
+  `GROK_CLI_CHAT_PROXY_BASE_URL` is the chat proxy and `GROK_XAI_API_BASE_URL` the xAI API.
+  `ais gateway t3-instances sync` gives the ACP twin the values `<app URL>/cli-chat-proxy/v1`
+  and `<app URL>/xai/v1` (`src/t3/instances/sync.ts`). The app path prefix names the host:
+  `/xai/<rest>` goes to `https://api.x.ai/v1/<rest>` and `/cli-chat-proxy/<rest>` to
+  `https://cli-chat-proxy.grok.com/v1/<rest>`. A `v1` segment of the client after the prefix is
+  dropped, because each base holds its version. Under either prefix, `GET /models` (and
+  `/models/<id>`) is the pool list of that host, `GET /api-key` and `POST /tokenize-text` are
+  side calls (forwarded with the member's key, their errors never touch the pool, counted
+  against the side daily limit), `GET /billing` keeps its account rule, and a POST of
+  `/responses` or `/chat/completions` is a model call (model from the body, ledger, caps, pool
+  pick and failover). Any other path under a prefix is sent on as a bare path is. The bare
+  prefix names nothing (404). The bare form (an instance whose two variables are the app URL
+  itself) keeps its behaviour: every path goes to the chat proxy, and no path selects the xAI
+  API. The built-in grok driver (`t3-grok-<identity>`) keeps the bare app URL. Sources and the
+  open points: docs/agents/tools-grok-kimi.md, "grok 1.0.79 upstream capture".
 - **codex** `POST /v1/audio/transcriptions` (or `/transcribe`), sent to ChatGPT's
   `backend-api/transcribe` with the multipart body untouched. UNPROVEN live.
 - **Account API, forwarded with the member's login** (`kind: "account"`, `src/gateway/account.ts`). One rule for every
@@ -712,8 +733,8 @@ speech call is not a model call); the daily token cap does.
     Codex 0.166 reads `account/rateLimits/read` from `<chatgpt_base_url>/wham/usage` when its config sets `chatgpt_base_url`
     and `auth.json` holds a placeholder ChatGPT login whose `access_token` is the app token (how T3 Code shows limits).
   - **kimi** `GET /usages` (`api.kimi.com/coding/v1/usages`), **zai** `GET /api/monitor/*` (`api.z.ai`), **opencode**
-    `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`): forwarded
-    with the member's login. **ali** has no account endpoint AIS calls with the model key (ali usage needs a console
+    `GET /usage` (`opencode.ai/zen/go/v1/usage`), **grok** `GET /billing` (`cli-chat-proxy.grok.com/v1/billing`, or the xAI
+    host under the `/xai/` prefix): forwarded with the member's login. **ali** has no account endpoint AIS calls with the model key (ali usage needs a console
     cookie, not the API key): `/usage`, `/usages` and `/billing` answer 404 and nothing is sent.
   - **No usable login**: a pinned identity that is unknown, retired, logged out, unmanaged or without a credential, and a pool
     with no member (or with every member logged out), answer 409. A pinned app gets the reason; a pool app gets a generic text
@@ -822,8 +843,8 @@ under `~/.t3/gateway/` (`T3CODE_HOME` honoured), and reads the ZCode ACP launche
   the gateway's context and output limits when present. Rules of other providers, `manualProviderModelRules` and every other
   key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model.
 
-Clients that list models themselves are not written. grok-build fetches the gateway list into its own `models_cache.json`,
-and Codex fetches it through its CLI (the pool list is the union of the members). The glm-acp-agent advertises a built-in
+Clients that list models themselves are not written. grok-build fetches the gateway list (`GET <xai base>/models`, the
+pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members). The glm-acp-agent advertises a built-in
 list (or `ACP_GLM_AVAILABLE_MODELS`), but T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch
 that list. It is left as it is.
 
