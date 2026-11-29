@@ -407,7 +407,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `AGY_CLI_FORCE_FILE_STORAGE` or `AGY_ACP_FORCE_FILE_STORAGE`), `HTTPS_PROXY=http://agy@<connect proxy>` and `NO_PROXY=<host of the
   gateway URL>`. The proxy URL is the sync option `connectProxyUrl`, else the environment variable `AIS_GATEWAY_CONNECT_PROXY_URL`
   (a pod chart sets it), else the gateway base on port 47132 (`deriveT3ConnectProxyUrl`). With no proxy URL known, the entry has
-  no `HTTPS_PROXY` and the sync item says why. The entry holds no `AGY_LLM_GATEWAY_URL` and no `AGY_LLM_GATEWAY_API_KEY`: with them
+  no `HTTPS_PROXY`. The sync item says why, and the audit fails the entry: agy would send the app token to Google. The entry holds
+  no `AGY_LLM_GATEWAY_URL` and no `AGY_LLM_GATEWAY_API_KEY`: with them
   agy uses its gateway mode (the public Gemini API), also with the flag (proved with agy 1.5.20, run R13).
   A host writes the placeholder login file `<instance folder>/antigravity-cli/antigravity-oauth-token` (mode 0600, written again
   only when its text differs). Its `token.access_token` is the gateway app token: agy sends it as `Authorization: Bearer` and the
@@ -435,7 +436,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
   The audit judges the form that `commandArgs` names; a mix of the two forms fails on the arguments. A gemini instance in the
   google form also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set;
-  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is set without the user `agy`; a file that looks
+  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is not set or has no user `agy` (agy then sends
+  the app token to Google); `NO_PROXY` is not set; a file that looks
   like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
   `antigravity-acp/` or the legacy `.gemini/` folder of the instance; the placeholder holds a Google token (an access token that
   starts with `ya29.`, a refresh token that starts with `1//`) or is not the gateway placeholder (an access token with the `aisg_`

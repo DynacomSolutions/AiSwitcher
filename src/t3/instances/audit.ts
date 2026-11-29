@@ -23,7 +23,8 @@ import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
  *     that list for its folder (a mix of the two forms fails here). Its endpoint argument is the base URL of the instance; the app
  *     is the last path segment of that URL. It also fails when `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set, when the entry holds
  *     `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY` (agy then uses its gateway mode, the public Gemini API), when `HTTPS_PROXY`
- *     is set without the user `agy`, when a login file other than the placeholder exists in an agy folder, when the placeholder
+ *     is not set or has no user `agy` (agy then sends the app token to Google with its own calls), when `NO_PROXY` is not set, when a
+ *     login file other than the placeholder exists in an agy folder, when the placeholder
  *     holds a Google token (`ya29.`, `1//`) or is not the gateway placeholder (access token with the gateway prefix, refresh token
  *     equal to the marker), or when the settings file of the gateway form selects the `gateway` auth type. The access token of the
  *     placeholder is the token evidence of a host instance (fingerprint only). A pod holds no placeholder in the instance folder:
@@ -263,7 +264,10 @@ function geminiReasons(ev: Evidence): string[] {
   if (!names.includes(AGY_ENV.fileStorage)) out.push(`${AGY_ENV.fileStorage} is not set`);
   const gatewayVars = AGY_GATEWAY_VARS.filter((v) => names.includes(v));
   if (gatewayVars.length > 0) out.push(`the entry holds ${gatewayVars.join(", ")} (agy then uses its gateway mode)`);
-  if (ev.geminiProxy !== undefined && proxyUser(ev.geminiProxy) !== AGY_PROXY_USER) out.push(`HTTPS_PROXY has no user ${AGY_PROXY_USER}`);
+  // Without the proxy, agy sends the app token to Google with its own calls. NO_PROXY keeps the calls to the gateway app direct.
+  if (ev.geminiProxy === undefined) out.push("HTTPS_PROXY is not set (agy then sends the app token to Google)");
+  else if (proxyUser(ev.geminiProxy) !== AGY_PROXY_USER) out.push(`HTTPS_PROXY has no user ${AGY_PROXY_USER}`);
+  if (!names.includes(AGY_ENV.noProxy)) out.push(`${AGY_ENV.noProxy} is not set`);
   if (ev.geminiOtherLogin) out.push("another Google login file (oauth or credentials) exists");
   const login = ev.geminiLogin;
   if (login) {

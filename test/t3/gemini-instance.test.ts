@@ -458,7 +458,7 @@ describe("T3 instance audit, gemini", () => {
     expect((await one()).verdict).toBe("pass");
   });
 
-  test("fails for a missing file-storage variable, a gateway variable, or a proxy URL without the user agy", async () => {
+  test("fails for a missing file-storage variable, a gateway variable, no HTTPS_PROXY, a proxy URL without the user agy, or no NO_PROXY", async () => {
     await run([POOL]);
     const without = (name: string) => (entry: Entry): void => {
       entry.environment = entry.environment.filter((e) => e.name !== name);
@@ -477,9 +477,13 @@ describe("T3 instance audit, gemini", () => {
       entry.environment = entry.environment.map((e) => (e.name === "HTTPS_PROXY" ? { ...e, value: PROXY } : e));
     });
     expect(row.reason).toContain("HTTPS_PROXY has no user agy");
-    // The variables agy does not read are not needed.
+    // Without the proxy, agy sends the app token to Google with its own calls. NO_PROXY keeps the calls to the gateway app direct.
+    row = await withEntry(without("HTTPS_PROXY"));
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("HTTPS_PROXY is not set");
     row = await withEntry(without("NO_PROXY"));
-    expect(row.verdict).toBe("pass");
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("NO_PROXY is not set");
   });
 
   test("fails for a direct instance: another host in the endpoint argument and a vendor key in the login file", async () => {
