@@ -84,6 +84,11 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   VAPID; a test pins the RFC 8291 Appendix A vector), no web-push dependency. The daemon checks hourly through the shared
   limits scan, only while a subscription exists, and records each grant's sent stage (7d, 3d, 24h) only after a device
   accepted it, so a push service outage retries. Pool rows are skipped. Contract in `docs/API.md` (Push notifications).
+- Running agents (owner fault 30 Nov): the console pod sees only its own `/proc`, but agent sessions run in other pods. So the count of
+  running agents is the gateway session ledger (`src/server/gateway-agents.ts`, admin `GET /usage/sessions`): a session with a request
+  in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
+  pod's own processes stay as an extra section and never enter the total. An unreadable ledger gives an error (`total: null`), never 0.
+  The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
 - The widgets listener (`AIS_WIDGETS_PORT`, `src/server/widgets.ts`) has no auth on purpose. It serves only `GET` and `HEAD`
   for the widget panel routes. Every panel is a masked read-only summary. No public route points at the port. In the
   cluster, any pod can reach `podIP:port`. The main console port is already reachable the same way. A Host check stops DNS

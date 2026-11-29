@@ -114,9 +114,35 @@ export interface ProcessInfo {
   sessionIdentity?: string | null;
 }
 
+/** The running agents of one gateway app and provider. */
+export interface GatewayAgentGroup {
+  app: string;
+  provider: string;
+  sessions: number;
+  /** The account that served the latest request of each session, with the sessions it serves now. */
+  identities: Array<{ identity: string; sessions: number }>;
+  lastSeen: string;
+}
+
+/** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
+export interface GatewayAgents {
+  source: "gateway-sessions";
+  /** The rule as text, for example "gateway sessions active in the last 10 min". */
+  rule: string;
+  windowMinutes: number;
+  total: number | null;
+  groups: GatewayAgentGroup[];
+  /** True when the gateway cut its session list: `total` is complete, `groups` cover the newest sessions. */
+  truncated: boolean;
+  error: string | null;
+  asOf: string;
+}
+
 export interface ProcessesResponse {
+  /** The agent processes of the console pod only. Never part of the count. */
   processes: ProcessInfo[];
   scannedAt: string;
+  gateway: GatewayAgents;
 }
 
 /* Spend guard */

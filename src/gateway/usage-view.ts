@@ -205,6 +205,10 @@ export async function loadGatewayRecentUsage(since: Date, deps: LoadGatewayUsage
 export interface GatewaySessionsView {
   configured: boolean;
   sessions: SessionUsage[];
+  /** True when the admin cut the list at its row cap. `sessions` then holds the newest ones only; `totalSessions` still counts all. Set only for a read with no session filter. */
+  truncated?: boolean;
+  /** The number of sessions the window holds, from the admin `totals` (every session, also those cut from the list). Set only for a read with no session filter. */
+  totalSessions?: number;
   error?: string;
 }
 
@@ -275,6 +279,8 @@ export async function loadGatewaySessions(since: Date, sessionKeys: string[] = [
   const doFetch = deps.fetch ?? fetch;
   const base = url.replace(/\/+$/, "");
   const sessions: SessionUsage[] = [];
+  let truncated: boolean | undefined;
+  let totalSessions: number | undefined;
   try {
     // At most 500 ids per call (the admin limit); a long list goes in several calls.
     for (let at = 0; at === 0 || at < sessionKeys.length; at += 500) {
@@ -284,9 +290,16 @@ export async function loadGatewaySessions(since: Date, sessionKeys: string[] = [
         signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
       });
       if (!res.ok) return { configured: true, sessions: [], error: res.status === 404 ? "gateway admin has no session ledger yet (older version)" : `admin answered ${res.status}` };
-      sessions.push(...mapGatewaySessions(await res.json()));
+      const body = await res.json();
+      sessions.push(...mapGatewaySessions(body));
+      if (sessionKeys.length === 0) {
+        const b = body as { truncated?: unknown; totals?: { all?: { sessions?: unknown } } } | null;
+        truncated = b?.truncated === true;
+        const total = Number(b?.totals?.all?.sessions);
+        if (Number.isFinite(total) && total >= 0) totalSessions = total;
+      }
     }
-    return { configured: true, sessions };
+    return { configured: true, sessions, ...(truncated !== undefined ? { truncated } : {}), ...(totalSessions !== undefined ? { totalSessions } : {}) };
   } catch {
     return { configured: true, sessions: [], error: "admin unreachable" };
   }

@@ -23,7 +23,7 @@ import { HttpError } from "./types.ts";
 import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli/usage/breakdown-snapshot.ts";
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
-import type { LoginFlowManagerLike, RegistriesDto } from "./types.ts";
+import type { AgentInfoDto, GatewayAgentsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
@@ -61,6 +61,7 @@ import {
   updateIdentityInRegistry,
 } from "./registries.ts";
 import { createAgentScanner } from "./agent-identity.ts";
+import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
 import { buildPermissions } from "./permissions.ts";
@@ -102,6 +103,10 @@ export interface ConsoleAppDeps extends GuardDeps {
   localModels?: () => Promise<LocalModelsDto>;
   /** Test seam for GET /api/gateway/usage; defaults to the gateway admin API. */
   gatewayUsage?: (days: number) => Promise<GatewayUsageView>;
+  /** The agent processes of this pod, attributed to logins. Default: the /proc scan (`server/agent-identity.ts`). */
+  scanAgents?: () => Promise<{ processes: AgentInfoDto[]; scannedAt: string }>;
+  /** The running agents from the gateway session ledger. Default: the admin API (`server/gateway-agents.ts`). */
+  gatewayAgents?: () => Promise<GatewayAgentsDto>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: () => Promise<GatewayLimitsView>;
   gatewayAutoReset?: GatewayAutoResetDeps;
@@ -166,6 +171,8 @@ async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): 
 
 /** Agent scan with pool and login attribution. One scanner keeps its short gateway-ledger cache across requests. */
 const scanAgents = createAgentScanner();
+/** The running agents from the gateway session ledger: the one count behind `/api/processes` and the widget panel "agents". */
+const defaultGatewayAgents = createGatewayAgentsSource();
 
 /** "tool/identity" of every swap pool in the registries (pools hold no login). */
 async function registryPoolKeys(): Promise<Set<string>> {
@@ -222,7 +229,8 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
     limits: () => loadLimitsPayload(deps, {}, 45, (view) => void (limitsDegraded = view === undefined || view.error !== undefined)),
     limitsDegraded: () => limitsDegraded,
     auth: async () => authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal),
-    processes: scanAgents,
+    processes: deps.scanAgents ?? scanAgents,
+    gatewayAgents: deps.gatewayAgents ?? defaultGatewayAgents,
     gatewayUsage: (days) => (deps.gatewayUsage ?? loadGatewayUsage)(days),
     claudeSwap: async () => {
       const pools = [...(await (deps.poolKeys ?? registryPoolKeys)())].filter((k) => k.startsWith("claude/")).map((k) => k.slice("claude/".length));
@@ -291,7 +299,11 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     });
   });
 
-  app.get("/api/processes", (c) => scanAgents().then((p) => c.json(p)));
+  // `processes` are the console pod's own agents. Agent sessions run in other pods, so the count is `gateway.total`.
+  app.get("/api/processes", async (c) => {
+    const [local, gateway] = await Promise.all([(deps.scanAgents ?? scanAgents)(), (deps.gatewayAgents ?? defaultGatewayAgents)()]);
+    return c.json({ ...local, gateway });
+  });
 
   /* ----------------------------- spend guard ------------------------------- */
 

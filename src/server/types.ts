@@ -94,6 +94,41 @@ export interface ProcessesDto {
   scannedAt: string;
 }
 
+/** The running agents of one app and provider, from the gateway session ledger. */
+export interface GatewayAgentGroupDto {
+  app: string;
+  provider: string;
+  sessions: number;
+  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. */
+  identities: Array<{ identity: string; sessions: number }>;
+  /** The newest request of any session of this group, ISO 8601 UTC. */
+  lastSeen: string;
+}
+
+/**
+ * The count of running agents (see `server/gateway-agents.ts` for the rule). `total` is null exactly when `error` is set:
+ * a gateway that cannot be read gives an error, never 0.
+ */
+export interface GatewayAgentsDto {
+  source: "gateway-sessions";
+  /** The rule as text, for display: "gateway sessions active in the last 10 min". */
+  rule: string;
+  windowMinutes: number;
+  total: number | null;
+  groups: GatewayAgentGroupDto[];
+  /** True when the admin cut its session list: `total` is still complete, `groups` cover the newest sessions only. */
+  truncated: boolean;
+  error: string | null;
+  asOf: string;
+}
+
+/** The `/api/processes` answer: the console pod's own agent processes (never counted) plus the gateway count. */
+export interface AgentsResponseDto {
+  processes: AgentInfoDto[];
+  scannedAt: string;
+  gateway: GatewayAgentsDto;
+}
+
 export interface IdentityDto {
   name: string;
   label: string;

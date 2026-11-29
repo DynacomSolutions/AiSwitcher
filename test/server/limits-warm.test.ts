@@ -62,6 +62,7 @@ describe("console limits warm-up", () => {
       limits: async () => (calls += 1, { results: [] }),
       auth: async () => ({ entries: [] }),
       processes: async () => ({ processes: [] }),
+      gatewayAgents: async () => ({ source: "gateway-sessions", rule: "r", windowMinutes: 10, total: 0, groups: [], truncated: false, error: null, asOf: "2026-11-30T00:00:00.000Z" }),
       gatewayUsage: async () => ({ configured: false, rows: [] }),
     });
     await service.warm("limits");
@@ -79,6 +80,7 @@ describe("console limits warm-up", () => {
       limitsDegraded: () => degraded,
       auth: async () => ({ entries: [] }),
       processes: async () => ({ processes: [] }),
+      gatewayAgents: async () => ({ source: "gateway-sessions", rule: "r", windowMinutes: 10, total: 0, groups: [], truncated: false, error: null, asOf: "2026-11-30T00:00:00.000Z" }),
       gatewayUsage: async () => ({ configured: false, rows: [] }),
     });
     const realNow = Date.now;

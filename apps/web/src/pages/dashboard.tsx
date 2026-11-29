@@ -49,6 +49,56 @@ function SummaryCard({
   );
 }
 
+/** The count of running agents: the gateway's live sessions, grouped per app and provider. An unreadable gateway is an error, never 0. */
+function GatewayAgentsCard({ query }: { query: ReturnType<typeof useProcessesQuery> }) {
+  const gateway = query.data?.gateway;
+  if (query.isLoading) return <div className="h-16 animate-pulse rounded-md bg-muted" />;
+  if (!gateway) return <ErrorBanner message="The agent count is unavailable: the console API did not answer." />;
+  if (gateway.total === null) {
+    return <ErrorBanner message={`The agent count is unavailable: ${gateway.error ?? "the gateway sessions cannot be read"}.`} />;
+  }
+  return (
+    <div className="space-y-3">
+      <p className="text-sm">
+        <span className="text-2xl font-semibold tabular-nums">{gateway.total}</span>{" "}
+        {gateway.total === 1 ? "agent" : "agents"} running{" "}
+        <span className="text-muted-foreground">({gateway.rule})</span>
+      </p>
+      {gateway.groups.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No gateway session sent a request in that time.</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>App</TableHead>
+              <TableHead className="w-28">Provider</TableHead>
+              <TableHead>Identities</TableHead>
+              <TableHead className="w-24 text-right">Sessions</TableHead>
+              <TableHead className="w-32">Last request</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {gateway.groups.map((g) => (
+              <TableRow key={`${g.app}/${g.provider}`}>
+                <TableCell className="font-mono text-xs">{g.app || "-"}</TableCell>
+                <TableCell>{g.provider || "-"}</TableCell>
+                <TableCell className="text-xs">{g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ")}</TableCell>
+                <TableCell className="text-right tabular-nums">{g.sessions}</TableCell>
+                <TableCell className="text-xs">
+                  <RelativeTime iso={g.lastSeen} />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+      {gateway.truncated ? (
+        <p className="text-xs text-muted-foreground">The gateway cut its session list. The total is complete; the table shows the newest sessions.</p>
+      ) : null}
+    </div>
+  );
+}
+
 function ProcessesTable() {
   const query = useProcessesQuery();
   const processes = query.data?.processes ?? [];
@@ -70,8 +120,8 @@ function ProcessesTable() {
   if (processes.length === 0) {
     return (
       <EmptyState
-        title="No agent processes detected"
-        description="Sessions launched through an AIS wrapper appear here within a few seconds."
+        title="No local agent processes"
+        description="Agents that run in this pod appear here within a few seconds. Agents in other pods show in the count above."
       />
     );
   }
@@ -346,7 +396,7 @@ export function DashboardPage() {
     <div className="space-y-5">
       <PageHeader
         title="Dashboard"
-        description="Server health and live agent processes."
+        description="Server health and running agents."
         updatedAt={status.dataUpdatedAt}
       />
 
@@ -424,10 +474,27 @@ export function DashboardPage() {
       ) : null}
 
       {active === "processes" ? (
+      <>
+      <Card className="gap-4">
+        <CardHeader>
+          <CardTitle className="text-base">Running agents</CardTitle>
+          <CardDescription>
+            Counted from the gateway session ledger, so agents in every pod are included.
+            {processes.data?.gateway?.asOf ? (
+              <>
+                {" "}Read <RelativeTime iso={processes.data.gateway.asOf} />.
+              </>
+            ) : null}
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <GatewayAgentsCard query={processes} />
+        </CardContent>
+      </Card>
       <Card className="gap-4">
         <CardHeader>
           <CardTitle className="text-base">
-            Live processes{" "}
+            Local processes (not counted){" "}
             <span className="ml-1 align-middle font-normal text-muted-foreground">
               {processes.data ? `(${processes.data.processes.length})` : ""}
             </span>
@@ -435,10 +502,10 @@ export function DashboardPage() {
           <CardDescription>
             {processes.data?.scannedAt ? (
               <>
-                Process table scanned <RelativeTime iso={processes.data.scannedAt} />.
+                Process table of this pod scanned <RelativeTime iso={processes.data.scannedAt} />.
               </>
             ) : (
-              "Attributed to AIS identities via session markers."
+              "Process table of this pod, attributed to AIS identities via session markers."
             )}
           </CardDescription>
         </CardHeader>
@@ -446,6 +513,7 @@ export function DashboardPage() {
           <ProcessesTable />
         </CardContent>
       </Card>
+      </>
       ) : null}
     </div>
   );
