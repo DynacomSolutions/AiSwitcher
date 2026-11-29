@@ -4,6 +4,7 @@ import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
 import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, withOpencodeUsage, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
 import { MemoryUsageReadings, type UsageReadings } from "../../src/gateway/usage-readings.ts";
+import { fetchGeminiUsage } from "../../src/gateway/gemini-quota.ts";
 import { MemoryResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
 
 /** The source with a silent log by default, so the tests print no `usage-read` lines. A test that reads the log passes its own. */
@@ -742,6 +743,23 @@ describe("usage read log", () => {
     next = live(10);
     await src.prefill("claude", "id1");
     expect(events(logs)).toEqual([{ event: "usage-read", provider: "claude", identity: "id1", outcome: "failed", error: "HTTP 500" }, { event: "usage-read", provider: "claude", identity: "id1", outcome: "recovered" }]);
+  });
+
+  test("a Google verification link stays in the stored failure for the Limits page and never reaches the usage-read log", async () => {
+    const link = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH&sarp=1";
+    const refused = (async () => new Response(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "Verify your account to continue.", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { validation_url: link } }] } }), { status: 403 })) as unknown as typeof fetch;
+    const cred = { identity: "g1", accessToken: "tok-SYNTHETIC_FIXTURE", projectId: "SYNTHETIC_FIXTURE-proj" };
+    const logs: string[] = [];
+    const src = createUsageSource({ fetchUsage: async () => fetchGeminiUsage(cred, refused), log: (l) => void logs.push(l) });
+    await src.prefill("gemini", "g1");
+    const failure = src.lastFailure("gemini", "g1");
+    expect(failure?.error).toContain(link);
+    const lines = events(logs);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({ event: "usage-read", provider: "gemini", identity: "g1", outcome: "failed" });
+    expect(lines[0]!.error).toContain("<link>");
+    expect(logs[0]).not.toContain("plt");
+    expect(logs[0]).not.toContain("accounts.google.com/signin");
   });
 
   test("a thrown fetch logs a failure with the error text", async () => {

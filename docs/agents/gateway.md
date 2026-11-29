@@ -511,6 +511,24 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts after
     a good read, and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
     (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
+    `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
+    `fetchAvailableModels` still worked) means Google wants the account owner to verify the account. One rule detects it everywhere
+    (`googleErrorDetail` and `geminiValidationRequired`): an `ErrorInfo` detail with the reason `VALIDATION_REQUIRED`. The words of the
+    message alone never count. The note then adds "Google wants the account
+    verified: open <url> while signed in as this account, then the 5h and weekly buckets show". The link comes from, in order, a metadata key
+    of an `error.details[]` entry (`validation_url`; also `verify_url`, `verification_url` and `appeal_url`, in any case, with `_`, `-` or
+    no separator, so `appealUrl` counts), a `links[].url` of a Help detail, or the first link in the message (cortexkit antigravity-auth and
+    OmniRoute read the same places). Only `https` links on `accounts.google.com` or `support.google.com` pass
+    (`googleVerificationUrl`: no credentials, no port, at most 2048 characters). Every other host fails, `www.google.com/url` (an open
+    redirector) and `sites.google.com` (user content) included, and is never shown. With no link the note says to open the
+    Antigravity or Gemini app as this account once. The link can carry account ids. It appears in the note, in the `error` of an
+    `unavailable` reading and in the stored failure text that the Limits page shows (`lastFailure`; `redactKeepingVerificationLinks` in `usage-source.ts` keeps a verified link whole, while other text goes through `redactText`). It never reaches a log line.
+    The `gemini-quota-summary-refused` line has `validationRequired` and `validationUrlHost` (host only). The `usage-read` line and the
+    request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
+    the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
+    link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
+    `upstream_validation_required`; the member is not held, blocked or retried (reporting only). The console Auth page shows the stored grant state
+    only, so the Limits page note is where the owner sees this.
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` (gemini-5h, gemini-weekly), `Third-party`
     (3p-*, Claude and GPT-OSS) and `Argon`. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason.
@@ -544,7 +562,7 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
     only". Sharing holds across replicas is not built.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
-    `model_capacity:backoff`, `upstream_suspended`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
+    `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).

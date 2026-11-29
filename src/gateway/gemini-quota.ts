@@ -9,6 +9,8 @@ import {
   missingScope,
   parseModelQuota,
   parseQuotaSummary,
+  validationRequiredText,
+  validationUrlHost,
   type GeminiModelQuota,
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
@@ -97,6 +99,11 @@ function unknownBucketText(b: GeminiQuotaBucket): string {
   return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
+/** The host of the verification link in a refusal, for the log (the host only: the full link can carry account ids). */
+function hostOf(detail: GoogleErrorDetail | undefined): string | undefined {
+  return validationUrlHost(detail?.validationUrl);
+}
+
 type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail };
 
 /**
@@ -171,18 +178,23 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   } else {
     why = summary.error;
     if (summary.http !== undefined) {
-      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}) }));
+      const urlHost = hostOf(summary.detail);
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true, ...(urlHost ? { validationUrlHost: urlHost } : {}) } : {}) }));
     }
   }
   const models = await postJson(cred, GEMINI_LIST_METHOD, availableModelsRequest(cred.projectId).body, doFetch, signal);
+  // Google asks the owner to verify the account: the note says how (the link may carry account ids, so it stays out of every log line).
+  const verify = [summary, models].map((r) => (!r.ok ? r.detail : undefined)).find((d) => d?.validationRequired);
+  const verifyText = verify ? validationRequiredText(verify.validationUrl) : undefined;
   const quota = models.ok ? parseModelQuota(models.json, now()) : undefined;
   const detail = quota ? modelWindows(quota.filter((q): q is GeminiModelQuota & { remaining: number } => q.remaining !== undefined)) : [];
   const unknownModels = quota ? quota.filter((q) => q.remaining === undefined).length : 0;
-  if (buckets.length === 0 && detail.length === 0) return failed(models.ok ? `${why}; ${GEMINI_LIST_METHOD} carried no model quota` : `${why}; ${models.error}`);
+  if (buckets.length === 0 && detail.length === 0) return failed(`${models.ok ? `${why}; ${GEMINI_LIST_METHOD} carried no model quota` : `${why}; ${models.error}`}${verifyText ? `. ${verifyText}` : ""}`);
   const windows = [...buckets, ...detail];
   const notes: string[] = [];
   if (buckets.length === 0) notes.push(`Google quota summary not read (${why}); showing per-model quota only`);
   else if (!models.ok || !quota) notes.push(`per-model quota not read (${models.ok ? `${GEMINI_LIST_METHOD} carried no model quota` : models.error})`);
+  if (verifyText) notes.push(verifyText);
   if (unknown.length > 0) notes.push(`Share not given by Google, not used for any decision: ${unknown.join("; ")}`);
   if (unknownModels > 0) notes.push(`${unknownModels} model quota ${unknownModels === 1 ? "share is" : "shares are"} unknown and not shown`);
   const note = notes.length > 0 ? notes.join(". ") : undefined;
