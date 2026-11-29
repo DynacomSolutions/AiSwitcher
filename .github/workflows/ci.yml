@@ -24,6 +24,7 @@ jobs:
       macos: ${{ steps.select.outputs.macos }}
       extension: ${{ steps.select.outputs.extension }}
       web: ${{ steps.select.outputs.web }}
+      image: ${{ steps.select.outputs.image }}
       tests: ${{ steps.select.outputs.tests }}
     steps:
       - uses: actions/checkout@v4
@@ -220,10 +221,22 @@ jobs:
           AIS_E2E_CHROMIUM: /usr/bin/google-chrome
         run: bun run test:e2e:web
 
+  # AIS console image (ais-console-image.yml). Runs only when a changed file is read by the
+  # Dockerfile (scripts/ci/affected.ts, IMAGE_PREFIXES). A pull request builds, audits and
+  # scans the image and pushes nothing. A push to main also publishes the immutable sha tag
+  # to GHCR (publish job, `packages: write`); the release channel moves only for a release.
+  console-image:
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/ais-console-image.yml
+
   # Always runs, so a required check keeps reporting when path-gated jobs are skipped.
   ci-gate:
     if: always()
-    needs: [test, changes, test-macos, extension, web]
+    needs: [test, changes, test-macos, extension, web, console-image]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

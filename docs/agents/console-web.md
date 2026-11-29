@@ -93,3 +93,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   one `WidgetService` cache, built in `serve.ts`. A failed build is remembered for up to 60 seconds, and the last good model
   is served while a refresh fails. Panel `link` values are empty unless `AIS_WIDGETS_LINK_BASE` is set. Headlamp cannot resolve
   console-relative paths. Contract: docs/API.md (Widget panels).
+
+## Console image
+
+- The image builds in `.github/workflows/ais-console-image.yml` and publishes to `ghcr.io/dynacomsolutions/ais-console`. Read `release.md` ("AIS console image") first.
+- The image holds no secret, credential, private host or private config. Its environment is `HOME`, `AIS_WEB_HOST`, `AIS_WEB_PORT` and `AIS_WEB_DIST` only. The audit gate fails the build on any other variable.
+- Any new setting for the console or the gateway comes from the deployment (chart values or a Secret). Never add an `ENV`, a `COPY` of config or a build argument that carries a value to the Dockerfile.
+- When you add a `COPY` line, update the `git archive` list in the workflow and `IMAGE_PREFIXES` in `scripts/ci/affected.ts`. `test/ci/console-image.test.ts` fails until the three agree.

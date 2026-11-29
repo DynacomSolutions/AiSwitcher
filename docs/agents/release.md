@@ -59,6 +59,99 @@ extracted read-only payload without FUSE; all targets use a fresh path with
 spaces and non-ASCII characters. Keep the draft unpublished until those checks
 and the real privilege/USB acceptance evidence in `host-app.md` pass.
 
+## AIS console image (GHCR)
+
+The AIS console and the AI Gateway run from one image. It builds here, in
+`.github/workflows/ais-console-image.yml`, and publishes to
+`ghcr.io/dynacomsolutions/ais-console`. Owner decision, 29 Nov 2026: the image
+builds in this repository, not in the cluster repository. Read this section
+before you change the workflow, the Dockerfile or the tags.
+
+### What the image holds
+
+The final image holds only these items. The audit gate (below) checks them on
+every build.
+
+- Debian slim base, with `util-linux`, `ca-certificates` and `libzstd1`.
+- `/usr/local/bin/ais` (compiled from `src`), `bun`, `bunx` and `kubectl`.
+- `/web/dist` (the built WebUI) and an empty `/web/state`.
+- User `ais` (uid 1000) with `/home/ais/.local/bin/ais`.
+- Four environment variables: `HOME`, `AIS_WEB_HOST`, `AIS_WEB_PORT` and `AIS_WEB_DIST`.
+
+The image holds no secret, credential, token, private host or private config.
+Source, scripts, `mods`, `apps/web` sources, `node_modules` and the Go toolchain
+exist only in discarded build stages. Every tracked file that reaches those
+stages already passes the identifier and secret scans (`bun run lint`).
+All runtime configuration comes from the deployment, never from the image:
+`AIS_WEB_ALLOWED_HOSTS`, `AIS_HOST_HOME`, `AIS_GATEWAY_ADMIN_URL`,
+`AIS_GATEWAY_ADMIN_TOKEN`, the gateway store and key settings, the database
+URL, and every credential. The cluster chart supplies them as values or
+Secrets. The image needs nothing new from the chart for this change.
+
+### Pipeline
+
+All jobs run on GitHub-hosted `ubuntu-latest`. There is no schedule, no
+self-hosted runner and no new secret. Docker is not used: `buildah` builds the
+image (rootful, through `sudo`) and `skopeo` copies it.
+
+1. `plan` (`scripts/ci/console-image-plan.ts`) decides what the event may push.
+2. `build` exports the clean build context (the Dockerfile `COPY` set only),
+   builds the image, exports it as an OCI layout, audits it and scans it.
+3. `publish` is the only job with `packages: write`. It pushes the exact OCI
+   layout that the audit and the scan read, so every tag has the scanned digest.
+
+The audit (`scripts/ci/console-image-audit.ts`) fails the build when the
+environment has any other variable, when the user is root, when the metadata
+names a host, address, email or home path, or when a layer holds a credential
+file or an unexpected file in `home`, `web`, `usr/local`, `root`, `opt`, `srv`,
+`tmp`, `app` or `mnt`. The Trivy scan fails on any fixable HIGH or CRITICAL
+finding. Both run before any tag is pushed.
+
+### Tags and rolls
+
+| Tag | Set by | Rule |
+| --- | --- | --- |
+| `<full commit sha>` | a push to `main` that changes an image input, and every release | Immutable. An existing tag is kept. |
+| `release` | a published CLI release (`vX.Y.Z`), or a manual run with `promote` | The only tag that the cluster follows. |
+| `vX.Y.Z` | a published CLI release | Immutable. Pushed last. |
+
+A pull request builds, audits and scans, and pushes nothing. A push to `main`
+never moves `release`, so only a release rolls the cluster. Releases of other
+kinds (`live-v*`, `host-v*`) build no console image.
+
+`release: published` starts the workflow. `release.yml` creates the release
+with an app token, and GitHub starts workflows for app-token events (the job
+token cannot). The tag commit must be on `main`, or the job fails. If a release
+publishes and no run starts, run the workflow by hand on the tag:
+`gh workflow run ais-console-image.yml --ref vX.Y.Z -f promote=true`.
+An urgent fix needs no release: run it by hand on `main` with `promote` ticked.
+
+### CI selection
+
+`ci.yml` calls the workflow through its `console-image` job. `scripts/ci/affected.ts`
+sets the `image` output from the Dockerfile `COPY` set plus `.bun-version` and the
+workflow file. A change outside that set (docs, tests, the board, the host app, the live
+image) skips the job. A version-only bump of `package.json` also skips it, because every
+release rebuilds the image anyway. `ci-gate` needs the job and accepts a skip.
+`test/ci/console-image.test.ts` keeps the exported context, the Dockerfile and the
+selection equal.
+
+### One-time owner step: make the package public
+
+A new GHCR package is private, and no API changes that. After the first publish, open the
+package settings for `ais-console` in the DynacomSolutions organisation and set the
+visibility to Public. Until then the publish job warns "The package is not public yet", and
+the cluster cannot pull the image without a credential. The image is safe to publish:
+see "What the image holds". The label `org.opencontainers.image.source` links the package
+to this repository, so later pushes with the job token keep working.
+
+### Cluster side
+
+The cluster chart (a separate repository) follows `ghcr.io/dynacomsolutions/ais-console:release`
+through the Argo CD Image Updater, with the digest strategy. The cluster pulls GHCR directly, as
+it does for other public GHCR images. It rolls with the readiness gate and the drain that the
+gateway and console already have. This repository holds no cluster host name.
+
 ## CLI release history
 
 ### Live image releases

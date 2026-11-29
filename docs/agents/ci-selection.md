@@ -31,6 +31,7 @@ Areas and their jobs:
 | `apps/web/` | web build and mobile-layout e2e, plus `test/web` when a changed module sits in its closure; no live image |
 | shim, execve and session-sidecar sources | test-macos, the live image, plus the selected root tests |
 | `apps/tui/`, `image/` | live-image build and boot tests |
+| `Dockerfile`, `.dockerignore`, `src/`, `mods/`, `scripts/`, `apps/web/`, root `package.json` (not a version-only bump), `bun.lock`, `tsconfig.json`, `.bun-version`, `ais-console-image.yml` | `console-image`: build, audit and scan of the console image; a push to `main` also publishes the sha tag (see `release.md`) |
 
 The host adapter sidecar bundles `src/host/adapter.ts` and its whole import
 graph, so a change deep in `src/identities/` or `src/sync/` can still run the
@@ -62,7 +63,7 @@ Any doubt runs everything:
 
 ## Skipped jobs still report
 
-The aggregate gates always run: `ci-gate` in `ci.yml`, `gate` in
+The aggregate gates always run: `ci-gate` in `ci.yml` (it also needs the `console-image` job), `gate` in
 `host-app.yml` and `live-image.yml` (the last one only on a manual or release run). They fail when a needed job failed or
 was cancelled, and pass when the selection deliberately skipped it. Required
 checks therefore keep reporting on every PR.
