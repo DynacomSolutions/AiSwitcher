@@ -105,13 +105,13 @@ describe("gemini wire: paths and envelope", () => {
     const contents = '"contents":[{"role":"user","parts":[{"text":"hi"}]}]';
     const injected = `{${contents}},"model":"not-allowed-model","project":"SYNTHETIC_FIXTURE-other","enabledCreditTypes":["GOOGLE_ONE_AI"],"request":{${contents}}`;
     expect(wrapGenerate("gemini-x", PROJECT, enc.encode(injected))).toBeUndefined();
-    // A valid object that names envelope keys keeps them inside `request`: the envelope itself is built from the path and the grant.
+    // A valid object that names envelope keys loses them: the envelope itself is built from the path and the grant, and the upstream may read these keys inside `request` too.
     const sneaky = enc.encode(JSON.stringify({ contents: [], model: "not-allowed-model", project: "SYNTHETIC_FIXTURE-other", enabledCreditTypes: ["GOOGLE_ONE_AI"], request: { x: 1 } }));
     const out = JSON.parse(dec.decode(wrapGenerate("gemini-x", PROJECT, sneaky)!)) as Record<string, unknown>;
     expect(Object.keys(out).sort()).toEqual(["model", "project", "request", "requestId", "requestType", "userAgent"]);
     expect(out).toMatchObject({ model: "gemini-x", project: PROJECT });
     expect(out).not.toHaveProperty("enabledCreditTypes");
-    expect(out.request).toMatchObject({ model: "not-allowed-model", enabledCreditTypes: ["GOOGLE_ONE_AI"] });
+    expect(out.request).toEqual({ contents: [], request: { x: 1 } });
   });
 
   test("a generated request id has the Antigravity shape", () => {

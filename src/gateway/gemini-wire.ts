@@ -57,19 +57,55 @@ const enc = new TextEncoder();
  * its closing brace) is refused. Returns undefined when the body is not a JSON object.
  */
 export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId(), creditTypes: readonly string[] = []): Uint8Array | undefined {
-  const request = parseJsonObject(body);
+  const request = validatedRequest(body);
   if (!request) return undefined;
   // `enabledCreditTypes` lets Google draw purchased credits once the plan windows are full. It comes from the owner setting only, never from the client body.
-  return enc.encode(JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}), request }));
+  const head = JSON.stringify({ project, requestId, model, userAgent: "antigravity", requestType: "agent", ...(creditTypes.length > 0 ? { enabledCreditTypes: [...creditTypes] } : {}) });
+  // The envelope is joined from bytes: the head, `"request":`, the validated request bytes and a closing brace. The body is not written out again.
+  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
+  const out = new Uint8Array(prefix.length + request.length + 1);
+  out.set(prefix, 0);
+  out.set(request, prefix.length);
+  out[out.length - 1] = 0x7d;
+  return out;
 }
 
-function parseJsonObject(bytes: Uint8Array): Record<string, unknown> | undefined {
+/**
+ * Keys that mean something to `v1internal` at the top of its envelope. A client body must not carry them inside `request`: the upstream
+ * may read them from there. They are removed before the body is sent. `enabledCreditTypes` comes from the owner setting only.
+ */
+export const GEMINI_ENVELOPE_KEYS: readonly string[] = ["model", "project", "requestId", "request_id", "userAgent", "user_agent", "requestType", "request_type", "enabledCreditTypes", "enabled_credit_types"];
+
+/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
+const validated = new WeakMap<Uint8Array, Uint8Array | null>();
+
+/**
+ * The bytes to send as `request`, or undefined when the body is not one JSON object. The body is parsed once for each request (the
+ * result is cached on the body's bytes) and the parsed object is not kept. A body with no envelope key goes as it came, byte for byte.
+ * Only a body that carries an envelope key is written out again, without those keys.
+ */
+function validatedRequest(body: Uint8Array): Uint8Array | undefined {
+  const known = validated.get(body);
+  if (known !== undefined) return known ?? undefined;
+  let result: Uint8Array | null = null;
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (isObj(parsed)) {
+      const clean = GEMINI_ENVELOPE_KEYS.some((k) => Object.hasOwn(parsed, k));
+      if (clean) {
+        const rest: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(parsed)) if (!GEMINI_ENVELOPE_KEYS.includes(k)) rest[k] = v;
+        result = enc.encode(JSON.stringify(rest));
+      } else {
+        // A byte order mark is valid before JSON text but not inside the envelope.
+        result = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? body.subarray(3) : body;
+      }
+    }
   } catch {
-    return undefined;
+    result = null;
   }
+  validated.set(body, result);
+  return result ?? undefined;
 }
 
 /** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
@@ -218,8 +254,9 @@ export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
 export function isGeminiSuspension(status: number, bytes: Uint8Array): boolean {
   if (status !== 403 && status !== 412) return false;
   if (errorInfos(bytes).some((d) => d.reason === "TOS_VIOLATION")) return true;
+  // A 403 blocks a member only on the ErrorInfo reason, never on body text that holds the word: a client can echo text into an error.
+  if (status === 403) return false;
   const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
-  if (status === 403) return /TOS_VIOLATION/.test(text);
   return /FAILED_PRECONDITION/.test(text) && /suspended Antigravity access/i.test(text);
 }
 
@@ -360,7 +397,7 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
     }
     return { kind: "rate", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
   }
-  if (status === 503 && (errorInfos(bytes).some((d) => d.reason === "MODEL_CAPACITY_EXHAUSTED") || /MODEL_CAPACITY_EXHAUSTED/.test(new TextDecoder().decode(bytes.subarray(0, 64 * 1024))))) {
+  if (status === 503 && errorInfos(bytes).some((d) => d.reason === "MODEL_CAPACITY_EXHAUSTED")) {
     return { kind: "capacity", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
   }
   return { kind: "other" };

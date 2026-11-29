@@ -722,3 +722,70 @@ describe("gemini limits: errors reach the client and the console, never silently
     expect(String(requestLog(r)[0]!.reason ?? "")).toMatch(/provider_rate_limit|no-headroom|pool_members_held/);
   });
 });
+
+describe("gemini wire: the envelope body (re-review follow-ups)", () => {
+  test("a body is parsed once for each request and goes out as its original bytes, never written out again", () => {
+    // `é` and the odd spacing survive only when the bytes are not stringified again.
+    const text = '{ "contents" : [ { "parts" : [ { "text" : "caf\\u00e9" } ] } ] }';
+    const body = enc.encode(text);
+    const realParse = JSON.parse;
+    let parses = 0;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => { parses++; return realParse(...args); }) as typeof JSON.parse;
+    let first: Uint8Array | undefined;
+    let second: Uint8Array | undefined;
+    try {
+      first = wrapGenerate("m", PROJECT, body, "agent/id/1/id/1");
+      second = wrapGenerate("m", PROJECT, body, "agent/id/2/id/1"); // a pool replay of the same request
+    } finally {
+      JSON.parse = realParse;
+    }
+    expect(parses).toBe(1);
+    expect(dec.decode(first!)).toContain(`"request":${text}}`);
+    expect(dec.decode(second!)).toContain(`"request":${text}}`);
+    expect(JSON.parse(dec.decode(first!)).request.contents[0].parts[0].text).toBe("café");
+    // A refusal is cached as well: the same bad body is not parsed twice.
+    const bad = enc.encode("[1]");
+    expect(wrapGenerate("m", PROJECT, bad)).toBeUndefined();
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => { parses++; return realParse(...args); }) as typeof JSON.parse;
+    try {
+      expect(wrapGenerate("m", PROJECT, bad)).toBeUndefined();
+    } finally {
+      JSON.parse = realParse;
+    }
+    expect(parses).toBe(1);
+    // Trailing members after the closing brace are still refused.
+    expect(wrapGenerate("m", PROJECT, enc.encode('{"contents":[]}{"model":"x"}'))).toBeUndefined();
+    // A byte order mark is dropped, so the envelope stays valid JSON.
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode('{"contents":[]}')]);
+    expect(JSON.parse(dec.decode(wrapGenerate("m", PROJECT, bom)!)).request).toEqual({ contents: [] });
+  });
+
+  test("envelope-level keys are removed from the client's request, and the owner setting alone sets enabledCreditTypes", () => {
+    const body = enc.encode(JSON.stringify({ contents: [], model: "other", project: "other-project", requestId: "x", userAgent: "u", requestType: "t", enabledCreditTypes: ["GOOGLE_ONE_AI"], user_agent: "u", request_type: "t", generationConfig: { temperature: 0.1 } }));
+    const off = JSON.parse(dec.decode(wrapGenerate("m", PROJECT, body, "agent/id/1/id/1")!)) as Record<string, unknown>;
+    expect(off.request).toEqual({ contents: [], generationConfig: { temperature: 0.1 } });
+    expect(off).toMatchObject({ project: PROJECT, model: "m", requestId: "agent/id/1/id/1", userAgent: "antigravity", requestType: "agent" });
+    expect("enabledCreditTypes" in off).toBe(false); // the client's own value never reaches the envelope
+    const on = JSON.parse(dec.decode(wrapGenerate("m", PROJECT, enc.encode(JSON.stringify({ contents: [], enabledCreditTypes: ["OTHER"] })), "agent/id/1/id/1", ["GOOGLE_ONE_AI"])!)) as Record<string, unknown>;
+    expect(on.enabledCreditTypes).toEqual(["GOOGLE_ONE_AI"]);
+    expect(on.request).toEqual({ contents: [] });
+  });
+
+  test("a 403 blocks a member only on the ErrorInfo reason TOS_VIOLATION, never on body text that holds the word", () => {
+    const echo = enc.encode(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "the prompt said TOS_VIOLATION", details: [] } }));
+    expect(classifyGeminiError(403, echo, 0)).toEqual({ kind: "other" });
+    const echoed = enc.encode('{"error":{"code":403,"status":"PERMISSION_DENIED","message":"nope","details":[{"reason":"OTHER","metadata":{"echo":"TOS_VIOLATION"}}]}}');
+    expect(classifyGeminiError(403, echoed, 0)).toEqual({ kind: "other" });
+    expect(classifyGeminiError(403, enc.encode(errBody(403, "PERMISSION_DENIED", [INFO("TOS_VIOLATION")])), 0)).toEqual({ kind: "suspended" });
+    // The same holds for a capacity refusal: only the ErrorInfo reason counts.
+    expect(classifyGeminiError(503, enc.encode(errBody(503, "UNAVAILABLE", [], "MODEL_CAPACITY_EXHAUSTED echoed")), 0)).toEqual({ kind: "other" });
+  });
+
+  test("through the gateway, a 403 whose text only echoes TOS_VIOLATION does not block the member", async () => {
+    const r = await rig(() => new Response(errBody(403, "PERMISSION_DENIED", [], "you wrote TOS_VIOLATION"), { status: 403, headers: { "content-type": "application/json" } }), { members: ["a"] });
+    const res = await r.call();
+    expect(res.status).toBe(403);
+    expect(res.headers.get("x-ais-gateway-error")).toBeNull();
+    expect(r.blocked).toEqual([]);
+  });
+});
