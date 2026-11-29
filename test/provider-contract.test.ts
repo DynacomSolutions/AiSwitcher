@@ -62,6 +62,8 @@ const no = (note: string): Cell => ({ ok: false, note });
 const has = (rel: string, text: string): boolean => read(rel).includes(text);
 /** True when the file keeps no hard-coded provider list (it works over rows), or its list names the provider. */
 const namedOrNoList = (rel: string, p: string): boolean => {
+  // A missing file is a failed probe: `read` gives "" for it, which would look like "no list" and pass.
+  if (!existsSync(join(ROOT, rel))) return false;
   const t = read(rel);
   return !(t.includes('"claude"') && t.includes('"codex"')) || t.includes(`"${p}"`);
 };
@@ -182,6 +184,11 @@ describe("provider contract", () => {
   test("gemini has no allowlisted gap except apps-ensure and the limits gaps of PR #963", () => {
     const allowed = ALLOWLIST.filter((a) => a.provider === "gemini").map((a) => a.cap).sort();
     expect(allowed).toEqual(["apps-ensure", "limits", "page-limits"]);
+  });
+
+  test("a missing source file fails the list probes instead of passing", () => {
+    expect(namedOrNoList("src/does-not-exist.ts", "gemini")).toBe(false);
+    expect(namedOrNoList("src/server/gateway-apps.ts", "gemini")).toBe(true);
   });
 
   test("the ali T3 gap is the only T3 gap", () => {

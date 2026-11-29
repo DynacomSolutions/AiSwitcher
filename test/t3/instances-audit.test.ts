@@ -113,3 +113,76 @@ describe("T3 instance audit, codex", () => {
     expect(row!.reason).toContain("vendor.example");
   });
 });
+
+describe("T3 instance audit, redacted keys", () => {
+  const GEMINI: GatewayApp = { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" };
+  const KEY = "aisg_SYNTHETIC_FIXTURE_gemini";
+  const id = "t3-gemini-pool-acp";
+  const folder = () => join(home, ".t3", "gateway", id);
+  const run = (extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps: [GEMINI], gatewayRoot: ROOT, home, env: {}, secretsPath: store, ...extra });
+
+  /** A host instance as T3 leaves it: the key entry is redacted, and no plaintext key is left in the folder. */
+  async function redacted(): Promise<void> {
+    await writeFile(store, `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${KEY}\n`);
+    await syncT3Instances({ apps: [GEMINI], home, env: {}, secretsPath: store, gatewayRoot: ROOT, geminiModels: async () => ["gemini-synthetic-pro"] });
+    const s = JSON.parse(await readFile(settingsPath(), "utf8"));
+    s.providerInstances[id].environment = s.providerInstances[id].environment.map((e: { name: string }) => (e.name === "GEMINI_API_KEY" ? { name: e.name, value: "", sensitive: true, valueRedacted: true } : e));
+    await writeFile(settingsPath(), JSON.stringify(s));
+    await rm(join(folder(), ".gemini", ".env"));
+    await rm(join(folder(), "token"), { force: true });
+  }
+
+  test("a redacted key is proved by the hash of the current token", async () => {
+    await redacted();
+    expect((await run())[0]).toMatchObject({ verdict: "pass", tokenSource: "gateway app agents-gemini" });
+  });
+  test("a redacted key with no hash file is unverified, not a pass", async () => {
+    await redacted();
+    await rm(join(folder(), ".gateway-token-sha"));
+    const [row] = await run();
+    expect(row!.verdict).toBe("unverified");
+    expect(row!.tokenSource).toBe("none");
+    expect(row!.reason).toContain("unverified");
+  });
+  test("a redacted key with no token to compare is unverified", async () => {
+    await redacted();
+    await writeFile(store, "");
+    expect((await run())[0]!.verdict).toBe("unverified");
+  });
+  test("a redacted key whose hash is of another token fails", async () => {
+    await redacted();
+    await writeFile(store, "AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=aisg_SYNTHETIC_FIXTURE_rotated\n");
+    const [row] = await run();
+    expect(row!.verdict).toBe("fail");
+    expect(row!.reason).toContain("does not match the current gateway token");
+  });
+});
+
+describe("T3 instance audit, pod OpenCode", () => {
+  const OPENCODE: GatewayApp = { name: "t3-opencode-pool", provider: "opencode", target: { kind: "pool" }, state: "active" };
+  const KEY = "aisg_SYNTHETIC_FIXTURE_opencode";
+  test("the base URL is read from the usage folder; without it the audit fails", async () => {
+    const tokens = join(home, "tokens");
+    await mkdir(tokens, { recursive: true });
+    await writeFile(join(tokens, "t3-opencode-pool"), `${KEY}\n`, { mode: 0o600 });
+    await syncT3Instances({ apps: [OPENCODE], home, env: {}, gatewayRoot: ROOT, flavour: "pod", binaryDir: "/opt/agents", tokenDir: tokens });
+    const run = () => auditT3Instances({ apps: [OPENCODE], gatewayRoot: ROOT, home, env: {}, tokenDir: tokens });
+    expect((await run())[0]!.reason).toContain("no base URL found");
+    const usage = join(home, ".t3", "gateway", "t3-opencode-pool-usage");
+    await mkdir(usage, { recursive: true });
+    await writeFile(join(usage, "opencode.json"), JSON.stringify({ provider: { gateway: { options: { baseURL: `${ROOT}/t3-opencode-pool/v1`, apiKey: "{file:token}" } } } }), { mode: 0o600 });
+    expect((await run())[0]).toMatchObject({ verdict: "pass", host: "gw.example", tokenSource: "gateway app t3-opencode-pool" });
+  });
+  test("a usage-folder base URL on another host fails", async () => {
+    const tokens = join(home, "tokens");
+    await mkdir(tokens, { recursive: true });
+    await writeFile(join(tokens, "t3-opencode-pool"), `${KEY}\n`, { mode: 0o600 });
+    await syncT3Instances({ apps: [OPENCODE], home, env: {}, gatewayRoot: ROOT, flavour: "pod", binaryDir: "/opt/agents", tokenDir: tokens });
+    const usage = join(home, ".t3", "gateway", "t3-opencode-pool-usage");
+    await mkdir(usage, { recursive: true });
+    await writeFile(join(usage, "opencode.json"), JSON.stringify({ provider: { gateway: { options: { baseURL: "https://vendor.example/v1" } } } }));
+    const [row] = await auditT3Instances({ apps: [OPENCODE], gatewayRoot: ROOT, home, env: {}, tokenDir: tokens });
+    expect(row!.verdict).toBe("fail");
+    expect(row!.reason).toContain("vendor.example");
+  });
+});

@@ -68,7 +68,7 @@ describe("gemini sync", () => {
     // No vendor key and no Google login.
     expect(Object.keys(env).filter((k) => /^(GOOGLE_API_KEY|ANTHROPIC_.*|OPENAI_.*|XAI_.*|.*OAUTH.*)$/.test(k))).toEqual([]);
     const gs = JSON.parse(await readFile(join(folder, ".gemini", "settings.json"), "utf8"));
-    expect(gs).toEqual({ security: { auth: { selectedType: "gemini-api-key", enforcedType: "gemini-api-key" } }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false }, model: { name: "gemini-synthetic-pro" } });
+    expect(gs).toEqual({ security: { auth: { selectedType: "gateway", enforcedType: "gateway" } }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false }, model: { name: "gemini-synthetic-pro" } });
     expect(await readFile(join(folder, ".gemini", ".env"), "utf8")).toBe(`GOOGLE_GEMINI_BASE_URL=${ROOT}/agents-gemini\nGEMINI_API_KEY=${APP_KEY}\nGOOGLE_GENAI_USE_VERTEXAI=false\n`);
     await expect(readFile(join(folder, ".gemini", "oauth_creds.json"), "utf8")).rejects.toThrow();
   });
@@ -78,6 +78,27 @@ describe("gemini sync", () => {
     expect(entry.config.commandPath).toBe("/opt/synthetic/gemini");
     expect(entry.environment.some((e: { name: string }) => e.name === "GEMINI_API_KEY")).toBe(false);
   });
+  test("a pod instance yields GEMINI_API_KEY in the launched process (adapter contract), never in settings or argv", async () => {
+    // Model of the .cluster t3-agent-adapter for an ACP tool (`instance_app` + `_token_of`): the gateway app is the last path segment of the
+    // instance URL variable (GOOGLE_GEMINI_BASE_URL for gemini), the token is the mounted file of that app, and agent-run puts it in the
+    // agent pod as GEMINI_API_KEY (provider tokenEnv). A workspace that is not trusted never reads the folder .env, so this is the key path.
+    const tokens = join(home, "mounted-tokens");
+    await mkdir(tokens, { recursive: true });
+    await writeFile(join(tokens, "t3-gemini-org"), `${APP_KEY}\n`, { mode: 0o600 });
+    await run([PIN], { flavour: "pod", binaryDir: "/opt/synthetic", tokenDir: tokens });
+    const raw = await readFile(join(home, ".t3", "userdata", "settings.json"), "utf8");
+    expect(raw).not.toContain(APP_KEY);
+    const entry = JSON.parse(raw).providerInstances["t3-gemini-org-acp"];
+    const env: Record<string, string> = Object.fromEntries(entry.environment.map((e: { name: string; value: string }) => [e.name, e.value]));
+    const urlVar = env.GOOGLE_GEMINI_BASE_URL;
+    expect(urlVar).toBe(`${ROOT}/t3-gemini-org`);
+    const appOf = urlVar!.replace(/\/v1$/, "").replace(/\/+$/, "").split("/").pop()!;
+    const launched = { GEMINI_API_KEY: (await readFile(join(tokens, appOf), "utf8")).trim() };
+    expect(launched.GEMINI_API_KEY).toBe(APP_KEY);
+    // The folder never turns folder trust off and never trusts a workspace.
+    expect(Object.keys(env)).not.toContain("GEMINI_CLI_TRUST_WORKSPACE");
+    await expect(readFile(join(home, ".t3", "gateway", "t3-gemini-org-acp", ".gemini", "trustedFolders.json"), "utf8")).rejects.toThrow();
+  });
   test("a model the user set stays, and a second run changes nothing", async () => {
     await run([POOL]);
     const file = join(home, ".t3", "gateway", "t3-gemini-pool-acp", ".gemini", "settings.json");
@@ -86,8 +107,8 @@ describe("gemini sync", () => {
     const gs = JSON.parse(await readFile(file, "utf8"));
     expect(gs.model.name).toBe("gemini-user-choice");
     expect(gs.ui).toEqual({ theme: "x" });
-    expect(gs.security.auth.selectedType).toBe("gemini-api-key");
-    expect(gs.security.auth.enforcedType).toBe("gemini-api-key");
+    expect(gs.security.auth.selectedType).toBe("gateway");
+    expect(gs.security.auth.enforcedType).toBe("gateway");
     expect(gs.privacy.usageStatisticsEnabled).toBe(false);
     expect(gs.telemetry.enabled).toBe(false);
     expect(items[0]!.status).toBe("updated");
@@ -97,7 +118,7 @@ describe("gemini sync", () => {
     const gs = JSON.parse(geminiSettingsText(JSON.stringify({ privacy: { usageStatisticsEnabled: true, other: 1 }, telemetry: { enabled: true, target: "gcp" } }), undefined));
     expect(gs.privacy).toEqual({ usageStatisticsEnabled: false, other: 1 });
     expect(gs.telemetry).toEqual({ enabled: false, target: "gcp" });
-    expect(gs.security.auth.enforcedType).toBe("gemini-api-key");
+    expect(gs.security.auth.enforcedType).toBe("gateway");
   });
   test("a gateway without a model list still gives an instance", async () => {
     await run([POOL], {
@@ -106,7 +127,7 @@ describe("gemini sync", () => {
       },
     });
     const gs = JSON.parse(await readFile(join(home, ".t3", "gateway", "t3-gemini-pool-acp", ".gemini", "settings.json"), "utf8"));
-    expect(gs).toEqual({ security: { auth: { selectedType: "gemini-api-key", enforcedType: "gemini-api-key" } }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false } });
+    expect(gs).toEqual({ security: { auth: { selectedType: "gateway", enforcedType: "gateway" } }, privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false } });
   });
   test("an app with no key is skipped", async () => {
     await writeFile(store, "");
@@ -122,7 +143,7 @@ describe("gemini models", () => {
   test("default keeps a served model, else the first", () => {
     expect(chooseGeminiDefault(["a", "b"], "b")).toBe("b");
     expect(chooseGeminiDefault(["a", "b"], "gone")).toBe("a");
-    expect(geminiSettingsText(JSON.stringify({ x: 1 }), undefined)).toContain('"selectedType": "gemini-api-key"');
+    expect(geminiSettingsText(JSON.stringify({ x: 1 }), undefined)).toContain('"selectedType": "gateway"');
   });
   test("the model sync moves a retired default model and sends the key in x-goog-api-key", async () => {
     await run([POOL], { geminiModels: async () => undefined });
@@ -169,6 +190,25 @@ describe("T3 instance audit", () => {
     expect(row!.reason).toContain("not the gateway host");
     expect(row!.reason).toContain("without the gateway prefix");
     expect(row!.tokenSource).toBe("none");
+  });
+  test("fails when the settings select another auth type, or an OAuth login file exists", async () => {
+    await run([POOL]);
+    const folder = join(home, ".t3", "gateway", "t3-gemini-pool-acp", ".gemini");
+    const file = join(folder, "settings.json");
+    const good = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify({ ...good, security: { auth: { selectedType: "oauth-personal", enforcedType: "gateway" } } }));
+    let [row] = await auditT3Instances({ apps: [POOL], gatewayRoot: ROOT, home, env: {} });
+    expect(row).toMatchObject({ verdict: "fail" });
+    expect(row!.reason).toContain("auth type is not gateway (oauth-personal)");
+    await writeFile(file, JSON.stringify(good));
+    expect((await auditT3Instances({ apps: [POOL], gatewayRoot: ROOT, home, env: {} }))[0]!.verdict).toBe("pass");
+    await writeFile(join(folder, "oauth_creds.json"), "{}");
+    [row] = await auditT3Instances({ apps: [POOL], gatewayRoot: ROOT, home, env: {} });
+    expect(row).toMatchObject({ verdict: "fail" });
+    expect(row!.reason).toContain("oauth_creds.json");
+    await rm(join(folder, "oauth_creds.json"));
+    await rm(file);
+    expect((await auditT3Instances({ apps: [POOL], gatewayRoot: ROOT, home, env: {} }))[0]!.reason).toContain("no settings.json");
   });
   test("fails for an instance that is missing", async () => {
     const [row] = await auditT3Instances({ apps: [POOL], gatewayRoot: ROOT, home, env: {} });

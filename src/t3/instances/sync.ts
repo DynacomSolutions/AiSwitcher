@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,6 +11,7 @@ import { chooseGeminiDefault, fetchGeminiModelIds, geminiEnvPath, geminiEnvText,
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
 /**
  * Makes T3 Code's provider instances match the live gateway app list (`GET /apps`). The caller reads the list each time: nothing here
@@ -127,8 +127,6 @@ const lead = (existing: Json | undefined, p: PlannedInstance, suffix = ""): Json
   displayName: typeof existing?.displayName === "string" ? existing.displayName : `${displayName(p)}${suffix}`,
   enabled: typeof existing?.enabled === "boolean" ? existing.enabled : true,
 });
-
-const tokenStamp = (token: string): string => createHash("sha256").update(token).digest("hex").slice(0, 16);
 
 async function claudeSource(c: Ctx, id: string): Promise<T3InstanceOptions["source"]> {
   try {
@@ -261,7 +259,7 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
   const commandPath = host ? join(c.home, ".ais", "t3", "acp", agent.agentId) : c.bin(agent.binary);
   // T3 redacts a sensitive env value after it reads it (`value: ""`, `valueRedacted: true`). A redacted entry of the same name counts
   // as equal until the token changes; a short hash of the token in the folder tells that. The plaintext is written only on a change.
-  const stampPath = join(folder, ".gateway-token-sha");
+  const stampPath = join(folder, TOKEN_STAMP_FILE);
   const tokenChanged = (await fileText(stampPath))?.trim() !== tokenStamp(token);
   let existed = false;
   let changed = await putEntry(c, p.id, (existing) => {

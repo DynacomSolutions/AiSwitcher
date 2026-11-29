@@ -308,9 +308,17 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   The instance is the registry agent `gemini` (T3 starts it as `gemini --acp`; AIS only sets the executable): on a host the
   relay launcher `~/.ais/t3/acp/gemini` (`ais gateway t3-acp`), in a pod the binary `gemini` of the toolset. Its environment is
   `GEMINI_CLI_HOME=<instance folder>`, `GOOGLE_GEMINI_BASE_URL=<proxy>/<app>` (no `/v1beta`), `GOOGLE_GENAI_USE_VERTEXAI=false`
-  and, on a host, `GEMINI_API_KEY=<app token>` (sensitive). The CLI reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env`
-  only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google login). The sync writes `.env` (base URL and app token, mode
-  0600, also in a pod) and `settings.json` (`security.auth.selectedType = "gemini-api-key"`, `model.name`). The CLI has no model list
+  and, on a host, `GEMINI_API_KEY=<app token>` (sensitive). In a pod the instance holds no key: the command path is the
+  `t3-agent-adapter` of `.cluster`, which relays the session to an agent pod like grok, kimi and zai. The adapter reads the gateway app
+  from the last path segment of `GOOGLE_GEMINI_BASE_URL`, reads the live app token from its mounted token file and hands it to
+  `agent-run --gateway-app <app> --secret-env T3_MCP_AUTH_GATEWAY`; the agent pod then has `GEMINI_API_KEY` (provider `tokenEnv`) in the
+  process environment, never in argv or logs. This matters because the CLI reads the home `.env` only for a trusted workspace, and a
+  worktree is not trusted (folder trust stays on; AIS never sets `GEMINI_CLI_TRUST_WORKSPACE` and writes no `trustedFolders.json`). The CLI
+  reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env` only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google
+  login). The sync writes `.env` (base URL and app token, mode 0600, also in a pod) and `settings.json`
+  (`security.auth.selectedType` and `enforcedType` = `"gateway"`, `model.name`). Auth type `gateway` of the CLI 0.67.0 uses
+  `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`. The ACP `authenticate` handler
+  ignores `enforcedType`, so the audit checks `selectedType` itself. The CLI has no model list
   setting, so only the default model is written: the model sync (`syncT3GatewayModels`, `GET <app>/v1beta/models`, key in
   `x-goog-api-key`) keeps the current default while the gateway serves it, else it takes the first served model.
   The Gemini CLI is `@google/gemini-cli` in `UPGRADE_SPECS` (managed npm prefix, binary `gemini`, no install script, no native updater).
@@ -320,8 +328,13 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
   The audit reads only the keys the sync writes for each kind (`FILE_SPECS` in `audit.ts`): claude `ANTHROPIC_BASE_URL` in
   `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
-  `[providers.gateway]`, gemini `.gemini/.env`. Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
-- **Gemini privacy.** The sync writes `.gemini/settings.json` with `security.auth.enforcedType` and `selectedType` `gemini-api-key`
+  `[providers.gateway]`, gemini `.gemini/.env` and `.gemini/settings.json`. Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
+  A gemini instance also fails when `selectedType` is not `gateway` or `.gemini/oauth_creds.json` exists. A pod OpenCode chat instance has no
+  `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
+  redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
+  file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero
+  on anything but a pass.
+- **Gemini privacy.** The sync writes `.gemini/settings.json` with `security.auth.enforcedType` and `selectedType` `gateway`
   (schema of `@google/gemini-cli` 0.67.0), `privacy.usageStatisticsEnabled: false` and `telemetry.enabled: false`.
 - **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.

@@ -324,9 +324,13 @@ export function chooseGeminiDefault(ids: readonly string[], current: string | un
   return current !== undefined && ids.includes(current) ? current : ids[0];
 }
 
+/** AuthType `gateway` of @google/gemini-cli 0.67.0 (base URL from GOOGLE_GEMINI_BASE_URL, key from GEMINI_API_KEY in the process environment). */
+export const GEMINI_AUTH_TYPE = "gateway";
+
 /**
- * The text of a Gemini CLI `settings.json` that selects API-key auth (never the Google login) and, when `model` is given, the default model.
- * Every other key stays. An existing text that is not a JSON object is replaced.
+ * The text of a Gemini CLI `settings.json` that selects the gateway auth type (AuthType `gateway` of @google/gemini-cli 0.67.0: the CLI
+ * uses `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`; never the Google login) and,
+ * when `model` is given, the default model. Every other key stays. An existing text that is not a JSON object is replaced.
  */
 export function geminiSettingsText(existing: string | undefined, model: string | undefined): string {
   let cur: Json = {};
@@ -339,11 +343,13 @@ export function geminiSettingsText(existing: string | undefined, model: string |
   const modelObj = isObj(cur.model) ? cur.model : {};
   const privacy = isObj(cur.privacy) ? cur.privacy : {};
   const telemetry = isObj(cur.telemetry) ? cur.telemetry : {};
-  // enforcedType (schema of @google/gemini-cli 0.67.0, security.auth) makes the CLI refuse any other login, so it never falls back to the Google sign-in.
+  // enforcedType (schema of @google/gemini-cli 0.67.0, security.auth) makes the interactive CLI refuse any other login. The ACP `authenticate`
+  // handler does NOT read enforcedType and can write another selectedType (oauth-personal), so the audit also checks selectedType and the
+  // absence of oauth_creds.json (src/t3/instances/audit.ts).
   // Usage statistics and telemetry stay off: the gateway home must send nothing to Google besides the model calls.
   const next: Json = {
     ...cur,
-    security: { ...security, auth: { ...auth, selectedType: "gemini-api-key", enforcedType: "gemini-api-key" } },
+    security: { ...security, auth: { ...auth, selectedType: GEMINI_AUTH_TYPE, enforcedType: GEMINI_AUTH_TYPE } },
     privacy: { ...privacy, usageStatisticsEnabled: false },
     telemetry: { ...telemetry, enabled: false },
   };

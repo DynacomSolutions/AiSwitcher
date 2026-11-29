@@ -19,8 +19,8 @@ export async function runT3InstancesCommand(args: string[], flags: ParsedArgs["f
     const gatewayDir = stringFlag(flags, "gateway-dir") ?? (opts.env ?? process.env).AIS_T3_GATEWAY_DIR;
     const rows = await auditT3InstancesLive(deps, { ...(tokenDir ? { tokenDir } : {}), ...(gatewayDir ? { gatewayDir } : {}), ...opts });
     for (const r of rows) deps.out(`t3-instances: audit ${auditLine(r)}`);
-    const bad = rows.filter((r) => r.verdict === "fail").length;
-    if (bad > 0) throw new Error(`t3-instances: audit failed for ${bad} of ${rows.length} instance(s)`);
+    const bad = rows.filter((r) => r.verdict !== "pass").length;
+    if (bad > 0) throw new Error(`t3-instances: audit did not pass for ${bad} of ${rows.length} instance(s)`);
     return;
   }
   if (args[0] !== "sync" || args.length > 1) throw new CliUsageError(USAGE);
