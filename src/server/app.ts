@@ -37,6 +37,7 @@ import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAu
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
 import { registerGatewayResetLog, type GatewayResetLogDeps } from "./gateway-reset-log.ts";
+import { registerTranscriptRoutes, type TranscriptRoutesDeps } from "./transcripts/routes.ts";
 import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult } from "./gateway-identities.ts";
 import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
@@ -117,6 +118,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayResetLog?: GatewayResetLogDeps;
   /** Test seam for GET /api/models; defaults to the gateway admin API. */
   gatewayModels?: GatewayModelsDeps;
+  /** The transcript archive routes (`/api/transcripts/*`); default: the AIS_TRANSCRIPT_* environment. */
+  transcripts?: TranscriptRoutesDeps;
   /** Test seam for the gateway usage merge on GET /api/usage; defaults to the gateway admin API. */
   gatewayModelUsage?: () => Promise<GatewayModelUsageView>;
   /** Test seam for the imported host history on GET /api/usage; defaults to the gateway admin API. */
@@ -514,6 +517,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     changed: () => events.invalidate("auto-reset"),
   });
   registerGatewayResetLog(app, deps.gatewayResetLog);
+  registerTranscriptRoutes(app, deps.transcripts);
   registerGatewayModels(app, deps.gatewayModels);
   registerGatewayPoolReset(app, deps.gatewayAutoReset, (status) => {
     resetChanged();

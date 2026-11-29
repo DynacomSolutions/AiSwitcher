@@ -1,0 +1,436 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { appendFile, chmod, readdir, readFile, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { classifyTranscript, keySegment, partObjectKey } from "../../src/gateway/transcripts/classify.ts";
+import { missingReaderSettings, readerConfigFromEnv, shipperConfigFromEnv } from "../../src/gateway/transcripts/config.ts";
+import { renderShipperMetrics } from "../../src/gateway/transcripts/serve.ts";
+import { TranscriptShipper, type ShipperOptions } from "../../src/gateway/transcripts/shipper.ts";
+import { AGE, CLAUDE_A, CLAUDE_B, CODEX_C, MemoryIndex, MemoryStore, UUID_A, claudeLines, makeRoot, plainOfStored, ts, writeRel } from "./transcript-kit.ts";
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const r of roots.splice(0)) {
+    await unlock(r);
+    await rm(r, { recursive: true, force: true });
+  }
+});
+
+async function unlock(d: string): Promise<void> {
+  await chmod(d, 0o755).catch(() => undefined);
+  for (const e of await readdir(d, { withFileTypes: true }).catch(() => [])) {
+    if (e.isDirectory()) await unlock(join(d, e.name));
+    else await chmod(join(d, e.name), 0o644).catch(() => undefined);
+  }
+}
+
+async function root(): Promise<string> {
+  const r = await makeRoot();
+  roots.push(r);
+  return r;
+}
+
+const sha = (b: Uint8Array | string): string => createHash("sha256").update(b).digest("hex");
+
+function make(rootDir: string, index = new MemoryIndex(), store = new MemoryStore(), over: Partial<ShipperOptions> = {}) {
+  let t = Date.now();
+  const clock = { advance: (ms: number) => (t += ms) };
+  const shipper = new TranscriptShipper({
+    root: rootDir,
+    node: "node-a",
+    index,
+    store,
+    concurrency: 2,
+    flushGapMs: 0,
+    settleMs: 60_000,
+    partBytes: 1024 * 1024,
+    retryMs: 1000,
+    recipient: AGE.recipient,
+    now: () => t,
+    log: () => undefined,
+    ...over,
+  });
+  return { shipper, index, store, clock };
+}
+
+/** Every file under a folder with size, mtime and content hash, plus the directory names: the shipper must change none. */
+async function snapshot(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (d: string): Promise<void> => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) {
+        out.push(`dir ${p}`);
+        await walk(p);
+      } else {
+        const st = await stat(p);
+        out.push(`file ${p} ${st.size} ${st.mtimeMs} ${sha(await readFile(p))}`);
+      }
+    }
+  };
+  await walk(dir);
+  return out.sort();
+}
+
+const plainOf = async (store: MemoryStore, keys: string[]): Promise<string> => (await Promise.all(keys.map(async (k) => new TextDecoder().decode(await plainOfStored(store.objects.get(k)!))))).join("");
+/** A part key: `<prefix>/<start>-<end>.<nonce>.jsonl.gz.age`. */
+const KEY_RE = (prefix: string, start: number, end: number): RegExp => new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/${start}-${end}\\.[0-9a-f]{24}\\.jsonl\\.gz\\.age$`);
+
+describe("classifyTranscript", () => {
+  test("maps tool folders to tool, identity, project key and session", () => {
+    expect(classifyTranscript(CLAUDE_A)).toEqual({ tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A });
+    expect(classifyTranscript(`claude/alpha/projects/-srv-p/${UUID_A}/subagents/deep/agent-a1.jsonl`)).toEqual({ tool: "claude", identity: "alpha", projectKey: "-srv-p", sessionId: `${UUID_A}/a1` });
+    expect(classifyTranscript(CODEX_C)?.sessionId).toBe("33333333-3333-4333-8333-333333333333");
+    expect(classifyTranscript("pi/p1/sessions/bucket/2026-03-01_abc.jsonl")).toEqual({ tool: "pi", identity: "p1", projectKey: "bucket", sessionId: "abc" });
+    expect(classifyTranscript("grok/g1/sessions/b/sess-1/chat_history.jsonl")).toEqual({ tool: "grok", identity: "g1", projectKey: "b", sessionId: "sess-1" });
+    expect(classifyTranscript("kimi/k1/sessions/s1/agents/agent-2/wire.jsonl")?.sessionId).toBe("s1/agent-2");
+  });
+
+  test("leaves out other files, hidden paths and database tools", () => {
+    expect(classifyTranscript("claude/alpha/history.jsonl")).toBeUndefined();
+    expect(classifyTranscript("claude/alpha/projects/key/notes/readme.jsonl")).toBeUndefined();
+    expect(classifyTranscript("claude/alpha/.hidden/projects/k/a.jsonl")).toBeUndefined();
+    expect(classifyTranscript("codex/beta/session_index.jsonl")).toBeUndefined();
+    expect(classifyTranscript("zai/z1/sessions/a.jsonl")).toBeUndefined();
+  });
+
+  test("object keys follow tool/identity/project-key/session-id/offset-end", () => {
+    const ref = { tool: "claude", identity: "alpha", projectKey: "-srv-p", sessionId: "s1" };
+    expect(partObjectKey(ref, 0, 0, 120, "ab12")).toBe("claude/alpha/-srv-p/s1/0-120.ab12.jsonl.gz.age");
+    expect(partObjectKey(ref, 2, 120, 300, "ab12")).toBe("claude/alpha/-srv-p/s1/g2/120-300.ab12.jsonl.gz.age");
+    expect(keySegment("a/b")).toBe("a%2Fb");
+    expect(keySegment("..")).toBe("%2E%2E");
+  });
+});
+
+describe("config", () => {
+  const env = {
+    AIS_TRANSCRIPT_ROOT: "/agent-identities",
+    AIS_TRANSCRIPT_NODE: "node-a",
+    AIS_TRANSCRIPT_STORE_URL: "http://store.example.com",
+    AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.recipient,
+    AIS_TRANSCRIPT_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_id",
+    AIS_TRANSCRIPT_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_key",
+    AIS_GATEWAY_DATABASE_URL: "postgres://u:SYNTHETIC_FIXTURE@db.example.com/x",
+  };
+
+  test("the shipper reads its settings and defaults the bucket", () => {
+    const c = shipperConfigFromEnv(env);
+    expect(c.store.bucket).toBe("ais-agent-transcripts");
+    expect(c.healthPort).toBe(9464);
+    expect(c.concurrency).toBe(3);
+  });
+
+  test("a missing setting names the variable only", () => {
+    const { AIS_TRANSCRIPT_NODE: _omit, ...rest } = env;
+    expect(() => shipperConfigFromEnv(rest)).toThrow("AIS_TRANSCRIPT_NODE is not set");
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SECRET_ACCESS_KEY: "" })).toThrow(/^AIS_TRANSCRIPT_SECRET_ACCESS_KEY is not set$/);
+  });
+
+  test("the console reader needs its own read key: there is no fallback to the shipper write key", () => {
+    expect(missingReaderSettings({})).toContain("AIS_TRANSCRIPT_STORE_URL");
+    // Only the write key is set: the archive read stays off and the missing names include the read key.
+    expect(readerConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_IDENTITY: AGE.identity })).toBeUndefined();
+    expect(missingReaderSettings({ ...env, AIS_TRANSCRIPT_AGE_IDENTITY: AGE.identity })).toEqual(["AIS_TRANSCRIPT_READ_ACCESS_KEY_ID", "AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY"]);
+    const ro = readerConfigFromEnv({ ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey", AIS_TRANSCRIPT_AGE_IDENTITY: AGE.identity })!;
+    expect(ro.store.accessKeyId).toBe("SYNTHETIC_FIXTURE_ro");
+    expect(ro.ageIdentity).toBe(AGE.identity);
+    expect(readerConfigFromEnv({ AIS_TRANSCRIPT_STORE_URL: "x" })).toBeUndefined();
+  });
+
+  test("the console decrypts with the session store identity when the archive has none of its own", () => {
+    const read = { ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey" };
+    expect(missingReaderSettings(read)).toEqual(["AIS_TRANSCRIPT_AGE_IDENTITY"]);
+    expect(readerConfigFromEnv({ ...read, AIS_SESSIONS_AGE_IDENTITY: AGE.identity })!.ageIdentity).toBe(AGE.identity);
+  });
+
+  test("the shipper needs a public age recipient and refuses a private key", () => {
+    const { AIS_TRANSCRIPT_AGE_RECIPIENT: _omit, ...rest } = env;
+    expect(() => shipperConfigFromEnv(rest)).toThrow("AIS_TRANSCRIPT_AGE_RECIPIENT is not set");
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity })).toThrow(/is not an age recipient/);
+    try {
+      shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity });
+    } catch (err) {
+      expect((err as Error).message).not.toContain(AGE.identity);
+    }
+  });
+
+  test("a stuck limit no longer than the scan pause plus the call time limits is refused at start", () => {
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "600", AIS_TRANSCRIPT_STUCK_MINUTES: "10" })).toThrow(/AIS_TRANSCRIPT_STUCK_MINUTES times 60 must be more than/);
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "20", AIS_TRANSCRIPT_STUCK_MINUTES: "1" })).toThrow(/must be more than 350/);
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "20", AIS_TRANSCRIPT_STUCK_MINUTES: "10" })).not.toThrow();
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_SCAN_SECONDS: "269", AIS_TRANSCRIPT_STUCK_MINUTES: "10" }).scanSeconds).toBe(269);
+  });
+
+});
+
+describe("transcript shipper", () => {
+  test("ships a file as one part under the documented key, with sha256 and event times", async () => {
+    const r = await root();
+    const text = claudeLines("a", 0, 6).join("\n") + "\n";
+    await writeRel(r, CLAUDE_A, text);
+    const { shipper, index, store } = make(r);
+    const res = await shipper.scanOnce();
+    const prefix = `claude/alpha/-srv-example-repo/${UUID_A}`;
+    const key = [...store.objects.keys()][0]!;
+    expect([...store.objects.keys()]).toHaveLength(1);
+    expect(key).toMatch(KEY_RE(prefix, 0, Buffer.byteLength(text)));
+    expect(await plainOf(store, [key])).toBe(text);
+    // The stored bytes are age encrypted (not gzip, not plain text), and the row holds both hashes.
+    expect(Buffer.from(store.objects.get(key)!.subarray(0, 7)).toString()).toBe("age-enc");
+    expect(Buffer.from(store.objects.get(key)!).includes(Buffer.from("Prompt 0"))).toBe(false);
+    const f = index.files[0]!;
+    expect(f).toMatchObject({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A, generation: 0, shippedBytes: Buffer.byteLength(text), relPath: CLAUDE_A });
+    const part = index.parts.get(f.id)![0]!;
+    expect(part).toMatchObject({ startOffset: 0, endOffset: Buffer.byteLength(text), sha256: sha(text), storedSha256: sha(store.objects.get(key)!), encrypted: true, lines: 6, objectKey: key, objectBytes: store.objects.get(key)!.byteLength });
+    expect(part.firstEventAtMs).toBe(Date.parse(ts(0)));
+    expect(part.lastEventAtMs).toBe(Date.parse(ts(5)));
+    expect(res).toMatchObject({ shippedParts: 1, failures: 0, filesTotal: 1, filesShipped: 1, complete: true });
+  });
+
+  test("resumes from the index after a restart and appends only the new bytes as a new part", async () => {
+    const r = await root();
+    const first = claudeLines("a", 0, 4).join("\n") + "\n";
+    const path = await writeRel(r, CLAUDE_A, first);
+    const a = make(r);
+    await a.shipper.scanOnce();
+    expect(a.store.puts).toHaveLength(1);
+
+    // A new process with the same index and store: nothing is shipped again.
+    const b = make(r, a.index, a.store);
+    expect((await b.shipper.scanOnce()).shippedParts).toBe(0);
+    expect(a.store.puts).toHaveLength(1);
+
+    const more = claudeLines("a", 4, 3).join("\n") + "\n";
+    await appendFile(path, more);
+    const c = make(r, a.index, a.store);
+    expect((await c.shipper.scanOnce()).shippedParts).toBe(1);
+    const prefix = `claude/alpha/-srv-example-repo/${UUID_A}`;
+    const [k1, k2] = a.store.puts as [string, string];
+    expect(a.store.puts).toHaveLength(2);
+    expect(k1).toMatch(KEY_RE(prefix, 0, Buffer.byteLength(first)));
+    expect(k2).toMatch(KEY_RE(prefix, Buffer.byteLength(first), Buffer.byteLength(first) + Buffer.byteLength(more)));
+    expect(await plainOf(a.store, [k1, k2])).toBe(first + more);
+    expect(a.index.files[0]!.shippedBytes).toBe(Buffer.byteLength(first + more));
+  });
+
+  test("cuts parts at line ends and ships a file larger than one part as contiguous parts", async () => {
+    const r = await root();
+    const text = claudeLines("a", 0, 40).join("\n") + "\n";
+    await writeRel(r, CLAUDE_A, text);
+    const { shipper, index, store } = make(r, undefined, undefined, { partBytes: 4096 });
+    await shipper.scanOnce();
+    const parts = index.parts.get(index.files[0]!.id)!;
+    expect(parts.length).toBeGreaterThan(1);
+    let at = 0;
+    for (const p of parts) {
+      expect(p.startOffset).toBe(at);
+      at = p.endOffset;
+      expect(new TextDecoder().decode(await plainOfStored(store.objects.get(p.objectKey)!)).endsWith("\n")).toBe(true);
+    }
+    expect(at).toBe(Buffer.byteLength(text));
+    expect(await plainOf(store, parts.map((p) => p.objectKey))).toBe(text);
+  });
+
+  test("holds an unfinished last line of a live file until it ends or the file settles", async () => {
+    const r = await root();
+    const done = claudeLines("a", 0, 2).join("\n") + "\n";
+    const path = await writeRel(r, CLAUDE_A, done + '{"type":"user","mess');
+    const { shipper, index, store, clock } = make(r);
+    await shipper.scanOnce();
+    expect(index.files[0]!.shippedBytes).toBe(Buffer.byteLength(done));
+    expect(store.puts).toHaveLength(1);
+    // The file has no write for longer than the settle time: the torn last line ships too, so no byte stays pending.
+    await utimes(path, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+    clock.advance(1000);
+    const res = await shipper.scanOnce();
+    expect(res.shippedParts).toBe(1);
+    expect(res.bytesShipped).toBe(res.bytesTotal);
+  });
+
+  test("never writes, renames, truncates or deletes a local file (read-only root)", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 5).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 5).join("\n") + "\n");
+    await writeRel(r, CODEX_C, claudeLines("c", 0, 3).join("\n") + "\n");
+    await writeRel(r, "claude/alpha/credentials.json", "{}");
+    const lock = async (d: string): Promise<void> => {
+      for (const e of await readdir(d, { withFileTypes: true })) {
+        if (e.isDirectory()) await lock(join(d, e.name));
+        else await chmod(join(d, e.name), 0o444);
+      }
+      await chmod(d, 0o555);
+    };
+    await lock(r);
+    const before = await snapshot(r);
+    const { shipper, store } = make(r);
+    const res = await shipper.scanOnce();
+    expect(res.failures).toBe(0);
+    expect(store.objects.size).toBe(3);
+    // Content, size, modification times and names are unchanged (a write to a read-only tree would have failed).
+    expect(await snapshot(r)).toEqual(before);
+  });
+
+  test("a file that shrinks is marked diverged and ships as a new generation; old objects stay", async () => {
+    const r = await root();
+    const path = await writeRel(r, CLAUDE_A, claudeLines("old", 0, 8).join("\n") + "\n");
+    const a = make(r);
+    await a.shipper.scanOnce();
+    const oldKeys = [...a.store.objects.keys()];
+    const oldHash = new Map(oldKeys.map((k) => [k, sha(a.store.objects.get(k)!)]));
+
+    const fresh = claudeLines("new", 0, 3).join("\n") + "\n";
+    await writeFile(path, fresh);
+    const res = await make(r, a.index, a.store).shipper.scanOnce();
+    expect(res.failures).toBe(0);
+    const [g0, g1] = a.index.files;
+    expect(g0!.diverged).toContain("shrank");
+    expect(g0!.generation).toBe(0);
+    expect(g1).toMatchObject({ generation: 1, shippedBytes: Buffer.byteLength(fresh) });
+    expect([...a.store.objects.keys()].some((k) => KEY_RE(`claude/alpha/-srv-example-repo/${UUID_A}/g1`, 0, Buffer.byteLength(fresh)).test(k))).toBe(true);
+    for (const k of oldKeys) expect(sha(a.store.objects.get(k)!)).toBe(oldHash.get(k)!);
+    expect(res.filesDiverged).toBe(1);
+  });
+
+  test("a file whose shipped bytes changed in place is diverged too", async () => {
+    const r = await root();
+    const text = claudeLines("old", 0, 8).join("\n") + "\n";
+    const path = await writeRel(r, CLAUDE_A, text);
+    const a = make(r);
+    await a.shipper.scanOnce();
+    // Other bytes before the cursor (the head), then an append.
+    await writeFile(path, text.replace("Prompt 0 old", "Prompt 0 NEW") + claudeLines("x", 8, 2).join("\n") + "\n");
+    await make(r, a.index, a.store).shipper.scanOnce();
+    expect(a.index.files).toHaveLength(2);
+    expect(a.index.files[0]!.diverged).toBeTruthy();
+    expect(a.index.files[1]!.generation).toBe(1);
+    expect(a.index.files[1]!.shippedBytes).toBeGreaterThan(Buffer.byteLength(text));
+  });
+
+  test("a file that shrinks to nothing diverges without a crash", async () => {
+    const r = await root();
+    const path = await writeRel(r, CLAUDE_A, claudeLines("old", 0, 3).join("\n") + "\n");
+    const a = make(r);
+    await a.shipper.scanOnce();
+    await truncate(path, 0);
+    const res = await make(r, a.index, a.store).shipper.scanOnce();
+    expect(res.failures).toBe(0);
+    expect(a.index.files[0]!.diverged).toContain("shrank");
+  });
+
+  test("every write has a fresh key, so an existing object is never overwritten", async () => {
+    const r = await root();
+    const text = claudeLines("a", 0, 3).join("\n") + "\n";
+    await writeRel(r, CLAUDE_A, text);
+    const store = new MemoryStore();
+    // An object that sits where a key without a nonce would be: it stays as it is, and the part ships under its own key.
+    const old = `claude/alpha/-srv-example-repo/${UUID_A}/0-${Buffer.byteLength(text)}.jsonl.gz.age`;
+    store.objects.set(old, new Uint8Array([1, 2, 3]));
+    const { shipper, index } = make(r, undefined, store);
+    const res = await shipper.scanOnce();
+    expect(res.failures).toBe(0);
+    expect([...store.objects.get(old)!]).toEqual([1, 2, 3]);
+    expect(index.files.map((f) => f.generation)).toEqual([0]);
+    expect(store.puts).toHaveLength(1);
+  });
+
+  test("after a crash between the object and the index row, the next pass ships the range again under a new key", async () => {
+    const r = await root();
+    const text = claudeLines("a", 0, 3).join("\n") + "\n";
+    await writeRel(r, CLAUDE_A, text);
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    index.failCommits = 1;
+    const first = await make(r, index, store).shipper.scanOnce();
+    expect(first.failures).toBe(1);
+    expect(store.puts).toHaveLength(1);
+    expect(index.files[0]!.shippedBytes).toBe(0);
+    const b = make(r, index, store);
+    b.clock.advance(60_000);
+    const second = await b.shipper.scanOnce();
+    expect(second.failures).toBe(0);
+    // The first object is unreferenced and stays (nothing deletes); the second is the one the row names.
+    expect(store.puts).toHaveLength(2);
+    expect(store.puts[0]).not.toBe(store.puts[1]);
+    expect(index.files[0]!.shippedBytes).toBe(Buffer.byteLength(text));
+    expect(index.parts.get(index.files[0]!.id)![0]!.objectKey).toBe(store.puts[1]!);
+  });
+
+  test("import progress counts files and bytes, keeps a failing file pending and retries it later", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 4).join("\n") + "\n");
+    await writeRel(r, CLAUDE_B, claudeLines("b", 0, 4).join("\n") + "\n");
+    await writeRel(r, CODEX_C, claudeLines("c", 0, 4).join("\n") + "\n");
+    const { shipper, index, store, clock } = make(r);
+    store.failPut = (k) => k.startsWith("codex/");
+    const res = await shipper.scanOnce();
+    expect(res).toMatchObject({ filesTotal: 3, filesShipped: 2, failures: 1, complete: false });
+    expect(res.bytesShipped).toBeLessThan(res.bytesTotal);
+    const state = index.nodes.get("node-a")!;
+    expect(state).toMatchObject({ filesTotal: 3, filesShipped: 2, failures: 1, importCompleteAtMs: null });
+    expect(state.lastError).toBe("object store put failed (EIO)");
+    expect(shipper.failuresTotal).toBe(1);
+    const text = renderShipperMetrics(shipper, "node-a");
+    expect(text).toContain('ais_transcript_files_pending{node="node-a"} 1');
+    expect(text).toMatch(/ais_transcript_bytes_pending\{node="node-a"\} [1-9]/);
+    expect(text).toContain('ais_transcript_ship_failures_total{node="node-a"} 1');
+    expect(text).toMatch(/ais_transcript_last_ship_timestamp_seconds\{node="node-a"\} [1-9]\d+/);
+
+    // The failed file waits for its back-off, then ships, and the import is complete.
+    store.failPut = undefined;
+    expect((await shipper.scanOnce()).shippedParts).toBe(0);
+    clock.advance(60_000);
+    const done = await shipper.scanOnce();
+    expect(done).toMatchObject({ shippedParts: 1, filesShipped: 3, complete: true });
+    expect(index.nodes.get("node-a")!.importCompleteAtMs).not.toBeNull();
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_files_pending{node="node-a"} 0');
+  });
+
+  test("a live file ships at most once per flush gap", async () => {
+    const r = await root();
+    const path = await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    const { shipper, store, clock } = make(r, undefined, undefined, { flushGapMs: 30_000 });
+    await shipper.scanOnce();
+    await appendFile(path, claudeLines("a", 2, 2).join("\n") + "\n");
+    await shipper.scanOnce();
+    expect(store.puts).toHaveLength(1);
+    clock.advance(31_000);
+    await shipper.scanOnce();
+    expect(store.puts).toHaveLength(2);
+  });
+
+  test("health fails only when the loop is stuck; a store or index outage shows as up metrics and keeps liveness green", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    const { shipper, index, store, clock } = make(r);
+    const min = 60_000;
+    await shipper.scanOnce();
+    expect(shipper.health(10 * min).ok).toBe(true);
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_store_up{node="node-a"} 1');
+
+    clock.advance(11 * min);
+    expect(shipper.health(10 * min).reasons.join()).toContain("no ship loop progress");
+    shipper.beat();
+    expect(shipper.health(10 * min).ok).toBe(true);
+
+    // A long store outage: the loop still beats at every pass, liveness stays green, the metric says down.
+    store.down = true;
+    for (let i = 0; i < 3; i += 1) {
+      clock.advance(11 * min);
+      await expect(shipper.scanOnce()).rejects.toThrow();
+      expect(shipper.health(10 * min).ok).toBe(true);
+    }
+    expect(shipper.storeUp).toBe(false);
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_store_up{node="node-a"} 0');
+    store.down = false;
+    await shipper.scanOnce();
+    expect(shipper.storeUp).toBe(true);
+
+    index.down = true;
+    clock.advance(11 * min);
+    await expect(shipper.scanOnce()).rejects.toThrow();
+    expect(shipper.health(10 * min).ok).toBe(true);
+    expect(shipper.indexUp).toBe(false);
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_index_up{node="node-a"} 0');
+  });
+});

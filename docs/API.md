@@ -131,9 +131,10 @@ session, and it can hold a user name or id, which the console shows as it is.
 - `gateway.total`: the number of running agents, or `null` when the ledger cannot be
   read. `null` always comes with `gateway.error`; a failed read is never `0`.
 - `gateway.rule` and `gateway.windowMinutes`: the rule as text, for example
-  `gateway sessions active in the last 10 min, plus one per app and account with requests but no session id`, and its window.
+  `gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id`, and its window.
 - `gateway.noSessionId`: how many of `total` are agents with no session id (one per app,
-  provider and account). `0` when `error` is set.
+  provider and account). `0` when `error` is set. Only model requests count: a ledger row with no model and no tokens
+  (an account call, a model list or a dashboard probe) never makes an agent.
 - `gateway.groups`: one entry per gateway app and provider: `app`, `provider`,
   `sessions`, `noSessionId` (how many of the sessions have no session id), `identities` (the account that served the latest request of each session,
   with the sessions it serves now, most first) and `lastSeen`. The sessions of all
@@ -185,7 +186,7 @@ session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
 {
   "gateway": {
     "source": "gateway-sessions",
-    "rule": "gateway sessions active in the last 10 min, plus one per app and account with requests but no session id",
+    "rule": "gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id",
     "windowMinutes": 10,
     "total": 5,                // null with "error" set when a ledger cannot be read
     "noSessionId": 1,          // agents with no session id, one per app, provider and account
@@ -646,7 +647,7 @@ group: every row and every stat shows at its real size.
 |---|---|---|
 | `limits` | 5-hour, weekly, monthly and other windows per provider and identity (from `/api/limits`). Pools and retired identities are left out. Warn at 0.8, crit at 0.95. A failed read is a row with status `unknown`. | 300 |
 | `identities` | Login state per identity (from `/api/auth`). Stats count logged in, expiring, expired and not logged in. Retired identities and swap pools are left out. | 300 |
-| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with requests but no session id)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, and "(n with no session id)" when some have none, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
+| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, and "(n with no session id)" when some have none, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
@@ -1187,6 +1188,84 @@ Contract notes:
   only where the tool records per-message usage (claude, pi).
 - Per-tool support matches the tree (claude, codex, pi, grok, kimi, zai);
   opencode answers `400` with an honest "no reader" message.
+
+### Transcript archive
+
+Sessions of every agent node, past and live, read from the Postgres index and the HoardDB object store (never from a local folder),
+joined with the gateway ledger. Design: `docs/agents/gateway.md`, "Transcript archive". All routes need the console guard, send
+`cache-control: no-store`, and are read only.
+
+`GET /api/transcripts/status`
+
+```jsonc
+{
+  "enabled": true,                  // false when the console has no archive settings
+  "missing": ["AIS_TRANSCRIPT_READ_ACCESS_KEY_ID"],   // only when enabled is false: variable names, never values (no fallback to the shipper write key)
+  "nodes": [
+    {
+      "node": "node-a",
+      "filesTotal": 4000, "filesShipped": 120, "bytesTotal": 912345678, "bytesShipped": 31234567,
+      "filesDiverged": 0,           // sessions with a newer generation after a rewrite
+      "failures": 2, "lastError": "object store put failed (EIO)",   // class and code only
+      "lastShipAt": "2026-11-30T03:10:00.000Z", "lastScanAt": "2026-11-30T03:10:20.000Z",
+      "importComplete": false,
+      "importLabel": "import 120 of 4000 files"   // null once importComplete is true
+    }
+  ],
+  "generatedAt": "2026-11-30T03:10:30.000Z"
+}
+```
+
+`GET /api/transcripts/sessions?tool=&identity=&node=&days=30&limit=200`
+
+All filters are optional. `days` 1 to 3650 (default 30) keeps the sessions whose last event (else last ship) is in the window. `limit`
+1 to 1000 (default 200). Newest first. One row for each node, tool, identity, project key and session id: the newest generation. Answers
+`503` when the archive is not configured.
+
+```jsonc
+{
+  "enabled": true, "days": 30,
+  "sessions": [
+    {
+      "node": "node-a", "tool": "claude", "identity": "work",
+      "projectKey": "-srv-example-repo",          // "_" when the tool has no grouping (codex, kimi)
+      "sessionId": "9b6f...",                     // a Claude or Kimi subagent is "<session>/<agent>"
+      "generation": 0,                            // 1 and above after a rewrite
+      "bytes": 123456, "parts": 3,
+      "firstEventAt": "2026-11-30T02:00:00.000Z", "lastEventAt": "2026-11-30T03:09:00.000Z", "lastShippedAt": "2026-11-30T03:10:00.000Z",
+      "divergedGenerations": 0,
+      "ledger": {                                  // null when the gateway ledger holds no served request for this session id
+        "provider": "claude", "app": "pool-a", "activeIdentity": "work",
+        "turns": 12, "tokens": 3456,
+        "estCostUsd": 1.5, "estimate": true,       // an ESTIMATE from the ledger, never a provider bill
+        "firstTs": "...", "lastTs": "..."
+      }
+    }
+  ],
+  "nodes": [ /* the same node rows as /status */ ],
+  "generatedAt": "..."
+}
+```
+
+`GET /api/transcripts/transcript?node=&tool=&identity=&project=&id=&generation=&tail=500`
+
+`node`, `tool`, `identity`, `project` (the `projectKey`) and `id` (the `sessionId`) are required and come from the sessions list. `generation`
+is optional (default: the newest). `tail` 1 to 2000 (default 500). The answer is the same `transcript` object as `/api/sessions/transcript`
+for Claude and Codex (`session`, `turns`, `totalTurns`, `truncated`, `inProgress`). Other tools answer `transcript: { raw: [...lines], session,
+truncated }`. A session larger than the read window (4 MiB by default) returns the newest part: `archive.windowed` is `true`,
+`truncated` is `true`, and `totalTurns` counts the window only. Every part is age encrypted in the store: the console checks the stored hash,
+decrypts, and checks the plain length and hash before it decodes a line. A part over 32 MiB (plain) is refused with a 502, never decoded.
+
+```jsonc
+{
+  "transcript": { /* as above */ },
+  "archive": { "node": "node-a", "generation": 0, "bytes": 123456, "parts": 3, "windowStart": 0, "windowed": false,
+               "lastShippedAt": "...", "ledger": { /* as in the list, or null */ } }
+}
+```
+
+Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
+object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
 
 ### Session ingest (gateway admin API)
 

@@ -7,6 +7,7 @@ import { IdentityChip, ToolBadge } from "@/components/badges";
 import { GatewaySessionsCard } from "@/components/gateway-sessions-card";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { SessionChat, type ChatTarget } from "@/components/session-chat";
+import { TranscriptArchivePanel } from "@/components/transcript-archive";
 import { RelativeTime } from "@/components/updated-ago";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -485,6 +486,8 @@ export function SessionsPage() {
           ))}
         </div>
       )}
+
+      <TranscriptArchivePanel tool={tool} identity={identity} days={days} />
 
       {chat ? (
         <SessionChat
