@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import {
   addAlias,
   addDirectory,
@@ -21,7 +22,11 @@ import { effectiveIdentityColour, isValidIdentityColour, normaliseIdentityColour
 import { writeAliAuthFile } from "../identities/ali-auth.ts";
 import { writeZaiAuthFile } from "../identities/zai-auth.ts";
 import { isCodexLoginMethod, type ToolConfig } from "../identities/types.ts";
-import { HttpError, type RegistryDto, type RegistriesDto } from "./types.ts";
+import { loadRegistryFor } from "../gateway/credentials.ts";
+import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
+import { memberStoreRoot } from "../identities/gateway-members.ts";
+import type { IdentitiesFile } from "../identities/types.ts";
+import { HttpError, type GatewayOnlyProvider, type IdentityDto, type RegistryDto, type RegistriesDto } from "./types.ts";
 
 async function dirExists(path: string): Promise<boolean> {
   try {
@@ -55,12 +60,60 @@ function registryDto(cfg: ToolConfig, file: Awaited<ReturnType<typeof loadIdenti
   };
 }
 
+/**
+ * The identities of each gateway-only provider (a provider the gateway serves that has no tool config, so no registry file).
+ * Typed over `GatewayOnlyProvider`, so a new gateway provider without a wrapper fails to compile until it has a reader here.
+ * Gemini: the logins in the member store (src/gateway/credentials.ts `loadRegistryFor`), the same source the Auth page reads.
+ */
+export type GatewayOnlyReaders = Record<GatewayOnlyProvider, () => Promise<{ path: string; file: IdentitiesFile }>>;
+
+export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
+  gemini: async () => {
+    const root = memberStoreRoot();
+    return { path: join(root, "gemini"), file: await loadRegistryFor("gemini", root) };
+  },
+};
+
+/** The providers of the gateway list that have no tool config, in gateway order. */
+export function gatewayOnlyProviders(): GatewayOnlyProvider[] {
+  return GATEWAY_PROVIDERS.filter((p): p is GatewayOnlyProvider => !(p in TOOL_CONFIGS));
+}
+
+async function gatewayOnlyRegistries(readers: GatewayOnlyReaders, providers: readonly GatewayOnlyProvider[]): Promise<RegistryDto[]> {
+  return Promise.all(
+    providers.map(async (toolName): Promise<RegistryDto> => {
+      // A store that cannot be read is an empty row, never a missing provider: the page must still list it.
+      const read = await readers[toolName]().catch(() => undefined);
+      const identities = await Promise.all(
+        (read?.file.identities ?? []).map(async (identity): Promise<IdentityDto> => ({
+          name: identity.name,
+          label: identity.label,
+          configDir: identity.configDir,
+          configDirExists: await dirExists(identity.configDir),
+          effectiveColour: effectiveIdentityColour(toolName, identity.name, identity.colour),
+          ...(isRetired(identity) ? { retired: true as const } : {}),
+        })),
+      );
+      return { toolName, readOnly: true, path: read?.path ?? "", identities };
+    }),
+  );
+}
+
+export interface ListRegistriesOptions {
+  /** Readers for the gateway-only providers. Tests inject synthetic ones. */
+  gatewayOnly?: GatewayOnlyReaders;
+}
+
 /** `configs` follows the repo's test-injection convention (same as
  * collectLimitTargets): defaults to the real TOOL_CONFIGS, overridden by
  * tests with synthetic registries under a temp dir so mutations can never
- * touch the live home. */
-export async function listRegistries(configs: ToolConfig[] = Object.values(TOOL_CONFIGS)): Promise<RegistriesDto> {
-  const loaded = await loadAll(configs);
+ * touch the live home. The gateway-only providers (gemini) are read from the
+ * member store only on the real path, or when a test passes `gatewayOnly`, so
+ * an injected `configs` never reads a live home. */
+export async function listRegistries(configs?: ToolConfig[], options: ListRegistriesOptions = {}): Promise<RegistriesDto> {
+  const wrapped = configs ?? Object.values(TOOL_CONFIGS);
+  const readers = options.gatewayOnly ?? (configs === undefined ? GATEWAY_ONLY_READERS : undefined);
+  const loaded = await loadAll(wrapped);
   const registries = await Promise.all(
     loaded.map(async ({ cfg, file }) => {
       const dto = registryDto(cfg, file);
@@ -72,7 +125,8 @@ export async function listRegistries(configs: ToolConfig[] = Object.values(TOOL_
       return dto;
     }),
   );
-  return { registries };
+  const gatewayOnly = readers ? await gatewayOnlyRegistries(readers, gatewayOnlyProviders()) : [];
+  return { registries: [...registries, ...gatewayOnly] };
 }
 
 export function requireTool(toolName: string, configs: ToolConfig[] = Object.values(TOOL_CONFIGS)): ToolConfig {

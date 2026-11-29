@@ -26,7 +26,7 @@ export function isGatewayOwnerProcess(): boolean {
   return ownerProcess;
 }
 
-/** Every refreshable tool the gateway serves (its provider adapter refreshes logins), in keep-alive order. */
+/** Every refreshable tool the gateway serves (its provider adapter refreshes logins), in keep-alive order. Gemini is absent on purpose: its keep-alive is src/gateway/gemini-renewal.ts (a Google grant with its own client, in the member store), not a CLI registry refresh. */
 export const GATEWAY_REFRESH_TOOLS = ["claude", "codex", "grok", "kimi"] as const;
 export type GatewayRefreshTool = (typeof GATEWAY_REFRESH_TOOLS)[number];
 

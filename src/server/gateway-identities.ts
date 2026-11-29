@@ -20,6 +20,12 @@ import { HttpError } from "./types.ts";
  * entry up from the store on their own. The user then signs the identity in with the Login button on the Auth page.
  */
 
+/**
+ * Wrapped tools only: adding a login slot writes the tool's registry row in the store, and only claude and codex have a
+ * gateway-held registry the console may edit. Gemini is deliberately absent: it has no registry. Its login belongs to an account
+ * name that another registry holds, and the Auth page signs it in (POST /api/auth/login with tool "gemini"), which creates its
+ * member folder. The Identities page lists gemini as a read-only registry (src/server/registries.ts `GATEWAY_ONLY_READERS`).
+ */
 export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex"] as const;
 export type GatewayIdentityTool = (typeof GATEWAY_IDENTITY_TOOLS)[number];
 
