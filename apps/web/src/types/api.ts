@@ -12,6 +12,8 @@ export interface Identity {
   aliases?: string[];
   /** True only for a retired identity: kept for usage history, never launched. */
   retired?: boolean;
+  /** A gateway-only login (gemini) that is left out, and why. `retired` also sets `retired`. */
+  excluded?: "retired" | "pool" | "unknown" | "unreadable";
   /** Present only for the Claude identity that owns a swap pool. */
   swapPool?: { accounts: string[] };
   /** ISO timestamp of the retirement, when recorded. */

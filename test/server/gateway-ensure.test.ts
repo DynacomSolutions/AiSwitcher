@@ -6,7 +6,7 @@ import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { recordLoginRevoked } from "../../src/identities/gateway-revoked.ts";
 import { refreshFingerprint } from "../../src/identities/gateway-routed.ts";
 import { writeGeminiRevoked } from "../../src/identities/gemini-grant.ts";
-import { ENSURE_PROVIDERS, GatewayAppsEnsurer, RETRY_MAX_MS, RETRY_MIN_MS, defaultCandidates, geminiCandidates, type EnsureDeps, type ProviderCandidates } from "../../src/server/gateway-ensure.ts";
+import { EMPTY_APP_GRACE_MS, ENSURE_PROVIDERS, GatewayAppsEnsurer, RETRY_MAX_MS, RETRY_MIN_MS, defaultCandidates, geminiCandidates, type EnsureDeps, type ProviderCandidates } from "../../src/server/gateway-ensure.ts";
 import { GeminiLoginManager } from "../../src/server/gemini-login.ts";
 import { HttpError } from "../../src/server/types.ts";
 
@@ -20,6 +20,8 @@ interface StoredApp {
   style: string;
   target: { kind: "pin"; identity: string } | { kind: "pool" };
   state: "active" | "revoked";
+  createdAt?: string;
+  tokens?: Array<{ prefix: string; createdAt: string; expiresAt?: string }>;
 }
 
 const existingApp = (over: Partial<StoredApp> & Pick<StoredApp, "name" | "provider" | "target">): StoredApp => ({ owner: "owner-a", namespace: "agents", style: "gemini", state: "active", ...over });
@@ -49,13 +51,15 @@ function fakeFetch(): typeof fetch {
       const have = apps.find((a) => a.name === name);
       // Create-only, as the gateway answers it: an existing name is never changed.
       if (have && new Headers(init?.headers).get("if-none-match") === "*") return reply(409, { error: `app "${name}" already exists` });
-      if (!have) apps.push({ ...body, name, state: "active" });
+      if (!have) apps.push({ ...body, name, state: "active", createdAt: new Date(clock).toISOString(), tokens: [] });
       return reply(have ? 200 : 201, { name });
     }
     const tok = /^\/apps\/([^/]+)\/tokens$/.exec(url.pathname);
     if (tok && method === "POST") {
       const token = `gw_${tok[1]}_SYNTHETIC_FIXTURE`;
       minted.push(token);
+      const owner = apps.find((a) => a.name === tok[1]);
+      if (owner) owner.tokens = [...(owner.tokens ?? []), { prefix: "gwmint23", createdAt: new Date(clock).toISOString() }];
       return reply(201, { app: tok[1], token, prefix: "gw_x", previousTokensExpireAt: "2026-11-30T00:00:00.000Z" });
     }
     if (tok === null && /^\/apps\/[^/]+$/.test(url.pathname) && method === "GET") {
@@ -72,7 +76,8 @@ function ensurer(candidates: Record<string, ProviderCandidates>, over: Partial<E
     secretsPath,
     fetch: fakeFetch(),
     codexHomesPath: join(dir, "codex-homes.json"),
-    kubectl: async (_args, stdin) => (kube.push(stdin), { code: 0, stderr: "" }),
+    kubectl: async (args, stdin) => (args[0] === "auth" ? undefined : kube.push(stdin), { code: 0, stderr: "" }),
+    env: {},
     candidates: async (p) => candidates[p] ?? { pins: [], pool: false },
     log: (l) => logs.push(l),
     now: () => clock,
@@ -213,7 +218,7 @@ describe("ensureGatewayApps", () => {
   });
 
   test("tokens never appear in the result, the log or the failure text", async () => {
-    const failing = ensurer({ gemini: { pins: ["alice"], pool: true } }, { kubectl: async (_a, stdin) => ({ code: 1, stderr: `denied ${(JSON.parse(stdin) as { stringData: { AIS_GATEWAY_TOKEN: string } }).stringData.AIS_GATEWAY_TOKEN}` }) });
+    const failing = ensurer({ gemini: { pins: ["alice"], pool: true } }, { kubectl: async (a, stdin) => (a[0] === "auth" ? { code: 0, stderr: "" } : { code: 1, stderr: `denied ${(JSON.parse(stdin) as { stringData: { AIS_GATEWAY_TOKEN: string } }).stringData.AIS_GATEWAY_TOKEN}` }) });
     const r = await failing.run();
     const all = JSON.stringify(r) + logs.join("\n") + JSON.stringify(failing.status());
     expect(all).not.toContain("SYNTHETIC_FIXTURE");
@@ -223,7 +228,7 @@ describe("ensureGatewayApps", () => {
 
   test("a pending delivery is delivered by the next run of the same ensurer, with the token already minted", async () => {
     let ok = false;
-    const e = ensurer({ gemini: { pins: ["alice"], pool: true } }, { kubectl: async (_a, stdin) => (ok ? (kube.push(stdin), { code: 0, stderr: "" }) : { code: 1, stderr: "no access" }) });
+    const e = ensurer({ gemini: { pins: ["alice"], pool: true } }, { kubectl: async (a, stdin) => (a[0] === "auth" ? { code: 0, stderr: "" } : ok ? (kube.push(stdin), { code: 0, stderr: "" }) : { code: 1, stderr: "no access" }) });
     const first = await e.run();
     // Both apps were created and report their real provider and kind, never an empty provider.
     expect(first.created).toHaveLength(2);
@@ -244,7 +249,7 @@ describe("ensureGatewayApps", () => {
 
   test("a failing kube write for three passes mints exactly once, and backs off 1 min, 2 min, then doubles", async () => {
     let calls = 0;
-    const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => (calls++, { code: 1, stderr: "no access" }) });
+    const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async (args) => (args[0] !== "auth" && calls++, { code: 1, stderr: "no access" }) });
     await e.run();
     expect(calls).toBe(1);
     // Inside the backoff nothing is tried and the failure stays visible with its provider.
@@ -335,6 +340,182 @@ describe("ensureGatewayApps", () => {
     expect(r.failed.every((f) => !f.reason.includes("not delivered"))).toBe(true);
   });
 
+  describe("no kube access (a pod with no Role)", () => {
+    const refused = "The connection to the server localhost:6443 was refused - did you specify the right host or port?";
+    const noKube = (calls: string[][] = []) => async (args: string[]) => (calls.push(args), { code: 1, stderr: refused });
+
+    test("a T3 app is created only: no token, no kube Secret, no secrets key, and one info note per app", async () => {
+      const calls: string[][] = [];
+      const e = ensurer({ gemini: { pins: ["alice"], pool: true } }, { kubectl: noKube(calls), env: { KUBERNETES_SERVICE_HOST: "kubernetes.default.svc.invalid" } });
+      const r = await e.run();
+      expect(r.created.map((c) => c.name)).toEqual(["agents-gemini", "t3-gemini-alice"]);
+      expect(r.failed).toEqual([]);
+      expect(minted).toEqual([]);
+      expect(calls.every((c) => c[0] === "auth")).toBe(true);
+      expect(readFileSync(secretsPath, "utf8")).not.toContain("GATEWAY_APP_");
+      expect(e.status().error).toBeUndefined();
+      expect(e.status().pendingDelivery).toEqual([]);
+      expect(e.status().notes).toEqual([
+        "no kube access in this pod; T3 gets the token through /apps/agents-gemini/instance-token",
+        "no kube access in this pod; T3 gets the token through /apps/t3-gemini-alice/instance-token",
+      ]);
+      // A later pass (the apps are older than the grace) neither mints, nor fails, nor repeats the note or the log line.
+      clock += EMPTY_APP_GRACE_MS * 2;
+      const again = await e.run();
+      expect(again.failed).toEqual([]);
+      expect(minted).toEqual([]);
+      expect(e.status().notes).toHaveLength(2);
+      expect(logs.filter((l) => l.includes("no kube access"))).toHaveLength(2);
+    });
+
+    test("a connection-refused answer without a pod marker also counts, and a plain kube failure still fails", async () => {
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: noKube() });
+      expect((await e.run()).failed).toEqual([]);
+      expect(minted).toEqual([]);
+      apps.length = 1;
+      const host = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => ({ code: 1, stderr: "no access" }) });
+      expect((await host.run()).failed[0]!.reason).toContain("kube Secret failed");
+    });
+
+    test("an in-pod refusal of any kind skips the Secret (no Role)", async () => {
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => ({ code: 1, stderr: "no" }), env: { KUBERNETES_SERVICE_HOST: "kubernetes.default.svc.invalid" } });
+      expect((await e.run()).failed).toEqual([]);
+      expect(minted).toEqual([]);
+    });
+
+    test("with kube access the note goes away and the token is delivered as before", async () => {
+      const e = ensurer({ gemini: { pins: [], pool: true } });
+      expect((await e.run()).failed).toEqual([]);
+      expect(minted).toHaveLength(1);
+      expect(kube).toHaveLength(1);
+      expect(e.status().notes).toBeUndefined();
+    });
+  });
+
+  describe("token delivery guards", () => {
+    const aged = (over: Partial<StoredApp>): StoredApp => existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, createdAt: new Date(clock - 3_600_000).toISOString(), ...over });
+
+    test("a console restart after the create loses the pending token: the next pass mints nothing and says to rotate by hand", async () => {
+      const failing = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => ({ code: 1, stderr: "no access" }) });
+      await failing.run();
+      expect(minted).toHaveLength(1);
+      // A new process: the pending token is gone, and the app lists no deliverable token.
+      apps.find((a) => a.name === "agents-gemini")!.tokens = [];
+      clock += EMPTY_APP_GRACE_MS;
+      const restarted = ensurer({ gemini: { pins: [], pool: true } });
+      const r = await restarted.run();
+      // A mint is a rotation and two replicas could both do it, so an existing app is never minted for.
+      expect(minted).toHaveLength(1);
+      expect(puts).toHaveLength(1);
+      expect(kube).toHaveLength(0);
+      expect(r.failed).toHaveLength(1);
+      expect(r.failed[0]!.reason).toContain("ais gateway app rotate agents-gemini");
+    });
+
+    test("an app with a working token, a young app with none, and an app under another name are left alone", async () => {
+      apps.push(aged({ tokens: [{ prefix: "abcd2345", createdAt: "2026-11-01T00:00:00.000Z" }] }));
+      apps.push(aged({ name: "custom-pin", target: { kind: "pin", identity: "alice" }, tokens: [] }));
+      await ensurer({ gemini: { pins: ["alice"], pool: true } }).run();
+      expect(minted).toEqual([]);
+      apps.length = 0;
+      apps.push(aged({ createdAt: new Date(clock - 1000).toISOString(), tokens: [] }));
+      await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(minted).toEqual([]);
+    });
+
+    test("only expired or instance tokens count as no token: reported, never minted", async () => {
+      apps.push(aged({ tokens: [{ prefix: "zinstanc", createdAt: "2026-11-01T00:00:00.000Z", expiresAt: "2099-01-01T00:00:00.000Z" }, { prefix: "oldtoken", createdAt: "2020-10-01T00:00:00.000Z", expiresAt: "2020-10-02T00:00:00.000Z" }] }));
+      const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(minted).toEqual([]);
+      expect(r.failed.map((f) => f.reason)).toEqual([expect.stringContaining("ais gateway app rotate agents-gemini")]);
+    });
+
+    test("an old app with one legacy z-prefix token and no expiry (made before 26 Nov) is never minted for or rotated", async () => {
+      apps.push(aged({ tokens: [{ prefix: "zlegacy2", createdAt: "2026-11-05T00:00:00.000Z" }] }));
+      const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(minted).toEqual([]);
+      expect(r.failed).toEqual([]);
+    });
+
+    test("a gateway that lists no tokens never makes an app look empty", async () => {
+      apps.push(aged({}));
+      delete apps[apps.length - 1]!.tokens;
+      await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(minted).toEqual([]);
+    });
+
+    test("a lost mint answer never mints a second token, and says what to do", async () => {
+      const base = fakeFetch();
+      let lose = true;
+      const flaky = (async (input: unknown, init?: RequestInit) => {
+        const res = await base(input as never, init);
+        if (lose && /\/tokens$/.test(String(input)) && init?.method === "POST") throw new Error("The operation timed out");
+        return res;
+      }) as unknown as typeof fetch;
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { fetch: flaky });
+      const first = await e.run();
+      expect(minted).toHaveLength(1);
+      expect(first.failed[0]!.reason).toContain("token mint failed");
+      lose = false;
+      clock += RETRY_MIN_MS;
+      const second = await e.run();
+      expect(minted).toHaveLength(1);
+      expect(second.failed[0]!.reason).toContain("ais gateway app rotate agents-gemini");
+      expect(e.status().pendingDelivery).toEqual(["agents-gemini"]);
+      // An older token of the app in the secrets file proves nothing: its prefix is not one of the tokens seen, so the report stays.
+      const synthetic = (prefix: string): string => `aisg_${prefix}_${"SYNTHETIC_FIXTURE".padEnd(43, "A")}`;
+      writeFileSync(secretsPath, `${readFileSync(secretsPath, "utf8")}AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${synthetic("oldprefx")}\n`);
+      clock += RETRY_MAX_MS;
+      const stale = await e.run();
+      expect(stale.failed[0]!.reason).toContain("ais gateway app rotate agents-gemini");
+      expect(JSON.stringify(stale)).not.toContain("oldprefx");
+      expect(e.status().pendingDelivery).toEqual(["agents-gemini"]);
+      // A person rotates by hand: the secrets file holds a token with a prefix that the app lists, and the pending entry clears without a mint.
+      writeFileSync(secretsPath, readFileSync(secretsPath, "utf8").replace(synthetic("oldprefx"), synthetic("gwmint23")));
+      clock += RETRY_MAX_MS;
+      expect((await e.run()).failed).toEqual([]);
+      expect(e.status().pendingDelivery).toEqual([]);
+      expect(minted).toHaveLength(1);
+    });
+
+    test("a kube delivery error names the Secret, the namespace and the first stderr line only", async () => {
+      const long = `error: failed to apply (first line)\n${"error validating data: ValidationError(Secret): unknown field ".repeat(20)}`;
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => ({ code: 1, stderr: long }) });
+      const r = await e.run();
+      const reason = r.failed[0]!.reason;
+      expect(reason).toContain("Secret ais-gateway-agents-gemini in agents");
+      expect(reason).toContain("first line");
+      expect(reason).not.toContain("ValidationError");
+      expect(reason).not.toContain("SYNTHETIC_FIXTURE");
+    });
+
+    test("a revoke after the mint stops the kube and secrets retries", async () => {
+      let kubeCalls = 0;
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async (args) => (args[0] !== "auth" && kubeCalls++, { code: 1, stderr: "no access" }) });
+      await e.run();
+      expect(kubeCalls).toBe(1);
+      expect(minted).toHaveLength(1);
+      apps.find((a) => a.name === "agents-gemini")!.state = "revoked";
+      clock += RETRY_MIN_MS;
+      const r = await e.run();
+      expect(kubeCalls).toBe(1);
+      expect(e.status().pendingDelivery).toEqual([]);
+      expect(r.failed.every((f) => !f.reason.includes("not delivered"))).toBe(true);
+      expect(readFileSync(secretsPath, "utf8")).not.toContain("gw_agents-gemini");
+    });
+
+    test("an error text hides a gateway token (aisg_ shape) even when it is not the pending one", async () => {
+      const leak = "aisg_abcdefgh_" + "A".repeat(43) + "-SYNTHETIC_FIXTURE";
+      const base = fakeFetch();
+      const leaky = ((input: unknown, init?: RequestInit) => (String(input).endsWith("/apps") && init?.method === "GET" ? Promise.reject(new Error(`boom ${leak}`)) : base(input as never, init))) as unknown as typeof fetch;
+      const r = await ensurer({ gemini: { pins: [], pool: true } }, { fetch: leaky }).run();
+      const text = JSON.stringify(r) + logs.join("\n");
+      expect(text).not.toContain("abcdefgh_");
+      expect(text).toContain("[redacted]");
+    });
+  });
+
+
   test("an alias in the scope resolves to the identity name, and an app pinned by alias counts", async () => {
     const canonical = async (x: string) => (x === "ally" ? "alice" : x);
     const cands = { gemini: { pins: ["alice", "bob"], pool: false, canonical } };
@@ -419,6 +600,15 @@ describe("default eligibility", () => {
     member("bob");
     await revoke("bob");
     expect(await defaultCandidates("claude", { root, registryPath: reg })).toMatchObject({ pins: ["alice"], pool: true });
+  });
+
+  test("a registry with no swap pool gets a pool app when one live signed-in login exists, as the gateway pool rule says", async () => {
+    writeFileSync(reg, JSON.stringify({ version: 1, identities: [entry("alice"), entry("bob")] }));
+    expect((await defaultCandidates("claude", { root, registryPath: reg })).pool).toBe(false);
+    member("alice");
+    expect(await defaultCandidates("claude", { root, registryPath: reg })).toMatchObject({ pins: ["alice"], pool: true });
+    await revoke("alice");
+    expect((await defaultCandidates("claude", { root, registryPath: reg })).pool).toBe(false);
   });
 
   test("a pool member named by an alias counts as that live identity", async () => {

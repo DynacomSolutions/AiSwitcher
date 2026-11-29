@@ -226,7 +226,9 @@ already holds the admin credential and uses the same token delivery as `ais gate
 - Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
   codex login with a `login-revoked.json` marker for its current refresh token gets no app. A gemini login that is
   `blocked` (Google block) or `needs_signin` (dead refresh token) gets none (`src/identities/gemini-eligibility.ts`). A
-  pool app needs at least one live, signed-in member; members named by an alias count as the identity they name.
+  pool app needs at least one live, signed-in member; members named by an alias count as the identity they name. The pool
+  rule is the one the gateway uses for a pool app (`appPoolMemberNames`, `src/identities/pool/swap-pool.ts`): the allowed
+  accounts of the swap pools, and every real login when the registry has no swap pool record at all.
 - Aliases: a sign-in trigger and an existing app pinned by an alias are resolved to the identity name before pins are matched.
 - Apps are matched by TARGET (provider and pinned identity, or provider and pool), never by name. An app under any other
   name counts. Revoked apps do not count. An existing app is never changed, renamed or revoked.
@@ -241,8 +243,28 @@ already holds the admin credential and uses the same token delivery as `ais gate
   Only the replica that gets 201 mints and delivers the token. A plain `PUT` without the header still updates as before.
 - A minted token stays in memory until it is delivered. A failed delivery retries only the step that failed (a failed mint, then
   the kube Secret, then the `~/.secrets` key) and never mints twice. If the kube write worked, the app is never rotated. The
-  retry of each app backs off from 1 minute, doubling to 1 hour. A retry that finds the right `~/.secrets` value writes no
-  `.bak` copy. A restart of the console loses the pending token: rotate that app by hand (`ais gateway app rotate`).
+  retry of each app backs off from 1 minute, doubling to 1 hour. The backoff is a floor, not a timer: a retry runs only on a
+  pass (the 10-minute timer or a trigger), so the real gap is the next pass at or after the due time. A retry that finds the
+  right `~/.secrets` value writes no `.bak` copy.
+- Every delivery try first reads the app. A revoked or removed app drops its pending delivery, so a revoke stops the kube and
+  `~/.secrets` retries too. Before a mint the app's token list is read again: a token (not a derived instance token) made after
+  the delivery began means the mint answer was lost. The console never mints a second token for it. It reports a failure that
+  names `ais gateway app rotate <app>`, and the pending entry clears once `~/.secrets` holds a token for the app.
+- A restart of the console loses a pending token. The next pass finds the app under its standard name with no deliverable
+  token (none, or only expired tokens and derived instance tokens) and an age of at least 5 minutes. It does NOT mint: a mint is a
+  rotation (it expires the tokens other holders use for 24 hours), and the create-only PUT does not guard a second mint by another
+  replica. It reports a failure that names `ais gateway app rotate <app>` (owner decision of 29 Nov 2026: no atomic mint guard
+  in the gateway, so the person rotates). A derived instance token is a token whose prefix starts with `z` AND that has an expiry
+  (every instance token has one); a real app token made before 26 Nov with a `z` prefix and no expiry counts as delivered. An
+  app under another name is never reported. The lost-mint check compares the prefix of the `~/.secrets` value with the prefixes of the tokens seen
+  (never the value); an older token of the app does not clear the report.
+- No kube access (a pod with no Role, no kubeconfig, no `kubectl`, or an API that refuses): the pass probes
+  `kubectl auth can-i create secrets` once per namespace and pass. In a pod (`KUBERNETES_SERVICE_HOST`) any refusal counts. Elsewhere
+  only a "connection refused", missing-config or forbidden text counts. In that mode the kube Secret is skipped. T3 pods do not need it: they
+  get a per-window token from `POST /apps/<app>/instance-token`. For an app that a T3 instance uses, the console creates the app and
+  mints no token (it would be thrown away). The status carries one info note per app (`notes`; `ensureNotes` on
+  `GET /api/gateway/apps`), never `ensureError`, and the app is not reported as empty. An app that no T3 instance uses is minted only when the
+  secrets file can be written.
 - A console with no gateway admin configured does nothing: no `ensureError` and no log line (the explicit route answers 503).
 - A member store that is missing in the console's home is reported once as one `ensureError`, not as silence.
 - Triggers: after a successful console sign-in (gemini, claude and codex) for that provider and identity, after a pool
@@ -353,10 +375,14 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   process environment, never in argv or logs. This matters because the CLI reads the home `.env` only for a trusted workspace, and a
   worktree is not trusted (folder trust stays on; AIS never sets `GEMINI_CLI_TRUST_WORKSPACE` and writes no `trustedFolders.json`). The CLI
   reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env` only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google
-  login). The sync writes `.env` (base URL and app token, mode 0600, also in a pod) and `settings.json`
+  login). On a host the sync writes `.env` (base URL and app token, mode 0600; the model sync reads it). In a pod it writes no `.env`
+  and removes a stale one, so no plaintext token stays on the pod disk (the CLI never reads it there, and the model sync finds no folder
+  to read; the sync itself checks the model on every run and moves a pod off a model the gateway stops serving). It writes `settings.json`
   (`security.auth.selectedType` and `enforcedType` = `"gateway"`, `model.name`). Auth type `gateway` of the CLI 0.67.0 uses
   `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`. The ACP `authenticate` handler
-  ignores `enforcedType`, so the audit checks `selectedType` itself. The CLI has no model list
+  ignores `enforcedType`, so the audit checks `selectedType` itself. Known CLI 0.67.0 behaviour: at start it logs
+  "Invalid auth method selected." for auth type `gateway`. ACP mode still works. `gemini -p` with these settings fails, so never use
+  `gemini -p` as a probe; probe through the ACP session or the gateway model list. The CLI has no model list
   setting, so only the default model is written: the model sync (`syncT3GatewayModels`, `GET <app>/v1beta/models`, key in
   `x-goog-api-key`) keeps the current default while the gateway serves it, else it takes the first served model.
   The Gemini CLI is `@google/gemini-cli` in `UPGRADE_SPECS` (managed npm prefix, binary `gemini`, no install script, no native updater).

@@ -37,6 +37,7 @@ import { useGatewayUsageQuery, useUsageQuery } from "@/hooks/queries";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
 import { applyPeriod, buildBuckets, periodLabel, providersByTokens, type Bucket, type ChartMetric, type Granularity, type SinceDays } from "@/lib/usage-period";
 import { classifyUsageError, hasPartialUsageCoverage, usageErrorLabel } from "@/lib/usage-summary";
+import { exclusionBadge } from "@/lib/exclusion";
 import type { GatewayUsageResponse, RealCostInfo, TokscaleEntry, UsageResult } from "@/types/api";
 
 
@@ -663,7 +664,7 @@ export function UsagePage() {
                         <TableCell>
                           <span className="flex items-center gap-1.5">
                             <IdentityChip name={r.identity.name} />
-                            {r.identity.retired ? <Badge variant="muted">Retired</Badge> : null}
+                            {exclusionBadge(r.identity) ? <Badge variant="muted" title={exclusionBadge(r.identity)!.title}>{exclusionBadge(r.identity)!.label}</Badge> : null}
                           </span>
                         </TableCell>
                         <TableCell className="font-mono text-xs text-muted-foreground">

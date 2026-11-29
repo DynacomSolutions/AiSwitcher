@@ -7,6 +7,7 @@ import type { ToolLimitResult } from "../../src/cli/limits/types.ts";
 import { extraUsageFromBody, parseUsageBody } from "../../src/identities/claude-usage-api.ts";
 import type { Identity } from "../../src/identities/types.ts";
 import { loadGatewayLimits, mapGatewayLimitRow, mapGatewayLimits, mergeGatewayLimits, useClaudeResetViaGateway, useCodexResetViaGateway, type GatewayLimitRow, type GatewayLimitsView } from "../../src/server/gateway-limits.ts";
+import { formatResetLabel } from "../../src/shared/limit-times.ts";
 
 const RESET_SESSION = "2026-11-19T18:00:00.000Z";
 const RESET_WEEK = "2026-11-20T15:00:00.000Z";
@@ -59,7 +60,7 @@ describe("mapGatewayLimitRow: claude", () => {
       ["week (all)", "week", 100, Date.parse(RESET_WEEK), undefined],
       ["week (Fable)", "week", 10, Date.parse(RESET_WEEK), "Fable"],
     ]);
-    expect(row.windows[0]!.resetsAt).toBe(new Date(RESET_SESSION).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
+    expect(row.windows[0]!.resetsAt).toBe(formatResetLabel(Date.parse(RESET_SESSION)));
   });
 
   test("extra usage maps to the claude adapter's overage semantics", () => {
@@ -125,8 +126,8 @@ describe("mapGatewayLimitRow: codex, kimi, zai", () => {
     expect(codex.provider).toBe("openai");
     expect(codex.status).toBe("live");
     expect(codex.windows).toEqual([
-      { label: "session", category: "session", usedPercent: 15, resetsAt: new Date(RESET_SESSION).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), resetsAtMs: Date.parse(RESET_SESSION) },
-      { label: "week", category: "week", usedPercent: 100, resetsAt: new Date(RESET_WEEK).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), resetsAtMs: Date.parse(RESET_WEEK) },
+      { label: "session", category: "session", usedPercent: 15, resetsAt: formatResetLabel(Date.parse(RESET_SESSION)), resetsAtMs: Date.parse(RESET_SESSION) },
+      { label: "week", category: "week", usedPercent: 100, resetsAt: formatResetLabel(Date.parse(RESET_WEEK)), resetsAtMs: Date.parse(RESET_WEEK) },
     ]);
     const kimi = mapGatewayLimitRow(row("kimi", [{ label: "month", utilization: 30 }, { label: "month (code)", utilization: 5 }]))!;
     expect(kimi.provider).toBe("kimi");

@@ -49,6 +49,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useIdentitiesQuery, useAuthQuery, usePoolsUsageQuery, qk } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { addIdentityBody, addIdentityProblem, canAddGatewayIdentity } from "@/lib/gateway-identity";
+import { exclusionBadge, isLeftOut } from "@/lib/exclusion";
 import { ProviderIcon } from "@/components/provider-icon";
 import type { AuthEntry, CreateIdentityBody, IdentityDto, RegistryDto, ToolName } from "@/types/api";
 
@@ -730,19 +731,19 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
             {identities.map((identity) => {
               const auth = authFor(registry.toolName, identity.name);
               return (
-              <TableRow key={identity.name} className={identity.retired ? "opacity-60" : undefined}>
+              <TableRow key={identity.name} className={isLeftOut(identity) ? "opacity-60" : undefined}>
                 <TableCell className="font-medium">
                   <span className="flex items-center gap-2">
                     <IdentityDot colour={identity.effectiveColour} />
                     {identity.name}
-                    {identity.retired ? (
-                      <Badge
-                        variant="muted"
-                        title={identity.retiredAt ? `Retired ${identity.retiredAt}` : "Retired"}
-                      >
-                        Retired
-                      </Badge>
-                    ) : null}
+                    {(() => {
+                      const badge = exclusionBadge(identity);
+                      return badge ? (
+                        <Badge variant="muted" title={badge.title}>
+                          {badge.label}
+                        </Badge>
+                      ) : null;
+                    })()}
                   </span>
                 </TableCell>
                 <TableCell className="max-w-44 truncate text-muted-foreground" title={identity.description}>

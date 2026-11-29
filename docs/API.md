@@ -316,7 +316,9 @@ highlight source for `aistui --overview`; at most one pane carries it.
           "directories": ["/home/user/Projects/acme/*"],
           "aliases": ["wk"],
           "retired": true,                // only when retired (absent means active)
-          "retiredAt": "2026-10-08T12:00:00.000Z"  // when the retirement was recorded
+          "retiredAt": "2026-10-08T12:00:00.000Z",  // when the retirement was recorded
+          "excluded": "retired"           // gateway-only logins (gemini) only: why the login is left out
+                                          // ("retired" | "pool" | "unknown" | "unreadable"); only "retired" sets `retired`
         }
       ],
       "chromeProfileOverrides": [
@@ -452,7 +454,7 @@ The gateway validates the pool. See [Automatic resets for every pool](agents/gat
 
 Returns the exact `ToolLimitResult[]` shape the CLI's JSON mode emits
 (`status: live|cached|unavailable`, `windows[]` with `usedPercent`,
-`resetsAt`, `overage`). Results are cached server-side; `maxAge` (default 45,
+`resetsAt`, `overage`). `resetsAt` is a label in ICT with the UK time in brackets (`17:16 ICT Sun 29 Nov (10:16 GMT)`), whatever the server zone is; `resetsAtMs` is the exact epoch. Results are cached server-side; `maxAge` (default 45,
 min 5) controls staleness tolerance. Concurrent identical requests share one
 upstream fetch.
 
@@ -700,7 +702,7 @@ console mutation guard. Optional body `{ provider?, identity? }` limits the run.
 failed[] }`. An entry is `{ name, provider, target }`; a failure is `{ provider, target, reason }`. No token appears in
 the answer. It is safe to repeat: a target that has an active app under any name is `existing`. A gateway that is not
 configured answers 503 and an unreachable one answers 502. `GET /api/gateway/apps` adds `ensureError` when the last
-run failed or left a token undelivered (never when no gateway admin is configured). The run creates apps with the
+run failed or left a token undelivered (never when no gateway admin is configured). It adds `ensureNotes` (info texts, never an error) when this console has no kube access: T3 gets the token through `/apps/<app>/instance-token`, so the run creates such an app and mints no token. The run creates apps with the
 gateway admin's create-only write: `PUT /apps/:name` with `If-None-Match: *` answers 201 for a free name and 409 for a
 name that exists, active or revoked, and changes nothing. The same run happens after a sign-in, after
 `PUT /api/gateway/pools/:tool/:pool/members/:member`, at console start-up and every 10 minutes.

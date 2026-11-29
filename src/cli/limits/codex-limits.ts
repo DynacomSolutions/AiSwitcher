@@ -9,6 +9,7 @@ import { reconcileOnceForFetch, oauthRefreshHealth } from "../../identities/oaut
 import { resolveRealBinary } from "../../shared/resolve-binary.ts";
 import { categorizeByMinutes } from "./bucket.ts";
 import type { ExtraUsageInfo, LimitCategory, LimitWindow, ManualResetInfo, OverageInfo, FetchedLimitResult } from "./types.ts";
+import { formatResetLabel } from "../../shared/limit-times.ts";
 
 /** Whole handshake budget (spawn + initialize + rateLimits/read) per
  * attempt. Live reads against real identities on this machine come back in
@@ -257,12 +258,7 @@ export function manualResetFromWire(wire: RateLimitResetCreditsWire | undefined)
   const first = available[0];
   const expiresAt =
     first?.expiresAt !== undefined
-      ? new Date(first.expiresAt * 1000).toLocaleString(undefined, {
-          month: "short",
-          day: "numeric",
-          hour: "numeric",
-          minute: "2-digit",
-        })
+      ? formatResetLabel(first.expiresAt * 1000)
       : undefined;
   const creditExpiries = available.flatMap((c, i) =>
     typeof c.expiresAt === "number" && Number.isFinite(c.expiresAt)
@@ -289,12 +285,7 @@ function buildWindows(snapshot: RateLimitSnapshotWire): LimitWindow[] {
       usedPercent: raw.usedPercent,
       resetsAt:
         raw.resetsAt !== undefined
-          ? new Date(raw.resetsAt * 1000).toLocaleString(undefined, {
-              month: "short",
-              day: "numeric",
-              hour: "numeric",
-              minute: "2-digit",
-            })
+          ? formatResetLabel(raw.resetsAt * 1000)
           : undefined,
       ...(raw.resetsAt !== undefined ? { resetsAtMs: raw.resetsAt * 1000 } : {}),
       ...(note ? { note } : {}),

@@ -137,7 +137,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider
   with no tool config (`GATEWAY_ONLY_READERS` in `src/server/registries.ts`, today gemini, read from the member store through
-  `loadRegistryFor`). The Identities page shows it without wrapper actions. A new gateway provider with no wrapper fails to compile until
+  `loadRegistryFor`). The Identities page shows it without wrapper actions. An excluded login carries `excluded`
+  (`retired`, `pool`, `unknown` or `unreadable`, from `classifyGeminiIdentity`) and only a real retirement also sets `retired`, so a
+  failed registry read shows as "Unreadable", not "Retired" (`exclusionBadge` in `apps/web/src/lib/exclusion.ts`). The Breakdown
+  page skips read-only registries (no breakdown source). A new gateway provider with no wrapper fails to compile until
   it has a reader. `GATEWAY_IDENTITY_TOOLS`, `DB_SESSION_TOOLS` and `GATEWAY_REFRESH_TOOLS` stay wrapped-tool lists on purpose; each
   carries a comment that says why gemini is not in it. `GATEWAY_PROVIDERS` also feeds `GET /api/models` and the pool limits routes.
 
