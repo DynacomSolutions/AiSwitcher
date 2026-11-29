@@ -298,3 +298,11 @@ A pool whose folder routes through the AIS gateway (claude and codex) never hold
 member only, heal keeps the gateway entry, a plain pool refuses a gateway-routed member, and member usage comes from the
 gateway member store. Rules and reasons: docs/agents/gateway.md, "Swap pools with routed members"
 (`src/identities/pool/gateway-pool.ts`).
+
+
+### Gemini `agent-pool` (derived, no adapter; row 24.445)
+
+Gemini has no `PoolAdapter` on purpose. An adapter moves a grant between a member vault and a pool folder, and Gemini has neither a
+registry nor a pool folder: the gateway app `agents-gemini` reads each member's grant in place. The pool is the set of eligible logins
+(`geminiPoolMemberNames`), derived at read time by `src/identities/pool/gemini-pool.ts` and listed on the Identities, Limits and Pools
+pages. It never stores or copies a credential. Rules and surfaces: docs/agents/gateway.md, "Pool entity".

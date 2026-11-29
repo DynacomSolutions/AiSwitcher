@@ -22,7 +22,8 @@ import { effectiveIdentityColour, isValidIdentityColour, normaliseIdentityColour
 import { writeAliAuthFile } from "../identities/ali-auth.ts";
 import { writeZaiAuthFile } from "../identities/zai-auth.ts";
 import { isCodexLoginMethod, type ToolConfig } from "../identities/types.ts";
-import { loadRegistryFor } from "../gateway/credentials.ts";
+import { geminiPoolMemberNames, loadRegistryFor } from "../gateway/credentials.ts";
+import { GEMINI_POOL_NAME, geminiPoolIdentity } from "../identities/pool/gemini-pool.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { classifyGeminiIdentity, type GeminiEligibility } from "../identities/gemini-eligibility.ts";
@@ -66,12 +67,12 @@ function registryDto(cfg: ToolConfig, file: Awaited<ReturnType<typeof loadIdenti
  * Typed over `GatewayOnlyProvider`, so a new gateway provider without a wrapper fails to compile until it has a reader here.
  * Gemini: the logins in the member store (src/gateway/credentials.ts `loadRegistryFor`), the same source the Auth page reads.
  */
-export type GatewayOnlyReaders = Record<GatewayOnlyProvider, () => Promise<{ path: string; file: IdentitiesFile }>>;
+export type GatewayOnlyReaders = Record<GatewayOnlyProvider, () => Promise<{ path: string; file: IdentitiesFile; /** The logins the provider's gateway pool offers. Present: the registry also lists the derived pool (gemini-pool.ts). */ poolMembers?: string[] }>>;
 
 export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
   gemini: async () => {
     const root = memberStoreRoot();
-    return { path: join(root, "gemini"), file: await loadRegistryFor("gemini", root) };
+    return { path: join(root, "gemini"), file: await loadRegistryFor("gemini", root), poolMembers: await geminiPoolMemberNames(root).catch(() => undefined) };
   },
 };
 
@@ -118,6 +119,20 @@ async function gatewayOnlyRegistries(readers: GatewayOnlyReaders, providers: rea
           };
         }),
       );
+      // The derived pool (gemini-pool.ts): listed after the logins, read-only, with the members the gateway pool app offers.
+      const members = read?.poolMembers ?? [];
+      if (toolName === "gemini" && members.length > 0) {
+        const pool = geminiPoolIdentity(members);
+        identities.push({
+          name: GEMINI_POOL_NAME,
+          label: pool.label,
+          description: `Pool of the Google One AI logins: ${members.join(", ")}. The gateway app agents-gemini picks a member for each request.`,
+          configDir: read?.path ?? "",
+          configDirExists: await dirExists(read?.path ?? ""),
+          effectiveColour: effectiveIdentityColour(toolName, GEMINI_POOL_NAME, undefined),
+          swapPool: { accounts: members },
+        });
+      }
       return { toolName, readOnly: true, path: read?.path ?? "", identities };
     }),
   );

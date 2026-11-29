@@ -181,6 +181,8 @@ export interface ToolLimitResult {
   gatewayManaged?: boolean;
   /** True when the gateway reports the stored login dead (the provider refused its refresh token): only a new sign-in helps. */
   loginRevoked?: true;
+  /** Gateway rows: true when the identity is in the provider's gateway pool, false when only a pinned app lists it. Absent: an older gateway that does not say. */
+  gatewayPoolMember?: boolean;
   /** See ExtraUsageInfo. Present only on a live fetch that reported it. */
   extraUsage?: ExtraUsageInfo;
   /** Holds that stand now (Gemini). Absent when none. */

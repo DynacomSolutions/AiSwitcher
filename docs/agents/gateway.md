@@ -473,6 +473,17 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   (`src/identities/gemini-eligibility.ts`): a name retired (or only a pool) in every registry that holds it, or held by no registry while at least one registry file exists (deleted), is retired here, and a
   blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
   of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
+- **Pool entity (`agent-pool`, row 24.445).** Gemini has the pool app `agents-gemini` (made by `ensureGatewayApps`) but no registry, so
+  no pool record existed and the pool showed nowhere. The pool is now derived, never stored: `src/identities/pool/gemini-pool.ts`
+  (`GEMINI_POOL_NAME`, `geminiPoolRow`, `withGeminiPoolRow`). Its members are `geminiPoolMemberNames` (the same list the app serves). It is
+  NOT a `PoolAdapter` and has no folder: a swap would copy a grant, and a copy forks the refresh token (one credential per identity and
+  provider). The gateway reads each member's own `antigravity.json` in place (`CredentialCache`, `ensureFreshGeminiGrant`). Surfaces:
+  `GET /api/identities` (gemini registry, last row, `swapPool`), `GET /api/pools/usage` (`loadGatewayOnlyPoolRefs`), and the limits row
+  (`loadGatewayLimits` adds it to the gemini rows. `GET /limits` lists the pool members AND the identity of every active pinned app, and
+  `ensureGatewayApps` never revokes `t3-gemini-<identity>` pins, so a blocked or retired login can still have a row. Each row therefore
+  carries `poolMember` (`limitsIdentitiesWithMembers`), and only `poolMember: true` rows are members. An older gateway omits the field:
+  the host member store decides, else the row lists no member. A login cannot be named `agent-pool` (`isGeminiIdentityName`); `ais limits --tool=gemini` and `GET /api/limits?tool=gemini` show it as a pointer to the
+  members, like a mirrored claude pool). Provider contract: capability `agent-pool` (ali is the one dated gap).
   `GatewayProvider` and `ApiStyle` have `gemini`. `MEMBER_STORE_TOOLS` stays `claude` and `codex` on purpose: it means "a wrapped CLI
   whose login moves into the store" (`MEMBER_FILES`, `hasMemberCopy`, the sync guard), and Gemini has none of that.
 - **Eligibility errors.** When the eligibility check of a member fails (a registry cannot be read), the member is excluded, not offered, and

@@ -14,8 +14,8 @@ export interface Identity {
   retired?: boolean;
   /** A gateway-only login (gemini) that is left out, and why. `retired` also sets `retired`. */
   excluded?: "retired" | "pool" | "unknown" | "unreadable";
-  /** Present only for the Claude identity that owns a swap pool. */
-  swapPool?: { accounts: string[] };
+  /** Present only for a pool row: the Claude identity that owns a swap pool, or Gemini's derived `agent-pool`. */
+  swapPool?: { accounts: string[]; active?: string };
   /** ISO timestamp of the retirement, when recorded. */
   retiredAt?: string;
 }

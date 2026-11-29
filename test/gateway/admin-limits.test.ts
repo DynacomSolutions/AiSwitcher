@@ -238,6 +238,10 @@ describe("admin GET /limits", () => {
     expect(limits.find((row) => row.identity === "solo")).toMatchObject({ status: "unavailable" });
     expect(limits.find((row) => row.identity === "c2")).toMatchObject({ status: "unavailable", error: "not authenticated" });
     expect(limits.every((row) => !["grok", "ali"].includes(String(row.provider)))).toBe(true);
+    // A row says whether its identity is a pool member: a pinned app lists an identity that the pool does not hold.
+    expect(limits.filter((row) => row.poolMember === true).map((row) => `${row.provider}/${row.identity}`).sort()).toEqual(["claude/m1", "claude/m2", "codex/c1"]);
+    expect(limits.find((row) => row.identity === "solo")).toMatchObject({ poolMember: false });
+    expect(limits.find((row) => row.identity === "c2")).toMatchObject({ poolMember: false });
   });
 
   test("Codex rows carry per-identity reset credits from the gateway reader", async () => {

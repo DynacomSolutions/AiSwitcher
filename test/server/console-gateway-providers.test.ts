@@ -63,12 +63,24 @@ describe("GET /api/identities", () => {
     const gemini = listed.registries.find((r) => r.toolName === "gemini");
     expect(gemini).toBeDefined();
     expect(gemini!.readOnly).toBe(true);
-    expect(gemini!.identities.map((i) => i.name)).toEqual(["sample-account"]);
+    expect(gemini!.identities.filter((i) => !i.swapPool).map((i) => i.name)).toEqual(["sample-account"]);
     expect(gemini!.identities[0]!.configDir).toBe(join(root, "gemini", "sample-account"));
     expect(gemini!.identities[0]!.configDirExists).toBe(true);
     expect(gemini!.identities[0]!.effectiveColour).toMatch(/^#[0-9a-f]{6}$/i);
     // The wrapped tool keeps its normal, editable row.
     expect(listed.registries.find((r) => r.toolName === "claude")!.readOnly).toBeUndefined();
+  });
+
+  test("lists the derived agent-pool after the logins, with the members the gateway pool app offers and no folder of its own", async () => {
+    const gatewayOnly = { gemini: async () => ({ path: join(root, "gemini"), file: await GATEWAY_ONLY_READERS.gemini().then((r) => r.file), poolMembers: ["sample-account"] }) };
+    const gemini = (await listRegistries(emptyWrapped(), { gatewayOnly })).registries.find((r) => r.toolName === "gemini")!;
+    const pool = gemini.identities.at(-1)!;
+    expect(pool).toMatchObject({ name: "agent-pool", label: "agent-pool", swapPool: { accounts: ["sample-account"] }, configDir: join(root, "gemini"), configDirExists: true });
+    expect(pool.description).toContain("sample-account");
+    expect(gemini.identities.filter((i) => i.swapPool)).toHaveLength(1);
+    // No pool member (an empty store or a reader with no pool list): no pool row.
+    const none = await listRegistries(emptyWrapped(), { gatewayOnly: { gemini: async () => ({ path: join(root, "gemini"), file: { version: 1, identities: [] }, poolMembers: [] }) } });
+    expect(none.registries.find((r) => r.toolName === "gemini")!.identities).toEqual([]);
   });
 
   test("an injected config list reads no gateway store unless a reader is given", async () => {
@@ -86,7 +98,7 @@ describe("GET /api/identities", () => {
     const res = await appWith({ registries }).request("/api/identities", { headers });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { registries: Array<{ toolName: string; readOnly?: true; identities: Array<{ name: string }> }> };
-    expect(body.registries.find((r) => r.toolName === "gemini")?.identities.map((i) => i.name)).toEqual(["sample-account"]);
+    expect(body.registries.find((r) => r.toolName === "gemini")?.identities.filter((i) => !(i as { swapPool?: unknown }).swapPool).map((i) => i.name)).toEqual(["sample-account"]);
     expect((await appWith({ registries, peerAddress: "203.0.113.9" }).request("/api/identities", { headers })).status).toBe(401);
   });
 

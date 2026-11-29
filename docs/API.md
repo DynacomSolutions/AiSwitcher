@@ -317,8 +317,9 @@ highlight source for `aistui --overview`; at most one pane carries it.
           "aliases": ["wk"],
           "retired": true,                // only when retired (absent means active)
           "retiredAt": "2026-10-08T12:00:00.000Z",  // when the retirement was recorded
-          "excluded": "retired"           // gateway-only logins (gemini) only: why the login is left out
+          "excluded": "retired",          // gateway-only logins (gemini) only: why the login is left out
                                           // ("retired" | "pool" | "unknown" | "unreadable"); only "retired" sets `retired`
+          "swapPool": { "accounts": ["work"] }  // only on a pool row: today gemini's derived `agent-pool`
         }
       ],
       "chromeProfileOverrides": [
@@ -331,7 +332,9 @@ highlight source for `aistui --overview`; at most one pane carries it.
 
 The list holds one registry per wrapped tool, then one per gateway-only provider (a provider in `GATEWAY_PROVIDERS` with no tool
 config, today `gemini`). A gateway-only registry has `"readOnly": true`, a `path` of the gateway member store folder and one identity
-per stored login (`configDir` is its member folder). No mutation below applies to it: the routes answer 404 for tool `gemini`.
+per stored login (`configDir` is its member folder), then the derived pool `agent-pool` (an identity with `swapPool: {"accounts": [...]}`
+that lists the logins the gateway pool app `agents-gemini` offers; `configDir` is the registry `path`; it is not stored and holds no
+credential). No mutation below applies to it: the routes answer 404 for tool `gemini`.
 Sign-in is `POST /api/auth/login` with tool `gemini`.
 
 Mutations (all return the updated registry entry; body is JSON):
@@ -510,6 +513,11 @@ of Google's `retrieveUserQuotaSummary` (the 5h and weekly buckets), followed by 
 `holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.
 A failed read, a blocked login or a dead login is a row with `status: "unavailable"`
 and the reason in `error` (`loginRevoked: true` for a dead login), never a zero.
+The derived pool `agent-pool` is one more `gemini` row (`identity.swapPool.accounts` lists the pool members only, `active` is the member with the
+most headroom, which the gateway tries first; a member with a dead login or a hold on the whole member is never named).
+The gateway `GET /limits` row carries `poolMember` (true for a pool member, false for an identity that only a pinned app lists); an older gateway
+omits it, and then the members come from the member store of the host, or the row lists none and says so. It carries no window of its own (`status: "unavailable"`, a reason in `error`): the figures are the members' rows.
+It is added when the read has at least one member row and no identity filter, or `identity=agent-pool`. `GET /api/pools/usage` lists it as the pool `agent-pool` of tool `gemini`.
 
 ```jsonc
 {

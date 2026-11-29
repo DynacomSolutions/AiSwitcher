@@ -5,6 +5,7 @@ import { withOauthRefreshLock, type LockHandle } from "./claude-swap-lock.ts";
 import { localWritten, memberDir, memberStoreRoot } from "./gateway-members.ts";
 import { GeminiLoginError, isGoogleBlock, loadGeminiClient, refreshAccessToken, type FetchLike, type GeminiClient } from "./gemini-oauth.ts";
 import { writeFileAtomic } from "./pool/fs.ts";
+import { GEMINI_POOL_NAME } from "./pool/gemini-pool.ts";
 
 /**
  * The stored Google One AI (Antigravity) grant of one identity, for the gateway provider "gemini".
@@ -59,7 +60,8 @@ export interface GeminiBlocked {
 }
 
 const IDENTITY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-export const isGeminiIdentityName = (name: string): boolean => IDENTITY_NAME.test(name);
+/** A login name is a safe folder name and never the name of the derived pool (gemini-pool.ts): a login called `agent-pool` would collide with the pool row. */
+export const isGeminiIdentityName = (name: string): boolean => IDENTITY_NAME.test(name) && name !== GEMINI_POOL_NAME;
 
 function dirFor(identity: string, root: string): string {
   if (!isGeminiIdentityName(identity)) throw new GeminiLoginError("unknown_identity", "the identity name is not valid");
