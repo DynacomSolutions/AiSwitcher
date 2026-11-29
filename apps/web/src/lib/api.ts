@@ -26,6 +26,7 @@ import type {
   RetireResultDto,
   SessionsResponse,
   SessionTreeResponse,
+  GatewaySessionsResponse,
   SpendGuardResponse,
   StatusResponse,
   ToolName,
@@ -259,6 +260,14 @@ export const api = {
   getSessionTree: (tool?: string, identity?: string, days?: number, active?: boolean) =>
     request<SessionTreeResponse>(withParams("/api/sessions/tree", {
       tool,
+      identity,
+      days: days !== undefined ? String(days) : undefined,
+      active: active ? "1" : undefined,
+    })),
+
+  getGatewaySessions: (provider?: string, identity?: string, days?: number, active?: boolean) =>
+    request<GatewaySessionsResponse>(withParams("/api/sessions/gateway", {
+      provider,
       identity,
       days: days !== undefined ? String(days) : undefined,
       active: active ? "1" : undefined,

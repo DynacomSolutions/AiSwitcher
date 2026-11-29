@@ -353,62 +353,72 @@ fn render_processes(f: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         return;
     };
-    if data.processes.is_empty() {
+    // The count of running agents is the gateway total, from every node. The console node's own process list is
+    // never the count, so an empty list there must not say that no agent runs.
+    let Some(gateway) = &data.gateway else {
         f.render_widget(
-            Paragraph::new(Text::from(Line::from(
-                Span::from("no agent CLIs running").dark_gray(),
+            Paragraph::new(Text::from(widgets::error_line(
+                "the console sent no gateway agent count",
             ))),
             inner,
         );
         return;
+    };
+    let rule = gateway.rule.as_deref().unwrap_or("gateway sessions");
+    let headline = match (gateway.total, gateway.error.as_deref()) {
+        (_, Some(error)) => widgets::error_line(&format!("agent count unavailable: {error}")),
+        (Some(0), None) => Line::from(Span::from(format!("no agent sessions running ({rule})")).dark_gray()),
+        (Some(total), None) => {
+            let cut = if gateway.truncated { ", newest only" } else { "" };
+            Line::from(vec![
+                Span::from(format!("{total} agent sessions running")).bold(),
+                Span::from(format!(" ({rule}{cut})")).dark_gray(),
+            ])
+        }
+        (None, None) => widgets::error_line("agent count unavailable"),
+    };
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(inner);
+    f.render_widget(Paragraph::new(Text::from(headline)), rows[0]);
+    if gateway.groups.is_empty() || rows[1].area() == 0 {
+        return;
     }
 
     let now_ms = timefmt::now_ms();
-    let header = Row::new(["PID", "TOOL", "IDENTITY", "UPTIME", "CWD", "COMMAND"])
+    let header = Row::new(["APP", "PROVIDER", "SESSIONS", "ACCOUNTS", "LAST REQUEST"])
         .style(TABLE_HEADER_STYLE.dark_gray().bold());
-    let body: Vec<Row> = data
-        .processes
+    let body: Vec<Row> = gateway
+        .groups
         .iter()
-        .map(|proc| {
-            let uptime = proc
-                .started_at
+        .map(|group| {
+            let accounts = group
+                .identities
+                .iter()
+                .map(|i| format!("{} ({})", i.identity.as_deref().unwrap_or("?"), i.sessions))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let last = group
+                .last_seen
                 .as_deref()
-                .and_then(timefmt::parse_to_ms)
-                .map(|ms| timefmt::human_duration(((now_ms - ms).max(0) / 1000) as u64))
+                .map(|t| timefmt::rel_from_str(t, now_ms))
                 .unwrap_or_else(|| "-".to_string());
             Row::new(vec![
-                Cell::from(proc.pid.map(|pid| pid.to_string()).unwrap_or_default()),
-                Cell::from(Span::from(proc.tool.clone().unwrap_or_default()).cyan()),
-                Cell::from(
-                    proc.identity
-                        .clone()
-                        .unwrap_or_else(|| "unattributed".to_string()),
-                )
-                .style(if proc.identity.is_some() {
-                    Style::new()
-                } else {
-                    Style::new().dark_gray()
-                }),
-                Cell::from(uptime.dark_gray()),
-                Cell::from(widgets::ellipsize(proc.cwd.as_deref().unwrap_or("-"), 28)),
-                Cell::from(widgets::ellipsize(
-                    proc.command.as_deref().unwrap_or("-"),
-                    60,
-                )),
+                Cell::from(group.app.clone().unwrap_or_default()),
+                Cell::from(Span::from(group.provider.clone().unwrap_or_default()).cyan()),
+                Cell::from(group.sessions.to_string()),
+                Cell::from(widgets::ellipsize(&accounts, 60)),
+                Cell::from(last.dark_gray()),
             ])
         })
         .collect();
-
     let widths = [
-        Constraint::Length(8),
-        Constraint::Length(8),
+        Constraint::Length(22),
+        Constraint::Length(12),
+        Constraint::Length(9),
+        Constraint::Min(20),
         Constraint::Length(14),
-        Constraint::Length(11),
-        Constraint::Min(16),
-        Constraint::Min(12),
     ];
     let table = Table::new(body, widths).header(header).column_spacing(2);
-    f.render_widget(table, inner);
+    f.render_widget(table, rows[1]);
 }
 
 fn processes_title(app: &App) -> String {
@@ -424,5 +434,5 @@ fn processes_title(app: &App) -> String {
             )
         })
         .unwrap_or_default();
-    format!("Live processes{scanned}")
+    format!("Running agents{scanned}")
 }

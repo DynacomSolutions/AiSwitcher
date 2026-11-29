@@ -84,6 +84,18 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   VAPID; a test pins the RFC 8291 Appendix A vector), no web-push dependency. The daemon checks hourly through the shared
   limits scan, only while a subscription exists, and records each grant's sent stage (7d, 3d, 24h) only after a device
   accepted it, so a push service outage retries. Pool rows are skipped. Contract in `docs/API.md` (Push notifications).
+- Running agents (owner fault 30 Nov): the console pod sees only its own `/proc`, but agent sessions run in other pods. So the count of
+  running agents is the gateway session ledger (`src/server/gateway-agents.ts`, admin `GET /usage/sessions`): a session with a request
+  in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
+  console node's own processes (`hostPID`: only that node, never the gateway, the console or a sidecar) stay as a labelled extra
+  section of `/api/processes` and never enter the total; the widget does not list them. An unreadable ledger gives an error (`total: null`), never 0.
+  The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
+- Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
+  `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
+  /api/sessions/gateway` (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger.
+  The transcript cell says exactly `transcript on node <node>: not served yet` (`unknown node` when the ledger names none). No
+  transcript root, no new store, no new transcript reader (a root-mount plan was dropped on 30 Nov). The gateway admin does not
+  report a node yet; the console reads an optional `node` string on a session when it does.
 - The widgets listener (`AIS_WIDGETS_PORT`, `src/server/widgets.ts`) has no auth on purpose. It serves only `GET` and `HEAD`
   for the widget panel routes. Every panel is a masked read-only summary. No public route points at the port. In the
   cluster, any pod can reach `podIP:port`. The main console port is already reachable the same way. A Host check stops DNS

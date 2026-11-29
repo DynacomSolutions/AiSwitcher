@@ -16,6 +16,24 @@ export function isSessionSidecar(rawCommand: string): boolean {
   return rawCommand.split("\0")[1] === SIDECAR_ARGV1;
 }
 
+/**
+ * True for the AIS gateway and the console server: the `ais` binary (or its `ais.ts` entry run by bun) with `gateway serve`,
+ * `gateway local` or `web` as its first arguments. They serve agents and are not agents. `ais` is not an agent binary name, so
+ * the binary filter already drops them; this check keeps the rule on the command line, and the tests pin it.
+ */
+export function isAisServerProcess(rawCommand: string): boolean {
+  const argv = rawCommand.split("\0").filter((a) => a.length > 0);
+  const base = (a: string | undefined): string => (a ?? "").split("/").pop() ?? "";
+  let rest = argv.slice(1);
+  if (base(argv[0]) !== "ais") {
+    // A source run: `bun <path>/ais.ts ...`.
+    if (base(rest[0]) !== "ais.ts") return false;
+    rest = rest.slice(1);
+  }
+  if (rest[0] === "web") return true;
+  return rest[0] === "gateway" && (rest[1] === "serve" || rest[1] === "local");
+}
+
 /** Binary names that count as "an AI agent is running". Shim names (zai)
  * and real binaries (crush) both appear; the marker env var is what actually
  * attributes a process to an identity. */
@@ -135,6 +153,8 @@ async function inspectPid(pid: number, ticks: number, btime: number | null): Pro
   // The wrapper's session sidecar runs the same binary with `__session-sidecar` as its first argument. It is a helper
   // that watches the real tool's pid, not an agent: it has no session marker and holds a copy of the tool's env.
   if (isSessionSidecar(command)) return undefined;
+  // The gateway and the console server are not agents either.
+  if (isAisServerProcess(command)) return undefined;
 
   let identity: string | null = null;
   let wrapped = false;
