@@ -757,7 +757,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     try {
       deps.ledger.push(row);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, status, http: httpStatus, ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream } : {}) }));
+      // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, status, http: httpStatus, ...(httpStatus >= 400 ? { method: req.method, path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));

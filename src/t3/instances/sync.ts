@@ -263,7 +263,9 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     environment.push(env(AGY_ENV.home, folder), env(AGY_ENV.url, url), env(AGY_ENV.fileStorage, "1"));
     if (host) environment.push(env(AGY_ENV.key, token, true));
   } else if (p.kind === "acp-grok") {
-    environment.push(env("GROK_HOME", folder), env("GROK_CLI_CHAT_PROXY_BASE_URL", url), env("GROK_XAI_API_BASE_URL", url));
+    // Grok keeps each base URL as it is and appends one path segment, so each value ends in /v1. The two path prefixes tell
+    // the gateway which upstream host a request is for (gateway routes.ts, grokHostOf).
+    environment.push(env("GROK_HOME", folder), env("GROK_CLI_CHAT_PROXY_BASE_URL", `${url}/cli-chat-proxy/v1`), env("GROK_XAI_API_BASE_URL", `${url}/xai/v1`));
     if (host) environment.push(env("XAI_API_KEY", token, true));
   } else {
     environment.push(env("ACP_GLM_BASE_URL", url));
