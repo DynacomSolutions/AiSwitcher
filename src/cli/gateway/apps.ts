@@ -83,12 +83,12 @@ export class Admin {
     private readonly doFetch: typeof fetch,
   ) {}
 
-  async call(method: string, path: string, body?: unknown, okStatuses: number[] = []): Promise<{ status: number; json: Record<string, unknown> }> {
+  async call(method: string, path: string, body?: unknown, okStatuses: number[] = [], headers: Record<string, string> = {}): Promise<{ status: number; json: Record<string, unknown> }> {
     let res: Response;
     try {
       res = await this.doFetch(`${this.base}${path}`, {
         method,
-        headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json", ...headers },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
     } catch (e) {

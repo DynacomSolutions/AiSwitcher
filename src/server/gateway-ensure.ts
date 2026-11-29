@@ -1,13 +1,17 @@
+import { existsSync } from "node:fs";
 import { userInfo } from "node:os";
-import { Admin, deliverToken, mintedToken, proxyUrl, rotateApp, type GatewayCliDeps } from "../cli/gateway/apps.ts";
-import { runKubectl } from "../cli/gateway/kube-secret.ts";
+import { Admin, mintedToken, proxyUrl, type GatewayCliDeps } from "../cli/gateway/apps.ts";
+import { runKubectl, writeAppSecret } from "../cli/gateway/kube-secret.ts";
+import { appTokenKey, appendSecretsFile, readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
+import { refreshRegisteredCodexHomes } from "../identities/codex-gateway-home.ts";
 import { hasMemberCopy, memberStoreRoot } from "../identities/gateway-members.ts";
-import { isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
+import { readLoginRevoked } from "../identities/gateway-revoked.ts";
+import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import { geminiLoginStatus, listGeminiBlockedIdentities, listGeminiIdentities } from "../identities/gemini-grant.ts";
 import { allowedAccounts, isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
-import { loadIdentitiesFile } from "../identities/store.ts";
+import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { HttpError } from "./types.ts";
 
@@ -23,8 +27,11 @@ import { HttpError } from "./types.ts";
  *  - New names follow src/t3/instances/plan.ts: pool `agents-<provider>`, pin `t3-<provider>-<identity>`.
  *  - A new app gets its token the way `ais gateway app add` delivers it (kube Secret `ais-gateway-<app>`, ~/.secrets).
  *  - The result carries names, providers and targets only. No token reaches it, a log line or an error text.
- *  - Two console replicas cannot create a duplicate: the app list is read again just before each create, names are fixed, and only
- *    the replica whose PUT answers 201 mints the token.
+ *  - Two console replicas cannot create a duplicate or re-point an app: the create is a create-only PUT (`If-None-Match: *`), which
+ *    the gateway store answers with an atomic insert that does nothing when the name exists (409). Only the replica whose PUT
+ *    answers 201 mints the token.
+ *  - A minted token stays in memory until it is delivered. Only the failed step is retried (the kube Secret, then ~/.secrets),
+ *    with a per-app backoff of 1 minute doubling to 1 hour. A token is never minted twice for one create.
  */
 
 export interface EnsureTarget {
@@ -70,7 +77,12 @@ export interface ProviderCandidates {
   pins: string[];
   /** True when at least one eligible pool member exists. */
   pool: boolean;
+  /** Alias to identity name (default: the text itself). Pins are matched by identity name only. */
+  canonical?: (identity: string) => Promise<string>;
 }
+
+/** Marker text of the one failure that has no provider: the console cannot see any login store. */
+export const ALL_PROVIDERS = "all";
 
 export interface EnsureDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath" | "fetch" | "kubectl" | "codexHomesPath" | "now"> {
   /** Eligible identities and pool presence of one provider. Default: the registries and the member store. */
@@ -89,24 +101,36 @@ export async function geminiCandidates(root: string = memberStoreRoot(), registr
     if (blocked.has(name)) continue;
     if (await isGeminiIdentityExcluded(name, registryPaths).catch(() => true)) continue;
     const status = await geminiLoginStatus(name, root).catch(() => undefined);
-    if (!status || status.state === "blocked") continue;
+    // A dead (needs_signin) or blocked login serves nothing: no app until the person signs in again.
+    if (!status || status.state === "blocked" || status.state === "needs_signin") continue;
     pins.push(name);
   }
+  const canonical = async (identity: string): Promise<string> => {
+    const v = await classifyGeminiIdentity(identity, registryPaths).catch(() => undefined);
+    return v?.verdict === "live" ? v.name : identity;
+  };
   // Gemini has no swap pools: the pool app serves every eligible login.
-  return { pins, pool: pins.length > 0 };
+  return { pins, pool: pins.length > 0, canonical };
 }
 
-/** Default eligibility: the same rules each provider already uses elsewhere. */
-export async function defaultCandidates(provider: string): Promise<ProviderCandidates> {
-  const root = memberStoreRoot();
-  if (provider === "gemini") return geminiCandidates(root);
+/**
+ * Default eligibility: the same rules each provider already uses elsewhere. A claude or codex identity is eligible when it is live
+ * (not retired, not a swap pool), holds a refreshable login in the member store and that login is not marked revoked
+ * (login-revoked.json). A pool app needs at least one such live, signed-in member.
+ */
+export async function defaultCandidates(provider: string, over: { root?: string; registryPath?: string } = {}): Promise<ProviderCandidates> {
+  const root = over.root ?? memberStoreRoot();
+  if (provider === "gemini") return geminiCandidates(root, over.registryPath ? [over.registryPath] : undefined);
   const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[provider];
   if (!cfg) return { pins: [], pool: false };
-  const file = await loadIdentitiesFile(cfg.identitiesJsonPath);
-  const pins = file.identities.filter((i) => !isRetired(i) && !isSwapPool(i) && hasMemberCopy(provider, i.name, root)).map((i) => i.name);
+  const file = await loadIdentitiesFile(over.registryPath ?? cfg.identitiesJsonPath);
+  const signedIn = (name: string): boolean => hasMemberCopy(provider, name, root) && readLoginRevoked(provider, name, root) === undefined;
+  const pins = file.identities.filter((i) => !isRetired(i) && !isSwapPool(i) && signedIn(i.name)).map((i) => i.name);
   const live = new Set(pins);
-  const pool = file.identities.some((i) => !isRetired(i) && isSwapPool(i) && allowedAccounts(i).some((m) => live.has(m)));
-  return { pins: pins.sort(), pool };
+  const member = (m: string): boolean => live.has(findIdentityByNameOrAlias(file.identities, m)?.name ?? m);
+  const pool = file.identities.some((i) => !isRetired(i) && isSwapPool(i) && allowedAccounts(i).some(member));
+  const canonical = async (identity: string): Promise<string> => findIdentityByNameOrAlias(file.identities, identity)?.name ?? identity;
+  return { pins: pins.sort(), pool, canonical };
 }
 
 interface StoredApp {
@@ -137,6 +161,29 @@ function parseApps(json: Record<string, unknown>): StoredApp[] {
 
 const sameTarget = (a: EnsureTarget, b: EnsureTarget): boolean => a.kind === b.kind && (a.kind === "pool" || a.identity?.toLowerCase() === b.identity?.toLowerCase());
 
+/** One token that is minted (or about to be) but not delivered yet. The token lives in memory only, never in a result or a log. */
+interface PendingDelivery {
+  name: string;
+  provider: string;
+  target: EnsureTarget;
+  namespace: string;
+  url: string;
+  /** Undefined until minted: a failed mint is retried, a minted token never is. */
+  token?: string;
+  kubeDone: boolean;
+  fileDone: boolean;
+  homesDone: boolean;
+  attempts: number;
+  /** Earliest time (ms) of the next try. */
+  nextAt: number;
+}
+
+export const RETRY_MIN_MS = 60_000;
+export const RETRY_MAX_MS = 3_600_000;
+const backoffMs = (attempts: number): number => Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.max(0, attempts - 1));
+
+const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity! : "pool");
+
 /** The pool app name and the pin app name patterns of src/t3/instances/plan.ts. */
 export const poolAppName = (provider: string): string => `agents-${provider}`;
 export const pinAppName = (provider: string, identity: string): string => `t3-${provider}-${identity}`;
@@ -150,8 +197,9 @@ export class GatewayAppsEnsurer {
   private chain: Promise<unknown> = Promise.resolve();
   private last: EnsureResult | undefined;
   private lastError: string | undefined;
-  /** Apps whose token was minted but not delivered: the next run rotates and delivers again. */
-  private readonly pending = new Set<string>();
+  private lastLogged: string | undefined;
+  /** Apps created whose token is not delivered yet, by name. */
+  private readonly pending = new Map<string, PendingDelivery>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private retry: ReturnType<typeof setTimeout> | undefined;
 
@@ -159,7 +207,7 @@ export class GatewayAppsEnsurer {
 
   /** What the last run did, and why it failed when it did. Names only. */
   status(): { last?: EnsureResult; error?: string; pendingDelivery: string[] } {
-    return { ...(this.last ? { last: this.last } : {}), ...(this.lastError ? { error: this.lastError } : {}), pendingDelivery: [...this.pending].sort() };
+    return { ...(this.last ? { last: this.last } : {}), ...(this.lastError ? { error: this.lastError } : {}), pendingDelivery: [...this.pending.keys()].sort() };
   }
 
   /** One run at a time in this process; a second call waits for the first, then runs again with its own scope. */
@@ -195,20 +243,36 @@ export class GatewayAppsEnsurer {
     this.retry = undefined;
   }
 
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
   private log(line: string): void {
     (this.deps.log ?? ((l: string) => console.error(l)))(line);
+  }
+
+  /** The same failure text is logged once, not at every 10-minute pass. */
+  private logOnce(line: string | undefined): void {
+    if (line === this.lastLogged) return;
+    this.lastLogged = line;
+    if (line) this.log(line);
   }
 
   private async once(scope: EnsureScope): Promise<EnsureResult> {
     try {
       const result = await this.ensure(scope);
       this.last = result;
-      this.lastError = result.failed.length > 0 ? `${result.failed.length} gateway app(s) could not be ensured: ${result.failed.map((f) => `${f.provider}/${f.target.kind === "pin" ? f.target.identity : "pool"}: ${f.reason}`).join("; ")}` : undefined;
-      if (this.lastError) this.log(`[ais] gateway apps ensure: ${this.lastError}`);
+      this.lastError = result.failed.length > 0 ? `${result.failed.length} gateway app(s) could not be ensured: ${result.failed.map((f) => `${f.provider === ALL_PROVIDERS ? "all providers" : `${f.provider}/${targetLabel(f.target)}`}: ${f.reason}`).join("; ")}` : undefined;
+      this.logOnce(this.lastError ? `[ais] gateway apps ensure: ${this.lastError}` : undefined);
       return result;
     } catch (e) {
+      // A console with no gateway admin has nothing to ensure: no error is shown and nothing is logged. The explicit route still answers 503.
+      if (e instanceof HttpError && e.status === 503) {
+        this.lastError = undefined;
+        throw e;
+      }
       this.lastError = clean(e);
-      this.log(`[ais] gateway apps ensure failed: ${this.lastError}`);
+      this.logOnce(`[ais] gateway apps ensure failed: ${this.lastError}`);
       throw e;
     }
   }
@@ -225,21 +289,26 @@ export class GatewayAppsEnsurer {
       kubectl: this.deps.kubectl ?? runKubectl,
       ...(this.deps.secretsPath ? { secretsPath: this.deps.secretsPath } : {}),
       ...(this.deps.codexHomesPath ? { codexHomesPath: this.deps.codexHomesPath } : {}),
-      // The delivery lines carry the token once; they are dropped here and never logged.
+      // Nothing of the delivery is printed: the token never reaches a line.
       out: () => {},
-      now: this.deps.now ?? Date.now,
+      now: this.now.bind(this),
     };
     const result: EnsureResult = { at: new Date().toISOString(), created: [], existing: [], failed: [] };
 
-    // An earlier run minted a token but could not deliver it: mint again and deliver.
-    for (const name of [...this.pending]) {
-      try {
-        await rotateApp(admin, cli, {}, name);
-        this.pending.delete(name);
-        this.log(`[ais] gateway apps ensure: delivered the token of ${name}`);
-      } catch (e) {
-        result.failed.push({ provider: "", target: { kind: "pool" }, reason: `token of ${name} not delivered: ${clean(e)}` });
+    // Apps created earlier whose token is not delivered: retry only the step that failed, when its backoff has passed.
+    for (const p of [...this.pending.values()]) {
+      if (p.nextAt > this.now()) {
+        result.failed.push({ provider: p.provider, target: p.target, reason: `token of ${p.name} not delivered yet; next try at ${new Date(p.nextAt).toISOString()}` });
+        continue;
       }
+      const failure = await this.deliver(admin, cli, p);
+      if (failure) result.failed.push({ provider: p.provider, target: p.target, reason: failure });
+    }
+
+    // No member store means no login can be seen: say so once, not once per provider.
+    if (!this.deps.candidates && !existsSync(memberStoreRoot())) {
+      result.failed.push({ provider: ALL_PROVIDERS, target: { kind: "pool" }, reason: "the gateway member store is missing in this console's home, so no login can be seen and no app is created" });
+      return result;
     }
 
     for (const provider of Object.keys(ENSURE_PROVIDERS)) {
@@ -251,22 +320,74 @@ export class GatewayAppsEnsurer {
         result.failed.push({ provider, target: { kind: "pool" }, reason: `eligibility unreadable: ${clean(e)}` });
         continue;
       }
+      const canon = cand.canonical ?? (async (identity: string) => identity);
+      // A sign-in reports the name the person typed: resolve an alias to the identity name before matching pins.
+      const scoped = scope.identity === undefined ? undefined : (await canon(scope.identity).catch(() => scope.identity!)).toLowerCase();
       const wanted: EnsureTarget[] = [];
       if (cand.pool) wanted.push({ kind: "pool" });
-      for (const identity of cand.pins) if (scope.identity === undefined || scope.identity === identity) wanted.push({ kind: "pin", identity });
-      for (const target of wanted) await this.ensureOne(admin, cli, provider, target, result);
+      for (const identity of cand.pins) if (scoped === undefined || scoped === identity.toLowerCase()) wanted.push({ kind: "pin", identity });
+      for (const target of wanted) await this.ensureOne(admin, cli, canon, provider, target, result);
     }
     return result;
   }
 
-  private async ensureOne(admin: Admin, cli: GatewayCliDeps, provider: string, target: EnsureTarget, result: EnsureResult): Promise<void> {
+  /** One delivery try. Returns a failure reason, or undefined when the token is fully delivered (or the app is gone). */
+  private async deliver(admin: Admin, cli: GatewayCliDeps, p: PendingDelivery): Promise<string | undefined> {
+    let step = "token mint";
+    try {
+      if (p.token === undefined) {
+        // Never mint for an app that was revoked or removed meanwhile.
+        const cur = await admin.call("GET", `/apps/${p.name}`, undefined, [404]);
+        if (cur.status === 404 || cur.json.state === "revoked") {
+          this.pending.delete(p.name);
+          return undefined;
+        }
+        p.token = mintedToken((await admin.call("POST", `/apps/${p.name}/tokens`, {})).json);
+      }
+      step = "kube Secret";
+      if (!p.kubeDone) {
+        await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, cli.kubectl);
+        p.kubeDone = true;
+      }
+      step = "secrets file";
+      if (!p.fileDone) {
+        // A retry that finds the right value already there changes nothing, so it writes no backup copy.
+        const key = appTokenKey(p.name);
+        if ((await readSecretsKey(key, cli.secretsPath).catch(() => undefined)) !== p.token) await appendSecretsFile(key, p.token, cli.secretsPath, Math.floor(cli.now() / 1000));
+        p.fileDone = true;
+      }
+      if (!p.homesDone) {
+        // Registered Codex homes get the token too; a failure here is not a delivery failure.
+        await refreshRegisteredCodexHomes(p.name, p.token, cli.codexHomesPath).catch(() => undefined);
+        p.homesDone = true;
+      }
+      this.pending.delete(p.name);
+      this.log(`[ais] gateway apps ensure: delivered the token of ${p.name}`);
+      return undefined;
+    } catch (e) {
+      p.attempts += 1;
+      p.nextAt = this.now() + backoffMs(p.attempts);
+      return `token of ${p.name} not delivered (${step} failed, next try at ${new Date(p.nextAt).toISOString()}): ${clean(e, p.token ? [p.token] : [])}`;
+    }
+  }
+
+  private async ensureOne(admin: Admin, cli: GatewayCliDeps, canon: (identity: string) => Promise<string>, provider: string, target: EnsureTarget, result: EnsureResult): Promise<void> {
     const fail = (reason: string): void => {
       result.failed.push({ provider, target, reason });
+    };
+    // Active apps of this provider that serve the target, matching pins by identity name (an app made with an alias counts).
+    const find = async (apps: StoredApp[]): Promise<StoredApp | undefined> => {
+      for (const a of apps) {
+        if (a.state !== "active" || a.provider !== provider) continue;
+        const stored = a.target.kind === "pin" ? { kind: "pin" as const, identity: await canon(a.target.identity!).catch(() => a.target.identity!) } : a.target;
+        if (sameTarget(stored, target)) return a;
+      }
+      return undefined;
     };
     try {
       // A fresh read before every create, so a replica that created the app a moment ago is seen.
       const apps = parseApps((await admin.call("GET", "/apps")).json);
-      const found = apps.find((a) => a.state === "active" && a.provider === provider && sameTarget(a.target, target));
+      const found = await find(apps);
       if (found) {
         result.existing.push({ name: found.name, provider, target });
         return;
@@ -274,29 +395,33 @@ export class GatewayAppsEnsurer {
       const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
       if (!APP_NAME.test(name)) return fail(`"${name}" is not a valid app name`);
       const taken = apps.find((a) => a.name === name);
-      if (taken) return fail(`the name ${name} is already used by a ${taken.state} app with another target`);
+      if (taken) {
+        return fail(
+          taken.state === "revoked"
+            ? `the standard name ${name} is taken by a revoked app; a revoked app is final, so make an app for this target under another name (ais gateway app add)`
+            : `the standard name ${name} is used by an active ${taken.provider} app with another target`,
+        );
+      }
       const same = apps.filter((a) => a.provider === provider && a.state === "active");
       const namespace = process.env.AIS_GATEWAY_APPS_NAMESPACE || mostCommon(same.map((a) => a.namespace).filter(Boolean)) || mostCommon(apps.filter((a) => a.state === "active").map((a) => a.namespace).filter(Boolean));
       if (!namespace) return fail("no namespace known: set AIS_GATEWAY_APPS_NAMESPACE or create one app by hand");
       const owner = process.env.AIS_GATEWAY_APPS_OWNER || mostCommon(same.map((a) => a.owner).filter(Boolean)) || mostCommon(apps.map((a) => a.owner).filter(Boolean)) || userInfo().username;
       const url = await proxyUrl(cli, {}, name);
-      const put = await admin.call("PUT", `/apps/${name}`, { owner, namespace, provider, style: ENSURE_PROVIDERS[provider]!.style, target });
+      // Create-only: a name that exists is never changed, so two replicas cannot both create it or re-point an app made in between.
+      const put = await admin.call("PUT", `/apps/${name}`, { owner, namespace, provider, style: ENSURE_PROVIDERS[provider]!.style, target }, [409], { "if-none-match": "*" });
       if (put.status !== 201) {
-        // Another replica created it between the read and the write: it also mints the token.
-        result.existing.push({ name, provider, target });
+        // Another replica created the name between the read and the write (409): it also mints the token. Check what it made.
+        const now = await find(parseApps((await admin.call("GET", "/apps")).json));
+        if (now) result.existing.push({ name: now.name, provider, target });
+        else fail(`the standard name ${name} was taken a moment ago by another app with another target`);
         return;
       }
-      const entry: EnsureEntry = { name, provider, target };
-      result.created.push(entry);
+      result.created.push({ name, provider, target });
       this.log(`[ais] gateway apps ensure: created ${name} (${provider}, ${target.kind === "pin" ? `pin ${target.identity}` : "pool"})`);
-      let token = "";
-      try {
-        token = mintedToken((await admin.call("POST", `/apps/${name}/tokens`, {})).json);
-        await deliverToken(cli, name, namespace, url, token);
-      } catch (e) {
-        this.pending.add(name);
-        fail(`app ${name} created, token not delivered: ${clean(e, [token])}`);
-      }
+      const p: PendingDelivery = { name, provider, target, namespace, url, kubeDone: false, fileDone: false, homesDone: false, attempts: 0, nextAt: 0 };
+      this.pending.set(name, p);
+      const failure = await this.deliver(admin, cli, p);
+      if (failure) fail(`app ${name} created, ${failure}`);
     } catch (e) {
       fail(clean(e));
     }

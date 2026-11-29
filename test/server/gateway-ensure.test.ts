@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
-import { GatewayAppsEnsurer, geminiCandidates, type EnsureDeps, type ProviderCandidates } from "../../src/server/gateway-ensure.ts";
+import { recordLoginRevoked } from "../../src/identities/gateway-revoked.ts";
+import { refreshFingerprint } from "../../src/identities/gateway-routed.ts";
+import { writeGeminiRevoked } from "../../src/identities/gemini-grant.ts";
+import { ENSURE_PROVIDERS, GatewayAppsEnsurer, RETRY_MAX_MS, RETRY_MIN_MS, defaultCandidates, geminiCandidates, type EnsureDeps, type ProviderCandidates } from "../../src/server/gateway-ensure.ts";
 import { GeminiLoginManager } from "../../src/server/gemini-login.ts";
 import { HttpError } from "../../src/server/types.ts";
 
@@ -25,6 +28,8 @@ let dir: string;
 let secretsPath: string;
 let apps: StoredApp[];
 let puts: string[];
+let putHeaders: string[];
+let clock: number;
 let kube: string[];
 let minted: string[];
 let logs: string[];
@@ -40,7 +45,10 @@ function fakeFetch(): typeof fetch {
       const body = JSON.parse(String(init?.body)) as Omit<StoredApp, "name" | "state">;
       const name = put[1]!;
       puts.push(name);
+      putHeaders.push(new Headers(init?.headers).get("if-none-match") ?? "");
       const have = apps.find((a) => a.name === name);
+      // Create-only, as the gateway answers it: an existing name is never changed.
+      if (have && new Headers(init?.headers).get("if-none-match") === "*") return reply(409, { error: `app "${name}" already exists` });
       if (!have) apps.push({ ...body, name, state: "active" });
       return reply(have ? 200 : 201, { name });
     }
@@ -67,7 +75,7 @@ function ensurer(candidates: Record<string, ProviderCandidates>, over: Partial<E
     kubectl: async (_args, stdin) => (kube.push(stdin), { code: 0, stderr: "" }),
     candidates: async (p) => candidates[p] ?? { pins: [], pool: false },
     log: (l) => logs.push(l),
-    now: () => 1_700_000_000_000,
+    now: () => clock,
     ...over,
   });
 }
@@ -78,6 +86,8 @@ beforeEach(() => {
   writeFileSync(secretsPath, "AIS_GATEWAY_PROXY_URL=http://proxy.example.test\n", { mode: 0o600 });
   apps = [existingApp({ name: "unrelated", provider: "claude", style: "anthropic", target: { kind: "pool" } })];
   puts = [];
+  putHeaders = [];
+  clock = 1_700_000_000_000;
   kube = [];
   minted = [];
   logs = [];
@@ -143,7 +153,7 @@ describe("ensureGatewayApps", () => {
       writeFileSync(join(root, "gemini", name, "antigravity.json"), grant);
     }
     writeFileSync(join(root, "gemini", "blocked1", "login-blocked.json"), JSON.stringify({ at: "2026-11-29T00:00:00.000Z", code: "tos_violation", suspended: false }));
-    expect(await geminiCandidates(root, [reg])).toEqual({ pins: ["alice"], pool: true });
+    expect(await geminiCandidates(root, [reg])).toMatchObject({ pins: ["alice"], pool: true });
   });
 
   test("is idempotent: a second run creates nothing", async () => {
@@ -169,13 +179,36 @@ describe("ensureGatewayApps", () => {
     expect(r.existing.map((e) => e.name)).toEqual(["agents-gemini"]);
     expect(minted).toEqual([]);
     expect(apps.filter((a) => a.provider === "gemini")).toHaveLength(1);
+    // The write was create-only, so it could not change the app the other replica made.
+    expect(putHeaders).toEqual(["*"]);
+  });
+
+  test("an app made between the read and the write with another target is never re-pointed", async () => {
+    const racing = fakeFetch();
+    const racer = ((input: unknown, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "PUT" && !apps.some((a) => a.name === "agents-gemini")) apps.push(existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pin", identity: "someone" } }));
+      return racing(input as never, init);
+    }) as unknown as typeof fetch;
+    const r = await ensurer({ gemini: { pins: [], pool: true } }, { fetch: racer }).run();
+    expect(r.created).toEqual([]);
+    expect(r.failed[0]!.reason).toContain("another target");
+    expect(apps.find((a) => a.name === "agents-gemini")!.target).toEqual({ kind: "pin", identity: "someone" });
+    expect(minted).toEqual([]);
   });
 
   test("a name used by an app with another target is a failure, never a change", async () => {
     apps.push(existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pin", identity: "someone" } }));
     const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
     expect(r.created).toEqual([]);
-    expect(r.failed[0]!.reason).toContain("already used");
+    expect(r.failed[0]!.reason).toContain("another target");
+    expect(puts).toEqual([]);
+  });
+
+  test("a revoked app under the standard name gives a clear failure and changes nothing", async () => {
+    apps.push(existingApp({ name: "agents-gemini", provider: "gemini", state: "revoked", target: { kind: "pool" } }));
+    const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
+    expect(r.created).toEqual([]);
+    expect(r.failed[0]!.reason).toContain("taken by a revoked app");
     expect(puts).toEqual([]);
   });
 
@@ -186,21 +219,135 @@ describe("ensureGatewayApps", () => {
     expect(all).not.toContain("SYNTHETIC_FIXTURE");
     expect(r.failed.length).toBeGreaterThan(0);
     expect(failing.status().pendingDelivery.length).toBe(2);
-    // The next run rotates and delivers the pending apps.
-    const heal = ensurer({ gemini: { pins: ["alice"], pool: true } });
-    expect((await heal.run()).failed).toEqual([]);
   });
 
-  test("a pending delivery is retried by the next run of the same ensurer", async () => {
+  test("a pending delivery is delivered by the next run of the same ensurer, with the token already minted", async () => {
     let ok = false;
-    const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async (_a, stdin) => (ok ? (kube.push(stdin), { code: 0, stderr: "" }) : { code: 1, stderr: "no access" }) });
-    expect((await e.run()).failed).toHaveLength(1);
-    expect(e.status().pendingDelivery).toEqual(["agents-gemini"]);
+    const e = ensurer({ gemini: { pins: ["alice"], pool: true } }, { kubectl: async (_a, stdin) => (ok ? (kube.push(stdin), { code: 0, stderr: "" }) : { code: 1, stderr: "no access" }) });
+    const first = await e.run();
+    // Both apps were created and report their real provider and kind, never an empty provider.
+    expect(first.created).toHaveLength(2);
+    expect(first.failed.map((f) => [f.provider, f.target.kind])).toEqual([["gemini", "pool"], ["gemini", "pin"]]);
+    expect(e.status().pendingDelivery).toEqual(["agents-gemini", "t3-gemini-alice"]);
+    expect(minted).toHaveLength(2);
     ok = true;
+    clock += RETRY_MIN_MS;
     const next = await e.run();
     expect(next.failed).toEqual([]);
+    expect(next.created).toEqual([]);
     expect(e.status().pendingDelivery).toEqual([]);
+    expect(kube).toHaveLength(2);
+    // No second mint: the first token was kept in memory and delivered.
+    expect(minted).toHaveLength(2);
+    expect(readFileSync(secretsPath, "utf8")).toContain("gw_agents-gemini_SYNTHETIC_FIXTURE");
+  });
+
+  test("a failing kube write for three passes mints exactly once, and backs off 1 min, 2 min, then doubles", async () => {
+    let calls = 0;
+    const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => (calls++, { code: 1, stderr: "no access" }) });
+    await e.run();
+    expect(calls).toBe(1);
+    // Inside the backoff nothing is tried and the failure stays visible with its provider.
+    const wait = await e.run();
+    expect(calls).toBe(1);
+    expect(wait.failed[0]!.provider).toBe("gemini");
+    expect(wait.failed[0]!.reason).toContain("next try at");
+    clock += RETRY_MIN_MS;
+    await e.run();
+    expect(calls).toBe(2);
+    clock += RETRY_MIN_MS; // 1 min after the second failure: still inside the 2 min backoff
+    await e.run();
+    expect(calls).toBe(2);
+    clock += RETRY_MIN_MS;
+    await e.run();
+    expect(calls).toBe(3);
+    expect(minted).toHaveLength(1);
+    expect(puts).toHaveLength(1);
+    // The delay doubles up to the ceiling.
+    for (let i = 0; i < 12; i++) {
+      clock += RETRY_MAX_MS;
+      await e.run();
+    }
+    clock += RETRY_MAX_MS - 1;
+    const before = calls;
+    await e.run();
+    expect(calls).toBe(before);
+    expect(minted).toHaveLength(1);
+  });
+
+  test("a secrets-file failure after a good kube write never rotates, retries only the file, and writes no backup for a no-op", async () => {
+    if (process.getuid?.() === 0) return;
+    const sec = join(dir, "sec");
+    mkdirSync(sec);
+    const file = join(sec, "secrets");
+    writeFileSync(file, "AIS_GATEWAY_PROXY_URL=http://proxy.example.test\n", { mode: 0o600 });
+    chmodSync(sec, 0o500);
+    try {
+      const e = ensurer({ gemini: { pins: [], pool: true } }, { secretsPath: file });
+      const first = await e.run();
+      expect(first.failed[0]!.reason).toContain("secrets file");
+      expect(kube).toHaveLength(1);
+      expect(minted).toHaveLength(1);
+      chmodSync(sec, 0o700);
+      clock += RETRY_MIN_MS;
+      const second = await e.run();
+      expect(second.failed).toEqual([]);
+      // Only the file step ran again: no second kube write, no second mint.
+      expect(kube).toHaveLength(1);
+      expect(minted).toHaveLength(1);
+      expect(readFileSync(file, "utf8")).toContain("gw_agents-gemini_SYNTHETIC_FIXTURE");
+      const baks = readdirSync(sec).filter((n) => n.includes(".bak."));
+      expect(baks).toHaveLength(1);
+      // A later pass changes nothing and adds no backup.
+      clock += RETRY_MAX_MS;
+      await e.run();
+      expect(readdirSync(sec).filter((n) => n.includes(".bak."))).toEqual(baks);
+    } finally {
+      chmodSync(sec, 0o700);
+    }
+  });
+
+  test("a failed token mint is retried without a duplicate app", async () => {
+    let failMint = true;
+    const base = fakeFetch();
+    const flaky = ((input: unknown, init?: RequestInit) => (failMint && /\/tokens$/.test(String(input)) ? Promise.resolve(new Response("{}", { status: 500 })) : base(input as never, init))) as unknown as typeof fetch;
+    const e = ensurer({ gemini: { pins: [], pool: true } }, { fetch: flaky });
+    await e.run();
+    expect(e.status().pendingDelivery).toEqual(["agents-gemini"]);
+    failMint = false;
+    clock += RETRY_MIN_MS;
+    expect((await e.run()).failed).toEqual([]);
+    expect(minted).toHaveLength(1);
+    expect(puts).toHaveLength(1);
     expect(kube).toHaveLength(1);
+  });
+
+  test("a pending app that was revoked meanwhile is dropped, not minted for", async () => {
+    let ok = false;
+    const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => (ok ? { code: 0, stderr: "" } : { code: 1, stderr: "no access" }) });
+    await e.run();
+    ok = true;
+    apps.find((a) => a.name === "agents-gemini")!.state = "revoked";
+    clock += RETRY_MIN_MS;
+    const r = await e.run();
+    expect(e.status().pendingDelivery).toEqual([]);
+    expect(minted).toHaveLength(1);
+    expect(r.failed.every((f) => !f.reason.includes("not delivered"))).toBe(true);
+  });
+
+  test("an alias in the scope resolves to the identity name, and an app pinned by alias counts", async () => {
+    const canonical = async (x: string) => (x === "ally" ? "alice" : x);
+    const cands = { gemini: { pins: ["alice", "bob"], pool: false, canonical } };
+    const r = await ensurer(cands).run({ provider: "gemini", identity: "ally" });
+    expect(r.created.map((c) => c.name)).toEqual(["t3-gemini-alice"]);
+    apps.push(existingApp({ name: "by-alias", provider: "gemini", target: { kind: "pin", identity: "ally" } }));
+    const again = await ensurer({ gemini: { pins: ["alice"], pool: false, canonical } }).run();
+    expect(again.created).toEqual([]);
+    expect(again.existing.map((x) => x.name)).toEqual(["t3-gemini-alice"]);
+  });
+
+  test("ENSURE_PROVIDERS names claude, codex and gemini", () => {
+    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["claude", "codex", "gemini"]);
   });
 
   test("logs each created app by name, provider and target", async () => {
@@ -222,9 +369,92 @@ describe("ensureGatewayApps", () => {
     delete process.env.AIS_GATEWAY_ADMIN_TOKEN;
     try {
       await expect(e.run()).rejects.toBeInstanceOf(HttpError);
+      // The periodic and trigger passes stay silent: no ensureError and no log line.
+      e.trigger();
+      await e.run().catch(() => undefined);
+      expect(e.status().error).toBeUndefined();
+      expect(logs).toEqual([]);
     } finally {
       if (saved[0] !== undefined) process.env.AIS_GATEWAY_ADMIN_URL = saved[0];
       if (saved[1] !== undefined) process.env.AIS_GATEWAY_ADMIN_TOKEN = saved[1];
+    }
+  });
+});
+
+describe("default eligibility", () => {
+  const cred = (tag: string) => JSON.stringify({ claudeAiOauth: { accessToken: `at-${tag}-SYNTHETIC_FIXTURE`, refreshToken: `rt-${tag}-SYNTHETIC_FIXTURE`, expiresAt: 4_000_000_000_000 } });
+  const entry = (name: string, extra: Record<string, unknown> = {}) => ({ name, label: name, configDir: join(dir, "cfg", name), ...extra });
+  let root: string;
+  let reg: string;
+
+  beforeEach(() => {
+    root = join(dir, "members");
+    reg = join(dir, "claude-identities.json");
+  });
+
+  const member = (name: string) => {
+    mkdirSync(join(root, "claude", name), { recursive: true });
+    writeFileSync(join(root, "claude", name, ".credentials.json"), cred(name));
+  };
+  const revoke = async (name: string) => {
+    const refresh = (JSON.parse(cred(name)) as { claudeAiOauth: { refreshToken: string } }).claudeAiOauth.refreshToken;
+    expect(await recordLoginRevoked("claude", name, "invalid_grant", refreshFingerprint(refresh).slice(0, 8), root)).toBe(true);
+  };
+
+  test("a revoked claude login gets no pin app, and a pool of only revoked members gets no pool app", async () => {
+    writeFileSync(reg, JSON.stringify({ version: 1, identities: [entry("alice"), entry("bob"), entry("pool1", { swapPool: { accounts: ["bob"] } })] }));
+    member("alice");
+    member("bob");
+    expect(await defaultCandidates("claude", { root, registryPath: reg })).toMatchObject({ pins: ["alice", "bob"], pool: true });
+    await revoke("bob");
+    const c = await defaultCandidates("claude", { root, registryPath: reg });
+    expect(c.pins).toEqual(["alice"]);
+    // The only pool member has a dead login: no live member, no pool app.
+    expect(c.pool).toBe(false);
+  });
+
+  test("a pool with one live and one revoked member still gets its pool app", async () => {
+    writeFileSync(reg, JSON.stringify({ version: 1, identities: [entry("alice"), entry("bob"), entry("pool1", { swapPool: { accounts: ["alice", "bob"] } })] }));
+    member("alice");
+    member("bob");
+    await revoke("bob");
+    expect(await defaultCandidates("claude", { root, registryPath: reg })).toMatchObject({ pins: ["alice"], pool: true });
+  });
+
+  test("a pool member named by an alias counts as that live identity", async () => {
+    writeFileSync(reg, JSON.stringify({ version: 1, identities: [entry("alice", { aliases: ["ally"] }), entry("pool1", { swapPool: { accounts: ["ally"] } })] }));
+    member("alice");
+    const c = await defaultCandidates("claude", { root, registryPath: reg });
+    expect(c.pool).toBe(true);
+    expect(await c.canonical!("ally")).toBe("alice");
+  });
+
+  test("a gemini login that needs a new sign-in gets no app", async () => {
+    writeFileSync(reg, JSON.stringify({ version: 1, identities: [entry("alice"), entry("carol")] }));
+    const grant = (tag: string) => JSON.stringify({ accessToken: `at-${tag}-SYNTHETIC_FIXTURE`, refreshToken: `rt-${tag}-SYNTHETIC_FIXTURE`, expiresAt: Date.now() + 3_600_000, projectId: "proj-synthetic", mintedAt: Date.parse("2026-11-01T00:00:00.000Z") });
+    for (const name of ["alice", "carol"]) {
+      mkdirSync(join(root, "gemini", name), { recursive: true });
+      writeFileSync(join(root, "gemini", name, "antigravity.json"), grant(name));
+    }
+    await writeGeminiRevoked("carol", `rt-carol-SYNTHETIC_FIXTURE`, "invalid_grant", () => new Date("2026-11-29T00:00:00.000Z"), root);
+    expect(await geminiCandidates(root, [reg])).toMatchObject({ pins: ["alice"], pool: true });
+  });
+
+  test("a missing member store is reported once as an ensure error, not silence", async () => {
+    const saved = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    process.env.AIS_GATEWAY_MEMBERS_DIR = join(dir, "no-such-store");
+    try {
+      const e = new GatewayAppsEnsurer({ admin: ADMIN, secretsPath, fetch: fakeFetch(), kubectl: async () => ({ code: 0, stderr: "" }), log: (l) => logs.push(l), now: () => clock });
+      const r = await e.run();
+      expect(r.failed).toHaveLength(1);
+      expect(e.status().error).toContain("member store is missing");
+      await e.run();
+      await e.run();
+      expect(logs.filter((l) => l.includes("member store is missing"))).toHaveLength(1);
+      expect(existsSync(join(dir, "no-such-store"))).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+      else process.env.AIS_GATEWAY_MEMBERS_DIR = saved;
     }
   });
 });

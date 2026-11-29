@@ -691,7 +691,9 @@ console mutation guard. Optional body `{ provider?, identity? }` limits the run.
 failed[] }`. An entry is `{ name, provider, target }`; a failure is `{ provider, target, reason }`. No token appears in
 the answer. It is safe to repeat: a target that has an active app under any name is `existing`. A gateway that is not
 configured answers 503 and an unreachable one answers 502. `GET /api/gateway/apps` adds `ensureError` when the last
-run failed or left a token undelivered. The same run happens after a sign-in, after
+run failed or left a token undelivered (never when no gateway admin is configured). The run creates apps with the
+gateway admin's create-only write: `PUT /apps/:name` with `If-None-Match: *` answers 201 for a free name and 409 for a
+name that exists, active or revoked, and changes nothing. The same run happens after a sign-in, after
 `PUT /api/gateway/pools/:tool/:pool/members/:member`, at console start-up and every 10 minutes.
 
 ### Gateway identities

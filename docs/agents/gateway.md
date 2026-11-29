@@ -223,17 +223,28 @@ already holds the admin credential and uses the same token delivery as `ais gate
 - One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login). For
   each eligible identity it makes a pin app. For each provider with at least one eligible pool member it makes a pool app.
   Gemini has no swap pools, so its pool app exists when at least one eligible login exists.
-- Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and for gemini not
-  blocked by Google (`src/identities/gemini-eligibility.ts`).
+- Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
+  codex login with a `login-revoked.json` marker for its current refresh token gets no app. A gemini login that is
+  `blocked` (Google block) or `needs_signin` (dead refresh token) gets none (`src/identities/gemini-eligibility.ts`). A
+  pool app needs at least one live, signed-in member; members named by an alias count as the identity they name.
+- Aliases: a sign-in trigger and an existing app pinned by an alias are resolved to the identity name before pins are matched.
 - Apps are matched by TARGET (provider and pinned identity, or provider and pool), never by name. An app under any other
   name counts. Revoked apps do not count. An existing app is never changed, renamed or revoked.
 - New names follow `src/t3/instances/plan.ts`: pool `agents-<provider>`, pin `t3-<provider>-<identity>`. Style is fixed per
   provider (claude anthropic, codex openai, gemini gemini). Namespace and owner come from `AIS_GATEWAY_APPS_NAMESPACE` and
   `AIS_GATEWAY_APPS_OWNER`, else from the existing apps of the provider.
-- If a new name is taken by an app with another target, the pass reports a failure and changes nothing.
-- No race between console replicas: the app list is read again just before each create, the names are fixed, and only the
-  replica whose `PUT /apps/<name>` answers 201 mints and delivers the token.
-- When the token is minted but the delivery fails, the app name stays pending and the next pass rotates and delivers.
+- If a new name is taken by an active app with another target, the pass reports a failure and changes nothing. A revoked app
+  under the standard name is final: the failure says so and asks for an app under another name (`ais gateway app add`).
+- Create-only write, so two console replicas cannot both create the app and no app made between the read and the write is
+  re-pointed: the pass sends `PUT /apps/<name>` with `If-None-Match: *`. The store inserts with `ON CONFLICT DO NOTHING`
+  (`GatewayStore.createApp`; the memory and cached stores match) and the route answers 409 when the row exists (revoked too).
+  Only the replica that gets 201 mints and delivers the token. A plain `PUT` without the header still updates as before.
+- A minted token stays in memory until it is delivered. A failed delivery retries only the step that failed (a failed mint, then
+  the kube Secret, then the `~/.secrets` key) and never mints twice. If the kube write worked, the app is never rotated. The
+  retry of each app backs off from 1 minute, doubling to 1 hour. A retry that finds the right `~/.secrets` value writes no
+  `.bak` copy. A restart of the console loses the pending token: rotate that app by hand (`ais gateway app rotate`).
+- A console with no gateway admin configured does nothing: no `ensureError` and no log line (the explicit route answers 503).
+- A member store that is missing in the console's home is reported once as one `ensureError`, not as silence.
 - Triggers: after a successful console sign-in (gemini, claude and codex) for that provider and identity, after a pool
   member is added, once at console start-up (one retry after a minute), every 10 minutes, and on demand
   (`POST /api/gateway/apps/ensure`, contract in `docs/API.md`).
