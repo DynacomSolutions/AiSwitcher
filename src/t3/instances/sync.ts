@@ -7,10 +7,11 @@ import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeA
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
-import { chooseGeminiDefault, fetchGeminiModelIds, geminiEnvPath, geminiEnvText, geminiSettingsPath, geminiSettingsText } from "../../identities/t3-gateway-models.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
+import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { AGY_BINARY, AGY_COMMAND_ARGS, AGY_ENV, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
 /**
@@ -42,8 +43,6 @@ export interface SyncT3InstancesOptions {
   tokenFor?: (app: string) => Promise<string | undefined>;
   /** Leave an instance that already exists exactly as it is (a pod: the chart seeds its own entries). Only missing ones are made. */
   onlyMissing?: boolean;
-  /** Gives the model ids the gateway serves for a Gemini app (`GET <app>/v1beta/models`). Undefined or a throw: no default model is set now (the model sync sets it later). Default: asks the gateway. */
-  geminiModels?: (appUrl: string, token: string) => Promise<string[] | undefined>;
   check?: boolean;
   now?: () => number;
 }
@@ -58,8 +57,8 @@ const ACP_AGENT: Record<string, { agentId: string; label: string; binary: string
   "acp-kimi": { agentId: "kimi-code", label: "Kimi", binary: "kimi" },
   "acp-grok": { agentId: "grok-build", label: "Grok", binary: "grok" },
   "acp-zai": { agentId: "glm-acp-agent", label: "Z.AI", binary: "zai" },
-  // The registry entry starts `gemini --acp`; T3 adds the arguments, so the command path is the executable only.
-  "acp-gemini": { agentId: "gemini", label: "Gemini", binary: "gemini" },
+  // Gemini runs the Antigravity CLI (`agy acp`) as a local ACP command, not a registry agent (see ./agy.ts). Its entry is built apart.
+  "acp-gemini": { agentId: "agy", label: "Gemini", binary: AGY_BINARY },
 };
 
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
@@ -244,6 +243,12 @@ export function setGatewayKeys(text: string, baseUrl: string, token: string): st
   return lines.join("\n");
 }
 
+/** The config of an agy entry: a local command with its `acp` argument. A registry `agentId` of an earlier (Gemini CLI) entry is dropped. */
+function agyConfig(existing: Json | undefined, commandPath: string): Json {
+  const { agentId: _agentId, ...rest } = obj(existing?.config) ?? {};
+  return { ...rest, source: "local", commandPath, commandArgs: [...AGY_COMMAND_ARGS] };
+}
+
 async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
   const agent = ACP_AGENT[p.kind]!;
   const folder = folderOf(c, p.id);
@@ -252,9 +257,11 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
   const environment: Json[] = [];
   if (p.kind === "acp-kimi") environment.push(env("KIMI_CODE_HOME", folder));
   else if (p.kind === "acp-gemini") {
-    // GEMINI_CLI_HOME is the home of the CLI: it reads `<folder>/.gemini/settings.json` and `.env`, never `~/.gemini` (so never the Google login).
-    environment.push(env("GEMINI_CLI_HOME", folder), env("GOOGLE_GEMINI_BASE_URL", url), env("GOOGLE_GENAI_USE_VERTEXAI", "false"));
-    if (host) environment.push(env("GEMINI_API_KEY", token, true));
+    // GEMINI_HOME is the home of agy: it reads `<folder>/antigravity-acp/settings.json`, never `~/.gemini` (so never the Google login).
+    // agy sends the key as `Authorization: Bearer`. A pod gets no key here: the adapter reads the app from the URL variable and puts the
+    // mounted token in the process environment as AGY_LLM_GATEWAY_API_KEY.
+    environment.push(env(AGY_ENV.home, folder), env(AGY_ENV.url, url), env(AGY_ENV.fileStorage, "1"));
+    if (host) environment.push(env(AGY_ENV.key, token, true));
   } else if (p.kind === "acp-grok") {
     environment.push(env("GROK_HOME", folder), env("GROK_CLI_CHAT_PROXY_BASE_URL", url), env("GROK_XAI_API_BASE_URL", url));
     if (host) environment.push(env("XAI_API_KEY", token, true));
@@ -263,7 +270,7 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     if (host) environment.push(env("Z_AI_API_KEY", token, true));
     environment.push(env("ACP_GLM_SESSION_DIR", join(folder, "sessions")));
   }
-  const commandPath = host ? join(c.home, ".ais", "t3", "acp", agent.agentId) : c.bin(agent.binary);
+  const commandPath = p.kind === "acp-gemini" ? (host ? join(aisNpmDir(c.home), "bin", agent.binary) : c.bin(agent.binary)) : host ? join(c.home, ".ais", "t3", "acp", agent.agentId) : c.bin(agent.binary);
   // T3 redacts a sensitive env value after it reads it (`value: ""`, `valueRedacted: true`). A redacted entry of the same name counts
   // as equal until the token changes; a short hash of the token in the folder tells that. The plaintext is written only on a change.
   const stampPath = join(folder, TOKEN_STAMP_FILE);
@@ -277,7 +284,9 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
       const kept = have.find((h) => obj(h)?.name === e.name && obj(h)?.valueRedacted === true);
       return kept ?? e;
     });
-    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...obj(existing?.config), source: "registry", agentId: agent.agentId, commandPath }, environment: env2 };
+    // The Gemini entry is a local command: it has no registry agent id, and T3 starts `agy acp` itself.
+    const config = p.kind === "acp-gemini" ? agyConfig(existing, commandPath) : { ...obj(existing?.config), source: "registry", agentId: agent.agentId, commandPath };
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config, environment: env2 };
   });
   if (host && environment.some((e) => e.sensitive === true)) await putFile(stampPath, `${tokenStamp(token)}\n`, 0o600, c.check);
   if (p.kind === "acp-kimi") {
@@ -288,38 +297,20 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     const have = await fileText(cfgPath);
     changed = (await putFile(cfgPath, have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token), 0o600, c.check)) || changed;
   }
-  if (p.kind === "acp-gemini") changed = (await applyGeminiFolder(c, folder, url, token, host)) || changed;
+  if (p.kind === "acp-gemini") changed = (await applyGeminiFolder(c, folder)) || changed;
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
 }
 
 /**
- * The folder of a Gemini instance (GEMINI_CLI_HOME). On a host `.gemini/.env` holds the gateway base (no `/v1beta`) and the app token
- * (the model sync reads it). In a pod the CLI never reads it (the workspace is not trusted and the agent pod gets the key in its
- * process environment), so it is not written there and a stale one is removed: no plaintext token stays on the pod disk.
- * `.gemini/settings.json` selects the "gateway" auth type and sets the default model from the gateway list; the CLI has no model
- * list setting. No OAuth file is ever written, and `oauth_creds.json` is never read from this home.
+ * The folder of a Gemini instance (GEMINI_HOME of agy). `antigravity-acp/settings.json` selects the "gateway" auth type; every other
+ * key stays. agy has no documented default-model setting and lists the gateway models itself, so no model is written. The gateway base
+ * and the token live in the process environment only. A `.gemini/.env` of an earlier sync (plaintext token) is removed, so no
+ * plaintext token stays on disk. No login file is ever written.
  */
-async function applyGeminiFolder(c: Ctx, folder: string, url: string, token: string, host: boolean): Promise<boolean> {
-  let changed = host ? await putFile(geminiEnvPath(folder), geminiEnvText(url, token), 0o600, c.check) : await removeFile(geminiEnvPath(folder), c.check);
-  const path = geminiSettingsPath(folder);
-  const have = await fileText(path);
-  let current: string | undefined;
-  try {
-    const parsed = have === undefined ? undefined : (JSON.parse(have) as Json);
-    current = typeof obj(parsed?.model)?.name === "string" ? (obj(parsed?.model)!.name as string) : undefined;
-  } catch {}
-  let model = current;
-  // A host leaves a set model to the model sync (it reads .env). A pod has no .env, but this sync has the token: it checks the model on
-  // every run, so a pod moves off a model the gateway stops serving. A failed or empty read keeps the current model.
-  if (current === undefined || !host) {
-    try {
-      const ids = await (c.o.geminiModels ?? ((u, t) => fetchGeminiModelIds(u, t, { timeoutMs: 8000 })))(url, token);
-      if (ids) model = chooseGeminiDefault(ids, current);
-    } catch {
-      // The model sync (`ais gateway t3-models`) sets the default later.
-    }
-  }
-  changed = (await putFile(path, geminiSettingsText(have, model), 0o600, c.check)) || changed;
+async function applyGeminiFolder(c: Ctx, folder: string): Promise<boolean> {
+  let changed = await removeFile(legacyGeminiEnvPath(folder), c.check);
+  const path = agySettingsPath(folder);
+  changed = (await putFile(path, agySettingsText(await fileText(path)), 0o600, c.check)) || changed;
   return changed;
 }
 

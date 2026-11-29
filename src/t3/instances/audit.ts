@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { GEMINI_AUTH_TYPE, parseDotEnv } from "../../identities/t3-gateway-models.ts";
+import { AGY_AUTH_TYPE, LOGIN_FILE, agyLoginDirs, legacyGeminiDir } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -18,8 +18,9 @@ import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
  * pass: every base URL of the instance has the gateway host, and every key the instance holds starts with the gateway prefix.
  * Only the keys the sync writes for the instance kind are read (see FILE_SPECS), never a whole copied config.
  * fail: a base URL names another host (or none is found), a key has no gateway prefix, or the instance has no gateway token.
- *   A gemini instance also fails when its settings do not select auth type `gateway` or when `.gemini/oauth_creds.json` exists (the ACP
- *   `authenticate` handler ignores enforcedType and can write another selectedType, so the settings are checked, not trusted).
+ *   A gemini instance (agy) also fails when `antigravity-acp/settings.json` does not select `auth.type` `gateway`, or when a Google login
+ *   file exists in the agy or the legacy Gemini CLI folders (the ACP `authenticate` handler can write another auth type, so the settings
+ *   are checked, not trusted).
  * unverified: the only token evidence is a redacted entry (T3 blanks a sensitive value after it reads it) and `.gateway-token-sha` is
  *   missing or no token is known to compare it with. A redacted entry whose hash differs from the current token is a fail.
  */
@@ -40,7 +41,7 @@ export interface AuditRow {
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
 
-const BASE_KEY = /base_?url$/i;
+const BASE_KEY = /(?:base_?url|gateway_url)$/i;
 const SECRET_KEY = /(?:^|_)(?:api_?key|auth_?token|access_?token)$/i;
 
 export interface Evidence {
@@ -50,7 +51,7 @@ export interface Evidence {
   redacted: number;
   /** Redacted entries: `proved` (the folder hash equals the current token), `stale` (it differs), `unproved` (no hash or no token to compare). Set by the audit. */
   redactedProof?: "proved" | "stale" | "unproved";
-  /** Gemini only: the `security.auth.selectedType` of the folder settings (undefined when the file or key is missing) and whether an OAuth login file exists. */
+  /** Gemini only: the `auth.type` of the folder settings (undefined when the file or key is missing) and whether an OAuth login file exists. */
   geminiAuthType?: string;
   geminiSettingsSeen?: boolean;
   geminiOauthFile?: boolean;
@@ -129,11 +130,22 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     TOKEN_FILE,
   ],
   "acp-gemini": [
-    { file: join(".gemini", "settings.json"), read: (ev, t) => { ev.geminiSettingsSeen = true; const a = at(parseJson(t), "security", "auth", "selectedType"); ev.geminiAuthType = typeof a === "string" ? a : undefined; } },
-    { file: join(".gemini", ".env"), read: (ev, t) => { const e = parseDotEnv(t); url(ev, e.GOOGLE_GEMINI_BASE_URL); secret(ev, e.GEMINI_API_KEY); } },
+    { file: join("antigravity-acp", "settings.json"), read: (ev, t) => { ev.geminiSettingsSeen = true; const a = at(parseJson(t), "auth", "type"); ev.geminiAuthType = typeof a === "string" ? a : undefined; } },
     TOKEN_FILE,
   ],
 };
+
+/** True when a file that looks like a stored Google login sits in a folder where agy (or the legacy Gemini CLI) keeps one. */
+async function hasLoginFile(folder: string): Promise<boolean> {
+  for (const dir of [...agyLoginDirs(folder), legacyGeminiDir(folder)]) {
+    try {
+      if ((await readdir(dir)).some((name) => name !== "settings.json" && LOGIN_FILE.test(name))) return true;
+    } catch {
+      // a missing folder holds no login
+    }
+  }
+  return false;
+}
 
 async function readIf(path: string): Promise<string | undefined> {
   try {
@@ -162,7 +174,7 @@ export async function gatherEvidence(kind: InstanceKind, entry: Json | undefined
       const text = await readIf(join(dir, spec.file));
       if (text !== undefined) spec.read(ev, text);
     }
-    if (kind === "acp-gemini" && (await readIf(join(dir, ".gemini", "oauth_creds.json"))) !== undefined) ev.geminiOauthFile = true;
+    if (kind === "acp-gemini" && (await hasLoginFile(dir))) ev.geminiOauthFile = true;
   }
   return ev;
 }
@@ -192,8 +204,8 @@ export function judge(p: PlannedInstance, driver: string, ev: Evidence, gatewayH
   if (ev.redacted > 0 && ev.redactedProof === "stale") reasons.push("a redacted key does not match the current gateway token");
   if (!hasToken && !unverified && !reasons.some((r) => r.startsWith("a redacted key"))) reasons.push("no gateway token");
   if (p.kind === "acp-gemini") {
-    if (ev.geminiOauthFile) reasons.push("a Google login file (oauth_creds.json) exists");
-    if (ev.geminiAuthType !== GEMINI_AUTH_TYPE) reasons.push(`auth type is not ${GEMINI_AUTH_TYPE} (${ev.geminiSettingsSeen ? (ev.geminiAuthType ?? "unset") : "no settings.json"})`);
+    if (ev.geminiOauthFile) reasons.push("a Google login file (oauth or credentials) exists");
+    if (ev.geminiAuthType !== AGY_AUTH_TYPE) reasons.push(`auth type is not ${AGY_AUTH_TYPE} (${ev.geminiSettingsSeen ? (ev.geminiAuthType ?? "unset") : "no settings.json"})`);
   }
   // A URL that does not end with the planned app name uses another app's token.
   const wrongApp = ev.urls.filter((u) => hostOf(u) === gatewayHost && !new URL(u).pathname.split("/").filter(Boolean).includes(p.app));

@@ -369,41 +369,47 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
 - **T3 Code (owner rule 29 Nov 2026: every T3 provider goes through the gateway with its gateway app token, never direct).** A
   gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
   (pin app `t3-gemini-<identity>`), made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
-  The instance is the registry agent `gemini` (T3 starts it as `gemini --acp`; AIS only sets the executable): on a host the
-  relay launcher `~/.ais/t3/acp/gemini` (`ais gateway t3-acp`), in a pod the binary `gemini` of the toolset. Its environment is
-  `GEMINI_CLI_HOME=<instance folder>`, `GOOGLE_GEMINI_BASE_URL=<proxy>/<app>` (no `/v1beta`), `GOOGLE_GENAI_USE_VERTEXAI=false`
-  and, on a host, `GEMINI_API_KEY=<app token>` (sensitive). In a pod the instance holds no key: the command path is the
+  The Gemini CLI is deprecated (Google stopped serving consumer requests on 18 June 2026), so the instance runs the Antigravity
+  CLI as an ACP server: `agy acp` (version 1.5.20, closed source Go binary). It is a local command, not a registry agent
+  (`config: {source: "local", commandPath, commandArgs: ["acp"]}`, as for ZCode), so the relay never wraps it. On a host the command
+  path is `~/.ais/npm/bin/agy`; in a pod it is the binary `agy` of the toolset. Its environment is `GEMINI_HOME=<instance folder>`,
+  `AGY_LLM_GATEWAY_URL=<proxy>/<app>` (no `/v1beta`) and `AGY_ACP_FORCE_FILE_STORAGE=1`. On a host it also holds
+  `AGY_LLM_GATEWAY_API_KEY=<app token>` (sensitive). In a pod the instance holds no key: the command path is the
   `t3-agent-adapter` of `.cluster`, which relays the session to an agent pod like grok, kimi and zai. The adapter reads the gateway app
-  from the last path segment of `GOOGLE_GEMINI_BASE_URL`, reads the live app token from its mounted token file and hands it to
-  `agent-run --gateway-app <app> --secret-env T3_MCP_AUTH_GATEWAY`; the agent pod then has `GEMINI_API_KEY` (provider `tokenEnv`) in the
-  process environment, never in argv or logs. This matters because the CLI reads the home `.env` only for a trusted workspace, and a
-  worktree is not trusted (folder trust stays on; AIS never sets `GEMINI_CLI_TRUST_WORKSPACE` and writes no `trustedFolders.json`). The CLI
-  reads `<folder>/.gemini/settings.json` and `<folder>/.gemini/.env` only, never `~/.gemini`, so it never reads `oauth_creds.json` (no Google
-  login). On a host the sync writes `.env` (base URL and app token, mode 0600; the model sync reads it). In a pod it writes no `.env`
-  and removes a stale one, so no plaintext token stays on the pod disk (the CLI never reads it there, and the model sync finds no folder
-  to read; the sync itself checks the model on every run and moves a pod off a model the gateway stops serving). It writes `settings.json`
-  (`security.auth.selectedType` and `enforcedType` = `"gateway"`, `model.name`). Auth type `gateway` of the CLI 0.67.0 uses
-  `GOOGLE_GEMINI_BASE_URL` and sends `GEMINI_API_KEY` from the process environment as `x-goog-api-key`. The ACP `authenticate` handler
-  ignores `enforcedType`, so the audit checks `selectedType` itself. Known CLI 0.67.0 behaviour: at start it logs
-  "Invalid auth method selected." for auth type `gateway`. ACP mode still works. `gemini -p` with these settings fails, so never use
-  `gemini -p` as a probe; probe through the ACP session or the gateway model list. The CLI has no model list
-  setting, so only the default model is written: the model sync (`syncT3GatewayModels`, `GET <app>/v1beta/models`, key in
-  `x-goog-api-key`) keeps the current default while the gateway serves it, else it takes the first served model.
-  The Gemini CLI is `@google/gemini-cli` in `UPGRADE_SPECS` (managed npm prefix, binary `gemini`, no install script, no native updater).
-  `ais upgrade` installs it only when a gemini T3 instance exists (or a `gemini` shim). Pin: the registry entry in `.cluster` names the version.
+  from the last path segment of `AGY_LLM_GATEWAY_URL`, reads the live app token from its mounted token file and hands it to
+  `agent-run --gateway-app <app> --secret-env T3_MCP_AUTH_GATEWAY`; the agent pod then has `AGY_LLM_GATEWAY_API_KEY` in the process
+  environment, never in argv or logs. **The cluster image must ship `agy` and the adapter must pass this variable before a sync
+  that writes these entries reaches a pod.**
+  Proved with agy 1.5.20 against a local gateway: with `GEMINI_HOME=<folder>` and `{"auth":{"type":"gateway"}}` in
+  `<folder>/antigravity-acp/settings.json`, `agy acp` opens a session with no sign-in, lists every gateway model with
+  `GET /v1beta/models?pageSize=1000`, streams with `POST /v1beta/models/<id>:streamGenerateContent?alt=sse`, and sends
+  `Authorization: Bearer <key>` (`src/gateway/auth.ts` accepts it). It refuses a remote `http://` gateway URL: only `https://` or
+  localhost. The sync writes only `antigravity-acp/settings.json` (`auth.type` = `"gateway"`, mode 0600, every other key kept; see
+  `src/t3/instances/agy.ts`). It removes a stale `.gemini/.env` of the Gemini CLI era (a plaintext token) on a host and in a pod.
+  agy has no documented default-model setting and lists the gateway models itself, so AIS writes no model and the model sync
+  (`syncT3GatewayModels`) no longer touches Gemini folders. agy never reads `~/.gemini` with this `GEMINI_HOME`, so it never reads a
+  Google login. Known: agy offers the auth method `oauth-personal` in its `initialize` answer; the audit checks the settings file
+  and the absence of login files, so a changed auth type fails.
+  `agy` is in `UPGRADE_SPECS` (installer `agy-tarball`, `src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and
+  SHA-256 in the source; only `linux-x64` has a pin, any other platform fails with a clear row). The tarball holds one executable named
+  `antigravity`; it is saved as `agy` in the managed bin folder by a temporary name and an atomic rename. A checksum mismatch unpacks
+  nothing. The run re-probes `agy --version` and fails the row unless it reports the pinned version (an exit code alone is no proof).
+  `ais upgrade` installs it only when a gemini T3 instance exists. A new agy release needs a new pin in a pull request.
 - **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
   source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
   The audit reads only the keys the sync writes for each kind (`FILE_SPECS` in `audit.ts`): claude `ANTHROPIC_BASE_URL` in
   `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
-  `[providers.gateway]`, gemini `.gemini/.env` and `.gemini/settings.json`. Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
-  A gemini instance also fails when `selectedType` is not `gateway` or `.gemini/oauth_creds.json` exists. A pod OpenCode chat instance has no
+  `[providers.gateway]`, gemini `antigravity-acp/settings.json` (the instance URL variable `AGY_LLM_GATEWAY_URL` and key variable come from the
+  settings entry). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
+  A gemini instance also fails when `auth.type` is not `gateway`, or when a file that looks like a Google login (a name with `oauth`, `cred`,
+  `token` or `keyring`) sits in `antigravity-acp/`, `antigravity-cli/` or the legacy `.gemini/` folder of the instance. A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
   redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
   file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero
   on anything but a pass.
-- **Gemini privacy.** The sync writes `.gemini/settings.json` with `security.auth.enforcedType` and `selectedType` `gateway`
-  (schema of `@google/gemini-cli` 0.67.0), `privacy.usageStatisticsEnabled: false` and `telemetry.enabled: false`.
+- **Gemini privacy.** agy has no documented telemetry setting, so the sync writes none. The audit checks that the auth type is `gateway` and
+  that no Google login file exists, so the instance sends model calls to the gateway only.
 - **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
 - **Routes served.** `POST /<app>/v1beta/models/<model>:streamGenerateContent?alt=sse`, `:generateContent` and `:countTokens`

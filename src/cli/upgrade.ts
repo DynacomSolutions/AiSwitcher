@@ -20,6 +20,7 @@ import { cyan, dim, green, red, yellow } from "./colors.ts";
 import { spinnerChar, withLiveRender } from "./live.ts";
 import { insideHerdrPane } from "./herdr.ts";
 import { hasGeminiT3Instance } from "../t3/instances/present.ts";
+import { AGY_VERSION, defaultAgyInstallDeps, installAgyRelease } from "./upgrade-agy.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import {
   applyUpgradeEvent,
@@ -132,20 +133,20 @@ async function awaitUpgradeStep<T>(promise: Promise<T>, label: string, log: (mes
 /** What the upgrade needs of a tool: its name and the binary it installs. A wrapped tool gives a whole ToolConfig. */
 export interface UpgradeCfg {
   toolName: string;
-  realBinaryName: ToolConfig["realBinaryName"] | "gemini";
+  realBinaryName: ToolConfig["realBinaryName"] | "agy";
 }
 
-/** The Gemini CLI is not a wrapped tool (no shim, no identities): the gateway provider `gemini` runs it as a T3 Code ACP agent. */
-export const GEMINI_CLI_UPGRADE_CFG: UpgradeCfg = { toolName: "gemini", realBinaryName: "gemini" };
+/** The Antigravity CLI is not a wrapped tool (no shim, no identities): the gateway provider `gemini` runs it (`agy acp`) as a T3 Code ACP agent. */
+export const AGY_UPGRADE_CFG: UpgradeCfg = { toolName: "agy", realBinaryName: "agy" };
 
 interface UpgradeSpec {
   cfg: UpgradeCfg;
-  /** True when the tool is meant to be installed here although it has no shim (for the Gemini CLI: a gemini T3 instance exists). */
+  /** True when the tool is meant to be installed here although it has no shim (for agy: a gemini T3 instance exists). */
   presence?: () => Promise<boolean>;
   npmPackage?: string;
   allowedScriptPackages?: string[];
   nativeUpdateArgs?: string[];
-  installer: "npm" | "grok-script";
+  installer: "npm" | "grok-script" | "agy-tarball";
 }
 
 // Presence of this project's corresponding shim decides whether a real CLI
@@ -207,12 +208,11 @@ export const UPGRADE_SPECS: UpgradeSpec[] = [
     nativeUpdateArgs: ["upgrade"],
     installer: "npm",
   },
-  // No install scripts exist in the package (checked 0.67.0 and 0.71.1), so no script package is allowed. The CLI has no native updater.
+  // The Antigravity CLI (`agy`) has no npm package: a pinned release tarball with a SHA-256 check (./upgrade-agy.ts).
   {
-    cfg: GEMINI_CLI_UPGRADE_CFG,
-    npmPackage: "@google/gemini-cli",
+    cfg: AGY_UPGRADE_CFG,
     presence: hasGeminiT3Instance,
-    installer: "npm",
+    installer: "agy-tarball",
   },
 ];
 
@@ -239,6 +239,8 @@ export interface UpgradeDeps {
   managedBinaryExists(binaryName: string): Promise<boolean>;
   prepareManagedPrefix(): Promise<void>;
   installGrok(): Promise<CapturedRunResult>;
+  /** Installs the pinned agy release (checksum checked) into the managed bin folder. Throws with the reason for the row. */
+  installAgy(): Promise<CapturedRunResult>;
   latestNpmVersion?(npm: string, packageName: string): Promise<string | undefined>;
   managedNpmVersion?(packageName: string): Promise<string | undefined>;
   /** xAI's stable channel version (the authoritative latest for Grok Build,
@@ -373,7 +375,7 @@ export async function planUpgrades(
   const installed = await Promise.all(specs.map(async (spec) => (await shimExists(spec.cfg.toolName)) || (spec.presence ? await spec.presence() : false)));
   const missingShims: UpgradeSpec[] = [];
   const present: UpgradeSpec[] = [];
-  // A spec with a presence check has no shim by design (the Gemini CLI): when it is not meant to be installed here it is not
+  // A spec with a presence check has no shim by design (agy): when it is not meant to be installed here it is not
   // "missing a shim", so it is neither planned nor reported.
   specs.forEach((spec, i) => {
     if (installed[i]) present.push(spec);
@@ -432,6 +434,7 @@ function defaultDeps(log: (message: string) => void = console.log): UpgradeDeps 
       await mkdir(MANAGED_NPM_PREFIX, { recursive: true });
     },
     installGrok: defaultInstallGrok,
+    installAgy: async () => await installAgyRelease(defaultAgyInstallDeps()),
     latestNpmVersion: async (npm, packageName) =>
       await resolvePublicNpmLatestVersion(npm, packageName, {
         capture: async (command, args) => await spawnCapturedBounded(command, args, {}, 10_000),
@@ -789,6 +792,30 @@ async function installOrUpgradeGrok(spec: UpgradeSpec, deps: UpgradeDeps, prefix
   return { ok: true, detail: installedVersion ? describeVersionChange(before, installedVersion) : undefined };
 }
 
+/** agy: a pinned tarball, never "latest". The version is read back from the installed binary: an exit code is not proof. */
+async function installOrUpgradeAgy(spec: UpgradeSpec, deps: UpgradeDeps, prefix: string): Promise<UpgradeInstallResult> {
+  const managedBinary = join(MANAGED_REAL_BIN_DIR, spec.cfg.realBinaryName);
+  const before = (await deps.managedBinaryExists(spec.cfg.realBinaryName)) ? await capturedBinaryVersion(deps, managedBinary) : undefined;
+  if (before && compareSemver(before, AGY_VERSION) >= 0) {
+    deps.log(`${prefix} agy ${before} already up to date`);
+    return { ok: true, detail: `already ${before}` };
+  }
+  deps.log(`${prefix} installing ${cyan(`agy ${AGY_VERSION}`)} (pinned tarball, checksum checked) in ${MANAGED_REAL_BIN_DIR}`);
+  const install = await awaitUpgradeStep(deps.installAgy(), "agy installer", deps.log);
+  const cancelled = cancellationFor(install.exitCode);
+  if (cancelled) throw cancelled;
+  if (install.exitCode !== 0) return { ok: false, reason: `unpacking the agy archive exited with code ${install.exitCode}` };
+  const installed = await capturedBinaryVersion(deps, managedBinary);
+  if (!installed) return { ok: false, reason: `${managedBinary} does not report a version after the install` };
+  if (installed !== AGY_VERSION) return { ok: false, reason: `${managedBinary} reports ${installed} after installing ${AGY_VERSION}` };
+  const resolved = tryResolve(spec, deps);
+  const resolvedVersion = resolved && resolved !== managedBinary ? await capturedBinaryVersion(deps, resolved) : undefined;
+  if (resolvedVersion && compareSemver(resolvedVersion, AGY_VERSION) < 0) {
+    return { ok: false, reason: `${resolved} still reports ${resolvedVersion} but ${AGY_VERSION} is installed in ${MANAGED_REAL_BIN_DIR} (another install is shadowing the managed one)` };
+  }
+  return { ok: true, detail: describeVersionChange(before, installed) };
+}
+
 function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
@@ -859,7 +886,9 @@ export async function runUpgradeWithDeps(
       const result =
         task.spec.installer === "npm"
           ? await installNpmTool(task.spec, taskDeps, prefix)
-          : await installOrUpgradeGrok(task.spec, taskDeps, prefix);
+          : task.spec.installer === "agy-tarball"
+            ? await installOrUpgradeAgy(task.spec, taskDeps, prefix)
+            : await installOrUpgradeGrok(task.spec, taskDeps, prefix);
       outcome = { ok: result.ok, detail: result.detail, reason: result.reason };
     } catch (err) {
       if (err instanceof UpgradeCancelledError) {

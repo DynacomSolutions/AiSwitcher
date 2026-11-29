@@ -155,7 +155,9 @@ src/
                           settings.json and instance folders), live.ts (reads the apps), audit.ts
                           (`ais gateway t3-instances --audit`: every instance uses the gateway host
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
-                          whether `ais upgrade` installs the Gemini CLI). See gateway.md, "Gemini"
+                          whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
+                          `agy acp` command, environment names and settings text of the gemini
+                          instances). See gateway.md, "Gemini"
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;
@@ -304,6 +306,8 @@ src/
                               a live one-row-per-tool status list, on a pipe it prints
                               plain start/finish lines. Distinct from `ais update`, which
                               refreshes this project's own shims
+    upgrade-agy.ts             pinned Antigravity CLI (`agy`) tarball install for `ais upgrade`: sha256
+                                check before unpacking, atomic save as `agy` in the managed bin folder
     upgrade-status.ts             pure status model behind `ais upgrade`'s status list:
                               rows + transition events + reducer + row formatting, no
                               process/terminal access, unit-testable without a TTY

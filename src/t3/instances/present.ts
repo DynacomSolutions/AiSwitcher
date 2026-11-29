@@ -6,7 +6,7 @@ import { parseInstanceId } from "./plan.ts";
 
 /**
  * True when T3 Code's settings.json holds a Gemini provider instance (`t3-gemini-<pool|identity>-acp`). `ais upgrade` installs
- * the Gemini CLI only then (or when a `gemini` shim exists): the CLI has no wrapper of its own. A missing or unreadable file means no.
+ * the Antigravity CLI (`agy`, which runs those entries) only then: the CLI has no wrapper of its own. A missing or unreadable file means no.
  */
 export async function hasGeminiT3Instance(opts: { home?: string; env?: Record<string, string | undefined> } = {}): Promise<boolean> {
   try {
