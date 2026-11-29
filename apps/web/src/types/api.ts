@@ -402,6 +402,8 @@ export interface ToolLimitResult {
   manualReset?: ManualResetInfo;
   /** Holds that stand now (Google One AI). */
   holds?: LimitHold[];
+  /** Google One AI: a live reading with a part missing, and why (for example only per-model quota shows). */
+  note?: string;
   /** True when the Gateway credential store owns this provider identity. */
   gatewayManaged?: boolean;
   account?: AccountInfo;

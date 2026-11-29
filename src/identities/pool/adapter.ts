@@ -69,6 +69,8 @@ export interface PoolUsage {
   /** Other providers: the short plan display label from the limits fetch (codex planType, kimi membership, zai level). */
   planLabel?: string;
   error?: string;
+  /** Gemini: a live reading with a part missing, and why (for example the quota summary was not read and only per-model quota shows). Never a failure. */
+  note?: string;
   retryAfterSeconds?: number;
   capturedAt: string;
   /** Gateway only: the last good figure, kept because the latest refresh failed or had no figure. Shown, never used to refuse. */

@@ -496,6 +496,11 @@ function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result
           </p>
         ) : null}
         {result.status === "cached" && result.error ? <p className="text-sm text-muted-foreground">{result.error}</p> : null}
+        {result.note && !unavailable ? (
+          <p data-slot="limits-note" className="text-sm text-amber-600 dark:text-amber-400">
+            {result.note}
+          </p>
+        ) : null}
         {result.windows.length === 0 && !unavailable ? (
           <p className="text-sm text-muted-foreground">This tool reported no quota windows.</p>
         ) : null}

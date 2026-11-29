@@ -440,13 +440,17 @@ export function creditsOfEnvelope(text: string): GeminiCreditBalance[] | undefin
 /** Bucket scope of the quota summary: which models a window limits. */
 export type GeminiScope = "Gemini" | "Third-party" | "Argon";
 
+/**
+ * One bucket of the quota summary. `remaining` is left out when the bucket's share is unknown: such a bucket is for display only
+ * ("unknown, resets at ...") and must never feed a utilisation, a selection or a hold.
+ */
 export interface GeminiQuotaBucket {
   id: string;
   /** `5h`, `weekly` or the raw window text. */
   window: string;
   scope?: GeminiScope;
-  /** Share still free, 0 to 1. */
-  remaining: number;
+  /** Share still free, 0 to 1. Absent when Google gave no figure that the reader can trust. */
+  remaining?: number;
   resetsAt?: string;
 }
 
@@ -482,43 +486,186 @@ export const GEMINI_SCOPES: readonly string[] = ["Gemini", "Third-party", "Argon
 
 const clamp01 = (n: number): number => Math.min(1, Math.max(0, n));
 
-/**
- * The buckets of `retrieveUserQuotaSummary` (`groups[].buckets[]`: bucketId, window, resetTime, remainingFraction, disabled).
- * A bucket with no number or a disabled bucket is left out: an unknown share is never read as zero. Undefined when the body has no group list.
- */
-export function parseQuotaSummary(body: unknown): GeminiQuotaBucket[] | undefined {
-  if (!isObj(body) || !Array.isArray(body.groups)) return undefined;
-  const out: GeminiQuotaBucket[] = [];
-  for (const g of body.groups) {
-    if (!isObj(g) || !Array.isArray(g.buckets)) continue;
-    for (const b of g.buckets) {
-      if (!isObj(b) || typeof b.bucketId !== "string" || b.bucketId === "" || b.disabled === true) continue;
-      const frac = typeof b.remainingFraction === "number" ? b.remainingFraction : typeof b.remainingFraction === "string" ? Number(b.remainingFraction) : Number.NaN;
-      if (!Number.isFinite(frac)) continue;
-      const scope = geminiScopeOfBucket(b.bucketId);
-      out.push({
-        id: b.bucketId,
-        window: typeof b.window === "string" && b.window !== "" ? b.window : /weekly/i.test(b.bucketId) ? "weekly" : /5h/i.test(b.bucketId) ? "5h" : "",
-        ...(scope ? { scope } : {}),
-        remaining: clamp01(frac),
-        ...(typeof b.resetTime === "string" && Number.isFinite(Date.parse(b.resetTime)) ? { resetsAt: new Date(b.resetTime).toISOString() } : {}),
-      });
-    }
-  }
-  return out;
+/** The words of a window name or bucket id: split at every non-alphanumeric and at a lower-to-upper camel case join, in lower case. */
+function tokensOf(text: string): string[] {
+  return text
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t !== "");
 }
 
-/** The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served. */
-export function parseModelQuota(body: unknown): Array<{ model: string; remaining: number; resetsAt?: string }> | undefined {
+/**
+ * `5h` or `weekly` from a window name (`5h`, `WINDOW_5H`, `FIVE_HOURS`, `5 hours`, `weekly`, `WEEK`, `7d`) or a bucket id; else the raw
+ * text. Whole tokens only: `gemini-1680` is not weekly (168 must be a token of its own) and `five` counts only as a word.
+ */
+function windowName(raw: unknown, id: string): string {
+  const text = typeof raw === "string" && raw !== "" ? raw : "";
+  for (const t of [text, id]) {
+    const w = tokensOf(t);
+    const has = (...names: string[]): boolean => w.some((x) => names.includes(x));
+    const pair = (num: string, ...units: string[]): boolean => w.some((x, i) => x === num && units.includes(w[i + 1] ?? ""));
+    if (has("week", "weeks", "weekly", "7d", "7days", "168h") || pair("7", "d", "day", "days") || pair("168", "h", "hour", "hours")) return "weekly";
+    if (has("5h", "5hr", "5hrs", "5hour", "5hours", "five", "18000", "18000s") || pair("5", "h", "hr", "hrs", "hour", "hours")) return "5h";
+  }
+  return text;
+}
+
+/** An instant as ISO text from an ISO string, epoch seconds or milliseconds (below 1e11 is seconds), or a protobuf `{seconds, nanos}`; else undefined. */
+function instantOf(v: unknown): string | undefined {
+  const epoch = (n: number): number => (n < 1e11 ? n * 1000 : n);
+  let ms = Number.NaN;
+  if (typeof v === "string") ms = /^\d+$/.test(v) ? epoch(Number(v)) : Date.parse(v);
+  else if (typeof v === "number") ms = epoch(v);
+  else if (isObj(v) && (typeof v.seconds === "string" || typeof v.seconds === "number")) ms = Number(v.seconds) * 1000 + (typeof v.nanos === "number" ? Math.floor(v.nanos / 1e6) : 0);
+  return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : undefined;
+}
+
+const numberOf = (v: unknown): number => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : Number.NaN);
+
+/** A flag in any form Google or a proxy might write it: `true`, `"true"`, `1`, `"1"`. Absent, `false`, `0`, `""` and `null` are not set. */
+function flagSet(v: unknown): boolean {
+  if (v === undefined || v === null || v === false || v === 0) return false;
+  if (typeof v === "string") return !["", "false", "0", "no"].includes(v.trim().toLowerCase());
+  return true;
+}
+
+/** Keys of a bucket that this reader understands. Any other key that holds a number, an object or a flag may be a figure under another name. */
+const KNOWN_BUCKET_KEYS = new Set(["bucketId", "bucket_id", "id", "window", "resetTime", "reset_time", "remainingFraction", "remaining_fraction", "usedFraction", "used_fraction", "disabled", "unlimited"]);
+
+/** The share still free of one bucket as the bucket states it, or NaN when it states no figure. */
+function statedRemaining(b: Json): number {
+  const left = numberOf(b.remainingFraction ?? b.remaining_fraction);
+  if (Number.isFinite(left)) return left;
+  const used = numberOf(b.usedFraction ?? b.used_fraction);
+  return Number.isFinite(used) ? 1 - used : Number.NaN;
+}
+
+/** True when the bucket holds a key this reader does not know and that could carry a figure (a number, a numeric string, an object, a flag). */
+function mayHideFigure(b: Json): boolean {
+  for (const [k, v] of Object.entries(b)) {
+    if (KNOWN_BUCKET_KEYS.has(k)) continue;
+    if (typeof v === "number" || typeof v === "boolean" || isObj(v) || Array.isArray(v)) return true;
+    if (typeof v === "string" && Number.isFinite(numberOf(v))) return true;
+  }
+  return false;
+}
+
+/**
+ * proto3 JSON leaves out a zero, so a used-up bucket may carry a reset time and no `remainingFraction`. That is read as 0 left only when
+ * every part of the claim is proved: another bucket of the same answer states its figure under `remainingFraction`, `remaining_fraction`
+ * or `usedFraction` (so the field name is known), this bucket has a reset time after `now`, it is not disabled or unlimited in any form,
+ * and it holds no key that could be a figure under another name. Anything else is unknown (NaN), never zero.
+ */
+export function inferRemaining(b: Json, resetsAt: string | undefined, fieldProved: boolean, now: number): number {
+  const stated = statedRemaining(b);
+  if (Number.isFinite(stated)) return stated;
+  const futureReset = resetsAt !== undefined && Date.parse(resetsAt) > now;
+  const named = ["remainingFraction", "remaining_fraction", "usedFraction", "used_fraction"].some((k) => k in b);
+  return fieldProved && futureReset && !named && !flagSet(b.disabled) && !flagSet(b.unlimited) && !mayHideFigure(b) ? 0 : Number.NaN;
+}
+
+/**
+ * The buckets of `retrieveUserQuotaSummary` (`groups[].buckets[]`: bucketId, window, resetTime, remainingFraction, disabled).
+ * The reader is tolerant: it finds the bucket lists wherever they sit (a wrapper object, groups, camel or snake case), reads the
+ * window from its name or the bucket id, and reads a reset as text, epoch or `{seconds}`. A bucket id that appears twice is one bucket
+ * (a known figure wins over an unknown one). A disabled bucket with a figure is left out, and so is a bucket with neither figure nor
+ * reset. A bucket with a reset but no trusted figure is kept WITHOUT `remaining` (see `inferRemaining`): an unknown share is never
+ * read as zero. Undefined when the body holds no bucket list at all.
+ */
+export function parseQuotaSummary(body: unknown, now: number = Date.now()): GeminiQuotaBucket[] | undefined {
+  const lists: unknown[][] = [];
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n, depth + 1);
+      return;
+    }
+    if (!isObj(node)) return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "buckets" && Array.isArray(value)) lists.push(value);
+      else walk(value, depth + 1);
+    }
+  };
+  walk(body, 0);
+  if (lists.length === 0) return undefined;
+  const objects = lists.flat().filter(isObj);
+  const fieldProved = objects.some((b) => Number.isFinite(statedRemaining(b)));
+  const byId = new Map<string, GeminiQuotaBucket>();
+  for (const b of objects) {
+    const id = typeof b.bucketId === "string" ? b.bucketId : typeof b.bucket_id === "string" ? b.bucket_id : typeof b.id === "string" ? b.id : "";
+    if (id === "") continue;
+    const resetsAt = instantOf(b.resetTime ?? b.reset_time);
+    const frac = inferRemaining(b, resetsAt, fieldProved, now);
+    const known = Number.isFinite(frac);
+    if (flagSet(b.disabled) && Number.isFinite(statedRemaining(b))) continue;
+    if (!known && resetsAt === undefined) continue;
+    const scope = geminiScopeOfBucket(id);
+    const bucket: GeminiQuotaBucket = { id, window: windowName(b.window, id), ...(scope ? { scope } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) };
+    const have = byId.get(id);
+    if (have === undefined || (have.remaining === undefined && bucket.remaining !== undefined)) byId.set(id, bucket);
+  }
+  return [...byId.values()];
+}
+
+/** A map key that can be shown in a log line: a plain identifier. Anything else (an email, a path, an id) is shown as `<key>`. */
+const SAFE_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,40}$/;
+
+/**
+ * The key paths of a JSON body (`groups[].buckets[].bucketId`), never a value: the log line that says what shape Google sent when the
+ * quota summary could not be read. A key that is not a plain identifier is shown as `<key>`, so a map keyed by an email or id never
+ * leaks it. Sorted, at most 80 paths, depth 6.
+ */
+export function jsonShape(body: unknown): string[] {
+  const paths = new Set<string>();
+  const walk = (node: unknown, path: string, depth: number): void => {
+    if (paths.size >= 80) return;
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n, `${path}[]`, depth);
+      if (node.length === 0) paths.add(`${path}[]`);
+      return;
+    }
+    if (isObj(node) && depth < 6) {
+      const keys = Object.keys(node);
+      if (keys.length === 0) paths.add(`${path}{}`);
+      for (const k of keys) {
+        const shown = SAFE_KEY.test(k) ? k : "<key>";
+        walk(node[k], path === "" ? shown : `${path}.${shown}`, depth + 1);
+      }
+      return;
+    }
+    paths.add(`${path === "" ? "(root)" : path}:${node === null ? "null" : Array.isArray(node) ? "array" : typeof node}`);
+  };
+  walk(body, "", 0);
+  return [...paths].sort().map((p) => p.replace(/[^\w.\[\]{}:()<>-]/g, "?").slice(0, 80));
+}
+
+/** One model's quota window from `fetchAvailableModels`. `remaining` is absent when the share is unknown (display only, never a figure). */
+export interface GeminiModelQuota {
+  model: string;
+  remaining?: number;
+  resetsAt?: string;
+}
+
+/**
+ * The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served.
+ * It follows the same zero rule as the summary (`inferRemaining`): a missing figure is 0 only when another model states its figure under
+ * `remainingFraction` and this model has a future reset and no other key that could be a figure; else the share is unknown. A model
+ * with neither figure nor reset is left out.
+ */
+export function parseModelQuota(body: unknown, now: number = Date.now()): GeminiModelQuota[] | undefined {
   if (!isObj(body) || !isObj(body.models)) return undefined;
-  const out: Array<{ model: string; remaining: number; resetsAt?: string }> = [];
-  for (const [key, value] of Object.entries(body.models)) {
-    if (!isObj(value) || !isObj(value.quotaInfo)) continue;
+  const entries = Object.entries(body.models).filter((e): e is [string, Json & { quotaInfo: Json }] => isObj(e[1]) && isObj(e[1].quotaInfo));
+  const fieldProved = entries.some(([, v]) => Number.isFinite(statedRemaining(v.quotaInfo)));
+  const out: GeminiModelQuota[] = [];
+  for (const [key, value] of entries) {
     const q = value.quotaInfo;
-    const frac = typeof q.remainingFraction === "number" ? q.remainingFraction : Number.NaN;
-    if (!Number.isFinite(frac)) continue;
+    const resetsAt = instantOf(q.resetTime ?? q.reset_time);
+    const frac = inferRemaining(q, resetsAt, fieldProved, now);
+    const known = Number.isFinite(frac);
+    if (!known && resetsAt === undefined) continue;
     const model = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
-    out.push({ model, remaining: clamp01(frac), ...(typeof q.resetTime === "string" && Number.isFinite(Date.parse(q.resetTime)) ? { resetsAt: new Date(q.resetTime).toISOString() } : {}) });
+    out.push({ model, ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) });
   }
   return out;
 }

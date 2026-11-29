@@ -229,6 +229,7 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
     windows,
     ...(manualReset ? { manualReset } : {}),
     ...(plan ? { plan } : {}),
+    ...(r.provider === "gemini" && typeof r.note === "string" && r.note !== "" ? { note: r.note } : {}),
     // "rate-limited" with a figure is a live reading at 100% (codex/kimi/zai) or a stale claude backoff (stale: true).
     status: r.stale === true ? "cached" : "live",
     // A cached reading says why it is not fresh (the gateway's newest failed read), so the card does not hide it.

@@ -479,8 +479,19 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` and `gemini-argon-wtu-weekly` become windows with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
-    When the summary is not served, `fetchAvailableModels` and the `quotaInfo` of each model are the fallback (one `model quota`
-    window per model). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
+    The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
+    accepts snake case, `usedFraction`, and a reset as text, epoch (below 1e11 is seconds) or `{seconds}`, and a bucket id found twice is
+    one bucket. A bucket with a reset but no figure is read as used up (proto3 JSON omits a zero) ONLY when all of this holds: another
+    bucket of the same answer states `remainingFraction`, `remaining_fraction` or `usedFraction` (the field name is proved), its reset is
+    later than now, no `disabled` or `unlimited` flag is set in any form (`true`, `"true"`, `1`), and it holds no other number, flag or
+    object that could be a figure under another name. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
+    `utilisationOf`, the pick or a hold) and appears only as a `note` line, `<scope> <window>: unknown, resets at <ICT> (<UK>)`. The
+    per-model `quotaInfo` follows the same rule. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
+    never a substring; a display name (`Fable`) still matches by containment. `fetchAvailableModels` and the `quotaInfo` of each model are read on every poll as detail after the
+    buckets (one `model quota` window per model) and stand alone when the summary is not read. A summary that is not read (HTTP error,
+    unknown shape, no usable bucket) sets `PoolUsage.note` (`ToolLimitResult.note`, shown under the windows in the console and
+    `ais limits`), never silently; an answer with no usable bucket logs one `gemini-quota-summary-shape` line for each gateway usage fetcher with key
+    paths only (never values; a key that is not a plain identifier shows as `<key>`). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
     source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
     `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
     The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).
