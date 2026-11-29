@@ -1085,3 +1085,74 @@ export interface ResetLogQuery {
   limit?: number;
   before?: string;
 }
+
+/* ------------------------------ model list check ------------------------------ */
+
+export type ModelsStageId = "credential" | "upstream" | "parse" | "union" | "route";
+
+export interface ModelsStage {
+  stage: ModelsStageId;
+  ok: boolean;
+  detail: string;
+  status?: number;
+  errorClass?: string;
+  count?: number;
+}
+
+export interface ModelsList {
+  ok: boolean;
+  models: string[];
+  stages: ModelsStage[];
+}
+
+export type ModelsVerdict = "match" | "diff" | "app_error" | "upstream_error" | "revoked";
+
+export interface ModelsCheckApp {
+  app: string;
+  style: "anthropic" | "openai";
+  state: "active" | "revoked";
+  target: "pin" | "pool";
+  list: ModelsList;
+  verdict: ModelsVerdict;
+  missing: string[];
+  extra: string[];
+}
+
+export interface ModelsCheckEntry {
+  id: string;
+  provider: string;
+  kind: "identity" | "pool";
+  name: string;
+  members?: string[];
+  fingerprint?: string;
+  upstream: ModelsList;
+  apps: ModelsCheckApp[];
+  mismatches: number;
+}
+
+export interface ModelsIndexRow {
+  id: string;
+  provider: string;
+  kind: "identity" | "pool";
+  name: string;
+  members?: string[];
+  upstreamOk: boolean;
+  upstreamCount: number;
+  upstreamFailedStage?: ModelsStageId;
+  apps: number;
+  mismatches: number;
+}
+
+/** GET /api/models. `configured` is false when this console has no gateway admin. */
+export interface ModelsIndexResponse {
+  configured: boolean;
+  generatedAt?: string;
+  rows: ModelsIndexRow[];
+}
+
+/** GET /api/models/:id. */
+export interface ModelsDetailResponse {
+  configured: boolean;
+  generatedAt?: string;
+  entry?: ModelsCheckEntry;
+}

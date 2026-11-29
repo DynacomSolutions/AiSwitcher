@@ -165,6 +165,9 @@ src/
     app.ts                 Hono app assembly: every /api route, static serving of
                             apps/web/dist (hand-rolled, cwd-independent), uniform HttpError
                             mapping; createApp(deps) is fully injectable for tests
+    gateway-models.ts      `GET /api/models` and `/api/models/:id`: read-only proxy of the gateway
+                            `GET /models-check` (index counts and one entry; `configured: false`
+                            without a gateway admin)
     serve.ts               Bun.serve wiring + server.json lifecycle (pid/port/token) +
                             findDistDir() discovery of the built WebUI
     guard.ts               request hardening: loopback Host allowlist (DNS-rebinding),
@@ -253,6 +256,10 @@ src/
                              pods, acp.ts, frames.ts extension frames, catalog.ts picker list, token.ts per-chat
                              MCP token), frame types in src/browser/chat-protocol.ts, wiring in src/gateway/serve.ts.
                              Feature guide: docs/agents/browser.md
+                           Model list check: src/gateway/models-check.ts (per identity and pool: the
+                             provider list against the list of each app, with the result of each
+                             stage; reuses models-union.ts and routes.ts), admin route
+                             `GET /models-check`, console page apps/web/src/pages/models.tsx
     version.ts               `ais version` (reads package.json)
     help.ts                   `ais help` / bare `ais` / `--help`/`-h`
     update.ts                 `ais update`: re-downloads whichever of claude/codex/grok/kimi/

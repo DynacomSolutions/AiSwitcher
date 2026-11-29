@@ -1,0 +1,258 @@
+import { describe, expect, test } from "bun:test";
+import { createAdminApp } from "../../src/gateway/admin.ts";
+import type { GatewayDeps } from "../../src/gateway/app.ts";
+import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
+import { createModelsCheckCache, isEntryId, runModelsCheck, type ModelsCheckEntry } from "../../src/gateway/models-check.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import type { GatewayApp, GatewayProvider } from "../../src/gateway/types.ts";
+import { createApp } from "../../src/server/app.ts";
+
+const ADMIN = "admin-SYNTHETIC_FIXTURE";
+const CONSOLE = "console-SYNTHETIC_FIXTURE";
+const NOW = new Date("2026-11-29T08:00:00.000Z");
+
+const app = (name: string, provider: GatewayProvider, target: GatewayApp["target"], over: Partial<GatewayApp> = {}): GatewayApp => ({
+  name,
+  owner: "o",
+  namespace: "ns",
+  provider,
+  style: provider === "claude" ? "anthropic" : "openai",
+  target,
+  state: "active",
+  createdAt: "2026-11-01T00:00:00.000Z",
+  ...over,
+});
+
+const ids = (...names: string[]) => ({ data: names.map((id) => ({ id })) });
+
+interface Fixture {
+  deps: GatewayDeps;
+  calls: Array<{ url: string; login: string; method: string }>;
+  maxInflightPerLogin: number;
+}
+
+/** Synthetic providers: the answer depends on the URL and on whose login asks. Each login token is `tok-<identity>-SYNTHETIC_FIXTURE`. */
+function fixture(): Fixture {
+  const calls: Fixture["calls"] = [];
+  const inflight = new Map<string, number>();
+  const out: Fixture = { calls, maxInflightPerLogin: 0, deps: undefined as unknown as GatewayDeps };
+  const answer = (url: string, who: string): Response => {
+    const anthropicZai = url.startsWith("https://api.z.ai/api/anthropic/");
+    if (who === "alpha") return Response.json(ids("model-a", "model-b"));
+    if (who === "beta") return new Response(JSON.stringify({ error: { type: "api_error", message: "upstream is down" } }), { status: 500 });
+    if (who === "delta") return anthropicZai ? new Response(JSON.stringify({ error: { type: "permission_error", message: "forbidden for this route" } }), { status: 403 }) : Response.json(ids("glm-5.3", "glm-5-turbo"));
+    if (who === "eps") return Response.json(anthropicZai ? ids("glm-5.3", "glm-4.7") : ids("glm-5.3", "glm-5-turbo"));
+    return new Response("{}", { status: 404 });
+  };
+  out.deps = {
+    poolMembers: async (p: GatewayProvider) => (p === "claude" ? ["alpha", "beta"] : []),
+    creds: {
+      get: async (provider: string, identity: string) => {
+        if (identity === "ghost") throw new GatewayCredentialError("login-dead", provider as GatewayProvider, identity);
+        return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` };
+      },
+      refreshAfter401: async () => {
+        throw new Error("not used");
+      },
+    },
+    fetch: (async (url: string, init: RequestInit) => {
+      const login = (new Headers(init.headers).get("authorization") ?? "").replace(/^Bearer tok-/, "").replace("-SYNTHETIC_FIXTURE", "");
+      calls.push({ url, login, method: init.method ?? "GET" });
+      const n = (inflight.get(login) ?? 0) + 1;
+      inflight.set(login, n);
+      out.maxInflightPerLogin = Math.max(out.maxInflightPerLogin, n);
+      await new Promise((r) => setTimeout(r, 5));
+      inflight.set(login, n - 1);
+      return answer(url, login);
+    }) as unknown as typeof fetch,
+    now: () => NOW,
+  } as unknown as GatewayDeps;
+  return out;
+}
+
+const APPS: GatewayApp[] = [
+  app("claude-alpha", "claude", { kind: "pin", identity: "alpha" }),
+  app("claude-beta", "claude", { kind: "pin", identity: "beta" }),
+  app("claude-pool", "claude", { kind: "pool" }),
+  app("zai-delta-openai", "zai", { kind: "pin", identity: "delta" }),
+  app("zai-delta-anthropic", "zai", { kind: "pin", identity: "delta" }, { style: "anthropic" }),
+  app("zai-eps-anthropic", "zai", { kind: "pin", identity: "eps" }, { style: "anthropic" }),
+  app("zai-eps-old", "zai", { kind: "pin", identity: "eps" }, { state: "revoked" }),
+];
+const IDENTITIES = [
+  { provider: "claude" as const, identity: "alpha" },
+  { provider: "claude" as const, identity: "beta" },
+  { provider: "zai" as const, identity: "delta" },
+  { provider: "zai" as const, identity: "eps" },
+];
+
+const entryOf = (entries: ModelsCheckEntry[], id: string): ModelsCheckEntry => entries.find((e) => e.id === id)!;
+
+describe("model list check", () => {
+  test("one identity is OK: provider and app lists match and every stage passed", async () => {
+    const f = fixture();
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
+    const alpha = entryOf(entries, "claude.alpha");
+    expect(alpha.upstream).toMatchObject({ ok: true, models: ["model-a", "model-b"] });
+    expect(alpha.upstream.stages.map((s) => [s.stage, s.ok])).toEqual([["credential", true], ["upstream", true], ["parse", true]]);
+    expect(alpha.apps).toHaveLength(1);
+    expect(alpha.apps[0]).toMatchObject({ app: "claude-alpha", verdict: "match", missing: [], extra: [] });
+    expect(alpha.apps[0]!.list.stages.at(-1)).toMatchObject({ stage: "route", ok: true, status: 200, count: 2 });
+    expect(alpha.mismatches).toBe(0);
+    expect(alpha.fingerprint).toMatch(/^[0-9a-f]{12}$/);
+  });
+
+  test("an upstream error shows the failing stage, its status and class, never an empty list", async () => {
+    const f = fixture();
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
+    const beta = entryOf(entries, "claude.beta");
+    expect(beta.upstream.ok).toBe(false);
+    expect(beta.upstream.models).toEqual([]);
+    expect(beta.upstream.stages.find((s) => !s.ok)).toMatchObject({ stage: "upstream", status: 500, errorClass: "server_error" });
+    expect(beta.upstream.stages.find((s) => !s.ok)!.detail).toContain("upstream is down");
+    expect(beta.apps[0]).toMatchObject({ app: "claude-beta", verdict: "app_error" });
+    expect(beta.apps[0]!.list.stages.at(-1)).toMatchObject({ stage: "route", ok: false, status: 500 });
+    expect(beta.mismatches).toBe(1);
+  });
+
+  test("an app 403 is shown at the route stage while the provider list is fine", async () => {
+    const f = fixture();
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
+    const delta = entryOf(entries, "zai.delta");
+    expect(delta.upstream).toMatchObject({ ok: true, models: ["glm-5.3", "glm-5-turbo"] });
+    const open = delta.apps.find((a) => a.app === "zai-delta-openai")!;
+    const anth = delta.apps.find((a) => a.app === "zai-delta-anthropic")!;
+    expect(open.verdict).toBe("match");
+    expect(anth.verdict).toBe("app_error");
+    expect(anth.list.models).toEqual([]);
+    expect(anth.list.stages.find((s) => !s.ok)).toMatchObject({ status: 403, errorClass: "forbidden" });
+    expect(delta.mismatches).toBe(1);
+  });
+
+  test("a diff lists the models missing from the gateway and the extra ones", async () => {
+    const f = fixture();
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
+    const eps = entryOf(entries, "zai.eps");
+    const a = eps.apps.find((x) => x.app === "zai-eps-anthropic")!;
+    expect(a.verdict).toBe("diff");
+    expect(a.missing).toEqual(["glm-5-turbo"]);
+    expect(a.extra).toEqual(["glm-4.7"]);
+    // A revoked app is listed and is not read or counted.
+    expect(eps.apps.find((x) => x.app === "zai-eps-old")).toMatchObject({ verdict: "revoked", state: "revoked" });
+    expect(eps.mismatches).toBe(1);
+  });
+
+  test("a pool shows the union stage; a failed member does not hide the others", async () => {
+    const f = fixture();
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
+    const pool = entryOf(entries, "pool.claude");
+    expect(pool).toMatchObject({ kind: "pool", name: "pool", members: ["alpha", "beta"] });
+    expect(pool.upstream.models).toEqual(["model-a", "model-b"]);
+    expect(pool.upstream.stages.find((s) => s.stage === "union")).toMatchObject({ ok: true, count: 2 });
+    expect(pool.apps).toHaveLength(1);
+    expect(pool.apps[0]).toMatchObject({ app: "claude-pool", verdict: "match" });
+    expect(pool.apps[0]!.list.stages.find((s) => s.stage === "union")?.detail).toBe("1 of 2 members gave a list");
+  });
+
+  test("a missing login is the credential stage, not an empty list", async () => {
+    const f = fixture();
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: [app("claude-ghost", "claude", { kind: "pin", identity: "ghost" })], identities: [{ provider: "claude", identity: "ghost" }] });
+    const ghost = entryOf(entries, "claude.ghost");
+    expect(ghost.upstream.stages).toEqual([{ stage: "credential", ok: false, detail: "no usable login (login-dead)", errorClass: "credential" }]);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  test("a timeout and a network failure are classed, with no transport text", async () => {
+    const f = fixture();
+    const slow: GatewayDeps = { ...f.deps, fetch: ((_url: string, init: RequestInit) => new Promise((_res, rej) => init.signal?.addEventListener("abort", () => rej(new Error("secret transport text")))) ) as unknown as typeof fetch };
+    const { entries } = await runModelsCheck({ deps: slow, apps: [], identities: [{ provider: "claude", identity: "alpha" }], readTimeoutMs: 20 });
+    expect(entries[0]!.upstream.stages.at(-1)).toMatchObject({ stage: "upstream", ok: false, errorClass: "timeout" });
+    expect(JSON.stringify(entries)).not.toContain("secret transport text");
+  });
+
+  test("it only reads: GET, one call per login and URL, one login at a time, and no secret in the report", async () => {
+    const f = fixture();
+    const report = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
+    expect(f.calls.every((c) => c.method === "GET")).toBe(true);
+    expect(new Set(f.calls.map((c) => `${c.login} ${c.url}`)).size).toBe(f.calls.length);
+    expect(f.maxInflightPerLogin).toBe(1);
+    const text = JSON.stringify(report);
+    expect(text).not.toContain("SYNTHETIC_FIXTURE");
+    expect(text).not.toContain("tok-");
+    expect(text.toLowerCase()).not.toContain("bearer");
+  });
+
+  test("the filter keeps one provider or one entry", async () => {
+    const f = fixture();
+    const zai = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter: { provider: "zai" } });
+    expect(zai.entries.map((e) => e.id)).toEqual(["zai.delta", "zai.eps"]);
+    const one = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter: { id: "pool.claude" } });
+    expect(one.entries.map((e) => e.id)).toEqual(["pool.claude"]);
+  });
+
+  test("entry ids have one shape and the cache runs a key once", async () => {
+    expect(["claude.alpha", "pool.zai", "kimi.a-b"].every(isEntryId)).toBe(true);
+    expect(["alpha", "pool.nope", "claude.", "claude.A", "../x"].some(isEntryId)).toBe(false);
+    let n = 0;
+    let t = 0;
+    const cached = createModelsCheckCache(1000, () => t);
+    const run = async () => (n++, { generatedAt: "x", entries: [] });
+    await Promise.all([cached("k", run), cached("k", run)]);
+    expect(n).toBe(1);
+    t = 2000;
+    await cached("k", run);
+    expect(n).toBe(2);
+  });
+});
+
+describe("admin and console routes", () => {
+  const admin = (withCheck: boolean) => {
+    const f = fixture();
+    const adminApp = createAdminApp({
+      store: new MemoryGatewayStore(),
+      adminToken: ADMIN,
+      now: () => NOW,
+      ...(withCheck ? { modelsCheck: (filter) => runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter }) } : {}),
+    });
+    return adminApp;
+  };
+  const call = (a: ReturnType<typeof admin>, path: string, token: string | null = ADMIN) => a.request(`http://admin.test${path}`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
+
+  test("GET /models-check needs the admin token, validates the query and is 404 when off", async () => {
+    const a = admin(true);
+    expect((await call(a, "/models-check", null)).status).toBe(401);
+    expect((await call(a, "/models-check?provider=nope")).status).toBe(400);
+    expect((await call(a, "/models-check?id=../x")).status).toBe(400);
+    expect((await call(admin(false), "/models-check")).status).toBe(404);
+    const ok = await call(a, "/models-check?id=zai.eps");
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(((await ok.json()) as { entries: Array<{ id: string }> }).entries.map((e) => e.id)).toEqual(["zai.eps"]);
+  });
+
+  test("the console index counts mismatches and the detail returns one entry; no gateway admin means configured false", async () => {
+    const a = admin(true);
+    const consoleApp = createApp({
+      port: 47129, startedAt: Date.now(), token: CONSOLE,
+      gatewayModels: {
+        adminConfig: async () => ({ url: "http://admin.test", token: ADMIN }),
+        fetch: (async (url: string, init: RequestInit) => {
+          const { pathname, search } = new URL(url);
+          return a.request(`http://admin.test${pathname}${search}`, init);
+        }) as typeof fetch,
+      },
+    });
+    const headers = { Host: "localhost", authorization: `Bearer ${CONSOLE}` };
+    const index = (await (await consoleApp.request("/api/models", { headers })).json()) as { configured: boolean; rows: Array<{ id: string; mismatches: number; upstreamOk: boolean; upstreamFailedStage?: string }> };
+    expect(index.configured).toBe(true);
+    expect(index.rows.map((r) => [r.id, r.mismatches])).toEqual([["pool.claude", 0], ["claude.alpha", 0], ["claude.beta", 1], ["zai.delta", 1], ["zai.eps", 1]]);
+    expect(index.rows.find((r) => r.id === "claude.beta")).toMatchObject({ upstreamOk: false, upstreamFailedStage: "upstream" });
+    const detail = (await (await consoleApp.request("/api/models/zai.eps", { headers })).json()) as { entry: ModelsCheckEntry };
+    expect(detail.entry.apps.map((x) => x.verdict)).toEqual(["diff", "revoked"]);
+    expect((await consoleApp.request("/api/models/bad id", { headers })).status).toBe(400);
+    expect((await consoleApp.request("/api/models/zai.nobody", { headers })).status).toBe(404);
+    expect((await consoleApp.request("/api/models", { headers: { Host: "localhost" } })).status).toBe(401);
+    const none = createApp({ port: 47129, startedAt: Date.now(), token: CONSOLE, gatewayModels: { adminConfig: async () => undefined } });
+    expect(await (await none.request("/api/models", { headers })).json()).toEqual({ configured: false, rows: [] });
+  });
+});

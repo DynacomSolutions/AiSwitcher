@@ -654,6 +654,10 @@ Free text goes through `redactText`. `grant_id` is a credit or grant ID only.
 `account` is set only where the credential is in hand (the pool route). It is `null` on the other paths. `pool` is set for automatic and pool-route rows.
 `GET /reset-log` on the gateway admin API reads the log (same admin token as the other routes). The console serves it as `GET /api/logs/resets`. See `docs/API.md`.
 
+### Model list check (`src/gateway/models-check.ts`)
+
+`GET /models-check` on the admin API (admin token only; query `provider`, `id`) compares, for every managed identity and the pool of each provider that has a pool app, the provider's own model list with the list that each app serves. It reuses `routeFor`, `poolModels` and `mergeModelLists`, so it is the code path of `GET /<app>/models`, not a copy. It reads model list endpoints only, with a shared per-run fetch: one read per (URL, login), a global limit of 6, one at a time per login, an 8 s timeout, and a 30 s cache with single flight. A revoked app is listed and not read. The answer holds stage results, status codes, error classes and a 12 character login fingerprint, no token. The console serves it as `GET /api/models`. See `docs/API.md`.
+
 ### Codex reset outcomes that need reconciliation
 
 Before a pool or automatic reset POST, the gateway commits an account guard in PostgreSQL under the shared redemption lock.
