@@ -31,6 +31,36 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
  */
 
 const READ_TIMEOUT_MS = 10_000;
+/** The most bytes of a refusal body that are read: the rest is cancelled, never buffered. */
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+/** The first `cap` bytes of a body as text, read in chunks. The stream is cancelled at the cap. A broken read gives what was read so far. */
+async function readCappedText(res: Response, cap: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < cap) {
+      const r = await reader.read();
+      if (r.done) break;
+      const take = r.value.subarray(0, cap - size);
+      chunks.push(take);
+      size += take.length;
+    }
+  } catch {
+    // keep what was read
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.length;
+  }
+  return new TextDecoder().decode(bytes);
+}
 
 interface Reading {
   windows: NonNullable<PoolUsage["windows"]>;
@@ -99,8 +129,8 @@ async function postJson(cred: ProviderCredential, method: string, body: string, 
     });
     if (!res.ok) {
       // Google's refusal names its status and reason; the body is read (capped) only for those and a cleaned message, never copied whole.
-      const text = await res.text().then((t) => t.slice(0, 64 * 1024), () => "");
-      const detail = text ? googleErrorDetail(text) : undefined;
+      const text = await readCappedText(res, MAX_ERROR_BODY_BYTES);
+      const detail = text ? googleErrorDetail(text, cred.projectId) : undefined;
       return { ok: false, error: describeRefusal(method, res.status, detail), http: res.status, ...(detail ? { detail } : {}) };
     }
     return { ok: true, json: await res.json() };
@@ -173,10 +203,21 @@ export function withGeminiUsage(
 ): FetchUsage {
   // The shape of an unreadable summary and the refusal of the summary call are logged once for each distinct line and each usage fetcher
   // (one for each gateway instance, not once per process): the poll repeats them every few minutes.
-  const logged = new Set<string>();
-  const logOnce = (line: string): void => {
-    if (logged.has(line) || logged.size >= 64) return;
-    logged.add(line);
+  const logged = new Map<string, Set<string>>();
+  let capLogged = false;
+  const total = (): number => [...logged.values()].reduce((n, set) => n + set.size, 0);
+  const logOnce = (identity: string) => (line: string): void => {
+    const lines = logged.get(identity) ?? new Set<string>();
+    if (lines.has(line)) return;
+    if (total() >= 64) {
+      if (!capLogged) {
+        capLogged = true;
+        log(JSON.stringify({ event: "gemini-quota-log-cap-reached", cap: 64 }));
+      }
+      return;
+    }
+    lines.add(line);
+    logged.set(identity, lines);
     log(line);
   };
   return async (provider, identity, opts) => {
@@ -189,7 +230,9 @@ export function withGeminiUsage(
       const code = (err as { code?: unknown } | null)?.code;
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
-    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce, identity);
+    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce(identity), identity);
+    // A good read ends the trouble of this login: if it breaks again, the line is logged again.
+    if (usage.status !== "unavailable" && !usage.note?.startsWith("Google quota summary not read")) logged.delete(identity);
     const extra = creditExtraUsage(state.creditsOf(identity), geminiCreditTypes().length > 0, state.replica);
     return extra && usage.status !== "unavailable" ? { ...usage, extraUsage: extra } : usage;
   };

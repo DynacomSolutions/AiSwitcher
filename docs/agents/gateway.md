@@ -481,13 +481,6 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
   never an estimate (`model-pricing.ts` has no Gemini entry on purpose: the Ultra plan is flat and Google publishes no per-token
   price for this route, so a token cost would be invented).
   - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host with the member's own login. The
-    The quota calls (`retrieveUserQuotaSummary`, `fetchAvailableModels`) send exactly the headers of the open-source clients (cortexkit
-    `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token, `Content-Type: application/json`,
-    `Accept-Encoding: gzip`, no `Accept`. The default `User-Agent` names a real CLI build (`1.5.8`, `cl=1020628950`), not the old stand-in
-    `1.0.0 cl=0`. A refused call (HTTP error) puts Google's `error.status`, the first `ErrorInfo.reason` and the first 200 characters of
-    `error.message` (tokens, addresses and long ids removed) in the note, `Google quota summary not read (HTTP 403 PERMISSION_DENIED:
-    <reason> (<message>)); showing per-model quota only`, and in one log line `gemini-quota-summary-refused` for each identity and gateway
-    instance. A missing scope (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` and `gemini-argon-wtu-weekly` become windows with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
     The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
@@ -506,6 +499,18 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
     `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
     The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).
+  - *Call headers and refusals.* The quota calls (`retrieveUserQuotaSummary`, `fetchAvailableModels`) send exactly the headers of the
+    open-source clients (cortexkit `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token,
+    `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. The default `User-Agent` names a real CLI build (`1.5.8`,
+    `cl=1020628950`), not the old stand-in `1.0.0 cl=0`. A refused call (HTTP error) puts Google's `error.status`, the first
+    `ErrorInfo.reason` and the first 200 characters of `error.message` in the note, `Google quota summary not read (HTTP 403
+    PERMISSION_DENIED: <reason> (<message>)); showing per-model quota only`, and in one log line `gemini-quota-summary-refused` for each
+    identity and gateway instance. The body is read in chunks up to 64 KiB, then the stream is cancelled. `cleanGoogleMessage` removes
+    tokens (`ya29.` tokens with dots too), addresses, the login's own `projectId` (every place, as `<project>`), `projects/<x>`,
+    `project=<x>`, the id after the word `project`, runs of 32 or more id characters, and runs of 6 or more digits (project numbers).
+    A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts after
+    a good read, and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
+    (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` (gemini-5h, gemini-weekly), `Third-party`
     (3p-*, Claude and GPT-OSS) and `Argon`. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason.

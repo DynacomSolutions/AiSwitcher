@@ -353,14 +353,25 @@ export interface GoogleErrorDetail {
   message?: string;
 }
 
-/** A message with every token-shaped or address-shaped part removed, on one line, at most 200 characters. */
-export function cleanGoogleMessage(text: string): string {
-  return text
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+/**
+ * A message with every token-shaped, address-shaped or project-shaped part removed, on one line, at most 200 characters. A Cloud Code
+ * project id has 6 to 30 characters and a project number has 12 digits, so a length rule alone is not enough: the login's own
+ * `projectId` is replaced wherever it appears, and so are the usual project forms (`projects/<x>`, `project=<x>`, the word after
+ * `project `) and every run of 6 or more digits.
+ */
+export function cleanGoogleMessage(text: string, projectId?: string): string {
+  let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ");
+  const own = projectId?.trim();
+  if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
+  return out
     .replace(/\b(?:Bearer|Basic)\s+[\w.~+/=-]+/gi, "<token>")
-    .replace(/\bya29\.[\w-]+/g, "<token>")
+    .replace(/\bya29\.[\w.-]+/g, "<token>")
     .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "<email>")
+    .replace(/\bprojects\/[\w.-]+/gi, "projects/<project>")
+    .replace(/\bproject=[^\s&"',;)]+/gi, "project=<project>")
+    .replace(/\bproject((?:\s+|\s*[:#'"`]\s*)['"`]?)(?=[\w-]*[\d-])[\w-]{3,}/gi, "project$1<project>")
     .replace(/[A-Za-z0-9_-]{32,}/g, "<id>")
+    .replace(/\d{6,}/g, "<number>")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 200);
@@ -369,8 +380,9 @@ export function cleanGoogleMessage(text: string): string {
 /**
  * The `error.status`, the first `ErrorInfo.reason` and the first 200 characters of `error.message` of a Google error body. Returns
  * undefined when the body is not a Google error with at least one of the three. Status and reason must be plain upper-case words.
+ * `projectId` (the login's own) is removed from the message.
  */
-export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
+export function googleErrorDetail(text: string, projectId?: string): GoogleErrorDetail | undefined {
   try {
     const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
     const err = isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
@@ -379,7 +391,7 @@ export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
     const status = word(err.status);
     const info = (Array.isArray(err.details) ? err.details : []).find((d): d is Json => isObj(d) && typeof d.reason === "string" && word(d.reason) !== undefined);
     const reason = info ? word(info.reason) : undefined;
-    const message = typeof err.message === "string" ? cleanGoogleMessage(err.message) : "";
+    const message = typeof err.message === "string" ? cleanGoogleMessage(err.message, projectId) : "";
     if (!status && !reason && !message) return undefined;
     return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}) };
   } catch {
