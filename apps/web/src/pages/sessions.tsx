@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { IdentityChip, ToolBadge } from "@/components/badges";
+import { GatewaySessionsCard } from "@/components/gateway-sessions-card";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { SessionChat, type ChatTarget } from "@/components/session-chat";
 import { RelativeTime } from "@/components/updated-ago";
@@ -382,7 +383,7 @@ export function SessionsPage() {
     <div className="space-y-5">
       <PageHeader
         title="Sessions"
-        description="Session trees: what spawned which agent, per tool and identity. Click a session to read its chat."
+        description="Agent sessions of every node from the gateway, then session trees of the transcripts on this node. Click a session to read its chat."
         updatedAt={treeQuery.dataUpdatedAt}
       />
 
@@ -445,6 +446,15 @@ export function SessionsPage() {
           </span>
         ) : null}
       </div>
+
+      <GatewaySessionsCard
+        provider={tool}
+        identity={identity}
+        days={days}
+        activeOnly={!showAll}
+      />
+
+      <h2 className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>
 
       {treeQuery.isLoading && !treeQuery.data ? (
         <div className="space-y-4">

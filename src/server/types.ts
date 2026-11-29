@@ -94,6 +94,54 @@ export interface ProcessesDto {
   scannedAt: string;
 }
 
+/** The running agents of one app and provider, from the gateway session ledger. */
+export interface GatewayAgentGroupDto {
+  app: string;
+  provider: string;
+  sessions: number;
+  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. */
+  identities: Array<{ identity: string; sessions: number }>;
+  /** The newest request of any session of this group, ISO 8601 UTC. */
+  lastSeen: string;
+}
+
+/** One running agent session. */
+export interface GatewayAgentSessionDto {
+  sessionId: string;
+  app: string;
+  provider: string;
+  identity: string;
+  startedAt: string;
+  lastRequestAt: string;
+  requests: number;
+}
+
+/**
+ * The count of running agents (see `server/gateway-agents.ts` for the rule). `total` is null exactly when `error` is set:
+ * a gateway that cannot be read gives an error, never 0.
+ */
+export interface GatewayAgentsDto {
+  source: "gateway-sessions";
+  /** The rule as text, for display: "gateway sessions active in the last 10 min". */
+  rule: string;
+  windowMinutes: number;
+  total: number | null;
+  groups: GatewayAgentGroupDto[];
+  /** Every running agent session, newest request first. The same sessions as the groups. */
+  sessions: GatewayAgentSessionDto[];
+  /** True when the admin cut its session list: `total` is still complete, `groups` cover the newest sessions only. */
+  truncated: boolean;
+  error: string | null;
+  asOf: string;
+}
+
+/** The `/api/processes` answer: the console pod's own agent processes (never counted) plus the gateway count. */
+export interface AgentsResponseDto {
+  processes: AgentInfoDto[];
+  scannedAt: string;
+  gateway: GatewayAgentsDto;
+}
+
 export interface IdentityDto {
   name: string;
   label: string;
@@ -370,4 +418,40 @@ export class HttpError extends Error {
   ) {
     super(message);
   }
+}
+
+/** One agent session of the gateway session ledger: active or finished, from any node. */
+export interface GatewaySessionRowDto {
+  /** The id the agent tool sends to the gateway. For Claude Code it is the transcript file name. */
+  sessionId: string;
+  app: string;
+  provider: string;
+  /** The account that served the latest request. */
+  identity: string;
+  /** Every account that served the session, newest first, with its requests. */
+  identities: Array<{ identity: string; requests: number; firstSeen: string; lastSeen: string }>;
+  client: string | null;
+  startedAt: string;
+  lastRequestAt: string;
+  /** Served requests (all accounts). */
+  requests: number;
+  failedRequests: number;
+  /** True when the newest request is inside the agent window (`AGENT_ACTIVE_RULE`). */
+  active: boolean;
+  /** Fixed in this release: the transcript is on the node of the agent pod and is not served yet. `node` is null when the ledger names none. */
+  transcript: { status: "not-served"; node: string | null; note: string };
+}
+
+/** The answer of `GET /api/sessions/gateway`. `error` is set exactly when the ledger cannot be read; `sessions` is then empty and `total` null. */
+export interface GatewaySessionsDto {
+  sessions: GatewaySessionRowDto[];
+  /** Sessions in the window after the filters (all of them, also those cut from the list). Null on error. */
+  total: number | null;
+  /** Sessions among them that are active now. Null on error. */
+  activeCount: number | null;
+  truncated: boolean;
+  days: number;
+  rule: string;
+  error: string | null;
+  asOf: string;
 }

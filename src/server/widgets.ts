@@ -1,6 +1,8 @@
 import { isIP } from "node:net";
 import { usageProviderLabel } from "../cli/usage/providers.ts";
 import { PollCache } from "./expensive.ts";
+import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
+import type { GatewayAgentGroupDto, GatewayAgentsDto } from "./types.ts";
 
 /** Widget panels: small, read-only summaries of console data for dashboards
  * (the Headlamp widget panel API). Each panel maps the output of an existing
@@ -8,7 +10,7 @@ import { PollCache } from "./expensive.ts";
  * outside `WidgetService`. */
 
 // The types below copy the widget panel contract. Do not add fields, except the optional agent fields on `Row`
-// (`tool`, `pool`, `identity`, `identitySource`, `sessionId`, `activeIdentity`, `identities`) and the optional `meta.resetsAt` on `Row`.
+// (`tool`, `pool`, `identity`, `identitySource`, `sessionId`, `activeIdentity`, `identities`, `app`, `provider`, `sessions`) and the optional `meta.resetsAt` on `Row`.
 // The dashboard needs `meta.resetsAt` (ISO 8601 UTC) to draw a reset countdown on each limit bar. A reader that does not know a field ignores it.
 
 export type PanelStatus = "ok" | "warn" | "crit" | "unknown";
@@ -35,6 +37,10 @@ export interface Row {
   sessionId?: string | null;
   activeIdentity?: string | null;
   identities?: AgentIdentityLike[];
+  /** Agent rows only: the gateway app and provider of the group and its running sessions. */
+  app?: string;
+  provider?: string;
+  sessions?: number;
   /** Limit rows only: when the window resets, as an ISO 8601 UTC string. Absent when the source gives no reset. */
   meta?: { resetsAt?: string };
 }
@@ -104,8 +110,8 @@ export interface WidgetSources {
   limitsDegraded?(): boolean;
   /** The `/api/auth` payload (`{ entries }`). */
   auth(): Promise<{ entries: AuthEntryLike[] }>;
-  /** The `/api/processes` payload. */
-  processes(): Promise<{ processes: ProcessLike[] }>;
+  /** The running agents from the gateway session ledger (`/api/processes` `gateway`). The one source of the count. */
+  gatewayAgents(): Promise<GatewayAgentsDto>;
   /** The `/api/gateway/usage` payload for a window of days. */
   gatewayUsage(days: number): Promise<GatewayUsageLike>;
   /** Claude swap pools with live usage, or undefined when no pool exists. */
@@ -353,49 +359,59 @@ function accountsText(list: AgentIdentityLike[]): string {
   return list.map((i) => `${i.identity} ${i.turns} ${i.turns === 1 ? "turn" : "turns"}`).join(", ");
 }
 
+/** "alice 3, bob 2": the accounts that serve the sessions of one group now, most sessions first. */
+function groupIdentitiesText(g: GatewayAgentGroupDto): string {
+  return g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ");
+}
+
+/**
+ * Running agents, counted from the gateway session ledger (`server/gateway-agents.ts`), the same number `/api/processes`
+ * gives. A gateway that cannot be read gives an error row, never 0. No process of the console pod is ever counted or shown.
+ */
 async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody> {
-  const { processes } = await sources.processes();
-  const byTool = new Map<string, number>();
-  for (const p of processes) byTool.set(p.tool ?? "other", (byTool.get(p.tool ?? "other") ?? 0) + 1);
-  const ranked = [...byTool.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  const stats = ranked.map(([tool, n]) => stat(tool, n));
-  // Only the tool, pool, login and age leave this panel: no cwd, no command line, no pid.
-  // `identity` of a ProcessLike from the agent scan is the real login now; an older source sends the marker there.
-  const rows: Row[] = processes.map((p) => {
-    const pool = p.pool ?? null;
-    const identity = p.identity;
+  const gateway = await sources
+    .gatewayAgents()
+    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, groups: [], sessions: [], truncated: false, error: "gateway sessions unreadable", asOf: now.toISOString() }));
+  if (gateway.total === null) {
     return {
-      label: p.tool ?? "agent",
-      detail: identity === null ? "unknown identity" : pool ? `${pool} / ${identity}` : identity,
-      value: ageText(p.startedAt, now),
-      status: "ok" as const,
-      tool: p.tool ?? "agent",
-      pool,
-      identity,
-      identitySource: p.identitySource ?? (identity === null ? "unresolved" : "session-marker"),
-      sessionId: p.sessionId ?? null,
-      activeIdentity: p.activeIdentity ?? null,
-      identities: p.identities ?? [],
+      status: "crit",
+      summary: `Agent count unavailable: ${gateway.error ?? "gateway sessions unreadable"}`,
+      stats: [],
+      rows: [{ label: "Gateway sessions", detail: gateway.error ?? "unreadable", value: "error", status: "crit" }],
     };
-  });
+  }
+  const byProvider = new Map<string, number>();
+  for (const g of gateway.groups) byProvider.set(g.provider || "other", (byProvider.get(g.provider || "other") ?? 0) + g.sessions);
+  const stats = [...byProvider.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([provider, n]) => stat(provider, n));
+  const rows: Row[] = gateway.groups.map((g) => ({
+    label: `${g.app || "(no app)"} / ${g.provider || "unknown"}`,
+    detail: groupIdentitiesText(g),
+    value: String(g.sessions),
+    status: "ok" as const,
+    app: g.app,
+    provider: g.provider,
+    sessions: g.sessions,
+  }));
+  const noun = gateway.total === 1 ? "1 agent running" : `${gateway.total} agents running`;
   return {
     status: "ok",
-    summary: processes.length === 0 ? "No agents running" : `${processes.length} agents running`,
-    stats: stats.length > 0 ? stats : [stat("Running", 0)],
+    summary: `${gateway.total === 0 ? "No agents running" : noun} (${gateway.rule})`,
+    stats: stats.length > 0 ? stats : [stat("Running", gateway.total)],
     rows,
-    // One table row per agent, so a reader that parses `tables` (the Headlamp dashboard) gets pool, login and tool as columns.
-    tables: [{
-      title: "Agents",
-      columns: [
-        { key: "pool", label: "Pool", align: "left" },
-        { key: "identity", label: "Identity", align: "left" },
-        { key: "tool", label: "Tool", align: "left" },
-        { key: "identitySource", label: "Source", align: "left" },
-        { key: "accounts", label: "Accounts", align: "left" },
-        { key: "age", label: "Age", align: "right" },
-      ],
-      rows: rows.map((r) => ({ pool: r.pool ?? "", identity: r.identity ?? "", tool: r.tool ?? r.label, identitySource: r.identitySource ?? "", accounts: accountsText(r.identities ?? []), age: r.value })),
-    }],
+    // One table row per app, provider and account, so a reader that parses `tables` (the Headlamp dashboard) gets them as columns.
+    tables: [
+      {
+        title: "Agents",
+        columns: [
+          { key: "app", label: "App", align: "left" },
+          { key: "provider", label: "Provider", align: "left" },
+          { key: "identity", label: "Identity", align: "left" },
+          { key: "sessions", label: "Sessions", align: "right" },
+          { key: "lastSeen", label: "Last request", align: "right" },
+        ],
+        rows: gateway.groups.flatMap((g) => g.identities.map((i) => ({ app: g.app, provider: g.provider, identity: i.identity, sessions: i.sessions, lastSeen: ageText(g.lastSeen, now) }))),
+      },
+    ],
   };
 }
 

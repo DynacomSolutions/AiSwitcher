@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { SIDECAR_ARG } from "../../src/shared/session-sidecar.ts";
 import { createAgentScanner, gatewayAppOfUrl, LEDGER_WINDOW_MS, type AttributionDeps } from "../../src/server/agent-identity.ts";
-import { isSessionSidecar, SIDECAR_ARGV1 } from "../../src/server/processes.ts";
+import { isAisServerProcess, isSessionSidecar, SIDECAR_ARGV1 } from "../../src/server/processes.ts";
 import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
 import type { ProcessInfoDto } from "../../src/server/types.ts";
 import type { IdentitiesFile } from "../../src/identities/types.ts";
@@ -275,5 +275,17 @@ describe("helpers", () => {
     expect(isSessionSidecar("/bin/claude\0-p\0hello")).toBe(false);
     expect(isSessionSidecar("/bin/claude")).toBe(false);
     expect(SIDECAR_ARGV1).toBe(SIDECAR_ARG);
+  });
+
+  test("the gateway and the console server are told from an agent by their command line", () => {
+    expect(isAisServerProcess("/usr/local/bin/ais\0gateway\0serve")).toBe(true);
+    expect(isAisServerProcess("/usr/local/bin/ais\0gateway\0local\0--port=1")).toBe(true);
+    expect(isAisServerProcess("/usr/local/bin/ais\0web\0--serve-internal")).toBe(true);
+    expect(isAisServerProcess("/usr/local/bin/bun\0/src/ais.ts\0web\0start")).toBe(true);
+    expect(isAisServerProcess("/usr/local/bin/ais\0gateway\0app\0list")).toBe(false);
+    expect(isAisServerProcess("/usr/local/bin/ais\0sessions")).toBe(false);
+    // An agent that has "web" or "gateway" in its arguments is still an agent.
+    expect(isAisServerProcess("/bin/claude\0web")).toBe(false);
+    expect(isAisServerProcess("/bin/codex\0gateway\0serve")).toBe(false);
   });
 });

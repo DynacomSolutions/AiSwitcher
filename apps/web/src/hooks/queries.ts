@@ -250,6 +250,22 @@ export function useSessionTreeQuery(tool: string, identity: string, days: number
   });
 }
 
+/** Agent sessions of every node from the gateway ledger (active and finished). The server reads the ledger at most every 10 seconds for each day range. */
+export function useGatewaySessionsQuery(provider: string, identity: string, days: number, active: boolean) {
+  return useQuery({
+    queryKey: ["gateway-sessions", provider, identity, days, active] as const,
+    queryFn: () =>
+      api.getGatewaySessions(
+        provider.length > 0 ? provider : undefined,
+        identity.length > 0 ? identity : undefined,
+        days,
+        active,
+      ),
+    refetchInterval: POLL.tree,
+    placeholderData: keepPreviousData,
+  });
+}
+
 /** One session's chat. Polls every 3s ONLY while the session is in progress
  * (the server caches 4s, so appended lines appear within one interval);
  * finished sessions stop polling entirely. */
