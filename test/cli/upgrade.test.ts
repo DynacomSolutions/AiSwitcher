@@ -794,6 +794,29 @@ describe("planUpgrades", () => {
   });
 });
 
+describe("gemini upgrade presence", () => {
+  const gemini = (present: boolean) => ({ ...oneSpec("gemini"), presence: async () => present });
+
+  test("no gemini T3 instance: gemini is neither planned nor reported as a missing shim", async () => {
+    const { planned, missingShims } = await planUpgrades([gemini(false), oneSpec("claude")], async (toolName) => toolName === "claude");
+    expect(missingShims).toEqual([]);
+    expect(planned.map((task) => task.spec.cfg.toolName)).toEqual(["claude"]);
+  });
+
+  test("a gemini T3 instance plans gemini with no shim", async () => {
+    const { planned, missingShims } = await planUpgrades([gemini(true)], async () => false);
+    expect(missingShims).toEqual([]);
+    expect(planned.map((task) => task.spec.cfg.toolName)).toEqual(["gemini"]);
+  });
+
+  test("the run prints nothing about gemini when no gemini T3 instance exists", async () => {
+    const { deps, logs } = fakeDeps({ shimExists: async () => false });
+    const summary = await runUpgradeWithDeps(deps, [gemini(false)]);
+    expect(summary.skipped).toBe(0);
+    expect(logs.join("\n")).not.toMatch(/gemini|shim is not installed/);
+  });
+});
+
 describe("parallel upgrade behaviour", () => {
   test("one failure does not abort the other parallel upgrades", async () => {
     const { deps, hooks } = fakeDeps({

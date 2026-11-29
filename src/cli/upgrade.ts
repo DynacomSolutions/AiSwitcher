@@ -373,7 +373,12 @@ export async function planUpgrades(
   const installed = await Promise.all(specs.map(async (spec) => (await shimExists(spec.cfg.toolName)) || (spec.presence ? await spec.presence() : false)));
   const missingShims: UpgradeSpec[] = [];
   const present: UpgradeSpec[] = [];
-  specs.forEach((spec, i) => (installed[i] ? present : missingShims).push(spec));
+  // A spec with a presence check has no shim by design (the Gemini CLI): when it is not meant to be installed here it is not
+  // "missing a shim", so it is neither planned nor reported.
+  specs.forEach((spec, i) => {
+    if (installed[i]) present.push(spec);
+    else if (!spec.presence) missingShims.push(spec);
+  });
 
   const leaderFor = new Map<string, string>();
   const planned: PlannedUpgrade[] = present.map((spec) => {
