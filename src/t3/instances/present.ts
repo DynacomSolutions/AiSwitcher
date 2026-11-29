@@ -1,0 +1,20 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
+import { parseInstanceId } from "./plan.ts";
+
+/**
+ * True when T3 Code's settings.json holds a Gemini provider instance (`t3-gemini-<pool|identity>-acp`). `ais upgrade` installs
+ * the Gemini CLI only then (or when a `gemini` shim exists): the CLI has no wrapper of its own. A missing or unreadable file means no.
+ */
+export async function hasGeminiT3Instance(opts: { home?: string; env?: Record<string, string | undefined> } = {}): Promise<boolean> {
+  try {
+    const home = opts.home ?? homedir();
+    const t3Home = t3Paths({ home, ...(opts.env ? { env: opts.env } : {}) }).t3Home;
+    const settings = JSON.parse(await readFile(join(t3Home, "userdata", "settings.json"), "utf8")) as { providerInstances?: Record<string, unknown> };
+    return Object.keys(settings.providerInstances ?? {}).some((id) => parseInstanceId(id)?.provider === "gemini");
+  } catch {
+    return false;
+  }
+}

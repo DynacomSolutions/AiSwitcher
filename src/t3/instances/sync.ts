@@ -8,6 +8,7 @@ import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeA
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
+import { chooseGeminiDefault, fetchGeminiModelIds, geminiEnvPath, geminiEnvText, geminiSettingsPath, geminiSettingsText } from "../../identities/t3-gateway-models.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
@@ -41,6 +42,8 @@ export interface SyncT3InstancesOptions {
   tokenFor?: (app: string) => Promise<string | undefined>;
   /** Leave an instance that already exists exactly as it is (a pod: the chart seeds its own entries). Only missing ones are made. */
   onlyMissing?: boolean;
+  /** Gives the model ids the gateway serves for a Gemini app (`GET <app>/v1beta/models`). Undefined or a throw: no default model is set now (the model sync sets it later). Default: asks the gateway. */
+  geminiModels?: (appUrl: string, token: string) => Promise<string[] | undefined>;
   check?: boolean;
   now?: () => number;
 }
@@ -55,10 +58,12 @@ const ACP_AGENT: Record<string, { agentId: string; label: string; binary: string
   "acp-kimi": { agentId: "kimi-code", label: "Kimi", binary: "kimi" },
   "acp-grok": { agentId: "grok-build", label: "Grok", binary: "grok" },
   "acp-zai": { agentId: "glm-acp-agent", label: "Z.AI", binary: "zai" },
+  // The registry entry starts `gemini --acp`; T3 adds the arguments, so the command path is the executable only.
+  "acp-gemini": { agentId: "gemini", label: "Gemini", binary: "gemini" },
 };
 
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
-const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go" };
+const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go", gemini: "Gemini" };
 const displayName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${PROVIDER_LABEL[p.provider] ?? p.provider})`;
 
 async function fileText(path: string): Promise<string | undefined> {
@@ -241,7 +246,11 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
   const env = (name: string, value: string, sensitive = false) => ({ name, value, sensitive });
   const environment: Json[] = [];
   if (p.kind === "acp-kimi") environment.push(env("KIMI_CODE_HOME", folder));
-  else if (p.kind === "acp-grok") {
+  else if (p.kind === "acp-gemini") {
+    // GEMINI_CLI_HOME is the home of the CLI: it reads `<folder>/.gemini/settings.json` and `.env`, never `~/.gemini` (so never the Google login).
+    environment.push(env("GEMINI_CLI_HOME", folder), env("GOOGLE_GEMINI_BASE_URL", url), env("GOOGLE_GENAI_USE_VERTEXAI", "false"));
+    if (host) environment.push(env("GEMINI_API_KEY", token, true));
+  } else if (p.kind === "acp-grok") {
     environment.push(env("GROK_HOME", folder), env("GROK_CLI_CHAT_PROXY_BASE_URL", url), env("GROK_XAI_API_BASE_URL", url));
     if (host) environment.push(env("XAI_API_KEY", token, true));
   } else {
@@ -274,7 +283,35 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     const have = await fileText(cfgPath);
     changed = (await putFile(cfgPath, have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token), 0o600, c.check)) || changed;
   }
+  if (p.kind === "acp-gemini") changed = (await applyGeminiFolder(c, folder, url, token)) || changed;
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
+}
+
+/**
+ * The folder of a Gemini instance (GEMINI_CLI_HOME). `.gemini/.env` holds the gateway base (no `/v1beta`) and the app token, so a
+ * pod, which gets no token in the instance environment, still has it. `.gemini/settings.json` selects API-key auth and sets the default
+ * model from the gateway list; the CLI has no model list setting. No OAuth file is ever written, and `oauth_creds.json` is never read from this home.
+ */
+async function applyGeminiFolder(c: Ctx, folder: string, url: string, token: string): Promise<boolean> {
+  let changed = await putFile(geminiEnvPath(folder), geminiEnvText(url, token), 0o600, c.check);
+  const path = geminiSettingsPath(folder);
+  const have = await fileText(path);
+  let current: string | undefined;
+  try {
+    const parsed = have === undefined ? undefined : (JSON.parse(have) as Json);
+    current = typeof obj(parsed?.model)?.name === "string" ? (obj(parsed?.model)!.name as string) : undefined;
+  } catch {}
+  let model = current;
+  if (current === undefined) {
+    try {
+      const ids = await (c.o.geminiModels ?? ((u, t) => fetchGeminiModelIds(u, t, { timeoutMs: 8000 })))(url, token);
+      model = ids ? chooseGeminiDefault(ids, undefined) : undefined;
+    } catch {
+      // The model sync (`ais gateway t3-models`) sets the default later.
+    }
+  }
+  changed = (await putFile(path, geminiSettingsText(have, model), 0o600, c.check)) || changed;
+  return changed;
 }
 
 /** Pod: OpenCode chat runs as the ACP agent `opencode`, usage as the built-in driver (two instances, one app). */

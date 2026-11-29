@@ -35,7 +35,7 @@ import { t3Paths } from "./t3-anthropic-proxy.ts";
 import { zcodeConfigPathFromLauncher, zcodeLauncherOriginal } from "./t3-gateway-models.ts";
 
 /** Registry agents the relay was measured with (docs/agents/gateway.md, "T3 Code ACP agents"). */
-export const RELAY_AGENTS = ["kimi-code", "grok-build", "glm-acp-agent"] as const;
+export const RELAY_AGENTS = ["kimi-code", "grok-build", "glm-acp-agent", "gemini"] as const;
 export type RelayAgentId = (typeof RELAY_AGENTS)[number];
 export const isRelayAgent = (id: string): id is RelayAgentId => (RELAY_AGENTS as readonly string[]).includes(id);
 
