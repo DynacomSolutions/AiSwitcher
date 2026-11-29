@@ -96,12 +96,14 @@ describe("a later session of the same chat regains its earlier group", () => {
     expect(await t.call("adopt_tab", { tabId: a1 }, S2)).toMatchObject({ ok: false, error: "forbidden_tab" });
   });
 
-  test("another chat never takes the tabs, even when the holder is dead", async () => {
+  test("another chat never closes the tabs of a dead holder, but may adopt one tab on purpose", async () => {
     const { t, a1, gidA } = await compacted();
     expect(await t.call("close_tab", { tabId: a1 }, OTHER_CHAT)).toMatchObject({ ok: false, error: "forbidden_tab" });
-    expect(await t.call("adopt_tab", { tabId: a1 }, OTHER_CHAT)).toMatchObject({ ok: false, error: "forbidden_tab" });
     expect(await t.call("close_group", { groupId: gidA }, OTHER_CHAT)).toMatchObject({ ok: false, error: "forbidden_tab" });
     expect(t.api.tabList.has(a1)).toBe(true);
+    // adopt_tab is an explicit call on one tab id (see dead-holder.test.ts): the tab then belongs to the caller, not to the dead chat.
+    expect((await t.call("adopt_tab", { tabId: a1 }, OTHER_CHAT)).ok).toBe(true);
+    expect(t.tabs.owns("sess-x", a1, "alice")).toBe(true);
   });
 
   test("another live chat keeps its tabs against adopt_tab", async () => {
@@ -113,12 +115,14 @@ describe("a later session of the same chat regains its earlier group", () => {
 });
 
 describe("the stable chat id decides who takes tabs from a dead session", () => {
-  test("the same label with a different chat id never takes the tabs (no own group)", async () => {
+  test("the same label with a different chat id never takes the tabs by reclaim (no own group), only by an explicit adopt_tab", async () => {
     const { t, a1, gidA } = await compacted();
     expect(await t.call("close_tab", { tabId: a1 }, SAME_LABEL)).toMatchObject({ ok: false, error: "forbidden_tab" });
-    expect(await t.call("adopt_tab", { tabId: a1 }, SAME_LABEL)).toMatchObject({ ok: false, error: "forbidden_tab" });
     expect(await t.call("close_group", { groupId: gidA }, SAME_LABEL)).toMatchObject({ ok: false, error: "forbidden_tab" });
     expect(t.api.tabList.has(a1)).toBe(true);
+    expect(t.tabs.owns("sess-y", a1, "alice")).toBe(false);
+    expect((await t.call("adopt_tab", { tabId: a1 }, SAME_LABEL)).ok).toBe(true);
+    expect(t.tabs.owns("sess-y", a1, "alice")).toBe(true);
   });
 
   test("the same label with a different chat id never takes the tabs (own group)", async () => {
