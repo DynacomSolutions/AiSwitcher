@@ -2467,7 +2467,6 @@ describe("automatic Codex pool reset proxy", () => {
       deps.drainSignal = undefined;
       expect(recoveries).toBe(1);
       const probesBefore = seen.length;
-      console.log("DBG before", probesBefore, recoveries);
       expect(await secondRequestProbes(request, probesBefore)).toBe(true);
       expect(recoveries).toBe(2);
     });
@@ -2494,6 +2493,20 @@ describe("automatic Codex pool reset proxy", () => {
         expect(recoveries).toBe(1);
         expect(seen).toHaveLength(2);
       });
+    });
+
+    // A short rate limit says nothing about the quota: the pool was just restored, so no 5 min wait may start.
+    test("a short rate-limit 429 on the replay keeps the restored member and starts no wait", async () => {
+      let recoveries = 0;
+      const request = await setup(async () => { recoveries++; return "b"; });
+      const rateLimit = () => new Response('{"error":{"type":"rate_limit_exceeded","message":"Too many requests"}}', { status: 429, headers: { "retry-after": "1" } });
+      handler = () => seen.length === 1 ? refusal() : rateLimit();
+      const leader = await request();
+      await leader.arrayBuffer();
+      expect(recoveries).toBe(1);
+      expect(seen).toHaveLength(2);
+      expect(await secondRequestProbes(request, seen.length)).toBe(true);
+      expect(recoveries).toBe(2);
     });
 
     test("a replay body that is not whole keeps the restored member and starts no wait", async () => {
@@ -3303,6 +3316,46 @@ describe("automatic Claude pool reset proxy", () => {
     await (await call()).arrayBuffer();
     expect(recoveries).toBe(2);
     expect(seen.length).toBeGreaterThan(2);
+  });
+
+  test("a short rate-limit 429 on the replay keeps the restored member and starts no wait", async () => {
+    const token = await addClaudePool();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    const full = (): PoolUsage => ({ ...live(100), windows: [{ label: "seven-day", utilization: 100, resetsAt: new Date(1793622600 * 1000).toISOString() }] });
+    usage.a = full();
+    usage.b = full();
+    // The probe is a proven 429. The replay is a plain rate limit: only retry-after, no `rejected` status.
+    const rateLimit = () => new Response('{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}', { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
+    handler = () => seen.length === 1 ? exhausted() : rateLimit();
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    // No 5 min wait stands: the next request probes the provider again and runs a second recovery.
+    handler = () => exhausted();
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(2);
+    expect(seen.length).toBeGreaterThan(2);
+  });
+
+  test("a proven quota 429 on the replay holds the member and keeps the wait", async () => {
+    const token = await addClaudePool();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    const full = (): PoolUsage => ({ ...live(100), windows: [{ label: "seven-day", utilization: 100, resetsAt: new Date(1793622600 * 1000).toISOString() }] });
+    usage.a = full();
+    usage.b = full();
+    handler = () => exhausted();
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    for (let i = 0; i < 3; i++) await (await call()).arrayBuffer();
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
   });
 });
 

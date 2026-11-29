@@ -1604,8 +1604,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * spent and followers wait for the result. A restored pool then loses its holds, and `res` is absent as nobody waits for it.
    * `res` is absent too when the pool is restored but the replay gives no answer for the client (the deadline, a replay that is
    * not ok, not whole or not passing, an error). The member still returns, so the caller starts no wait on a pool that has room.
-   * A replay that is itself a quota refusal (a 429 or 402, or a usage-limit event) is the exception: the member is held again and
-   * `recover` returns nothing, so the wait starts as after a failed renewal.
+   * A replay that is itself a quota refusal is the exception: a 402, a 429 that proves the quota (Claude: the headers; other
+   * providers: a usage-limit body), or a usage-limit event. The member is held again and `recover` returns nothing, so the wait
+   * starts as after a failed renewal. A short rate-limit 429 proves nothing: the member is kept and no wait starts.
    */
   const recover = async (own: AbortSignal, { deadlineAt, provider429At }: QuotaReceipt): Promise<{ res?: Response; identity: string; name: string } | undefined> => {
     if (!autoReset) return undefined;
@@ -1655,9 +1656,29 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           }
           unused = res;
           if (!res.ok) {
-            // A quota refusal of the replay means the member has no room after all: hold it and keep the wait (no `kept`).
-            if (res.status === 429 || res.status === 402) {
+            // A 402 or a proven quota 429 means the member has no room after all: hold it and keep the wait (no `kept`).
+            // A short rate-limit 429 proves nothing about the quota: the pool stays restored and starts no wait.
+            if (res.status === 402) {
               holdQuota(name, res);
+              return undefined;
+            }
+            if (res.status === 429) {
+              let headers = res.headers;
+              let proven = app.provider === "claude" && provesSubscriptionExhaustion(headers);
+              if (app.provider !== "claude") {
+                // Other providers prove it in the (bounded) body: only a usage-limit error counts.
+                const peeked = await peek(res, ERROR_PEEK_BYTES, replay);
+                unused = peeked.res;
+                if (replay.aborted) return kept;
+                proven = peeked.whole && (isCodexSubscription429(peeked.bytes) || isSubscriptionUsageBody(peeked.bytes));
+                if (proven) {
+                  // The marker gives the long exhaustion hold of an ordinary proven 429, not the short rate-limit hold.
+                  headers = new Headers(peeked.res.headers);
+                  headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
+                }
+              }
+              if (!proven) return kept;
+              holdQuota(name, new Response(null, { status: res.status, headers }));
               return undefined;
             }
             return kept;
