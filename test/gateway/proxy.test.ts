@@ -2453,19 +2453,21 @@ describe("automatic Codex pool reset proxy", () => {
       return seen.length > probesBefore;
     };
 
-    test("a client that leaves just after the restore keeps the restored member and starts no wait", async () => {
-      const controller = new AbortController();
+    test("a drain right after the restore keeps the restored member and starts no wait", async () => {
+      const drain = new AbortController();
+      deps.drainSignal = drain.signal;
       let recoveries = 0;
       const request = await setup(async () => {
         recoveries++;
-        // The client leaves before the spend is sent: the recovery signal stops, and the engine still returns a restored member.
-        controller.abort();
-        usage.b = live(10);
+        // The drain starts in the same step as the restore: the recovery signal stops before the engine reads the member.
+        drain.abort();
         return "b";
       });
-      await (await request({ signal: controller.signal }).catch(() => new Response())).arrayBuffer();
+      await (await request()).arrayBuffer();
+      deps.drainSignal = undefined;
       expect(recoveries).toBe(1);
       const probesBefore = seen.length;
+      console.log("DBG before", probesBefore, recoveries);
       expect(await secondRequestProbes(request, probesBefore)).toBe(true);
       expect(recoveries).toBe(2);
     });
@@ -3271,6 +3273,36 @@ describe("automatic Claude pool reset proxy", () => {
     const response = await send(token);
     expect(response.status).toBe(429);
     await response.arrayBuffer();
+  });
+
+  test("a restored pool whose replay gives no answer gives the leader the pool's out-of-capacity answer and starts no wait", async () => {
+    const token = await addClaudePool();
+    let recoveries = 0;
+    deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
+    // Both members look full on their readings, so the request is the full-pool probe and the recovery runs.
+    // The reset time equals the one in the provider's 429, so the 429 changes no reading and the probe key stays the same.
+    const full = (): PoolUsage => ({ ...live(100), windows: [{ label: "seven-day", utilization: 100, resetsAt: new Date(1793622600 * 1000).toISOString() }] });
+    usage.a = full();
+    usage.b = full();
+    // The first call is the probe (a proven 429). The replay on the restored member fails with a 5xx.
+    handler = () => seen.length === 1 ? exhausted() : new Response("{}", { status: 503 });
+    // One gateway for both requests: the probe state lives in it.
+    const gateway = createGatewayApp(deps);
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const leader = await call();
+    // The leader gets the pool's own answer, not the replay's 503 and not the member's raw 429.
+    expect(leader.status).toBe(429);
+    const out = await leader.text();
+    expect(out).not.toBe(limitBody);
+    expect(leader.headers.get("x-ais-gateway-error")).toBe("provider_limit");
+    expect(JSON.parse(out).error.message).toContain("all pool members are at their limit");
+    expect(recoveries).toBe(1);
+    expect(seen).toHaveLength(2);
+    // No 5 min wait stands: the next request probes the provider again and runs a second recovery.
+    handler = () => exhausted();
+    await (await call()).arrayBuffer();
+    expect(recoveries).toBe(2);
+    expect(seen.length).toBeGreaterThan(2);
   });
 });
 
