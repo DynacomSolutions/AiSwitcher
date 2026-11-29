@@ -32,7 +32,7 @@ function asResult(nodes: TreeNodeDto[]): NormalisedTree {
 
 /** Partial, not a full Record: a tool added to the registry before its tree
  * reader exists must degrade to `unavailable`, not fail to compile (same
- * convention as resume/collect.ts's READERS). zai/ali both read Crush's
+ * convention as resume/collect.ts's READERS). zai reads Crush's
  * project-local dbs through readCrushTree (see crush.ts). */
 const READERS: Partial<Record<SessionTool, TreeReader>> = {
   claude: (identity, opts) => readClaudeTree(identity, opts).then(asResult),
@@ -41,7 +41,6 @@ const READERS: Partial<Record<SessionTool, TreeReader>> = {
   grok: (identity, opts) => readGrokTree(identity, opts),
   kimi: (identity, opts) => readKimiTree(identity, opts).then(asResult),
   zai: (identity, opts) => readCrushTree("zai", identity, "data", "zai", opts),
-  ali: (identity, opts) => readCrushTree("ali", identity, "data", "alibaba", opts),
 };
 
 export function hasTreeReader(tool: SessionTool): boolean {

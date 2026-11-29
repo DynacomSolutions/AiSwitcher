@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { ALI_MODELS } from "../identities/ali-auth.ts";
 import type { GatewayDeps } from "./app.ts";
 import { dayStartIct } from "./caps.ts";
 import { GatewayCredentialError } from "./credentials.ts";
@@ -105,7 +104,7 @@ export interface ModelsCheckInput {
 }
 
 /** The style that an identity's own list is read in: what the provider speaks natively. */
-const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", ali: "anthropic", gemini: "gemini" };
+const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", gemini: "gemini" };
 const READ_TIMEOUT_MS = 8_000;
 const RUN_DEADLINE_MS = 60_000;
 const CAP_READ_MS = 3_000;
@@ -294,12 +293,6 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
         return undefined;
       }
     })();
-    if (route?.kind === "serve") {
-      // ali: the provider has no list endpoint. The gateway serves the model list that AIS knows.
-      const ids = ALI_MODELS.map((m) => m.id);
-      stages.push({ stage: "upstream", ok: true, detail: "the provider has no model list endpoint; the gateway serves the AIS list", count: ids.length });
-      return { list: { ok: true, models: ids, stages }, json: { data: ids.map((id) => ({ id })) } };
-    }
     if (route?.kind !== "upstream" || route.models === undefined) {
       stages.push(failStage("route", `no model list route for ${provider} in the ${style} style`));
       return { list: { ok: false, models: [], stages } };
@@ -361,12 +354,6 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
       }
     }
     const route = routeFor(app.provider, app.style, "GET", "/models");
-    if (route?.kind === "serve") {
-      // The gateway answers from the AIS list and asks no member, so a pool with no member still has this list.
-      const ids = ALI_MODELS.map((m) => m.id);
-      stages.push({ stage: "route", ok: true, detail: "the gateway answers from the AIS model list", status: 200, count: ids.length });
-      return { list: { ok: true, models: ids, stages }, members };
-    }
     try {
       members = await allowedMembers(app, deps);
     } catch {
@@ -444,15 +431,12 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
   const poolEntries = [...providersWithPool].sort().filter((p) => wanted(poolEntryId(p), p)).map(async (provider): Promise<ModelsCheckEntry> => {
     const members = (await deps.poolMembers(provider).catch(() => [] as string[])).slice().sort();
     const style = UPSTREAM_STYLE[provider];
-    // A provider whose list the gateway serves itself (ali) needs no member: its pool list is the AIS list, with or without members.
-    const served = routeFor(provider, style, "GET", "/models")?.kind === "serve";
-    const asked = members.length === 0 && served ? ["ais"] : members;
-    const reads2 = await Promise.all(asked.map((m) => readMember(provider, m, style)));
+    const reads2 = await Promise.all(members.map((m) => readMember(provider, m, style)));
     const good = reads2.filter((r) => r.list.ok && r.json !== undefined);
-    const stages: ModelsStage[] = reads2.flatMap((r, i) => r.list.stages.map((s) => ({ ...s, detail: members.length === 0 ? s.detail : `${asked[i]}: ${s.detail}` })));
+    const stages: ModelsStage[] = reads2.flatMap((r, i) => r.list.stages.map((s) => ({ ...s, detail: members.length === 0 ? s.detail : `${members[i]}: ${s.detail}` })));
     const merged = good.length > 0 ? listOf(mergeModelLists(good.map((r) => r.json))) : undefined;
     const models = merged ? idsOf(merged).ids : [];
-    stages.push({ stage: "union", ok: good.length > 0, detail: unionDetail(good.length, members.length, served), count: models.length, ...(good.length === 0 ? { errorClass: "other" as const } : {}) });
+    stages.push({ stage: "union", ok: good.length > 0, detail: unionDetail(good.length, members.length), count: models.length, ...(good.length === 0 ? { errorClass: "other" as const } : {}) });
     const upstream: ModelsList = { ok: good.length > 0, models, stages };
     const poolApps = apps.filter((a) => a.provider === provider && a.target.kind === "pool").sort((a, b) => a.name.localeCompare(b.name));
     const rows = await Promise.all(poolApps.map(async (app) => compare(app, app.state === "revoked" ? { ok: false, models: [], stages: [] } : (await readApp(app)).list, upstream)));
@@ -465,11 +449,9 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
 }
 
 /** What the union stage says. A pool with no member says so, as that is the cause and "no member answered" is not. */
-function unionDetail(answered: number, members: number, served = false): string {
+function unionDetail(answered: number, members: number): string {
   if (members > 0) return `${answered} of ${members} members gave a list`;
-  return served
-    ? "the gateway pool has no active member; the list is the AIS list, which needs no login"
-    : "the gateway pool has no active member (no login is signed in, managed by the gateway and not retired)";
+  return "the gateway pool has no active member (no login is signed in, managed by the gateway and not retired)";
 }
 
 function finish(e: Omit<ModelsCheckEntry, "mismatches">): ModelsCheckEntry {
@@ -482,7 +464,7 @@ function finish(e: Omit<ModelsCheckEntry, "mismatches">): ModelsCheckEntry {
 
 /** Whether `v` is an entry id of the shape this module makes. */
 export function isEntryId(v: string): boolean {
-  return /^(?:pool\.(?:claude|codex|kimi|grok|zai|ali|opencode|gemini)|(?:claude|codex|kimi|grok|zai|ali|opencode|gemini)\.[a-z0-9][a-z0-9-]*)$/.test(v);
+  return /^(?:pool\.(?:claude|codex|kimi|grok|zai|opencode|gemini)|(?:claude|codex|kimi|grok|zai|opencode|gemini)\.[a-z0-9][a-z0-9-]*)$/.test(v);
 }
 
 /** A run that did not settle within the run limit. The admin route answers it with 504 and this text, not with a store fault. */

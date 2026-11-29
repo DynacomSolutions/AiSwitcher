@@ -76,7 +76,8 @@ export const geminiAdapter: ProviderAdapter = {
   prepare: ({ cred, method, rest, search, body }) => {
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
-    return { url: codeAssistUrl(call, search), body: withMemberProject(body ?? new Uint8Array(0), cred.projectId) };
+    // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.
+    return { url: codeAssistUrl(call, search), body: withMemberProject(body ?? new Uint8Array(0), cred.projectId, call.model) };
   },
   transformResponse: async (res, ctx) => {
     if (res.status >= 400) {

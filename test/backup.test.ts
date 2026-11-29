@@ -151,16 +151,6 @@ describe("runBackup integration", () => {
     expect(await gitShow(repoDir, ".zai/identities/identity-a/data/session.db")).not.toBeNull();
   });
 
-  test("has a backup group for ali (the second crush-backed tool), mirroring zai's shape", async () => {
-    const home = await makeHome();
-    await write(join(home, ".ali", "identities.json"), "{}\n");
-    await write(join(home, ".ali", "identities", "identity-a", "data", "session.db"), "not really sqlite bytes");
-
-    const repoDir = await runBackup(["ali"], home);
-
-    expect(await gitShow(repoDir, ".ali/identities/identity-a/data/session.db")).not.toBeNull();
-  });
-
   test("has a backup group for pi", async () => {
     const home = await makeHome();
     await write(join(home, ".pi", "identities.json"), "{}\n");

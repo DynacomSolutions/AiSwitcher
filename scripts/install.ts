@@ -15,8 +15,8 @@ import { describeProfileSyncServiceResult, installProfileSyncService } from "../
 // ships on every platform.
 const BINARIES =
   process.platform === "darwin"
-    ? ["claude", "codex", "grok", "kimi", "zai", "ali", "pi", "opencode", "open", "ais"]
-    : ["claude", "codex", "grok", "kimi", "zai", "ali", "pi", "opencode", "ais"];
+    ? ["claude", "codex", "grok", "kimi", "zai", "pi", "opencode", "open", "ais"]
+    : ["claude", "codex", "grok", "kimi", "zai", "pi", "opencode", "ais"];
 
 // Records the source hash (see source-hash.ts) of whatever's currently
 // deployed at ~/.local/bin/<name> — lets each binary's install be gated
@@ -147,11 +147,11 @@ async function runInstall(): Promise<void> {
     return;
   }
 
-  // Only "claude", "codex", "grok", "kimi", "zai", and "ali" are proxies for
+  // Only "claude", "codex", "grok", "kimi", and "zai" are proxies for
   // a config directory a broken build could actually put at risk; "ais"/
   // "open" changing doesn't warrant a multi-GB directory snapshot (see
   // AGENTS.md/backup.ts's BACKUP_GROUPS).
-  const proxyGroups = (["claude", "codex", "grok", "kimi", "zai", "ali", "pi", "opencode"] as const).filter((name) =>
+  const proxyGroups = (["claude", "codex", "grok", "kimi", "zai", "pi", "opencode"] as const).filter((name) =>
     pending.some((p) => p.name === name),
   );
   // The gateway member store (small) holds the live logins of routed identities; "ais" runs the gateway that rewrites it.

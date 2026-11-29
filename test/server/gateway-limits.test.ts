@@ -163,7 +163,7 @@ describe("mapGatewayLimitRow: codex, kimi, zai", () => {
   });
 
   test("scheduled provider windows stay visible without inventing manual reset credits", () => {
-    for (const provider of ["kimi", "grok", "zai", "ali", "opencode"]) {
+    for (const provider of ["kimi", "grok", "zai", "opencode"]) {
       const row = mapGatewayLimitRow({
         provider,
         identity: "provider-SYNTHETIC_FIXTURE",
@@ -314,10 +314,9 @@ describe("mergeGatewayLimits", () => {
     expect(merged.results[2]!.identity).toEqual(identity("c1"));
   });
 
-  test("an empty gateway response keeps valid host Grok and Ali windows", async () => {
+  test("an empty gateway response keeps valid host Grok windows", async () => {
     const host = payload([
       hostRow("grok", "g1", { provider: "xai", status: "live", windows: [{ label: "week", category: "week", usedPercent: 35, resetsAtMs: Date.parse(RESET_WEEK) }] }),
-      hostRow("ali", "a1", { provider: "alibaba", status: "live", windows: [{ label: "week", category: "week", usedPercent: 45, resetsAtMs: Date.parse(RESET_WEEK) }] }),
     ]);
     const merged = (await mergeGatewayLimits(host, view([]), {}, noRegistries)) as typeof host;
     expect(merged.results).toEqual(host.results);

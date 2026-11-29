@@ -23,7 +23,7 @@ describe("live path classes", () => {
   });
 
   test("classifies every tool identity registry as portable identity configuration", () => {
-    for (const root of [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai", ".ali"]) {
+    for (const root of [".claude", ".codex", ".grok", ".kimi-code", ".pi", ".opencode", ".zai"]) {
       expect(classify(`${root}/identities.json`)).toBe("config:identity");
     }
   });

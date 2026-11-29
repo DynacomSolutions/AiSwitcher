@@ -64,7 +64,7 @@ export function withUsableCwd<T>(attempt: () => T): T {
 // exported KIMI_API_KEY/KIMI_BASE_URL (documented kimi auth env vars) before
 // the child ever sees them. If a future kimi version starts injecting session
 // markers (symptom: nested kimi launches hang), add KIMI here first.
-// CRUSH is included defensively by analogy (zai's and ali's real binary is
+// CRUSH is included defensively by analogy (zai's real binary is
 // `crush`, github.com/charmbracelet/crush; a newer addition than the others
 // above, with no independent nested-invocation reproduction done for it
 // yet), not because a hang was confirmed the way claude/codex's was. A
@@ -72,13 +72,7 @@ export function withUsableCwd<T>(attempt: () => T): T {
 // CRUSH_GLOBAL_CONFIG/CRUSH_GLOBAL_DATA: both are re-applied via extraEnv
 // after this strip anyway (same reasoning as the retired take-1
 // OPENCODE_CONFIG_DIR/XDG_* case).
-// ALI is included for the same defensive reasoning: ali's own primary env
-// var, ALI_CONFIG_DIR, isn't one `crush` itself reads (see
-// tool-configs.ts's ALI_CONFIG), so it wouldn't otherwise be caught by the
-// CRUSH prefix above. Also re-applied via extraEnv after this strip, so this
-// is mostly belt-and-suspenders rather than something a real hang was ever
-// reproduced against.
-const SESSION_MARKER_PATTERN = /^(CLAUDE|CODEX|GROK|AI_AGENT|CRUSH|ALI|OPENCODE_(?:SERVER_PASSWORD|SERVER_USERNAME|CLIENT))/i;
+const SESSION_MARKER_PATTERN = /^(CLAUDE|CODEX|GROK|AI_AGENT|CRUSH|OPENCODE_(?:SERVER_PASSWORD|SERVER_USERNAME|CLIENT))/i;
 
 /**
  * Set (by run-wrapper.ts, via execReal's extraEnv) only on the child process

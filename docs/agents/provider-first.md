@@ -18,7 +18,7 @@ What the rule means in practice, now enforced in both pipelines:
   clients' adapters (`pi-limits.ts`, `opencode-limits.ts`) stamp each
   result's provider themselves — only they know which upstream each answer
   came from. `formatLimitsReport` renders one section per provider
-  (Anthropic, OpenAI, xAI, Kimi, Z.ai, Alibaba, OpenCode Go, ...), never a
+  (Anthropic, OpenAI, xAI, Kimi, Z.ai, OpenCode Go, ...), never a
   tool name.
 - **The same provider+identity reached through two wrappers merges into one
   row** (`aggregateLimitResults`, the counterpart of usage/run.ts's
@@ -30,11 +30,10 @@ What the rule means in practice, now enforced in both pipelines:
   duplicate source's error text, two failures merge their reasons, and a
   resolved result always supersedes a pending placeholder.
 - **Native-covered providers are skipped, not duplicated.** Pi's
-  anthropic/openai-codex/xai/alibaba-plan entries and OpenCode's
-  alibaba_token_plan entry contribute nothing: the native claude/codex/
-  grok/ali fetchers already answer for the same account through their own
-  authenticated paths (Claude/Codex/Grok limit reads go through the native
-  CLI itself; the Alibaba Token plan has no API-key quota endpoint at all),
+  anthropic/openai-codex/xai entries contribute nothing: the native
+  claude/codex/grok fetchers already answer for the same account through
+  their own authenticated paths (Claude/Codex/Grok limit reads go through the
+  native CLI itself),
   and a pi/opencode row would either duplicate the branch or add an
   unactionable "can't fetch" line. Fetchable from pi today: `zai` (static
   key, same quota endpoint as zai-limits), `kimi-coding` (OAuth via
@@ -124,8 +123,7 @@ What the rule means in practice, now enforced in both pipelines:
   only the real CLI's own next run ever renewed the grant (an expired
   token stayed expired — the weekly "I keep logging in again" tax the
   2026-09-12 incident was about). The daemon's auth-refresh scheduler now
-  carries OAuth refreshers for codex, claude, grok and kimi (ali's cookie
-  harvester was already there): each exchanges the stored refresh token at
+  carries OAuth refreshers for codex, claude, grok and kimi: each exchanges the stored refresh token at
   the provider's token endpoint (endpoints/client ids read straight from
   the installed CLIs' own code; xai runs plain OIDC discovery off the
   account entry's `oidc_issuer`/`oidc_client_id`) and writes the rotated
@@ -218,7 +216,7 @@ What the rule means in practice, now enforced in both pipelines:
   placeholder value (`unknown`, `none`, `null`, `n/a` and `-`, in any case,
   with the outer spaces removed) yields undefined. No label is ever
   invented: a value that names no plan yields undefined, never a guess.
-  Grok's billing config and ali's gateway usage carry no plan name, so
+  Grok's billing config carries no plan name, so
   those fetchers never set the field. Absent renders nothing in every view
   (web badge, CLI identity branch). The gateway rows carry the same label:
   claude's `plan` object is mapped in `mapGatewayLimitRow`, the other

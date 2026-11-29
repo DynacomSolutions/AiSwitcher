@@ -21,7 +21,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
 import { flowIsLive, qk, useAuthQuery, useAuthRefreshQuery, useLoginFlowQuery } from "@/hooks/queries";
 import { api, supportsFix } from "@/lib/api";
 import {
@@ -240,7 +239,7 @@ function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: () => v
 function ZaiKeyDialog({ entry, onClose }: { entry: AuthEntry; onClose: () => void }) {
   const qc = useQueryClient();
   const [apiKey, setApiKey] = useState("");
-  const tool = entry.toolName === "ali" ? "ali" : "zai";
+  const tool = "zai";
 
   const mutation = useMutation({
     mutationFn: () => api.setZaiKey(tool, entry.identity, apiKey),
@@ -285,60 +284,9 @@ function ZaiKeyDialog({ entry, onClose }: { entry: AuthEntry; onClose: () => voi
   );
 }
 
-function AliCookieDialog({ entry, onClose }: { entry: AuthEntry; onClose: () => void }) {
-  const qc = useQueryClient();
-  const [cookie, setCookie] = useState("");
-
-  const mutation = useMutation({
-    mutationFn: () => api.setAliCookie(entry.identity, cookie.trim()),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: qk.auth });
-      toast.success("Console cookie saved", { description: `${entry.toolName}/${entry.identity}` });
-      onClose();
-    },
-    onError: (error) => toast.error("Could not save cookie", { description: error.message }),
-  });
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-xl">
-        <DialogHeader>
-          <DialogTitle>Paste console cookie</DialogTitle>
-          <DialogDescription>
-            The Alibaba Token plan quota endpoint authenticates with your browser session. Paste the
-            full Cookie header from a logged-in OneConsole tab; it is stored as plain text in this
-            identity's config directory.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-2">
-          <Label htmlFor="ali-cookie-input">Cookie header</Label>
-          <Textarea
-            id="ali-cookie-input"
-            rows={6}
-            className="font-mono text-xs break-all"
-            placeholder="cna=...; t=...; login_aliyunid_ticket=...; ..."
-            value={cookie}
-            onChange={(e) => setCookie(e.target.value)}
-            spellCheck={false}
-          />
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button disabled={cookie.trim().length === 0 || mutation.isPending} onClick={() => mutation.mutate()}>
-            Save cookie
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 function FixActions({ entry, onFlow, showRefresh }: { entry: AuthEntry; onFlow: (flowId: string) => void; showRefresh: boolean }) {
   const qc = useQueryClient();
   const [keyDialogFor, setKeyDialogFor] = useState<AuthEntry | null>(null);
-  const [cookieDialogFor, setCookieDialogFor] = useState<AuthEntry | null>(null);
 
   const refreshMutation = useMutation({
     mutationFn: (identity: string) => api.refreshKimiToken(identity),
@@ -395,22 +343,14 @@ function FixActions({ entry, onFlow, showRefresh }: { entry: AuthEntry; onFlow: 
             Set API key
           </Button>
         ) : null}
-        {supportsFix(entry, "ali-cookie") ? (
-          <Button variant="outline" size="sm" onClick={() => setCookieDialogFor(entry)}>
-            Paste cookie
-          </Button>
-        ) : null}
         {entry.fixable
           .filter(
             (fix) =>
-              !["refresh", "login", "zai-key", "ali-cookie"].includes(fix.toLowerCase()),
+              !["refresh", "login", "zai-key"].includes(fix.toLowerCase()),
           )
           .map((fix) => unknownFix(fix))}
       </div>
       {keyDialogFor ? <ZaiKeyDialog entry={keyDialogFor} onClose={() => setKeyDialogFor(null)} /> : null}
-      {cookieDialogFor ? (
-        <AliCookieDialog entry={cookieDialogFor} onClose={() => setCookieDialogFor(null)} />
-      ) : null}
     </>
   );
 }

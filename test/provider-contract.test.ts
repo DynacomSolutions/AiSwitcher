@@ -36,7 +36,7 @@ const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits",
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
-const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", ali: "anthropic", opencode: "openai", gemini: "gemini" };
+const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini" };
 
 interface Allowed {
   provider: string;
@@ -48,9 +48,7 @@ interface Allowed {
 const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
   // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
-  ...(["kimi", "grok", "zai", "ali", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
-  { provider: "ali", cap: "agent-pool", date: "2026-11-29", reason: "no pool adapter and no record-only pool for the ali tool: pool apps list every login" },
-  { provider: "ali", cap: "t3", date: "2026-11-29", reason: "no T3 kind: Alibaba Token plan runs only through the crush wrapper (`ali`); no ACP agent is wired" },
+  ...(["kimi", "grok", "zai", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
 ];
 
 interface Cell {
@@ -75,7 +73,6 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       if (p in LOGIN_FLOW_SPECS) return yes("console login spec");
       if (p === "gemini") return has("src/server/gemini-login.ts", "class") && has("src/server/app.ts", 'toolName === "gemini"') ? yes("console sign-in (gemini-login)") : no("no console sign-in");
       if (p === "zai") return has("src/identities/zai-auth.ts", "writeZaiAuthFile") ? yes("key setup (zai-auth)") : no("no key setup");
-      if (p === "ali") return has("src/identities/ali-auth.ts", "writeAliAuthFile") ? yes("key setup (ali-auth)") : no("no key setup");
       if (p === "opencode") return has("src/server/auth.ts", 'credentialPathsForTool("opencode"') && has("src/server/login-specs.ts", "opencode's login prompts") ? yes("terminal handoff, documented") : no("no documented setup");
       return no("no login spec and no key setup");
     }
@@ -164,7 +161,7 @@ describe("provider contract", () => {
   const results = PROVIDERS.map((p) => ({ p, cells: CAPS.map((cap) => ({ cap, ...probe(p, cap) })) }));
 
   test("lists the gateway providers", () => {
-    expect(PROVIDERS.length).toBeGreaterThanOrEqual(8);
+    expect(PROVIDERS.length).toBeGreaterThanOrEqual(7);
     expect(PROVIDERS).toContain("gemini");
   });
 
@@ -198,7 +195,7 @@ describe("provider contract", () => {
     expect(namedOrNoList("src/server/gateway-apps.ts", "gemini")).toBe(true);
   });
 
-  test("the ali T3 gap is the only T3 gap", () => {
-    expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok).map(() => r.p))).toEqual(["ali"]);
+  test("no provider has a T3 gap", () => {
+    expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok).map(() => r.p))).toEqual([]);
   });
 });

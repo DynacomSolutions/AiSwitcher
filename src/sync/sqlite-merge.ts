@@ -40,11 +40,8 @@ interface ProjectsFile {
   projects?: Array<{ data_dir?: string }>;
 }
 
-/** Scans EVERY crush-backed registry (zai, ali; see rsync.ts's
- * CRUSH_BACKED_TOOL_CONFIGS), not just zai's own `.zai/identities.json`.
- * Originally zai-only; generalized when ali was added so both tools'
- * databases participate in the same snapshot/merge protocol without a
- * second, parallel discovery path. */
+/** Scans EVERY crush-backed registry (zai; see rsync.ts's
+ * CRUSH_BACKED_TOOL_CONFIGS), not just zai's own `.zai/identities.json`. */
 export async function discoverCrushDatabasePaths(home: string = homedir()): Promise<string[]> {
   const databases = new Set<string>();
 

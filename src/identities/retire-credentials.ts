@@ -2,7 +2,6 @@ import { chmod, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { credentialPathsForTool } from "./credential-paths.ts";
-import { removeAliAuthRefreshTimer } from "./auth-session.ts";
 import { expandPath } from "./match.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "./store.ts";
 import { PI_CONFIG } from "./tool-configs.ts";
@@ -27,8 +26,6 @@ export interface PurgeOptions {
   piRegistryPath?: string;
   /** Overridable for tests; "darwin" adds the Keychain warning for claude. */
   platform?: NodeJS.Platform;
-  /** Overridable for tests; the default removes the systemd units. */
-  removeAliTimer?: (identityName: string) => Promise<boolean>;
 }
 
 /** The pi auth.json provider key holding a copy of each tool's credential
@@ -39,13 +36,11 @@ export const PI_PROVIDER_FOR_TOOL: Partial<Record<ToolConfig["toolName"], string
   grok: "xai",
   kimi: "kimi-coding",
   zai: "zai",
-  ali: "alibaba-plan",
 };
 
 /** crush.json provider key holding the API key for the crush-backed tools. */
 export const CRUSH_PROVIDER_FOR_TOOL: Partial<Record<ToolConfig["toolName"], string>> = {
   zai: "zai",
-  ali: "alibaba",
 };
 
 async function exists(path: string): Promise<boolean> {
@@ -127,8 +122,7 @@ export function piRegistryFor(home: string): string {
  * never touched.
  *
  * Covers the identity's own credential files, the crush.json API key for
- * zai/ali, ali's console cookie, auth-browser state and refresh timer, and
- * the copy of the credential in a same-named pi identity's auth.json.
+ * zai, and the copy of the credential in a same-named pi identity's auth.json.
  */
 export async function purgeRetiredIdentityCredentials(opts: PurgeOptions): Promise<PurgeReport> {
   const { toolName, identity } = opts;
@@ -140,17 +134,6 @@ export async function purgeRetiredIdentityCredentials(opts: PurgeOptions): Promi
 
   const crushProvider = CRUSH_PROVIDER_FOR_TOOL[toolName];
   if (crushProvider) await stripCrushApiKey(join(configDir, "crush.json"), crushProvider, report);
-
-  if (toolName === "ali") {
-    await removeFile(join(configDir, "console-cookie.txt"), report);
-    await removeFile(join(home, ".ais", "auth-browser", `${identity.name}.json`), report);
-    try {
-      const removeTimer = opts.removeAliTimer ?? ((name: string) => removeAliAuthRefreshTimer(name));
-      if (await removeTimer(identity.name)) report.removed.push(`systemd units ais-ali-auth-refresh-${identity.name}`);
-    } catch {
-      // Best effort: no systemd (macOS, containers) is not an error.
-    }
-  }
 
   const piProvider = PI_PROVIDER_FOR_TOOL[toolName];
   if (piProvider) {

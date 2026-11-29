@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ALI_CONFIG, CODEX_CONFIG, ZAI_CONFIG } from "../../src/identities/tool-configs.ts";
+import { CODEX_CONFIG, ZAI_CONFIG } from "../../src/identities/tool-configs.ts";
 import { buildCrushSnapshotFilterArgs, buildRsyncArgs, buildSyncFilterArgs } from "../../src/sync/rsync.ts";
 
 describe("AIS rsync construction", () => {
@@ -11,8 +11,6 @@ describe("AIS rsync construction", () => {
     expect(filters).toContain("--include=/.codex/identities.json");
     expect(filters).toContain("--include=/.zai/identities/***");
     expect(filters).toContain("--exclude=/.zai/identities/*/data/projects.json");
-    expect(filters).toContain("--include=/.ali/identities/***");
-    expect(filters).toContain("--exclude=/.ali/identities/*/data/projects.json");
     expect(filters).toContain("--exclude=*.sqlite-wal");
     expect(filters).toContain("--exclude=*.sqlite");
     expect(filters).not.toContain("--exclude=*.tmp");
@@ -47,16 +45,6 @@ describe("AIS rsync construction", () => {
     expect(filters).toContain("--include=/Projects/");
     expect(filters).toContain("--include=/Projects/AiProfileSwitcher/");
     expect(filters).toContain("--include=/Projects/AiProfileSwitcher/.crush/***");
-  });
-
-  test("Ali identity sync can include its project-local data directory (same shape as zai)", () => {
-    const filters = buildSyncFilterArgs(
-      { kind: "identity", cfg: ALI_CONFIG, identityName: "identity-a" },
-      ["Projects/AiProfileSwitcher/.crush"],
-      homedir(),
-    );
-    expect(filters).toContain("--include=/Projects/AiProfileSwitcher/.crush/***");
-    expect(filters).toContain("--include=/.ali/identities/identity-a/***");
   });
 
   test("SSH is non-interactive and pull/push use each host's home", () => {

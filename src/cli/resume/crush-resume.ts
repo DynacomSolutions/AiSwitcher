@@ -7,13 +7,12 @@ import { truncateLabel } from "./label.ts";
 import type { ResumableSession, ToolResumeResult } from "./types.ts";
 
 /**
- * Shared reader behind both resume/zai-resume.ts and resume/ali-resume.ts,
- * extracted once both crush-backed tools turned out to need the identical
- * project-local `.crush/crush.db` session lookup. See zai-resume.ts's own
+ * Shared reader behind resume/zai-resume.ts, extracted when more than one
+ * crush-backed tool needed the identical project-local `.crush/crush.db` session lookup. See zai-resume.ts's own
  * history (now just a thin wrapper around this) for the fuller discovery
  * story: Crush's own per-identity project registry,
  * `<CRUSH_GLOBAL_DATA>/projects.json` (this project sets CRUSH_GLOBAL_DATA
- * to `<configDir>/<dataSubdir>`, both zai's and ali's ToolConfig use
+ * to `<configDir>/<dataSubdir>`, zai's ToolConfig uses
  * dataSubdir "data", see identities/tool-configs.ts), confirmed live
  * 2026-07-18: `{ projects: [{ path, data_dir, last_accessed }] }`, one entry
  * per project directory Crush has ever been run in FROM this identity.
@@ -70,7 +69,7 @@ const QUERY_RETRY_DELAY_MS = 100;
  * specifically, unlike a one-shot "corrupt file" kind of failure.
  *
  * `providerId` scopes the listing to sessions whose messages belong to the
- * given provider (e.g. "zai" or "alibaba"): multiple crush-backed
+ * given provider (e.g. "zai"): multiple crush-backed
  * identities can share the same project-local crush.db, and without this
  * filter each tool's resume listing would leak the other's sessions. A
  * session with NO provider-tagged messages yet (user prompt sent, no
@@ -111,8 +110,8 @@ async function queryTopLevelSessions(dbPath: string, providerId: string): Promis
 }
 
 /**
- * Enumerates resumable Crush sessions for one crush-backed identity (zai or
- * ali), scoped to sessions whose project directory (per that identity's OWN
+ * Enumerates resumable Crush sessions for one crush-backed identity (zai),
+ * scoped to sessions whose project directory (per that identity's OWN
  * `projects.json`) matches `targetCwd` exactly.
  *
  * A `projects.json` entry with no readable `crush.db` yet (the directory was
@@ -126,7 +125,7 @@ async function queryTopLevelSessions(dbPath: string, providerId: string): Promis
  * grok-resume.ts's bucketError.
  */
 export async function readCrushSessions(
-  toolName: "zai" | "ali",
+  toolName: "zai",
   identity: Identity,
   targetCwd: string,
   dataSubdir: string,

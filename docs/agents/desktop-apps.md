@@ -24,12 +24,7 @@ wired up structurally (appName `"Crush"`) but expected to just fail
 resolving `/Applications/Crush.app`. (This flips zai's own earlier note:
 when zai's real binary was `opencode`, a real `OpenCode.app` cask DID exist —
 see "zai case study, take 1" — but that's moot now that zai proxies crush
-instead.) **ali is in the identical category to zai.** Same real binary
-(`crush`), same terminal-only CLI with no known desktop app bundle,
-`--desktop` for ali wired up structurally (appName `"Crush"`, same as zai)
-but expected to just fail resolving `/Applications/Crush.app` too (see the
-"ali case study" above.
-
+instead.) 
 **Spike outcome (fill in after running verification step 12):**
 - `codex --identity=<name> app .` — TODO: does the launched Codex.app actually
   reflect the identity, or does it manage its own account independent of
@@ -54,10 +49,6 @@ but expected to just fail resolving `/Applications/Crush.app` too (see the
   ever changes. (Superseded finding: when zai's real binary was `opencode`
   — take 1 — a real `OpenCode.app` Homebrew cask DID exist but was untested;
   moot now.)
-- `ali --identity=<name> --desktop`: verified NEGATIVE as of 2026-08-07,
-  same basis as zai: no `Crush.app` exists on this machine, and ali's real
-  binary is the identical `crush` CLI. Same caveat: re-verify rather than
-  assume this stays negative if that ever changes.
 
 If either comes back negative: drop that mechanism and document here that
 desktop identity switching for that app can only be done via its own in-app

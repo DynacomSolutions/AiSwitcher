@@ -1,5 +1,4 @@
 import {
-  siAlibabacloud,
   siAnthropic,
   siDeepseek,
   siGooglegemini,
@@ -34,7 +33,6 @@ const PROVIDER_ICONS: Record<string, IconEntry> = {
   kimi: { icon: siMoonshotai, color: "#7dd3fc" },
   moonshot: { icon: siMoonshotai, color: "#7dd3fc" },
   zai: { icon: siZdotai, color: "#a78bfa" },
-  alibaba: { icon: siAlibabacloud, color: "#ff6a00" },
   google: { icon: siGooglegemini, color: "#8e75b2" },
   gemini: { icon: siGooglegemini, color: "#8e75b2" },
   deepseek: { icon: siDeepseek, color: "#7c9bfe" },
@@ -57,7 +55,6 @@ export const TOOL_PROVIDER: Record<string, string> = {
   kimi: "kimi",
   zai: "zai",
   zcode: "zai",
-  ali: "alibaba",
   pi: "pi",
   opencode: "opencode",
 };

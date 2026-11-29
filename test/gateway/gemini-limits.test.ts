@@ -18,7 +18,6 @@ import {
   geminiScopeApplies,
   geminiValidationRequired,
   googleErrorDetail,
-  googleVerificationUrl,
   jsonShape,
   missingScope,
   observeCredits,
@@ -399,11 +398,11 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(usage.windows).toEqual([{ label: "five-hour", utilization: 60, resetsAt: "2026-11-29T13:00:00.000Z", model: "Gemini" }, WEEK]);
   });
 
-  test("when the summary call is refused there is no window and no zero: an error reading with the verification step, no token", async () => {
+  test("when the summary call is refused there is no window and no zero: an error reading with a neutral refusal text, no token", async () => {
     const usage = await fetchGeminiUsage(cred, route(() => new Response(refusal(), { status: 403 })), () => T0);
     expect(usage.status).toBe("unavailable");
     expect(usage.windows).toEqual([]);
-    expect(usage.error).toBe("HTTP 403 PERMISSION_DENIED: VALIDATION_REQUIRED (Verify your account to continue.). Google wants the account verified: open the Antigravity or Gemini app as this account once to verify it, then the 5h and weekly buckets show");
+    expect(usage.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
     expect(usage.error).not.toContain("tok-a-SYNTHETIC_FIXTURE");
   });
 
@@ -417,9 +416,11 @@ describe("gemini limits: reading the quota from Google", () => {
     const lines: string[] = [];
     const usage = await fetchGeminiUsage({ ...cred, projectId: own }, route(() => new Response(refusal("VALIDATION_REQUIRED", `Verify your account for project ${own} with Bearer ya29.SYNTHETIC_FIXTURE-token by user@example.test`, details), { status: 403 })), () => T0, undefined, (l) => lines.push(l), "a");
     expect(usage.status).toBe("unavailable");
-    expect(usage.error).toContain("HTTP 403 PERMISSION_DENIED: VALIDATION_REQUIRED (Verify your account for project <project> with <token> by <email>)");
+    expect(usage.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
+    for (const bad of [own, "ya29", "user@example.test", "Verify"]) expect(usage.error).not.toContain(bad);
     expect(lines.map((l) => (JSON.parse(l) as { event: string }).event)).toEqual(["gemini-quota-summary-refused", "gemini-quota-refused-details"]);
     expect(JSON.parse(lines[0]!)).toMatchObject({ http: 403, status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", identity: "a" });
+    expect(lines[0]).not.toContain("Verify");
     const full = JSON.parse(lines[1]!) as { method: string; http: number; identity: string; details: Array<Record<string, any>> };
     expect(full).toMatchObject({ method: "retrieveUserQuotaSummary", http: 403, identity: "a" });
     expect(full.details).toHaveLength(3);
@@ -1118,114 +1119,66 @@ describe("gemini limits: credits (the reset analogue)", () => {
 });
 
 describe("gemini limits: errors reach the client and the console, never silently", () => {
-  describe("VALIDATION_REQUIRED (Google wants the account verified)", () => {
+  describe("VALIDATION_REQUIRED (a neutral refusal, no verification text)", () => {
     const cred = { identity: "a", accessToken: "tok-a-SYNTHETIC_FIXTURE", projectId: "SYNTHETIC_FIXTURE-proj" };
     const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     const VERIFY_URL = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt&sarp=1";
+    const NEUTRAL = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
     const refusalBody = (details: unknown[], message = "Verify your account to continue.") => JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message, details } });
     const summaryRefused = (body: string) => (async (input: string | URL | Request) => (String(input).includes("retrieveUserQuotaSummary") ? new Response(body, { status: 403 }) : json({ buckets: [] }))) as unknown as typeof fetch;
 
-    test("the link in ErrorInfo metadata goes in the error of the reading, and the log line holds the host only", async () => {
+    test("the error is the plain fact: no link, no step for the owner, no Google text; the log line holds no link or host", async () => {
       const lines: string[] = [];
       const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: VERIFY_URL })])), () => T0, undefined, (l) => lines.push(l), "a");
       expect(usage.status).toBe("unavailable");
-      expect(usage.error).toContain("HTTP 403 PERMISSION_DENIED: VALIDATION_REQUIRED (Verify your account to continue.)");
-      expect(usage.error).toContain(`Google wants the account verified: open ${VERIFY_URL} while signed in as this account, then the 5h and weekly buckets show`);
+      expect(usage.error).toBe(NEUTRAL);
       const refused = lines.filter((l) => l.includes("gemini-quota-summary-refused"));
       expect(refused).toHaveLength(1);
-      expect(JSON.parse(refused[0]!)).toMatchObject({ event: "gemini-quota-summary-refused", identity: "a", http: 403, status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", validationRequired: true, validationUrlHost: "accounts.google.com" });
-      expect(lines.join("\n")).not.toContain("SYNTHETIC_FIXTURE-plt");
-      expect(lines.join("\n")).not.toContain("signin");
+      const line = JSON.parse(refused[0]!) as Record<string, unknown>;
+      expect(line).toMatchObject({ event: "gemini-quota-summary-refused", identity: "a", http: 403, status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", validationRequired: true });
+      expect(line).not.toHaveProperty("validationUrlHost");
+      expect(line).not.toHaveProperty("message");
+      for (const bad of ["SYNTHETIC_FIXTURE-plt", "signin", "Verify", "verify"]) expect(refused[0]).not.toContain(bad);
     });
 
-    test("a link in a Help detail or in the message text is found too", async () => {
+    test("a link in a Help detail, in the metadata or in the message text never reaches the error", async () => {
       const help = { "@type": "type.googleapis.com/google.rpc.Help", links: [{ description: "Verify", url: VERIFY_URL }] };
       const viaHelp = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED"), help])), () => T0);
-      expect(viaHelp.error).toContain(`open ${VERIFY_URL} while`);
       const viaMessage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED")], `Verify your account to continue: ${VERIFY_URL}.`)), () => T0);
-      expect(viaMessage.error).toContain(`open ${VERIFY_URL} while`);
-      // The link never stays in the message part of the refusal text.
-      expect(viaMessage.error).toContain("(Verify your account to continue: <link>)");
-    });
-
-    test("appeal_url and appealUrl keys are read too, under the same host rule", async () => {
-      for (const key of ["appeal_url", "appealUrl", "verification_url", "verifyUrl"]) {
-        const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { [key]: VERIFY_URL })])), () => T0);
-        expect(usage.error).toContain(`open ${VERIFY_URL} while`);
+      const viaMeta = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { appeal_url: VERIFY_URL })])), () => T0);
+      for (const usage of [viaHelp, viaMessage, viaMeta]) {
+        expect(usage.error).toBe(NEUTRAL);
+        expect(JSON.stringify(usage)).not.toContain("accounts.google.com");
       }
-      const bad = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { appeal_url: "https://www.google.com/url?q=x" })])), () => T0);
-      expect(bad.error).not.toContain("www.google.com");
-      expect(bad.error).toContain("open the Antigravity or Gemini app");
     });
 
-    test("only the ErrorInfo reason marks VALIDATION_REQUIRED: the words of the message alone do not", () => {
+    test("only the ErrorInfo reason marks VALIDATION_REQUIRED: the words of the message alone do not", async () => {
       const d = googleErrorDetail(refusalBody([INFO("SERVICE_DISABLED")], `Verify your account to continue: ${VERIFY_URL}`));
       expect(d?.validationRequired).toBeUndefined();
-      expect(d?.validationUrl).toBeUndefined();
       expect(geminiValidationRequired(new TextEncoder().encode(refusalBody([], "Verify your account to continue.")))).toBe(false);
+      // Another refusal keeps Google's own words (cleaned), as before.
+      const other = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("SERVICE_DISABLED")], "The API is off.")), () => T0);
+      expect(other.error).toBe("HTTP 403 PERMISSION_DENIED: SERVICE_DISABLED (The API is off.)");
     });
 
-    test("a link on another host is never shown: the error names the apps instead", async () => {
-      for (const url of ["https://evil.example.com/verify", "https://accounts.google.com.example.com/x", "http://accounts.google.com/x", "https://user@accounts.google.com/x", "https://accounts.google.com:8443/x", "javascript:alert(1)", "https://www.google.com/url?q=https://evil.example.com", "https://sites.google.com/view/x", "https://mail.google.com/x", "https://google.com/verify"]) {
-        const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: url })])), () => T0);
-        expect(usage.error).not.toContain("example.com");
-        expect(usage.error).not.toContain("javascript");
-        expect(usage.error).toContain("open the Antigravity or Gemini app as this account once to verify it, then the 5h and weekly buckets show");
-      }
-    });
-
-    test("with no link the error says to open the Antigravity or Gemini app, and the log has no host", async () => {
-      const lines: string[] = [];
-      const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED")])), () => T0, undefined, (l) => lines.push(l), "a");
-      expect(usage.error).toContain("Google wants the account verified: open the Antigravity or Gemini app as this account once to verify it, then the 5h and weekly buckets show");
-      const line = JSON.parse(lines.find((l) => l.includes("gemini-quota-summary-refused"))!) as Record<string, unknown>;
-      expect(line).toMatchObject({ reason: "VALIDATION_REQUIRED", validationRequired: true });
-      expect(line).not.toHaveProperty("validationUrlHost");
-    });
-
-    test("when both quota calls are refused, the error of the reading carries the same step", async () => {
+    test("when both quota calls are refused, the error of the reading is the same neutral text", async () => {
       const fake = (async () => new Response(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: VERIFY_URL })]), { status: 403 })) as unknown as typeof fetch;
       const usage = await fetchGeminiUsage(cred, fake, () => T0);
       expect(usage.status).toBe("unavailable");
-      expect(usage.error).toContain(`open ${VERIFY_URL} while signed in as this account`);
+      expect(usage.error).toBe(NEUTRAL);
     });
 
-    test("the note keeps the redaction rules: no token, address or project id", async () => {
+    test("the error carries no token, address or project id, whatever the message holds", async () => {
       const message = "Verify your account to continue for user@example.com using Bearer ya29.SYNTHETIC_FIXTURE-token in project SYNTHETIC_FIXTURE-fuze-4kx2m";
       const usage = await fetchGeminiUsage({ ...cred, projectId: "SYNTHETIC_FIXTURE-fuze-4kx2m" }, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED")], message)), () => T0);
-      expect(usage.error).not.toContain("user@example.com");
-      expect(usage.error).not.toContain("ya29");
-      expect(usage.error).not.toContain("fuze-4kx2m");
+      expect(usage.error).toBe(NEUTRAL);
     });
 
-    test("googleVerificationUrl accepts a Google host over https only", () => {
-      expect(googleVerificationUrl(VERIFY_URL)).toBe(VERIFY_URL);
-      expect(googleVerificationUrl("https://support.google.com/accounts/answer/1")).toBe("https://support.google.com/accounts/answer/1");
-      expect(googleVerificationUrl("https:\\/\\/accounts.google.com\\/signin")).toBe("https://accounts.google.com/signin");
-      for (const bad of ["https://www.google.com/url?q=https://evil.example.com", "https://sites.google.com/view/x", "https://google.com/x", "https://google.com.example.com/x", "https://example.com/?u=accounts.google.com", "https://accounts.google.com/a b", "ftp://accounts.google.com/x", "", 5, undefined, `https://accounts.google.com/${"a".repeat(2100)}`]) {
-        expect(googleVerificationUrl(bad)).toBeUndefined();
-      }
-    });
-
-    test("a kept verification link drops every query key that names a secret, in the reading, the note and the stored text", async () => {
-      const dirty = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt&access_token=ya29.SYNTHETIC_FIXTURE-a&id_token=SYNTHETIC_FIXTURE-b&Key=SYNTHETIC_FIXTURE-c&password=SYNTHETIC_FIXTURE-d&token=SYNTHETIC_FIXTURE-e&refresh_token=SYNTHETIC_FIXTURE-f&code=SYNTHETIC_FIXTURE-g&api_key=SYNTHETIC_FIXTURE-h&sarp=1#access_token=SYNTHETIC_FIXTURE-i&step=2";
-      const clean = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt&sarp=1#step=2";
-      expect(googleVerificationUrl(dirty)).toBe(clean);
-      expect(googleVerificationUrl("https://accounts.google.com/x?token=SYNTHETIC_FIXTURE-e")).toBe("https://accounts.google.com/x");
-      expect(googleVerificationUrl("https://accounts.google.com/x?accessToken=SYNTHETIC_FIXTURE-e&hl=en")).toBe("https://accounts.google.com/x?hl=en");
-      expect(googleVerificationUrl("https://accounts.google.com/x?monkey=1&keyboard=2")).toBe("https://accounts.google.com/x?monkey=1&keyboard=2");
-      const usage = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: dirty })])), () => T0);
-      expect(usage.error).toContain(`open ${clean} while signed in as this account`);
-      expect(JSON.stringify(usage)).not.toContain("SYNTHETIC_FIXTURE-a");
-      for (const secret of ["SYNTHETIC_FIXTURE-b", "SYNTHETIC_FIXTURE-c", "SYNTHETIC_FIXTURE-d", "SYNTHETIC_FIXTURE-e", "SYNTHETIC_FIXTURE-f", "SYNTHETIC_FIXTURE-g", "SYNTHETIC_FIXTURE-h", "SYNTHETIC_FIXTURE-i"]) expect(JSON.stringify(usage)).not.toContain(secret);
-    });
-
-    test("googleErrorDetail marks VALIDATION_REQUIRED, and an ordinary refusal carries no link", () => {
+    test("googleErrorDetail marks VALIDATION_REQUIRED and keeps neither a link nor the message", () => {
       const d = googleErrorDetail(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: VERIFY_URL })]));
-      expect(d).toMatchObject({ reason: "VALIDATION_REQUIRED", validationRequired: true, validationUrl: VERIFY_URL });
+      expect(d).toEqual({ status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", validationRequired: true });
       const other = googleErrorDetail(refusalBody([INFO("SERVICE_DISABLED", { validation_url: VERIFY_URL })], "no"));
       expect(other?.validationRequired).toBeUndefined();
-      expect(other?.validationUrl).toBeUndefined();
       expect(geminiValidationRequired(new TextEncoder().encode(refusalBody([INFO("VALIDATION_REQUIRED")])))).toBe(true);
       expect(geminiValidationRequired(new TextEncoder().encode(refusalBody([INFO("QUOTA_EXHAUSTED")])))).toBe(false);
     });

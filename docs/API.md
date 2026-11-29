@@ -104,9 +104,42 @@ It checks project usage every 120 seconds. Pending usage snapshots use shorter i
 
 `GET /api/processes`
 
-Scans the process table for running agent CLIs and attributes each to its AIS
-identity. The wrapper's session sidecar (`<tool> __session-sidecar`) is a helper
-and is not listed. Each record says where the agent runs and who it runs as:
+Gives the count of running agents and the agent processes of the console pod.
+
+**The count is `gateway`.** Agent sessions run in many pods, and the console sees only
+its own process table. So the console counts agents from the gateway session ledger
+(admin `GET /usage/sessions`). The rule is one exported constant,
+`AGENT_ACTIVE_WINDOW_MS` in `src/server/gateway-agents.ts`: an agent is running when
+the gateway served a request of its session in the last 10 minutes. The widget panel
+`agents` counts with the same code, so both show one number. The ledger writes a row
+when a request ends, and the admin API has no in-flight count (the
+`ais_gateway_inflight_requests` gauge is per replica on the proxy listener), so the
+window also covers a request that is still in flight. A client that sends no session
+id is not in the ledger and is not counted.
+
+- `gateway.total`: the number of running agents, or `null` when the ledger cannot be
+  read. `null` always comes with `gateway.error`; a failed read is never `0`.
+- `gateway.rule` and `gateway.windowMinutes`: the rule as text, for example
+  `gateway sessions active in the last 10 min`, and its window.
+- `gateway.groups`: one entry per gateway app and provider: `app`, `provider`,
+  `sessions`, `identities` (the account that served the latest request of each session,
+  with the sessions it serves now, most first) and `lastSeen`. The sessions of all
+  groups add up to `total`.
+- `gateway.sessions`: the running sessions themselves, newest request first: `sessionId`, `app`,
+  `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`
+  and `requests`. It is the list behind `total` and `groups`.
+- `gateway.truncated`: true when the admin cut its session list (at 1000 sessions).
+  `total` stays complete; `groups` then cover the newest sessions only.
+- `gateway.asOf`: when the count was read. One read serves every caller for 10 seconds.
+
+**`processes` and `scannedAt` stay as before** and describe the console node only. The
+console pod shares the process table of its node (`hostPID`), so the rows are the agent
+processes of that one node, and never the gateway (`ais gateway serve` or `local`), the console (`ais web`) or a session sidecar. They
+are never part of `gateway.total`. A client that read `processes.length` as the number
+of running agents must read `gateway.total` instead.
+
+Each record of `processes` says where the agent runs and who it runs as. The wrapper's
+session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
 
 - `pool`: name of the registered swap pool the agent runs through, or `null` for a direct login.
 - `identity`: the real login now. A direct login is itself. For a pool it is the
@@ -133,7 +166,24 @@ and is not listed. Each record says where the agent runs and who it runs as:
 
 ```jsonc
 {
-  "processes": [
+  "gateway": {
+    "source": "gateway-sessions",
+    "rule": "gateway sessions active in the last 10 min",
+    "windowMinutes": 10,
+    "total": 5,                // null with "error" set when the ledger cannot be read
+    "groups": [
+      { "app": "agents-claude", "provider": "claude", "sessions": 3,
+        "identities": [{ "identity": "alice", "sessions": 2 }, { "identity": "bob", "sessions": 1 }],
+        "lastSeen": "2026-11-30T01:59:00.000Z" },
+      { "app": "agents-codex", "provider": "codex", "sessions": 2,
+        "identities": [{ "identity": "carol", "sessions": 2 }],
+        "lastSeen": "2026-11-30T01:55:00.000Z" }
+    ],
+    "truncated": false,
+    "error": null,
+    "asOf": "2026-11-30T02:00:00.000Z"
+  },
+  "processes": [             // the console node only, never counted
     {
       "pid": 4242,
       "tool": "claude",          // best-effort binary basename match
@@ -351,7 +401,7 @@ Mutations (all return the updated registry entry; body is JSON):
 | `POST /api/identities/:tool/:name/retire` | – |
 | `POST /api/identities/:tool/:name/unretire` | – |
 
-`apiKey` (zai/ali create only) is forwarded to the respective auth writer and
+`apiKey` (zai create only) is forwarded to the respective auth writer and
 never persisted anywhere else. Registry edits persist atomically via the
 existing store. Deleting an identity never touches its configDir on disk.
 
@@ -484,7 +534,7 @@ A row carries `plan` (short display label, e.g. `"Max 20x"`, `"Pro"`,
 `"Team"`, `"Plus"`, `"Standard"`, `"Max"`, `"Go"`, `"Promax"`) only when
 real wire data names the account plan: claude's profile plan (type and
 rate-limit tier), codex's `planType`, kimi's `user.membership.level`, zai's
-quota `data.level`, or an active OpenCode Go quota read. Grok and ali expose
+quota `data.level`, or an active OpenCode Go quota read. Grok exposes
 no plan on their wires, so their rows never carry one.
 
 Codex maps its `planType` in three steps. A known name keeps its short
@@ -578,7 +628,7 @@ group: every row and every stat shows at its real size.
 |---|---|---|
 | `limits` | 5-hour, weekly, monthly and other windows per provider and identity (from `/api/limits`). Pools and retired identities are left out. Warn at 0.8, crit at 0.95. A failed read is a row with status `unknown`. | 300 |
 | `identities` | Login state per identity (from `/api/auth`). Stats count logged in, expiring, expired and not logged in. Retired identities and swap pools are left out. | 300 |
-| `agents` | Running agent sessions (from `/api/processes`; link `/dashboard`): a stat per tool, a row per session with tool, pool, identity and age (row fields `tool`, `pool`, `identity`, `identitySource`, `sessionId`, `activeIdentity`, `identities` are optional extras; `detail` is `pool / identity` for a pool agent), and a `tables` entry "Agents" with the columns pool, identity, tool, identitySource, accounts (for example `bob 1 turn, alice 2 turns`) and age. | 60 |
+| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
@@ -751,7 +801,7 @@ After 60 seconds the provider reads that are not done show a `timeout` stage and
 Without a gateway admin, both routes answer `{ "configured": false }`.
 
 `id` is `<provider>.<identity>` for an identity and `pool.<provider>` for the pool of a provider that has a pool app. An identity key has no dot.
-A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `ali`, `opencode`, `gemini`.
+A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `opencode`, `gemini`.
 
 The index answers `{ configured, generatedAt, rows: [{ id, provider, kind, name, members?, upstreamOk, upstreamCount, upstreamFailedStage?, apps, mismatches }] }`.
 `mismatches` counts the apps whose list differs or fails (a revoked app is not counted). It counts a failed provider read once when the entry has no app to compare.
@@ -782,7 +832,6 @@ Stages are `credential` (login found), `upstream` (the provider request: `status
 `errorClass` is one of `credential`, `unauthorised`, `forbidden`, `not_found`, `rate_limited`, `server_error`, `timeout`, `network`, `bad_body`, `other`. `detail` is a fixed sentence or the provider's own error text, redacted and cut to 300 characters.
 `verdict` is `match`, `diff` (`missing`: provider models the app does not list; `extra`: models the app lists and the provider does not offer), `app_error`, `upstream_error` (the provider list failed, so there is no comparison) or `revoked`.
 A failure is a row with its stage. A failed read never becomes an empty list. `fingerprint` is the first 12 hex characters of the SHA-256 of the access token. The answer holds no token, header or login path.
-For `ali` the provider has no list endpoint: both lists come from the AIS model list.
 The web page keeps `provider`, `diff=1` and `app` as query keys with history replace; the identity or pool is the path (`/models/<id>`).
 
 ### Usage
@@ -930,6 +979,51 @@ decoded by walking the host filesystem; a folder that no longer exists keeps
 Same shape as `ais resume --json`: `ToolResumeResult[]` flattened into
 `{ results: [...] }`.
 
+### Agent sessions of every node
+
+`GET /api/sessions/gateway?days=7&active=1&provider=&identity=`
+
+Active and historical agent sessions from the gateway session ledger (admin
+`GET /usage/sessions`), from every node. The folders of the console pod hold no
+transcript of an agent that runs in another pod, so the ledger is the list. `days` is the
+lookback (default 7, clamped to 1 to 30). `active=1` keeps the sessions with a request in
+the agent window (`rule`, 10 minutes, the same rule as the running-agent count).
+`provider` filters by provider; `identity` matches the account that served the latest
+request or any account that served the session.
+
+```jsonc
+{
+  "sessions": [                      // newest request first
+    {
+      "sessionId": "6cc07c23-4501-42cb-ba6e-3c14d864219e",  // the id the tool sends to the gateway
+      "app": "agents-claude", "provider": "claude",
+      "identity": "alice",           // the account that served the latest request
+      "identities": [{ "identity": "alice", "requests": 4, "firstSeen": "...", "lastSeen": "..." }],
+      "client": "claude-cli",        // or null
+      "startedAt": "2026-11-30T01:28:00.000Z",
+      "lastRequestAt": "2026-11-30T01:58:00.000Z",
+      "requests": 4, "failedRequests": 1,
+      "active": true,
+      "transcript": { "status": "not-served", "node": null, "note": "transcript on node unknown node: not served yet" }
+    }
+  ],
+  "total": 1, "activeCount": 1, "truncated": false,
+  "days": 7, "rule": "gateway sessions active in the last 10 min",
+  "error": null,                     // set, with total null and no sessions, when the ledger cannot be read
+  "asOf": "2026-11-30T02:00:00.000Z"
+}
+```
+
+The answer is HTTP 200 also when the ledger fails, so a client shows the `error` and never an
+empty list.
+
+**Transcript.** The transcript of an agent session is a file on the node of its agent pod. The
+console does not serve it in this release. Every row has `transcript` with `status`
+`not-served`, `node` (the node when the ledger names one, else `null`) and `note`, exactly
+`transcript on node <node>: not served yet` (`unknown node` when `node` is `null`). The gateway
+admin does not report a node today; the console reads an optional `node` string on a session
+when the admin sends one.
+
 ### Session trees
 
 `GET /api/sessions/tree?tool=&identity=&days=30&active=1`
@@ -1005,7 +1099,7 @@ Contract notes (the WebUI codes against these):
   `sessions.updated_at`); it is best-effort by design.
 - Per-tool support: claude (subagent sidecar files), codex
   (`parent_thread_id` rollout threads, incl. guardian-review threads),
-  kimi (`agents/<dir>` wire files), crush-backed zai/ali
+  kimi (`agents/<dir>` wire files), crush-backed zai
   (`sessions.parent_session_id`, provider-scoped), pi and grok are FLAT
   (the tools record no parent links; all nodes are roots); opencode
   answers `unavailable` ("no session tree reader implemented").
@@ -1073,8 +1167,8 @@ Contract notes:
   (trailing ellipsis); `atMs` (epoch ms) is present only when the tool
   records per-entry times (grok records none); `tokens` (input+output)
   only where the tool records per-message usage (claude, pi).
-- Per-tool support matches the tree (claude, codex, pi, grok, kimi, zai,
-  ali); opencode answers `400` with an honest "no reader" message.
+- Per-tool support matches the tree (claude, codex, pi, grok, kimi, zai);
+  opencode answers `400` with an honest "no reader" message.
 
 ### Session ingest (gateway admin API)
 
@@ -1197,8 +1291,8 @@ Per identity/tool auth health. States: `ok` (logged in), `expiring`,
 (identity retired: not probed, `kind: "none"`, no fixes). `expiresAt` is
 an ISO timestamp read from the stored credential where its shape exposes one
 (claude `.credentials.json`, codex `auth.json` JWTs, kimi OAuth expiry,
-pi/opencode `auth.json`); ali's entry carries `lastRefreshAt`/`refreshError`
-from the daemon-side refresh scheduler instead.
+pi/opencode `auth.json`); an entry also carries `lastRefreshAt`/`refreshError`
+from the daemon-side refresh scheduler.
 
 ```jsonc
 {
@@ -1211,8 +1305,8 @@ from the daemon-side refresh scheduler instead.
       "detail": "token expires in 3h (refresh happens on next live fetch)",
       "fixable": ["refresh", "login"],
       "expiresAt": "2026-09-10T12:00:00.000Z",
-      "lastRefreshAt": "2026-09-10T02:00:00.000Z",  // ali only
-      "refreshError": null                           // ali only
+      "lastRefreshAt": "2026-09-10T02:00:00.000Z",
+      "refreshError": null                         
     }
   ]
 }
@@ -1222,8 +1316,7 @@ Actions (all POST, JSON bodies):
 
 | Route | Body | Effect |
 |---|---|---|
-| `POST /api/auth/zai-key` | `{ tool: "zai"\|"ali", identity, apiKey }` | writes crush.json provider entry |
-| `POST /api/auth/ali-cookie` | `{ identity, cookie }` | writes console-cookie.txt |
+| `POST /api/auth/zai-key` | `{ tool: "zai", identity, apiKey }` | writes crush.json provider entry |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
 | `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |
@@ -1248,8 +1341,7 @@ works on a headless machine. Per tool:
 - **pi / opencode** — no daemon-managed flow (pi has no login subcommand;
   opencode's prompts are not scriptable): the response is a terminal
   handoff instead.
-- **zai / ali** — no login flow by design: use the api-key / ali-cookie
-  actions.
+- **zai** — no login flow by design: use the api-key action.
 - **gemini** (Google One AI, Antigravity): run by the console itself, no CLI.
   `POST /api/auth/login {"tool":"gemini","identity":"<name>"}` answers
   `kind: "managed"` with a flow whose `toolName` is `"gemini"`, `mode` is
@@ -1310,8 +1402,7 @@ finishing. Flows time out after 15 minutes; error text is redacted
 (token-shaped runs are stripped). Poll `/api/auth/flows/:id` about every
 1.5s while a flow is active.
 
-Credential renewal (`AuthRefreshScheduler`, daemon-side; ali console cookies
-today):
+Credential renewal (`AuthRefreshScheduler`, daemon-side; OAuth grants):
 
 `GET /api/auth/refresh` returns one status row per refreshable identity:
 
@@ -1319,11 +1410,11 @@ today):
 {
   "results": [
     {
-      "tool": "ali",
+      "tool": "codex",
       "identity": "personal",
       "lastAttemptAt": "2026-09-10T01:38:14.927Z",
       "lastSuccessAt": "2026-09-05T10:30:56.178Z",
-      "lastError": "the auth browser is not signed in to the Alibaba console",
+      "lastError": "the login was revoked",
       "consecutiveFailures": 41,   // reset to 0 by any success; the UI escalates at >= 3
       "running": false
     }
@@ -1341,7 +1432,7 @@ Whitelisted editable roots:
 
 - `~/.ais` (shared skills, hooks, AGENTS.md, STANDING-DEFAULTS.md, config)
 - Each existing tool container dir (`~/.claude`, `~/.codex`, `~/.grok`,
-  `~/.kimi-code`, `~/.zai`, `~/.ali`, Pi dir)
+  `~/.kimi-code`, `~/.zai`, Pi dir)
 - Each registered identity's configDir (covers custom locations), retired
   identities included (labelled "(retired)")
 

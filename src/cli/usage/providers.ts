@@ -18,10 +18,6 @@ const PROVIDER_ALIASES: Record<string, string> = {
   // disk) — both spellings must collapse onto the same upstream.
   "zai_coding_plan": "zai",
   "zai-coding-plan": "zai",
-  alibaba: "alibaba",
-  "alibaba-plan": "alibaba",
-  "alibaba_token_plan": "alibaba",
-  "alibaba-token-plan": "alibaba",
   "opencode-go": "opencode-go",
   // tokscale's opencode client spells the Go plan with an UNDERSCORE, and
   // can also emit comma-joined multi-plan strings for a single model entry
@@ -47,7 +43,6 @@ const PROVIDER_LABELS: Record<string, string> = {
   xai: "xAI",
   kimi: "Kimi",
   zai: "Z.ai",
-  alibaba: "Alibaba",
   "opencode-go": "OpenCode Go",
   opencode: "OpenCode",
   "aws-bedrock": "AWS Bedrock",
@@ -94,8 +89,6 @@ export function providerForTool(toolName: ToolConfig["toolName"] | "gemini"): st
       return "kimi";
     case "zai":
       return "zai";
-    case "ali":
-      return "alibaba";
     case "opencode":
       // Multi-provider client (like pi): its sessions record the real
       // upstream per message, so there is no single fallback — this is

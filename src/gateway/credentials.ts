@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { codexAccountOf, jwtAccountId, parseCodexAuth, readCodexAuthText } from "../identities/codex-auth.ts";
-import { readAliApiKey } from "../identities/ali-auth.ts";
 import { isGatewayAccessToken } from "../identities/claude-gateway-entry.ts";
 import { nativeStorePathFor } from "../identities/oauth-reconcile.ts";
 import { isMemberStoreTool, memberDir, memberStoreEnabled, memberStoreRoot } from "../identities/gateway-members.ts";
@@ -31,7 +30,6 @@ import {
 } from "../identities/gemini-grant.ts";
 import { GeminiLoginError, isGoogleBlock } from "../identities/gemini-oauth.ts";
 import {
-  ALI_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
   GROK_CONFIG,
@@ -96,7 +94,6 @@ export class RefreshCooldownError extends Error {
  * - `<tool> --identity=<name>` launches the tool under that identity (src/shared/cli-args.ts IDENTITY_PREFIXES,
  *   src/cli/launch.ts shimLaunchArgs); the login step inside it comes from REFRESH_HINTS in
  *   src/identities/oauth-refresh.ts (claude: `/login`; codex and grok: `<tool> login`; kimi: just run it).
- * - ali is the only tool with `ais auth login` (src/cli/auth/dispatch.ts, src/cli/identities/retire.ts).
  * - zai: docs/agents/history.md (`zai --identity=<name> auth login`).
  */
 export function loginCommand(provider: GatewayProvider, identity: string): string {
@@ -108,8 +105,6 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `${provider} --identity=${identity} login`;
     case "kimi":
       return `kimi --identity=${identity}, then sign in when it asks`;
-    case "ali":
-      return `ais auth login ${identity} --tool=ali`;
     case "zai":
       return `zai --identity=${identity} auth login`;
     case "opencode":
@@ -146,7 +141,6 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
   grok: GROK_CONFIG,
   kimi: KIMI_CONFIG,
   zai: ZAI_CONFIG,
-  ali: ALI_CONFIG,
   opencode: OPENCODE_CONFIG,
 };
 
@@ -263,7 +257,6 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
     case "kimi":
       return join(dir, "credentials", "kimi-code.json");
     case "zai":
-    case "ali":
       return join(dir, "crush.json");
     case "opencode":
       return join(dir, "data", "opencode", "auth.json");
@@ -306,10 +299,6 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
     }
     case "zai": {
       const key = await readZaiApiKey(dir);
-      return key ? { identity, accessToken: key } : undefined;
-    }
-    case "ali": {
-      const key = await readAliApiKey(dir);
       return key ? { identity, accessToken: key } : undefined;
     }
     case "gemini": {

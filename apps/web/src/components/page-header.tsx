@@ -19,10 +19,10 @@ export function PageHeader({
 }) {
   return (
     <div className={cn("flex flex-wrap items-end justify-between gap-3", className)}>
-      <div className="space-y-1">
+      <div className="min-w-0 max-w-full space-y-1">
         <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
         {description ? (
-          <p className="text-sm text-muted-foreground">{description}</p>
+          <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{description}</p>
         ) : null}
       </div>
       <div className="flex max-w-full flex-wrap items-center gap-x-3 gap-y-2">

@@ -26,6 +26,7 @@ import type {
   RetireResultDto,
   SessionsResponse,
   SessionTreeResponse,
+  GatewaySessionsResponse,
   SpendGuardResponse,
   StatusResponse,
   ToolName,
@@ -264,6 +265,14 @@ export const api = {
       active: active ? "1" : undefined,
     })),
 
+  getGatewaySessions: (provider?: string, identity?: string, days?: number, active?: boolean) =>
+    request<GatewaySessionsResponse>(withParams("/api/sessions/gateway", {
+      provider,
+      identity,
+      days: days !== undefined ? String(days) : undefined,
+      active: active ? "1" : undefined,
+    })),
+
   getSessionTranscript: (tool: string, identity: string, id: string, tail?: number) =>
     request<TranscriptResponse>(withParams("/api/sessions/transcript", {
       tool,
@@ -286,10 +295,8 @@ export const api = {
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/submit`, { method: "POST", body: { code } }),
   cancelLoginFlow: (flowId: string) =>
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/cancel`, { method: "POST", body: {} }),
-  setZaiKey: (tool: "zai" | "ali", identity: string, apiKey: string) =>
+  setZaiKey: (tool: "zai", identity: string, apiKey: string) =>
     request<unknown>("/api/auth/zai-key", { method: "POST", body: { tool, identity, apiKey } }),
-  setAliCookie: (identity: string, cookie: string) =>
-    request<unknown>("/api/auth/ali-cookie", { method: "POST", body: { identity, cookie } }),
 
   getFileRoots: () => request<{ roots: FileRoot[] }>("/api/files/roots"),
   getFileTree: (root: string, path?: string) =>

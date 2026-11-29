@@ -103,7 +103,7 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
     resolveIdentity: async (toolName: ToolConfig["toolName"]) => {
       const cfg: ToolConfig = {
         toolName,
-        realBinaryName: toolName === "zai" || toolName === "ali" ? "crush" : (toolName as ToolConfig["realBinaryName"]),
+        realBinaryName: toolName === "zai" ? "crush" : (toolName as ToolConfig["realBinaryName"]),
         envVarName: toolName === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME",
         globalMemoryProjection: toolName === "claude" ? "claude-append-file" : "codex-developer-instructions",
         identitiesJsonPath: "/tmp/does-not-matter.json",

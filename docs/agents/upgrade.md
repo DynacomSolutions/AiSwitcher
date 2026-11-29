@@ -61,7 +61,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 92
   `linux-x64` has a pin: another platform fails with a clear reason. A new release needs a new pin in a pull request.
   Since the parallel-status redesign (2026-09), the upgrades themselves run
   CONCURRENTLY: `planUpgrades` checks every shim, then groups specs by
-  installer key so identical physical installers (zai/ali) collapse onto one
+  installer key so identical physical installers collapse onto one
   leader whose followers await its result, and `runUpgradeWithDeps` starts
   all leaders at once. A tool's failure never aborts its siblings; the
   overall exit code is non-zero when any tool failed, and a cancellation

@@ -35,7 +35,6 @@ describe("provider adapters", () => {
       kimi: { authorization: "Bearer SYNTHETIC_FIXTURE-kimi-access-0001" },
       grok: { authorization: "Bearer SYNTHETIC_FIXTURE-grok-access-0001" },
       zai: { authorization: "Bearer SYNTHETIC_FIXTURE-zai-key-0001" },
-      ali: { "x-api-key": "SYNTHETIC_FIXTURE-ali-key-0001" },
       opencode: { authorization: "Bearer SYNTHETIC_FIXTURE-opencode-key-0001" },
       // Gemini is a pass-through: the adapter sets the member's token and nothing else (the client's own headers go on).
       gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001" },
@@ -47,7 +46,7 @@ describe("provider adapters", () => {
   });
 
   test("gateway token headers are stripped", () => {
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const) {
       const strip = adapterFor(provider).stripRequestHeaders;
       expect(strip).toContain("authorization");
       expect(strip).toContain("x-api-key");
@@ -67,7 +66,7 @@ describe("provider adapters", () => {
     const headers = new Headers({
       Authorization: "x", "X-Api-Key": "x", "API-Key": "x", "X-Goog-Api-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
     });
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "ali", "opencode", "gemini"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const) {
       const copy = new Headers(headers);
       for (const name of adapterFor(provider).stripRequestHeaders) copy.delete(name);
       expect([...copy.keys()]).toEqual(["content-type"]);
@@ -78,7 +77,6 @@ describe("provider adapters", () => {
     expect(adapterFor("claude").upstreamBase("anthropic")).toBe("https://api.anthropic.com");
     expect(adapterFor("zai").upstreamBase("openai")).toBe("https://api.z.ai/api/coding/paas/v4");
     expect(adapterFor("zai").upstreamBase("anthropic")).toBe("https://api.z.ai/api/anthropic");
-    expect(adapterFor("ali").upstreamBase("anthropic")).toBe("https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic");
     expect(adapterFor("codex").upstreamBase("openai")).toBe("https://chatgpt.com/backend-api/codex");
     expect(adapterFor("kimi").upstreamBase("anthropic")).toBe("https://api.kimi.com/coding");
     expect(adapterFor("kimi").upstreamBase("openai")).toBe("https://api.kimi.com/coding/v1");
@@ -87,7 +85,6 @@ describe("provider adapters", () => {
   });
 
   test("unsupported provider and style pairs throw a clear error", () => {
-    expect(() => adapterFor("ali").upstreamBase("openai")).toThrow(/ali.*openai/);
     expect(() => adapterFor("opencode").upstreamBase("anthropic")).toThrow(/opencode.*anthropic/);
     expect(() => adapterFor("gemini").upstreamBase("openai")).toThrow(/gemini.*openai/);
   });
@@ -95,7 +92,7 @@ describe("provider adapters", () => {
   test("refreshable flag and usage style", () => {
     // Gemini refreshes through the console sign-in's ensureFreshGeminiGrant (credentials.ts), so the 401 retry path applies to it.
     expect(["claude", "codex", "kimi", "grok", "gemini"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([true, true, true, true, true]);
-    expect(["zai", "ali", "opencode"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([false, false, false]);
+    expect(["zai", "opencode"].map((p) => adapterFor(p as GatewayProvider).refreshable)).toEqual([false, false]);
     expect(adapterFor("gemini").usageStyle("gemini")).toBe("gemini");
     expect(adapterFor("claude").usageStyle("anthropic")).toBe("anthropic");
     expect(adapterFor("codex").usageStyle("openai")).toBe("openai-responses");

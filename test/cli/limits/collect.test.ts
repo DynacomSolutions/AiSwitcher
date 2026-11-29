@@ -38,7 +38,7 @@ describe("pendingLimitResult", () => {
       mkdirSync(piDir, { recursive: true });
       mkdirSync(join(ocDir, "data", "opencode"), { recursive: true });
       writeFileSync(join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "oauth" }, zai: { key: "k" }, "opencode-go": { key: "k" } }));
-      writeFileSync(join(ocDir, "data", "opencode", "auth.json"), JSON.stringify({ alibaba_token_plan: { key: "k" }, zai_coding_plan: { key: "k" } }));
+      writeFileSync(join(ocDir, "data", "opencode", "auth.json"), JSON.stringify({ other_plan: { key: "k" }, zai_coding_plan: { key: "k" } }));
       const pi = await pendingLimitResult({ toolName: "pi", identity: { ...identity("a"), configDir: piDir } });
       const oc = await pendingLimitResult({ toolName: "opencode", identity: { ...identity("a"), configDir: ocDir } });
       expect(pi.map((r) => r.provider)).toEqual(["zai", "opencode-go"]);

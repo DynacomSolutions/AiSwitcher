@@ -62,7 +62,7 @@ describe("gateway ownership beyond claude", () => {
 
   test("a tool the gateway does not serve is never claimed", async () => {
     process.env.AIS_GATEWAY_OWNER = "0";
-    for (const tool of ["zai", "ali", "opencode", "pi", "nonsense"]) {
+    for (const tool of ["zai", "opencode", "pi", "nonsense"]) {
       expect(isGatewayServedTool(tool)).toBe(false);
       expect(await listGatewayManagedAccounts(registry, tool)).toEqual([]);
       expect(await isGatewayManagedHere(tool, "live", registry)).toBe(false);

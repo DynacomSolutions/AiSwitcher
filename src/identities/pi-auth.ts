@@ -2,7 +2,7 @@ import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isGatewayManagedHere } from "./gateway-managed.ts";
 
-export type PiCredentialSource = "claude" | "codex" | "grok" | "kimi" | "zai" | "ali";
+export type PiCredentialSource = "claude" | "codex" | "grok" | "kimi" | "zai";
 
 export interface PiCredentialSourceDirs {
   claude?: string;
@@ -10,7 +10,6 @@ export interface PiCredentialSourceDirs {
   grok?: string;
   kimi?: string;
   zai?: string;
-  ali?: string;
   /** OpenCode Go is already a native Pi provider, so unlike the six
    * provider-specific AIS registries above it only needs its API key copied
    * into this Pi identity. The CLI obtains this through a masked prompt or
@@ -56,7 +55,6 @@ export interface PiCredentialImportResult {
   /** pi providers left out because the cluster gateway owns that login. */
   skippedOwned: string[];
   authPath: string;
-  modelsPath?: string;
 }
 
 function object(value: unknown, context: string): JsonObject {
@@ -148,37 +146,6 @@ function providerApiKey(json: JsonObject, provider: string, context: string): st
   return string(entry.api_key, `${context}.providers.${provider}.api_key`);
 }
 
-function alibabaModels(json: JsonObject): JsonObject {
-  const providers = object(json.providers, "Alibaba Crush config providers");
-  const provider = object(providers.alibaba, "Alibaba Crush provider");
-  const rawModels = Array.isArray(provider.models) ? provider.models : [];
-  if (rawModels.length === 0) throw new Error("Alibaba Crush provider has no configured models");
-  const models = rawModels.map((raw, index) => {
-    const model = object(raw, `Alibaba model ${index}`);
-    const supportsAttachments = model.supports_attachments === true;
-    return {
-      id: string(model.id, `Alibaba model ${index}.id`),
-      ...(typeof model.name === "string" ? { name: model.name } : {}),
-      reasoning: model.can_reason === true,
-      input: supportsAttachments ? ["text", "image"] : ["text"],
-      ...(typeof model.context_window === "number" ? { contextWindow: model.context_window } : {}),
-      ...(typeof model.default_max_tokens === "number" ? { maxTokens: model.default_max_tokens } : {}),
-      cost: {
-        input: typeof model.cost_per_1m_in === "number" ? model.cost_per_1m_in : 0,
-        output: typeof model.cost_per_1m_out === "number" ? model.cost_per_1m_out : 0,
-        cacheRead: typeof model.cost_per_1m_in_cached === "number" ? model.cost_per_1m_in_cached : 0,
-        cacheWrite: typeof model.cost_per_1m_out_cached === "number" ? model.cost_per_1m_out_cached : 0,
-      },
-    };
-  });
-  return {
-    baseUrl: string(provider.base_url, "Alibaba Crush provider base_url"),
-    api: "anthropic-messages",
-    authHeader: true,
-    models,
-  };
-}
-
 async function writeSensitiveJsonAtomic(path: string, value: JsonObject): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.ais-${process.pid}-${crypto.randomUUID()}`;
@@ -203,11 +170,9 @@ export async function readPiCredentialSources(
 ): Promise<{
   credentials: Record<string, PiCredential>;
   providers: string[];
-  alibabaProvider?: JsonObject;
 }> {
   const auth: Record<string, PiCredential> = {};
   const providers: string[] = [];
-  let alibabaProvider: JsonObject | undefined;
 
   if (sourceDirs.claude) {
     auth.anthropic = claudeCredential(await readJson(join(sourceDirs.claude, ".credentials.json")));
@@ -232,21 +197,12 @@ export async function readPiCredentialSources(
     auth.zai = { type: "api_key", key: providerApiKey(json, "zai", "ZAI Crush config") };
     providers.push("zai");
   }
-  if (sourceDirs.ali) {
-    const json = await readJson(join(sourceDirs.ali, "crush.json"));
-    auth["alibaba-plan"] = {
-      type: "api_key",
-      key: providerApiKey(json, "alibaba", "Alibaba Crush config"),
-    };
-    alibabaProvider = alibabaModels(json);
-    providers.push("alibaba-plan");
-  }
   if (sourceDirs.opencodeGoApiKey) {
     auth["opencode-go"] = { type: "api_key", key: sourceDirs.opencodeGoApiKey };
     providers.push("opencode-go");
   }
 
-  return { credentials: auth, providers, ...(alibabaProvider !== undefined ? { alibabaProvider } : {}) };
+  return { credentials: auth, providers };
 }
 
 /**
@@ -264,7 +220,7 @@ export async function importPiCredentials(
   const authPath = join(piConfigDir, "auth.json");
   const auth = (await Bun.file(authPath).exists()) ? await readJson(authPath) : {};
   const { sourceDirs, skippedOwned } = await withoutGatewayOwned(supplied, names);
-  const { credentials, providers, alibabaProvider } = await readPiCredentialSources(sourceDirs);
+  const { credentials, providers } = await readPiCredentialSources(sourceDirs);
   if (providers.length === 0) {
     throw new Error(skippedOwned.length > 0 ? `Nothing to import: the cluster gateway owns the login for ${skippedOwned.join(", ")}, so it is never copied into pi` : "No Pi credential sources were supplied");
   }
@@ -273,26 +229,7 @@ export async function importPiCredentials(
   }
   await writeSensitiveJsonAtomic(authPath, auth);
 
-  let modelsPath: string | undefined;
-  if (alibabaProvider) {
-    modelsPath = await mergeAlibabaCatalogue(piConfigDir, alibabaProvider);
-  }
-
-  return { providers, skippedOwned, authPath, ...(modelsPath ? { modelsPath } : {}) };
-}
-
-/** Writes the Alibaba provider catalogue into the identity's models.json
- * (mode 0600), preserving every other configured provider. */
-async function mergeAlibabaCatalogue(piConfigDir: string, alibabaProvider: JsonObject): Promise<string> {
-  const modelsPath = join(piConfigDir, "models.json");
-  const models = (await Bun.file(modelsPath).exists()) ? await readJson(modelsPath) : {};
-  const configuredProviders =
-    typeof models.providers === "object" && models.providers !== null && !Array.isArray(models.providers)
-      ? (models.providers as JsonObject)
-      : {};
-  models.providers = { ...configuredProviders, "alibaba-plan": alibabaProvider };
-  await writeSensitiveJsonAtomic(modelsPath, models);
-  return modelsPath;
+  return { providers, skippedOwned, authPath };
 }
 
 export interface PiSyncPlanEntry {
@@ -306,10 +243,6 @@ export interface PiSyncPlan {
   kept: string[];
   /** Providers written into auth.json now. */
   added: string[];
-  /** Whether models.json needs the Alibaba catalogue merge (only when the
-   * alibaba-plan credential is genuinely new: an existing custom catalogue
-   * may hold local edits a blind overwrite would clobber). */
-  mergeAlibabaCatalogue: boolean;
 }
 
 /**
@@ -323,12 +256,11 @@ export interface PiSyncPlan {
  */
 export function planPiCredentialSync(
   currentAuth: JsonObject,
-  collected: { credentials: Record<string, PiCredential>; alibabaProvider?: JsonObject },
+  collected: { credentials: Record<string, PiCredential> },
 ): PiSyncPlan {
   const entries: PiSyncPlanEntry[] = [];
   const kept: string[] = [];
   const added: string[] = [];
-  let mergeAlibabaCatalogue = false;
   for (const [provider, credential] of Object.entries(collected.credentials)) {
     if (Object.prototype.hasOwnProperty.call(currentAuth, provider)) {
       kept.push(provider);
@@ -338,11 +270,8 @@ export function planPiCredentialSync(
     currentAuth[provider] = credential;
     added.push(provider);
     entries.push({ provider, action: "added" });
-    if (provider === "alibaba-plan" && collected.alibabaProvider !== undefined) {
-      mergeAlibabaCatalogue = true;
-    }
   }
-  return { entries, kept, added, mergeAlibabaCatalogue };
+  return { entries, kept, added };
 }
 
 /**
@@ -360,7 +289,6 @@ export async function syncPiCredentials(
   /** pi providers left out because the cluster gateway owns that login. */
   skippedOwned: string[];
   authPath: string;
-  modelsPath?: string;
 }> {
   const authPath = join(piConfigDir, "auth.json");
   const auth = (await Bun.file(authPath).exists()) ? await readJson(authPath) : {};
@@ -373,9 +301,5 @@ export async function syncPiCredentials(
   if (plan.added.length > 0) {
     await writeSensitiveJsonAtomic(authPath, auth);
   }
-  let modelsPath: string | undefined;
-  if (plan.mergeAlibabaCatalogue && collected.alibabaProvider !== undefined) {
-    modelsPath = await mergeAlibabaCatalogue(piConfigDir, collected.alibabaProvider);
-  }
-  return { added: plan.added, kept: plan.kept, skippedOwned, authPath, ...(modelsPath ? { modelsPath } : {}) };
+  return { added: plan.added, kept: plan.kept, skippedOwned, authPath };
 }

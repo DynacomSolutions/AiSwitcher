@@ -5,7 +5,6 @@ import { isRetired } from "../../identities/retired.ts";
 import { CliUsageError } from "../errors.ts";
 import { loadAll, TOOL_CONFIGS, toolConfigFromFlag } from "../identities/resolve-tool.ts";
 import { canonicalUsageProvider, providerForTool } from "../usage/providers.ts";
-import { fetchAliLimits } from "./ali-limits.ts";
 import { fetchAwsBedrockLimits } from "./aws-bedrock-limits.ts";
 import { fetchClaudeLimits } from "./claude-limits.ts";
 import { fetchCodexLimits } from "./codex-limits.ts";
@@ -47,9 +46,7 @@ export const explicitLimitsTool = (flags: ParsedArgs["flags"]): boolean => isGem
 // exhaustive coverage. Mirrors doctor/collect.ts's PROBES. zai's own live
 // fetcher (zai-limits.ts) hits Z.ai's quota API directly with the key stored
 // in that identity's crush.json — nothing to do with Crush's own (still
-// uninvestigated) session storage format. ali's fetcher (ali-limits.ts) is
-// the odd one out: the Token plan has no API-key quota endpoint at all, so
-// it hits Alibaba's OneConsole gateway with a pasted console cookie.
+// uninvestigated) session storage format.
 //
 // A fetcher returns ONE RESULT PER PROVIDER, not per tool — the views are
 // provider-first, and the multi-provider clients (pi, opencode) legitimately
@@ -76,7 +73,6 @@ const FETCHERS: Partial<Record<ToolConfig["toolName"], LimitFetcher>> = {
   grok: singleToolFetcher((identity) => fetchGrokLimits(identity), "grok"),
   kimi: singleToolFetcher(fetchKimiLimits, "kimi"),
   zai: singleToolFetcher(fetchZaiLimits, "zai"),
-  ali: singleToolFetcher(fetchAliLimits, "ali"),
   pi: fetchPiLimits,
   opencode: fetchOpencodeLimits,
 };
@@ -196,7 +192,7 @@ export async function pendingLimitResult(target: LimitTarget): Promise<ToolLimit
 
 /** Grok under `--cached` is the local log-scrape only (see cachedResults),
  * never a spawn. Claude,
- * Codex, Kimi, zai, and ali have no offline cache in this version — under
+ * Codex, Kimi and zai have no offline cache in this version — under
  * `--cached` they report "unavailable" honestly rather than silently
  * falling back to a live call. */
 function unavailableCached(target: LimitTarget): ToolLimitResult {

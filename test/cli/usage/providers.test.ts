@@ -10,24 +10,21 @@ describe("canonicalUsageProvider", () => {
     expect(canonicalUsageProvider("grok")).toBe("xai");
     expect(canonicalUsageProvider("moonshot")).toBe("kimi");
     expect(canonicalUsageProvider("kimi-coding")).toBe("kimi");
-    expect(canonicalUsageProvider("alibaba-plan")).toBe("alibaba");
     expect(canonicalUsageProvider("party-cli")).toBe("unattributed");
   });
 
   test("tokscale's opencode client provider names map to the same upstreams other clients report", () => {
     expect(canonicalUsageProvider("zai_coding_plan")).toBe("zai");
-    expect(canonicalUsageProvider("alibaba_token_plan")).toBe("alibaba");
   });
 
   test("opencode's own auth.json provider ids (HYPHENS on disk) map to the same upstreams as their underscore spellings", () => {
     // Confirmed live 2026-09-03: ~/.opencode/identities/<name>/data/opencode/
-    // auth.json keys are "zai-coding-plan"/"alibaba-token-plan", while
+    // auth.json keys are "zai-coding-plan", while
     // tokscale's opencode client emits the underscore variants. Both must
     // collapse onto one upstream or the limits adapter would silently skip
     // fetchable credentials and the usage report would split one upstream
     // into two rows.
     expect(canonicalUsageProvider("zai-coding-plan")).toBe("zai");
-    expect(canonicalUsageProvider("alibaba-token-plan")).toBe("alibaba");
   });
 
   test("normalises case and surrounding whitespace before lookup", () => {
@@ -70,7 +67,6 @@ describe("providerForTool", () => {
     expect(providerForTool("grok")).toBe("xai");
     expect(providerForTool("kimi")).toBe("kimi");
     expect(providerForTool("zai")).toBe("zai");
-    expect(providerForTool("ali")).toBe("alibaba");
   });
 
   test("multi-provider wrappers (pi, opencode) get a placeholder fallback, not a wrong upstream", () => {

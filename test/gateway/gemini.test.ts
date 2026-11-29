@@ -138,6 +138,25 @@ describe("gemini wire: paths and the one body change", () => {
     expect(withMemberProject(nested, PROJECT)).toBe(nested);
   });
 
+  test("a model method always carries the member's project first: replaced when agy sent one, inserted when it sent none; any other method without a project stays as it came", () => {
+    const noProject = enc.encode(JSON.stringify({ requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", userAgent: CLIENT_UA, requestType: "agent" }));
+    const out = withMemberProject(noProject, PROJECT, true);
+    expect(dec.decode(out)).toBe(JSON.stringify({ project: PROJECT, requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", userAgent: CLIENT_UA, requestType: "agent" }));
+    // The body stays as it came after the brace; the member goes right after the opening brace, before the first key.
+    expect(dec.decode(withMemberProject(enc.encode('{ "requestId" : "x" }'), PROJECT, true))).toBe(`{"project":"${PROJECT}", "requestId" : "x" }`);
+    expect(dec.decode(withMemberProject(enc.encode(' \n{ } '), PROJECT, true))).toBe(` \n{"project":"${PROJECT}" } `);
+    expect(dec.decode(withMemberProject(enc.encode("{}"), PROJECT, true))).toBe(`{"project":"${PROJECT}"}`);
+    // A project that is present is replaced, as for any method.
+    expect(dec.decode(withMemberProject(enc.encode(envelope()), PROJECT, true))).toBe(envelope({ project: PROJECT }));
+    // Not a model method and no project (loadCodeAssist, onboardUser): the same array.
+    const load = enc.encode('{"metadata":{"ideType":"ANTIGRAVITY"}}');
+    expect(withMemberProject(load, PROJECT)).toBe(load);
+    // No object, or a member with no project: the same array.
+    const array = enc.encode("[1]");
+    expect(withMemberProject(array, PROJECT, true)).toBe(array);
+    expect(withMemberProject(noProject, undefined, true)).toBe(noProject);
+  });
+
   test("the model of the envelope: models/<id> and <id> give the bare id; a body with no model gives undefined", () => {
     expect(envelopeModel(enc.encode(envelope()))).toBe("gemini-synthetic-1");
     expect(envelopeModel(enc.encode(envelope({ model: "gemini-synthetic-1" })))).toBe("gemini-synthetic-1");
@@ -551,6 +570,21 @@ describe("gateway: Gemini pass-through", () => {
     expect(requestLog(r).map((l) => l.method)).toEqual(["loadCodeAssist", "fetchAvailableModels"]);
   });
 
+  test("a generate body without a project gets the serving member's project first; loadCodeAssist without one is sent as it came", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const { project: _dropped, ...rest } = JSON.parse(envelope()) as Record<string, unknown>;
+    const noProject = JSON.stringify(rest);
+    expect((await r.call(GEN, { method: "POST", body: noProject, headers: CLIENT_HEADERS })).status).toBe(200);
+    expect(r.calls[0]!.body).toBe(`{"project":"${projectOf("a")}",${noProject.slice(1)}`);
+    const load = '{"metadata":{"ideType":"ANTIGRAVITY"}}';
+    expect((await r.call("/gem/v1internal:loadCodeAssist", { method: "POST", body: load })).status).toBe(200);
+    expect(r.calls[1]!.body).toBe(load);
+    const count = '{"totalTokens":3}';
+    expect((await r.call("/gem/v1internal:countTokens", { method: "POST", body: '{"request":{"contents":[]},"model":"models/gemini-synthetic-1"}' })).status).toBe(200);
+    expect(r.calls[2]!.body).toBe(`{"project":"${projectOf("a")}","request":{"contents":[]},"model":"models/gemini-synthetic-1"}`);
+    expect(count).toBe('{"totalTokens":3}');
+  });
+
   test("a member with no Cloud Code project sends the body as it came", async () => {
     const creds = {
       get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }),
@@ -606,7 +640,7 @@ describe("gateway: Gemini pass-through", () => {
   });
 
 
-  test("a 401 gets one refresh and one retry; a second 401 passes through as it came", async () => {
+  test("a 401 gets one refresh and one retry with the fresh token", async () => {
     const expired = '{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}';
     const r = await rig((c) => (c.headers.get("authorization")?.includes("-fresh-") ? sse(wrapped(chunk("fresh"))) : json(expired, 401)));
     const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
@@ -615,13 +649,53 @@ describe("gateway: Gemini pass-through", () => {
     expect(r.refreshed).toEqual(["a"]);
     expect(r.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE"]);
     expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
-    const twice = await rig(() => json(expired, 401));
-    const again = await twice.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
-    expect(again.status).toBe(401);
-    expect(await again.text()).toBe(expired);
-    expect(twice.refreshed).toEqual(["a"]);
-    expect(twice.calls).toHaveLength(2);
-    expect((await twice.rows())[0]).toMatchObject({ status: "upstream_error", httpStatus: 401 });
+    expect((await r.rows())[0]).toMatchObject({ identity: "a", status: "ok", httpStatus: 200 });
+  });
+
+  test("a 401 never reaches a Code Assist client: a pool member that answers 401 twice is held back and the next member serves", async () => {
+    const expired = '{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}';
+    const r = await rig((c) => (c.headers.get("authorization")?.includes("tok-a-") ? json(expired, 401) : sse(STREAM_B)), { members: ["a", "b"] });
+    const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(STREAM_B);
+    // a: the call, the one refresh, the retry; then b.
+    expect(r.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE", "Bearer tok-b-SYNTHETIC_FIXTURE"]);
+    expect(r.refreshed).toEqual(["a"]);
+    expect(r.logs.find((l) => l.event === "failover")).toMatchObject({ reason: "credential", from: "a", to: "b" });
+    // a is held back as a credential failure: the next call goes to b only.
+    expect((await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS })).status).toBe(200);
+    expect(r.calls.slice(3).map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-b-SYNTHETIC_FIXTURE"]);
+    expect((await r.rows()).map((x) => [x.identity, x.status])).toEqual([["b", "ok"], ["b", "ok"]]);
+    // The same on a method that runs no model.
+    const load = await rig((c) => (c.headers.get("authorization")?.includes("tok-a-") ? json(expired, 401) : json('{"currentTier":{"id":"free-tier"}}')), { members: ["a", "b"] });
+    expect((await load.call("/gem/v1internal:loadCodeAssist", { method: "POST", body: '{"metadata":{"ideType":"ANTIGRAVITY"}}' })).status).toBe(200);
+    expect(load.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE", "Bearer tok-b-SYNTHETIC_FIXTURE"]);
+  });
+
+  test("a member alone that answers 401 twice: the client gets the gateway's 502, never a 401, and the member is held", async () => {
+    const expired = '{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}';
+    const r = await rig(() => json(expired, 401), { members: ["a"] });
+    const first = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    expect(first.status).toBe(502);
+    expect(first.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
+    const body = (await first.json()) as { error: { code: number; status: string; message: string } };
+    expect(body.error).toMatchObject({ code: 502, status: "UNAVAILABLE" });
+    expect(body.error.message).toContain("AIS gateway");
+    expect(r.calls).toHaveLength(2);
+    expect(r.refreshed).toEqual(["a"]);
+    expect((await r.rows())[0]).toMatchObject({ status: "credential_error", httpStatus: 502 });
+    expect(requestLog(r).at(-1)).toMatchObject({ status: "credential_error", http: 502, reason: "credential:refresh-failed" });
+    // Held: the next call makes no upstream call and gets the same 502.
+    const again = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    expect(again.status).toBe(502);
+    expect(again.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
+    expect(r.calls).toHaveLength(2);
+    // A pin answers the same 502.
+    const pin = await rig(() => json(expired, 401), { app: { target: { kind: "pin", identity: "a" } } });
+    const pinned = await pin.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    expect(pinned.status).toBe(502);
+    expect(pinned.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
+    expect(pin.calls).toHaveLength(2);
   });
 
   test("a 401 on a method that runs no model gets the same refresh and retry", async () => {

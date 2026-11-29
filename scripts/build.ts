@@ -7,7 +7,6 @@ const ENTRYPOINTS: Array<{ entry: string; out: string }> = [
   { entry: "src/grok.ts", out: "dist/grok" },
   { entry: "src/kimi.ts", out: "dist/kimi" },
   { entry: "src/zai.ts", out: "dist/zai" },
-  { entry: "src/ali.ts", out: "dist/ali" },
   { entry: "src/pi.ts", out: "dist/pi" },
   { entry: "src/opencode.ts", out: "dist/opencode" },
   // Shadows /usr/bin/open — a macOS-only concept (no equivalent bare `open`

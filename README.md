@@ -1,14 +1,13 @@
 # AiProfileSwitcher
 
-Switch between multiple `claude` / `codex` / `grok` / `kimi` / `zai` / `ali` / `pi` / `opencode`
+Switch between multiple `claude` / `codex` / `grok` / `kimi` / `zai` / `pi` / `opencode`
 identities — each with its own isolated config, auth, history, and plugins —
-without ever exporting an env var by hand. `zai` and `ali` are a bit
-different from the other six: neither is a real CLI; both are fake proxy
-names this project invents for the REAL `crush` binary (a multi-provider
-terminal coding agent by Charm), `zai` pointed at the ZAI/Z.ai provider so it
-runs real GLM models (see "ZAI" below), `ali` pointed at Alibaba Cloud Model
-Studio's Token plan (see "ALI" below), each kept in its own separate
-`~/.zai` / `~/.ali` set of profiles.
+without ever exporting an env var by hand. `zai` is a bit
+different from the other tools: it is not a real CLI; it is a fake proxy
+name this project invents for the REAL `crush` binary (a multi-provider
+terminal coding agent by Charm), pointed at the ZAI/Z.ai provider so it
+runs real GLM models (see "ZAI" below), kept in its own separate
+`~/.zai` set of profiles.
 
 ## Portable host app
 
@@ -90,11 +89,11 @@ identity automatically, mostly based on which directory you're standing in.
 
 ## How it works
 
-Eight compiled executables, `claude`, `codex`, `grok`, `kimi`, `zai`, `ali`,
+Seven compiled executables, `claude`, `codex`, `grok`, `kimi`, `zai`,
 `pi`, and `opencode`, install to `~/.local/bin` (ahead of the real Homebrew/`nvm` binaries
 on `PATH`; see the grok/kimi PATH caveat below, those tools' own installers
-can end up ahead of `~/.local/bin` instead; `zai`/`ali` have no such risk,
-since there's no real `zai`/`ali` binary on `PATH` to lose a race against;
+can end up ahead of `~/.local/bin` instead; `zai` has no such risk,
+since there's no real `zai` binary on `PATH` to lose a race against;
 their real binary is `crush`, resolved the same way every other wrapper
 resolves its own real binary). Each invocation resolves an identity through
 the same four-step chain, hands off to the real binary, then starts any
@@ -103,7 +102,7 @@ forwarded untouched:
 
 ```mermaid
 flowchart TD
-    A["you run: claude / codex / grok / kimi / zai / ali / pi / opencode ..."] --> B{"--identity=&lt;name&gt;\npassed explicitly?"}
+    A["you run: claude / codex / grok / kimi / zai / pi / opencode ..."] --> B{"--identity=&lt;name&gt;\npassed explicitly?"}
     B -- yes --> R[resolved]
     B -- no --> C{"identity env var\nalready set?"}
     C -- yes --> R
@@ -160,7 +159,7 @@ At launch, the wrapper projects that one file through each tool's supported
 native instruction channel: Claude's appended system-prompt file, Codex's
 additional developer instructions, Grok's rules, Kimi's global `AGENTS.md`
 discovery, Pi's appended system prompt, OpenCode's runtime `instructions`
-configuration, and Crush's global context paths for both `zai` and `ali`.
+configuration, and Crush's global context path for `zai`.
 Those integrations are disposable views. The AIS file remains the only
 writable authority.
 
@@ -307,12 +306,6 @@ Each identity's entire config directory is self-contained and swapped in as
                                           crush.json's "zai" provider entry
                                           holding that identity's Z.ai API key
 
-~/.ali/                              ← the SECOND crush-backed proxy's OWN
-│                                       container, same shape as ~/.zai's,
-│                                       kept separate from it too
-└── identities/<name>/…                 ← crush.json's "alibaba" provider
-                                          entry, holding the identity's
-                                          Alibaba Model Studio API key
 ```
 
 ```text
@@ -571,68 +564,29 @@ queries the matching one's `crush.db` directly.
 `ais identities` (list/show/create/...) works for zai exactly like every
 other tool.
 
-## ALI
-
-`ali` is the second fake proxy identity this project invents for the real
-`crush` binary, this time pointed at **Alibaba Cloud Model Studio's Token
-plan**: an Anthropic-compatible endpoint at
-`https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic`. It
-follows the exact same non-interactive-auth recipe as `zai` (see "ZAI"
-above and `AGENTS.md`'s "ali case study" for the full history), with two
-notable differences:
-
-- **No `discover_models`.** Alibaba's Token plan endpoint has no model-list
-  endpoint at all (only `/v1/messages`), so there's nothing for Crush to
-  live-fetch; the static model list in `crush.json` is the only source of
-  truth, not a fallback.
-- **A bespoke `ALI_CONFIG_DIR` env var**, not `CRUSH_GLOBAL_CONFIG` (zai's
-  own). Since both `zai` and `ali` proxy the same `crush` binary, this
-  project needs a way to tell an active `ali` session apart from an active
-  `zai` session. `ALI_CONFIG_DIR` is that marker; the real
-  `CRUSH_GLOBAL_CONFIG`/`CRUSH_GLOBAL_DATA` vars `crush` itself reads are
-  still set underneath it.
-
-`ais identities create --tool=ali --api-key=<your Alibaba Model Studio API
-key>` writes it directly into `~/.ali/identities/<name>/crush.json`, same
-shape as `zai`'s. `ais identities update <name> --tool=ali --api-key=<new
-key>` rotates it later. `~/.ali` is its own registry, separate from
-`~/.zai`'s and every other tool's, for the same reason: the same identity name
-can exist in several tool registries while referring to genuinely different
-accounts.
-
-Alibaba's Token plan has no API-key quota endpoint, but `ais limits
---tool=ali` reads its live 5-hour/weekly windows through Alibaba's OneConsole
-gateway using a valid console Cookie header in the identity's own
-`console-cookie.txt`.
-`ais usage --tool=ali` and `ais resume --tool=ali` both work exactly like
-`zai`'s, reusing the identical local `.crush/crush.db` reading logic (the
-underlying code is now shared between the two tools, not duplicated).
-
 ## Pi
 
 `pi` proxies the real multi-provider Pi coding-agent CLI. Each Pi identity is
 isolated with Pi's documented `PI_CODING_AGENT_DIR`, which contains its
 `auth.json`, `models.json`, settings, extensions and sessions.
 
-One Pi identity can import credentials from all six provider-specific AIS
+One Pi identity can import credentials from all five provider-specific AIS
 registries plus OpenCode Go without printing their values. The command shape
 uses placeholders rather than embedding example identity names:
 
 ```text
 ais auth import <pi-id> --tool=pi \
   --claude=<claude-id> --codex=<codex-id> --grok=<grok-id> \
-  --kimi=<kimi-id> --zai=<zai-id> --ali=<ali-id> --opencode-go
+  --kimi=<kimi-id> --zai=<zai-id> --opencode-go
 ```
 
-The importer merges `anthropic`, `openai-codex`, `xai`, `kimi-coding`, `zai`
-and `alibaba-plan` credentials, plus the native `opencode-go` provider, into
+The importer merges `anthropic`, `openai-codex`, `xai`, `kimi-coding` and `zai`
+credentials, plus the native `opencode-go` provider, into
 Pi's `auth.json` with mode `0600`. `--opencode-go` reads `OPENCODE_API_KEY` or
 opens a masked prompt, so the key never needs to appear in argv or shell
 history. Pi supplies OpenCode Go's provider-owned model catalogue; use Ctrl+P
 in Pi or `pi --identity=<pi-id> --list-models opencode-go` to see it, and use
 `--model=<provider>/<model>` to launch a model directly.
-Alibaba's existing Crush model list is translated into a native Pi custom
-provider in `models.json`; no executable third-party Pi extension is needed.
 OAuth tokens then refresh independently inside Pi, so subsequent refreshes do
 not get copied back into the original provider CLI profile.
 
@@ -657,7 +611,7 @@ opencode --identity=work serve --hostname 127.0.0.1 --port 4096
 OpenCode uses its own supported provider login flows. Do not copy Claude Code
 OAuth into OpenCode: Anthropic supports third-party clients through API keys,
 not Claude Pro/Max credentials. OpenAI and xAI offer OpenCode OAuth; Kimi For
-Coding, Z.AI Coding Plan, and Alibaba Token Plan use their product-specific
+Coding and Z.AI Coding Plan use their product-specific
 keys. Mirror the account identities already used by the other AIS wrappers;
 never collapse credentials from unrelated account identities into one
 OpenCode profile. `run`, `acp`, and `serve` are treated as non-interactive
@@ -729,7 +683,7 @@ hand-edit it:
 
 ```bash
 ais version                                              # print the installed version
-ais update                                                # re-download the latest claude/codex/grok/kimi/zai/ali/pi/opencode/open/ais
+ais update                                                # re-download the latest claude/codex/grok/kimi/zai/pi/opencode/open/ais
 ais upgrade                                               # install/upgrade every real CLI required by the installed AIS shims
 
 ais sync list                                             # configured SSH aliases
@@ -739,13 +693,13 @@ ais sync now [--pull-only|--push-only] [--tool=<t> --identity=<id>]
 ais sync dedupe [--dry-run] [--json]                     # local stable-session-ID merge
 ais sync recover [--dry-run] [--json]                    # restore retained pre-fix recovery archives
 
-ais identities list                                       # all registries; add --tool=claude|codex|grok|kimi|zai|ali|pi|opencode to scope
+ais identities list                                       # all registries; add --tool=claude|codex|grok|kimi|zai|pi|opencode to scope
                                                            # claude pools are not identities: listed in their own section with every member
 ais identities show <name>
 ais identities create --tool=<t> [--name=] [--label=] [--description=] \
                        [--directories=a,b] [--aliases=x,y] [--api-key=]
                                                            # any field omitted prompts interactively
-                                                           # (--api-key is zai/ali-only, see "ZAI"/"ALI" above)
+                                                           # (--api-key is zai-only, see "ZAI" above)
 ais identities update <name> --tool=<t> [--label=] [--description=] [--configDir=] [--api-key=]
 ais identities delete <name> --tool=<t> --yes             # registry only — configDir is left on disk
 ais identities retire <name> [--tool=<t>] [--yes]         # never launched/selected; deletes stored credentials (confirms)
@@ -758,7 +712,7 @@ ais identities chrome-overrides list [--tool=]
 ais identities chrome-overrides add --tool=<t> --directories=a,b --target-identity=<name> [--label=]
 ais identities chrome-overrides remove --tool=<t> <index>
 
-ais auth import <pi-id> --tool=pi --claude=<id> --codex=<id> --grok=<id> --kimi=<id> --zai=<id> --ali=<id> [--opencode-go]
+ais auth import <pi-id> --tool=pi --claude=<id> --codex=<id> --grok=<id> --kimi=<id> --zai=<id> [--opencode-go]
 
 ais memory show                                           # read shared machine-local memory
 ais memory path                                           # print the canonical file path
@@ -768,7 +722,7 @@ ais memory add --stdin                                    # append multiline Mar
 
 ais usage                                                 # token usage & cost, every identity/provider
 ais usage --identity=<name>                               # scope to one identity (all tools it's configured for)
-ais usage --tool=claude|codex|grok|kimi|zai|ali|pi        # scope collection to one client registry; rows still name providers
+ais usage --tool=claude|codex|grok|kimi|zai|pi        # scope collection to one client registry; rows still name providers
 ais usage --json                                          # provider-first structured output, with client names removed
 
 ais usage tui                                             # full tokscale TUI, every identity/provider merged
@@ -805,7 +759,7 @@ registry and project paths are persisted as portable `~/...` paths.
 }
 ```
 
-Each top-level `claude`/`codex`/`grok`/`kimi`/`zai`/`ali` launch spawns the real agent
+Each top-level `claude`/`codex`/`grok`/`kimi`/`zai` launch spawns the real agent
 first, then starts a detached worker that pulls from every remote, merges the
 result, and pushes the converged state back. SSH, rsync, deduplication, and
 lock waits therefore never delay agent startup. Ordinary profile/session
@@ -886,7 +840,7 @@ you trust to hold those credentials.
 
 `ais upgrade` treats an installed AIS shim as the declaration that its real
 CLI should exist. It installs/upgrades Claude Code, Codex, Kimi Code, and
-Crush (the real CLI shared by `zai` and `ali`) in AIS's user-owned npm prefix
+Crush (the real CLI behind `zai`) in AIS's user-owned npm prefix
 at `~/.ais/npm`, and installs Grok with xAI's official release
 installer. The wrappers prefer those managed
 binaries immediately, even in an already-open shell. Native self-updaters are
@@ -902,8 +856,8 @@ npm's broad allow-all switch. `ais update` remains separate: it updates the AIS 
 binaries themselves. When multiple shims share an identical physical
 installer, `ais upgrade` runs it once and reuses that result for each alias.
 
-`claude`'s, `codex`'s, `grok`'s, `kimi`'s, `zai`'s, and `ali`'s `identities.json`
-are independent registries, so `--tool=claude|codex|grok|kimi|zai|ali|pi` is always
+`claude`'s, `codex`'s, `grok`'s, `kimi`'s, and `zai`'s `identities.json`
+are independent registries, so `--tool=claude|codex|grok|kimi|zai|pi` is always
 required for `create` (the name doesn't exist yet in any of them) — but every
 other name-targeted mutation auto-resolves `--tool` when the name exists in
 only one registry, and only demands the flag when it exists in more than one
@@ -914,7 +868,7 @@ only one registry, and only demands the flag when it exists in more than one
 ## Usage reporting (`ais usage`)
 
 `ais usage` shows token usage and cost broken down by identity and actual
-upstream provider — **Anthropic/OpenAI/xAI/Kimi/Z.ai/Alibaba**, never the
+upstream provider — **Anthropic/OpenAI/xAI/Kimi/Z.ai**, never the
 wrapper tool that happened to send the request. Native-client history and
 Pi history for the same `(provider, identity)` are merged into one row.
 [tokscale](https://github.com/junhoyeo/tokscale) reads the native Claude,
@@ -1027,10 +981,10 @@ mode, which only ever runs one tokscale process at a time anyway.
 
 Use `ais identities ...` (above) for anything scriptable, or "Create new
 identity" in the interactive picker (triggered by running `claude`/`codex`/
-`grok`/`kimi`/`zai`/`ali` with no flag and no directory match) for a guided first
+`grok`/`kimi`/`zai` with no flag and no directory match) for a guided first
 identity. Hand-editing `~/.claude/identities.json` /
 `~/.codex/identities.json` / `~/.grok/identities.json` /
-`~/.kimi-code/identities.json` / `~/.zai/identities.json` / `~/.ali/identities.json`
+`~/.kimi-code/identities.json` / `~/.zai/identities.json`
 still works too.
 
 ### Retiring an identity
@@ -1045,8 +999,7 @@ it `(retired)` and sorts it last.
 - **Removed (irreversibly, so retire confirms; `--yes` skips the prompt and is
   required when not interactive):** the identity's credential files (for
   example `.credentials.json`, `auth.json`, `credentials/kimi-code.json`),
-  the API key inside a zai/ali `crush.json` (the rest of the file is kept),
-  ali's console cookie, auth-browser state and systemd refresh timer, and the
+  the API key inside a zai `crush.json` (the rest of the file is kept), and the
   same provider's entry in a same-named pi identity's `auth.json`. The command
   prints the paths it removed, never values.
 - **Kept:** session logs, transcripts and databases. Retired identities still
@@ -1056,8 +1009,7 @@ it `(retired)` and sorts it last.
   Keychain. `ais` cannot remove that entry; retire prints a reminder to delete
   it in Keychain Access yourself.
 - **Unretire:** `ais identities unretire <name>` makes the identity selectable
-  again but does not restore credentials. Sign in again (`ais auth login <name>
-  --tool=ali` for ali; launch the tool through `ais` and log in for the rest).
+  again but does not restore credentials. Sign in again (launch the tool through `ais` and log in).
 - **Sync:** retirement travels with `ais sync`. Per identity, the newest
   retire/unretire event across both hosts wins, so a retirement is not undone
   by a later unrelated edit on another host. After every pull the credentials
@@ -1165,7 +1117,7 @@ for status) split it by member using the ledger.
 
 ## Chrome (Claude MCP) redirect per identity
 
-Links Claude Code/Codex/Grok/Kimi Code (and zai/ali, though neither has OAuth login
+Links Claude Code/Codex/Grok/Kimi Code (and zai, though it has no OAuth login
 flow of its own to trigger this) open automatically (OAuth login, etc.) open
 in that identity's own isolated **Chrome (Claude MCP)** browser instance
 — the same dedicated, per-identity automation browser the `chrome-devtools` MCP
@@ -1185,7 +1137,7 @@ This works by installing a sixth shim, `open`, ahead of `/usr/bin/open` on
 `PATH` — built and installed on macOS only (there's no bare `open` command on
 Linux to shadow/fall back to). It only ever changes behavior for the single
 plain shape `open <url>` invoked from a process descended from a session our
-own `claude`/`codex`/`grok`/`kimi`/`zai`/`ali` wrapper actually launched (not just
+own `claude`/`codex`/`grok`/`kimi`/`zai` wrapper actually launched (not just
 any process that happens to have `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/
 `GROK_HOME`/`KIMI_CODE_HOME`/`CRUSH_GLOBAL_CONFIG` in its environment — a
 manually-exported one in your shell rc doesn't count).
@@ -1232,7 +1184,7 @@ forces a swap. A running session picks the new login up on its next message.
 | Command | What it does |
 |---|---|
 | `bun test` | Run the unit test suite |
-| `bun run build` | Compile all proxies and management entrypoints into `dist/` (`claude`, `codex`, `grok`, `kimi`, `zai`, `ali`, `pi`, `open` on darwin, `ais`, `install`) |
+| `bun run build` | Compile all proxies and management entrypoints into `dist/` (`claude`, `codex`, `grok`, `kimi`, `zai`, `pi`, `open` on darwin, `ais`, `install`) |
 | `bun run backup` | snapshots every real config dir into the git-only repo at `~/.ais/backups/.git` (no plain copy) and commits whatever changed |
 | `bun run migrate` | One-time, destructive: restructure into `identities/<name>/` (claude/codex only, see above) |
 | `bun run install:shims` | Backup, then copy compiled binaries to `~/.local/bin` |

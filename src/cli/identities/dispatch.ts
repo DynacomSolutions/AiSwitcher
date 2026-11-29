@@ -2,7 +2,6 @@ import { isRetired } from "../../identities/retired.ts";
 import { findIdentityByNameOrAlias } from "../../identities/store.ts";
 import type { IdentitiesFile, ToolConfig } from "../../identities/types.ts";
 import { writeZaiAuthFile } from "../../identities/zai-auth.ts";
-import { writeAliAuthFile } from "../../identities/ali-auth.ts";
 import { boolFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { dim, green } from "../colors.ts";
 import { CliUsageError } from "../errors.ts";
@@ -100,20 +99,15 @@ export async function runIdentitiesCommand(
       // CURRENT configDir.
       if (apiKey !== undefined) {
         const loaded = await resolveMutationTarget(flags, name, retireDeps.configs);
-        if (loaded.cfg.toolName !== "zai" && loaded.cfg.toolName !== "ali") {
+        if (loaded.cfg.toolName !== "zai") {
           throw new CliUsageError(
-            `--api-key only applies to zai/ali identities (got --tool=${loaded.cfg.toolName}).`,
+            `--api-key only applies to zai identities (got --tool=${loaded.cfg.toolName}).`,
           );
         }
         const identity = findIdentityByNameOrAlias(loaded.file.identities, name);
         if (!identity) throw new CliUsageError(`"${name}" vanished from ${loaded.cfg.toolName}'s registry mid-update.`);
-        if (loaded.cfg.toolName === "zai") {
-          await writeZaiAuthFile(identity.configDir, apiKey);
-          console.log(`${green("✔")} Wrote Z.ai API key to ${identity.configDir}.`);
-        } else {
-          await writeAliAuthFile(identity.configDir, apiKey);
-          console.log(`${green("✔")} Wrote Alibaba Cloud Model Studio API key to ${identity.configDir}.`);
-        }
+        await writeZaiAuthFile(identity.configDir, apiKey);
+        console.log(`${green("✔")} Wrote Z.ai API key to ${identity.configDir}.`);
       }
       return;
     }

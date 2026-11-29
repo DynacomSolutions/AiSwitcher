@@ -2,7 +2,7 @@ import { stat } from "node:fs/promises";
 import { isRetired } from "./retired.ts";
 import { isSwapPool } from "./pool/swap-pool.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "./store.ts";
-import { ALI_CONFIG, CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, OPENCODE_CONFIG, PI_CONFIG, ZAI_CONFIG } from "./tool-configs.ts";
+import { CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, OPENCODE_CONFIG, PI_CONFIG, ZAI_CONFIG } from "./tool-configs.ts";
 
 /**
  * Which identity names may hold a Google One AI login (provider "gemini").
@@ -24,7 +24,7 @@ export type GeminiEligibility =
 
 /** The registry files of every tool, read at call time. */
 export const defaultGeminiRegistryPaths = (): string[] =>
-  [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, ZAI_CONFIG, ALI_CONFIG, PI_CONFIG, OPENCODE_CONFIG].map((c) => c.identitiesJsonPath);
+  [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, ZAI_CONFIG, PI_CONFIG, OPENCODE_CONFIG].map((c) => c.identitiesJsonPath);
 
 /** Classifies `name` over the registry files. An unreadable registry is skipped (it can only make the answer "unknown"). */
 export async function classifyGeminiIdentity(name: string, paths: readonly string[] = defaultGeminiRegistryPaths()): Promise<GeminiEligibility> {

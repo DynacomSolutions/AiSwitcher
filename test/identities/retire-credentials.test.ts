@@ -30,7 +30,6 @@ function identity(home: string, tool: string): Identity {
   return { name: "old-team", label: "Old", configDir: join(home, `.${tool}`, "identities", "old-team") };
 }
 
-const noTimer = async () => false;
 
 describe("purgeRetiredIdentityCredentials", () => {
   const fileCases: Array<[Parameters<typeof purgeRetiredIdentityCredentials>[0]["toolName"], string[]]> = [
@@ -55,7 +54,6 @@ describe("purgeRetiredIdentityCredentials", () => {
         identity: id,
         home,
         piRegistryPath,
-        removeAliTimer: noTimer,
       });
 
       for (const file of files) expect(await Bun.file(join(id.configDir, file)).exists()).toBe(false);
@@ -90,30 +88,6 @@ describe("purgeRetiredIdentityCredentials", () => {
     expect(after.providers.other.api_key).toBe("keep");
     expect(after.options.disable_default_providers).toBe(true);
     expect(report.removed.join("\n")).not.toContain("secret");
-  });
-
-  test("ali: key, console cookie, auth-browser state and timer", async () => {
-    const { home, piRegistryPath } = await fixture();
-    const id = identity(home, "ali");
-    await write(join(id.configDir, "crush.json"), JSON.stringify({ providers: { alibaba: { api_key: "secret", name: "Ali" } } }));
-    await write(join(id.configDir, "console-cookie.txt"), "cookie");
-    await write(join(home, ".ais", "auth-browser", "old-team.json"), "{}");
-    const timers: string[] = [];
-    const report = await purgeRetiredIdentityCredentials({
-      toolName: "ali",
-      identity: id,
-      home,
-      piRegistryPath,
-      removeAliTimer: async (name) => {
-        timers.push(name);
-        return true;
-      },
-    });
-    expect((await Bun.file(join(id.configDir, "crush.json")).json()).providers.alibaba).toEqual({ name: "Ali" });
-    expect(await Bun.file(join(id.configDir, "console-cookie.txt")).exists()).toBe(false);
-    expect(await Bun.file(join(home, ".ais", "auth-browser", "old-team.json")).exists()).toBe(false);
-    expect(timers).toEqual(["old-team"]);
-    expect(report.removed.length).toBe(4);
   });
 
   test("removes only this provider from the same-named pi identity", async () => {

@@ -37,7 +37,7 @@ export function herdrTitleForLaunch(
   liveImage: boolean,
   note: (line: string) => void = console.error,
 ): HerdrChatTool | undefined {
-  const chatTitleTools: HerdrChatTool[] = ["claude", "codex", "grok", "kimi", "zai", "ali", "opencode"];
+  const chatTitleTools: HerdrChatTool[] = ["claude", "codex", "grok", "kimi", "zai", "opencode"];
   const chatTitleTool = chatTitleTools.find((candidate) => candidate === tool);
   if (liveImage && !parentSession && chatTitleTool) noteLiveFeatureDisabled("herdr tab titles", note);
   if (parentSession || (inheritedOwner && inheritedOwner !== String(process.pid)) || liveImage) return undefined;

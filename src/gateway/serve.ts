@@ -25,7 +25,6 @@ import { allowedAccounts, appPoolMemberNames, findPool, isSwapPool, poolsOf } fr
 import { loadIdentitiesFile } from "../identities/store.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { isOperationalPath, publicHostsFromEnv, viaPublicHost } from "./public-host.ts";
-import { aliSessionOnce, aliSetupSelfTest, listAliAccounts, type AliSetupDeps } from "./ali-session.ts";
 import { createAutoResetRecovery, type AutoResetPool, type AutoResetRecovery, type AutoResetUsage } from "./auto-reset.ts";
 import type { AutoResetProvider } from "./auto-reset-view.ts";
 import { consumeClaudeResetForIdentity, fetchGatewayClaudeState } from "./claude-reset.ts";
@@ -188,16 +187,11 @@ export interface GatewayHooks {
    * credential store: membership in listGatewayManagedAccounts, the list the keep-alive and /logins/renewal use. Tests replace it.
    */
   isManaged?(tool: string, identity: string): Promise<boolean | undefined>;
-  /** The ali logins whose console session the gateway renews, and how (tests replace both). */
-  aliAccounts?(): Promise<Identity[]>;
-  aliRefresh?(identity: Identity, signal?: AbortSignal): Promise<string>;
-  /** Replaces the startup check that the pod can renew ali sessions (kubectl, port-forward, directories). */
-  aliSetup?: AliSetupDeps;
   /** Host names the gateway is public under; metrics, health and pairing are 404 there. Defaults to AIS_GATEWAY_PUBLIC_HOSTS. */
   publicHosts?: string[];
   /** Drain timing (drain.ts). Defaults come from AIS_GATEWAY_DRAIN_* in the environment. */
   drain?: Partial<DrainTiming>;
-  /** Longest stop() waits for the keep-alive pass (ali renewals are abandoned at once on drain). Default 10 s, well inside the 30 s grace. */
+  /** Longest stop() waits for the keep-alive pass. Default 10 s, well inside the 30 s grace. */
   stopCeilingMs?: number;
   /** Tests: do not read or write the shared gateway heartbeat file. */
   noHeartbeat?: boolean;
@@ -1657,7 +1651,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         await store.startListening().catch((err) => console.warn(`gateway: app change notices unavailable (${describe(err)}); the ${(hooks.refreshIntervalMs ?? 15_000) / 1000} s refresh still applies`));
         console.info("gateway: store warm, usage cache warm-up started");
         void probeIdentities().catch(() => undefined);
-        if (aliList && selfTestEnabled) void aliSetupSelfTest(alerter, { ...(hooks.aliSetup ?? {}), accounts: aliList }).then((p) => void (aliSetupOk = p.length === 0), () => undefined);
         return;
       } catch (err) {
         console.warn(`gateway: warm-up failed at ${stage} (${describe(err)}); retrying in ${delay} ms`);
@@ -1858,17 +1851,6 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   gaugeTimer.unref?.();
   let keepAliveRunning = false;
   let keepAliveRun: Promise<void> | undefined;
-  const aliAbort = new AbortController();
-  const aliSkips = new Map<string, number>();
-  /** True once the startup self-test (re-run every pass until it passes) found nothing missing. The heartbeat claims no ali login before. */
-  let aliSetupOk = false;
-  // Tests (noHeartbeat) never shell out to kubectl or touch the real home unless they inject the checks.
-  const selfTestEnabled = !hooks.noHeartbeat || hooks.aliSetup !== undefined;
-  if (!selfTestEnabled) aliSetupOk = true;
-  // Tests (noHeartbeat) never touch the real registry or auth browser unless they inject an ali source.
-  // With the credential store the ali console session is not renewed here (its browser profile lives on the host): the host
-  // and the console keep renewing it, and the heartbeat never claims it.
-  const aliList = hooks.aliAccounts ?? (hooks.noHeartbeat || pgCreds ? undefined : listAliAccounts);
   const keepAliveDeps = (tools: readonly string[]) => ({
     refresh: refreshLogin,
     accounts: hooks.keepAliveAccounts ?? ((tool: string) => listGatewayManagedAccounts(undefined, tool)),
@@ -1906,23 +1888,15 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     keepAliveRunning = true;
     keepAliveRun = keepAliveOnce({
       ...keepAliveDeps(GATEWAY_REFRESH_TOOLS),
-      // The heartbeat also names the ali logins this gateway renews, so the host timer, the daemon and the CLI stand down.
       onPass: hooks.noHeartbeat
         ? undefined
         : async (held, at) => {
-            // Claimed only with a working setup and a renewal that has succeeded: until then the host keeps renewing.
-            if (aliSetupOk) for (const a of (await aliList?.().catch(() => [] as Identity[])) ?? []) {
-              const last = lastSuccessAt.get(`ali/${a.name}`);
-              if (last) held[`ali/${a.name}`] = { lastSuccessAt: last };
-            }
             await trackedHeartbeatWrite({ metrics, alerter }, { version: 1, passAt: at.toISOString(), held, memberStore: true });
           },
     })
-      .then(async (r) => {
+      .then((r) => {
         if (r.retryTools.includes("kimi")) scheduleKimiRetry();
-        if (aliList && selfTestEnabled && !aliSetupOk && !aliAbort.signal.aborted) aliSetupOk = (await aliSetupSelfTest(alerter, { ...(hooks.aliSetup ?? {}), accounts: aliList }).catch(() => ["error"])).length === 0;
       })
-      .then(() => (aliList ? aliSessionOnce({ accounts: aliList, ...(hooks.aliRefresh ? { refresh: hooks.aliRefresh } : {}), metrics, alerter, lastSuccess: lastSuccessAt, now, signal: aliAbort.signal, loginPageSkips: aliSkips }) : undefined))
       .finally(() => {
         keepAliveRunning = false;
       });
@@ -2133,8 +2107,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         await Promise.all([server.stop(false), adminServer.stop(false), connectProxy?.stop(false)]);
       }
       // Refreshes and the keep-alive in flight finish (or fail) before the backend that guards them goes away.
-      // A browser renewal is abandoned at once and the pass given a short ceiling, so the ledger below is always flushed inside the grace period.
-      aliAbort.abort();
+      // The pass is given a short ceiling, so the ledger below is always flushed inside the grace period.
       await Promise.allSettled([...inflightRefreshes]);
       await Promise.race([Promise.allSettled([keepAliveRun, geminiKeepAliveRun]), new Promise<void>((r) => setTimeout(r, hooks.stopCeilingMs ?? 10_000).unref?.())]);
       // A keep-alive account that was already past its stop check may have started a refresh meanwhile: wait for it too.

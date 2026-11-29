@@ -241,7 +241,7 @@ describe("kimi tree", () => {
   });
 });
 
-/* ------------------------------- crush (zai/ali) ---------------------------- */
+/* ------------------------------- crush (zai) ---------------------------- */
 
 interface CrushFixture {
   configDir: string;
@@ -271,7 +271,7 @@ async function writeCrushDb(provider: string): Promise<CrushFixture> {
   return { configDir, rootId: "crushroot", childId: "crushkid" };
 }
 
-describe("crush tree (zai + ali)", () => {
+describe("crush tree (zai)", () => {
   test("parent/child sessions link and provider scoping keeps foreign sessions out", async () => {
     const { configDir, rootId, childId } = await writeCrushDb("zai");
     const tree = await readSessionTrees("zai", identity(configDir), OPTS);
@@ -286,16 +286,14 @@ describe("crush tree (zai + ali)", () => {
     expect(kid.title).toBe("(no summary)"); // crush's "Untitled Session" placeholder
   });
 
-  test("sessions whose messages belong to the other provider are not leaked", async () => {
-    const { configDir, rootId, childId } = await writeCrushDb("alibaba");
+  test("sessions whose messages belong to another provider are not leaked", async () => {
+    const { configDir, childId } = await writeCrushDb("other-provider");
     const zaiTree = await readSessionTrees("zai", identity(configDir), OPTS);
-    // The root's only message is tagged alibaba, so zai must not see it.
+    // The root's only message is tagged with another provider, so zai must not see it.
     // The CHILD has no messages at all: by the shared ownership rule a
     // session with no provider-tagged messages is visible to every
     // provider (a just-started session must stay resumable).
     expect(zaiTree.nodes.map((n) => n.id)).toEqual([childId]);
-    const aliTree = await readSessionTrees("ali", identity(configDir), OPTS);
-    expect(aliTree.nodes.map((n) => n.id)).toEqual([rootId, childId]);
   });
 });
 
