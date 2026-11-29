@@ -102,7 +102,7 @@ export function withGeminiUsage(
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
     const usage = await fetchGeminiUsage(cred, doFetch, now);
-    const extra = creditExtraUsage(state.creditsOf(identity), geminiCreditTypes().length > 0);
+    const extra = creditExtraUsage(state.creditsOf(identity), geminiCreditTypes().length > 0, state.replica);
     return extra && usage.status !== "unavailable" ? { ...usage, extraUsage: extra } : usage;
   };
 }

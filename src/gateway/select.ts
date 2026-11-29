@@ -3,6 +3,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
 import type { GatewayApp } from "./types.ts";
 import { GEMINI_SCOPES, geminiScopeApplies } from "./gemini-wire.ts";
+import { geminiCreditTypes } from "./gemini-settings.ts";
 
 export const DEFAULT_RESERVE_PERCENT = 100;
 
@@ -95,6 +96,14 @@ export async function memberUsages(
 }
 
 /**
+ * True when a full member can still serve a request: Google draws purchased credits past the plan windows, the owner setting sends
+ * `enabledCreditTypes`, and the member has a credit balance. Without the setting a full Gemini member stays refused.
+ */
+export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undefined): boolean {
+  return app.provider === "gemini" && usage?.extraUsage?.available === true && geminiCreditTypes().length > 0;
+}
+
+/**
  * Pinned: the identity, unless its worst window is at or over the reserve.
  * Pool: the member with the lowest utilisation below the reserve; members with
  * no usage figure are allowed after those with one. A per-model window counts only for a request for that model.
@@ -109,8 +118,9 @@ export async function pickIdentity(
 ): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" }> {
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
   if (app.target.kind === "pin") {
-    const util = reserveUtilisationOf(usageForModel(await usageOf(deps, app, app.target.identity), model));
-    if (util !== undefined && util >= reserve) return { reject: "reserve" };
+    const pinned = usageForModel(await usageOf(deps, app, app.target.identity), model);
+    const util = reserveUtilisationOf(pinned);
+    if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned)) return { reject: "reserve" };
     return { identity: app.target.identity };
   }
   let names = await eligibleMembers(app, deps);
@@ -132,6 +142,9 @@ export async function pickIdentity(
     const full = chooseBest(rows.filter((r) => (r.usage?.maxUtilization ?? -1) >= 100), { belowPercent: 100.001, requireKnown: true });
     if (full) return { identity: full };
   }
+  // Gemini with the credits setting on: a full member with a credit balance is let through, so Google can draw the credits (the limits row says they are available).
+  const paid = chooseBest(rows.filter((r) => (r.usage?.maxUtilization ?? -1) >= 100 && creditsCoverFullWindow(app, r.usage)), { belowPercent: 100.001, requireKnown: true });
+  if (paid) return { identity: paid };
   const unknown = rows.find((r) => r.usage === undefined);
   return unknown ? { identity: unknown.name } : { reject: "no-headroom" };
 }

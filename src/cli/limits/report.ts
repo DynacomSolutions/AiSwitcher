@@ -213,8 +213,9 @@ function holdRows(result: ToolLimitResult, indent: string, now: Date): Row[] {
   return (result.holds ?? []).map((h) => {
     const until = Date.parse(h.until);
     const when = Number.isFinite(until) ? resetText(until, undefined, now) : undefined;
-    const what = h.kind === "model_capacity" ? `model ${h.model ?? "(unknown)"} has no capacity at Google` : h.kind === "quota" ? "held: Google refused for quota" : "held: Google rate limit";
-    return { indent, label: "", plain: `${what} (${h.reason})${when ? `, serves again ${when}` : ""}` };
+    const what = h.kind === "model_capacity" ? `model ${h.model ?? "(unknown)"} has no capacity at Google` : h.kind === "quota" ? `held${h.family ? ` for ${h.family} models` : ""}: Google refused for quota` : "held: Google rate limit";
+    // A hold lives in the memory of one gateway replica: say which, so a reader knows other replicas may not show it.
+    return { indent, label: "", plain: `${what} (${h.reason})${when ? `, serves again ${when}` : ""}${h.replica ? `; seen by gateway replica ${h.replica} only` : ""}` };
   });
 }
 

@@ -26,7 +26,7 @@ export interface GatewayLimitRow {
   /** The gateway found the stored login dead (the provider refused its refresh token). */
   loginRevoked?: boolean;
   /** Gemini: the holds that stand now (a member held for a rate limit or a quota, a model with no capacity). */
-  holds?: Array<{ kind: string; until: string; reason: string; model?: string }>;
+  holds?: Array<{ kind: string; until: string; reason: string; model?: string; family?: string; replica?: string }>;
   /** Claude: the profile plan the gateway reads hourly (type and rate-limit tier). */
   plan?: { type: string; tier?: string; checkedAt?: string; stale?: boolean };
   /** Other providers: the short plan display label from the limits fetch. */
@@ -181,7 +181,7 @@ function parseHolds(raw: unknown): LimitHold[] | undefined {
   for (const v of raw) {
     const h = v as Record<string, unknown> | null;
     if (!h || (h.kind !== "rate" && h.kind !== "quota" && h.kind !== "model_capacity") || typeof h.until !== "string" || !Number.isFinite(Date.parse(h.until)) || typeof h.reason !== "string") continue;
-    out.push({ kind: h.kind, until: new Date(h.until).toISOString(), reason: h.reason, ...(typeof h.model === "string" && h.model ? { model: h.model } : {}) });
+    out.push({ kind: h.kind, until: new Date(h.until).toISOString(), reason: h.reason, ...(typeof h.model === "string" && h.model ? { model: h.model } : {}), ...(typeof h.family === "string" && h.family ? { family: h.family } : {}), ...(typeof h.replica === "string" && h.replica ? { replica: h.replica } : {}) });
   }
   return out.length > 0 ? out : undefined;
 }

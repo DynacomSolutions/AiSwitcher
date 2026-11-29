@@ -272,6 +272,6 @@ and omission of empty sources unless explicitly requested.
 Limits for provider "gemini" are real readings from Google (`retrieveUserQuotaSummary`, fallback model `quotaInfo`), grouped
 provider-first under "Google One AI" (`provider: "google"`), one row per identity, never an estimate and never a zero for a failed
 read (a failed read is an `unavailable` row with its reason). `ais limits` reads them from the gateway admin only (`--tool=gemini`).
-Purchased GOOGLE_ONE_AI credits are the reset analogue: drawn only when the owner setting `~/.ais/config/gateway-gemini.json`
-(`enabledCreditTypes`) allows it, off by default; the balance from `remainingCredits` shows as extra usage. The auto-reset machinery
+Purchased GOOGLE_ONE_AI credits are the reset analogue: drawn only when the owner setting file (`enabledCreditTypes`; host:
+`~/.ais/config/gateway-gemini.json`, cluster pod: a ConfigMap file named by `AIS_GATEWAY_GEMINI_SETTINGS`) allows it, off by default; the balance from `remainingCredits` shows as extra usage. The auto-reset machinery
 (spend a credit, read again) does not fit, because Google has no spend call. Details: gateway.md, "Gemini".

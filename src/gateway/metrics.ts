@@ -41,7 +41,7 @@ export interface GatewayMetrics {
   /** `app` is only given when the app exists (bounded); unknown apps are counted under "-". */
   authFailure(reason: "unknown-app" | "bad-token" | "auth-error", app?: string): void;
   /** A request refused by a policy of the gateway itself. */
-  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities"): void;
+  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity"): void;
   /** `reason` is `quota`, `credential`, `overloaded` or `server_error`. */
   failover(app: string, reason: string): void;
   /** A safety check could not run and the request was let through (for example the daily cap while the database is down). */
@@ -329,7 +329,7 @@ export class PrometheusMetrics implements GatewayMetrics {
     this.rejections.inc({ app: app ?? "-", reason });
   }
 
-  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities"): void {
+  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity"): void {
     this.rejections.inc({ app, reason });
   }
 

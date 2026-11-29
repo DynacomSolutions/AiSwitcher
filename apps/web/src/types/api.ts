@@ -373,6 +373,10 @@ export interface LimitHold {
   /** A Google reason code or a short slug, never the upstream's message text. */
   reason: string;
   model?: string;
+  /** Quota holds: the model family that has no quota; the other families of the member still serve. */
+  family?: string;
+  /** The gateway replica (pod) that set this hold. Holds live in the memory of one replica, so a different replica may not show it. */
+  replica?: string;
 }
 
 export interface ToolLimitResult {

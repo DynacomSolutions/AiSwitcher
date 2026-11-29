@@ -500,7 +500,7 @@ host registry: its rows come from the gateway only. Each window is a real readin
 of Google's `retrieveUserQuotaSummary` (or the model quota when the summary is not
 served) and limits one family of models: `session (5h, Gemini)`, `week (Third-party)`.
 `extraUsage.label` carries the Google One AI credit balance from the last answers.
-`holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model? }`.
+`holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.
 A failed read, a blocked login or a dead login is a row with `status: "unavailable"`
 and the reason in `error` (`loginRevoked: true` for a dead login), never a zero.
 

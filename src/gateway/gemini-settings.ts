@@ -3,8 +3,10 @@ import { join } from "node:path";
 import { aisConfigDir } from "../shared/ais-home.ts";
 
 /**
- * The owner settings of the Gemini (Google One AI Ultra, Antigravity) gateway provider. They live in one file next to the other
- * gateway owner settings: `~/.ais/config/gateway-gemini.json` (`AIS_GATEWAY_GEMINI_SETTINGS` replaces the path).
+ * The owner settings of the Gemini (Google One AI Ultra, Antigravity) gateway provider. They live in one JSON file. On a host the
+ * file is `~/.ais/config/gateway-gemini.json`. In a cluster pod the home folder is not kept between restarts and no other gateway
+ * owner setting lives there: mount the file from a ConfigMap and point `AIS_GATEWAY_GEMINI_SETTINGS` at the mounted path (that
+ * variable replaces the default path on any machine).
  *
  *   { "enabledCreditTypes": ["GOOGLE_ONE_AI"] }
  *

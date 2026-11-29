@@ -6,6 +6,7 @@ import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPaths, GATEWAY_RENEW_FRACTION, KIMI_RENEW_BELOW_S, OAuthRefreshError, type IdentityGrantRefresh, readEffectiveGrant, refreshIdentityOAuthGrant, type RefreshableTool } from "../identities/oauth-refresh.ts";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { ClusterBrowserHub, RELAY_PATH } from "./browser/cluster.ts";
 import { HomeMirror } from "./home-mirror.ts";
@@ -963,7 +964,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     metrics,
     now: () => now().getTime(),
   });
-  const geminiState = new GeminiState();
+  const geminiState = new GeminiState(process.env.HOSTNAME?.trim() || hostname());
   const usage = createUsageSource({
     fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, fetchPoolUsage), hooks.fetch ?? fetch, () => now().getTime()),
     shared: sharedReadings,
@@ -1414,7 +1415,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity))),
     refreshUsageFor: async (provider, identity) => usage.refreshManual(provider, await canonical(provider, identity)),
     usageFailureFor: async (provider, identity) => usage.lastFailure(provider, await canonical(provider, identity)),
-    holdsFor: async (provider, identity) => (provider === "gemini" ? geminiState.holdsOf(await canonical(provider, identity), now().getTime()).map((h) => ({ kind: h.kind, until: new Date(h.until).toISOString(), reason: h.reason, ...(h.model !== undefined ? { model: h.model } : {}) })) : []),
+    holdsFor: async (provider, identity) => (provider === "gemini" ? geminiState.holdRowsOf(await canonical(provider, identity), now().getTime()) : []),
     loginRevokedFor: async (provider, identity) => provider === "gemini" ? (await readGeminiRevoked(await canonical(provider, identity))) !== undefined : (memberStoreEnabled() && isMemberStoreTool(provider) ? readLoginRevoked(provider, await canonical(provider, identity)) !== undefined : false),
     refreshResetCreditsFor: async (identity) => resetCredits.expire(await canonical("codex", identity)),
     resetCreditsFor: resetCredits,

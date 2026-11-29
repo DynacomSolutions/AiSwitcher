@@ -18,6 +18,8 @@ export interface GeminiHold {
   reason: string;
   /** Set for `model_capacity`: the model that has no room. */
   model?: string;
+  /** Set for a quota hold: the model family that has no quota (`Gemini`, `Third-party`, `Argon`). Other families of the same member still serve. */
+  family?: string;
 }
 
 export interface GeminiCreditReading {
@@ -27,6 +29,12 @@ export interface GeminiCreditReading {
 }
 
 export class GeminiState {
+  /**
+   * `replica` names the gateway replica (pod) that owns this memory. Holds and credit balances are per replica and are not shared
+   * through the store, so every line the read-out builds from them says which replica saw it.
+   */
+  constructor(readonly replica?: string) {}
+
   private readonly credits = new Map<string, GeminiCreditReading>();
   private readonly holds = new Map<string, GeminiHold>();
   private readonly capacity = new Map<string, GeminiHold>();
@@ -39,23 +47,42 @@ export class GeminiState {
     return this.credits.get(identity);
   }
 
+  private static key(identity: string, family: string | undefined): string {
+    return `${identity}\u0000${family ?? ""}`;
+  }
+
   setHold(identity: string, hold: GeminiHold): void {
-    this.holds.set(identity, hold);
+    this.holds.set(GeminiState.key(identity, hold.family), hold);
   }
 
-  clearHold(identity: string): void {
-    this.holds.delete(identity);
+  /** Ends the member-wide hold and the hold of one family (the family a served request belonged to). */
+  clearHold(identity: string, family?: string): void {
+    this.holds.delete(GeminiState.key(identity, undefined));
+    if (family !== undefined) this.holds.delete(GeminiState.key(identity, family));
   }
 
-  /** The holds that stand now for one member: its own hold and every model with no capacity. */
+  /** The holds that stand now for one member: its own holds (member-wide and per family) and every model with no capacity. */
   holdsOf(identity: string, nowMs: number): GeminiHold[] {
     const out: GeminiHold[] = [];
-    const own = this.holds.get(identity);
-    if (own) {
-      if (own.until > nowMs) out.push(own);
-      else this.holds.delete(identity);
+    const prefix = `${identity}\u0000`;
+    for (const [k, h] of [...this.holds]) {
+      if (!k.startsWith(prefix)) continue;
+      if (h.until > nowMs) out.push(h);
+      else this.holds.delete(k);
     }
     return [...out, ...this.modelBackoffs(nowMs)];
+  }
+
+  /** The holds of one member as a limits row shows them: ISO times, the family of a quota hold and the replica that holds them. */
+  holdRowsOf(identity: string, nowMs: number): Array<{ kind: GeminiHoldKind; until: string; reason: string; model?: string; family?: string; replica?: string }> {
+    return this.holdsOf(identity, nowMs).map((h) => ({
+      kind: h.kind,
+      until: new Date(h.until).toISOString(),
+      reason: h.reason,
+      ...(h.model !== undefined ? { model: h.model } : {}),
+      ...(h.family !== undefined ? { family: h.family } : {}),
+      ...(this.replica ? { replica: this.replica } : {}),
+    }));
   }
 
   setModelBackoff(model: string, until: number, reason: string): void {
@@ -84,14 +111,14 @@ export class GeminiState {
  * The credit balance as "paid capacity past the plan windows" (the same block Claude extra usage and Codex credits use).
  * `enabled` says whether the owner setting sends `enabledCreditTypes`: with it off the balance is shown but Google does not draw it.
  */
-export function creditExtraUsage(reading: GeminiCreditReading | undefined, enabled: boolean): ExtraUsageInfo | undefined {
+export function creditExtraUsage(reading: GeminiCreditReading | undefined, enabled: boolean, replica?: string): ExtraUsageInfo | undefined {
   const balance = reading?.balances.find((b) => b.creditType === GEMINI_CREDIT_TYPE);
   if (!reading || !balance) return undefined;
   const amount = Number.isInteger(balance.amount) ? String(balance.amount) : String(Math.round(balance.amount * 100) / 100);
   return {
     enabled,
     available: enabled && balance.amount > 0,
-    label: enabled ? `Google One AI credits: ${amount} left` : `Google One AI credits: ${amount} left (not drawn: the owner setting is off)`,
+    label: `${enabled ? `Google One AI credits: ${amount} left` : `Google One AI credits: ${amount} left (not drawn: the owner setting is off)`}${replica ? `; seen by gateway replica ${replica} only` : ""}`,
     capturedAt: reading.at,
   };
 }

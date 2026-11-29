@@ -412,8 +412,9 @@ function ManualResetBlock({ reset, result }: { reset: ManualResetInfo; result: T
 }
 
 function holdText(h: LimitHold): string {
-  const what = h.kind === "model_capacity" ? `Model ${h.model ?? "(unknown)"} has no capacity at Google` : h.kind === "quota" ? "Held: Google refused for quota" : "Held: Google rate limit";
-  return `${what} (${h.reason})`;
+  const what = h.kind === "model_capacity" ? `Model ${h.model ?? "(unknown)"} has no capacity at Google` : h.kind === "quota" ? `Held${h.family ? ` for ${h.family} models` : ""}: Google refused for quota` : "Held: Google rate limit";
+  // A hold lives in the memory of one gateway replica: say which, so a reader knows other replicas may not show it.
+  return `${what} (${h.reason})${h.replica ? `; seen by gateway replica ${h.replica} only` : ""}`;
 }
 
 /** The holds the gateway set: a member that rests after a refusal, or a model with no capacity. Each says when it serves again. */
@@ -421,7 +422,7 @@ function HoldList({ holds }: { holds: LimitHold[] }) {
   return (
     <ul className="space-y-1 text-xs text-amber-600 dark:text-amber-400" data-slot="limit-holds">
       {holds.map((h) => (
-        <li key={`${h.kind}/${h.model ?? ""}`} className="break-words">
+        <li key={`${h.kind}/${h.family ?? ""}/${h.model ?? ""}`} className="break-words">
           {holdText(h)}, serves again {formatResetTimes(Date.parse(h.until))}
         </li>
       ))}

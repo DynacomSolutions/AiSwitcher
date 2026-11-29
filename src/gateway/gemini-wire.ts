@@ -76,6 +76,9 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
  */
 export const GEMINI_ENVELOPE_KEYS: readonly string[] = ["model", "project", "requestId", "request_id", "userAgent", "user_agent", "requestType", "request_type", "enabledCreditTypes", "enabled_credit_types"];
 
+const ENVELOPE_KEYS_LOWER: ReadonlySet<string> = new Set(GEMINI_ENVELOPE_KEYS.map((k) => k.toLowerCase()));
+const isEnvelopeKey = (key: string): boolean => ENVELOPE_KEYS_LOWER.has(key.toLowerCase());
+
 /** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
 const validated = new WeakMap<Uint8Array, Uint8Array | null>();
 
@@ -91,10 +94,11 @@ function validatedRequest(body: Uint8Array): Uint8Array | undefined {
   try {
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
     if (isObj(parsed)) {
-      const clean = GEMINI_ENVELOPE_KEYS.some((k) => Object.hasOwn(parsed, k));
+      // Matched without regard to case: the upstream may read `RequestId` or `ENABLEDCREDITTYPES` as the envelope key.
+      const clean = Object.keys(parsed).some(isEnvelopeKey);
       if (clean) {
         const rest: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(parsed)) if (!GEMINI_ENVELOPE_KEYS.includes(k)) rest[k] = v;
+        for (const [k, v] of Object.entries(parsed)) if (!isEnvelopeKey(k)) rest[k] = v;
         result = enc.encode(JSON.stringify(rest));
       } else {
         // A byte order mark is valid before JSON text but not inside the envelope.

@@ -383,8 +383,9 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     The console Limits page has a "google" tab with the same rows. Rows show the windows (`session (5h, Gemini)`, `week (Third-party)`),
     the credit balance and the holds. A failed read, a blocked login or a dead login is an honest error row.
   - *Credits (the reset analogue).* Purchased GOOGLE_ONE_AI credits are drawn by Google only when the request envelope carries
-    `enabledCreditTypes: ["GOOGLE_ONE_AI"]`. That is an owner setting, OFF by default: `~/.ais/config/gateway-gemini.json`
-    (`AIS_GATEWAY_GEMINI_SETTINGS` replaces the path) holding `{"enabledCreditTypes":["GOOGLE_ONE_AI"]}`. The file is read again every 5 s.
+    `enabledCreditTypes: ["GOOGLE_ONE_AI"]`. That is an owner setting, OFF by default: on a host the file is
+    `~/.ais/config/gateway-gemini.json`; in a cluster pod the home folder is not kept, so mount the file from a ConfigMap and set
+    `AIS_GATEWAY_GEMINI_SETTINGS` to the mounted path. The file holds `{"enabledCreditTypes":["GOOGLE_ONE_AI"]}` and is read again every 5 s.
     Unknown types, a bad file or no file send nothing. A token count never carries it. `remainingCredits` from the answer (SSE event or
     JSON) is removed from the client's answer, kept per member and replica (`gemini-state.ts`) and shown as an extra-usage line
     ("Google One AI credits: N left", with a note when the setting is off). The existing auto-reset machinery does NOT fit: it spends a
@@ -399,11 +400,17 @@ Files: `src/gateway/providers/gemini.ts` (adapter), `gemini-wire.ts` (pure reque
     (used under 100%), the long hold is replaced by a 60 s hold (reason `false_429`). `503 MODEL_CAPACITY_EXHAUSTED` is NOT a member hold:
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
     with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
-    Holds and the backoff are in memory per replica, as the Claude and Codex holds are.
+    A quota hold belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
+    family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
+    check reads only the windows of that family; a full window of another family does not hide room.
+    Holds, the backoff and the credit balances are in memory per replica, as the Claude and Codex holds are, and are NOT in the shared store.
+    `GET /limits` answers from one replica, so it shows only the holds and credit line that replica saw. To make that visible, every hold row
+    and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
+    only". Sharing holds across replicas is not built.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
     `model_capacity:backoff`, `upstream_suspended`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
-    limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`), `loginRevoked`, and
+    limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
 ### Extra routes (`src/gateway/routes.ts`)
 

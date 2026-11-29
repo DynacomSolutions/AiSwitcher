@@ -145,6 +145,10 @@ export interface LimitHoldRow {
   until: string;
   reason: string;
   model?: string;
+  /** Quota holds: the model family that has no quota; the other families of the member still serve. */
+  family?: string;
+  /** The gateway replica (pod) that set this hold. Holds live in the memory of one replica, so a different replica may not show it. */
+  replica?: string;
 }
 
 type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; loginRevoked?: true; holds?: LimitHoldRow[] };
