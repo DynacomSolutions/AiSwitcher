@@ -609,6 +609,7 @@ ETA: 2026-11-30 12:00 ICT
 | 466 | Gateway: metric for refused CONNECTs | todo | claude | | 24.453 | | Counter of refused CONNECTs by reason (private, node, bad-host, agy-allowlist, no-deny-list), scraped into VictoriaMetrics.<br>So .cluster can alert when the refusal stops working; today no probe proves it.<br>Asked by the cluster coordinator, 30 Nov 09:30 ICT. |
 | 467 | agy tools: allow list for public hosts | todo | claude | | 24.453 | | AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS is empty, so tools that agy starts get 403 for every public host.<br>Recommend a list after the first real Gemini turn in T3; never a Google host.<br>Asked by the cluster coordinator, 30 Nov 09:54 ICT. |
 | 468 | CONNECT log: loopback label for ::1 | todo | claude | | 24.453 | | A CONNECT to ::1 is refused but logs reason denied-address, not loopback.<br>Label only; the refusal is correct. |
+| 469 | T3 sync: proxy URL fallback prefers the in-cluster gateway | todo | claude | | 24.453 | | With AIS_GATEWAY_CONNECT_PROXY_URL unset, the sync derives host:47132 from the public gateway root (src/t3/instances/sync.ts:273-282).<br>eu4 T3 (30 Nov 09:56 ICT) got the public host, so agy CONNECTs crossed to another node.<br>Workaround live: the T3 chart sets AIS_GATEWAY_CONNECT_PROXY_URL to the in-cluster Service URL.<br>Also open: agy lists a model `default` with no label; source not checked. |
 
 ## 25. Provider completeness: CLI, gateway apps and T3 entries
 ETA: 2026-12-01 12:00 ICT
