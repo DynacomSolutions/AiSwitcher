@@ -1,4 +1,6 @@
+import net from "node:net";
 import { join } from "node:path";
+import { BLOCKED_CONNECT_HOSTS } from "../../gateway/connect-guard.ts";
 
 /**
  * The Gemini CLI is deprecated (Google stopped serving consumer requests on 18 June 2026). The T3 Gemini entries run the Antigravity
@@ -72,7 +74,7 @@ export const AGY_ENV = {
   fileStorage: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   proxy: "HTTPS_PROXY",
   noProxy: "NO_PROXY",
-  /** The lower case form: Go (agy) and most tools read either spelling, and a host environment may already hold the lower case one, which then wins. Both carry the same value. */
+  /** The lower case form: Go (agy) and most tools read either spelling, and a host environment may already hold the lower case one. Go (agy) reads the upper case `NO_PROXY` first, so for agy it wins; curl and some other tools read the lower case one first. Both are written with the same value. */
   noProxyLower: "no_proxy",
 } as const;
 /** The variables of the google form that the gateway form must not hold: an entry with both forms fails the audit. */
@@ -138,18 +140,79 @@ export function agyNoProxyRequired(gatewayHost: string): string[] {
   return [gatewayHost.toLowerCase(), ...GATEWAY_SERVICE_NAMES, ...CLUSTER_SUFFIXES, ...LOOPBACK_NAMES].filter(Boolean);
 }
 
-/** The Service names in full and with a namespace: `<svc>.<ns>.svc.cluster.local`, `<svc>.<ns>.svc`, `<svc>.<ns>` for every Service. */
+/** The Service names in full and with a namespace: `<svc>.<ns>.svc.cluster.local` and `<svc>.<ns>.svc` for every Service. The two-label `<svc>.<ns>` form is left out: its last label can be a public TLD (`dev`). */
 function serviceNamesWithNamespace(namespace: string): string[] {
-  return GATEWAY_SERVICE_NAMES.flatMap((svc) => [[svc, namespace, "svc", "cluster", "local"].join("."), [svc, namespace, "svc"].join("."), [svc, namespace].join(".")]);
+  return GATEWAY_SERVICE_NAMES.flatMap((svc) => [[svc, namespace, "svc", "cluster", "local"].join("."), [svc, namespace, "svc"].join(".")]);
+}
+
+const DNS_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+const DNS_NAME = /^\.?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+const IP_CHARS = /^[0-9a-f:.]+$/;
+
+/** Splits a `NO_PROXY` entry into host and optional port, as Go does; undefined when the shape is wrong (a bracket without its pair, a port out of range). */
+function splitNoProxyEntry(entry: string): { host: string; port?: string } | undefined {
+  let host = entry;
+  let port: string | undefined;
+  const bracket = /^\[([^\]]+)\](?::([^:]*))?$/.exec(entry);
+  if (bracket) {
+    host = bracket[1]!;
+    port = bracket[2];
+    if (net.isIP(host) !== 6) return undefined;
+  } else if (entry.includes("[") || entry.includes("]")) return undefined;
+  else {
+    const colons = entry.split(":").length - 1;
+    if (colons === 1) [host, port] = entry.split(":") as [string, string];
+    else if (colons > 1) return net.isIP(entry) === 6 && IP_CHARS.test(entry) ? { host: entry } : undefined;
+  }
+  if (port !== undefined && !(/^\d{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535)) return undefined;
+  return port === undefined ? { host } : { host, port };
 }
 
 /**
- * The `NO_PROXY` value of an agy instance, comma separated. agy's tools inherit the proxy variables, and the gateway CONNECT
- * proxy answers 403 to every host that is not on the agy allowlist, so any gateway or cluster name must go direct:
- * the gateway app host (with and without its port), the host of the gateway base URL (the public name), the Service names in
- * short and full form, `.svc`, `.cluster.local`, the loopback names, and the hosts of `AGY_NO_PROXY_EXTRA_ENV`.
+ * The lower case form of an entry that may stand in a `NO_PROXY` list, or undefined. Strict forms only: a DNS name, a `.suffix`
+ * or an IP literal, each with an optional `:port`. Everything else (`*`, `*.suffix`, a CIDR, a comma, a space, a path) is not an entry:
+ * Go reads `*` as "every host direct", and a loose entry can match a host that must stay behind the proxy.
  */
-export function agyNoProxy(url: string, opts: { gatewayRoot?: string; namespace?: string; extra?: string } = {}): string {
+export function strictNoProxyEntry(raw: string): string | undefined {
+  const entry = raw.trim().toLowerCase();
+  const parts = entry ? splitNoProxyEntry(entry) : undefined;
+  if (!parts) return undefined;
+  const ip = net.isIP(parts.host) !== 0 && IP_CHARS.test(parts.host);
+  if (!ip && !(parts.host.length <= 253 && DNS_NAME.test(parts.host))) return undefined;
+  return entry;
+}
+
+/** True when Go (`httpproxy`) would send `host` direct for this `NO_PROXY` entry: `*`, the host itself, or a suffix on a label boundary. The port is ignored: the check is the safe side. */
+export function noProxyEntryMatchesHost(entry: string, host: string): boolean {
+  const e = entry.trim().toLowerCase();
+  if (e === "*") return true;
+  const parts = splitNoProxyEntry(e);
+  let phrase = parts ? parts.host : e;
+  if (phrase.startsWith("*.")) phrase = phrase.slice(1);
+  if (!phrase) return false;
+  const matchHost = !phrase.startsWith(".");
+  if (matchHost) phrase = `.${phrase}`;
+  const h = host.toLowerCase();
+  return h.endsWith(phrase) || (matchHost && h === phrase.slice(1));
+}
+
+/** The `NO_PROXY` entries of a value that send a Google host of the CONNECT block list direct (`*` included), in the order they stand. Empty is safe. */
+export function noProxyGoogleLeaks(value: string): string[] {
+  return noProxyNames(value).filter((entry) => [...BLOCKED_CONNECT_HOSTS].some((host) => noProxyEntryMatchesHost(entry, host)));
+}
+
+const shown = (s: string): string => JSON.stringify(s.length > 64 ? `${s.slice(0, 64)}...` : s);
+
+/**
+ * The `NO_PROXY` value of an agy instance, comma separated, and the entries it dropped (each one named, for the sync detail).
+ * agy's tools inherit the proxy variables, and the gateway CONNECT proxy answers 403 to every host that is not on the agy
+ * allowlist, so any gateway or cluster name must go direct: the gateway app host (with and without its port), the host of the
+ * gateway base URL (the public name), the Service names in short and full form (`<svc>.<ns>.svc` and `<svc>.<ns>.svc.cluster.local`),
+ * `.svc`, `.cluster.local`, the loopback names, and the hosts of `AGY_NO_PROXY_EXTRA_ENV`.
+ * Only strict entries stay (see `strictNoProxyEntry`). An entry that Go would match to a Google host of the block list is dropped too,
+ * so a sync never writes a list that sends agy's token to Google. The namespace must be a DNS label, else the default stands.
+ */
+export function agyNoProxyEntries(url: string, opts: { gatewayRoot?: string; namespace?: string; extra?: string } = {}): { value: string; dropped: string[] } {
   const u = new URL(url);
   const hosts = [u.host, u.hostname];
   if (opts.gatewayRoot) {
@@ -160,10 +223,29 @@ export function agyNoProxy(url: string, opts: { gatewayRoot?: string; namespace?
       // A gateway base that is no URL adds nothing; the app host stays.
     }
   }
-  const namespace = opts.namespace?.trim() || GATEWAY_NAMESPACE_DEFAULT;
+  const dropped: string[] = [];
+  let namespace = GATEWAY_NAMESPACE_DEFAULT;
+  const askedNamespace = opts.namespace?.trim().toLowerCase();
+  if (askedNamespace) {
+    if (DNS_LABEL.test(askedNamespace)) namespace = askedNamespace;
+    else dropped.push(`namespace ${shown(askedNamespace)} (not a DNS label; ${GATEWAY_NAMESPACE_DEFAULT} used)`);
+  }
   hosts.push(...GATEWAY_SERVICE_NAMES, ...CLUSTER_SUFFIXES, ...LOOPBACK_NAMES, ...serviceNamesWithNamespace(namespace));
-  for (const h of (opts.extra ?? "").split(",")) if (h.trim()) hosts.push(h.trim());
-  return [...new Set(hosts.map((h) => h.toLowerCase()))].join(",");
+  for (const h of (opts.extra ?? "").split(",")) if (h.trim()) hosts.push(h);
+  const kept: string[] = [];
+  for (const raw of hosts) {
+    if (!raw.trim()) continue;
+    const entry = strictNoProxyEntry(raw);
+    if (!entry) dropped.push(shown(raw.trim()));
+    else if (noProxyGoogleLeaks(entry).length > 0) dropped.push(`${shown(entry)} (matches a Google host)`);
+    else kept.push(entry);
+  }
+  return { value: [...new Set(kept)].join(","), dropped: [...new Set(dropped)] };
+}
+
+/** The `NO_PROXY` value of an agy instance (see `agyNoProxyEntries`). */
+export function agyNoProxy(url: string, opts: { gatewayRoot?: string; namespace?: string; extra?: string } = {}): string {
+  return agyNoProxyEntries(url, opts).value;
 }
 
 /** The names of a `NO_PROXY` value: split at commas, trimmed, lower case, empty parts dropped. */

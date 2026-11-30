@@ -6,7 +6,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNoProxyRequired, noProxyNames } from "./agy.ts";
+import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -279,6 +279,9 @@ function geminiReasons(ev: Evidence, gatewayHost: string): string[] {
       const have = new Set(noProxyNames(value));
       const missing = agyNoProxyRequired(gatewayHost).filter((h) => !have.has(h));
       if (missing.length > 0) out.push(`${name} lacks ${missing.join(", ")} (a proxy 403 for those hosts)`);
+      // `*`, or an entry that Go matches to a Google host of the CONNECT block list, sends agy's calls (with the app token) direct to Google.
+      const leaks = noProxyGoogleLeaks(value);
+      if (leaks.length > 0) out.push(`${name} holds ${leaks.join(", ")} (agy would then call Google direct and send the app token there)`);
     }
   }
   if (ev.geminiOtherLogin) out.push("another Google login file (oauth or credentials) exists");

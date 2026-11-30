@@ -7,7 +7,7 @@ import { syncT3GatewayModels } from "../../src/identities/t3-gateway-models.ts";
 import { isRelayAgent } from "../../src/identities/t3-acp-relay.ts";
 import { AGY_PROXY_USER as GATEWAY_AGY_PROXY_USER } from "../../src/gateway/usage-proxy.ts";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyRequired, agyPlaceholderLoginText, noProxyNames } from "../../src/t3/instances/agy.ts";
+import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyEntries, agyNoProxyRequired, agyPlaceholderLoginText, noProxyEntryMatchesHost, noProxyGoogleLeaks, noProxyNames, strictNoProxyEntry } from "../../src/t3/instances/agy.ts";
 import { hasGeminiT3Instance } from "../../src/t3/instances/present.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
@@ -17,13 +17,20 @@ const ROTATED_KEY = "aisg_SYNTHETIC_FIXTURE_rotated";
 const ROOT = "https://gw.example/gateway";
 const PROXY = "http://gw.example:47132";
 const PROXY_VALUE = "http://agy@gw.example:47132";
-/** The cluster names of the gateway Services, built from parts (no host literal): `<service>.<ns>.svc.cluster.local`, `<service>.<ns>.svc`, `<service>.<ns>`. */
-const serviceNames = (ns: string): string[] => ["ais-gateway", "ais-gateway-connect"].flatMap((svc) => [[svc, ns, "svc", "cluster", "local"].join("."), [svc, ns, "svc"].join("."), [svc, ns].join(".")]);
+/** The cluster names of the gateway Services, built from parts (no host literal): `<service>.<ns>.svc.cluster.local` and `<service>.<ns>.svc` (the two-label form is not written: its last label can be a public TLD). */
+const serviceNames = (ns: string): string[] => ["ais-gateway", "ais-gateway-connect"].flatMap((svc) => [[svc, ns, "svc", "cluster", "local"].join("."), [svc, ns, "svc"].join(".")]);
 /** The `NO_PROXY` list of the app host `gw.example` with the default namespace. */
 const NO_PROXY_VALUE = ["gw.example", "ais-gateway", "ais-gateway-connect", ".svc", ".cluster.local", "localhost", "127.0.0.1", "::1", ...serviceNames("dev")].join(",");
 const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME", "HTTPS_PROXY", "NO_PROXY", "no_proxy"];
 const GATEWAY_ENV_NAMES = ["AGY_ACP_FORCE_FILE_STORAGE", "AGY_LLM_GATEWAY_URL", "GEMINI_HOME"];
 const GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
+/** An IPv4 literal and a CIDR, built from parts (no address literal in the file). */
+const IP4 = [10, 0, 0, 1].join(".");
+const CIDR4 = `${[10, 0, 0, 0].join(".")}/8`;
+/** The Google hosts of the CONNECT block list, built from parts. */
+const G_WWW = ["www", "googleapis", "com"].join(".");
+const G_SUFFIX = ["googleapis", "com"].join(".");
+const G_TLD = "com";
 const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
 const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
 const POOL = app("agents-gemini", { kind: "pool" });
@@ -72,14 +79,28 @@ const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instance
 const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) =>
   auditT3Instances({ apps, gatewayRoot: ROOT, home, env: {}, ...extra });
 
+/** The sync reads these two variables from the process environment when its own map lacks them: a test must not see the machine's values. */
+const HERMETIC_VARS = ["AIS_GATEWAY_NO_PROXY_HOSTS", "AIS_GATEWAY_NAMESPACE"] as const;
+const savedVars: Record<string, string | undefined> = {};
+
 beforeEach(async () => {
+  for (const name of HERMETIC_VARS) {
+    savedVars[name] = process.env[name];
+    delete process.env[name];
+  }
   home = await mkdtemp(join(tmpdir(), "t3-gemini-"));
   store = join(home, "keys");
   settingsPath = join(home, ".t3", "userdata", "settings.json");
   await writeFile(store, `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${APP_KEY}\nAIS_GATEWAY_APP_T3_GEMINI_ORG_TOKEN=${APP_KEY}\n`);
   await resetSettings();
 });
-afterEach(() => rm(home, { recursive: true, force: true }));
+afterEach(async () => {
+  for (const name of HERMETIC_VARS) {
+    if (savedVars[name] === undefined) delete process.env[name];
+    else process.env[name] = savedVars[name];
+  }
+  await rm(home, { recursive: true, force: true });
+});
 
 describe("gemini plan", () => {
   test("a pool app and a pin app give ACP ids", () => {
@@ -138,6 +159,64 @@ describe("agy NO_PROXY builder", () => {
     expect(names).not.toContain(serviceNames("dev")[0]!);
     // A gateway base that is no URL adds nothing and does not throw.
     expect(noProxyNames(agyNoProxy("http://app.example/x", { gatewayRoot: "not a url" }))[0]).toBe("app.example");
+  });
+});
+
+describe("agy NO_PROXY strict entries", () => {
+  test("a name, a .suffix and an IP literal stay, each with an optional port", () => {
+    for (const ok of ["host.example", ".suffix.example", "host.example:8080", IP4, `${IP4}:80`, "::1", "[::1]:80", "localhost", "a-b.example"]) expect(strictNoProxyEntry(ok)).toBe(ok);
+    expect(strictNoProxyEntry(" HOST.Example ")).toBe("host.example");
+  });
+  test("a wildcard, a CIDR, a list, a space, a path, a bad port and an odd bracket are no entries", () => {
+    for (const bad of ["*", "*.example", "a*.example", CIDR4, "a,b", "a b", "host.example/x", "host.example:0", "host.example:70000", "host.example:x", "[host.example]", "[::1", "::1]", "-a.example", "a..example", "", "  "]) expect(strictNoProxyEntry(bad)).toBeUndefined();
+  });
+
+  test("the builder drops each loose entry from the extra hosts, the namespace and the URL hosts, and names it", () => {
+    const r = agyNoProxyEntries("http://app.example/x", { namespace: "stage", extra: `good.example,*,*.bad.example, ${CIDR4} ,a b` });
+    const names = noProxyNames(r.value);
+    expect(names).toContain("good.example");
+    for (const bad of ["*", "*.bad.example", CIDR4, "a b"]) expect(names).not.toContain(bad);
+    expect(r.dropped).toEqual(['"*"', '"*.bad.example"', `"${CIDR4}"`, '"a b"']);
+    // A namespace that is no DNS label gives the default and is named.
+    const ns = agyNoProxyEntries("http://app.example/x", { namespace: "x,*,y" });
+    expect(noProxyNames(ns.value)).toEqual(noProxyNames(agyNoProxy("http://app.example/x")));
+    expect(ns.value).not.toContain("*");
+    expect(ns.dropped).toEqual(['namespace "x,*,y" (not a DNS label; dev used)']);
+    // A URL host with a comma or a star adds no entry.
+    const url = agyNoProxyEntries("http://app.example/x", { gatewayRoot: "http://a,*,b.example/gateway" });
+    expect(url.value.split(",")).not.toContain("*");
+    expect(url.dropped.length).toBeGreaterThan(0);
+    // A clean input drops nothing; the two-label Service form is not written.
+    const clean = agyNoProxyEntries("http://app.example/x");
+    expect(clean.dropped).toEqual([]);
+    expect(noProxyNames(clean.value)).not.toContain(["ais-gateway", "dev"].join("."));
+    expect(noProxyNames(clean.value)).not.toContain(["ais-gateway-connect", "dev"].join("."));
+  });
+
+  test("the builder also drops an entry that Go matches to a Google host of the block list", () => {
+    const r = agyNoProxyEntries("http://app.example/x", { extra: [G_TLD, `.${G_SUFFIX}`, G_WWW, `${G_WWW}:443`, "keep.example"].join(",") });
+    expect(noProxyNames(r.value)).toContain("keep.example");
+    for (const bad of [G_TLD, `.${G_SUFFIX}`, G_WWW]) expect(noProxyNames(r.value)).not.toContain(bad);
+    expect(r.dropped).toHaveLength(4);
+    for (const d of r.dropped) expect(d).toContain("matches a Google host");
+  });
+
+  test("Go rules: the host itself and a suffix on a label boundary match, `*` matches all, a neighbour name does not", () => {
+    for (const e of ["*", G_TLD, `.${G_TLD}`, G_SUFFIX, `.${G_SUFFIX}`, `*.${G_SUFFIX}`, G_WWW, `${G_WWW}:443`]) expect(noProxyEntryMatchesHost(e, G_WWW)).toBe(true);
+    for (const e of [`x.${G_SUFFIX}`, `my${G_SUFFIX}`, `.o${G_SUFFIX.slice(1)}`, "gw.example", "localhost", ".svc"]) expect(noProxyEntryMatchesHost(e, G_WWW)).toBe(false);
+    expect(noProxyGoogleLeaks(NO_PROXY_VALUE)).toEqual([]);
+    expect(noProxyGoogleLeaks(`a.example, *, ${G_TLD}`)).toEqual(["*", G_TLD]);
+  });
+
+  test("a sync writes only strict entries and names the dropped ones in the detail", async () => {
+    const [item] = await syncT3Instances({ apps: [POOL], home, env: { AIS_GATEWAY_NO_PROXY_HOSTS: `extra.example,*,${G_TLD}`, AIS_GATEWAY_NAMESPACE: "x,*,y" }, secretsPath: store, gatewayRoot: ROOT, connectProxyUrl: PROXY });
+    expect(item!.detail).toContain("agy form: google");
+    expect(item!.detail).toContain('NO_PROXY dropped: namespace "x,*,y" (not a DNS label; dev used), "*"');
+    expect(item!.detail).toContain(`"${G_TLD}" (matches a Google host)`);
+    const env = envOf(await entryOf(POOL_ID));
+    expect(noProxyNames(env.NO_PROXY!.value)).toEqual(noProxyNames(["gw.example", "ais-gateway", "ais-gateway-connect", ".svc", ".cluster.local", "localhost", "127.0.0.1", "::1", ...serviceNames("dev"), "extra.example"].join(",")));
+    expect(env.no_proxy!.value).toBe(env.NO_PROXY!.value);
+    expect((await audit([POOL]))[0]!.verdict).toBe("pass");
   });
 });
 
@@ -536,6 +615,25 @@ describe("T3 instance audit, gemini", () => {
     expect(row.reason).toContain("no_proxy lacks gw.example, localhost");
     // Case and spaces do not matter; an extra name does not fail.
     row = await withEntry(setValue("NO_PROXY", ` ${NO_PROXY_VALUE.toUpperCase()}, extra.example `));
+    expect(row.verdict).toBe("pass");
+  });
+
+  test("fails when NO_PROXY or no_proxy holds `*` or an entry that matches a Google host of the CONNECT block list", async () => {
+    await run([POOL]);
+    const setValue = (name: string, value: string) => (entry: Entry): void => {
+      entry.environment = entry.environment.map((e) => (e.name === name ? { ...e, value } : e));
+    };
+    for (const bad of ["*", G_TLD, `.${G_SUFFIX}`, G_SUFFIX, `*.${G_SUFFIX}`, G_WWW, `${G_WWW}:443`]) {
+      let row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},${bad}`));
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain(`NO_PROXY holds ${bad} (agy would then call Google direct`);
+      expect(row.reason).not.toContain("no_proxy holds");
+      row = await withEntry(setValue("no_proxy", `${NO_PROXY_VALUE},${bad}`));
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain(`no_proxy holds ${bad}`);
+    }
+    // Names next to a Google host, and the other Google names, do not fail.
+    const row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},x.${G_SUFFIX},my${G_SUFFIX}`));
     expect(row.verdict).toBe("pass");
   });
 

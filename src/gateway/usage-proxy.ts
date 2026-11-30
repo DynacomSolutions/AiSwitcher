@@ -3,7 +3,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { queryCarriesToken } from "./app.ts";
-import { CONNECT_TOTAL_DEADLINE_MS, checkDestination, dialChecked, hostMatchesPatterns, isLoopbackAddress, logHost, localInterfaceRanges, normaliseConnectHost, type Cidr, type Verdict } from "./connect-guard.ts";
+import { BLOCKED_CONNECT_HOSTS, CONNECT_TOTAL_DEADLINE_MS, checkDestination, dialChecked, hostMatchesPatterns, isLoopbackAddress, logHost, localInterfaceRanges, normaliseConnectHost, type Cidr, type Verdict } from "./connect-guard.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX } from "./errors.ts";
 import { collapseSlashes } from "./routes.ts";
 import type { ApiStyle, GatewayProvider } from "./types.ts";
@@ -72,14 +72,8 @@ export const INTERCEPTED_HOSTS: Readonly<Record<string, InterceptedHost>> = {
   "cli-chat-proxy.grok.com": { providers: ["grok"], servePath: (method, path) => (method === "GET" && path === "/v1/billing" ? "/v1/billing" : undefined) },
 };
 
-/**
- * Hosts the Antigravity CLI may not reach through this proxy: for a CONNECT that carries its proxy user, the answer is
- * `502 Bad Gateway` and no tunnel. agy calls `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its
- * bearer with it, which is the gateway app token in a pod; the call would hand that token to Google, and these general
- * Google hosts are not gateway routes. agy tolerates the 502 and continues. play.googleapis.com (telemetry with the same
- * bearer) and oauth2.googleapis.com are blocked for the same reason. Other clients are not touched.
- */
-export const BLOCKED_CONNECT_HOSTS: ReadonlySet<string> = new Set(["www.googleapis.com", "play.googleapis.com", "oauth2.googleapis.com"]);
+/** Hosts the Antigravity CLI may not reach through this proxy (defined in `connect-guard.ts`, with the T3 agy audit as the other reader). */
+export { BLOCKED_CONNECT_HOSTS };
 /** The proxy user of the Antigravity CLI: the AIS sync writes its proxy URL as `http://agy@<host:port>`. */
 export const AGY_PROXY_USER = "agy";
 
