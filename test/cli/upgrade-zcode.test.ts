@@ -1,0 +1,237 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnCaptured } from "../../src/shared/exec.ts";
+import { t3Paths } from "../../src/identities/t3-anthropic-proxy.ts";
+import { hasZaiT3Instance } from "../../src/t3/instances/present.ts";
+import {
+  defaultZcodeInstallDeps,
+  extractArMember,
+  installZcodeRelease,
+  sha512OfFile,
+  ZCODE_ACP_SERVER_VERSION,
+  ZCODE_APP_VERSION,
+  ZCODE_CLI_VERSION,
+  ZCODE_RELEASE_BUILDS,
+  zcodePlatformKey,
+  zcodeShimText,
+  type ZcodeInstallDeps,
+} from "../../src/cli/upgrade-zcode.ts";
+
+/** One `ar` member: 60-byte header, data, a newline pad to an even offset. */
+function arMember(name: string, data: Uint8Array): Uint8Array {
+  const field = (text: string, width: number) => text.padEnd(width, " ");
+  const header = field(`${name}/`, 16) + field("0", 12) + field("0", 6) + field("0", 6) + field("100644", 8) + field(String(data.length), 10) + "`\n";
+  const pad = data.length % 2 === 1 ? new Uint8Array([10]) : new Uint8Array(0);
+  return Buffer.concat([Buffer.from(header), data, pad]);
+}
+const ar = (...members: Array<[string, Uint8Array]>): Uint8Array => Buffer.concat([Buffer.from("!<arch>\n"), ...members.map(([n, d]) => arMember(n, d))]);
+
+const PAYLOAD = new TextEncoder().encode("SYNTHETIC_FIXTURE payload bytes!"); // odd and even sizes are both covered below
+const DEB = ar(["debian-binary", new TextEncoder().encode("2.0\n")], ["control.tar.xz", new TextEncoder().encode("SYNTHETIC_FIXTURE control")], ["data.tar.xz", PAYLOAD]);
+const sha512 = (bytes: Uint8Array): string => createHash("sha512").update(bytes).digest("hex");
+const PLATFORM = "synthetic-x64";
+const OK = { exitCode: 0, stdout: "", stderr: "" };
+
+let work: string;
+let bin: string;
+let root: string;
+
+beforeEach(async () => {
+  work = await mkdtemp(join(tmpdir(), "zcode-test-"));
+  bin = join(work, "bin");
+  root = join(work, "zcode");
+  ZCODE_RELEASE_BUILDS[PLATFORM] = { url: "https://cdn-zcode.z.ai/synthetic/ZCode.deb", sha512: sha512(DEB) };
+});
+afterEach(async () => {
+  delete ZCODE_RELEASE_BUILDS[PLATFORM];
+  await rm(work, { recursive: true, force: true });
+});
+
+/** Fake unpack: the files the deb would give, no real tar. */
+const goodExtract: ZcodeInstallDeps["extract"] = async (archive, _members, into) => {
+  expect(await readFile(archive)).toEqual(Buffer.from(PAYLOAD));
+  const resources = join(into, "opt", "ZCode", "resources");
+  await mkdir(join(resources, "glm", "packages"), { recursive: true });
+  await mkdir(join(resources, "config", "provider"), { recursive: true });
+  await writeFile(join(resources, "glm", "zcode.cjs"), "// SYNTHETIC_FIXTURE bundle\n");
+  await writeFile(join(resources, "config", "provider", "zcode-builtin.json"), "{}\n");
+  return OK;
+};
+
+const deps = (over: Partial<ZcodeInstallDeps> = {}): ZcodeInstallDeps => ({
+  platformKey: PLATFORM,
+  binDir: bin,
+  rootDir: root,
+  nodePath: "/synthetic/node",
+  download: async (_url, to) => await writeFile(to, DEB),
+  extract: goodExtract,
+  checkNode: async () => OK,
+  ...over,
+});
+
+describe("zcode pin", () => {
+  test("the linux-x64 build is pinned: an https vendor url with the release version and a sha512", () => {
+    const build = ZCODE_RELEASE_BUILDS["linux-x64"]!;
+    expect(build.sha512).toMatch(/^[0-9a-f]{128}$/);
+    expect(build.url.startsWith("https://")).toBe(true);
+    expect(build.url).toContain(`/${ZCODE_APP_VERSION}/`);
+    expect(build.url).toContain(`ZCode-${ZCODE_APP_VERSION}-linux-x64.deb`);
+    expect(zcodePlatformKey("linux", "x64")).toBe("linux-x64");
+  });
+
+  test("the pins are exact versions", () => {
+    for (const v of [ZCODE_APP_VERSION, ZCODE_CLI_VERSION, ZCODE_ACP_SERVER_VERSION]) expect(v).toMatch(/^\d+\.\d+\.\d+$/);
+  });
+});
+
+describe("extractArMember", () => {
+  test("reads a member by name, whatever its size parity", async () => {
+    const path = join(work, "a.deb");
+    await writeFile(path, DEB);
+    await extractArMember(path, "data.tar.xz", join(work, "out.bin"));
+    expect(await readFile(join(work, "out.bin"))).toEqual(Buffer.from(PAYLOAD));
+    await extractArMember(path, "control.tar.xz", join(work, "control.bin"));
+    expect(await readFile(join(work, "control.bin"), "utf8")).toBe("SYNTHETIC_FIXTURE control");
+  });
+
+  test("a file that is not an ar archive, or lacks the member, throws", async () => {
+    const bad = join(work, "bad.deb");
+    await writeFile(bad, "SYNTHETIC_FIXTURE not an archive at all");
+    await expect(extractArMember(bad, "data.tar.xz", join(work, "x"))).rejects.toThrow(/not an ar archive/);
+    const noData = join(work, "nodata.deb");
+    await writeFile(noData, ar(["debian-binary", new TextEncoder().encode("2.0\n")]));
+    await expect(extractArMember(noData, "data.tar.xz", join(work, "x"))).rejects.toThrow(/no data.tar.xz member/);
+  });
+
+  test("a member cut short throws", async () => {
+    const cut = join(work, "cut.deb");
+    await writeFile(cut, DEB.slice(0, DEB.length - 10));
+    await expect(extractArMember(cut, "data.tar.xz", join(work, "x"))).rejects.toThrow(/cut short/);
+  });
+});
+
+describe("installZcodeRelease", () => {
+  test("a matching checksum installs the bundle and a shim, and leaves no temporary file", async () => {
+    const result = await installZcodeRelease(deps());
+    expect(result.exitCode).toBe(0);
+    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs"), "utf8")).toContain("SYNTHETIC_FIXTURE");
+    expect(await readdir(bin)).toEqual(["zcode"]);
+    expect((await stat(join(bin, "zcode"))).mode & 0o777).toBe(0o755);
+    const shim = await readFile(join(bin, "zcode"), "utf8");
+    expect(shim).toContain(`'${join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs")}'`);
+    expect(shim).toContain("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE");
+  });
+
+  test("a second run gives the same result (idempotent) and prunes an older bundle", async () => {
+    await mkdir(join(root, "1.0.0"), { recursive: true });
+    await installZcodeRelease(deps());
+    await installZcodeRelease(deps());
+    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
+    expect(await readdir(bin)).toEqual(["zcode"]);
+  });
+
+  test("a checksum mismatch unpacks nothing and installs nothing", async () => {
+    let extracted = false;
+    await expect(
+      installZcodeRelease(
+        deps({
+          download: async (_url, to) => await writeFile(to, ar(["data.tar.xz", new TextEncoder().encode("SYNTHETIC_FIXTURE tampered")])),
+          extract: async () => {
+            extracted = true;
+            return OK;
+          },
+        }),
+      ),
+    ).rejects.toThrow(/checksum mismatch/);
+    expect(extracted).toBe(false);
+    expect(await readdir(root)).toEqual([]);
+    await expect(readdir(bin)).rejects.toThrow();
+  });
+
+  test("a platform with no pin fails with its name, before any download", async () => {
+    let downloaded = false;
+    await expect(installZcodeRelease(deps({ platformKey: "plan9-mips", download: async () => void (downloaded = true) }))).rejects.toThrow(/no pinned zcode .* for plan9-mips/);
+    expect(downloaded).toBe(false);
+  });
+
+  test("a host with no usable Node fails with a clear reason, before any download", async () => {
+    let downloaded = false;
+    const download = async () => void (downloaded = true);
+    await expect(installZcodeRelease(deps({ checkNode: async () => ({ exitCode: 1, stdout: "", stderr: "no sqlite" }), download }))).rejects.toThrow(/needs Node\.js with node:sqlite/);
+    await expect(installZcodeRelease(deps({ checkNode: async () => Promise.reject(new Error("spawn node ENOENT")), download }))).rejects.toThrow(/needs Node\.js/);
+    expect(downloaded).toBe(false);
+  });
+
+  test("a deb without the bundle fails and leaves no install", async () => {
+    await expect(installZcodeRelease(deps({ extract: async () => OK }))).rejects.toThrow(/no usable zcode\.cjs/);
+    expect(await readdir(root)).toEqual([]);
+    await expect(readdir(bin)).rejects.toThrow();
+  });
+
+  test("a failed unpack gives its exit code back and installs nothing", async () => {
+    const result = await installZcodeRelease(deps({ extract: async () => ({ exitCode: 2, stdout: "", stderr: "bad" }) }));
+    expect(result.exitCode).toBe(2);
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  test("a download error passes through and leaves nothing", async () => {
+    await expect(installZcodeRelease(deps({ download: async () => Promise.reject(new Error("zcode download failed: HTTP 404")) }))).rejects.toThrow(/HTTP 404/);
+    expect(await readdir(root)).toEqual([]);
+  });
+});
+
+describe("the real tar and xz unpack", () => {
+  const canTar = Bun.which("tar") !== null && Bun.which("xz") !== null;
+  test.skipIf(!canTar)("unpacks only the kept members of a tar.xz", async () => {
+    const src = join(work, "src");
+    await mkdir(join(src, "opt", "ZCode", "resources", "glm", "packages"), { recursive: true });
+    await mkdir(join(src, "opt", "ZCode", "resources", "config", "provider"), { recursive: true });
+    await mkdir(join(src, "opt", "ZCode", "resources", "other"), { recursive: true });
+    await writeFile(join(src, "opt", "ZCode", "resources", "glm", "zcode.cjs"), "SYNTHETIC_FIXTURE");
+    await writeFile(join(src, "opt", "ZCode", "resources", "glm", ".node-bundle-meta.json"), "{}");
+    await writeFile(join(src, "opt", "ZCode", "resources", "glm", "packages", "p.txt"), "p");
+    await writeFile(join(src, "opt", "ZCode", "resources", "config", "provider", "zcode-builtin.json"), "{}");
+    await writeFile(join(src, "opt", "ZCode", "resources", "other", "big.bin"), "SYNTHETIC_FIXTURE not kept");
+    const tarball = join(work, "data.tar.xz");
+    expect((await spawnCaptured("tar", ["-cJf", tarball, "-C", src, "./opt"], {})).exitCode).toBe(0);
+    const out = join(work, "unpacked");
+    await mkdir(out);
+    const { extract } = defaultZcodeInstallDeps();
+    const members = ["./opt/ZCode/resources/glm/zcode.cjs", "./opt/ZCode/resources/glm/packages", "./opt/ZCode/resources/glm/.node-bundle-meta.json", "./opt/ZCode/resources/config/provider/zcode-builtin.json"];
+    expect((await extract(tarball, members, out)).exitCode).toBe(0);
+    expect((await readdir(join(out, "opt", "ZCode", "resources"))).sort()).toEqual(["config", "glm"]);
+  });
+});
+
+describe("helpers", () => {
+  test("sha512OfFile equals the digest of the bytes", async () => {
+    const path = join(work, "f.bin");
+    await writeFile(path, DEB);
+    expect(await sha512OfFile(path)).toBe(sha512(DEB));
+  });
+
+  test("the shim quotes its paths and falls back to node on PATH", () => {
+    const text = zcodeShimText("/synthetic/it's/root", "/synthetic/node");
+    expect(text).toContain(`'/synthetic/it'\\''s/root/glm/zcode.cjs'`);
+    expect(text).toContain('[ -x "$NODE" ] || NODE=node');
+    expect(text.startsWith("#!/bin/sh\n")).toBe(true);
+  });
+});
+
+describe("hasZaiT3Instance", () => {
+  test("is true only for a Z.AI instance in the T3 settings", async () => {
+    const home = join(work, "home");
+    expect(await hasZaiT3Instance({ home, env: {} })).toBe(false);
+    const dir = join(t3Paths({ home, env: {} }).t3Home, "userdata");
+    await mkdir(dir, { recursive: true });
+    const write = async (ids: string[]) => await writeFile(join(dir, "settings.json"), JSON.stringify({ providerInstances: Object.fromEntries(ids.map((id) => [id, { driver: "acpRegistry" }])) }));
+    await write(["t3-gemini-pool-acp", "t3-kimi-org-acp"]);
+    expect(await hasZaiT3Instance({ home, env: {} })).toBe(false);
+    await write(["t3-zai-pool-acp"]);
+    expect(await hasZaiT3Instance({ home, env: {} })).toBe(true);
+  });
+});

@@ -95,6 +95,12 @@ export function aisNpmDir(home: string = homedir()): string {
   return join(aisHome(home), "npm");
 }
 
+/** Pinned vendor bundles that `ais upgrade` unpacks itself (no npm package): the ZCode CLI, one folder per version
+ * (`<root>/<version>/glm`, `<root>/<version>/config`). See src/cli/upgrade-zcode.ts. */
+export function aisZcodeDir(home: string = homedir()): string {
+  return join(aisHome(home), "zcode");
+}
+
 /** scripts/install.ts's own idempotent-install manifest. Formerly
  * `~/.local/bin/.ais-manifest.json` — dev-tooling-only, never read by any
  * compiled wrapper/ais binary. */
