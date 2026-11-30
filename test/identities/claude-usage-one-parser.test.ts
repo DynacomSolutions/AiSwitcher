@@ -268,6 +268,28 @@ describe("redactUsageBody (allowlist)", () => {
         expect(out.weekly_scoped_shares[0].limit_index).toBe("REDACTED");
       });
 
+      test("a number outside its range, or a numeric string, is redacted at every new number key", () => {
+        const wide = [4111111111111111, -987654321, 1e21, "123456", 1000.5, -0.5, "12.5"];
+        for (const value of wide) {
+          const out = redactUsageBody({
+            seven_day_breakdown: { rows: [{ key: "weekly_all", percent: value, percent_of_limit: value }] },
+            weekly_scoped_shares: [{ limit_index: value, used_percent_of_weekly: value, allowance_percent_of_weekly: value }],
+          }) as Record<string, any>;
+          expect(out.seven_day_breakdown.rows[0]).toEqual({ key: "weekly_all", percent: "REDACTED", percent_of_limit: "REDACTED" });
+          expect(out.weekly_scoped_shares[0]).toEqual({ limit_index: "REDACTED", used_percent_of_weekly: "REDACTED", allowance_percent_of_weekly: "REDACTED" });
+          expect(JSON.stringify(out)).not.toMatch(/4111111111111111|987654321|1e\+?21|123456|12\.5/);
+        }
+      });
+
+      test("the bounds are 0 to 1000 for a percentage and a whole number 0 to 49 for an index", () => {
+        const out = redactUsageBody({
+          seven_day_breakdown: { rows: [{ percent: 0, percent_of_limit: 1000 }, { percent: 100.25 }] },
+          weekly_scoped_shares: [{ limit_index: 0, used_percent_of_weekly: 0 }, { limit_index: 49, allowance_percent_of_weekly: 1000 }, { limit_index: 50 }, { limit_index: 1.5 }],
+        }) as Record<string, any>;
+        expect(out.seven_day_breakdown.rows).toEqual([{ percent: 0, percent_of_limit: 1000 }, { percent: 100.25 }]);
+        expect(out.weekly_scoped_shares.map((r: { limit_index: unknown }) => r.limit_index)).toEqual([0, 49, "REDACTED", "REDACTED"]);
+      });
+
       test("any other key in these structures stays redacted", () => {
         const out = redactUsageBody({
           seven_day_breakdown: { as_of: AS_OF, note: 42, rows: [{ key: "weekly_all", percent: 1, member_number: 123456, account_id: 77 }] },

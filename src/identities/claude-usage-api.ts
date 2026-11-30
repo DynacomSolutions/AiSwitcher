@@ -267,7 +267,7 @@ function keyWords(key: string): string[] {
 const isSensitiveKey = (key: string): boolean => keyWords(key).some((w) => SENSITIVE_WORDS.has(w));
 
 // Each shape names what one key may hold. A value that does not fit its shape becomes "REDACTED". A key with no shape keeps only null.
-type Shape = "num" | "bool" | "time" | "kind" | "label" | "display" | { obj: Record<string, Shape> } | { arr: Shape };
+type Shape = "num" | "pct" | "index" | "bool" | "time" | "kind" | "label" | "display" | { obj: Record<string, Shape> } | { arr: Shape };
 const WINDOW: Shape = { obj: { utilization: "num", resets_at: "time" } };
 const GRANT: Shape = { obj: { label: "label", kind: "kind", resets_left: "num", usable_now: "bool", paused: "bool", ends_at: "time" } };
 /** The top level of a usage body. `seven_day_<model>` windows are added by `redactValue`. */
@@ -277,8 +277,8 @@ const SHAPE: Record<string, Shape> = {
   limits: { arr: { obj: { kind: "kind", group: "kind", percent: "num", resets_at: "time", is_active: "bool", scope: { obj: { model: { obj: { display_name: "display" } }, surface: "kind" } } } } },
   extra_usage: { obj: { is_enabled: "bool", monthly_limit: "num", used_credits: "num", utilization: "num", spend_limit_reached: "bool", disabled_reason: "kind", currency: "kind" } },
   // The weekly breakdown: numbers, times and short labels only. `key` and `display_name` keep their strict label shapes.
-  seven_day_breakdown: { obj: { as_of: "time", window_started_at: "time", rows: { arr: { obj: { key: "kind", display_name: "display", percent: "num", percent_of_limit: "num" } } } } },
-  weekly_scoped_shares: { arr: { obj: { limit_index: "num", used_percent_of_weekly: "num", allowance_percent_of_weekly: "num" } } },
+  seven_day_breakdown: { obj: { as_of: "time", window_started_at: "time", rows: { arr: { obj: { key: "kind", display_name: "display", percent: "pct", percent_of_limit: "pct" } } } } },
+  weekly_scoped_shares: { arr: { obj: { limit_index: "index", used_percent_of_weekly: "pct", allowance_percent_of_weekly: "pct" } } },
   cedar_ember: { obj: { eligible: "bool", ineligible_reason: "kind", at_limit: "bool", exhausted: { arr: GRANT }, grants: { arr: GRANT }, weekly_resets_at: "time", cooldown_until: "time" } },
 };
 const SCOPED_WINDOW_KEY = /^seven_day_[a-z0-9_]+$/;
@@ -310,6 +310,9 @@ function redactScalar(value: unknown, shape: Shape | undefined): unknown {
   if (value === null) return null; // a missing window stays missing
   if (typeof shape !== "string") return REDACTED; // an unknown key keeps nothing but null
   if (shape === "bool") return typeof value === "boolean" ? value : REDACTED;
+  // The bounded shapes of the weekly breakdown: a real JSON number in range, never a numeric string.
+  if (shape === "pct") return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1000 ? value : REDACTED;
+  if (shape === "index") return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 49 ? value : REDACTED;
   if (shape === "num") {
     if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
     return typeof value === "string" && /^-?\d{1,9}(\.\d{1,9})?$/.test(value) ? Number(value) : REDACTED;
