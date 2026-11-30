@@ -84,10 +84,18 @@ export function agyInstanceEnabled(entry: Record<string, unknown>): boolean {
   return entry.enabled === true || config?.enabled === true || entry.driver === "acpRegistry";
 }
 
+/** The audit reason of a Gemini entry that the user disabled in T3. The sync reports such an entry as skipped, never failed. */
+export const AGY_DISABLED_REASON = "Gemini instance is disabled in T3";
+/** The detail of that skipped item. */
+export const AGY_DISABLED_DETAIL = "disabled in T3; proxy variables and credentials removed, entry left disabled";
+
+/** Names that route or trust traffic through a proxy CA. A Gemini entry never keeps them. */
+const AGY_PROXY_TRUST_ENV = new Set(["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"]);
+
 /** Match the keys themselves, including blank values and values that T3 redacts. */
 export function isAgyProxyVariable(name: string): boolean {
   const key = name.toUpperCase();
-  return key.endsWith("_PROXY") || key === "AIS_GATEWAY_NO_PROXY_HOSTS" || key === "AIS_GATEWAY_CONNECT_PROXY_URL" || key === "AGY_LLM_GATEWAY_PROXY_URL";
+  return key.endsWith("_PROXY") || AGY_PROXY_TRUST_ENV.has(key) || key === "AIS_GATEWAY_NO_PROXY_HOSTS" || key === "AIS_GATEWAY_CONNECT_PROXY_URL" || key === "AGY_LLM_GATEWAY_PROXY_URL";
 }
 
 /** The data folder of agy (`--gemini-dir`): agy keeps its login file and its settings there. */
@@ -138,22 +146,38 @@ export async function agyAppToken(o: AgyTokenOptions, app: string): Promise<stri
   }
 }
 
-/** The gate of the google form in a pod: with `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync. The cluster chart sets it after the fixed image is live. */
+/**
+ * Retired gate of the Google form in a pod (`AIS_GATEWAY_AGY_PASSTHROUGH=1`). The Google form needs a proxy that confines the userinfo
+ * call, and the sync never writes a proxy variable. So a pod always gets the gateway form, and the value 1 is ignored with a warning.
+ */
 export const AGY_PASSTHROUGH_GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
 
 export interface AgyLaunchOptions {
   flavour?: "host" | "pod";
   binaryDir?: string;
   env?: Record<string, string | undefined>;
+  /**
+   * Tests only: lets the unit tests exercise the Google-form profile and audit code in a pod. No environment variable, flag or
+   * CLI path sets it, so no sync run on a cluster can write a Google-form entry.
+   */
+  googleForm?: boolean;
 }
 
-/** Only the cluster adapter is supported for Google-form ACP. A direct host executable cannot confine userinfo. */
+/** True when the retired gate asks for the Google form in a pod. The sync ignores it and says so. */
+export function agyPassthroughIgnored(o: AgyLaunchOptions): boolean {
+  return o.flavour === "pod" && (o.env?.[AGY_PASSTHROUGH_GATE] ?? process.env[AGY_PASSTHROUGH_GATE]) === "1";
+}
+
+/** The plain warning line of an ignored gate. It names the variable only. */
+export const AGY_PASSTHROUGH_WARNING = `${AGY_PASSTHROUGH_GATE}=1 is ignored in a pod: Gemini ACP entries use the gateway form (base URL override to the gateway); remove the variable from the deployment`;
+
+/** Only the cluster adapter is supported for Gemini ACP. A direct host executable cannot confine userinfo. */
 export const AGY_HOST_ACP_PROBLEM = "direct host agy requires a launcher verified to confine userinfo and remove inherited proxy variables";
 
 export function agyAcpLaunch(o: AgyLaunchOptions, url: string, folder: string) {
   const pod = o.flavour === "pod";
-  const passThrough = (o.env?.[AGY_PASSTHROUGH_GATE] ?? process.env[AGY_PASSTHROUGH_GATE]) === "1";
-  const form: AgyForm = !pod || passThrough ? "google" : "gateway";
+  // A pod never gets the Google form unless a test asks for it. The host form is never written either: host sync reports AGY_HOST_ACP_PROBLEM.
+  const form: AgyForm = pod && o.googleForm !== true ? "gateway" : "google";
   return {
     form,
     commandPath: join(o.binaryDir ?? "/opt/t3-agents/default", AGY_BINARY),

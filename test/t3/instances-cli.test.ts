@@ -92,7 +92,7 @@ test("Gemini CLI sync and audit share the chosen runtime and the ticker reports 
   await ticker.tick();
   await ticker.idle();
   expect(log[0]).toContain("t3-gemini-pool-acp failed");
-  expect(log[0]).toContain("another Google login file");
+  expect(log[0]).toContain("a login file exists");
   expect(log[0]).not.toContain(token);
 });
 

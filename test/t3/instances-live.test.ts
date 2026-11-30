@@ -214,3 +214,42 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   expect(await readFile(kimiMount, "utf8")).toBe(`${nextToken}\n`);
   expect(await readFile(tokenPath, "utf8")).toBe(`${priorToken}\n`);
 });
+
+test("a token file is written for every app with a fetched token, also when its instance is skipped", async () => {
+  const tokenDir = join(home, "run");
+  const zai = { apps: [{ name: "t3-zai-pool", provider: "zai", state: "active", target: { kind: "pool" } }] };
+  const token = "aisg_SYNTHETIC_FIXTURE_zai";
+  const fetch = (async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/apps") return Response.json(zai);
+    if (path === "/apps/t3-zai-pool/instance-token") return Response.json({ app: "t3-zai-pool", token });
+    return Response.json({ error: "no model list" }, { status: 500 });
+  }) as unknown as typeof globalThis.fetch;
+  const items = await syncT3InstancesLive({ ...deps(), fetch }, { home, env: {}, tokenDir, flavour: "pod", binaryDir: "/opt/agents" });
+  // No model list: the Z.AI instance is skipped, and its token file is still written (as before the Gemini change).
+  expect(items.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("skipped");
+  expect(await readFile(join(tokenDir, "t3-zai-pool"), "utf8")).toBe(`${token}\n`);
+});
+
+test("a Gemini entry that the user disabled is skipped in a live run, not failed", async () => {
+  const tokenDir = join(home, "run");
+  const app = { name: "agents-gemini", provider: "gemini", state: "active", target: { kind: "pool" } };
+  const token = "aisg_SYNTHETIC_FIXTURE_gemini_live";
+  const fetch = (async (url: string) => Response.json(new URL(url).pathname === "/apps" ? { apps: [app] } : { app: app.name, token })) as unknown as typeof globalThis.fetch;
+  const options = { home, tokenDir, flavour: "pod" as const, env: {} };
+  const run = (extra: Partial<Parameters<typeof syncT3InstancesLive>[1]> = {}) => syncT3InstancesLive({ ...deps(), fetch }, { ...options, ...extra });
+  expect((await run()).find((i) => i.id === "t3-gemini-pool-acp")?.status).toBe("created");
+  const settingsPath = join(home, ".t3", "userdata", "settings.json");
+  const state = JSON.parse(await readFile(settingsPath, "utf8"));
+  state.providerInstances["t3-gemini-pool-acp"].enabled = false;
+  state.providerInstances["t3-gemini-pool-acp"].environment.push({ name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false });
+  await writeFile(settingsPath, JSON.stringify(state));
+  for (const extra of [{}, {}, { check: true }]) {
+    const items = await run(extra);
+    expect(items.find((i) => i.id === "t3-gemini-pool-acp")).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+    expect(items.some((i) => i.status === "failed")).toBe(false);
+  }
+  const entry = JSON.parse(await readFile(settingsPath, "utf8")).providerInstances["t3-gemini-pool-acp"];
+  expect(entry.enabled).toBe(false);
+  expect(JSON.stringify(entry)).not.toContain("PROXY");
+});

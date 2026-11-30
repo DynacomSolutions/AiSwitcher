@@ -2,7 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
-import { AGY_NATIVE_BIN_ENV, agyAppToken, agyNativeBin, isAgyAppToken } from "./agy.ts";
+import { AGY_DISABLED_DETAIL, AGY_DISABLED_REASON, AGY_PASSTHROUGH_GATE, AGY_NATIVE_BIN_ENV, agyAppToken, agyNativeBin, isAgyAppToken } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileEdit } from "./file-transaction.ts";
 import { planT3Instances, type GatewayApp } from "./plan.ts";
@@ -107,6 +107,7 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
     const tokenDir = opts.tokenDir;
     if (tokenDir) out.stageTokens = async (ready) => {
       const edits: InstanceFileEdit[] = [];
+      // `ready` holds every planned app, as before this change, except a Gemini app whose entry did not pass validation.
       for (const name of ready) {
         const token = tokens.get(name);
         if (!token) continue;
@@ -140,13 +141,19 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
     if ((!row.id.startsWith("t3-gemini-") && row.id !== AGY_NATIVE_BIN_ENV) || row.verdict === "pass") continue;
     const index = items.findIndex((i) => i.id === row.id);
     const item = items[index];
+    if (row.reason === AGY_DISABLED_REASON) {
+      // A disabled Gemini entry is the user's choice: skipped, never failed (a failure count feeds an alert).
+      if (index === -1) items.push({ id: row.id, status: "skipped", detail: AGY_DISABLED_DETAIL });
+      else if (item?.status === "current") items[index] = { id: row.id, status: "skipped", detail: AGY_DISABLED_DETAIL };
+      continue;
+    }
     if (item?.status === "failed" || (opts.check && item && item.status !== "current" && item.status !== "skipped")) continue;
     const failure: SyncItem = { id: row.id, status: "failed", detail: row.reason ?? "Gemini audit failed" };
     if (index === -1) items.push(failure);
     else items[index] = failure;
   }
   if (scoped && url && opts.tokenDir && !opts.check && planT3Instances(apps).length > 0
-      && [...items, ...extra].every((item) => item.status !== "failed" && item.status !== "skipped")) {
+      && [...items, ...extra].every((item) => (item.status !== "failed" && item.status !== "skipped") || item.id === AGY_PASSTHROUGH_GATE || item.detail === AGY_DISABLED_DETAIL)) {
     await pruneInstanceTokens(opts.tokenDir, new Set(apps.map((app) => app.name)));
   }
   return [...items, ...extra];

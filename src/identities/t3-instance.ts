@@ -101,7 +101,8 @@ export async function flushSettingsBatch(settingsPath: string, batch: SettingsBa
   if (protect) {
     const original = batch.text === undefined ? undefined : obj(JSON.parse(batch.text));
     const previous = obj(original?.providerInstances) ?? {};
-    const guarded = new Set([...batch.dirty, ...protect]);
+    // Only the Gemini entries are guarded. A T3 edit to another provider's entry never fails the run: the merge below keeps the run's own copy of the entries it touched, as before.
+    const guarded = new Set([...[...batch.dirty].filter((id) => id.startsWith("t3-gemini-")), ...protect]);
     if ([...guarded].some((id) => stable(instances[id]) !== stable(previous[id]))
         || Object.keys(top).some((key) => stable(fresh[key]) !== stable(original?.[key]))) {
       throw new Error("T3 settings changed during Gemini sync; retry the sync");

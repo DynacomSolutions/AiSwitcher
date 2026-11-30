@@ -13,7 +13,7 @@ import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
-import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
@@ -37,6 +37,8 @@ export interface SyncT3InstancesOptions {
   /** `host` (default): T3 on a machine with ~/.local/bin binaries. `pod`: T3 in a cluster pod, agent binaries under `binaryDir`. */
   flavour?: "host" | "pod";
   binaryDir?: string;
+  /** Tests only, see `AgyLaunchOptions.googleForm`. Never set by the CLI or the live sync. */
+  googleForm?: boolean;
   home?: string;
   env?: Record<string, string | undefined>;
   /** Folder that holds one home folder per instance. Default `<T3 home>/gateway` (a pod: its mounted gateway homes). */
@@ -297,13 +299,17 @@ async function applyGeminiAcp(c: Ctx, p: PlannedInstance, url: string, token: st
   const { profile, edits } = planAgyProfile(await readAgyProfile(folder, url, launch.form), launch.form);
   const context = { folder, t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, token, allowDisabled: true };
   const before = await auditGeminiEntry(p, candidate, { ...context, profile });
-  if (before.verdict !== "pass") return { id: p.id, status: "failed", detail: before.reason ?? "Gemini profile validation failed" };
+  if (before.verdict !== "pass") {
+    await cleanRetainedGemini(c, p.id, false);
+    return { id: p.id, status: "failed", detail: before.reason ?? "Gemini profile validation failed" };
+  }
 
   if (!c.check && edits.length > 0) {
     const transaction = await stageInstanceFiles(edits, "Gemini profile");
     const after = await auditGeminiEntry(p, candidate, context);
     if (after.verdict !== "pass") {
       await transaction.rollback();
+      await cleanRetainedGemini(c, p.id, false);
       return { id: p.id, status: "failed", detail: after.reason ?? "Gemini profile validation failed" };
     }
     c.files.push(transaction);
@@ -438,7 +444,10 @@ async function applyAntigravity(c: Ctx, p: PlannedInstance, token: string): Prom
   const audit = await auditGeminiEntry(p, candidate, {
     folder: folderOf(c, p.id), t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, nativeBin: binaryPath, token, allowDisabled: true,
   });
-  if (audit.verdict !== "pass") return { id: p.id, status: "failed", detail: audit.reason ?? "Gemini profile validation failed" };
+  if (audit.verdict !== "pass") {
+    await cleanRetainedGemini(c, p.id, false);
+    return { id: p.id, status: "failed", detail: audit.reason ?? "Gemini profile validation failed" };
+  }
   const changed = await putEntry(c, p.id, () => candidate);
   return { id: p.id, status: changed ? (existing ? "updated" : "created") : "current", detail: "gemini form: native antigravity driver" };
 }
@@ -502,8 +511,12 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       out.push(item);
       // Only-missing retains an existing Kimi profile, including its credential.
       const retainedKimi = p.kind === "acp-kimi" && o.onlyMissing && !missingBefore.has(p.id);
-      if (item.status !== "skipped" && item.status !== "failed" && !retainedKimi) readyApps.add(p.app);
+      // Every app of the plan gets its token file, whatever its item status, as before. A Gemini entry that did not pass validation never does.
+      const unusable = p.provider === "gemini" && (item.status === "skipped" || item.status === "failed");
+      if (!unusable && !retainedKimi) readyApps.add(p.app);
     } catch (e) {
+      // A failed Gemini entry must not keep proxy variables, whatever made the run fail.
+      if (p.provider === "gemini") await cleanRetainedGemini(c, p.id, false).catch(() => undefined);
       out.push({ id: p.id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
   }
@@ -597,6 +610,15 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     if (!have && !c.check) c.batch.topLevel = { ...c.batch.topLevel, enableProviderUpdateChecks: false };
     out.push({ id: "enableProviderUpdateChecks", status: have ? "current" : "updated" });
   }
+  // A Gemini entry that the user disabled keeps its state. The run cleaned it above and reports it as skipped, not failed.
+  for (const p of plan) {
+    const entry = obj(instancesOf(c)[p.id]);
+    const item = out.find((i) => i.id === p.id);
+    if (p.provider === "gemini" && entry && item && (item.status === "current" || item.status === "updated" || item.status === "created") && !agyInstanceEnabled(entry)) {
+      item.status = "skipped";
+      item.detail = AGY_DISABLED_DETAIL;
+    }
+  }
   // T3 Code lists the instances in key order. Reorder pools first in all modes.
   const keys = Object.keys(instancesOf(c));
   // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
@@ -627,5 +649,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       out.push({ id: "usage-credentials", status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
   }
+  // The retired gate of the Google form is ignored in a pod: one warning line that names the variable only.
+  if (agyPassthroughIgnored({ flavour, ...(o.env ? { env: o.env } : {}) })) out.push({ id: AGY_PASSTHROUGH_GATE, status: "skipped", detail: AGY_PASSTHROUGH_WARNING });
   return out;
 }

@@ -17,6 +17,8 @@ const PROXY_NAMES = [
   "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
   "NO_PROXY", "no_proxy", "SoCkS_PrOxY", "AIS_AGY_PROXY", "ais_agy_proxy",
   "AIS_GATEWAY_NO_PROXY_HOSTS", "AIS_GATEWAY_CONNECT_PROXY_URL", "AgY_LlM_GaTeWaY_PrOxY_Url",
+  // Proxy trust variables: a proxy CA bundle has no place in a Gemini entry either.
+  "SSL_CERT_FILE", "node_extra_ca_certs", "REQUESTS_CA_BUNDLE", "Curl_Ca_Bundle",
 ];
 const LEGACY_PROXY = "http://agy:SYNTHETIC_FIXTURE_password@gw.example:47132";
 const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME"];
@@ -30,7 +32,7 @@ const PIN = app("t3-gemini-org", { kind: "pin", identity: "org" });
 const POOL_ID = "t3-gemini-pool-acp";
 const PIN_ID = "t3-gemini-org-acp";
 type EnvVar = { name: string; value: string; sensitive: boolean; valueRedacted?: boolean };
-type Entry = { driver: string; displayName?: string; config: Record<string, unknown>; environment: EnvVar[] };
+type Entry = { driver: string; displayName?: string; enabled?: boolean; config: Record<string, unknown>; environment: EnvVar[] };
 let home: string;
 let store: string;
 let settingsPath: string;
@@ -63,10 +65,13 @@ const withGate = async (fn: () => Promise<void>, value = "0"): Promise<void> => 
     else process.env[GATE] = saved;
   }
 };
-const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ ...POD, apps, home, secretsPath: store, gatewayRoot: ROOT, ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } });
+// The environment gate no longer selects the Google form in a pod (see "the retired gate" tests). These tests exercise the Google-form
+// profile and audit code through the test-only `googleForm` option, which they derive from the gate value as they always did.
+const wantsGoogle = (env: Record<string, string | undefined> | undefined): boolean => (env?.[GATE] ?? process.env[GATE] ?? "1") === "1";
+const run = async (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
+  (await syncT3Instances({ ...POD, apps, home, secretsPath: store, gatewayRoot: ROOT, googleForm: wantsGoogle(extra.env), ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } })).filter((item) => item.id !== GATE);
 const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) =>
-  auditT3Instances({ ...POD, apps, gatewayRoot: ROOT, home, secretsPath: store, tokenDir: join(home, "mounted-tokens"), ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } });
+  auditT3Instances({ ...POD, apps, gatewayRoot: ROOT, home, secretsPath: store, tokenDir: join(home, "mounted-tokens"), googleForm: wantsGoogle(extra.env), ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } });
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "t3-gemini-"));
@@ -424,39 +429,129 @@ describe("gemini sync, gateway form (a pod with no gate: v0.5.144)", () => {
     });
   });
 
-  test("the gate reads the env map first, then the process environment; only the value 1 opens it", async () => {
-    await withGate(async () => {
-      const tokens = await podTokens();
-      for (const value of ["true", "0", "yes"]) {
-        await resetSettings();
-        await run([PIN], { ...POD, tokenDir: tokens, env: { [GATE]: value } });
-        expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(["acp"]);
-      }
-      await resetSettings();
-      await run([PIN], { ...POD, tokenDir: tokens, env: { [GATE]: "1" } });
-      expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
-    });
-    await withGate(async () => {
-      await resetSettings();
-      const tokens = await podTokens();
-      const [item] = await run([PIN], { ...POD, tokenDir: tokens });
-      expect(item!.detail).toBe("agy form: google");
-      expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
-    }, "1");
+  test("the retired gate: AIS_GATEWAY_AGY_PASSTHROUGH=1 in a pod is ignored, the gateway form is written, one warning names the variable", async () => {
+    const tokens = await podTokens();
+    const sync = (env: Record<string, string>) => syncT3Instances({ ...POD, apps: [PIN], home, secretsPath: store, gatewayRoot: ROOT, tokenDir: tokens, env });
+    const items = await sync({ [GATE]: "1" });
+    expect(items).toEqual([
+      { id: PIN_ID, status: "created", detail: "agy form: gateway" },
+      { id: GATE, status: "skipped", detail: expect.stringContaining(`${GATE}=1 is ignored`) },
+    ]);
+    expect(items.filter((item) => item.id === GATE)).toHaveLength(1);
+    expect(JSON.stringify(items)).not.toMatch(/aisg_|https?:|@/);
+    const entry = await entryOf(PIN_ID);
+    // The gateway form: base-URL override to the gateway, no Google-form arguments, no proxy variable, no login file.
+    expect(entry.config.commandArgs).toEqual(["acp"]);
+    expect(JSON.stringify(entry)).not.toContain("cloud_code_endpoint");
+    expect(Object.keys(envOf(entry)).sort()).toEqual(GATEWAY_ENV_NAMES);
+    expect(entry.environment.filter((item) => /proxy|CERT|CA_/i.test(item.name))).toEqual([]);
+    await expect(readFile(loginFileOf(PIN_ID), "utf8")).rejects.toThrow();
+    const rows = await auditT3Instances({ ...POD, apps: [PIN], gatewayRoot: ROOT, home, secretsPath: store, tokenDir: tokens, env: { [GATE]: "1" } });
+    expect(rows[0]?.verdict).toBe("pass");
+    // Any other value gives the same entry and no warning.
+    for (const value of ["true", "0", "yes", ""]) {
+      expect((await sync({ [GATE]: value })).map((item) => item.id)).toEqual([PIN_ID]);
+    }
   });
 
-  test("when the gate opens, a pod entry moves from the gateway form to the google form: arguments, environment and files", async () => {
-    await withGate(async () => {
-      await run([PIN], POD);
-      expect(JSON.parse(await readFile(settingsFileOf(PIN_ID), "utf8")).auth.type).toBe("gateway");
-      const [item] = await run([PIN], { ...POD, env: { [GATE]: "1" } });
-      expect(item!).toEqual({ id: PIN_ID, status: "updated", detail: "agy form: google" });
-      const entry = await entryOf(PIN_ID);
-      expect(entry.config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
-      expect(Object.keys(envOf(entry)).sort()).toEqual(ENV_NAMES);
-      await expect(readFile(settingsFileOf(PIN_ID), "utf8")).rejects.toThrow();
-      await expect(readFile(loginFileOf(PIN_ID), "utf8")).rejects.toThrow();
-    });
+  test("the retired gate: an entry that an earlier run wrote in the Google form moves to the gateway form and loses its proxy variables", async () => {
+    const tokens = await podTokens();
+    await run([PIN], { ...POD, tokenDir: tokens });
+    const state = await settings();
+    state.providerInstances[PIN_ID].environment.push({ name: "HTTPS_PROXY", value: LEGACY_PROXY, sensitive: false }, { name: "NO_PROXY", value: "gw.example", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(state));
+    expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(argsOf("t3-gemini-org", folderOf(PIN_ID)));
+    const items = await syncT3Instances({ ...POD, apps: [PIN], home, secretsPath: store, gatewayRoot: ROOT, tokenDir: tokens, env: { [GATE]: "1" } });
+    expect(items[0]).toEqual({ id: PIN_ID, status: "updated", detail: "agy form: gateway" });
+    const entry = await entryOf(PIN_ID);
+    expect(entry.config.commandArgs).toEqual(["acp"]);
+    expect(Object.keys(envOf(entry)).sort()).toEqual(GATEWAY_ENV_NAMES);
+    expect(JSON.stringify(entry)).not.toMatch(/PROXY|cloud_code_endpoint/);
+    await expect(readFile(loginFileOf(PIN_ID), "utf8")).rejects.toThrow();
+  });
+});
+
+describe("failed Gemini entries keep no proxy variable (review of PR 1086)", () => {
+  const PROXY = [
+    { name: "HTTPS_PROXY", value: LEGACY_PROXY, sensitive: false },
+    { name: "NO_PROXY", value: "gw.example", sensitive: false },
+    { name: "no_proxy", value: "gw.example", sensitive: false },
+    { name: "SSL_CERT_FILE", value: "/synthetic/ca.pem", sensitive: false },
+  ];
+  /** Writes the proxy variables into the saved entry, so any early return of the sync would leave them. */
+  const poison = async (id: string): Promise<void> => {
+    const state = await settings();
+    state.providerInstances[id].environment.push(...PROXY);
+    await writeFile(settingsPath, JSON.stringify(state));
+  };
+  const noProxy = async (id: string): Promise<void> => {
+    expect((await entryOf(id)).environment.filter((item) => /proxy|SSL_CERT_FILE/i.test(item.name))).toEqual([]);
+  };
+
+  test("a wrong app family fails the run and still removes every proxy variable", async () => {
+    await run([PIN]);
+    await poison(PIN_ID);
+    const archive = app("t3-gemini-archive", { kind: "pin", identity: "org" });
+    for (const flags of [{}, { onlyMissing: true }]) {
+      const items = await run([archive], { ...flags, tokenFor: async () => APP_KEY });
+      expect(items.find((item) => item.id === PIN_ID)).toMatchObject({ status: "failed", detail: expect.stringContaining("cannot bind app") });
+      await noProxy(PIN_ID);
+    }
+    // The dry run changes nothing.
+    await poison(PIN_ID);
+    const before = await readFile(settingsPath, "utf8");
+    expect((await run([archive], { check: true, tokenFor: async () => APP_KEY })).find((item) => item.id === PIN_ID)?.status).toBe("failed");
+    expect(await readFile(settingsPath, "utf8")).toBe(before);
+  });
+
+  test("an unknown login file fails the run and still removes every proxy variable", async () => {
+    await run([POOL]);
+    await poison(POOL_ID);
+    const other = join(folderOf(POOL_ID), "antigravity-cli", "oauth_creds.json");
+    await mkdir(join(other, ".."), { recursive: true });
+    await writeFile(other, "{}");
+    const item = (await run([POOL])).find((i) => i.id === POOL_ID);
+    expect(item).toMatchObject({ status: "failed", detail: expect.stringContaining("another Google login file") });
+    await noProxy(POOL_ID);
+    expect(await readFile(other, "utf8")).toBe("{}");
+  });
+
+  test("a run that throws still removes every proxy variable of a Gemini entry", async () => {
+    await run([POOL]);
+    await poison(POOL_ID);
+    const dir = join(loginFileOf(POOL_ID), "..");
+    await mkdir(join(dir, ".."), { recursive: true });
+    await writeFile(dir, "synthetic obstruction");
+    const item = (await run([POOL])).find((i) => i.id === POOL_ID);
+    expect(item).toMatchObject({ status: "failed", detail: "Gemini profile directory antigravity-cli is not usable" });
+    await noProxy(POOL_ID);
+    expect(await readFile(dir, "utf8")).toBe("synthetic obstruction");
+  });
+});
+
+describe("gemini entries that the user disabled", () => {
+  test("are skipped, never failed; the run removes proxy variables and credentials and does not enable them", async () => {
+    await run([POOL]);
+    const state = await settings();
+    const disabled = state.providerInstances[POOL_ID];
+    disabled.enabled = false;
+    disabled.config.apiKey = "SYNTHETIC_FIXTURE_vendor_key";
+    disabled.environment.push({ name: "HTTPS_PROXY", value: LEGACY_PROXY, sensitive: false }, { name: "GEMINI_API_KEY", value: "SYNTHETIC_FIXTURE_vendor_key", sensitive: true });
+    await writeFile(settingsPath, JSON.stringify(state));
+    for (const flags of [{}, {}, { check: true }, { onlyMissing: true }]) {
+      const items = await run([POOL], flags);
+      expect(items.find((i) => i.id === POOL_ID)).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+      expect(items.some((i) => i.status === "failed")).toBe(false);
+    }
+    const entry = await entryOf(POOL_ID);
+    expect(entry.enabled).toBe(false);
+    expect(JSON.stringify(entry)).not.toMatch(/PROXY|GEMINI_API_KEY|SYNTHETIC_FIXTURE_vendor_key/);
+    expect(entry.config.apiKey).toBeUndefined();
+    // Enabled again: the same entry is current.
+    const again = await settings();
+    again.providerInstances[POOL_ID].enabled = true;
+    await writeFile(settingsPath, JSON.stringify(again));
+    expect((await run([POOL]))[0]?.status).toBe("current");
   });
 });
 

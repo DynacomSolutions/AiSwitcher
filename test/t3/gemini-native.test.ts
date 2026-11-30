@@ -28,8 +28,8 @@ const settings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
 const entryOf = async (id: string) => (await settings()).providerInstances[id];
 let nativeEnv: Record<string, string> = {};
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ flavour: "pod", apps, home, secretsPath: join(home, "keys"), gatewayRoot: ROOT, ...extra, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0", ...extra.env } });
-const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps, gatewayRoot: ROOT, home, secretsPath: join(home, "keys"), env: nativeEnv, ...extra });
+  syncT3Instances({ flavour: "pod", apps, home, secretsPath: join(home, "keys"), gatewayRoot: ROOT, googleForm: extra.env?.[AGY_PASSTHROUGH_GATE] === "1", ...extra, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0", ...extra.env } });
+const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps, gatewayRoot: ROOT, home, secretsPath: join(home, "keys"), env: nativeEnv, googleForm: extra.env?.[AGY_PASSTHROUGH_GATE] === "1", ...extra });
 const profileDir = (id: string) => join(home, ".t3", "userdata", "providers", "antigravity", createHash("sha256").update(id).digest("hex"), "antigravity-acp");
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
 let saved: string | undefined;
@@ -230,6 +230,62 @@ describe("native gemini sync", () => {
       expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
     });
   }
+
+  test("a T3 edit to another provider's entry during the run does not fail the sync", async () => {
+    await run([POOL], { env: nativeEnv });
+    let edited = false;
+    const items = await run([POOL, KIMI], {
+      env: nativeEnv,
+      tokenFor: async (name) => {
+        if (name === KIMI.name && !edited) {
+          edited = true;
+          const state = await settings();
+          state.providerInstances["t3-kimi-org-acp"] = { driver: "acpRegistry", displayName: "Created in T3", enabled: true };
+          state.providerInstances.manual = { driver: "codex", enabled: false };
+          await writeFile(settingsPath, JSON.stringify(state));
+        }
+        return APP_KEY;
+      },
+    });
+    expect(edited).toBe(true);
+    expect(items.some((item) => item.status === "failed")).toBe(false);
+    expect(items.find((item) => item.id === "t3-kimi-org-acp")?.status).toMatch(/created|updated/);
+    expect((await settings()).providerInstances.manual).toEqual({ driver: "codex", enabled: false });
+    expect((await entryOf(POOL_ID)).driver).toBe("antigravity");
+  });
+
+  test("a native entry that fails validation loses every proxy variable", async () => {
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[POOL_ID].environment.push(
+      { name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false },
+      { name: "no_proxy", value: "gw.example", sensitive: false },
+      { name: "SSL_CERT_FILE", value: "/synthetic/ca.pem", sensitive: false },
+    );
+    await writeFile(settingsPath, JSON.stringify(state));
+    const login = join(profileDir(POOL_ID), "acp_token.json");
+    await mkdir(profileDir(POOL_ID), { recursive: true });
+    await writeFile(login, "{}");
+    const items = await run([POOL], { env: nativeEnv });
+    expect(items.find((item) => item.id === POOL_ID)).toMatchObject({ status: "failed", detail: expect.stringContaining("Google login file") });
+    expect((await entryOf(POOL_ID)).environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: "agents-gemini", sensitive: false }]);
+    expect(await readFile(login, "utf8")).toBe("{}");
+  });
+
+  test("a native entry that the user disabled is skipped, not failed, stays disabled and loses its proxy variables", async () => {
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[POOL_ID].enabled = false;
+    state.providerInstances[POOL_ID].environment.push({ name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(state));
+    for (const check of [false, false, true]) {
+      const items = await run([POOL], { env: nativeEnv, check });
+      expect(items.find((item) => item.id === POOL_ID)).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+      expect(items.some((item) => item.status === "failed")).toBe(false);
+    }
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
+    expect(JSON.stringify(await entryOf(POOL_ID))).not.toContain("PROXY");
+  });
 
   test("concurrent deletion of an audited replacement leaves the native and other edits intact", async () => {
     await run([POOL]);

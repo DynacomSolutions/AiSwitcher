@@ -388,8 +388,14 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (pin app `t3-gemini-<identity>`). With `AIS_GATEWAY_AGY_NATIVE_BIN` set it gives the native instance of T3's own `antigravity`
   driver instead, with the same ids and no `-acp` suffix (see "Gemini on T3's `antigravity` driver" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
   An ACP entry starts the configured cluster adapter at `<binary-dir>/agy`. The adapter starts the Antigravity CLI in an agent pod.
-  **Google form** uses agy's Google sign-in mode. The cluster selects it with `AIS_GATEWAY_AGY_PASSTHROUGH=1`.
-  This variable selects the command form. Sync needs no separate proxy-free opt-in.
+  **Forms.** A pod always gets the gateway form (see below). The Google form needs a proxy that confines the Google user-info call, and the sync never
+  writes a proxy variable, so the sync never writes a Google-form entry (owner rule, 30 Nov 2026). `AIS_GATEWAY_AGY_PASSTHROUGH` no longer selects a form.
+  In a pod with the value `1`, the sync ignores it, writes the gateway form and prints one warning line that names the variable (item id
+  `AIS_GATEWAY_AGY_PASSTHROUGH`, status `skipped`, no token and no URL). Remove the variable from the deployment.
+  A Google-form entry that an earlier run wrote moves to the gateway form and loses its proxy variables.
+  On a host, direct ACP fails with the prerequisite text below and the sync writes no Google-form entry there either. Only unit tests reach the Google-form
+  code, through the test-only option `googleForm` (no variable, flag or CLI path sets it).
+  The text below describes the argument list of that retired form.
   The Google-form argument order is
   `["acp", "--disable-telemetry", "--cloud_code_endpoint=<proxy>/<app>", "--gemini-dir=<instance folder>"]` (`agyCommandArgs`).
   The endpoint argument is `<gateway root>/<app>` with no trailing slash. The gateway root is the gateway proxy URL of the sync: its
@@ -424,7 +430,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `ais upgrade` installs it only when a Gemini T3 instance exists. The installer writes the executable. T3 and the runtime control
   the launch environment. A new agy release needs a new pin in a pull request.
 - **Rollout for 24.453 and 130.1118.** Release the agent runtime first. Its in-band authentication path keeps compatibility with older T3.
-  Deploy the compatible T3 image with the previous AIS pin. It selects gateway-form ACP with `AIS_GATEWAY_AGY_PASSTHROUGH=0`.
+  Deploy the compatible T3 image with the previous AIS pin. A pod selects gateway-form ACP whatever `AIS_GATEWAY_AGY_PASSTHROUGH` holds (the value `1` only adds a warning).
   The ACP entry uses `/opt/t3-agents/default/agy` and `["acp"]`. The relay authenticates privately over ACP before initialisation.
   T3 0.1.7 only accepts its native sign-in methods in settings. Keep `config.authMethod: "oauth-personal"` for native T3.
   The stage-2 relay must acknowledge the native client's eager request after private gateway authentication.
@@ -496,9 +502,17 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Gemini ACP audit checks the saved driver, local command path, arguments, environment, and exact app URL against the selected form.
   Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains its native twin and reports the mismatch.
   Use the same `--flavour`, `--binary-dir`, and `--token-dir` for standalone audit as for sync.
-  The Google form takes its URL from `--cloud_code_endpoint`. The gateway form takes it from `AGY_LLM_GATEWAY_URL`.
+  The gateway form takes its URL from `AGY_LLM_GATEWAY_URL` (the retired Google form took it from `--cloud_code_endpoint`).
   Both forms reject credential selectors and login files outside the expected placeholder rules.
   Gemini sync and the host ticker report audit failures. Missing app tokens fail the run for Gemini and do not suppress proxy cleanup.
+  A Gemini entry that fails validation for any reason (wrong app family, unknown login file, failed native audit, an error during the run) keeps no
+  proxy variable: the run removes them from the retained entry, and still reports `failed`. The list also holds `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
+  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`.
+  A Gemini entry that a user disabled in T3 is reported as `skipped` (detail `disabled in T3; ...`), never `failed`, because the cluster runs the sync
+  every 300 s and a failure count feeds an alert. The run still removes proxy variables and credentials from it and never enables it. The standalone
+  `--audit` still lists it as `fail` with the reason `Gemini instance is disabled in T3`.
+  The T3 settings guard of Gemini sync ("T3 settings changed during Gemini sync") covers the Gemini entries only. A T3 edit to another provider's entry
+  during a run does not fail the run. Token files are staged for every planned app, as before, except a Gemini app whose entry failed or was skipped.
   `--check` writes nothing and validates the live Gemini token mount. `--only-missing` applies Gemini launch repairs and preserves unrelated settings.
   A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
