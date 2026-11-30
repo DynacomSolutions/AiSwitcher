@@ -128,7 +128,9 @@ describe("T3 instance audit, redacted keys", () => {
    */
   async function redacted(): Promise<void> {
     await writeFile(store, `AIS_GATEWAY_APP_AGENTS_ZAI_TOKEN=${KEY}\n`);
-    await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: store, gatewayRoot: ROOT });
+    // A pod run needs no zcode-acp on the host; the gateway list gives the entry its models.
+    const fetchImpl = (async () => Response.json({ data: [{ id: "model-a" }] })) as unknown as typeof fetch;
+    await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: store, gatewayRoot: ROOT, flavour: "pod", binaryDir: "/opt/agents", fetch: fetchImpl });
     const s = JSON.parse(await readFile(settingsPath(), "utf8"));
     s.providerInstances[id].environment.push({ name: "Z_AI_API_KEY", value: "", sensitive: true, valueRedacted: true });
     await writeFile(settingsPath(), JSON.stringify(s));
