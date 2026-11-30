@@ -69,6 +69,13 @@ export function isAgyOverrideVariable(name: string): boolean {
   return AGY_OVERRIDE_ENV.has(name.toUpperCase());
 }
 
+/** Both cluster ACP adapter pins restrict the token to the app family in GEMINI_HOME. */
+export function agyAcpAcceptsApp(who: string, app: string): boolean {
+  const family = `t3-gemini-${who}`;
+  return who === "pool" ? app === family || app === "agents-gemini"
+    : app === family || app === `${family}-openai` || app === `${family}-anthropic`;
+}
+
 /** T3 0.1.7 gives either explicit false priority. Native defaults to disabled, registry to enabled. */
 export function agyInstanceEnabled(entry: Record<string, unknown>): boolean {
   const raw = entry.config;

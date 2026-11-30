@@ -113,7 +113,8 @@ describe("native gemini sync", () => {
     expect(s.providerInstances[POOL_ID].environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: "agents-gemini", sensitive: false }]);
     expect(s.providerInstances[POOL_ID].config).toEqual({ authMethod: "oauth-personal", binaryPath: BIN });
     // No instance folder, no login file, no token in the file.
-    expect(await readdir(join(home, ".t3")).then((n) => n.includes("gateway"))).toBe(false);
+    const profiles = await readdir(join(home, ".t3", "gateway"));
+    expect(profiles.filter((name) => !name.startsWith("."))).toEqual([]);
     expect(JSON.stringify(s)).not.toContain(APP_KEY);
   });
 
@@ -181,6 +182,29 @@ describe("native gemini sync", () => {
     expect((await audit([POOL], { flavour: "pod", env: gateway }))[0]?.verdict).toBe("pass");
     await expect(readFile(placeholder, "utf8")).rejects.toThrow();
   });
+
+  for (const form of ["0", "1"]) {
+    test(`ACP form ${form} cannot retire a native pin with a different app family`, async () => {
+      const pin = app("t3-gemini-archive", { kind: "pin", identity: "org" });
+      const tokenFor = async () => APP_KEY;
+      await run([pin], { env: nativeEnv, tokenFor });
+      const native = await entryOf(PIN_ID);
+      const env = { AIS_GATEWAY_AGY_PASSTHROUGH: form };
+      expect(native.enabled).toBe(true);
+      expect(native.environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: pin.name, sensitive: false }]);
+      for (const check of [true, false, false]) {
+        const items = await run([pin], { env, tokenFor, check });
+        expect(items.find((item) => item.id === OLD_PIN)).toMatchObject({ status: "failed", detail: expect.stringContaining("cannot bind app") });
+        expect(await entryOf(PIN_ID)).toEqual(native);
+        expect(await entryOf(OLD_PIN)).toBeUndefined();
+      }
+      const aligned = app("t3-gemini-org-openai", pin.target);
+      expect((await run([aligned], { env, tokenFor })).find((item) => item.id === PIN_ID)?.status).toBe("removed");
+      expect((await audit([aligned], { env, flavour: "pod", tokenFor })).find((row) => row.id === OLD_PIN)?.verdict).toBe("pass");
+      expect((await audit([pin], { env, flavour: "pod", tokenFor })).find((row) => row.id === OLD_PIN))
+        .toMatchObject({ verdict: "fail", reason: expect.stringContaining("cannot bind app") });
+    });
+  }
 
   for (const nested of [false, true]) {
     test(`a disabled ACP candidate cannot replace an enabled native twin (nested = ${nested})`, async () => {

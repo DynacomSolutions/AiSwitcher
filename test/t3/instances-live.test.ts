@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { syncT3InstancesLive } from "../../src/t3/instances/live.ts";
+import { auditT3InstancesLive, syncT3InstancesLive } from "../../src/t3/instances/live.ts";
 
 let home: string;
 let secrets: string;
@@ -92,6 +92,45 @@ test("a relative native switch fails before any token file is written", async ()
   await expect(stat(tokenDir)).rejects.toThrow();
 });
 
+test("a competing live sync cannot publish a profile staged by another sync", async () => {
+  const apps = [
+    { name: "agents-gemini", provider: "gemini", state: "active", target: { kind: "pool" } },
+    list.apps[1]!,
+  ];
+  const reachedModels = Promise.withResolvers<void>();
+  const continueSync = Promise.withResolvers<void>();
+  let pause = true;
+  const fetch = (async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/apps") return Response.json({ apps });
+    if (path.endsWith("/instance-token")) return Response.json({ token: "aisg_SYNTHETIC_FIXTURE_concurrent" });
+    if (pause) {
+      pause = false;
+      reachedModels.resolve();
+      await continueSync.promise;
+    }
+    return Response.json({ data: [{ id: "SYNTHETIC_FIXTURE_model" }] });
+  }) as unknown as typeof globalThis.fetch;
+  const gatewayDir = join(home, ".t3", "gateway");
+  const options = { home, gatewayDir, tokenDir: join(home, "run"), flavour: "pod" as const, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0" } };
+  const run = (opts = options) => syncT3InstancesLive({ ...deps(), fetch }, opts);
+  const profile = join(gatewayDir, "t3-gemini-pool-acp", "antigravity-acp", "settings.json");
+  const first = run();
+  try {
+    await Promise.race([first, reachedModels.promise]);
+    expect(JSON.parse(await readFile(profile, "utf8"))).toEqual({ auth: { type: "gateway" } });
+    await expect(run()).rejects.toThrow("another T3 instance sync is in progress");
+    await expect(run({ ...options, home: join(home, "other-home"), tokenDir: join(home, "other-tokens") }))
+      .rejects.toThrow("another T3 instance sync is in progress");
+  } finally {
+    continueSync.resolve();
+    await first;
+  }
+  const audit = await auditT3InstancesLive({ ...deps(), fetch }, options);
+  expect(audit.find((row) => row.id === "t3-gemini-pool-acp")?.verdict).toBe("pass");
+  expect((await run()).find((item) => item.id === "t3-gemini-pool-acp")?.status).toBe("current");
+});
+
 test("scoped Gemini failures preserve the mounted token and settings until a healthy retry", async () => {
   const name = "agents-gemini";
   const tokenDir = join(home, "run");
@@ -104,7 +143,8 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
     await chmod(path, 0o700);
   }
   const app = { name, provider: "gemini", state: "active", target: { kind: "pool" } };
-  let apps = [app];
+  const kimi = { name: "t3-kimi-pool", provider: "kimi", state: "active", target: { kind: "pool" } };
+  let apps = [app, kimi];
   const priorToken = "aisg_SYNTHETIC_FIXTURE_prior";
   const nextToken = "aisg_SYNTHETIC_FIXTURE_next";
   let reply: unknown = { token: priorToken };
@@ -113,6 +153,10 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   const run = (opts: Parameters<typeof syncT3InstancesLive>[1] = options) => syncT3InstancesLive({ ...deps(), fetch }, opts);
   await run({ ...options, env: { ...options.env, AIS_GATEWAY_AGY_NATIVE_BIN: bin } });
   const previous = await readFile(settingsPath, "utf8");
+  const kimiProfile = join(home, ".t3", "gateway", "t3-kimi-pool-acp", "config.toml");
+  const kimiMount = join(tokenDir, kimi.name);
+  const previousKimi = await readFile(kimiProfile, "utf8");
+  expect(previousKimi).toContain(priorToken);
   const stale = join(tokenDir, "stale-app");
   await writeFile(stale, "aisg_SYNTHETIC_FIXTURE_stale\n");
   const manual = join(tokenDir, "operator-notes");
@@ -120,6 +164,8 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   const assertPreserved = async () => {
     expect(await readFile(settingsPath, "utf8")).toBe(previous);
     expect(await readFile(tokenPath, "utf8")).toBe(`${priorToken}\n`);
+    expect(await readFile(kimiProfile, "utf8")).toBe(previousKimi);
+    expect(await readFile(kimiMount, "utf8")).toBe(`${priorToken}\n`);
     expect(await readFile(stale, "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_stale\n");
   };
 
@@ -133,7 +179,7 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   await expect(run()).rejects.toThrow("no gateway apps");
   await assertPreserved();
 
-  apps = [app];
+  apps = [app, kimi];
   const backups = join(home, ".t3", "backups");
   await rm(backups, { recursive: true });
   await writeFile(backups, "synthetic obstruction");
@@ -146,8 +192,25 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   const result = await run();
   expect(result.find((item) => item.id === "t3-gemini-pool")?.status).toBe("removed");
   expect(await readFile(tokenPath, "utf8")).toBe(`${nextToken}\n`);
+  expect(await readFile(kimiProfile, "utf8")).toContain(nextToken);
+  expect(await readFile(kimiMount, "utf8")).toBe(`${nextToken}\n`);
   await expect(stat(stale)).rejects.toThrow();
   expect(await readFile(manual, "utf8")).toBe("keep this\n");
   expect(JSON.parse(await readFile(profile, "utf8"))).toEqual({ auth: { type: "gateway" } });
   expect((await run()).every((item) => item.status === "current")).toBe(true);
+
+  await rm(tokenPath);
+  const check = await run({ ...options, check: true });
+  const audit = await auditT3InstancesLive({ ...deps(), fetch }, options);
+  expect(check.find((item) => item.id === "t3-gemini-pool-acp")).toMatchObject({ status: "failed", detail: expect.stringContaining("no gateway token") });
+  expect(audit.find((row) => row.id === "t3-gemini-pool-acp")).toMatchObject({ verdict: "fail", reason: expect.stringContaining("no gateway token") });
+  await expect(stat(tokenPath)).rejects.toThrow();
+  await run();
+  expect((await run({ ...options, check: true })).every((item) => item.status === "current")).toBe(true);
+
+  reply = { token: priorToken };
+  await run({ ...options, onlyMissing: true });
+  expect(await readFile(kimiProfile, "utf8")).toContain(nextToken);
+  expect(await readFile(kimiMount, "utf8")).toBe(`${nextToken}\n`);
+  expect(await readFile(tokenPath, "utf8")).toBe(`${priorToken}\n`);
 });

@@ -442,7 +442,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
   Either explicit disable flag takes precedence. A disabled replacement cannot displace an enabled twin.
   Pod Gemini sync requires the token directory that the launcher reads. A malformed scoped token reply or empty app list leaves
-  the previous settings and mounts intact. Token writes roll back with the settings batch. Pruning requires a successful sync.
+  the previous settings and mounts intact. Gemini and Kimi profile writes and token mounts roll back if the settings write fails.
+  Pruning requires a successful sync. If another sync holds the settings, profiles or token mount lock, retry after it completes.
   If a managed setting changes during sync, the write stops and the profile rolls back. A retry starts from the current settings.
   If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
   On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
@@ -493,11 +494,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `[providers.gateway]`, gemini the login file `antigravity-cli/antigravity-oauth-token` of the instance folder (the base URL of a gemini
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
   Gemini ACP audit checks the saved driver, local command path, arguments, environment, and exact app URL against the selected form.
+  Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains its native twin and reports the mismatch.
   Use the same `--flavour`, `--binary-dir`, and `--token-dir` for standalone audit as for sync.
   The Google form takes its URL from `--cloud_code_endpoint`. The gateway form takes it from `AGY_LLM_GATEWAY_URL`.
   Both forms reject credential selectors and login files outside the expected placeholder rules.
   Gemini sync and the host ticker report audit failures. Missing app tokens fail the run for Gemini and do not suppress proxy cleanup.
-  `--check` writes nothing. `--only-missing` applies Gemini launch repairs and preserves unrelated settings.
+  `--check` writes nothing and validates the live Gemini token mount. `--only-missing` applies Gemini launch repairs and preserves unrelated settings.
   A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
   redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets

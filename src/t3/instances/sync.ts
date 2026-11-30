@@ -15,7 +15,8 @@ import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../s
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
 import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
-import { stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
+import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
+import { withT3InstanceSyncLock } from "./sync-lock.ts";
 import { auditGeminiEntry } from "./audit.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
@@ -315,15 +316,21 @@ async function applyKimiAcp(c: Ctx, p: PlannedInstance, url: string, token: stri
   const folder = folderOf(c, p.id);
   const commandPath = c.flavour === "host" ? join(c.home, ".ais", "t3", "acp", "kimi-code") : c.bin("kimi");
   const existed = await hasInstance(c, p.id);
+  const cfgPath = join(folder, "config.toml");
+  const snapshot = await instanceFileStat(cfgPath);
+  if (snapshot && !snapshot.isFile()) throw new Error("Kimi profile config.toml must be a regular file");
+  const have = snapshot ? await readFile(cfgPath, "utf8") : undefined;
+  const fresh = `[providers.gateway]\ntype = "kimi"\nbase_url = ${JSON.stringify(`${url}/v1`)}\napi_key = ${JSON.stringify(token)}\n`;
+  const next = have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token);
+  const profileChanged = !snapshot || next !== have || (snapshot.mode & 0o777) !== 0o600;
+  if (profileChanged && !c.check) {
+    c.files.push(await stageInstanceFiles([{ file: { path: cfgPath, ...(snapshot ? { stat: snapshot } : {}) }, text: next }], "Kimi profile"));
+  }
   const changed = await putEntry(c, p.id, (existing) => ({
     ...existing, driver: "acpRegistry", ...lead(existing, p),
     config: { ...obj(existing?.config), source: "registry", agentId: "kimi-code", commandPath },
     environment: [{ name: "KIMI_CODE_HOME", value: folder, sensitive: false }],
   }));
-  const cfgPath = join(folder, "config.toml");
-  const have = await fileText(cfgPath);
-  const fresh = `[providers.gateway]\ntype = "kimi"\nbase_url = ${JSON.stringify(`${url}/v1`)}\napi_key = ${JSON.stringify(token)}\n`;
-  const profileChanged = await putFile(cfgPath, have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token), 0o600, c.check);
   return { id: p.id, status: changed || profileChanged ? (existed ? "updated" : "created") : "current" };
 }
 
@@ -453,6 +460,12 @@ async function applyOpencodePod(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 
 /** Compares the live app list with settings.json and applies the difference. Never reads a cached list. */
 export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncItem[]> {
+  agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
+  return withT3InstanceSyncLock(o, () => syncLockedT3Instances(o));
+}
+
+/** The live caller holds the same lock through fetch, audit and pruning. */
+export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<SyncItem[]> {
   if (o.apps.length === 0) throw new Error("the gateway returned no gateway apps; nothing is changed");
   // The native Gemini switch. A relative value throws here, before anything is read or written.
   const requestedBin = agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
@@ -487,7 +500,9 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     try {
       const item = await applyOne(c, p);
       out.push(item);
-      if (item.status !== "skipped" && item.status !== "failed") readyApps.add(p.app);
+      // Only-missing retains an existing Kimi profile, including its credential.
+      const retainedKimi = p.kind === "acp-kimi" && o.onlyMissing && !missingBefore.has(p.id);
+      if (item.status !== "skipped" && item.status !== "failed" && !retainedKimi) readyApps.add(p.app);
     } catch (e) {
       out.push({ id: p.id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }

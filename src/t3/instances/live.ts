@@ -2,11 +2,12 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
-import { AGY_NATIVE_BIN_ENV, agyNativeBin, isAgyAppToken } from "./agy.ts";
+import { AGY_NATIVE_BIN_ENV, agyAppToken, agyNativeBin, isAgyAppToken } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileEdit } from "./file-transaction.ts";
 import { planT3Instances, type GatewayApp } from "./plan.ts";
-import { syncT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
+import { withT3InstanceSyncLock } from "./sync-lock.ts";
+import { syncLockedT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const appName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -67,6 +68,10 @@ async function setting(deps: GatewayCliDeps, key: string): Promise<string | unde
 export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyncOptions = {}): Promise<SyncItem[]> {
   // Read and check the native Gemini switch first: a relative value fails here, before any token file is written.
   agyNativeBin(opts.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
+  return withT3InstanceSyncLock(opts, () => syncLiveLocked(cliDeps, opts));
+}
+
+async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): Promise<SyncItem[]> {
   const deps = withSecrets(cliDeps, opts);
   // The scoped credential is for a pod, which has no admin token. A host that has the admin token uses it (and its own app tokens).
   const scoped = (await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN")) ? undefined : await setting(deps, INSTANCES_TOKEN_KEY);
@@ -114,15 +119,18 @@ export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyn
       return edits.length ? stageInstanceFiles(edits, "Instance token") : undefined;
     };
   }
-  if (opts.flavour === "pod" && !opts.tokenDir) {
+  if ((opts.check && opts.tokenDir) || (opts.flavour === "pod" && !opts.tokenDir)) {
     const geminiApps = new Set(apps.filter((app) => app.provider === "gemini").map((app) => app.name));
     if (geminiApps.size) {
       // The pod adapter reads the mounted token. A fetched token alone cannot make a Gemini replacement launchable.
       const lookup = out.tokenFor ?? ((name: string) => readSecretsKey(appTokenKey(name), secretsPath));
-      out.tokenFor = async (name) => geminiApps.has(name) ? undefined : lookup(name);
+      const mount = opts.tokenDir;
+      out.tokenFor = async (name) => geminiApps.has(name)
+        ? mount ? agyAppToken({ tokenDir: mount }, name) : undefined
+        : lookup(name);
     }
   }
-  const items = await syncT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  const items = await syncLockedT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
   const rows = !onAudit && auditApps.length === 0 ? [] : await auditT3Instances({ ...syncOpts, ...(out.tokenFor && (opts.check || !opts.tokenDir) ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   onAudit?.(rows);
