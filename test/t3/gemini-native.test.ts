@@ -158,7 +158,7 @@ describe("native gemini sync", () => {
       displayName: "Mine",
       accentColor: "#123456",
       commandPath: "/x",
-      config: { authMethod: "gemini-api-key", binaryPath: "/old", apiKey: "SYNTHETIC_FIXTURE_k", gcpProject: "p", gcpLocation: "l", customModels: ["m"], source: "local", commandArgs: ["acp"], agentId: "agy", keep: 1 },
+      config: { authMethod: "gemini-api-key", binaryPath: "/old", apiKey: "SYNTHETIC_FIXTURE_k", gcpProject: "p", gcpLocation: "l", customModels: ["m"], source: "local", commandArgs: ["acp"], agentId: "agy", authMethodId: "oauth", distribution: "npx", keep: 1 },
       environment: [{ name: "HTTPS_PROXY", value: "http://p", sensitive: false }],
     };
     await writeFile(settingsPath, JSON.stringify(s));
@@ -327,6 +327,30 @@ describe("native gemini ownership and rollback", () => {
     expect(Object.keys((await settings()).providerInstances).sort()).toEqual([OLD_PIN, OLD_POOL]);
   });
 
+  test("switch off: a native-shaped entry whose app is gone is removed as stale under the guard; a short list still refuses", async () => {
+    await run([POOL, PIN], { env: nativeEnv });
+    const items = await run([POOL], { env: {} });
+    expect(items.find((i) => i.id === PIN_ID)?.status).toBe("removed");
+    expect(items.find((i) => i.id === POOL_ID)?.status).toBe("removed");
+    expect(Object.keys((await settings()).providerInstances)).toEqual([OLD_POOL]);
+    // Guard: three native entries whose apps are gone, plus one other managed entry, are more than half: refused.
+    await writeFile(settingsPath, "{}\n");
+    const apps = ["a", "b", "c"].map((x) => app(`t3-gemini-${x}`, { kind: "pin", identity: x }));
+    await writeFile(join(home, "keys"), ["agents-gemini", "t3-gemini-a", "t3-gemini-b", "t3-gemini-c", "t3-kimi-org"].map((n) => `AIS_GATEWAY_APP_${n.toUpperCase().replace(/-/g, "_")}_TOKEN=${APP_KEY}`).join("\n") + "\n");
+    await run([POOL, ...apps, KIMI], { env: nativeEnv });
+    const short = await run([KIMI], { env: {} });
+    expect(short.filter((i) => i.status === "skipped").map((i) => i.id).sort()).toEqual([PIN_ID.replace("org", "a"), PIN_ID.replace("org", "b"), PIN_ID.replace("org", "c"), POOL_ID].sort());
+    expect(Object.keys((await settings()).providerInstances)).toContain(POOL_ID);
+  });
+
+  test("switch off after on with the -acp twin FAILED: the native entry stays", async () => {
+    await run([POOL], { env: nativeEnv });
+    const items = await run([POOL], { env: {}, tokenFor: async () => { throw new Error("synthetic gateway error"); } });
+    expect(items.find((i) => i.id === OLD_POOL)?.status).toBe("failed");
+    expect(items.some((i) => i.id === POOL_ID && i.status === "removed")).toBe(false);
+    expect(Object.keys((await settings()).providerInstances)).toEqual([POOL_ID]);
+  });
+
   test("rollback keeps the native entry when the -acp twin was skipped", async () => {
     await run([POOL], { env: nativeEnv });
     await writeFile(join(home, "keys"), "");
@@ -387,6 +411,14 @@ describe("native gemini audit", () => {
     } finally {
       await chmod(dir, 0o700);
     }
+  });
+  test("a plain file at the profile path fails the entry (ENOTDIR, also as root)", async () => {
+    const dir = profileDir(POOL_ID);
+    await mkdir(join(dir, ".."), { recursive: true });
+    await writeFile(dir, "not a folder");
+    const row = await one();
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain(`cannot read the T3 profile folder ${dir}`);
   });
   test("a clean native entry passes, and the row prints no token", async () => {
     const row = await one();
