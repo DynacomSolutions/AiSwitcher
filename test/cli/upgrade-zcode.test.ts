@@ -7,6 +7,7 @@ import { spawnCaptured } from "../../src/shared/exec.ts";
 import { t3Paths } from "../../src/identities/t3-anthropic-proxy.ts";
 import { hasZaiT3Instance } from "../../src/t3/instances/present.ts";
 import {
+  cleanStaleZcodeEntries,
   compareZcodeVersions,
   defaultZcodeInstallDeps,
   extractArMember,
@@ -217,6 +218,56 @@ describe("installZcodeRelease", () => {
   test("a download error passes through and leaves nothing", async () => {
     await expect(installZcodeRelease(deps({ download: async () => Promise.reject(new Error("zcode download failed: HTTP 404")) }))).rejects.toThrow(/HTTP 404/);
     expect(await readdir(root)).toEqual([]);
+  });
+});
+
+describe("stale entries of a crashed run", () => {
+  const deadPid = async (): Promise<number> => {
+    const child = Bun.spawn(["true"]);
+    await child.exited;
+    return child.pid;
+  };
+
+  test("a run deletes .work-<pid> folders and .*.tmp entries of a dead pid, and keeps those of a live pid and every other entry", async () => {
+    const dead = await deadPid();
+    const live = process.ppid;
+    await mkdir(join(root, `.work-${dead}`, "out"), { recursive: true });
+    await mkdir(join(root, `.work-${live}`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${dead}.tmp`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${live}.tmp`), { recursive: true });
+    await writeFile(join(root, ".partial.tmp"), "x");
+    await writeFile(join(root, "notes.txt"), "keep");
+    await mkdir(join(root, "1.0.0"), { recursive: true });
+    await installZcodeRelease(deps());
+    expect((await readdir(root)).sort()).toEqual([`.${ZCODE_APP_VERSION}.${live}.tmp`, `.work-${live}`, "1.0.0", ZCODE_APP_VERSION, "notes.txt"].sort());
+  });
+
+  test("the cleanup touches only the zcode folder: a sibling with the same kind of name stays", async () => {
+    const dead = await deadPid();
+    const sibling = join(work, `.work-${dead}`);
+    await mkdir(sibling, { recursive: true });
+    await mkdir(join(root, `.work-${dead}`), { recursive: true });
+    await cleanStaleZcodeEntries(root);
+    expect(await readdir(root)).toEqual([]);
+    expect((await stat(sibling)).isDirectory()).toBe(true);
+  });
+
+  test("a missing folder is not an error", async () => {
+    await cleanStaleZcodeEntries(join(work, "absent"));
+  });
+
+  test("an install moved aside by a crashed swap comes back when its version is missing, and is deleted when the version exists", async () => {
+    const dead = await deadPid();
+    const aside = join(root, `.${ZCODE_APP_VERSION}.${dead}.old`);
+    await mkdir(join(aside, "glm"), { recursive: true });
+    await writeFile(join(aside, "glm", "zcode.cjs"), "// kept\n");
+    await cleanStaleZcodeEntries(root);
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs"), "utf8")).toBe("// kept\n");
+    expect(await readdir(root)).toEqual([ZCODE_APP_VERSION]);
+    await mkdir(aside, { recursive: true });
+    await cleanStaleZcodeEntries(root);
+    expect(await readdir(root)).toEqual([ZCODE_APP_VERSION]);
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs"), "utf8")).toBe("// kept\n");
   });
 });
 

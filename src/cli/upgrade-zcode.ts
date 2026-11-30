@@ -120,6 +120,50 @@ export function compareZcodeVersions(a: string, b: string): number {
   return 0;
 }
 
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/**
+ * Removes what a crashed run left in the zcode folder `root` (only direct entries of it, matched by exact name patterns, never a glob
+ * outside it): `.work-<pid>` folders and `.<version>.<pid>.tmp` staging entries whose pid is gone, `.*.tmp` entries with no readable
+ * pid, and `.<version>.<pid>.old` folders (the install that a swap moved aside) of a dead pid. A `.old` folder comes back as its
+ * version when that version is missing, because a crash between the two swap renames then left no install.
+ */
+export async function cleanStaleZcodeEntries(root: string, ownPid: number = process.pid): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(root);
+  } catch {
+    return;
+  }
+  const dead = (pid: number): boolean => pid !== ownPid && !pidAlive(pid);
+  for (const entry of entries) {
+    const path = join(root, entry);
+    const work = /^\.work-(\d+)$/.exec(entry);
+    if (work) {
+      if (dead(Number(work[1]))) await rm(path, { recursive: true, force: true });
+      continue;
+    }
+    const aside = /^\.(\d+\.\d+\.\d+)\.(\d+)\.old$/.exec(entry);
+    if (aside) {
+      if (!dead(Number(aside[2]))) continue;
+      if (entries.includes(aside[1]!)) await rm(path, { recursive: true, force: true });
+      else await rename(path, join(root, aside[1]!)).catch(() => undefined);
+      continue;
+    }
+    if (/^\..*\.tmp$/.test(entry)) {
+      const pid = /\.(\d+)\.tmp$/.exec(entry);
+      if (pid === null || dead(Number(pid[1]))) await rm(path, { recursive: true, force: true });
+    }
+  }
+}
+
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** The shim text: runs the bundle with Node, and gives the ACP server its built-in provider table unless the caller set one. */
@@ -160,6 +204,7 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
   const root = deps.rootDir ?? aisZcodeDir();
   const binDir = deps.binDir ?? MANAGED_REAL_BIN_DIR;
   await mkdir(root, { recursive: true });
+  await cleanStaleZcodeEntries(root);
   const swap = deps.renameFn ?? rename;
   const work = join(root, `.work-${process.pid}`);
   await rm(work, { recursive: true, force: true });
