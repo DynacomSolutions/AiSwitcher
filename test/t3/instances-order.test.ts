@@ -142,4 +142,19 @@ describe("syncT3Instances order", () => {
     expect(Object.keys(s.providerInstances).indexOf("codex-pool")).toBeLessThan(Object.keys(s.providerInstances).indexOf("t3-grok-alpha"));
     for (const [id, entry] of Object.entries(seeded)) expect(s.providerInstances[id]).toEqual(entry);
   });
+
+  test("an integer-like user instance id never makes the order look unsettled", async () => {
+    // JS puts "7" first in every object, so the file keeps it before the pools. That is the settled order.
+    await seed({ "t3-grok-alpha": { driver: "grok" }, "7": { driver: "codex", enabled: true }, "my-own": { driver: "codex" } });
+    await run();
+    const count = await backups();
+    const text = await readFile(settingsPath, "utf8");
+    expect(await keys()).toContain("7");
+    const second = await run();
+    expect(second.map((i) => i.id)).not.toContain("instance-order");
+    const check = await run({ check: true });
+    expect(check.filter((i) => i.status !== "current" && i.status !== "skipped")).toEqual([]);
+    expect(await readFile(settingsPath, "utf8")).toBe(text);
+    expect(await backups()).toBe(count);
+  });
 });

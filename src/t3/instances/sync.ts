@@ -7,7 +7,7 @@ import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
-import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
+import { applyT3Instance, flushSettingsBatch, keyOrderMoves, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
@@ -441,7 +441,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   // (a pod): that mode adds no instance and changes no field, and the order is the one part the pod's owner needs to see.
   const keys = Object.keys(instancesOf(c));
   // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
-  if (orderInstanceIds(keys).some((id, i) => id !== keys[i])) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
+  if (keyOrderMoves(keys, orderInstanceIds)) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
     await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds);

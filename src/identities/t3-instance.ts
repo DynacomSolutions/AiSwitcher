@@ -75,9 +75,19 @@ export async function loadSettingsBatch(settingsPath: string): Promise<SettingsB
  * Writes the batch: re-reads settings.json now, applies only the instances this run touched, and writes once (atomic, one backup)
  * when the result differs. Anything T3 or another tool changed since the batch was loaded stays. Returns the backup path.
  */
+/**
+ * True when `order` would change the key order of an object that holds these keys. The test runs on the keys an object really
+ * keeps: JS puts integer-like keys ("7") first in every object, so a plain list compare would report a move that no write can make.
+ */
+export function keyOrderMoves(keys: readonly string[], order: (ids: string[]) => string[]): boolean {
+  const settled = Object.keys(Object.fromEntries(order([...keys]).map((id) => [id, 0])));
+  return settled.some((id, i) => id !== keys[i]);
+}
+
 export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, order?: (ids: string[]) => string[]): Promise<string | undefined> {
   if (batch.dirty.size === 0 && !order) return undefined;
   const text = await readText(settingsPath);
+  const readAt = text === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
   let instances = { ...obj(fresh.providerInstances) };
   const before = Object.keys(instances);
@@ -89,7 +99,10 @@ export async function flushSettingsBatch(settingsPath: string, batch: SettingsBa
   // `order` only moves keys: T3 Code lists the instances in key order. No value changes.
   if (order) instances = Object.fromEntries(order(Object.keys(instances)).map((id) => [id, instances[id]]));
   const moved = Object.keys(instances).some((id, i) => id !== before[i]);
-  if (!moved && stable(instances) === stable(obj(fresh.providerInstances) ?? {})) return undefined;
+  const same = stable(instances) === stable(obj(fresh.providerInstances) ?? {});
+  if (!moved && same) return undefined;
+  // An order-only write changes no value, so it is not worth a lost edit: when T3 saved the file since the read, skip it (the next run sees the new file).
+  if (same && readAt !== undefined && (await stat(settingsPath).catch(() => undefined))?.mtimeMs !== readAt) return undefined;
   fresh.providerInstances = instances;
   return writeSettings(settingsPath, text, fresh, backupsDir, now);
 }
