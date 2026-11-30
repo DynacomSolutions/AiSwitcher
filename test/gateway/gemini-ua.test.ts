@@ -1,7 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { geminiUaKind, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
-import { postJson } from "../../src/gateway/gemini-quota.ts";
 import { fetchMemberList } from "../../src/gateway/models-union.ts";
 import { availableModelsRequest, mapAvailableModels } from "../../src/gateway/gemini-wire.ts";
 import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
@@ -11,18 +10,6 @@ const cred = { identity: "member-a", accessToken: "tok-a-SYNTHETIC_FIXTURE", pro
 const CLI = "antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=amd64; cl=1031873201; auth_method=consumer)";
 const OLD = "antigravity/1.0";
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const SUMMARY = { groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.5, resetTime: "2026-11-30T12:00:00Z" }] }] };
-const VALIDATION = { error: { code: 403, status: "PERMISSION_DENIED", message: "Verify your account to continue", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED" }] } };
-
-let saved: string | undefined;
-beforeEach(() => {
-  saved = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
-  delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
-});
-afterEach(() => {
-  if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
-  else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = saved;
-});
 
 describe("the User-Agent of the gateway's own reads is chosen for each kind of call", () => {
   test("the constants are the proved strings", () => {
@@ -65,49 +52,6 @@ describe("the User-Agent of the gateway's own reads is chosen for each kind of c
     expect(res.status).toBe(200);
     expect(seen).toEqual([CLI]);
     expect(JSON.parse(availableModelsRequest(cred.projectId).body)).toEqual({ project: cred.projectId });
-  });
-});
-
-describe("the quota summary call", () => {
-  const rig = (answer: (ua: string) => Response) => {
-    const seen: string[] = [];
-    const fake = (async (_url: string | URL | Request, init?: RequestInit) => {
-      const ua = new Headers(init?.headers).get("user-agent") ?? "";
-      seen.push(ua);
-      return answer(ua);
-    }) as unknown as typeof fetch;
-    return { fake, seen };
-  };
-
-  test("by default it sends the CLI string and makes one call, with no fallback flag", async () => {
-    const r = rig(() => json(SUMMARY));
-    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake);
-    expect(res.ok).toBe(true);
-    expect(res.ok && res.fallback).toBeUndefined();
-    expect(r.seen).toEqual([CLI]);
-  });
-
-  test("a 403 VALIDATION_REQUIRED for the CLI string is read once more with antigravity/1.0 (the default path) and is flagged", async () => {
-    const r = rig((ua) => (ua === CLI ? json(VALIDATION, 403) : json(SUMMARY)));
-    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake);
-    expect(res.ok).toBe(true);
-    expect(res.ok && res.fallback).toBe(true);
-    expect(r.seen).toEqual([CLI, OLD]);
-  });
-
-  test("a 403 VALIDATION_REQUIRED for antigravity/1.0 itself is final: one call", async () => {
-    const r = rig(() => json(VALIDATION, 403));
-    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake, undefined, OLD);
-    expect(res.ok).toBe(false);
-    expect(r.seen).toEqual([OLD]);
-  });
-
-  test("with the override set the call is not retried", async () => {
-    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = CLI;
-    const r = rig(() => json(VALIDATION, 403));
-    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake, undefined, CLI);
-    expect(res.ok).toBe(false);
-    expect(r.seen).toEqual([CLI]);
   });
 });
 

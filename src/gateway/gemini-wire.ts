@@ -707,39 +707,6 @@ export function jsonShape(body: unknown): string[] {
   return [...paths].sort().map((p) => p.replace(/[^\w.\[\]{}:()<>-]/g, "?").slice(0, 80));
 }
 
-/** One model's quota window from `fetchAvailableModels`. `remaining` is absent when the share is unknown (display only, never a figure). */
-export interface GeminiModelQuota {
-  model: string;
-  /** The model's display name in the answer, when it differs from the id. */
-  displayName?: string;
-  remaining?: number;
-  resetsAt?: string;
-}
-
-/**
- * The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served.
- * It follows the same zero rule as the summary (`inferRemaining`): a missing figure is 0 only when another model states its figure under
- * `remainingFraction` and this model has a future reset and no other key that could be a figure; else the share is unknown. A model
- * with neither figure nor reset is left out.
- */
-export function parseModelQuota(body: unknown, now: number = Date.now()): GeminiModelQuota[] | undefined {
-  if (!isObj(body) || !isObj(body.models)) return undefined;
-  const entries = Object.entries(body.models).filter((e): e is [string, Json & { quotaInfo: Json }] => isObj(e[1]) && isObj(e[1].quotaInfo));
-  const fieldProved = entries.some(([, v]) => Number.isFinite(statedRemaining(v.quotaInfo)));
-  const out: GeminiModelQuota[] = [];
-  for (const [key, value] of entries) {
-    const q = value.quotaInfo;
-    const resetsAt = instantOf(q.resetTime ?? q.reset_time);
-    const frac = inferRemaining(q, resetsAt, fieldProved, now);
-    const known = Number.isFinite(frac);
-    if (!known && resetsAt === undefined) continue;
-    const model = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
-    const displayName = typeof value.displayName === "string" && value.displayName.trim() !== "" && value.displayName !== model ? value.displayName.trim().slice(0, 80) : undefined;
-    out.push({ model, ...(displayName ? { displayName } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) });
-  }
-  return out;
-}
-
 /** The upstream request of the quota summary. */
 export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";
 

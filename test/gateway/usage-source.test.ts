@@ -745,13 +745,29 @@ describe("usage read log", () => {
     expect(events(logs)).toEqual([{ event: "usage-read", provider: "claude", identity: "id1", outcome: "failed", error: "HTTP 500" }, { event: "usage-read", provider: "claude", identity: "id1", outcome: "recovered" }]);
   });
 
-  test("a Google VALIDATION_REQUIRED refusal is stored and logged as the neutral text, with no link", async () => {
+  test("a Google VALIDATION_REQUIRED refusal keeps the last good windows stale and records the refusal", async () => {
     const link = "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH&sarp=1";
-    const refused = (async () => new Response(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "Verify your account to continue.", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { validation_url: link } }] } }), { status: 403 })) as unknown as typeof fetch;
+    let now = Date.parse("2026-11-30T08:00:00Z");
+    let calls = 0;
+    const fake = (async () => {
+      calls++;
+      if (calls === 2) return Response.json({ error: { code: 403, status: "PERMISSION_DENIED", message: "Verify your account to continue.", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { validation_url: link } }] } }, { status: 403 });
+      return Response.json({ buckets: [
+        { bucketId: "gemini-5h", remainingFraction: 0.99013, resetTime: "2026-11-30T12:00:00Z" },
+        { bucketId: "gemini-weekly", remainingFraction: 0.99763, resetTime: "2026-12-03T00:00:00Z" },
+      ] });
+    }) as unknown as typeof fetch;
     const cred = { identity: "g1", accessToken: "tok-SYNTHETIC_FIXTURE", projectId: "SYNTHETIC_FIXTURE-proj" };
     const logs: string[] = [];
-    const src = createUsageSource({ fetchUsage: async () => fetchGeminiUsage(cred, refused), log: (l) => void logs.push(l) });
+    const src = createUsageSource({ fetchUsage: () => fetchGeminiUsage(cred, fake, () => now), now: () => now, log: (l) => void logs.push(l) });
     await src.prefill("gemini", "g1");
+    const lastGood = await src.get("gemini", "g1");
+    expect(lastGood?.status).toBe("live");
+    expect(lastGood?.windows).toHaveLength(2);
+    now += 60_000;
+    await src.refreshNow("gemini", "g1");
+    expect(await src.get("gemini", "g1")).toEqual({ ...lastGood!, stale: true });
+    expect(calls).toBe(2);
     const failure = src.lastFailure("gemini", "g1");
     expect(failure?.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
     const lines = events(logs);

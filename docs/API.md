@@ -587,13 +587,14 @@ unreachable gateway leaves the host scan as it is. The `tool` and `identity`
 filters apply to both sources.
 
 `tool: "gemini"` (Google One AI Ultra, provider `google`) has no wrapper and no
-host registry: its rows come from the gateway only. Each window is a real reading
-of Google's `retrieveUserQuotaSummary` (the 5h and weekly buckets, read from the daily host, the host that serves the client; each window carries `resetsAt` and `resetsAtMs`), followed by the per-model quota as detail
-(`model quota (<model>)`; alone, with a `note` that says why, when the summary is not read) and limits one family of models: `session (5h, Gemini)`, `week (Third-party)`.
+host registry. The gateway makes one `retrieveUserQuotaSummary` request to the daily host per read.
+Each window carries the 5-hour or weekly usage and reset time for one family of models.
+The reset fields are `resetsAt` and `resetsAtMs`.
 `extraUsage.label` carries the Google One AI credit balance from the last answers.
 `holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.
-A failed read, a blocked login or a dead login is a row with `status: "unavailable"`
-and the reason in `error` (`loginRevoked: true` for a dead login), never a zero.
+After a failed read, the row shows the last successful windows as cached and reports the reason in `error`.
+If no successful reading exists, the row has `status: "unavailable"` and the reason in `error`.
+A blocked or dead login is unavailable. A dead login also carries `loginRevoked: true`.
 The derived pool `agent-pool` is one more `gemini` row (`identity.swapPool.accounts` lists the pool members only, `active` is the member with the
 most headroom, which the gateway tries first; a member with a dead login or a hold on the whole member is never named).
 The gateway `GET /limits` row carries `poolMember` (true for a pool member, false for an identity that only a pinned app lists); an older gateway

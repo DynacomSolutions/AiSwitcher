@@ -667,35 +667,19 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     later than now, no `disabled` or `unlimited` flag is set in any form (`true`, `"true"`, `1`), and it holds no other number, flag or
     object that could be a figure under another name. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
     `utilisationOf`, the pick or a hold) and appears only as a `note` line, `<scope> <window>: unknown, resets at <ICT> (<UK>)`. The
-    per-model `quotaInfo` follows the same rule. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
+    Models page applies the same rule to per-model `quotaInfo`. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
     never a substring; a display name (`Fable`) still matches by containment. Only the Gemini and third-party 5-hour and weekly buckets become windows (see "Windows shown"). A summary that is not read (HTTP error,
     unknown shape, no usable bucket) makes the reading `unavailable` with the reasons (the usage source keeps the last good figure as stale); an answer with no usable bucket logs one `gemini-quota-summary-shape` line for each gateway usage fetcher with key
     paths only (never values; a key that is not a plain identifier shows as `<key>`). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
     source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
     `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
     The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).
-  - *User-Agent.* A client call keeps the `User-Agent` of the client: the CLI sends its own string and the gateway forwards it
-    unchanged (row 24.453, 30 Nov 2026). The gateway chooses a string only for its OWN reads (`src/gateway/gemini-ua.ts`): the model
-    list (`fetchAvailableModels`) sends the CLI 1.5.20 string (`ANTIGRAVITY_CLIENT_USER_AGENT` in `src/identities/gemini-oauth.ts`;
-    Google gates the catalogue by client version, and only this string gives the full catalogue), and the quota summary
-    (`retrieveUserQuotaSummary`) also sends it first (30 Nov 2026, same token, same second: the CLI string gave 200 with two groups,
-    "Gemini Models" and "Claude and GPT models"; `antigravity/1.0` gave 200 with the third-party group only, so the console showed no
-    Gemini limit). There is no generation string. `AIS_GATEWAY_GEMINI_USER_AGENT` wins for both kinds and switches the fallback off.
-    The gateway logs one line `gemini-ua-policy` at start (the two strings).
-    *Fallback of the gateway's own summary read.* Proved 30 Nov 2026: until the Google account is verified, Google refuses the full client
-    identity (the CLI string) with 403 VALIDATION_REQUIRED, while `antigravity/1.0` answers 200 with a lesser result (18 of 41 models,
-    only the third-party quota group). After the verification the CLI string answers 200. So the check depends on the account and the
-    string together. The summary call (`postJson` in `gemini-quota.ts`; a read for the console, not a client call) then goes once more
-    with `antigravity/1.0`. Only a 2xx fallback answer is used: it carries `fallback`, and the reading holds this plain fact in its `note`:
-    `Google refused the quota read for the client string (HTTP 403 VALIDATION_REQUIRED). These figures come from the fallback read and can
-    lack the Gemini limits.` (joined by a space with any other note; no link, no step, no Google text). When the fallback fails in any
-    way (403, 5xx, timeout, network error), the reading reports the client-string refusal. A suspension (`TOS_VIOLATION`) is never
-    retried. Login calls (`loadCodeAssist`, user info in `gemini-oauth.ts`) keep `antigravity/1.0`. Earlier proofs (before the account was
-    verified): with one token, one project and one host, `antigravity/1.0`
-    and `antigravity` answered 200 where `GeminiCLI/0.67.0`, `google-api-nodejs-client/9.15.1`, `node`, `bun` and
-    `Antigravity/2.0.0 linux/amd64` answered 403 `VALIDATION_REQUIRED`; the older real string `antigravity/cli/1.5.8 (...;
-    cl=1020628950; ...)` gave 41 models but 403 on the summary; `antigravity/1.0` gave 200 but only 18 models. The catalogue and
-    the 403 depend on the client version in the string and on the account.
+  - *User-Agent.* The gateway forwards client calls with their original `User-Agent`.
+    Its own model list and quota summary reads use the Antigravity CLI 1.5.20 string from `src/identities/gemini-oauth.ts`.
+    If configured, `AIS_GATEWAY_GEMINI_USER_AGENT` sets the string for both reads.
+    The gateway logs both strings in `gemini-ua-policy` at start.
+    Each quota read makes one request. A refusal becomes an unavailable reading with the original error.
+    Login calls (`loadCodeAssist` and user info in `gemini-oauth.ts`) use `antigravity/1.0`.
   - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
     (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
     written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the
@@ -703,7 +687,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     command, image, web search and commit message models are not chat models and are not read.
   - *Call headers and refusals.* The summary call (`retrieveUserQuotaSummary`) sends exactly the headers of the
     open-source clients (cortexkit `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token,
-    `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. The `User-Agent` is the one constant (next item). A refused call (HTTP error) puts Google's `error.status`, the first
+    `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. A refused call (HTTP error) puts Google's `error.status`, the first
     `ErrorInfo.reason` and the first 200 characters of `error.message` in the error reading (`HTTP 403 PERMISSION_DENIED: <reason>
     (<message>)`), and in one log line `gemini-quota-summary-refused` for each identity and gateway instance. A refused quota call
     also logs one `gemini-quota-refused-details` line with the whole `error.details` array after redaction
@@ -715,10 +699,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts only after a read in which the
     summary call was answered (a refused call never clears it, so a refusal logs once, however many polls), and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
     (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
-    `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
-    `fetchAvailableModels` still worked) was first read as "Google refuses the client string". The 30 Nov 2026 proof shows it is the ACCOUNT: after the owner verified the account the CLI
-    string answered 200. `antigravity/1.0` only answered 200 earlier because it is a lesser identity (see "The one User-Agent"). The reading says only what happened. One rule detects it everywhere
-    (`googleErrorDetail` and `geminiValidationRequired`): an `ErrorInfo` detail with the reason `VALIDATION_REQUIRED`. The words of the
+    `googleErrorDetail` and `geminiValidationRequired` detect `VALIDATION_REQUIRED` from the structured error reason. The words of the
     message alone never count. Owner order, 29 Nov 2026: no verification text anywhere, and nobody is asked to verify. The `error` of the
     `unavailable` reading (and so the stored failure text that the Limits page shows, `lastFailure`) is the plain fact
     `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)` (`describeRefusal`): no link, no step for the owner, no sign-in
