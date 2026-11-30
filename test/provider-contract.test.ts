@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { UPGRADE_SPECS } from "../src/cli/upgrade.ts";
+import { BROWSER_CLIENTS, BROWSER_REGISTRIES, type BrowserClient } from "../src/browser/clients.ts";
+import { RELAY_AGENTS, ZCODE_AGENT_ID } from "../src/identities/t3-acp-relay.ts";
 import { geminiKeepAliveOnce } from "../src/gateway/gemini-renewal.ts";
 import { LIMITS_PROVIDERS } from "../src/gateway/admin.ts";
 import { PrometheusMetrics } from "../src/gateway/metrics.ts";
@@ -32,7 +34,7 @@ const ROOT = join(import.meta.dir, "..");
 const read = (rel: string): string => (existsSync(join(ROOT, rel)) ? readFileSync(join(ROOT, rel), "utf8") : "");
 const PROVIDERS = [...GATEWAY_PROVIDERS] as GatewayProvider[];
 
-const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits", "usage-tap", "metrics", "page-identities", "page-limits", "page-usage", "page-models", "agent-pool", "page-pools", "page-apps", "page-sessions", "page-auth"] as const;
+const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits", "usage-tap", "metrics", "page-identities", "page-limits", "page-usage", "page-models", "agent-pool", "page-pools", "page-apps", "page-sessions", "page-auth", "browser"] as const;
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
@@ -65,6 +67,30 @@ const namedOrNoList = (rel: string, p: string): boolean => {
   const t = read(rel);
   return !(t.includes('"claude"') && t.includes('"codex"')) || t.includes(`"${p}"`);
 };
+
+/**
+ * The browser capability: a provider reaches the gateway browser MCP endpoint through at least one client, each client renders with
+ * synthetic input, and the provider's token has a source of its own (its own registry, or the pod token file for a provider with no registry).
+ */
+export function browserCell(p: string, clients: BrowserClient[] | undefined, hasRegistry: boolean): Cell {
+  if (!clients || clients.length === 0) return no("no BROWSER_CLIENTS entry");
+  const input = { gateway: "https://gw.example.test", ais: "ais", dir: "/f", tokenFile: "/t", tokenFileExplicit: true, token: "SYNTHETIC_FIXTURE_t" };
+  for (const c of clients) {
+    if (c.provider !== p) return no(`client ${c.id} is listed under ${p} but belongs to ${c.provider}`);
+    if (c.kind === "file") {
+      const e = c.render(input);
+      const text = JSON.stringify(e);
+      if (!text.includes("/browser/mcp")) return no(`client ${c.id} does not name /browser/mcp`);
+      if (!c.needsToken && text.includes("SYNTHETIC_FIXTURE_t")) return no(`client ${c.id} writes the token text`);
+      if (c.targets("/f", "/h", true).length === 0) return no(`client ${c.id} has no target file`);
+    } else if (c.kind === "relay") {
+      const known = c.agentIds.every((a) => a === ZCODE_AGENT_ID || (RELAY_AGENTS as readonly string[]).includes(a));
+      if (!known) return no(`relay client ${c.id} names an agent the relay does not run`);
+    }
+  }
+  if (!hasRegistry && !clients.some((c) => c.kind === "file" && c.needsToken)) return no("no identity registry and no pod token reader");
+  return yes(clients.map((c) => `${c.id}:${c.kind}`).join(","));
+}
 
 function probe(p: GatewayProvider, cap: Cap): Cell {
   const adapter = adapterFor(p);
@@ -147,6 +173,8 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
       return wrapped || has("apps/web/src/pages/auth.tsx", `api.startLogin("${p}"`) ? yes("Auth page row") : no("no Auth page row");
     }
+    case "browser":
+      return browserCell(p, BROWSER_CLIENTS[p], p in BROWSER_REGISTRIES);
     case "metrics": {
       const m = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
       m.request({ app: `t3-${p}-synthetic`, provider: p, identity: "synthetic", status: "ok", httpStatus: 200, latencyMs: 1 });
@@ -193,6 +221,19 @@ describe("provider contract", () => {
   test("a missing source file fails the list probes instead of passing", () => {
     expect(namedOrNoList("src/does-not-exist.ts", "gemini")).toBe(false);
     expect(namedOrNoList("src/server/gateway-apps.ts", "gemini")).toBe(true);
+  });
+
+  test("a provider with no browser client fails the browser capability", () => {
+    expect(browserCell("newprov", undefined, true).ok).toBe(false);
+    expect(browserCell("newprov", [], true).ok).toBe(false);
+    // A client listed under the wrong provider, or a relay client for an agent the relay does not run, fails too.
+    expect(browserCell("kimi", [{ kind: "plugin", id: "x", provider: "claude" }], true).ok).toBe(false);
+    expect(browserCell("kimi", [{ kind: "relay", id: "x", provider: "kimi", agentIds: ["unknown-agent"] }], true).ok).toBe(false);
+    expect(browserCell("kimi", BROWSER_CLIENTS.kimi, true).ok).toBe(true);
+  });
+
+  test("Kimi and Z.ai have a browser client: no provider is blocked", () => {
+    for (const p of ["kimi", "zai"] as const) expect(browserCell(p, BROWSER_CLIENTS[p], p in BROWSER_REGISTRIES).ok).toBe(true);
   });
 
   test("no provider has a T3 gap", () => {

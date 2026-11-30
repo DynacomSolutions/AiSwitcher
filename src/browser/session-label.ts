@@ -117,12 +117,15 @@ export function agentProjectDir(env: NodeJS.ProcessEnv = process.env, cwd: strin
   return cwd && cwd !== "/" && !isPluginPath(cwd, env, true) ? cwd : undefined;
 }
 
+/** The name a label shows for each agent tool. */
+const TOOL_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex", kimi: "Kimi", zai: "Z.ai", grok: "Grok", opencode: "OpenCode", gemini: "Gemini" };
+
 /**
  * A readable label that is never a bare id: `<Tool> in <folder> (<short session id>)`. The short id keeps two sessions in one folder apart.
  * `cwd` is the agent's folder; without it (or when it is a plugin folder) the agent folder is looked up. With no safe folder the label is `<Tool> (<id>)`.
  */
-export function fallbackLabel(tool: "claude" | "codex" | undefined, cwd?: string, sessionId?: string, env: NodeJS.ProcessEnv = process.env): string {
-  const name = tool === "claude" ? "Claude" : tool === "codex" ? "Codex" : "Agent";
+export function fallbackLabel(tool: string | undefined, cwd?: string, sessionId?: string, env: NodeJS.ProcessEnv = process.env): string {
+  const name = (tool !== undefined ? TOOL_LABELS[tool] : undefined) ?? "Agent";
   const dir = basename(cwd && !isPluginPath(cwd, env, false) ? cwd : agentProjectDir(env) ?? "");
   const suffix = sessionId ? ` (${labelSessionId(sessionId)})` : "";
   const head = dir ? `${name} in ${dir}` : name;
@@ -130,7 +133,7 @@ export function fallbackLabel(tool: "claude" | "codex" | undefined, cwd?: string
 }
 
 /** The session id for the label: the agent's env, else the T3 thread id, else the id on the agent's command line. Each is unique per agent session. */
-export function envSessionId(env: NodeJS.ProcessEnv, tool?: "claude" | "codex"): string | undefined {
+export function envSessionId(env: NodeJS.ProcessEnv, tool?: string): string | undefined {
   return env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || env.CODEX_SESSION_ID || env.T3CODE_THREAD_ID || (env === process.env && tool === "claude" ? agentSessionId() : undefined) || undefined;
 }
 
@@ -138,7 +141,7 @@ export function envSessionId(env: NodeJS.ProcessEnv, tool?: "claude" | "codex"):
  * The name an agent session shows in its tab group and on the page pill. Order: T3 Code thread title, then the name the launcher passes in
  * AIS_SESSION_NAME, then `<Tool> in <agent folder> (<short id>)`. The shim adds the transcript chat title between the first two. Never an id alone, never the identity.
  */
-export function sessionName(env: NodeJS.ProcessEnv = process.env, tool?: "claude" | "codex", cwd?: string, sessionId?: string): string {
+export function sessionName(env: NodeJS.ProcessEnv = process.env, tool?: string, cwd?: string, sessionId?: string): string {
   return t3ThreadTitle(env) || cleanLabel(env.AIS_SESSION_NAME) || fallbackLabel(tool, cwd, sessionId ?? envSessionId(env, tool), env);
 }
 
@@ -149,7 +152,7 @@ export const LAUNCH_LABEL_WAIT_MS = 200;
  * The session name a launch sends to the gateway: T3 thread title (and, from `lookup`, the transcript chat title), else AIS_SESSION_NAME, else `<Tool> in <agent folder> (<short id>)`.
  * Never throws. The lookup is synchronous and cannot be cut short: a locked database costs at most the 150 ms busy timeout plus the open time. `lookup` is injectable for tests.
  */
-export async function launchSessionLabel(env: NodeJS.ProcessEnv, tool: "claude" | "codex", cwd: string | undefined, lookup: (env: NodeJS.ProcessEnv) => string | undefined | Promise<string | undefined> = t3ThreadTitle, waitMs = LAUNCH_LABEL_WAIT_MS): Promise<string> {
+export async function launchSessionLabel(env: NodeJS.ProcessEnv, tool: string, cwd: string | undefined, lookup: (env: NodeJS.ProcessEnv) => string | undefined | Promise<string | undefined> = t3ThreadTitle, waitMs = LAUNCH_LABEL_WAIT_MS): Promise<string> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const slow = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), waitMs); timer.unref?.(); });
   try {

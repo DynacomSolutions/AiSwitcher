@@ -6,6 +6,7 @@ import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { t3Paths } from "../identities/t3-anthropic-proxy.ts";
 import type { IdentitiesFile, Identity } from "../identities/types.ts";
+import { parseInstanceId } from "../t3/instances/plan.ts";
 
 const normaliseDir = (dir: string): string => {
   const r = resolve(expandPath(dir));
@@ -23,12 +24,15 @@ const realOrNormal = (dir: string, real: (p: string) => string): string => {
   }
 };
 
-/** Folder-name candidates for a T3 gateway folder, in order of preference. */
+/**
+ * Folder-name candidates for a T3 gateway folder, in order of preference. `t3-<provider>-<x>[-acp]` maps to `<x>` through the
+ * T3 instance parser, for every provider. The retired Claude homes that routed Kimi or Z.ai models (`t3-claude-kimi-*`) do not parse
+ * and map by their whole name only. Which registry a name is looked up in is the caller's choice: each tool reads only its own.
+ */
 function t3GatewayCandidates(folderName: string): string[] {
-  const stem = folderName.replace(/^t3-(?:claude|codex)-/, "").replace(/^claude-/, "");
-  // No kimi-/zai- stripping: a Kimi or Z.ai backed session must never get a Claude identity's browser,
-  // because it would send page content to another provider.
-  return [...new Set([folderName, stem])];
+  const parsed = parseInstanceId(folderName);
+  const stem = parsed ? parsed.who : folderName.replace(/^t3-(?:claude|codex)-/, "").replace(/^claude-/, "");
+  return [...new Set([folderName, stem, folderName.replace(/^claude-/, "")])];
 }
 
 /** Identity for a folder directly inside <T3 home>/gateway, matched by name or alias (T3 instance folders hold only a gateway token). */
@@ -50,7 +54,7 @@ function identityForT3GatewayFolder(live: Identity[], configDir: string, t3Gatew
  * the identity. Match: the folder is the identity's config dir, or (a launcher's own folder, such as
  * T3's per-account ~/.t3/gateway/t3-claude-<name>) its `projects` / `sessions` link points into the
  * identity's config dir, or the folder sits directly in <T3 home>/gateway and its name (without a
- * t3-claude-/t3-codex- prefix) is an identity name or alias. Retired
+ * t3-<provider>- prefix and an -acp suffix) is an identity name or alias. Retired
  * identities are never returned. `t3Gateway` is injectable for tests.
  */
 export function identityForConfigDir(
