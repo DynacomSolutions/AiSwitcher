@@ -103,7 +103,7 @@ export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyn
   const items = await syncT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
   if (!onAudit && auditApps.length === 0) return [...items, ...extra];
-  const rows = await auditT3Instances({ ...syncOpts, apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  const rows = await auditT3Instances({ ...syncOpts, ...(out.tokenFor && opts.check ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   onAudit?.(rows);
 
   // The ticker consumes sync items, so a Gemini audit failure must replace any healthy status for that entry.

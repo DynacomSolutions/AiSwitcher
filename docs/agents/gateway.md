@@ -408,8 +408,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   The adapter reads the app from `--cloud_code_endpoint` and the folder from `GEMINI_HOME`. The pod shim writes the placeholder
   with the mounted app token. The long expiry prevents refresh. The gateway holds the Google credentials.
   The Google form clears only the old gateway auth selection. Both ACP forms keep unrelated settings in the instance profile.
-  The legacy `.gemini/.env` migration removes known AIS assignments. It preserves comments, user assignments and ambiguous content.
-  Sync completes profile writes before it publishes the new entry. A failed write reports a failure and keeps the previous entry.
+  The legacy `.gemini/.env` migration removes only the complete AIS block. It preserves comments and multiline user settings byte for byte.
+  If it cannot identify the block, sync and audit report incomplete migration and keep the original file.
+  Sync validates the profile and stages all edits before it publishes an entry. A write failure restores the previous profile.
+  For gateway-form ACP, sync removes only an AIS-owned placeholder. Unknown login files block the change and remain in place.
   AIS writes no models. The catalogue comes from agy.
   **Direct host ACP requires a verified launcher.** The pinned vendor binary does not provide userinfo confinement on its own.
   Host sync reports the prerequisite and does not create a direct entry. It disables any retained managed direct ACP entry.
@@ -420,9 +422,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   nothing. The run re-probes `agy --version` and fails the row unless it reports the pinned version (an exit code alone is no proof).
   `ais upgrade` installs it only when a Gemini T3 instance exists. The installer writes the executable. T3 and the runtime control
   the launch environment. A new agy release needs a new pin in a pull request.
-- **Rollout for 24.453 and 130.1118.** Release the cluster runtime first. Keep the previous AIS pin and the native app bindings
-  for the native canary. Prove startup, userinfo confinement, and proxy-free child environments with the deployed launcher,
-  adapter, runtime shim and toolset. Prove the pod ACP fallback with the new AIS candidate before enabling that path.
+- **Rollout for 24.453 and 130.1118.** Release the agent runtime first. Its in-band authentication path keeps compatibility with older T3.
+  Deploy the compatible T3 image with the previous AIS pin. It selects gateway-form ACP with `AIS_GATEWAY_AGY_PASSTHROUGH=0`.
+  The ACP entry uses `/opt/t3-agents/default/agy` and `["acp"]`. The relay authenticates privately over ACP before initialisation.
+  Keep the native launcher path and app bindings. Prove startup, userinfo confinement, and proxy-free child environments on the deployed stack.
   Once a node passes, update `AIS_VERSION` and `AIS_SHA256` in the T3 image build. The cluster pins these in `t3-cluster/Dockerfile`.
   Keep offline or incompatible nodes on their matched runtime and AIS pins until they can follow the same order.
   Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
@@ -432,7 +435,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
   with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
-  **Not set or empty:** pod sync selects ACP. It removes a native entry only after its ACP twin is ready.
+  **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
   If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
   On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
   **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
@@ -470,7 +473,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY` or any proxy variable, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
   exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
-  no token evidence in the entry: `host` and `token` read `none`. When a token directory is supplied, the app token must be present.
+  no token evidence in the entry: `host` and `token` read `none`. Audit requires the app token from the configured mount or host secrets store.
   The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
   `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes
   `ais upgrade` install `agy`) treat both forms alike. The plan, the sync and the removal rule still choose one form by the switch.

@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
+import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
+
 
 /**
  * The Gemini CLI is deprecated (Google stopped serving consumer requests on 18 June 2026). The T3 Gemini entries run the Antigravity
@@ -42,22 +45,6 @@ export const AGY_GATEWAY_ENV = {
 } as const;
 /** `GEMINI_HOME` is the instance folder of the gateway form; agy reads and writes its ACP settings under `antigravity-acp`. */
 export const agySettingsPath = (folder: string): string => join(folder, "antigravity-acp", "settings.json");
-type Json = Record<string, unknown>;
-const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
-/**
- * The text of `antigravity-acp/settings.json` of the gateway form: `auth.type` is `gateway`, every other key stays (a text that is
- * not a JSON object is replaced). agy has no documented default-model key, so no model is written.
- */
-export function agySettingsText(existing: string | undefined): string {
-  let cur: Json = {};
-  try {
-    const parsed: unknown = existing === undefined ? undefined : JSON.parse(existing);
-    if (isObj(parsed)) cur = parsed;
-  } catch {}
-  const auth = isObj(cur.auth) ? cur.auth : {};
-  return `${JSON.stringify({ ...cur, auth: { ...auth, type: AGY_GATEWAY_AUTH_TYPE } }, null, 2)}\n`;
-}
-
 /** The google form. */
 /** The flag that names the base of the Code Assist calls: the gateway app URL (`<gateway root>/<app>`, no trailing slash). */
 export const AGY_ENDPOINT_FLAG = "--cloud_code_endpoint=";
@@ -75,7 +62,7 @@ export const AGY_ENV = {
 } as const;
 /** Credentials and routing overrides that the Gemini runtime must get from the gateway. */
 const AGY_OVERRIDE_ENV = new Set([
-  "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN",
+  "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "AGY_ADC_AUTH", "CLOUD_CODE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN",
   "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
   "GEMINI_CLI_HOME", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
 ]);
@@ -87,7 +74,7 @@ export function isAgyOverrideVariable(name: string): boolean {
 /** Match the keys themselves, including blank values and values that T3 redacts. */
 export function isAgyProxyVariable(name: string): boolean {
   const key = name.toUpperCase();
-  return key.endsWith("_PROXY") || key === "AIS_GATEWAY_NO_PROXY_HOSTS" || key === "AIS_GATEWAY_CONNECT_PROXY_URL";
+  return key.endsWith("_PROXY") || key === "AIS_GATEWAY_NO_PROXY_HOSTS" || key === "AIS_GATEWAY_CONNECT_PROXY_URL" || key === "AGY_LLM_GATEWAY_PROXY_URL";
 }
 
 /** The data folder of agy (`--gemini-dir`): agy keeps its login file and its settings there. */
@@ -117,6 +104,24 @@ export function agyPlaceholderLoginText(token: string): string {
   return `${JSON.stringify(login, null, 2)}\n`;
 }
 
+export interface AgyTokenOptions {
+  tokenFor?: (app: string) => Promise<string | undefined>;
+  tokenDir?: string;
+  secretsPath?: string;
+}
+
+/** Use the same app token source for live sync and standalone audit. */
+export async function agyAppToken(o: AgyTokenOptions, app: string): Promise<string | undefined> {
+  try {
+    const token = o.tokenFor ? await o.tokenFor(app) : o.tokenDir ? await readFile(join(o.tokenDir, app), "utf8")
+      : await readSecretsKey(appTokenKey(app), o.secretsPath);
+    const trimmed = token?.trim();
+    return trimmed?.startsWith(GATEWAY_TOKEN_PREFIX) ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The gate of the google form in a pod: with `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync. The cluster chart sets it after the fixed image is live. */
 export const AGY_PASSTHROUGH_GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
 
@@ -141,23 +146,61 @@ export function agyAcpLaunch(o: AgyLaunchOptions, url: string, folder: string) {
   };
 }
 
-/** Remove the exact unquoted assignments that earlier AIS releases wrote. Preserve line endings and other contents. */
-export function cleanLegacyAgyEnv(text: string, url: string): string {
+/** Locate the exact three-line block written by legacy AIS. Track quotes and continuations in user values. */
+export function cleanLegacyAgyEnv(text: string, url: string): { text: string; incomplete: boolean } {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const plain = lines.map((line) => line.replace(/\r?\n$/, ""));
-  // A continuation or an open quoted value can contain a line that looks like an AIS assignment.
-  const singleLine = /^\s*(?:export\s+)?[a-z_][a-z0-9_]*\s*=\s*(?:"[^"\\]*"|'[^']*'|[^"'\\]*)(?:\s*#.*)?$/i;
-  if (plain.some((line) => !/^\s*(?:#.*)?$/.test(line) && !singleLine.test(line))) return text;
-  const ownedToken = /^GEMINI_API_KEY=aisg_[A-Za-z0-9_-]+$/;
+  const bom = plain[0]?.startsWith("\uFEFF") === true;
+  if (bom) plain[0] = plain[0]!.slice(1);
   const base = `GOOGLE_GEMINI_BASE_URL=${url}`;
-  return lines.filter((_, index) => {
-    const line = plain[index]!;
-    if (ownedToken.test(line)) return false;
-    if (line === base && ownedToken.test(plain[index + 1] ?? "") && plain[index + 2] === "GOOGLE_GENAI_USE_VERTEXAI=false") return false;
-    return line !== "GOOGLE_GENAI_USE_VERTEXAI=false" || plain[index - 2] !== base || !ownedToken.test(plain[index - 1] ?? "");
-  }).join("");
+  const tokenLine = /^GEMINI_API_KEY=aisg_[A-Za-z0-9_-]+$/;
+  const possibleToken = /^\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*['"`]?aisg_/i;
+  const kept: string[] = [];
+  let quote = "";
+  let continuation = false;
+  let hiddenToken = false;
+  let incomplete = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = plain[i]!;
+    if (!quote && !continuation && line === base && tokenLine.test(plain[i + 1] ?? "") && plain[i + 2] === "GOOGLE_GENAI_USE_VERTEXAI=false") {
+      if (i === 0 && bom) kept.push("\uFEFF");
+      i += 2;
+      continue;
+    }
+    kept.push(lines[i]!);
+    if (!quote && !continuation) {
+      if (possibleToken.test(line)) incomplete = true;
+      const value = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.*)$/.exec(line)?.[1];
+      if (value === undefined) continue;
+      const delimiter = value[0] ?? "";
+      if (delimiter === "'" || delimiter === '"' || delimiter === "`") {
+        quote = delimiter;
+        if (quoteCloses(value.slice(1), quote)) quote = "";
+      } else {
+        continuation = hasLineContinuation(value.split(/\s+#/, 1)[0] ?? "");
+      }
+      continue;
+    }
+    hiddenToken ||= possibleToken.test(line);
+    if (quote && quoteCloses(line, quote)) quote = "";
+    if (continuation) continuation = hasLineContinuation(line);
+    if (!quote && !continuation) hiddenToken = false;
+  }
+  return { text: kept.join(""), incomplete: incomplete || hiddenToken };
 }
 
+function quoteCloses(value: string, quote: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (quote !== "'" && value[i] === "\\") i++;
+    else if (value[i] === quote) return true;
+  }
+  return false;
+}
+
+function hasLineContinuation(value: string): boolean {
+  return (value.match(/\\+$/)?.[0].length ?? 0) % 2 === 1;
+}
 
 /**
  * The switch of the native form (T3's own `antigravity` driver), read from the environment of the sync and of the audit. Its value is

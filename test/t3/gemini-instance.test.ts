@@ -16,7 +16,7 @@ const ROOT = "https://gw.example/gateway";
 const PROXY_NAMES = [
   "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
   "NO_PROXY", "no_proxy", "SoCkS_PrOxY", "AIS_AGY_PROXY", "ais_agy_proxy",
-  "AIS_GATEWAY_NO_PROXY_HOSTS", "AIS_GATEWAY_CONNECT_PROXY_URL",
+  "AIS_GATEWAY_NO_PROXY_HOSTS", "AIS_GATEWAY_CONNECT_PROXY_URL", "AgY_LlM_GaTeWaY_PrOxY_Url",
 ];
 const LEGACY_PROXY = "http://agy:SYNTHETIC_FIXTURE_password@gw.example:47132";
 const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME"];
@@ -66,7 +66,7 @@ const withGate = async (fn: () => Promise<void>, value = "0"): Promise<void> => 
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
   syncT3Instances({ ...POD, apps, home, secretsPath: store, gatewayRoot: ROOT, ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } });
 const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) =>
-  auditT3Instances({ ...POD, apps, gatewayRoot: ROOT, home, tokenDir: join(home, "mounted-tokens"), ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } });
+  auditT3Instances({ ...POD, apps, gatewayRoot: ROOT, home, secretsPath: store, tokenDir: join(home, "mounted-tokens"), ...extra, env: { [GATE]: process.env[GATE] ?? "1", ...extra.env } });
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "t3-gemini-"));
@@ -226,7 +226,7 @@ describe("gemini sync, Google form", () => {
     const settingsFile = settingsFileOf(PIN_ID);
     await mkdir(join(envFile, ".."), { recursive: true });
     await mkdir(join(settingsFile, ".."), { recursive: true });
-    const userEnv = '# comment\r\nLANG="en_GB.UTF-8"\r\nGOOGLE_GENAI_USE_VERTEXAI=false\r\nGEMINI_API_KEY="SYNTHETIC_FIXTURE_user" # keep';
+    const userEnv = '# comment\r\nLANG="en_GB.UTF-8"\r\nUSER_TEXT="line one\r\nline two"\r\nGOOGLE_GENAI_USE_VERTEXAI=false\r\nGEMINI_API_KEY="SYNTHETIC_FIXTURE_user" # keep';
     const legacy = `GOOGLE_GEMINI_BASE_URL=${ROOT}/t3-gemini-org\r\nGEMINI_API_KEY=${APP_KEY}\r\nGOOGLE_GENAI_USE_VERTEXAI=false\r\n${userEnv}`;
     const priorSettings = { auth: { type: "gateway", keep: 1 }, ui: { theme: "x" } };
     await writeFile(envFile, legacy, { mode: 0o600 });
@@ -237,9 +237,14 @@ describe("gemini sync, Google form", () => {
     await run([PIN]);
     expect(await readFile(envFile, "utf8")).toBe(userEnv);
     expect(JSON.parse(await readFile(settingsFile, "utf8"))).toEqual({ auth: { keep: 1 }, ui: { theme: "x" } });
-    const ambiguous = `CUSTOM="line one\nGEMINI_API_KEY=${APP_KEY}\nline three"\n`;
+    const ambiguous = `# Keep both lines\nGEMINI_API_KEY=${APP_KEY}\n`;
     await writeFile(envFile, ambiguous, { mode: 0o600 });
-    expect((await run([PIN]))[0]?.status).toBe("current");
+    for (const flags of [{}, { check: true }, { onlyMissing: true }]) {
+      expect((await run([PIN], flags))[0]).toMatchObject({ status: "failed" });
+    }
+    const row = (await audit([PIN]))[0]!;
+    expect(row.reason).toContain("migration is incomplete");
+    expect(row.reason).not.toContain(APP_KEY);
     expect(await readFile(envFile, "utf8")).toBe(ambiguous);
   });
 
@@ -263,21 +268,71 @@ describe("gemini sync, Google form", () => {
     expect((await run([PIN], gateway))[0]?.status).toBe("current");
   });
 
-  test("retry after a partial profile write keeps settings and publishes the entry once", async () => {
+  test("legacy file obstruction leaves an active gateway profile intact and retry converges", async () => {
     const legacy = join(folderOf(PIN_ID), ".gemini", ".env");
-    await mkdir(legacy, { recursive: true });
     const gateway = { env: { [GATE]: "0" } };
-    expect((await run([PIN], gateway))[0]?.status).toBe("failed");
-    expect((await settings()).providerInstances).toBeUndefined();
+    await run([PIN], gateway);
     const profile = settingsFileOf(PIN_ID);
-    const partial = await readFile(profile, "utf8");
-    expect(JSON.parse(partial)).toEqual({ auth: { type: "gateway" } });
+    const before = await readFile(profile, "utf8");
+    const original = await readFile(settingsPath, "utf8");
+    await mkdir(legacy, { recursive: true });
+    expect((await run([PIN]))[0]?.status).toBe("failed");
+    expect(await readFile(profile, "utf8")).toBe(before);
+    expect(await readFile(settingsPath, "utf8")).toBe(original);
     await rm(legacy, { recursive: true });
     await writeFile(legacy, "# preserve user settings\n");
-    expect((await run([PIN], gateway))[0]?.status).toBe("created");
-    expect(await readFile(profile, "utf8")).toBe(partial);
+    expect((await run([PIN]))[0]?.status).toBe("updated");
+    await expect(readFile(profile, "utf8")).rejects.toThrow();
     expect(await readFile(legacy, "utf8")).toBe("# preserve user settings\n");
-    expect((await run([PIN], gateway))[0]?.status).toBe("current");
+    expect((await run([PIN]))[0]?.status).toBe("current");
+  });
+
+  test("T3 settings write failure restores every staged profile file before retry", async () => {
+    await run([PIN]);
+    const original = await readFile(settingsPath, "utf8");
+    const settingsFile = settingsFileOf(PIN_ID);
+    const loginFile = loginFileOf(PIN_ID);
+    const legacyFile = join(folderOf(PIN_ID), ".gemini", ".env");
+    const oldSettings = '{"ui":{"theme":"keep"}}\n';
+    const oldLogin = agyPlaceholderLoginText(APP_KEY);
+    const oldEnv = `GOOGLE_GEMINI_BASE_URL=${ROOT}/t3-gemini-org\nGEMINI_API_KEY=${APP_KEY}\nGOOGLE_GENAI_USE_VERTEXAI=false\n# keep\n`;
+    for (const [file, text] of [[settingsFile, oldSettings], [loginFile, oldLogin], [legacyFile, oldEnv]] as const) {
+      await mkdir(join(file, ".."), { recursive: true });
+      await writeFile(file, text, { mode: 0o600 });
+    }
+    const backupDir = join(home, ".t3", "backups");
+    await rm(backupDir, { recursive: true });
+    await writeFile(backupDir, "synthetic obstruction");
+    const gateway = { env: { [GATE]: "0" } };
+    await expect(run([PIN], gateway)).rejects.toThrow();
+    expect(await readFile(settingsPath, "utf8")).toBe(original);
+    expect(await readFile(settingsFile, "utf8")).toBe(oldSettings);
+    expect(await readFile(loginFile, "utf8")).toBe(oldLogin);
+    expect(await readFile(legacyFile, "utf8")).toBe(oldEnv);
+    await rm(backupDir);
+    expect((await run([PIN], gateway))[0]?.status).toBe("updated");
+    expect(await readFile(legacyFile, "utf8")).toBe("# keep\n");
+    expect(JSON.parse(await readFile(settingsFile, "utf8"))).toEqual({ ui: { theme: "keep" }, auth: { type: "gateway" } });
+    await expect(readFile(loginFile, "utf8")).rejects.toThrow();
+  });
+
+  test("an obstructed Google-form login directory fails sync, check and audit", async () => {
+    await run([POOL]);
+    const dir = join(loginFileOf(POOL_ID), "..");
+    await mkdir(join(dir, ".."), { recursive: true });
+    await writeFile(dir, "synthetic obstruction");
+    const before = await readFile(settingsPath, "utf8");
+    for (const flags of [{}, { check: true }, { onlyMissing: true }]) {
+      const item = (await run([POOL], flags))[0]!;
+      expect(item.status).toBe("failed");
+      expect(item.detail).toBe("Gemini profile directory antigravity-cli is not usable");
+    }
+    expect((await audit([POOL]))[0]).toMatchObject({ verdict: "fail", reason: "Gemini profile directory antigravity-cli is not usable" });
+    expect(await readFile(settingsPath, "utf8")).toBe(before);
+    expect(await readFile(dir, "utf8")).toBe("synthetic obstruction");
+    await rm(dir);
+    expect((await run([POOL]))[0]?.status).toBe("current");
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
   });
 
   test("an entry of the Gemini CLI loses its registry agent id and its gateway variables", async () => {
@@ -439,8 +494,8 @@ describe("T3 instance audit, gemini", () => {
     expect((await one()).reason).toContain("the login file is not the gateway placeholder");
     await writeLogin({ ...good, token: { ...good.token, access_token: "SYNTHETIC_FIXTURE_vendor_key" } });
     const row = await one();
-    expect(row.reason).toContain("a key without the gateway prefix");
     expect(row.reason).toContain("the login file is not the gateway placeholder");
+    expect(row.reason).not.toContain("SYNTHETIC_FIXTURE_vendor_key");
   });
 
   test("fails for another login file in an agy folder or the legacy Gemini CLI folder", async () => {
@@ -525,7 +580,7 @@ describe("T3 instance audit, gemini", () => {
     const row = await one();
     expect(row).toMatchObject({ verdict: "fail", host: "vendor.example" });
     expect(row.reason).toContain("base URL host is not the gateway host (vendor.example)");
-    expect(row.reason).toContain("a key without the gateway prefix");
+    expect(row.reason).toContain("the login file is not the gateway placeholder");
   });
 
   test("requires the selected driver, executable, exact endpoint and credential selectors", async () => {

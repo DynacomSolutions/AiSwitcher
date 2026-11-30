@@ -6,7 +6,8 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, AGY_PLACEHOLDER_REFRESH, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyAcpLaunch, agyLoginDirs, agyLoginFilePath, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable, t3AntigravityProfileDir, type AgyLaunchOptions } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyAcpLaunch, agyAppToken, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable, t3AntigravityProfileDir, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
+import { agyProfileReasons, readAgyProfile, type AgyProfile } from "./agy-profile.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 import { ZCODE_PROVIDER_ID, zcodeProviderFileIssues } from "./zcode.ts";
@@ -52,14 +53,7 @@ export interface Evidence {
   redacted: number;
   /** Redacted entries: `proved` (the folder hash equals the current token), `stale` (it differs), `unproved` (no hash or no token to compare). Set by the audit. */
   redactedProof?: "proved" | "stale" | "unproved";
-  /** Gemini only: the form selected by the saved command arguments. */
-  geminiGatewayArgs?: boolean;
-  /** Gemini only: the tokens of the login file at the placeholder path. Never printed. */
-  geminiLogin?: { access?: string; refresh?: string };
-  /** Gemini only: a login file other than the placeholder exists in an agy folder. */
-  geminiOtherLogin?: boolean;
-  /** Gemini only: the `auth.type` of the settings file of the gateway form (undefined when the file or the key is missing). */
-  geminiAuthType?: string;
+
 }
 
 function addKeyValue(ev: Evidence, key: string, value: string): void {
@@ -146,39 +140,8 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
   ],
   // The native form holds no file of its own: the audit reads the T3 profile folder (`auditNative`).
   antigravity: [],
-  "acp-gemini": [
-    // The settings file of the gateway form. The google form fails while it selects the `gateway` auth type; the gateway form needs it.
-    { file: join("antigravity-acp", "settings.json"), read: (ev, t) => { const a = str(at(parseJson(t), "auth", "type")); if (a !== undefined) ev.geminiAuthType = a; } },
-    TOKEN_FILE,
-  ],
+  "acp-gemini": [],
 };
-
-/**
- * The login files of an agy instance folder. In the google form the placeholder at its path gives its tokens (they count like the
- * token file, never printed); any other file with a login name in an agy folder, or in the legacy Gemini CLI folder, is a fail. In
- * the gateway form every login file is a fail, the placeholder path included.
- */
-async function readGeminiLogin(ev: Evidence, folder: string, placeholderIsOurs: boolean): Promise<void> {
-  const placeholder = agyLoginFilePath(folder);
-  for (const dir of agyLoginDirs(folder)) {
-    let names: string[];
-    try {
-      names = await readdir(dir);
-    } catch {
-      continue; // a missing folder holds no login
-    }
-    for (const name of names) {
-      if (name === "settings.json" || !LOGIN_FILE.test(name)) continue;
-      if (!placeholderIsOurs || join(dir, name) !== placeholder) ev.geminiOtherLogin = true;
-      else {
-        const j = parseJson((await readIf(placeholder)) ?? "");
-        const access = str(at(j, "token", "access_token"));
-        ev.geminiLogin = { access, refresh: str(at(j, "token", "refresh_token")) };
-        if (access) ev.secrets.push(access);
-      }
-    }
-  }
-}
 
 async function readIf(path: string): Promise<string | undefined> {
   try {
@@ -192,7 +155,7 @@ async function readIf(path: string): Promise<string | undefined> {
 export async function gatherEvidence(kind: InstanceKind, entry: Json | undefined, folders: readonly string[]): Promise<Evidence> {
   const ev: Evidence = { urls: [], secrets: [], redacted: 0 };
   const envs = environmentOf(entry);
-  for (const o of kind === "acp-gemini" ? [] : envs) {
+  for (const o of envs) {
     if (typeof o.name !== "string") continue;
     if (o.valueRedacted === true && o.sensitive === true) {
       if (SECRET_KEY.test(o.name)) ev.redacted += 1;
@@ -201,23 +164,12 @@ export async function gatherEvidence(kind: InstanceKind, entry: Json | undefined
     if (typeof o.value === "string") addKeyValue(ev, o.name, o.value);
   }
   const config = obj(entry?.config);
-  const dirs = kind !== "acp-gemini" && typeof config?.homePath === "string" ? [...folders, config.homePath] : folders;
-  const geminiArgs = Array.isArray(config?.commandArgs) ? config.commandArgs : [];
-  // The form is read from the arguments before the folders: the gateway form counts every login file, the google form has a placeholder.
-  const gatewayForm = kind === "acp-gemini" && JSON.stringify(geminiArgs) === JSON.stringify(AGY_GATEWAY_COMMAND_ARGS);
+  const dirs = typeof config?.homePath === "string" ? [...folders, config.homePath] : folders;
   for (const dir of dirs) {
     for (const spec of FILE_SPECS[kind]) {
       const text = await readIf(join(dir, spec.file));
       if (text !== undefined) spec.read(ev, text);
     }
-    if (kind === "acp-gemini") await readGeminiLogin(ev, dir, !gatewayForm);
-  }
-  if (kind === "acp-gemini") {
-    const base = gatewayForm
-      ? envs.find((e) => e.name === AGY_GATEWAY_ENV.url)?.value
-      : geminiArgs.find((a) => typeof a === "string" && a.startsWith(AGY_ENDPOINT_FLAG))?.slice(AGY_ENDPOINT_FLAG.length);
-    url(ev, base);
-    ev.geminiGatewayArgs = gatewayForm;
   }
   return ev;
 }
@@ -244,7 +196,7 @@ function geminiEnvReasons(envs: Json[], allowGatewayUrl = false): string[] {
   return reasons;
 }
 
-function geminiAcpReasons(entry: Json, ev: Evidence, launch: ReturnType<typeof agyAcpLaunch>, url: string, folder: string): string[] {
+function geminiAcpReasons(entry: Json, launch: ReturnType<typeof agyAcpLaunch>, url: string, folder: string): string[] {
   const gateway = launch.form === "gateway";
   const envs = environmentOf(entry);
   const reasons = geminiEnvReasons(envs, gateway);
@@ -266,18 +218,7 @@ function geminiAcpReasons(entry: Json, ev: Evidence, launch: ReturnType<typeof a
   }
   const otherStorage = gateway ? AGY_ENV.fileStorage : AGY_GATEWAY_ENV.fileStorage;
   if (envs.some((e) => typeof e.name === "string" && e.name.toUpperCase() === otherStorage)) reasons.push(`the entry holds ${otherStorage} from the other form`);
-  if (ev.geminiGatewayArgs) {
-    if (ev.geminiAuthType !== AGY_GATEWAY_AUTH_TYPE) reasons.push("profile auth type must be gateway");
-    if (ev.geminiOtherLogin || ev.geminiLogin) reasons.push("a login file exists (the gateway form holds none)");
-    return reasons;
-  }
-  if (ev.geminiOtherLogin) reasons.push("another Google login file (oauth or credentials) exists");
-  const login = ev.geminiLogin;
-  if (login) {
-    if (login.access?.startsWith("ya29.") || login.refresh?.startsWith("1//")) reasons.push("the login file holds a Google token");
-    else if (!login.access?.startsWith(GATEWAY_TOKEN_PREFIX) || login.refresh !== AGY_PLACEHOLDER_REFRESH) reasons.push("the login file is not the gateway placeholder");
-  }
-  if (ev.geminiAuthType === AGY_GATEWAY_AUTH_TYPE) reasons.push(`antigravity-acp/settings.json selects the ${AGY_GATEWAY_AUTH_TYPE} auth type`);
+
   return reasons;
 }
 
@@ -322,6 +263,43 @@ export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string |
   return { id: p.id, driver, host: "none", tokenSource: "none", fingerprint: "", verdict: reasons.length > 0 ? "fail" : "pass", ...(reasons.length > 0 ? { reason: reasons.join("; ") } : {}) };
 }
 
+/** Validate the same saved or proposed Gemini instance before publish and in standalone audit. */
+export async function auditGeminiEntry(p: PlannedInstance, entry: Json, context: {
+  folder: string; t3Home: string; gatewayRoot: string; options: AgyLaunchOptions;
+  nativeBin?: string; token?: string; profile?: AgyProfile;
+}): Promise<AuditRow> {
+  const { folder, t3Home, gatewayRoot, options, nativeBin, token } = context;
+  const tokenProblem = token ? [] : [`no gateway token for app ${p.app}`];
+  if (p.kind === "antigravity") {
+    const login = await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id));
+    const row = judgeNative(p, entry, nativeBin, login.files, { ...(login.unreadable ? { unreadable: login.unreadable } : {}) });
+    return withReasons(row, tokenProblem);
+  }
+
+  const endpoint = `${gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
+  const launch = agyAcpLaunch(options, endpoint, folder);
+  const reasons = geminiAcpReasons(entry, launch, endpoint, folder);
+  try {
+    reasons.push(...agyProfileReasons(context.profile ?? await readAgyProfile(folder, endpoint), launch.form));
+  } catch (error) {
+    reasons.push(error instanceof Error ? error.message : "cannot read Gemini profile");
+  }
+  const envs = environmentOf(entry);
+  const args = obj(entry.config)?.commandArgs;
+  const base = JSON.stringify(args) === JSON.stringify(AGY_GATEWAY_COMMAND_ARGS)
+    ? envs.find((e) => e.name === AGY_GATEWAY_ENV.url)?.value
+    : Array.isArray(args) ? args.find((arg) => typeof arg === "string" && arg.startsWith(AGY_ENDPOINT_FLAG))?.slice(AGY_ENDPOINT_FLAG.length) : undefined;
+  const ev: Evidence = { urls: [], secrets: token ? [token] : [], redacted: 0 };
+  url(ev, base);
+  const row = judge(p, typeof entry.driver === "string" ? entry.driver : "unknown", ev, hostOf(gatewayRoot) ?? "");
+  return withReasons(row, [...reasons, ...tokenProblem]);
+}
+
+function withReasons(row: AuditRow, reasons: string[]): AuditRow {
+  return reasons.length === 0 ? row
+    : { ...row, verdict: "fail", reason: [...(row.reason ? [row.reason] : []), ...reasons].join("; ") };
+}
+
 /** The verdict for one instance, from its evidence. Pure. */
 export function judge(p: PlannedInstance, driver: string, ev: Evidence, gatewayHost: string): AuditRow {
   const hosts = [...new Set(ev.urls.map((u) => hostOf(u) ?? `invalid(${u.length})`))];
@@ -353,7 +331,7 @@ export function judge(p: PlannedInstance, driver: string, ev: Evidence, gatewayH
   };
 }
 
-export interface AuditOptions extends AgyLaunchOptions {
+export interface AuditOptions extends AgyLaunchOptions, AgyTokenOptions {
   apps: readonly GatewayApp[];
   /** The gateway proxy base (`https://<host>/gateway`). Its host is the only host an instance may use. */
   gatewayRoot: string;
@@ -424,18 +402,15 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       rows.push({ id: p.id, driver: "none", host: "none", tokenSource: "none", fingerprint: "", verdict: "fail", reason: p.kind === "acp-gemini" && o.flavour !== "pod" ? AGY_HOST_ACP_PROBLEM : "instance is not in settings.json" });
       continue;
     }
-    if (p.kind === "antigravity") {
-      const login = await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id));
-      const row = judgeNative(p, entry, nativeBin, login.files, { ...(login.unreadable ? { unreadable: login.unreadable } : {}) });
-      const token = o.tokenDir ? (await readIf(join(o.tokenDir, p.app)))?.trim() : undefined;
-      if (o.tokenDir && !token?.startsWith(GATEWAY_TOKEN_PREFIX)) {
-        row.verdict = "fail";
-        row.reason = [...(row.reason ? [row.reason] : []), "no mounted gateway token"].join("; ");
-      }
-      rows.push(row);
+    const folders = [join(root, p.id)];
+    if (p.kind === "antigravity" || p.kind === "acp-gemini") {
+      const token = await agyAppToken(o, p.app);
+      rows.push(await auditGeminiEntry(p, entry, {
+        folder: folders[0]!, t3Home, gatewayRoot: o.gatewayRoot, options: o,
+        ...(nativeBin ? { nativeBin } : {}), ...(token ? { token } : {}),
+      }));
       continue;
     }
-    const folders = [join(root, p.id)];
     // Pod OpenCode: the chat instance (ACP) has no opencode.json of its own. Its base URL is in the folder of its usage twin, which the
     // adapter and the usage login read; the twin's settings entry names the folder.
     if (p.kind === "opencode" && entry.driver === "acpRegistry") {
@@ -455,14 +430,8 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       if (t) ev.secrets.push(t);
     }
     const row = judge(p, typeof entry.driver === "string" ? entry.driver : "unknown", ev, gatewayHost);
-    let extra: string[] = [];
-    if (p.kind === "acp-zai") extra = await zcodeReasons(entry, folders[0]!);
-    if (p.kind === "acp-gemini") {
-      const endpoint = `${o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
-      extra = geminiAcpReasons(entry, ev, agyAcpLaunch(o, endpoint, folders[0]!), endpoint, folders[0]!);
-      if (o.flavour === "pod" && o.tokenDir && !(await readIf(join(o.tokenDir, p.app)))?.trim().startsWith(GATEWAY_TOKEN_PREFIX)) extra.push("no mounted gateway token");
-    }
-    rows.push(extra.length === 0 ? row : { ...row, verdict: "fail", reason: [...(row.verdict === "fail" && row.reason ? [row.reason] : []), ...extra].join("; ") });
+    const extra = p.kind === "acp-zai" ? await zcodeReasons(entry, folders[0]!) : [];
+    rows.push(withReasons(row, extra));
   }
   // A skipped conversion or removal can leave a managed Gemini entry outside the active plan.
   const planned = new Set(plan.map((p) => p.id));
