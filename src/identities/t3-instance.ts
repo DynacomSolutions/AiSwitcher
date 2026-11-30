@@ -53,6 +53,8 @@ export interface T3InstanceOptions {
   remove?: boolean;
   /** An existing instance keeps its own display name and enabled flag (the sync sets them on create only). */
   keepExisting?: boolean;
+  /** With `keepExisting`: an existing display name that equals this text is the earlier generated name, so it becomes `name`. Any other name stays. */
+  renameFrom?: string;
   /** Changes go into this in-memory copy of settings.json; the caller writes it once with `flushSettingsBatch`. */
   batch?: SettingsBatch;
   /**
@@ -82,22 +84,13 @@ export async function loadSettingsBatch(settingsPath: string): Promise<SettingsB
  * Writes the batch: re-reads settings.json now, applies only the instances this run touched, and writes once (atomic, one backup)
  * when the result differs. Anything T3 or another tool changed since the batch was loaded stays. Returns the backup path.
  */
-/**
- * True when `order` would change the key order of an object that holds these keys. The test runs on the keys an object really
- * keeps: JS puts integer-like keys ("7") first in every object, so a plain list compare would report a move that no write can make.
- */
-export function keyOrderMoves(keys: readonly string[], order: (ids: string[]) => string[]): boolean {
-  const settled = Object.keys(Object.fromEntries(order([...keys]).map((id) => [id, 0])));
-  return settled.some((id, i) => id !== keys[i]);
-}
-
-export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, order?: (ids: string[]) => string[], protect?: readonly string[]): Promise<string | undefined> {
+export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, protect?: readonly string[]): Promise<string | undefined> {
   const top = batch.topLevel ?? {};
-  if (batch.dirty.size === 0 && !order && Object.keys(top).length === 0) return undefined;
+  if (batch.dirty.size === 0 && Object.keys(top).length === 0) return undefined;
   const text = await readText(settingsPath);
   const readAt = text === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
-  let instances = { ...obj(fresh.providerInstances) };
+  const instances = { ...obj(fresh.providerInstances) };
   if (protect) {
     const original = batch.text === undefined ? undefined : obj(JSON.parse(batch.text));
     const previous = obj(original?.providerInstances) ?? {};
@@ -108,23 +101,17 @@ export async function flushSettingsBatch(settingsPath: string, batch: SettingsBa
       throw new Error("T3 settings changed during Gemini sync; retry the sync");
     }
   }
-  const before = Object.keys(instances);
   const mine = obj(batch.settings.providerInstances) ?? {};
   for (const id of batch.dirty) {
     if (mine[id] === undefined) delete instances[id];
     else instances[id] = mine[id];
   }
-  // `order` only moves keys: T3 Code lists the instances in key order. No value changes.
-  if (order) instances = Object.fromEntries(order(Object.keys(instances)).map((id) => [id, instances[id]]));
-  const moved = Object.keys(instances).some((id, i) => id !== before[i]);
   const same = stable(instances) === stable(obj(fresh.providerInstances) ?? {});
   // Top-level keys this run sets (for example `enableProviderUpdateChecks`): they count as a change only when the value differs.
   const topSame = Object.entries(top).every(([k, v]) => stable(fresh[k]) === stable(v));
-  if (!moved && same && topSame) return undefined;
-  // An order-only write changes no value, so it is not worth a lost edit: when T3 saved the file since the read, skip it (the next run sees the new file).
-  if (same && topSame && readAt !== undefined && (await stat(settingsPath).catch(() => undefined))?.mtimeMs !== readAt) return undefined;
+  if (same && topSame) return undefined;
   const next: Json = { ...fresh, ...top };
-  if (moved || !same) next.providerInstances = instances;
+  if (!same) next.providerInstances = instances;
   return writeSettings(settingsPath, text, next, backupsDir, now, protect !== undefined);
 }
 
@@ -370,7 +357,7 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
 
   const token = opts.token ?? (await readSecretsKey(appTokenKey(opts.app), opts.secretsPath));
   if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) throw new Error(`No gateway token (${GATEWAY_TOKEN_PREFIX}...) for app ${opts.app} in the secrets file`);
-  const displayName = opts.keepExisting && typeof existing?.displayName === "string" ? existing.displayName : (opts.name ?? opts.id);
+  const displayName = opts.keepExisting && typeof existing?.displayName === "string" && !(opts.renameFrom !== undefined && existing.displayName === opts.renameFrom && opts.name) ? existing.displayName : (opts.name ?? opts.id);
   const enabled = opts.keepExisting && existing && typeof existing.enabled === "boolean" ? existing.enabled : true;
   const models = opts.models ?? [];
   const plans: Plan[] = [{ path: join(folder, "token"), content: `${token}\n`, mode: 0o600, label: "token" }];
