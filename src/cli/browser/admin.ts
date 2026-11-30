@@ -1,6 +1,6 @@
 import { access, chmod, constants, mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { CLAUDE_CONFIG, CODEX_CONFIG } from "../../identities/tool-configs.ts";
+import { BROWSER_REGISTRIES } from "../../browser/clients.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../../identities/store.ts";
 import { boolFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
@@ -11,18 +11,28 @@ import { appendSecretsFile, removeSecretsKey } from "../gateway/secrets-file.ts"
 export const BROWSER_TOKEN_FILE = "ais-browser-token";
 
 export interface BrowserCliDeps extends GatewayCliDeps {
-  /** Config dirs (and canonical name) of an identity across the claude and codex tools. Defaults to the local registries. */
-  identityDirs?(identity: string): Promise<{ name: string; dirs: string[] }>;
+  /**
+   * Config dirs (and canonical name) of an identity across the registries of every provider (claude, codex, kimi, grok, zai, opencode).
+   * `gatewayOnly`: the identity is a login of a provider with no registry folder (gemini), so it has no folder to write. Defaults to the local registries.
+   */
+  identityDirs?(identity: string, tool?: string): Promise<{ name: string; dirs: string[]; gatewayOnly?: boolean }>;
 }
 
-async function localIdentityDirs(identity: string): Promise<{ name: string; dirs: string[] }> {
+async function localIdentityDirs(identity: string, tool?: string): Promise<{ name: string; dirs: string[]; gatewayOnly?: boolean }> {
   const dirs: string[] = [];
   let name: string | undefined;
-  for (const cfg of [CLAUDE_CONFIG, CODEX_CONFIG]) {
-    const found = findIdentityByNameOrAlias((await loadIdentitiesFile(cfg.identitiesJsonPath)).identities, identity);
+  for (const [provider, cfg] of Object.entries(BROWSER_REGISTRIES)) {
+    if (tool !== undefined && tool !== provider) continue;
+    const file = await loadIdentitiesFile(cfg.identitiesJsonPath).catch(() => undefined);
+    const found = file ? findIdentityByNameOrAlias(file.identities, identity) : undefined;
     if (!found) continue;
     name ??= found.name;
     dirs.push(found.configDir);
+  }
+  if (dirs.length === 0 && (tool === undefined || tool === "gemini")) {
+    const { loadRegistryFor } = await import("../../gateway/credentials.ts");
+    const found = findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, identity);
+    if (found) return { name: found.name, dirs: [], gatewayOnly: true };
   }
   return { name: name ?? identity, dirs };
 }
@@ -95,9 +105,10 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
     }
     case "agent-token": {
       const given = rest[0];
-      if (!given) throw new CliUsageError("Usage: ais browser agent-token <identity> [--revoke]");
+      if (!given) throw new CliUsageError("Usage: ais browser agent-token <identity> [--tool=<provider>] [--revoke]");
+      const tool = stringFlag(flags, "tool");
       const { admin, secretsPath } = await connect(deps);
-      const local = await (deps.identityDirs ?? localIdentityDirs)(given);
+      const local = await (deps.identityDirs ?? localIdentityDirs)(given, tool);
       if (boolFlag(flags, "revoke")) {
         const { json } = await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens`);
         const identity = typeof json.identity === "string" ? json.identity : local.name;
@@ -106,7 +117,7 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         deps.out(`revoked: agent token for ${identity}`);
         return;
       }
-      if (local.dirs.length === 0) throw new CliUsageError(`identity "${given}" not found in the claude or codex registry`);
+      if (local.dirs.length === 0 && !local.gatewayOnly) throw new CliUsageError(`identity "${given}" not found in any provider registry${tool ? ` (--tool=${tool})` : ""}`);
       // Fail before the POST rotates the server token if any target is unwritable.
       for (const dir of local.dirs) {
         await mkdir(dir, { recursive: true });
@@ -123,7 +134,7 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         deps.out(`token write failed after the server token was rotated; re-run ais browser agent-token ${given} to mint again`);
         throw e;
       }
-      deps.out(`agent token for ${identity} written to ${local.dirs.map((d) => join(d, BROWSER_TOKEN_FILE)).join(", ")} and ~/.secrets (${agentTokenKey(identity)})`);
+      deps.out(`agent token for ${identity} written to ${[...local.dirs.map((d) => join(d, BROWSER_TOKEN_FILE)), "~/.secrets"].join(", ")} (${agentTokenKey(identity)})`);
       deps.out("Mint once per identity, not per host: ais sync distributes the token file to your other hosts.");
       return;
     }
