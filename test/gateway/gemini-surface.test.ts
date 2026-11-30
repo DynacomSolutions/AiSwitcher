@@ -596,3 +596,31 @@ describe("gemini surface: file references", () => {
     expect(upstreamCalls(r)).toHaveLength(2);
   });
 });
+
+describe("gemini surface: regression tests of the fixture probe (H1, H2)", () => {
+  test("POST /v1internal:countTokens with the model only in request.model passes upstream (not 400 model_required)", async () => {
+    const r = await rig(() => Response.json({ totalTokens: 4 }));
+    const res = await r.request("/gem/v1internal:countTokens", post({ request: { model: "models/gemini-not-in-any-list", contents: [{ parts: [{ text: "x" }] }] } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-ais-gateway-error")).toBeNull();
+    expect(upstreamCalls(r).map((c) => c.url)).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:countTokens"]);
+  });
+
+  test("POST /v1internal:writeTrajectoryAcls passes upstream (not 403 account_change)", async () => {
+    const r = await rig(() => Response.json({}));
+    const res = await r.request("/gem/v1internal:writeTrajectoryAcls", post({ trajectoryId: "SYNTHETIC_FIXTURE-trajectory" }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-ais-gateway-error")).toBeNull();
+    const calls = upstreamCalls(r);
+    expect(calls.map((c) => c.url)).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:writeTrajectoryAcls"]);
+    expect(calls[0]!.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
+  });
+
+  test("public query-key auth, JSON, SSE and count stay green together", async () => {
+    const r = await rig((c) => (c.url.endsWith(":countTokens") ? Response.json({ totalTokens: 2 }) : c.url.includes("streamGenerateContent") ? STREAM([wrapEvent({ ...part("s"), usageMetadata })]) : Response.json(wrapEvent({ ...part("j"), usageMetadata }))));
+    const q = `?key=${r.token}`;
+    expect((await r.request(`/gem/v1beta/models/${MAIN}:generateContent${q}`, { ...post(publicBody), auth: false })).status).toBe(200);
+    expect((await r.request(`/gem/v1beta/models/${MAIN}:streamGenerateContent${q}&alt=sse`, { ...post(publicBody), auth: false })).status).toBe(200);
+    expect((await r.request(`/gem/v1/models/${MAIN}:countTokens${q}`, { ...post({ contents: publicBody.contents }), auth: false })).status).toBe(200);
+  });
+});
