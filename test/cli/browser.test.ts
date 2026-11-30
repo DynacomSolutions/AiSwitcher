@@ -14,7 +14,7 @@ let seen: { method: string; path: string; body: unknown }[];
 let app: Hono;
 let dirs: string[];
 
-const run = (line: string, identityDirs?: (id: string) => Promise<{ name: string; dirs: string[] }>) => {
+const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<{ name: string; dirs: string[]; gatewayOnly?: boolean }>) => {
   const { positionals, flags } = parseArgs(line.split(" ").filter(Boolean));
   return runBrowserCommand(positionals.slice(1), flags, {
     secretsPath: secrets,
@@ -96,6 +96,20 @@ describe("agent-token", () => {
     }
     expect(readFileSync(secrets, "utf8")).toContain(`AIS_BROWSER_AGENT_WORK_TOKEN=${TOKEN}`);
     expect(readFileSync(secrets, "utf8")).toContain("OTHER=keep");
+    expect(out.join("\n")).not.toContain(TOKEN);
+  });
+  test("mints for a Kimi or Z.ai identity folder like any other, and passes --tool on", async () => {
+    const asked: Array<string | undefined> = [];
+    const kimiDir = join(dir, "kimi-work");
+    await run("browser agent-token work --tool=kimi", async (_id, tool) => (asked.push(tool), { name: "work", dirs: [kimiDir] }));
+    expect(asked).toEqual(["kimi"]);
+    expect(readFileSync(join(kimiDir, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
+    expect(statSync(join(kimiDir, "ais-browser-token")).mode & 0o777).toBe(0o600);
+  });
+  test("a gateway-only identity (gemini) gets the server token and ~/.secrets, no folder", async () => {
+    await run("browser agent-token gem", async () => ({ name: "gem", dirs: [], gatewayOnly: true }));
+    expect(seen.at(-1)).toMatchObject({ method: "POST", path: "/browser/agents/gem/tokens" });
+    expect(readFileSync(secrets, "utf8")).toContain(`AIS_BROWSER_AGENT_GEM_TOKEN=${TOKEN}`);
     expect(out.join("\n")).not.toContain(TOKEN);
   });
   test("errors when no tool has the identity, without minting", async () => {

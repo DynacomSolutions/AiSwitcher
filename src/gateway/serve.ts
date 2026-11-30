@@ -476,6 +476,9 @@ async function defaultBrowserIdentityExists(name: string): Promise<string | unde
     const found = findIdentityByNameOrAlias((await loadIdentitiesFile(cfg.identitiesJsonPath)).identities, name);
     if (found && !isRetired(found) && !isSwapPool(found)) return found.name;
   }
+  // Gemini has no tool config: its logins sit in the gateway member store only.
+  const gemini = findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, name);
+  if (gemini && !isRetired(gemini) && !isSwapPool(gemini)) return gemini.name;
   return undefined;
 }
 
