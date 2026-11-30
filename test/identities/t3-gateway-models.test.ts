@@ -221,6 +221,8 @@ test("ticker: first tick runs, then waits the interval; one pass at a time; repe
 
 const ZCODE_KEY = "aisg_SYNTHETIC_FIXTURE_zcode";
 const ZCODE_BASE = "https://gw.example.test/gateway/t3-zai/v1";
+/** The gateway root of the host: the sync calls only a rule whose base URL is on this origin. */
+const ZCODE_ENV = { AIS_GATEWAY_PROXY_URL: "https://gw.example.test/gateway" };
 
 /** A ZCode personal provider config: one gateway provider plus a second provider AIS must not touch. */
 const zcodeConfig = (models: string[]) => ({
@@ -317,7 +319,7 @@ test("sync: a ZCode ACP config follows the gateway; mode kept; unrelated keys st
   const { configFile } = await setupZcode(h, ["glm-5.3", "glm-5.3-flash"]);
   await chmod(configFile, 0o600);
   const doFetch = fakeFetch({ [`${ZCODE_BASE}/models`]: { body: { data: [{ id: "glm-5.3" }, { id: "glm-5.3-flash" }, { id: "glm-5.4" }] } } });
-  const results = await syncT3GatewayModels({ home: h, env: {}, fetch: doFetch });
+  const results = await syncT3GatewayModels({ home: h, env: ZCODE_ENV, fetch: doFetch });
   expect(results.map((r) => [r.provider, r.status])).toEqual([["ais-gateway", "updated"]]);
 
   const cfg = JSON.parse(await readFile(configFile, "utf8"));
@@ -335,7 +337,7 @@ test("sync: a ZCode ACP config follows the gateway; mode kept; unrelated keys st
   expect((await stat(configFile)).mode & 0o777).toBe(0o600);
 
   const after = await readFile(configFile, "utf8");
-  const again = await syncT3GatewayModels({ home: h, env: {}, fetch: doFetch });
+  const again = await syncT3GatewayModels({ home: h, env: ZCODE_ENV, fetch: doFetch });
   expect(again.map((r) => r.status)).toEqual(["current"]);
   expect(await readFile(configFile, "utf8")).toBe(after);
 });
@@ -346,13 +348,41 @@ test("sync: a ZCode list that cannot be read leaves the file as it is", async ()
   const before = await readFile(configFile, "utf8");
   const url = `${ZCODE_BASE}/models`;
   for (const route of [{ status: 401, body: { error: { code: "api_key_expired" } } }, { body: { data: [] } }]) {
-    const [r] = await syncT3GatewayModels({ home: h, env: {}, fetch: fakeFetch({ [url]: route }) });
+    const [r] = await syncT3GatewayModels({ home: h, env: ZCODE_ENV, fetch: fakeFetch({ [url]: route }) });
     expect(r!.status).toBe("failed");
     expect(await readFile(configFile, "utf8")).toBe(before);
   }
-  const [r] = await syncT3GatewayModels({ home: h, env: {}, fetch: fakeFetch({ [url]: { status: 401, body: { error: { code: "api_key_expired" } } } }) });
+  const [r] = await syncT3GatewayModels({ home: h, env: ZCODE_ENV, fetch: fakeFetch({ [url]: { status: 401, body: { error: { code: "api_key_expired" } } } }) });
   expect(r!.error).toContain("api_key_expired");
   expect(r!.error).not.toContain(ZCODE_KEY);
+});
+
+test("transformZcodeConfig: a file with no model rules, or only providerModelRules, gets both lists in the CLI's key order", () => {
+  const models = parseGatewayModels({ data: [{ id: "glm-5.3" }] });
+  const bare = { config: { providerConfigRules: { providerRules: [{ providerId: "ais-gateway", config: { personalModelIds: [] } }] } } };
+  for (const input of [bare, { ...bare, config: { ...bare.config, modelConfigRules: { providerModelRules: [] } } }]) {
+    const out = transformZcodeConfig(input as Record<string, any>, "ais-gateway", models) as Record<string, any>;
+    expect(Object.keys(out)).toEqual(["schemaVersion", "config"]);
+    expect(Object.keys(out.config)).toEqual(["providerConfigRules", "modelConfigRules"]);
+    expect(Object.keys(out.config.modelConfigRules)).toEqual(["providerModelRules", "manualProviderModelRules"]);
+    expect(out.config.modelConfigRules.manualProviderModelRules).toEqual([]);
+    expect(out.config.modelConfigRules.providerModelRules).toEqual([{ modelId: "glm-5.3", config: {}, providerId: "ais-gateway" }]);
+  }
+});
+
+test("sync: a rule whose base URL is off the gateway origin is never called", async () => {
+  const { home: h } = await home();
+  const { configFile } = await setupZcode(h, ["glm-5.3"]);
+  const before = await readFile(configFile, "utf8");
+  const calls: string[] = [];
+  const spy = (async (input: string | URL | Request) => {
+    calls.push(String(input));
+    return Response.json({ data: [{ id: "x" }] });
+  }) as unknown as typeof fetch;
+  expect(await syncT3GatewayModels({ home: h, env: { AIS_GATEWAY_PROXY_URL: "https://other.example.test/gateway" }, fetch: spy })).toEqual([]);
+  expect(await syncT3GatewayModels({ home: h, env: {}, fetch: spy })).toEqual([]);
+  expect(calls).toEqual([]);
+  expect(await readFile(configFile, "utf8")).toBe(before);
 });
 
 test("sync: no settings.json means no ZCode pass; a grok-only launcher is ignored", async () => {
