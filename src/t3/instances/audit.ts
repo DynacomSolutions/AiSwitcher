@@ -6,7 +6,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNoProxyRequired, noProxyNames } from "./agy.ts";
+import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shown } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -275,10 +275,24 @@ function geminiReasons(ev: Evidence, gatewayHost: string): string[] {
   // The tools agy starts inherit the proxy; the CONNECT proxy answers 403 to every host that is not on the agy allowlist. Both spellings must name the gateway, Service and loopback hosts.
   for (const [name, value] of [[AGY_ENV.noProxy, ev.geminiNoProxy], [AGY_ENV.noProxyLower, ev.geminiNoProxyLower]] as const) {
     if (!names.includes(name)) out.push(`${name} is not set`);
-    else if (value !== undefined) {
+    else {
+      // T3 may apply any of several entries of one name: more than one fails, so the one that the audit reads is the only one.
+      if (names.filter((n) => n === name).length > 1) out.push(`${name} is set more than once`);
+      // A redacted value keeps no text: the checks below cannot run, so the audit fails closed.
+      if (value === undefined) {
+        out.push(`${name} is redacted, the audit cannot check it`);
+        continue;
+      }
       const have = new Set(noProxyNames(value));
       const missing = agyNoProxyRequired(gatewayHost).filter((h) => !have.has(h));
       if (missing.length > 0) out.push(`${name} lacks ${missing.join(", ")} (a proxy 403 for those hosts)`);
+      // `*`, or an entry that Go matches to a Google host of the CONNECT block list, sends agy's calls (with the app token) direct to Google.
+      const leaks = noProxyGoogleLeaks(value);
+      if (leaks.length > 0) out.push(`${name} holds ${leaks.join(", ")} (agy would then call Google direct and send the app token there)`);
+      // The sync writes strict entries only. Any other entry (`host:`, `[host]:443`, `\u0085*`, a fullwidth name) is one that Go may read
+      // in a way that this audit does not model: it can send a Google host direct. Fail it, with the entry cut and escaped.
+      const refused = noProxyRefusedEntries(value);
+      if (refused.length > 0) out.push(`${name} holds ${refused.map(shown).join(", ")} (not a strict entry: Go may read it as a Google host or as *)`);
     }
   }
   if (ev.geminiOtherLogin) out.push("another Google login file (oauth or credentials) exists");

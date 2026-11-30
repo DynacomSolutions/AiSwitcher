@@ -3,6 +3,15 @@ import net from "node:net";
 import os from "node:os";
 
 /**
+ * Hosts the Antigravity CLI may not reach through this proxy: for a CONNECT that carries its proxy user, the answer is
+ * `502 Bad Gateway` and no tunnel. agy calls `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its
+ * bearer with it, which is the gateway app token in a pod; the call would hand that token to Google, and these general
+ * Google hosts are not gateway routes. agy tolerates the 502 and continues. play.googleapis.com (telemetry with the same
+ * bearer) and oauth2.googleapis.com are blocked for the same reason. Other clients are not touched.
+ */
+export const BLOCKED_CONNECT_HOSTS: ReadonlySet<string> = new Set(["www.googleapis.com", "play.googleapis.com", "oauth2.googleapis.com"]);
+
+/**
  * The destination guard of the gateway CONNECT proxy (usage-proxy.ts).
  *
  * The proxy listens inside the cluster, so a plain tunnel to any address would make it an open forward proxy to the
