@@ -106,7 +106,7 @@ export async function runMcpConfig(foldersArg: string[], flags: ParsedArgs["flag
   // In a pod with one --tool there is no registry: the caller named the tool, so a folder that is no T3 id of another provider is trusted.
   const registries = new Map<BrowserTool, string[]>();
   const owns = async (dir: string, provider: BrowserTool): Promise<boolean> => {
-    const t3 = parseInstanceId(basename(dir.replace(/\/+$/, "")))?.provider;
+    const t3 = parseInstanceId(basename(norm(dir)))?.provider;
     if (t3 !== undefined) return t3 === provider;
     if (pod && tools.length === 1) return true;
     if (!registries.has(provider)) registries.set(provider, (await d.registryDirs(provider)).map(norm));

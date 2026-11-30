@@ -64,6 +64,18 @@ function foldersFor(local: LocalIdentity, identity: string, revoke: boolean): st
   return local.matches.filter((m) => m.name === identity && (revoke || !m.retired)).map((m) => m.dir);
 }
 
+/**
+ * The identity a mint or revoke applies to. The gateway names it in its answer. An older gateway does not: then only the exact
+ * name the user typed counts, and only when it is the canonical name of a registry match. An alias may match a different identity
+ * in each registry, so a guess from the first match could write the token of one identity into the folder of another.
+ * `undefined` means no folder is written or cleared.
+ */
+function namedIdentity(json: Record<string, unknown>, local: LocalIdentity, given: string): string | undefined {
+  if (typeof json.identity === "string") return json.identity;
+  if (!local.matches) return local.name;
+  return local.matches.some((m) => m.name === given) ? given : undefined;
+}
+
 /** AIS_BROWSER_AGENT_<IDENTITY_UPPER_SNAKE>_TOKEN */
 export const agentTokenKey = (identity: string): string => `AIS_BROWSER_AGENT_${identity.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_TOKEN`;
 
@@ -138,10 +150,14 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
       const local = await (deps.identityDirs ?? localIdentityDirs)(given, tool);
       if (boolFlag(flags, "revoke")) {
         const { json } = await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens`);
-        const identity = typeof json.identity === "string" ? json.identity : local.name;
-        for (const dir of foldersFor(local, identity, true)) await rm(join(dir, BROWSER_TOKEN_FILE), { force: true });
-        await removeSecretsKey(agentTokenKey(identity), secretsPath);
-        deps.out(`revoked: agent token for ${identity}`);
+        const named = namedIdentity(json, local, given);
+        if (named === undefined) {
+          deps.out(`revoked on the gateway: agent token for "${given}". The gateway did not name the identity and "${given}" is no canonical name, so no folder or ~/.secrets entry was cleared. Run it again with the canonical name.`);
+          return;
+        }
+        for (const dir of foldersFor(local, named, true)) await rm(join(dir, BROWSER_TOKEN_FILE), { force: true });
+        await removeSecretsKey(agentTokenKey(named), secretsPath);
+        deps.out(`revoked: agent token for ${named}`);
         return;
       }
       if (local.dirs.length === 0 && !local.gatewayOnly) throw new CliUsageError(`identity "${given}" not found in any provider registry${tool ? ` (--tool=${tool})` : ""}`);
@@ -153,8 +169,10 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
       const { json } = await admin.call("POST", `/browser/agents/${encodeURIComponent(given)}/tokens`);
       const token = json.token;
       if (typeof token !== "string" || !token) throw new Error("gateway admin returned no token");
-      const identity = typeof json.identity === "string" ? json.identity : local.name;
-      const targets = foldersFor(local, identity, false);
+      const named = namedIdentity(json, local, given);
+      const identity = named ?? given;
+      const targets = named === undefined ? [] : foldersFor(local, named, false);
+      if (named === undefined) deps.out(`The gateway did not name the identity and "${given}" is no canonical name, so no folder was written. The token is in ~/.secrets only: run ais browser agent-token again with the canonical name.`);
       try {
         for (const dir of targets) await writeTokenFile(dir, token);
         await appendSecretsFile(agentTokenKey(identity), token, secretsPath);

@@ -139,6 +139,18 @@ test("a named folder that does not belong to the tool is a usage error, and noth
   expect(() => readFileSync(join(stray, "config.toml"))).toThrow();
 });
 
+test("a T3 folder named with a trailing slash or a trailing dot keeps its provider", async () => {
+  const c = folder("t3-codex-trail", { "config.toml": "x = 1\n" });
+  for (const spelled of [`${c}/.`, `${c}/`, `${c}/./`]) {
+    const out: string[] = [];
+    await expect(runMcpConfig([spelled], { tool: "grok", pod: true }, deps(out))).rejects.toThrow(/does not belong to --tool=grok/);
+  }
+  expect(read(join(c, "config.toml"))).toBe("x = 1\n");
+  const out: string[] = [];
+  expect(await runMcpConfig([`${c}/.`], { tool: "codex", pod: true }, deps(out, { env: { AIS_BROWSER_AGENT_TOKEN_FILE: join(c, "pod-token") } }))).toBe(true);
+  expect(read(join(c, "config.toml"))).toContain("http_headers_helper");
+});
+
 test("--tool=all on one Codex folder writes only the Codex block, and --check passes", async () => {
   const d = folder("all-codex", { "auth.json": "{}" });
   registryOf.codex.push(d);

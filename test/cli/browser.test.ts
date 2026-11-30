@@ -43,6 +43,7 @@ beforeEach(() => {
     if (p.endsWith("/approve")) return c.json({ binding: { name: "my-chrome", target: (body as { target: unknown }).target, profileLabel: "P", state: "active" } });
     if (p === "/browser/bindings") return c.json({ bindings: [{ name: "my-chrome", target: { kind: "pool", pool: "p1" }, profileLabel: "P", state: "active" }] });
     if (p.endsWith("/tokens") && c.req.method === "POST") return c.json({ token: TOKEN, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
+    if (p.endsWith("/tokens") && c.req.method === "DELETE") return c.json({ revoked: true, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     return c.json({ ok: true });
   });
 });
@@ -108,6 +109,27 @@ describe("agent-token", () => {
     expect(asked).toEqual(["kimi"]);
     expect(readFileSync(join(kimiDir, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
     expect(statSync(join(kimiDir, "ais-browser-token")).mode & 0o777).toBe(0o600);
+  });
+  test("an older gateway that names no identity: an alias collision writes no folder, the canonical name writes its own", async () => {
+    const kimi = join(dir, "kimi-wolf");
+    const grok = join(dir, "grok-work");
+    const matches = [{ dir: kimi, name: "wolf" }, { dir: grok, name: "work" }];
+    mintedIdentity = undefined;
+    // "w" is an alias of both and the canonical name of neither: nothing is written to a folder.
+    await run("browser agent-token w", async () => ({ name: "wolf", dirs: [kimi, grok], matches }));
+    expect(existsSync(join(kimi, "ais-browser-token"))).toBe(false);
+    expect(existsSync(join(grok, "ais-browser-token"))).toBe(false);
+    expect(out.join("\n")).toContain("no folder was written");
+    expect(out.join("\n")).not.toContain(TOKEN);
+    // Revoke with the same alias clears nothing.
+    mkdirSync(kimi, { recursive: true });
+    writeFileSync(join(kimi, "ais-browser-token"), "keep");
+    await run("browser agent-token w --revoke", async () => ({ name: "wolf", dirs: [kimi, grok], matches }));
+    expect(readFileSync(join(kimi, "ais-browser-token"), "utf8")).toBe("keep");
+    // The exact canonical name writes only the folder of that identity.
+    await run("browser agent-token work", async () => ({ name: "wolf", dirs: [kimi, grok], matches }));
+    expect(readFileSync(join(grok, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
+    expect(readFileSync(join(kimi, "ais-browser-token"), "utf8")).toBe("keep");
   });
   test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
     const mine = join(dir, "claude-work");
