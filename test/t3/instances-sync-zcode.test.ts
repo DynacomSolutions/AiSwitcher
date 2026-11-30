@@ -31,7 +31,7 @@ const NO_FETCH = undefined as unknown as typeof fetch;
 const MANUAL_CONFIG = {
   enabled: true,
   properties: { contextWindow: 128000, supportsJsonSchemaOutput: true, supportsNativeWebSearch: false, supportsMidConversationSystem: true, inputFormat: { supportsImage: true, supportsVideo: false, supportsPdf: false } },
-  optionSpecs: { reasoningLevel: { values: ["low", "high"], map: "SYNTHETIC_FIXTURE_map" }, maxOutputTokens: { max: 8192 } },
+  optionSpecs: { reasoningLevel: { values: ["low", "high"], map: "{}" }, maxOutputTokens: { max: 8192 } },
 };
 const run = async (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
   (await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => (clock += 5000), fetch: gateway(MODELS).fetchImpl, ...extra })).filter((i) => i.id === ID);
@@ -152,11 +152,73 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
     await run();
     expect(await readFile(providerFile(), "utf8")).toBe(bytes);
     // An incomplete manual rule is a CLI schema error.
-    for (const config of [{ enabled: true }, { ...MANUAL_CONFIG, enabled: undefined }, { ...MANUAL_CONFIG, properties: { contextWindow: 1 } }, { ...MANUAL_CONFIG, optionSpecs: { maxOutputTokens: { max: 5 } } }]) {
+    for (const config of [{ enabled: true }, { ...MANUAL_CONFIG, properties: { contextWindow: 1 } }, { ...MANUAL_CONFIG, optionSpecs: { maxOutputTokens: { max: 5 } } }]) {
       const bad = JSON.parse(bytes);
       bad.config.modelConfigRules.manualProviderModelRules = [{ modelId: "mine", config, providerId: "other" }];
       expect(zcodeProviderFileIssues(bad).length).toBeGreaterThan(0);
     }
+  });
+
+  test("enabled of a manual rule is optional: absent and null are fine, a non-boolean is not", async () => {
+    await run();
+    const base = await readProvider();
+    const issues = (config: unknown) => {
+      const f = JSON.parse(JSON.stringify(base));
+      f.config.modelConfigRules.manualProviderModelRules = [{ modelId: "mine", config, providerId: "other" }];
+      return zcodeProviderFileIssues(f);
+    };
+    const { enabled: _enabled, ...withoutEnabled } = MANUAL_CONFIG;
+    expect(issues(withoutEnabled)).toEqual([]);
+    expect(issues({ ...MANUAL_CONFIG, enabled: null })).toEqual([]);
+    expect(issues({ ...MANUAL_CONFIG, enabled: "yes" }).join("\n")).toContain("enabled must be a boolean or null");
+  });
+
+  test("each of these manual rules passes a loose check but the CLI rejects it, and each is reported", async () => {
+    await run();
+    const base = await readProvider();
+    const issues = (config: unknown) => {
+      const f = JSON.parse(JSON.stringify(base));
+      f.config.modelConfigRules.manualProviderModelRules = [{ modelId: "mine", config, providerId: "other" }];
+      return zcodeProviderFileIssues(f).join("\n");
+    };
+    const withSpecs = (specs: unknown) => ({ ...MANUAL_CONFIG, optionSpecs: specs });
+    const level = (over: object) => withSpecs({ ...MANUAL_CONFIG.optionSpecs, reasoningLevel: { ...MANUAL_CONFIG.optionSpecs.reasoningLevel, ...over } });
+    expect(issues(MANUAL_CONFIG)).toBe("");
+    expect(issues(level({ map: "" }))).toContain("reasoningLevel.map is required");
+    expect(issues(level({ map: "   " }))).toContain("reasoningLevel.map is required");
+    expect(issues(level({ values: ["low", "low"] }))).toContain("must not repeat");
+    expect(issues(level({ values: [] }))).toContain("non-empty list");
+    expect(issues(level({ map: "42" }))).toContain("map must return a JSON object");
+    expect(issues(level({ map: "value" }))).toContain("map must return a JSON object");
+    expect(issues(level({ map: "level == 'high' ? {} : {}" }))).toBe("");
+    expect(issues({ ...MANUAL_CONFIG, properties: { ...MANUAL_CONFIG.properties, outputFormat: { supportsText: true } } })).toContain('key "outputFormat" is not allowed');
+    expect(issues({ ...MANUAL_CONFIG, properties: { ...MANUAL_CONFIG.properties, inputFormat: { ...MANUAL_CONFIG.properties.inputFormat, supportsText: true } } })).toContain('inputFormat: key "supportsText" is not allowed');
+    expect(issues(withSpecs({ ...MANUAL_CONFIG.optionSpecs, maxOutputTokens: { max: 8192, map: "{}" } }))).toContain('maxOutputTokens: key "map" is not allowed');
+    expect(issues({ ...MANUAL_CONFIG, properties: { ...MANUAL_CONFIG.properties, supportsToolCall: true } })).toContain('key "supportsToolCall" is not allowed');
+  });
+
+  test("a gateway model that the user moved to a manual ais-gateway rule gets no provider rule again (the CLI rejects both for one model)", async () => {
+    await run();
+    const cfg = await readProvider();
+    // The user moved model-a to a manual rule of the gateway provider.
+    cfg.config.modelConfigRules.providerModelRules = cfg.config.modelConfigRules.providerModelRules.filter((r: any) => r.modelId !== "model-a");
+    cfg.config.modelConfigRules.manualProviderModelRules = [{ modelId: "model-a", config: MANUAL_CONFIG, providerId: ZCODE_PROVIDER_ID }];
+    await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
+    // A sync of the instance and of the models, with a changed gateway list, never makes the duplicate.
+    await run({ fetch: gateway({ data: [{ id: "model-a" }, { id: "model-b" }, { id: "model-c" }] }).fetchImpl });
+    await syncT3GatewayModels({ home, env: {}, fetch: gateway({ data: [{ id: "model-a", context_length: 1000 }, { id: "model-b" }, { id: "model-c" }] }).fetchImpl });
+    const after = await readProvider();
+    const ruleIds = after.config.modelConfigRules.providerModelRules.map((r: any) => r.modelId);
+    expect(ruleIds).toEqual(["model-b", "model-c"]);
+    expect(after.config.modelConfigRules.manualProviderModelRules).toHaveLength(1);
+    expect(rule(after).config.personalModelIds).toEqual(["model-a", "model-b", "model-c"]);
+    expect(zcodeProviderFileIssues(after)).toEqual([]);
+    // A provider rule that an older sync left beside the manual rule is dropped.
+    after.config.modelConfigRules.providerModelRules.push({ modelId: "model-a", config: {}, providerId: ZCODE_PROVIDER_ID });
+    expect(zcodeProviderFileIssues(after).join("\n")).toContain("repeats a provider model rule");
+    await writeFile(providerFile(), JSON.stringify(after), { mode: 0o600 });
+    await syncT3GatewayModels({ home, env: {}, fetch: gateway({ data: [{ id: "model-a" }, { id: "model-b" }, { id: "model-c" }] }).fetchImpl });
+    expect(zcodeProviderFileIssues(await readProvider())).toEqual([]);
   });
 
   test("ids in the file without a providerModelRules entry are not a model list: no entry is made while the gateway is down", async () => {

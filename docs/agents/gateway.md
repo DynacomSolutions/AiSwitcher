@@ -339,11 +339,11 @@ back; meeting it is the app's job.
   whatever the app's style is. `POST /chat/completions` and `/v1/chat/completions` go to
   `https://api.z.ai/api/coding/paas/v4/chat/completions` (OpenAI error shape, `openai-chat` usage tap).
   `POST /v1/messages` and `/v1/messages/count_tokens` go to `https://api.z.ai/api/anthropic` (Anthropic
-  error shape, `anthropic` tap). Any other path keeps the app's style; model lists are unchanged. This lets the
+  error shape, `anthropic` tap). Any other path keeps the app's style, except the model list: `GET /models` and `GET /v1/models` of every zai app, either style, go to the OpenAI-compatible list (see "Z.ai in T3 Code"). This lets the
   T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI chat client) use the Anthropic-style pool app
   `agents-zai` without a style change on the app. Before this rule the request went to
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
-  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style. Model lists are the exception for zai: both styles read the one vendor list (the OpenAI-compatible base), see "Z.ai in T3 Code". (30 Nov 2026: the
+  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style. (30 Nov 2026: the
   Z.ai T3 instance now runs the ZCode CLI, which sends `/v1/messages`, the Anthropic family; see "Z.ai in T3 Code: the ZCode CLI".)
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.

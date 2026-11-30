@@ -150,12 +150,23 @@ const KEYS = {
   properties: ["requiresMfjsToolSchema", "contextWindow", "inputFormat", "outputFormat", "supportsToolCall", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"],
   optionSpecs: ["reasoningLevel", "maxOutputTokens"],
   selection: ["providerId", "modelId", "options"],
+  // A manual rule uses the narrower schema `u8`: four properties and `inputFormat`, no `outputFormat`, no `supportsText`, and `maxOutputTokens` holds `max` only.
+  manualProperties: ["contextWindow", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem", "inputFormat"],
+  manualInput: ["supportsImage", "supportsVideo", "supportsPdf"],
+  manualReasoning: ["values", "map"],
+  manualMax: ["max"],
 } as const;
+
+/** True when an option-map source can return a JSON object: an object literal, or a conditional (any `?`) whose branches are not checked here. */
+const mapMayReturnObject = (src: string): boolean => {
+  const t = src.trim().replace(/^\(+/, "");
+  return t.startsWith("{") || /\?/.test(t);
+};
 
 /**
  * What the ZCode CLI 3.18.2 would reject in a personal provider file, as far as its schemas can be read (`decodeProviderConfigFile`:
  * the file schema, `PersonalProviderConfigRules`, `PersonalModelConfigRules`; every object is `.strict()`, so an unknown key fails).
- * A manual rule is checked for its required keys (schema `u8`). Not covered: the inner keys of `outputFormat`, `reasoningLevel` and `maxOutputTokens`, and the key order. An empty array is a good result.
+ * A manual rule is checked against its narrower schema `u8`: required keys, no extra keys, a non-empty option map that can return an object (an object literal or a conditional; the expression is not compiled here), no repeated reasoning value. `enabled` is optional there. Not covered: the inner keys of `outputFormat` of a provider rule, the compile of an option map, and the key order. An empty array is a good result.
  */
 export function zcodeProviderFileIssues(file: unknown): string[] {
   const issues: string[] = [];
@@ -234,23 +245,42 @@ export function zcodeProviderFileIssues(file: unknown): string[] {
         }
         const specs = obj(mc.optionSpecs);
         if (specs) strictKeys(specs, KEYS.optionSpecs, `${at}.config.optionSpecs`);
-        // A manual rule must be complete (the CLI schema `u8`): `enabled`, five properties and the two option specs. A provider rule may be sparse.
+        // A manual rule follows the schema `u8` (a strict, narrower form): `enabled` is optional (a boolean or null), the rest is required. A provider rule may be sparse.
         if (list === "manualProviderModelRules") {
-          if (typeof mc.enabled !== "boolean") issues.push(`${at}.config.enabled is required (a boolean)`);
+          if ("enabled" in mc && mc.enabled !== null && typeof mc.enabled !== "boolean") issues.push(`${at}.config.enabled must be a boolean or null`);
           if (!props) issues.push(`${at}.config.properties is required`);
           else {
-            if (!Number.isInteger(props.contextWindow) || (props.contextWindow as number) <= 0) issues.push(`${at}.config.properties.contextWindow is required (a positive integer)`);
-            for (const k of ["supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"]) if (typeof props[k] !== "boolean") issues.push(`${at}.config.properties.${k} is required (a boolean)`);
+            const pAt = `${at}.config.properties`;
+            for (const k of Object.keys(props)) if (!KEYS.manualProperties.includes(k as never)) issues.push(`${pAt}: key "${k}" is not allowed in a manual rule`);
+            if (!Number.isInteger(props.contextWindow) || (props.contextWindow as number) <= 0) issues.push(`${pAt}.contextWindow is required (a positive integer)`);
+            for (const k of ["supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"]) if (typeof props[k] !== "boolean") issues.push(`${pAt}.${k} is required (a boolean)`);
             const input = obj(props.inputFormat);
-            if (!input) issues.push(`${at}.config.properties.inputFormat is required`);
-            else for (const k of ["supportsImage", "supportsVideo", "supportsPdf"]) if (typeof input[k] !== "boolean") issues.push(`${at}.config.properties.inputFormat.${k} is required (a boolean)`);
+            if (!input) issues.push(`${pAt}.inputFormat is required`);
+            else {
+              for (const k of Object.keys(input)) if (!KEYS.manualInput.includes(k as never)) issues.push(`${pAt}.inputFormat: key "${k}" is not allowed in a manual rule`);
+              for (const k of KEYS.manualInput) if (typeof input[k] !== "boolean") issues.push(`${pAt}.inputFormat.${k} is required (a boolean)`);
+            }
           }
           if (!specs) issues.push(`${at}.config.optionSpecs is required`);
           else {
             const level = obj(specs.reasoningLevel);
-            if (!level || !Array.isArray(level.values) || level.values.length === 0 || level.values.some((v) => typeof v !== "string" || v.trim() === "") || typeof level.map !== "string") issues.push(`${at}.config.optionSpecs.reasoningLevel is required (non-empty values and a map)`);
+            const lAt = `${at}.config.optionSpecs.reasoningLevel`;
+            if (!level) issues.push(`${lAt} is required`);
+            else {
+              for (const k of Object.keys(level)) if (!KEYS.manualReasoning.includes(k as never)) issues.push(`${lAt}: unknown key "${k}"`);
+              const values = level.values;
+              if (!Array.isArray(values) || values.length === 0 || values.some((v) => typeof v !== "string" || v.trim() === "")) issues.push(`${lAt}.values must be a non-empty list of non-empty strings`);
+              else if (new Set(values).size !== values.length) issues.push(`${lAt}.values must not repeat a value`);
+              if (typeof level.map !== "string" || level.map.trim() === "") issues.push(`${lAt}.map is required (a non-empty option map)`);
+              else if (!mapMayReturnObject(level.map)) issues.push(`${lAt}.map must return a JSON object`);
+            }
             const max = obj(specs.maxOutputTokens);
-            if (!max || !Number.isInteger(max.max) || (max.max as number) <= 0) issues.push(`${at}.config.optionSpecs.maxOutputTokens.max is required (a positive integer)`);
+            const mAt = `${at}.config.optionSpecs.maxOutputTokens`;
+            if (!max) issues.push(`${mAt} is required`);
+            else {
+              for (const k of Object.keys(max)) if (!KEYS.manualMax.includes(k as never)) issues.push(`${mAt}: key "${k}" is not allowed in a manual rule`);
+              if (!Number.isInteger(max.max) || (max.max as number) <= 0) issues.push(`${mAt}.max is required (a positive integer)`);
+            }
           }
         }
       });

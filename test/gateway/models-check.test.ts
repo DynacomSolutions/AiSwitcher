@@ -41,6 +41,9 @@ function fixture(): Fixture {
   const answer = (url: string, who: string): Response => {
     if (who === "alpha") return Response.json(ids("model-a", "model-b"));
     if (who === "beta") return new Response(JSON.stringify({ error: { type: "api_error", message: "upstream is down" } }), { status: 500 });
+    // grok: the list URL depends on the app style (an anthropic-style app asks `<base>/v1/models`, and the base ends in `/v1`).
+    if (who === "gamma") return url.endsWith("/v1/v1/models") ? new Response(JSON.stringify({ error: { type: "permission_error", message: "forbidden for this route" } }), { status: 403 }) : Response.json(ids("grok-a", "grok-b"));
+    if (who === "omega") return url.endsWith("/v1/v1/models") ? Response.json(ids("grok-a", "grok-b", "grok-extra")) : Response.json(ids("grok-a", "grok-b"));
     if (who === "delta") return Response.json(ids("glm-5.3", "glm-5-turbo"));
     if (who === "eps") return Response.json(ids("glm-5.3", "glm-4.7"));
     return new Response("{}", { status: 404 });
@@ -131,7 +134,7 @@ describe("model list check", () => {
     expect(delta.mismatches).toBe(0);
   });
 
-  test("a diff lists the models missing from the app and the extra ones (a pool app leaves a signed-out member out)", async () => {
+  test("a diff lists the models missing from the app (a pool app leaves a signed-out member out)", async () => {
     const f = fixture();
     const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
     const pool = entryOf(entries, "pool.zai");
@@ -145,6 +148,30 @@ describe("model list check", () => {
     const eps = entryOf(entries, "zai.eps");
     expect(eps.apps.find((x) => x.app === "zai-eps-old")).toMatchObject({ verdict: "revoked", state: "revoked" });
     expect(eps.mismatches).toBe(0);
+  });
+
+  test("grok: an app list that differs from the provider list shows its extra models, and an app list that fails shows an app error while the provider list is good", async () => {
+    const f = fixture();
+    const grokApps = [
+      app("grok-gamma-openai", "grok", { kind: "pin", identity: "gamma" }),
+      app("grok-gamma-anthropic", "grok", { kind: "pin", identity: "gamma" }, { style: "anthropic" }),
+      app("grok-omega-anthropic", "grok", { kind: "pin", identity: "omega" }, { style: "anthropic" }),
+    ];
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: grokApps, identities: [{ provider: "grok", identity: "gamma" }, { provider: "grok", identity: "omega" }] });
+    const gamma = entryOf(entries, "grok.gamma");
+    expect(gamma.upstream).toMatchObject({ ok: true, models: ["grok-a", "grok-b"] });
+    expect(gamma.apps.find((a) => a.app === "grok-gamma-openai")).toMatchObject({ verdict: "match" });
+    const failed = gamma.apps.find((a) => a.app === "grok-gamma-anthropic")!;
+    expect(failed.verdict).toBe("app_error");
+    expect(failed.list.models).toEqual([]);
+    expect(failed.list.stages.find((s) => !s.ok)).toMatchObject({ status: 403, errorClass: "forbidden" });
+    expect(gamma.mismatches).toBe(1);
+    const omega = entryOf(entries, "grok.omega");
+    const diff = omega.apps.find((a) => a.app === "grok-omega-anthropic")!;
+    expect(diff.verdict).toBe("diff");
+    expect(diff.extra).toEqual(["grok-extra"]);
+    expect(diff.missing).toEqual([]);
+    expect(omega.mismatches).toBe(1);
   });
 
   test("a pool shows the union stage; a failed member does not hide the others", async () => {
