@@ -25,7 +25,7 @@ const APPS: GatewayApp[] = [app("t3-grok-pool", "grok", pool), app("t3-grok-org"
 /** Every native instance with the app its URL names. */
 const NATIVE: Array<[string, string]> = [["t3-grok-pool", "t3-grok-pool"], ["t3-grok-org", "t3-grok-org"]];
 type Env = { name: string; value: string; sensitive: boolean };
-type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[] }> };
+type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[]; config?: { binaryPath?: string; agentId?: string } }> };
 
 const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => syncT3Instances({ apps: APPS, home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => 1_700_000_000_000, ...extra });
 const settings = async (): Promise<Settings> => JSON.parse(await readFile(settingsPath, "utf8"));
@@ -184,4 +184,98 @@ test("a twin whose native instance is not planned stays (the app list may be sho
   expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "skipped" });
   expect(items.find((i) => i.id === "t3-grok-org-acp")).toMatchObject({ status: "removed" });
   expect(Object.keys((await settings()).providerInstances)).toContain("t3-grok-pool-acp");
+});
+
+/** Seeds disabled natives with enabled twins, then runs with one app whose native is not ready. */
+async function notReady(tokenFor: (app: string) => Promise<string | undefined>, extra: Partial<Parameters<typeof run>[0]> = {}) {
+  await seedOld({ "t3-grok-pool": true, "t3-grok-org": true });
+  const items = await run({ tokenFor, ...extra });
+  return { items, s: await settings() };
+}
+
+test("a twin stays, enabled, when its planned native instance is skipped (no token)", async () => {
+  const { items, s } = await notReady(async (app) => (app === "t3-grok-pool" ? undefined : TOKEN));
+  expect(items.find((i) => i.id === "t3-grok-pool")).toMatchObject({ status: "skipped" });
+  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "skipped", detail: expect.stringContaining("kept") });
+  expect(s.providerInstances["t3-grok-pool-acp"]!.enabled).toBe(true);
+  // The ready pair is replaced, and its native instance is enabled.
+  expect(s.providerInstances["t3-grok-org-acp"]).toBeUndefined();
+  expect(s.providerInstances["t3-grok-org"]!.enabled).toBe(true);
+});
+
+test("a twin stays, enabled, when its planned native instance failed", async () => {
+  const { items, s } = await notReady(async (app) => {
+    if (app === "t3-grok-pool") throw new Error("token source down");
+    return TOKEN;
+  });
+  expect(items.find((i) => i.id === "t3-grok-pool")).toMatchObject({ status: "failed" });
+  expect(s.providerInstances["t3-grok-pool-acp"]!.enabled).toBe(true);
+  expect(s.providerInstances["t3-grok-pool"]!.enabled).toBe(false);
+});
+
+test("only-missing leaves an existing native entry as it is, so its twin stays", async () => {
+  await seedOld({ "t3-grok-pool": true });
+  const items = await run({ onlyMissing: true });
+  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "skipped", detail: expect.stringContaining("kept") });
+  const s = await settings();
+  expect(s.providerInstances["t3-grok-pool-acp"]).toBeDefined();
+  // The native entry keeps its bare URL and its disabled flag: it was not repaired and it was not enabled.
+  expect(s.providerInstances["t3-grok-pool"]!.enabled).toBe(false);
+  expect(envOf(s, "t3-grok-pool", XAI)?.value).toBe(`${ROOT}/t3-grok-pool`);
+});
+
+test("an entry named *-acp that is a real native grok entry is not a twin and is not removed as one", async () => {
+  await writeFile(settingsPath, JSON.stringify({ providerInstances: { "t3-grok-pool": { driver: "grok", enabled: false }, "t3-grok-pool-acp": { driver: "grok", enabled: true } } }) + "\n");
+  const items = await run();
+  expect(items.find((i) => i.id === "t3-grok-pool-acp")?.status).not.toBe("removed");
+  expect((await settings()).providerInstances["t3-grok-pool-acp"]).toMatchObject({ driver: "grok", enabled: true });
+  expect((await settings()).providerInstances["t3-grok-pool"]!.enabled).toBe(false);
+});
+
+test("twins go when other stale instances are refused by the size guard", async () => {
+  await seedOld({ "t3-grok-pool": true });
+  const s0 = await settings();
+  for (const id of ["t3-kimi-a-acp", "t3-kimi-b-acp", "t3-kimi-c-acp"]) s0.providerInstances[id] = { driver: "acpRegistry", enabled: true, config: { agentId: "kimi-code" } };
+  await writeFile(settingsPath, JSON.stringify(s0));
+  const items = await run();
+  expect(items.filter((i) => i.status === "removed").map((i) => i.id).sort()).toEqual(["t3-grok-org-acp", "t3-grok-pool-acp"]);
+  expect(items.filter((i) => i.status === "skipped" && /refused/.test(i.detail ?? "")).length).toBe(3);
+  expect((await settings()).providerInstances["t3-grok-pool"]!.enabled).toBe(true);
+});
+
+test("the enabled carry-over works in the pod flavour too", async () => {
+  await seedOld({ "t3-grok-pool": true });
+  await run({ flavour: "pod", binaryDir: "/opt/agents", gatewayDir: join(home, "gw") });
+  const s = await settings();
+  expect(s.providerInstances["t3-grok-pool-acp"]).toBeUndefined();
+  expect(s.providerInstances["t3-grok-pool"]).toMatchObject({ enabled: true, config: { binaryPath: "/opt/agents/grok" } });
+  expect(s.providerInstances["t3-grok-org"]!.enabled).toBe(false);
+});
+
+test("check mode reports the carry-over and changes nothing, native enabled flag included", async () => {
+  await seedOld({ "t3-grok-pool": true });
+  const before = await readFile(settingsPath, "utf8");
+  const items = await run({ check: true });
+  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "removed", detail: expect.stringContaining("t3-grok-pool becomes enabled") });
+  expect(items.find((i) => i.id === "t3-grok-org-acp")).toMatchObject({ status: "removed" });
+  expect(items.find((i) => i.id === "t3-grok-org-acp")?.detail).toBeUndefined();
+  expect(await readFile(settingsPath, "utf8")).toBe(before);
+});
+
+test("an old folder token in a pod is removed, and auth.json gets the live token", async () => {
+  const OLD = ["aisg", "SYNTHETIC_FIXTURE", "stale"].join("_");
+  const LIVE = ["aisg", "SYNTHETIC_FIXTURE", "live"].join("_");
+  const gw = join(home, "gw");
+  await mkdir(join(gw, "t3-grok-pool"), { recursive: true });
+  await writeFile(join(gw, "t3-grok-pool", "token"), `${OLD}\n`);
+  const podRun = (extra: Partial<Parameters<typeof run>[0]> = {}) => run({ flavour: "pod", binaryDir: "/opt/agents", gatewayDir: gw, tokenFor: async () => LIVE, ...extra });
+  // A dry run of the usage login reports the old token as a change and writes nothing.
+  await podRun();
+  await writeFile(join(gw, "t3-grok-pool", "token"), `${OLD}\n`);
+  const dry = await syncT3UsageCredentials({ home, env: {}, secretsPath: join(home, "none"), agentPod: true, tokenFor: async () => LIVE, check: true });
+  expect(dry.find((r) => r.file === join(gw, "t3-grok-pool", "token"))).toMatchObject({ status: "updated" });
+  expect(await readFile(join(gw, "t3-grok-pool", "token"), "utf8")).toContain(OLD);
+  await podRun();
+  await expect(stat(join(gw, "t3-grok-pool", "token"))).rejects.toThrow();
+  expect(JSON.parse(await readFile(join(gw, "t3-grok-pool", "auth.json"), "utf8"))[GROK_KEY].key).toBe(LIVE);
 });

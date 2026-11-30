@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, stat } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -269,7 +269,17 @@ async function grokInstance(id: string, env: InstanceEnv, opts: UsageOptions, ho
   const cfgKeys = await grokConfigKeys(join(dir, "config.toml"));
   if (cfgKeys.length > 0) problem(`config.toml in GROK_HOME sets ${cfgKeys.join(", ")}: T3 then shows no Grok usage`);
   const app = appFromBaseUrl(env.values.get("GROK_XAI_API_BASE_URL"));
-  const token = (await tokenFromFile(join(dir, "token"))) ?? (await tokenFromSecrets(app, opts));
+  // In a pod the folder `token` of an earlier sync is stale after the token window (a persistent mount): the live token source comes first,
+  // and the old file is removed (a dry run reports it as out of date).
+  const oldToken = join(dir, "token");
+  let token: string | undefined;
+  if (opts.agentPod === true) {
+    token = await tokenFromSecrets(app, opts);
+    if ((await readText(oldToken).catch(() => undefined)) !== undefined) {
+      if (opts.check !== true) await rm(oldToken, { force: true });
+      out.push({ id, driver: "grok", file: oldToken, status: "updated", detail: "stale folder token removed (a pod uses its live token source)" });
+    }
+  } else token = (await tokenFromFile(oldToken)) ?? (await tokenFromSecrets(app, opts));
   if (!token) {
     out.push({ id, driver: "grok", file: authFile, status: "failed", detail: `no gateway token (${GATEWAY_TOKEN_PREFIX}...)${app ? ` for app ${app}` : " (no /gateway/<app> in GROK_XAI_API_BASE_URL)"}` });
     return out;

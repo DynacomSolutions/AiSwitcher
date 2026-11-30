@@ -209,6 +209,8 @@ Design (the gateway fix):
   `GROK_XAI_API_BASE_URL=<app URL>/xai/v1` and never `GROK_CLI_CHAT_PROXY_BASE_URL`. The host launcher derives
   `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` from it for the grok process only. In a pod agent-run sets it, and the
   entry names the agent-run `grok` shim directly (no launcher, no token file, no key).
+  The launcher stops with exit 1 when `GROK_XAI_API_BASE_URL` is not a gateway `.../xai/v1` URL, so grok never starts with the gateway token
+  against its vendor hosts.
 - Why the chat-proxy variable stays out of the entry: T3 reads Grok limits only when the instance environment holds none of the names
   of `GROK_BLOCKING_ENV` (`src/identities/t3-usage-credentials.ts`). T3 keeps its Grok limit panel (owner order). `test/t3/instances-sync-grok.test.ts`
   fails if a blocking name enters a native grok entry. There is no ACP twin: the sync removes a leftover

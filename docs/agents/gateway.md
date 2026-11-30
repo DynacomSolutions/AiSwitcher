@@ -1404,14 +1404,19 @@ and the panel stays empty, when the instance environment holds any name of `GROK
 `GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`, `GROK_AUTH`, `GROK_OIDC_*`, `GROK_OAUTH2_*`, and others), or when `$GROK_HOME/config.toml` sets
 `auth`, `grok_com_config` or `endpoints`. So none of those names may be in a native grok entry (a test pins it), and `ais gateway t3-usage`
 reports a `config.toml` with those keys as a problem. `src/identities/t3-usage-credentials.ts` writes `auth.json` with the gateway
-token. It runs in the sync for both flavours: a pod gives the token through `tokenFor` or `tokenDir` and needs no secrets file.
+token. It runs in the sync for both flavours: a pod gives the token through `tokenFor` or `tokenDir` and needs no secrets file. In a pod the
+live token source comes first, and an old folder `token` of an earlier sync (a persistent mount) is removed, because it is stale after the token
+window and T3's billing call would get a 401 (a dry run reports it as out of date).
 Owners also see Grok limits with `ais limits --tool=grok` and in the AIS console (`src/cli/limits/grok-limits.ts`, `src/server/gateway-usage.ts`).
 
 Grok twin removal (owner order, 30 Nov 2026). T3 runs Grok on its native `grok` driver only. The sync removes a leftover
 `t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
 "more than half" guard, because the native instance proves the app list holds that app. If the twin was enabled, the native instance
 becomes enabled in the same run, because the user ran Grok through the twin. After that run the native `enabled` flag is the
-user's. A twin whose native instance is not planned, skipped or failed stays.
+user's. A check run reports the carry-over. A twin is an entry with driver `acpRegistry` and agent `grok-build` (an entry named `*-acp` with another
+driver is the user's own and is never removed). A twin stays, and the run reports "kept", when its native instance is skipped, failed,
+not planned, or left as it was by `--only-missing` (that mode repairs nothing, so it is no replacement). The same `--only-missing` rule
+holds for the Gemini twins. The twin removal uses the same `twinOf` and `twinOk` mechanism as the Gemini twins, outside the size guard.
 
 Grok in a pod (`flavour: "pod"`). The entry names the agent-run `grok` shim in the binary directory (default `/opt/t3-agents/default/grok`)
 directly. No launcher, no folder token file and no `XAI_API_KEY`: agent-run sets the gateway URL and login in the agent pod, and the

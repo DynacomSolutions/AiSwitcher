@@ -156,8 +156,17 @@ export function isNativeGeminiEntry(entry: unknown): boolean {
 export function isManagedInstanceId(id: string, opts: { planned?: boolean; entry?: unknown } = {}): boolean {
   if (!MANAGED.test(id) || id.endsWith("-usage")) return false;
   if (isNativeGeminiId(id)) return opts.planned === true || isNativeGeminiEntry(opts.entry);
+  // A `t3-grok-<x>-acp` id is owned only when its entry is the `grok-build` twin (an entry that is absent counts as a twin: callers that ask by id only).
+  if (grokTwinNative(id) !== undefined && opts.entry !== undefined && !opts.planned && !isGrokTwinEntry(opts.entry)) return false;
   if (/^t3-(?:kimi|zai|gemini)-/.test(id)) return id.endsWith("-acp");
   return true;
+}
+
+/** True for the entry of a Grok ACP twin: the registry agent `grok-build`. A native entry of an identity named `*-acp` is not one. */
+export function isGrokTwinEntry(entry: unknown): boolean {
+  const o = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : undefined;
+  const cfg = typeof o?.config === "object" && o.config !== null ? (o.config as Record<string, unknown>) : undefined;
+  return o?.driver === "acpRegistry" && cfg?.agentId === "grok-build";
 }
 
 /** The id of the ACP twin that an earlier release made for a Grok instance (`t3-grok-<x>-acp`), or undefined for any other id. */
