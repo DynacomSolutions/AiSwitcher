@@ -68,7 +68,7 @@ describe("the Gemini agent-pool row", () => {
     expect(withGeminiPoolRow([])).toEqual([]);
     const only = [{ toolName: "gemini", provider: "google", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable", gatewayPoolMember: true }] as unknown as ToolLimitResult[];
     expect(geminiPoolRow(only)!.identity.swapPool).toEqual({ accounts: [MEMBER] });
-    expect(geminiPoolRow(only)!.error).toContain("none has a figure yet");
+    expect(geminiPoolRow(only)!.error).toContain("none has a current figure");
   });
 
   test("adds the row once and never for another provider", () => {

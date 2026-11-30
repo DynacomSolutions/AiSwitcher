@@ -33,6 +33,7 @@ import { fetchGeminiLimits } from "../../src/cli/limits/gemini-limits.ts";
 import { collectLimitTargets, geminiLimitTarget } from "../../src/cli/limits/collect.ts";
 import { formatLimitsReport } from "../../src/cli/limits/report.ts";
 import { mapGatewayLimitRow } from "../../src/identities/gateway-limits-reader.ts";
+import { geminiPoolRow } from "../../src/identities/pool/gemini-pool.ts";
 import { mergeGatewayLimits } from "../../src/server/gateway-limits.ts";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 
@@ -689,6 +690,29 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
     expect(cached).toMatchObject({ status: "cached", error, loginRevoked: true, capturedAt: usageRow.capturedAt });
     expect(cached!.windows).toHaveLength(2);
     expect(unavailable).toMatchObject({ status: "unavailable", error, loginRevoked: true, windows: [] });
+  });
+
+  test("the Gemini pool display and router prefer live 20% to stale 5%", async () => {
+    const reading = (utilization: number, stale: boolean): PoolUsage => ({
+      status: "live", capturedAt: usageRow.capturedAt, stale,
+      windows: [{ label: "five-hour", utilization, model: "Gemini" }],
+    });
+    const usages = { a: reading(5, true), b: reading(20, false) };
+    const rows = Object.entries(usages).map(([identity, usage]) =>
+      mapGatewayLimitRow({ provider: "gemini", identity, poolMember: true, ...usage })!);
+    const pool = geminiPoolRow(rows, undefined, T0);
+    const app: GatewayApp = {
+      name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini",
+      target: { kind: "pool" }, state: "active", createdAt: usageRow.capturedAt,
+    };
+    const picked = await pickIdentity(app, {
+      usageFor: async (_provider, identity) => usages[identity as keyof typeof usages],
+      poolMembers: async () => ["a", "b"],
+    }, undefined, "gemini-example");
+    expect(picked).toEqual({ identity: "b" });
+    expect(rows[0]).toMatchObject({ status: "cached", windows: [{ usedPercent: 5 }] });
+    expect(pool?.identity.swapPool).toEqual({ accounts: ["a", "b"], active: "b" });
+    expect(geminiPoolRow(rows.slice(0, 1), undefined, T0)?.identity.swapPool).toEqual({ accounts: ["a"] });
   });
 
   test("the console maps a gateway row: windows with their scope, holds and credits, and a gateway-only row is added to the host scan", async () => {

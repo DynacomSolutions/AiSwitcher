@@ -44,7 +44,7 @@ function memberBlocked(r: ToolLimitResult, nowMs: number): boolean {
 export function geminiPoolActive(memberRows: readonly ToolLimitResult[], nowMs: number = Date.now()): string | undefined {
   let best: ToolLimitResult | undefined;
   for (const r of memberRows) {
-    if (r.status === "unavailable" || r.windows.length === 0 || memberBlocked(r, nowMs)) continue;
+    if (r.status !== "live" || r.windows.length === 0 || memberBlocked(r, nowMs)) continue;
     if (best === undefined || headroom(r) > headroom(best)) best = r;
   }
   return best?.identity.name;
@@ -70,7 +70,7 @@ export function geminiPoolRow(rows: readonly ToolLimitResult[], localMembers?: r
   const capturedAt = members.map((r) => r.capturedAt).filter((c): c is string => c !== undefined).sort().at(-1);
   const error = names.length === 0
     ? marked || local ? "pool: no member in the gateway pool" : "pool: this gateway does not say which logins are pool members (older version)"
-    : active !== undefined ? `pool: limits come from its members (the gateway tries ${active} first)` : "pool: limits come from its members (none has a figure yet)";
+    : active !== undefined ? `pool: limits come from its members (the gateway tries ${active} first)` : "pool: limits come from its members (none has a current figure)";
   return {
     toolName: "gemini",
     provider: "google",

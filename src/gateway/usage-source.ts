@@ -330,6 +330,7 @@ interface Entry {
   at: number;
   publishedAt?: number;
   observedAtMs?: number;
+  fromStore?: boolean;
 }
 
 /**
@@ -379,6 +380,8 @@ export function createUsageSource(opts: {
   const lastFailure = new Map<string, { error: string; at: string }>();
   /** When the newest upstream read of each member ended (a shared reading is not one). */
   const lastUpstream = new Map<string, number>();
+  /** Elapsed time alone does not make a rejected future observation valid. */
+  const futureGemini = new Map<string, number>();
   /** Records the failure reason and logs state changes. */
   const setState = (provider: GatewayProvider, identity: string, state: "ok" | "failed", error?: string, observedAtMs?: number): void => {
     const key = keyOf(provider, identity);
@@ -410,8 +413,6 @@ export function createUsageSource(opts: {
   const geminiFailure = (r: PoolUsage): string | undefined => (r.stale || r.status === "unavailable") ? r.error : undefined;
   const usableShared = (provider: GatewayProvider, r: PoolUsage): boolean =>
     hasFigure(r) || (provider === "gemini" && geminiFailure(r) !== undefined);
-  const young = (provider: GatewayProvider, s: SharedReading | undefined): s is SharedReading =>
-    !!s && usableShared(provider, s.reading) && s.ageMs >= 0 && s.ageMs < ttl;
   const capturedMs = (v: PoolUsage | undefined): number => Date.parse(v?.capturedAt ?? "") || 0;
   /** A shared store call never fails a read: it is bounded, logs once per outage and answers `fallback`. */
   const guarded = async <T>(call: (s: UsageReadings) => Promise<T>, fallback: T): Promise<T> => {
@@ -437,23 +438,38 @@ export function createUsageSource(opts: {
       // The reset log never fails a read.
     }
   };
-  const loadShared = (provider: GatewayProvider, identity: string): Promise<SharedReading | undefined> => guarded((s) => s.load(provider, identity), undefined);
   const observationTime = (s: SharedReading): number => s.observedAtMs ?? now() - s.ageMs;
-  const useGeminiObservation = (identity: string, s: SharedReading, fromShared: boolean): void => {
-    if (s.ageMs < 0 || !usableShared("gemini", s.reading)) return;
+  const loadShared = async (provider: GatewayProvider, identity: string): Promise<SharedReading | undefined> => {
+    const reading = await guarded((s) => s.load(provider, identity), undefined);
+    if (provider === "gemini" && reading && reading.ageMs < 0) {
+      const key = keyOf(provider, identity);
+      const at = observationTime(reading);
+      futureGemini.set(key, at);
+      if (entries.get(key)?.observedAtMs === at) entries.delete(key);
+    }
+    return reading;
+  };
+  const validGeminiObservation = (identity: string, s: SharedReading): boolean =>
+    s.ageMs >= 0 && observationTime(s) !== futureGemini.get(keyOf("gemini", identity));
+  const young = (provider: GatewayProvider, identity: string, s: SharedReading | undefined): s is SharedReading =>
+    !!s && usableShared(provider, s.reading) && s.ageMs >= 0 && s.ageMs < ttl &&
+    (provider !== "gemini" || validGeminiObservation(identity, s));
+  const useGeminiObservation = (identity: string, s: SharedReading, fromStore: boolean, beforeLoad?: Entry, sharedHit = fromStore): void => {
+    if (!validGeminiObservation(identity, s) || !usableShared("gemini", s.reading)) return;
     const key = keyOf("gemini", identity);
     const current = entries.get(key);
     const observedAtMs = observationTime(s);
-    if (observedAtMs <= (current?.observedAtMs ?? -Infinity)) return;
     const failure = geminiFailure(s.reading);
-    let value = s.ageMs >= ttl && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
-    const previous = current?.value;
-    if (failure && previous && hasFigure(previous) && (!hasFigure(value) || capturedMs(previous) > capturedMs(value))) {
-      value = { ...previous, stale: true, error: failure };
+    if (current?.observedAtMs !== undefined) {
+      const recovery = observedAtMs === current.observedAtMs && !failure && current.value && geminiFailure(current.value);
+      // A repair can move the shared date backwards. A read already in progress cannot replace a newer local observation.
+      const repair = fromStore && beforeLoad === current && current.fromStore;
+      if ((observedAtMs < current.observedAtMs && !repair) || (observedAtMs === current.observedAtMs && !recovery)) return;
     }
-    const at = now() - s.ageMs + (fromShared && s.ageMs < ttl ? jitter() : 0);
-    entries.set(key, { value, at, observedAtMs, publishedAt: current?.publishedAt });
-    if (fromShared) opts.onRead?.("gemini", "shared");
+    const value = s.ageMs >= ttl && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
+    const at = now() - s.ageMs + (sharedHit && s.ageMs < ttl ? jitter() : 0);
+    entries.set(key, { value, at, observedAtMs, fromStore, publishedAt: current?.publishedAt });
+    if (sharedHit) opts.onRead?.("gemini", "shared");
     setState("gemini", identity, failure ? "failed" : "ok", failure, observedAtMs);
     notifyReading("gemini", identity, value);
   };
@@ -505,7 +521,7 @@ export function createUsageSource(opts: {
           loaded = true;
           // A young shared reading answers a plain refresh: the fleet polls each identity about once per ttl.
           if (!fresh) {
-            if (young(provider, shared)) return useShared(shared);
+            if (young(provider, identity, shared)) return useShared(shared);
             // One replica claims the poll. The others wait a little for its reading, then poll themselves.
             const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true); // a store error: poll
             claimed = won && !sharedDown;
@@ -514,7 +530,7 @@ export function createUsageSource(opts: {
               while (Date.now() < end) {
                 await new Promise((r) => setTimeout(r, Math.min(100, claimWaitMs)));
                 shared = await loadShared(provider, identity);
-                if (young(provider, shared)) return useShared(shared);
+                if (young(provider, identity, shared)) return useShared(shared);
               }
             }
           }
@@ -522,6 +538,9 @@ export function createUsageSource(opts: {
         if (newerPublication()) return;
         opts.onRead?.(provider, "upstream");
         const sharedGemini = provider === "gemini" && opts.shared !== undefined;
+        const futureAtReadMs = sharedGemini && shared && !validGeminiObservation(identity, shared)
+          ? observationTime(shared)
+          : undefined;
         const observedAtMs = sharedGemini
           ? await guarded((s) => s.observationTime?.() ?? Promise.resolve(now()), undefined)
           : undefined;
@@ -541,16 +560,19 @@ export function createUsageSource(opts: {
           let reading = u;
           if (!hasFigure(u)) {
             const error = redactText(redactLinks(u.error ?? u.status));
-            const lastGood = await noFigure(prev);
-            reading = lastGood && hasFigure(lastGood) ? { ...lastGood, error } : { ...u, status: "unavailable", windows: [], error };
+            const lastGood = shared && validGeminiObservation(identity, shared) && hasFigure(shared.reading) ? shared.reading : prev;
+            reading = lastGood && hasFigure(lastGood)
+              ? { ...lastGood, stale: true, error }
+              : { ...u, status: "unavailable", windows: [], error };
           }
-          if (observedAtMs !== undefined) await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs), undefined);
+          if (observedAtMs !== undefined) await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs, futureAtReadMs), undefined);
           // The store can have a later result or more recent last-good windows.
+          const beforeLoad = entries.get(key);
           const latest = await loadShared(provider, identity);
           if (newerPublication()) return;
           const at = observedAtMs ?? (shared ? observationTime(shared) + shared.ageMs : readStartedAt);
-          if (latest && latest.ageMs >= 0 && observationTime(latest) >= at && usableShared(provider, latest.reading)) {
-            useGeminiObservation(identity, latest, false);
+          if (latest && validGeminiObservation(identity, latest) && observationTime(latest) >= at && usableShared(provider, latest.reading)) {
+            useGeminiObservation(identity, latest, true, beforeLoad, false);
           } else {
             useGeminiObservation(identity, { reading, ageMs: now() - readStartedAt, observedAtMs: at }, false);
           }
@@ -592,12 +614,14 @@ export function createUsageSource(opts: {
 
   return {
     async get(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined> {
+      const key = keyOf(provider, identity);
       if (provider === "gemini" && opts.shared) {
         // A different replica's refusal can supersede a local reading before its TTL expires.
+        const beforeLoad = entries.get(key);
         const latest = await loadShared(provider, identity);
-        if (latest) useGeminiObservation(identity, latest, true);
+        if (latest) useGeminiObservation(identity, latest, true, beforeLoad);
       }
-      const e = entries.get(keyOf(provider, identity));
+      const e = entries.get(key);
       if (!e || now() - e.at >= ttl) {
         void refresh(provider, identity);
         if (provider === "gemini" && opts.shared && e && hasFigure(e.value)) return staleOf(e.value);
@@ -623,8 +647,9 @@ export function createUsageSource(opts: {
       for (const r of rows) {
         const key = keyOf(r.provider, r.identity);
         if (entries.has(key)) continue;
-        if (r.provider === "gemini" && r.ageMs >= 0) {
-          useGeminiObservation(r.identity, r, true);
+        if (r.provider === "gemini") {
+          if (r.ageMs < 0) futureGemini.set(key, observationTime(r));
+          else useGeminiObservation(r.identity, r, true);
           continue;
         }
         if (!hasFigure(r.reading)) continue;

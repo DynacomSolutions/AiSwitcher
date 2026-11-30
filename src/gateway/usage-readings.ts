@@ -16,8 +16,8 @@ export interface UsageReadings {
   loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>>;
   /** The store's time at the start of a Gemini quota read. */
   observationTime?(): Promise<number>;
-  /** Stores a reading only if newer. Gemini can supply a fixed observation time to order delayed writes. */
-  save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs?: number, observedAtMs?: number): Promise<void>;
+  /** Orders writes by observation time. Gemini can identify a row that was future-dated when the read began. */
+  save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs?: number, observedAtMs?: number, futureAtReadMs?: number): Promise<void>;
   /** Claims the right to poll upstream for `holdMs`. False when another replica holds a live claim. */
   claim(provider: GatewayProvider, identity: string, holdMs: number): Promise<boolean>;
   /** Gives the claim up (the poll ended with no figure to share), so another replica need not wait for the hold to run out. */
@@ -45,15 +45,16 @@ export class MemoryUsageReadings implements UsageReadings {
   async loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>> {
     return [...this.rows.values()].map((r) => ({ provider: r.provider, identity: r.identity, reading: r.reading, ageMs: this.clock() - r.readAt, observedAtMs: r.readAt }));
   }
-  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number): Promise<void> {
+  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number, futureAtReadMs?: number): Promise<void> {
     const k = this.key(provider, identity);
     const cur = this.rows.get(k);
     const now = this.clock();
     const readAt = observedAtMs ?? now - ageMs;
-    if (cur && readAt <= cur.readAt && (observedAtMs !== undefined || cur.readAt <= now)) return;
-    if (keepsGeminiHistory(provider, reading, observedAtMs) && cur?.reading.windows?.length
-        && (!reading.windows?.length || cur.reading.capturedAt > reading.capturedAt)) {
-      reading = { ...cur.reading, stale: true, error: reading.error };
+    if (cur && cur.readAt <= now && cur.readAt !== futureAtReadMs) {
+      const failure = keepsGeminiHistory(provider, reading, observedAtMs);
+      const recovery = readAt === cur.readAt && !failure && keepsGeminiHistory(provider, cur.reading, observedAtMs);
+      if (readAt < cur.readAt || (readAt === cur.readAt && !recovery)) return;
+      if (failure && cur.reading.windows?.length) reading = { ...cur.reading, stale: true, error: reading.error };
     }
     this.rows.set(k, { provider, identity, reading, readAt, claimedAt: cur?.claimedAt });
   }
@@ -104,25 +105,31 @@ export class PgUsageReadings implements UsageReadings {
       extract(epoch from read_at) * 1000 AS observed_at_ms FROM usage_readings`;
     return rows.map((r) => ({ provider: r.provider as GatewayProvider, identity: r.identity, ...sharedReading(r) }));
   }
-  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number): Promise<void> {
+  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number, futureAtReadMs?: number): Promise<void> {
     // Bind a Bun SQL object. Binding pre-serialised JSON stores a JSON string.
     if (observedAtMs !== undefined) {
       const keepHistory = keepsGeminiHistory(provider, reading, observedAtMs);
-      // Keep the newest successful windows if another replica saved them during this read.
+      const futureAtReadSecs = futureAtReadMs === undefined ? null : futureAtReadMs / 1000;
+      const priorReading = this.sql`CASE
+        WHEN jsonb_typeof(usage_readings.reading) = 'string' AND (usage_readings.reading #>> '{}') IS JSON OBJECT
+        THEN (usage_readings.reading #>> '{}')::jsonb
+        ELSE usage_readings.reading END`;
+      // The locked row has the latest history. The store clock orders observations.
       await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at)
         VALUES (${provider}, ${identity}, ${reading}::jsonb, to_timestamp(${observedAtMs / 1000}::float8))
         ON CONFLICT (provider, identity) DO UPDATE SET read_at = EXCLUDED.read_at,
-          reading = CASE WHEN ${keepHistory}::boolean THEN (
+          reading = CASE WHEN ${keepHistory}::boolean AND usage_readings.read_at <= now()
+            AND usage_readings.read_at IS DISTINCT FROM to_timestamp(${futureAtReadSecs}::float8) THEN (
             SELECT CASE WHEN prior.reading->'windows'->0 IS NOT NULL
-                AND (EXCLUDED.reading->'windows'->0 IS NULL OR prior.reading->>'capturedAt' > EXCLUDED.reading->>'capturedAt')
               THEN prior.reading || jsonb_build_object('stale', true, 'error', EXCLUDED.reading->>'error')
               ELSE EXCLUDED.reading END
-            FROM (SELECT CASE
-              WHEN jsonb_typeof(usage_readings.reading) = 'string' AND (usage_readings.reading #>> '{}') IS JSON OBJECT
-              THEN (usage_readings.reading #>> '{}')::jsonb
-              ELSE usage_readings.reading END AS reading) AS prior
+            FROM (SELECT ${priorReading} AS reading) AS prior
           ) ELSE EXCLUDED.reading END
-        WHERE usage_readings.read_at < EXCLUDED.read_at`;
+        WHERE usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()
+          OR usage_readings.read_at = to_timestamp(${futureAtReadSecs}::float8)
+          OR (usage_readings.provider = 'gemini' AND usage_readings.read_at = EXCLUDED.read_at AND NOT ${keepHistory}::boolean
+            AND EXISTS (SELECT 1 FROM (SELECT ${priorReading} AS reading) AS prior
+              WHERE prior.reading->>'stale' = 'true' OR prior.reading->>'status' = 'unavailable'))`;
       return;
     }
     const secs = Math.max(0, ageMs) / 1000;

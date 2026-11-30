@@ -640,6 +640,71 @@ describe("usage source with shared readings", () => {
     expect(a.lastFailure("gemini", "g1")).toBeUndefined();
   });
 
+  test("a Gemini refusal keeps the latest shared success when replica capture clocks disagree", async () => {
+    const c = clock();
+    const shared = mk(c);
+    const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+    const fastClock = () => c.now() + 120_000;
+    const reading = (now: () => number, utilization: number): PoolUsage => ({
+      status: "live", capturedAt: new Date(now()).toISOString(), windows: [{ label: "five-hour", utilization }],
+    });
+    let next = reading(fastClock, 90.987);
+    const a = createUsageSource({ fetchUsage: async () => next, shared, now: fastClock });
+    const b = createUsageSource({ fetchUsage: async () => reading(c.now, 20.123), shared, now: c.now });
+    await a.prefill("gemini", "g1");
+    c.advance(10_000);
+    await b.refreshNow("gemini", "g1");
+    const latestGood = await b.get("gemini", "g1");
+    expect(latestGood!.capturedAt < next.capturedAt).toBe(true);
+    c.advance(6_000);
+    next = { status: "unavailable", error, capturedAt: new Date(fastClock()).toISOString() };
+    await a.refreshNow("gemini", "g1");
+    const expected = { ...latestGood!, stale: true, error };
+    expect(await a.get("gemini", "g1")).toEqual(expected);
+    expect(await b.get("gemini", "g1")).toEqual(expected);
+    expect(await shared.load("gemini", "g1")).toMatchObject({ reading: expected, observedAtMs: c.now() });
+  });
+
+  test("a Gemini refusal repairs a future row even if the clock catches it before the write", async () => {
+    const c = clock();
+    const shared = mk(c);
+    const future = c.now();
+    const readStartedAt = future - 1000;
+    await shared.save("gemini", "g1", {
+      status: "live", capturedAt: new Date(future).toISOString(), windows: [{ label: "five-hour", utilization: 5 }],
+    }, 0, future);
+    const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+    const failed: PoolUsage = { status: "unavailable", windows: [], error, capturedAt: new Date(readStartedAt).toISOString() };
+    const a = createUsageSource({ fetchUsage: async () => { c.advance(1100); return failed; }, shared, now: c.now });
+    let calls = 0;
+    const b = createUsageSource({ fetchUsage: async () => { calls++; return undefined; }, shared, now: c.now });
+    await b.prefill("gemini", "g1");
+    expect(await b.get("gemini", "g1")).toMatchObject({ status: "live", windows: [{ utilization: 5 }] });
+    c.advance(-1000);
+    await a.refreshNow("gemini", "g1");
+    expect(await shared.load("gemini", "g1")).toMatchObject({ reading: failed, observedAtMs: readStartedAt });
+    expect(await a.get("gemini", "g1")).toEqual(failed);
+    expect(await b.get("gemini", "g1")).toEqual(failed);
+    expect(calls).toBe(0);
+  });
+
+  test("a Gemini success wins a tied refusal on both replicas", async () => {
+    const c = clock();
+    const shared = mk(c);
+    const capturedAt = new Date(c.now()).toISOString();
+    const failure: PoolUsage = { status: "unavailable", error: "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)", windows: [], capturedAt };
+    const success: PoolUsage = { status: "live", windows: [{ label: "five-hour", utilization: 20 }], capturedAt };
+    const a = createUsageSource({ fetchUsage: async () => failure, shared, now: c.now });
+    const b = createUsageSource({ fetchUsage: async () => success, shared, now: c.now });
+    await a.refreshNow("gemini", "g1");
+    expect(await a.get("gemini", "g1")).toEqual(failure);
+    await b.refreshNow("gemini", "g1");
+    expect(await a.get("gemini", "g1")).toEqual(success);
+    await a.refreshNow("gemini", "g1");
+    expect(await b.get("gemini", "g1")).toEqual(success);
+    expect(a.lastFailure("gemini", "g1")).toBeUndefined();
+  });
+
   test("shared store errors never fail a read and are logged once", async () => {
     const broken: UsageReadings = {
       load: async () => { throw new Error("db down"); },

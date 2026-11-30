@@ -670,8 +670,11 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     never a substring; a display name (`Fable`) still matches by containment.
     A failed read keeps the last successful windows, their full precision and their original capture time.
     Each replica reads the latest Gemini observation from shared storage. The store uses its own clock to order the start of each read.
-    A later success clears the failure. A delayed write from an older read leaves the later observation in place.
+    A success clears the failure if its observation time is the same or later.
+    When a read fails, the store keeps the latest successful windows in shared storage.
+    The store repairs rows dated in its future and excludes their windows from the failed reading.
     Cached windows are stale and do not affect pool selection or reserves.
+    The pool display also uses current windows to show which member has the most headroom.
     With no successful reading, the row is unavailable and shows the failure reason.
     A dead login keeps `loginRevoked: true` with or without cached windows.
     The quota poll can refresh an expiring token through `ensureFreshGeminiGrant`.
