@@ -414,10 +414,10 @@ describe("model list sync and audit", () => {
 
   test("a launcher whose quoted provider file path has a space is read whole", async () => {
     const { zcodeConfigPathFromLauncher } = await import("../../src/identities/t3-gateway-models.ts");
-    const spaced = "/home/x/my folder/o'brien/.zcode/v2/provider_config.json";
+    const spaced = "/home/example/my folder/o'brien/.zcode/v2/provider_config.json";
     const single = `export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE='${spaced.replace(/'/g, `'\\''`)}'\n`;
     expect(zcodeConfigPathFromLauncher(single, "/h")).toBe(spaced);
-    expect(zcodeConfigPathFromLauncher('export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE="/home/x/my folder/p.json"\n', "/h")).toBe("/home/x/my folder/p.json");
+    expect(zcodeConfigPathFromLauncher('export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE="/home/example/my folder/p.json"\n', "/h")).toBe("/home/example/my folder/p.json");
     expect(zcodeConfigPathFromLauncher('export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE="$HOME/my folder/p.json"\n', "/h")).toBe("/h/my folder/p.json");
     expect(zcodeConfigPathFromLauncher("export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=/plain/p.json\n", "/h")).toBe("/plain/p.json");
   });
