@@ -29,7 +29,7 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
@@ -681,10 +681,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
 
   /** The live model bound of a public call: undefined when the model is in the app's live list, else the answer (404, or 503 when no list can be read). */
+  /** The live list ids that the last model bound check read (for `levelModelId`). */
+  let geminiKnown: ReadonlySet<string> | undefined;
   const geminiModelBound = async (wanted: string): Promise<Response | undefined> => {
     // The list read has its own time limit: a client that leaves must not fail the other calls that share the read.
     const known = await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id))));
     if (known === undefined) return reject(503, "the live model list is not available, so the model cannot be checked", identityForRow, wanted, "model_list_unavailable", "model_list_unavailable");
+    geminiKnown = known;
     if (known.has(wanted)) return undefined;
     const shown = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(wanted) ? `models/${wanted}` : "the model";
     return reject(404, `${shown} is not in the live model list of this app`, identityForRow, undefined, "model_not_found", "model_not_found");
@@ -692,6 +695,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
   let identity = identityForRow;
   let model: string | undefined;
+  /** The listed level id of a public Gemini call, when it differs from the path model. */
+  let publicModel: string | undefined;
   const ctrl = new AbortController();
   const onAbort = (): void => ctrl.abort();
   req.signal.addEventListener("abort", onAbort, { once: true });
@@ -883,6 +888,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (publicCall) {
     const bound = await geminiModelBound(publicCall.model);
     if (bound) return bound;
+    // agy names the base model and puts the level in the body: the listed level id is the model that Code Assist knows.
+    if (geminiKnown && body.kind === "buffered") {
+      const levelled = levelModelId(publicCall.model, body.bytes, geminiKnown);
+      if (levelled !== publicCall.model) model = publicModel = levelled;
+    }
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
@@ -1456,7 +1466,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     let target = upstreamUrl;
     if (adapter.prepare && route === undefined) {
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
-      const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined });
+      const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined, ...(publicModel ? { publicModel } : {}) });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) {

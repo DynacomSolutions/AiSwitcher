@@ -79,6 +79,33 @@ export function parsePublicCall(rest: string): { model: string; method: GeminiPu
 }
 
 /** The model a public call names in its path (the adapter's `modelFromPath`). */
+/**
+ * The catalogue id of a public generation call. agy 1.5.20 in the gateway form names the base model in the path and puts the level in the
+ * body (`generationConfig.thinkingConfig.thinkingLevel`, capture of 1 Dec 2026), but Code Assist knows a level model only by its listed id
+ * `<base>-<level>` and answers 404 to the base. When the live list holds `<model>-<level>`, that id is the model; else the model stays.
+ * The body is read only, and only when the list holds an id that starts with `<model>-`.
+ */
+export function levelModelId(model: string, body: Uint8Array | undefined, known: ReadonlySet<string>): string {
+  if (!body || body.length === 0) return model;
+  let any = false;
+  for (const id of known) if (id.startsWith(`${model}-`)) { any = true; break; }
+  if (!any) return model;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return model;
+  }
+  const obj = (v: unknown): Record<string, unknown> | undefined => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
+  const root = obj(parsed);
+  const config = obj(root?.generationConfig) ?? obj(root?.generation_config);
+  const thinking = obj(config?.thinkingConfig) ?? obj(config?.thinking_config);
+  const level = thinking?.thinkingLevel ?? thinking?.thinking_level;
+  if (typeof level !== "string" || !/^[A-Za-z]{1,20}$/.test(level)) return model;
+  const id = `${model}-${level.toLowerCase()}`;
+  return known.has(id) ? id : model;
+}
+
 export const publicModelFromPath = (rest: string): string | undefined => parsePublicCall(rest)?.model;
 
 /** How the answer of a public call is framed for the client: SSE events, a JSON array of chunks (a stream without `alt=sse`), or one JSON body. */
