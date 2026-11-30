@@ -565,10 +565,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   model, not a hold (see "Holds").
   **Refusal details (30 Nov 2026).** The Gemini `request` log line holds `method` (the Code Assist method), `model`, `ua` (the kind
   of the client's `User-Agent`: `client-1.5.20`, `antigravity-1.0` or `other`), `host` (`daily`) and, for a non-2xx answer,
-  `google`: `status`, `reason`, `domain`, `ErrorInfo.metadata` (keys that name a project, consumer, account or key are dropped;
-  timings such as `quotaResetDelay` stay), `retryDelaySecs` and the `QuotaFailure` violations (a project or account subject shows as
-  `project:<redacted>`). The `upstream` summary of the line has no `message`: Google's text can name the member's project, and
-  `google` holds the reason and the cleaned detail. A 429 that a pool answers with the next member writes a `gemini_refusal` line.
+  `google`: `status`, `reason`, filtered metadata and quota violations. For validation refusals, `google` contains only reviewed codes
+  and numeric quota durations. The `upstream` summary contains the HTTP status as its code. A 429 that a pool answers with the next
+  member writes a `gemini_refusal` line.
   It also writes a ledger row with the status only for the refused call (`upstream_error`, no tokens, no metric). The request writes
   its own row when it ends. The project id and the token never reach a log. A request the gateway refuses before the call is logged as
   `rejected`, never as `upstream_error`, and it starts no failover. Four refusals exist. A path that is not served answers 404. A
@@ -668,47 +667,32 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     object that could be a figure under another name. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
     `utilisationOf`, the pick or a hold) and appears only as a `note` line, `<scope> <window>: unknown, resets at <ICT> (<UK>)`. The
     Models page applies the same rule to per-model `quotaInfo`. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
-    never a substring; a display name (`Fable`) still matches by containment. Only the Gemini and third-party 5-hour and weekly buckets become windows (see "Windows shown"). A summary that is not read (HTTP error,
-    unknown shape, no usable bucket) makes the reading `unavailable` with the reasons (the usage source keeps the last good figure as stale); an answer with no usable bucket logs one `gemini-quota-summary-shape` line for each gateway usage fetcher with key
-    paths only (never values; a key that is not a plain identifier shows as `<key>`). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
-    source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
-    `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
-    The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).
+    never a substring; a display name (`Fable`) still matches by containment.
+    A failed read keeps the last successful windows, their full precision and their original capture time.
+    Each replica reads the latest Gemini observation from shared storage. The store uses its own clock to order the start of each read.
+    A later success clears the failure. A delayed write from an older read leaves the later observation in place.
+    Cached windows are stale and do not affect pool selection or reserves.
+    With no successful reading, the row is unavailable and shows the failure reason.
+    A dead login keeps `loginRevoked: true` with or without cached windows.
+    The quota poll can refresh an expiring token through `ensureFreshGeminiGrant`.
   - *User-Agent.* The gateway forwards client calls with their original `User-Agent`.
     Its own model list and quota summary reads use the Antigravity CLI 1.5.20 string from `src/identities/gemini-oauth.ts`.
     If configured, `AIS_GATEWAY_GEMINI_USER_AGENT` sets the string for both reads.
     The gateway logs both strings in `gemini-ua-policy` at start.
-    Each quota read makes one request. A refusal becomes an unavailable reading with the original error.
+    Each quota read makes one request. The usage source stores the refusal reason.
     Login calls (`loadCodeAssist` and user info in `gemini-oauth.ts`) use `antigravity/1.0`.
   - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
     (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
     written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the
     `models` map, any other top-level model map, `agentModelSorts[].groups[].modelIds` and `defaultAgentModelId`. The id lists of tab,
     command, image, web search and commit message models are not chat models and are not read.
-  - *Call headers and refusals.* The summary call (`retrieveUserQuotaSummary`) sends exactly the headers of the
-    open-source clients (cortexkit `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token,
-    `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. A refused call (HTTP error) puts Google's `error.status`, the first
-    `ErrorInfo.reason` and the first 200 characters of `error.message` in the error reading (`HTTP 403 PERMISSION_DENIED: <reason>
-    (<message>)`), and in one log line `gemini-quota-summary-refused` for each identity and gateway instance. A refused quota call
-    also logs one `gemini-quota-refused-details` line with the whole `error.details` array after redaction
-    (`redactedErrorDetails`: links cut to their host, tokens, addresses, project references and long ids removed, keys that are not plain
-    identifiers shown as `<key>`, at most depth 6, 20 entries, 4 KiB). Its purpose: read the 403 `VALIDATION_REQUIRED` detail of the
-    consumer grant in the release logs. The body is read in chunks up to 64 KiB, then the stream is cancelled. `cleanGoogleMessage` removes
-    tokens (`ya29.` tokens with dots too), addresses, the login's own `projectId` (every place, as `<project>`), `projects/<x>`,
-    `project=<x>`, the id after the word `project`, `projectId`, `project_id` or `projects:`, the value of a JSON `"project"` key, runs of 32 or more id characters, and runs of 6 or more digits (project numbers).
-    A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts only after a read in which the
-    summary call was answered (a refused call never clears it, so a refusal logs once, however many polls), and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
-    (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
-    `googleErrorDetail` and `geminiValidationRequired` detect `VALIDATION_REQUIRED` from the structured error reason. The words of the
-    message alone never count. Owner order, 29 Nov 2026: no verification text anywhere, and nobody is asked to verify. The `error` of the
-    `unavailable` reading (and so the stored failure text that the Limits page shows, `lastFailure`) is the plain fact
-    `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)` (`describeRefusal`): no link, no step for the owner, no sign-in
-    instruction and no Google message text. `googleErrorDetail` keeps no link and no message for this reason. The
-    `gemini-quota-summary-refused` line has `validationRequired` and no host. The `usage-read` line and the
-    request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
-    the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
-    link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
-    `upstream_validation_required`; the member is not held or blocked (reporting only).
+  - *Call headers and refusals.* The summary request sends the CLI `User-Agent`, bearer token, JSON content type and gzip encoding.
+    The gateway reads up to 64 KiB from an error body. The public error and `gemini-quota-summary-refused` log use reviewed status
+    and reason codes. The `gemini-quota-refused-details` log adds reviewed reason codes and numeric quota durations.
+    A missing scope adds the fixed instruction to sign in again on the console Auth page.
+    The account validation error is `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)`.
+    Logs and quota errors omit provider text, account IDs and links.
+    A client call still receives the original Google response.
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` or `Third-party` (the two scopes shown now; the
     `Third-party` group is Google's "Claude and GPT models"). `Argon` windows are not read; the scope code stays for model matching. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.

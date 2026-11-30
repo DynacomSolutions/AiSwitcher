@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { geminiUaKind, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
 import { fetchMemberList } from "../../src/gateway/models-union.ts";
@@ -12,6 +12,16 @@ const OLD = "antigravity/1.0";
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("the User-Agent of the gateway's own reads is chosen for each kind of call", () => {
+  let savedUa: string | undefined;
+  beforeEach(() => {
+    savedUa = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  });
+  afterEach(() => {
+    if (savedUa === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = savedUa;
+  });
+
   test("the constants are the proved strings", () => {
     expect(ANTIGRAVITY_CLIENT_USER_AGENT).toBe(CLI);
     expect(ANTIGRAVITY_USER_AGENT).toBe(OLD);

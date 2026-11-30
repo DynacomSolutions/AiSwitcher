@@ -594,7 +594,8 @@ The reset fields are `resetsAt` and `resetsAtMs`.
 `holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.
 After a failed read, the row shows the last successful windows as cached and reports the reason in `error`.
 If no successful reading exists, the row has `status: "unavailable"` and the reason in `error`.
-A blocked or dead login is unavailable. A dead login also carries `loginRevoked: true`.
+The same rule applies when the quota read finds a blocked or dead login.
+A dead login carries `loginRevoked: true` on both cached and unavailable rows.
 The derived pool `agent-pool` is one more `gemini` row (`identity.swapPool.accounts` lists the pool members only, `active` is the member with the
 most headroom, which the gateway tries first; a member with a dead login or a hold on the whole member is never named).
 The gateway `GET /limits` row carries `poolMember` (true for a pool member, false for an identity that only a pinned app lists); an older gateway

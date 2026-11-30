@@ -864,10 +864,9 @@ describe("gateway: Gemini pass-through", () => {
     expect([...r.blocked]).toEqual([]);
     expect(r.state.holdsOf("a", NOW.getTime())).toEqual([]);
     expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
-    // The link of the metadata shows as its host only; its path never reaches a log line.
+    expect(requestLog(r).at(-1)!.google).toEqual({ status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED" });
+    expect(JSON.stringify(requestLog(r))).not.toContain("accounts.google.com");
     expect(JSON.stringify(requestLog(r))).not.toContain("SYNTHETIC_FIXTURE-plt");
-    expect(JSON.stringify(requestLog(r))).not.toContain("signin");
-    expect((requestLog(r).at(-1)!.google as { metadata: Record<string, string> }).metadata.validation_url).toBe("accounts.google.com");
     // Not a hold: the next call reaches Google again.
     await r.call(GEN, { method: "POST", body: envelope(), headers: AG_HEADERS });
     expect(r.calls).toHaveLength(2);
@@ -1313,7 +1312,11 @@ describe("gateway: Gemini pass-through forwards a client call once", () => {
   const PIN = { app: { name: "gem", target: { kind: "pin", identity: "a" } } as Partial<GatewayApp> };
   const post = (r: Rig, path: string, ua: string = CLIENT_UA): Promise<Response> => r.call(path, { method: "POST", body: envelope(), headers: { "content-type": "application/json", "user-agent": ua } });
   const uaOf = (c: Call): string | null => c.headers.get("user-agent");
-  const savedEnv = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  let savedEnv: string | undefined;
+  beforeEach(() => {
+    savedEnv = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  });
   afterEach(() => {
     if (savedEnv === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
     else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = savedEnv;

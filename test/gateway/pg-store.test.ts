@@ -423,6 +423,34 @@ if (!url && process.env.CI && !optOut) {
   });
 
   describe("shared usage readings", () => {
+    test("Gemini refusal writes keep the windows and respect the observation order", async () => {
+      await fresh();
+      const sql = new SQL(url as string);
+      try {
+        const store = new PgUsageReadings(sql);
+        const latestAt = Math.floor(await store.observationTime());
+        const firstAt = latestAt - 32_000;
+        const failedAt = latestAt - 16_000;
+        const first = {
+          status: "live" as const, capturedAt: new Date(firstAt).toISOString(),
+          windows: [{ label: "five-hour", utilization: 90.987 }],
+        };
+        const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+        const failure = { status: "unavailable" as const, capturedAt: new Date(failedAt).toISOString(), windows: [], error };
+        await store.save("gemini", "g1", first, 0, firstAt);
+        await store.save("gemini", "g1", failure, 0, failedAt);
+        expect(await store.load("gemini", "g1")).toMatchObject({
+          reading: { ...first, stale: true, error }, observedAtMs: failedAt,
+        });
+        const recovery = { ...first, capturedAt: new Date(latestAt).toISOString(), windows: [{ label: "five-hour", utilization: 80.987 }] };
+        await store.save("gemini", "g1", recovery, 0, latestAt);
+        await store.save("gemini", "g1", failure, 0, failedAt);
+        expect(await store.load("gemini", "g1")).toMatchObject({ reading: recovery, observedAtMs: latestAt });
+      } finally {
+        await sql.close();
+      }
+    });
+
     test("save keeps the newer reading by the database clock, claims are exclusive", async () => {
       await fresh();
       const sql = new SQL(url as string);

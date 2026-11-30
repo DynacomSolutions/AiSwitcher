@@ -4,9 +4,8 @@ import {
   GEMINI_QUOTA_METHOD,
   googleErrorDetail,
   jsonShape,
-  missingScope,
   parseQuotaSummary,
-  redactedErrorDetails,
+  quotaRefusalDetails,
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
@@ -89,19 +88,13 @@ function unknownBucketText(b: GeminiQuotaBucket): string {
   return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
-type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: unknown[] };
+type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: ReturnType<typeof quotaRefusalDetails> };
 
-/**
- * The text for a refused call. With Google's own words (status, reason, message) it reads `HTTP 403 PERMISSION_DENIED: <reason>`; with
- * none it keeps the plain form `<method> answered HTTP <code>`. A token that lacks a scope adds the one step that helps.
- */
-export function describeRefusal(method: string, http: number, detail?: GoogleErrorDetail): string {
-  if (!detail) return `${method} answered HTTP ${http}`;
-  // A VALIDATION_REQUIRED refusal is reported as a plain fact: no link, no step for the owner, no Google text.
-  if (detail.validationRequired) return `Google refused the ${method === GEMINI_QUOTA_METHOD ? "quota read" : "call"} (HTTP ${http} VALIDATION_REQUIRED)`;
-  const tail = [detail.reason, detail.message].filter((p): p is string => Boolean(p));
-  const words = `HTTP ${http}${detail.status ? ` ${detail.status}` : ""}${tail.length > 0 ? `: ${tail[0]}${tail[1] ? ` (${tail[1]})` : ""}` : ""}`;
-  return missingScope(detail) ? `${words}; the login lacks a Google scope, sign in again on the console Auth page` : words;
+function describeRefusal(http: number, detail?: GoogleErrorDetail): string {
+  if (!detail) return `${GEMINI_QUOTA_METHOD} answered HTTP ${http}`;
+  if (detail.validationRequired) return `Google refused the quota read (HTTP ${http} VALIDATION_REQUIRED)`;
+  const words = `HTTP ${http}${detail.status ? ` ${detail.status}` : ""}${detail.reason ? `: ${detail.reason}` : ""}`;
+  return detail.missingScope ? `${words}; the login lacks a Google scope, sign in again on the console Auth page` : words;
 }
 
 /**
@@ -123,11 +116,11 @@ async function postQuotaSummary(cred: ProviderCredential, body: string, doFetch:
       redirect: "manual",
     });
     if (!res.ok) {
-      // Google's refusal names its status and reason; the body is read (capped) only for those and a cleaned message, never copied whole.
+      // Read a bounded refusal body for its reviewed diagnostic fields.
       const text = await readCappedText(res, MAX_ERROR_BODY_BYTES);
-      const detail = text ? googleErrorDetail(text, cred.projectId) : undefined;
-      const details = text ? redactedErrorDetails(text, cred.projectId) : undefined;
-      return { ok: false, error: describeRefusal(GEMINI_QUOTA_METHOD, res.status, detail), http: res.status, ...(detail ? { detail } : {}), ...(details ? { details } : {}) };
+      const detail = text ? googleErrorDetail(text) : undefined;
+      const details = text ? quotaRefusalDetails(text) : undefined;
+      return { ok: false, error: describeRefusal(res.status, detail), http: res.status, ...(detail ? { detail } : {}), ...(details ? { details } : {}) };
     }
     return { ok: true, json: await res.json() };
   } catch (err) {
@@ -170,7 +163,7 @@ const hasLabel = (windows: Window[], label: string): boolean => windows.some((w)
  */
 const isShown = (b: GeminiQuotaBucket): boolean => SHOWN_WINDOWS.has(b.window) && (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party");
 
-/** One log line with the whole `error.details` of a refused quota call, links cut to their host and ids and tokens removed. */
+/** One log line with the reviewed details of a refused quota call. */
 function logRefusedDetails(log: ((line: string) => void) | undefined, method: string, r: PostResult, identity?: string): void {
   if (r.ok || r.http === undefined) return;
   log?.(JSON.stringify({ event: "gemini-quota-refused-details", ...(identity ? { identity } : {}), method, http: r.http, details: r.details ?? [] }));
@@ -181,7 +174,7 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
  * The windows are the 5-hour limit and the weekly limit. When Google gives no weekly limit, `note` says so and lists the windows
  * Google did name. `log` gets one line with the key paths (never values) of an
  * answer that held no usable bucket, one line with Google's status and reason when the summary call is refused, and one
- * `gemini-quota-refused-details` line with the redacted `error.details` of every refused call.
+ * `gemini-quota-refused-details` line with the reviewed codes and durations of each refused call.
  */
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
@@ -206,7 +199,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   } else {
     why = summary.error;
     if (summary.http !== undefined) {
-      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true } : {}) }));
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.missingScope ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true } : {}) }));
     }
     logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
   }

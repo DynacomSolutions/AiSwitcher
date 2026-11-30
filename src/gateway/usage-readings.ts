@@ -6,14 +6,18 @@ export interface SharedReading {
   reading: PoolUsage;
   /** How old the reading is, by the store's own clock (ms). Negative means the stored time lies in the future: never trust it as live. */
   ageMs: number;
+  /** The time of the latest observation, which can differ from the capture time of the windows. */
+  observedAtMs?: number;
 }
 
 /** Usage readings shared by the gateway replicas. Ages come from one clock (the database), never from a replica clock. */
 export interface UsageReadings {
   load(provider: GatewayProvider, identity: string): Promise<SharedReading | undefined>;
   loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>>;
-  /** Stores the reading as taken `ageMs` ago. It replaces the stored one only when newer, or when the stored time lies in the future. */
-  save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs?: number): Promise<void>;
+  /** The store's time at the start of a Gemini quota read. */
+  observationTime?(): Promise<number>;
+  /** Stores a reading only if newer. Gemini can supply a fixed observation time to order delayed writes. */
+  save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs?: number, observedAtMs?: number): Promise<void>;
   /** Claims the right to poll upstream for `holdMs`. False when another replica holds a live claim. */
   claim(provider: GatewayProvider, identity: string, holdMs: number): Promise<boolean>;
   /** Gives the claim up (the poll ended with no figure to share), so another replica need not wait for the hold to run out. */
@@ -33,18 +37,25 @@ export class MemoryUsageReadings implements UsageReadings {
   private readonly rows = new Map<string, MemRow>();
   constructor(private readonly clock: () => number = Date.now) {}
   private key = (p: string, i: string): string => `${p}\u0000${i}`;
+  async observationTime(): Promise<number> { return this.clock(); }
   async load(provider: GatewayProvider, identity: string): Promise<SharedReading | undefined> {
     const r = this.rows.get(this.key(provider, identity));
-    return r && { reading: r.reading, ageMs: this.clock() - r.readAt };
+    return r && { reading: r.reading, ageMs: this.clock() - r.readAt, observedAtMs: r.readAt };
   }
   async loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>> {
-    return [...this.rows.values()].map((r) => ({ provider: r.provider, identity: r.identity, reading: r.reading, ageMs: this.clock() - r.readAt }));
+    return [...this.rows.values()].map((r) => ({ provider: r.provider, identity: r.identity, reading: r.reading, ageMs: this.clock() - r.readAt, observedAtMs: r.readAt }));
   }
-  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0): Promise<void> {
+  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number): Promise<void> {
     const k = this.key(provider, identity);
     const cur = this.rows.get(k);
-    const readAt = this.clock() - ageMs;
-    if (!cur || readAt > cur.readAt || cur.readAt > this.clock()) this.rows.set(k, { provider, identity, reading, readAt, claimedAt: cur?.claimedAt });
+    const now = this.clock();
+    const readAt = observedAtMs ?? now - ageMs;
+    if (cur && readAt <= cur.readAt && (observedAtMs !== undefined || cur.readAt <= now)) return;
+    if (keepsGeminiHistory(provider, reading, observedAtMs) && cur?.reading.windows?.length
+        && (!reading.windows?.length || cur.reading.capturedAt > reading.capturedAt)) {
+      reading = { ...cur.reading, stale: true, error: reading.error };
+    }
+    this.rows.set(k, { provider, identity, reading, readAt, claimedAt: cur?.claimedAt });
   }
   async claim(provider: GatewayProvider, identity: string, holdMs: number): Promise<boolean> {
     const k = this.key(provider, identity);
@@ -66,24 +77,49 @@ interface Row {
   identity: string;
   reading: unknown;
   age_ms: string | number;
+  observed_at_ms: string | number;
 }
 
 const parse = (v: unknown): PoolUsage => (typeof v === "string" ? JSON.parse(v) : v) as PoolUsage;
+const keepsGeminiHistory = (provider: GatewayProvider, reading: PoolUsage, observedAtMs?: number): boolean =>
+  provider === "gemini" && observedAtMs !== undefined && (reading.stale === true || reading.status === "unavailable");
+const sharedReading = (row: Row): SharedReading => ({
+  reading: parse(row.reading), ageMs: Number(row.age_ms), observedAtMs: Number(row.observed_at_ms),
+});
 
 /** PostgreSQL table `usage_readings` (migration 0010). Times use the database clock. */
 export class PgUsageReadings implements UsageReadings {
   constructor(private readonly sql: SQL) {}
+  async observationTime(): Promise<number> {
+    const rows: Array<{ observed_at_ms: string | number }> = await this.sql`SELECT extract(epoch from clock_timestamp()) * 1000 AS observed_at_ms`;
+    return Number(rows[0]!.observed_at_ms);
+  }
   async load(provider: GatewayProvider, identity: string): Promise<SharedReading | undefined> {
-    const rows: Row[] = await this.sql`SELECT reading, extract(epoch from now() - read_at) * 1000 AS age_ms FROM usage_readings WHERE provider = ${provider} AND identity = ${identity}`;
-    return rows[0] && { reading: parse(rows[0].reading), ageMs: Number(rows[0].age_ms) };
+    const rows: Row[] = await this.sql`SELECT reading, extract(epoch from now() - read_at) * 1000 AS age_ms,
+      extract(epoch from read_at) * 1000 AS observed_at_ms FROM usage_readings WHERE provider = ${provider} AND identity = ${identity}`;
+    return rows[0] && sharedReading(rows[0]);
   }
   async loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>> {
-    const rows: Row[] = await this.sql`SELECT provider, identity, reading, extract(epoch from now() - read_at) * 1000 AS age_ms FROM usage_readings`;
-    return rows.map((r) => ({ provider: r.provider as GatewayProvider, identity: r.identity, reading: parse(r.reading), ageMs: Number(r.age_ms) }));
+    const rows: Row[] = await this.sql`SELECT provider, identity, reading, extract(epoch from now() - read_at) * 1000 AS age_ms,
+      extract(epoch from read_at) * 1000 AS observed_at_ms FROM usage_readings`;
+    return rows.map((r) => ({ provider: r.provider as GatewayProvider, identity: r.identity, ...sharedReading(r) }));
   }
-  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0): Promise<void> {
+  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number): Promise<void> {
     const json = JSON.stringify(reading);
     const secs = Math.max(0, ageMs) / 1000;
+    if (observedAtMs !== undefined) {
+      const keepHistory = keepsGeminiHistory(provider, reading, observedAtMs);
+      // Keep the newest successful windows if another replica saved them during this read.
+      await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at)
+        VALUES (${provider}, ${identity}, ${json}::jsonb, to_timestamp(${observedAtMs / 1000}::float8))
+        ON CONFLICT (provider, identity) DO UPDATE SET read_at = EXCLUDED.read_at, reading = CASE
+          WHEN ${keepHistory}::boolean AND usage_readings.reading->'windows'->0 IS NOT NULL
+            AND (EXCLUDED.reading->'windows'->0 IS NULL OR usage_readings.reading->>'capturedAt' > EXCLUDED.reading->>'capturedAt')
+          THEN usage_readings.reading || jsonb_build_object('stale', true, 'error', EXCLUDED.reading->>'error')
+          ELSE EXCLUDED.reading END
+        WHERE usage_readings.read_at < EXCLUDED.read_at`;
+      return;
+    }
     await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at) VALUES (${provider}, ${identity}, ${json}::jsonb, now() - make_interval(secs => ${secs}::float8))
       ON CONFLICT (provider, identity) DO UPDATE SET reading = EXCLUDED.reading, read_at = EXCLUDED.read_at
       WHERE usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()`;
