@@ -239,7 +239,7 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
           break;
         }
         const other = local.matches.filter((m) => m.provider === provider && m.name !== named && !m.retired).length;
-        if (other > 0) deps.out(`${other} ${provider} folder(s) matched "${given}" but belong to another identity; they were left alone`);
+        if (named !== undefined && other > 0) deps.out(`${other} ${provider} folder(s) matched "${given}" but belong to another identity; they were left alone`);
       }
       // An older gateway replaced the shared token with its one mint, so there is nothing left to revoke.
       if (tool === undefined && !oldGatewayMint) {

@@ -316,6 +316,8 @@ describe("~/.secrets key names", () => {
     expect(seen.some((x) => x.path.endsWith("/tokens/unscoped"))).toBe(false);
     expect(secretsText()).toContain(`${legacyAgentTokenKey("w")}=old-shared-value`);
     expect(out.join("\n")).toContain("run: ais browser agent-token w --revoke-old");
+    // The gateway named no identity, so the "belongs to another identity" line has nothing to compare and is not printed.
+    expect(out.join("\n")).not.toContain("belong to another identity");
   });
   test("--revoke-old revokes the old token and its key only: the per-provider tokens and files stay", async () => {
     await run("browser agent-token work");
