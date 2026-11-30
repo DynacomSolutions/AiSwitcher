@@ -3,11 +3,17 @@ import { chmod, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 /** Atomic 0600 write: temp file next to the target, then rename over it. */
-export async function writeFileAtomic(path: string, content: string): Promise<void> {
+export async function writeFileAtomic(path: string, content: string, beforePublish?: () => Promise<void>): Promise<void> {
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
-  await writeFile(temp, content, { mode: 0o600 });
-  await chmod(temp, 0o600);
-  await rename(temp, path);
+  try {
+    await writeFile(temp, content, { mode: 0o600, flag: "wx" });
+    await chmod(temp, 0o600);
+    await beforePublish?.();
+    await rename(temp, path);
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw error;
+  }
 }
 
 /** Flushes a folder's entries (a rename or a new file in it) to disk. Best effort where folders cannot be opened. */

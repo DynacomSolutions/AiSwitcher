@@ -91,13 +91,23 @@ export function keyOrderMoves(keys: readonly string[], order: (ids: string[]) =>
   return settled.some((id, i) => id !== keys[i]);
 }
 
-export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, order?: (ids: string[]) => string[]): Promise<string | undefined> {
+export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, order?: (ids: string[]) => string[], protect?: readonly string[]): Promise<string | undefined> {
   const top = batch.topLevel ?? {};
   if (batch.dirty.size === 0 && !order && Object.keys(top).length === 0) return undefined;
   const text = await readText(settingsPath);
   const readAt = text === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
   let instances = { ...obj(fresh.providerInstances) };
+  if (protect) {
+    const original = batch.text === undefined ? undefined : obj(JSON.parse(batch.text));
+    const previous = obj(original?.providerInstances) ?? {};
+    // Only the Gemini entries are guarded. A T3 edit to another provider's entry never fails the run: the merge below keeps the run's own copy of the entries it touched, as before.
+    const guarded = new Set([...[...batch.dirty].filter((id) => id.startsWith("t3-gemini-")), ...protect]);
+    if ([...guarded].some((id) => stable(instances[id]) !== stable(previous[id]))
+        || Object.keys(top).some((key) => stable(fresh[key]) !== stable(original?.[key]))) {
+      throw new Error("T3 settings changed during Gemini sync; retry the sync");
+    }
+  }
   const before = Object.keys(instances);
   const mine = obj(batch.settings.providerInstances) ?? {};
   for (const id of batch.dirty) {
@@ -115,7 +125,7 @@ export async function flushSettingsBatch(settingsPath: string, batch: SettingsBa
   if (same && topSame && readAt !== undefined && (await stat(settingsPath).catch(() => undefined))?.mtimeMs !== readAt) return undefined;
   const next: Json = { ...fresh, ...top };
   if (moved || !same) next.providerInstances = instances;
-  return writeSettings(settingsPath, text, next, backupsDir, now);
+  return writeSettings(settingsPath, text, next, backupsDir, now, protect !== undefined);
 }
 
 export interface T3InstanceResult {
@@ -287,7 +297,7 @@ async function backupSettings(backupsDir: string, before: string, now: number): 
   }
 }
 
-export async function writeSettings(path: string, before: string | undefined, settings: Json, backupsDir: string, now: number): Promise<string | undefined> {
+export async function writeSettings(path: string, before: string | undefined, settings: Json, backupsDir: string, now: number, verifyBeforePublish = false): Promise<string | undefined> {
   let backup: string | undefined;
   let mode = 0o600;
   let indent: string | number = 2;
@@ -300,7 +310,9 @@ export async function writeSettings(path: string, before: string | undefined, se
   } else {
     await mkdir(dirname(path), { recursive: true });
   }
-  await writeFileAtomic(path, `${JSON.stringify(settings, null, indent)}${newline ? "\n" : ""}`);
+  await writeFileAtomic(path, `${JSON.stringify(settings, null, indent)}${newline ? "\n" : ""}`, verifyBeforePublish ? async () => {
+    if (await readText(path) !== before) throw new Error("T3 settings changed during Gemini sync; retry the sync");
+  } : undefined);
   await chmod(path, mode);
   return backup;
 }

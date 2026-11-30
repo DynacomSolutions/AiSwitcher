@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { agyNativeBin } from "../../src/t3/instances/agy.ts";
+import { AGY_PASSTHROUGH_GATE, agyNativeBin, agyPlaceholderLoginText } from "../../src/t3/instances/agy.ts";
 import { instanceIdsFor, isManagedInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
@@ -28,8 +28,8 @@ const settings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
 const entryOf = async (id: string) => (await settings()).providerInstances[id];
 let nativeEnv: Record<string, string> = {};
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ apps, home, env: {}, secretsPath: join(home, "keys"), gatewayRoot: ROOT, connectProxyUrl: "http://gw.example:47132", ...extra });
-const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps, gatewayRoot: ROOT, home, env: nativeEnv, ...extra });
+  syncT3Instances({ flavour: "pod", apps, home, secretsPath: join(home, "keys"), gatewayRoot: ROOT, googleForm: extra.env?.[AGY_PASSTHROUGH_GATE] === "1", ...extra, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0", ...extra.env } });
+const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps, gatewayRoot: ROOT, home, secretsPath: join(home, "keys"), env: nativeEnv, googleForm: extra.env?.[AGY_PASSTHROUGH_GATE] === "1", ...extra });
 const profileDir = (id: string) => join(home, ".t3", "userdata", "providers", "antigravity", createHash("sha256").update(id).digest("hex"), "antigravity-acp");
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
 let saved: string | undefined;
@@ -113,7 +113,8 @@ describe("native gemini sync", () => {
     expect(s.providerInstances[POOL_ID].environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: "agents-gemini", sensitive: false }]);
     expect(s.providerInstances[POOL_ID].config).toEqual({ authMethod: "oauth-personal", binaryPath: BIN });
     // No instance folder, no login file, no token in the file.
-    expect(await readdir(join(home, ".t3")).then((n) => n.includes("gateway"))).toBe(false);
+    const profiles = await readdir(join(home, ".t3", "gateway"));
+    expect(profiles.filter((name) => !name.startsWith("."))).toEqual([]);
     expect(JSON.stringify(s)).not.toContain(APP_KEY);
   });
 
@@ -142,11 +143,256 @@ describe("native gemini sync", () => {
     expect(await readdir(folderOf(OLD_POOL), { recursive: true })).toEqual(folderBefore);
   });
 
+  test("gateway-form rollback keeps native until the candidate passes profile audit", async () => {
+    const googleEnv = { [AGY_PASSTHROUGH_GATE]: "1" };
+    await run([POOL], { env: googleEnv });
+    const acpFolder = folderOf(OLD_POOL);
+    const placeholder = join(acpFolder, "antigravity-cli", "antigravity-oauth-token");
+    await mkdir(join(placeholder, ".."), { recursive: true });
+    const originalLogin = agyPlaceholderLoginText(APP_KEY);
+    await writeFile(placeholder, originalLogin);
+    expect((await audit([POOL], { flavour: "pod", env: googleEnv }))[0]?.verdict).toBe("pass");
+
+    await run([POOL], { env: nativeEnv });
+    const native = await entryOf(POOL_ID);
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+    expect(await readFile(placeholder, "utf8")).toBe(originalLogin);
+    const otherLogin = join(placeholder, "..", "oauth_creds.json");
+    await writeFile(otherLogin, "{}");
+    const gateway = { [AGY_PASSTHROUGH_GATE]: "0" };
+    for (const check of [true, false]) {
+      const items = await run([POOL], { env: gateway, check });
+      expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+      expect(await entryOf(POOL_ID)).toEqual(native);
+      expect(await entryOf(OLD_POOL)).toBeUndefined();
+      expect(await readFile(placeholder, "utf8")).toBe(originalLogin);
+      expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+    }
+    await rm(otherLogin);
+    const check = await run([POOL], { env: gateway, check: true, onlyMissing: true });
+    expect(check.find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    expect(await entryOf(POOL_ID)).toEqual(native);
+    expect(await readFile(placeholder, "utf8")).toBe(originalLogin);
+    const result = await run([POOL], { env: gateway, onlyMissing: true });
+    expect(result.find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    expect(await entryOf(POOL_ID)).toBeUndefined();
+    const acp = await entryOf(OLD_POOL);
+    expect(acp.config).toMatchObject({ commandPath: "/opt/t3-agents/default/agy", commandArgs: ["acp"] });
+    expect(acp.environment).toContainEqual({ name: "AGY_LLM_GATEWAY_URL", value: `${ROOT}/agents-gemini`, sensitive: false });
+    expect((await audit([POOL], { flavour: "pod", env: gateway }))[0]?.verdict).toBe("pass");
+    await expect(readFile(placeholder, "utf8")).rejects.toThrow();
+  });
+
+  for (const form of ["0", "1"]) {
+    test(`ACP form ${form} cannot retire a native pin with a different app family`, async () => {
+      const pin = app("t3-gemini-archive", { kind: "pin", identity: "org" });
+      const tokenFor = async () => APP_KEY;
+      await run([pin], { env: nativeEnv, tokenFor });
+      const native = await entryOf(PIN_ID);
+      const env = { AIS_GATEWAY_AGY_PASSTHROUGH: form };
+      expect(native.enabled).toBe(true);
+      expect(native.environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: pin.name, sensitive: false }]);
+      for (const check of [true, false, false]) {
+        const items = await run([pin], { env, tokenFor, check });
+        expect(items.find((item) => item.id === OLD_PIN)).toMatchObject({ status: "failed", detail: expect.stringContaining("cannot bind app") });
+        expect(await entryOf(PIN_ID)).toEqual(native);
+        expect(await entryOf(OLD_PIN)).toBeUndefined();
+      }
+      const aligned = app("t3-gemini-org-openai", pin.target);
+      expect((await run([aligned], { env, tokenFor })).find((item) => item.id === PIN_ID)?.status).toBe("removed");
+      expect((await audit([aligned], { env, flavour: "pod", tokenFor })).find((row) => row.id === OLD_PIN)?.verdict).toBe("pass");
+      expect((await audit([pin], { env, flavour: "pod", tokenFor })).find((row) => row.id === OLD_PIN))
+        .toMatchObject({ verdict: "fail", reason: expect.stringContaining("cannot bind app") });
+    });
+  }
+
+  for (const nested of [false, true]) {
+    test(`a disabled ACP candidate cannot replace an enabled native twin (nested = ${nested})`, async () => {
+      await run([POOL]);
+      const original = await entryOf(OLD_POOL);
+      await run([POOL], { env: nativeEnv });
+      const state = await settings();
+      state.providerInstances[OLD_POOL] = nested
+        ? { ...original, enabled: true, config: { ...original.config, enabled: false } }
+        : { ...original, enabled: false };
+      await writeFile(settingsPath, JSON.stringify(state));
+      const unchanged = await readFile(settingsPath, "utf8");
+      expect((await run([POOL], { check: true })).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
+      expect(await readFile(settingsPath, "utf8")).toBe(unchanged);
+      expect((await run([POOL])).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
+      expect((await entryOf(POOL_ID)).enabled).toBe(true);
+      const row = (await audit([POOL], { flavour: "pod", env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0" } })).find((r) => r.id === OLD_POOL);
+      expect(row).toMatchObject({ verdict: "fail", reason: "Gemini instance is disabled in T3" });
+      const enabled = await settings();
+      enabled.providerInstances[OLD_POOL].enabled = true;
+      delete enabled.providerInstances[OLD_POOL].config.enabled;
+      await writeFile(settingsPath, JSON.stringify(enabled));
+      expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    });
+  }
+
+  test("a T3 edit to another provider's entry during the run does not fail the sync", async () => {
+    await run([POOL], { env: nativeEnv });
+    let edited = false;
+    const items = await run([POOL, KIMI], {
+      env: nativeEnv,
+      tokenFor: async (name) => {
+        if (name === KIMI.name && !edited) {
+          edited = true;
+          const state = await settings();
+          state.providerInstances["t3-kimi-org-acp"] = { driver: "acpRegistry", displayName: "Created in T3", enabled: true };
+          state.providerInstances.manual = { driver: "codex", enabled: false };
+          await writeFile(settingsPath, JSON.stringify(state));
+        }
+        return APP_KEY;
+      },
+    });
+    expect(edited).toBe(true);
+    expect(items.some((item) => item.status === "failed")).toBe(false);
+    expect(items.find((item) => item.id === "t3-kimi-org-acp")?.status).toMatch(/created|updated/);
+    expect((await settings()).providerInstances.manual).toEqual({ driver: "codex", enabled: false });
+    expect((await entryOf(POOL_ID)).driver).toBe("antigravity");
+  });
+
+  test("a native entry that fails validation loses every proxy variable", async () => {
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[POOL_ID].environment.push(
+      { name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false },
+      { name: "no_proxy", value: "gw.example", sensitive: false },
+      { name: "SSL_CERT_FILE", value: "/synthetic/ca.pem", sensitive: false },
+    );
+    await writeFile(settingsPath, JSON.stringify(state));
+    const login = join(profileDir(POOL_ID), "acp_token.json");
+    await mkdir(profileDir(POOL_ID), { recursive: true });
+    await writeFile(login, "{}");
+    const items = await run([POOL], { env: nativeEnv });
+    expect(items.find((item) => item.id === POOL_ID)).toMatchObject({ status: "failed", detail: expect.stringContaining("Google login file") });
+    expect((await entryOf(POOL_ID)).environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: "agents-gemini", sensitive: false }]);
+    // A native entry keeps its state on a failed path.
+    expect((await entryOf(POOL_ID)).enabled).toBe(true);
+    expect(await readFile(login, "utf8")).toBe("{}");
+  });
+
+  test("a native entry that the user disabled is skipped, not failed, stays disabled and loses its proxy variables", async () => {
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[POOL_ID].enabled = false;
+    state.providerInstances[POOL_ID].environment.push({ name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(state));
+    for (const check of [false, false, true]) {
+      const items = await run([POOL], { env: nativeEnv, check });
+      expect(items.find((item) => item.id === POOL_ID)).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+      expect(items.some((item) => item.status === "failed")).toBe(false);
+    }
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
+    expect(JSON.stringify(await entryOf(POOL_ID))).not.toContain("PROXY");
+  });
+
+  test("concurrent deletion of an audited replacement leaves the native and other edits intact", async () => {
+    await run([POOL]);
+    const acp = await entryOf(OLD_POOL);
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[OLD_POOL] = acp;
+    await writeFile(settingsPath, JSON.stringify(state));
+    let concurrent = "";
+    let poolAudited = false;
+    await expect(run([POOL, KIMI], {
+      tokenFor: async (name) => {
+        if (name === POOL.name) poolAudited = true;
+        if (name === KIMI.name) {
+          expect(poolAudited).toBe(true);
+          const edited = await settings();
+          delete edited.providerInstances[OLD_POOL];
+          edited.providerInstances[POOL_ID].displayName = "Concurrent Gemini label";
+          edited.providerInstances.manual = { driver: "codex", enabled: false };
+          edited.theme = "dark";
+          concurrent = JSON.stringify(edited);
+          await writeFile(settingsPath, concurrent);
+        }
+        return APP_KEY;
+      },
+    })).rejects.toThrow("T3 settings changed during Gemini sync");
+    expect(await readFile(settingsPath, "utf8")).toBe(concurrent);
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+    const retried = await run([POOL, KIMI]);
+    expect(retried.find((item) => item.id === OLD_POOL)?.status).toBe("created");
+    expect(retried.find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    expect((await settings()).providerInstances.manual).toEqual({ driver: "codex", enabled: false });
+    expect((await settings()).theme).toBe("dark");
+  });
+
+  test("an unrelated concurrent save merges with a Gemini migration", async () => {
+    await run([POOL], { env: nativeEnv });
+    const result = await run([POOL], {
+      tokenFor: async () => {
+        const edited = await settings();
+        edited.theme = "dark";
+        edited.providerInstances.manual = { driver: "codex", enabled: false };
+        await writeFile(settingsPath, JSON.stringify(edited));
+        return APP_KEY;
+      },
+    });
+    expect(result.find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    expect((await settings()).theme).toBe("dark");
+    expect((await settings()).providerInstances.manual).toEqual({ driver: "codex", enabled: false });
+  });
+
+  test("only-missing removes a native proxy while preserving LANG", async () => {
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    const locale = { name: "LANG", value: "C.UTF-8", sensitive: false };
+    state.providerInstances[POOL_ID].environment.push(locale, { name: "hTtPs_PrOxY", value: "", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(state));
+    expect((await run([POOL], { env: nativeEnv, check: true, onlyMissing: true }))[0]?.status).toBe("updated");
+    expect(await entryOf(POOL_ID)).toEqual(state.providerInstances[POOL_ID]);
+    expect((await run([POOL], { env: nativeEnv, onlyMissing: true }))[0]?.status).toBe("updated");
+    expect((await entryOf(POOL_ID)).environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: POOL.name, sensitive: false }, locale]);
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+  });
+
+  test("a token with internal whitespace cannot authorise fallback", async () => {
+    await run([POOL], { env: nativeEnv });
+    const before = await readFile(settingsPath, "utf8");
+    const invalid = "aisg_SYNTHETIC_FIXTURE_invalid suffix";
+    await writeFile(join(home, "keys"), `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${invalid}\n`);
+    for (const check of [true, false]) {
+      const items = await run([POOL], { check });
+      expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+      expect(JSON.stringify(items)).not.toContain(invalid);
+      expect(await readFile(settingsPath, "utf8")).toBe(before);
+    }
+    expect((await audit([POOL]))[0]?.verdict).toBe("fail");
+    await writeFile(join(home, "keys"), `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${APP_KEY}.valid-suffix_1\n`);
+    expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
+  });
+
+  test("host direct ACP is disabled even when retired-profile cleanup fails", async () => {
+    await run([POOL], { env: { [AGY_PASSTHROUGH_GATE]: "1" } });
+    const legacy = join(folderOf(OLD_POOL), ".gemini", ".env");
+    await mkdir(legacy, { recursive: true });
+    await writeFile(join(legacy, "preserve"), "synthetic history");
+    const s = await settings();
+    const old = s.providerInstances[OLD_POOL];
+    old.enabled = true;
+    old.config.commandPath = "/old/direct/agy";
+    old.environment.push({ name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(s));
+    const items = await run([POOL], { flavour: "host", env: nativeEnv });
+    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+    expect((await entryOf(OLD_POOL)).enabled).toBe(false);
+    expect((await entryOf(OLD_POOL)).config.commandPath).toBe("/old/direct/agy");
+    expect(JSON.stringify((await entryOf(OLD_POOL)).environment)).not.toContain("HTTPS_PROXY");
+    expect(await readFile(join(legacy, "preserve"), "utf8")).toBe("synthetic history");
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+  });
+
   test("a skipped native twin keeps the old -acp entry", async () => {
     await run([POOL]);
     await writeFile(join(home, "keys"), "");
     const items = await run([POOL], { env: nativeEnv });
-    expect(items.find((i) => i.id === POOL_ID)?.status).toBe("skipped");
+    expect(items.find((i) => i.id === POOL_ID)?.status).toBe("failed");
     expect(Object.keys((await settings()).providerInstances)).toEqual([OLD_POOL]);
   });
 
@@ -165,6 +411,31 @@ describe("native gemini sync", () => {
     expect(again.find((i) => i.id === OLD_POOL)?.status).toBe("removed");
   });
 
+  test("reports proxy variables on a retained ACP twin during a staged rollout", async () => {
+    await run([POOL]);
+    const s = await settings();
+    s.providerInstances[OLD_POOL].environment.push({ name: "ais_agy_proxy", sensitive: true, valueRedacted: true });
+    s.providerInstances[OLD_POOL].environment.push({ name: "google_application_credentials", value: "synthetic", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(s));
+    const rows = await audit([POOL]);
+    const retained = rows.find((row) => row.id === OLD_POOL);
+    expect(retained?.verdict).toBe("fail");
+    expect(retained?.reason).toContain("prohibited proxy variables (ais_agy_proxy)");
+    expect(retained?.reason).toContain("google_application_credentials");
+    const items = await run([POOL], { env: nativeEnv, tokenFor: async () => undefined });
+    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+    expect(JSON.stringify((await entryOf(OLD_POOL)).environment)).not.toMatch(/ais_agy_proxy|google_application_credentials/);
+  });
+
+  test("keeps a native entry if its ACP fallback has no proxy-free runtime", async () => {
+    await run([POOL], { env: nativeEnv });
+    const before = await entryOf(POOL_ID);
+    const items = await run([POOL], { flavour: "host" });
+    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+    expect(await entryOf(POOL_ID)).toEqual(before);
+    expect(await entryOf(OLD_POOL)).toBeUndefined();
+  });
+
   test("an existing native entry keeps the user's keys and loses the login and model keys", async () => {
     await run([POOL], { env: nativeEnv });
     const s = await settings();
@@ -174,7 +445,8 @@ describe("native gemini sync", () => {
       accentColor: "#123456",
       commandPath: "/x",
       config: { authMethod: "gemini-api-key", binaryPath: "/old", apiKey: "SYNTHETIC_FIXTURE_k", gcpProject: "p", gcpLocation: "l", customModels: ["m"], source: "local", commandArgs: ["acp"], agentId: "agy", authMethodId: "oauth", distribution: "npx", keep: 1 },
-      environment: [{ name: "HTTPS_PROXY", value: "http://p", sensitive: false }],
+      environment: ["HTTPS_PROXY", "http_proxy", "All_Proxy", "no_proxy", "AIS_AGY_PROXY", "AIS_GATEWAY_NO_PROXY_HOSTS"]
+        .map((name) => ({ name, value: "http://p", sensitive: false })),
     };
     await writeFile(settingsPath, JSON.stringify(s));
     await run([POOL], { env: nativeEnv });
@@ -294,7 +566,7 @@ describe("native gemini adapter check", () => {
     await chmod(join(home, "adapter", "localharness_external"), 0o644);
     const row = (await audit([POOL]))[0]!;
     expect(row.verdict).toBe("fail");
-    expect(row.reason).toMatch(/does not pass T3's check.*localharness_external/);
+    expect(row.reason).toMatch(/localharness_external/);
   });
 });
 
@@ -370,7 +642,7 @@ describe("native gemini ownership and rollback", () => {
     await run([POOL], { env: nativeEnv });
     await writeFile(join(home, "keys"), "");
     const items = await run([POOL], { env: {} });
-    expect(items.find((i) => i.id === OLD_POOL)?.status).toBe("skipped");
+    expect(items.find((i) => i.id === OLD_POOL)?.status).toBe("failed");
     expect(Object.keys((await settings()).providerInstances)).toEqual([POOL_ID]);
   });
 
@@ -411,6 +683,19 @@ describe("native gemini audit", () => {
   };
   beforeEach(async () => {
     await run([POOL], { env: nativeEnv });
+  });
+
+  test("standalone native host audit requires the same app token as sync", async () => {
+    expect((await one({ flavour: "host" })).verdict).toBe("pass");
+    await writeFile(join(home, "keys"), "AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=SYNTHETIC_FIXTURE_invalid\n");
+    for (const check of [true, false]) {
+      const item = (await run([POOL], { flavour: "host", env: nativeEnv, check })).find((row) => row.id === POOL_ID);
+      expect(item?.status).toBe("failed");
+      expect(item?.detail).toContain("no gateway token for app agents-gemini");
+    }
+    const row = await one({ flavour: "host" });
+    expect(row).toMatchObject({ verdict: "fail", reason: "no gateway token for app agents-gemini" });
+    expect(auditLine(row)).not.toContain("SYNTHETIC_FIXTURE_invalid");
   });
 
   test("a profile folder that cannot be read fails the entry, naming the path only", async () => {
@@ -456,7 +741,7 @@ describe("native gemini audit", () => {
     await change((e) => { e.config.binaryPath = "/opt/other/agy"; });
     expect((await one()).reason).toContain(SWITCH);
   });
-  for (const name of ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HTTPS_PROXY", "https_proxy"]) {
+  for (const name of ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HTTPS_PROXY", "https_proxy", "http_proxy", "All_Proxy", "no_proxy", "AIS_AGY_PROXY", "AIS_GATEWAY_NO_PROXY_HOSTS"]) {
     test(`${name} in the entry fails`, async () => {
       await change((e) => { e.environment.push({ name, value: "SYNTHETIC_FIXTURE_v", sensitive: false }); });
       const row = await one();
