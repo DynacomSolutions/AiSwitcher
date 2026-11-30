@@ -241,3 +241,12 @@ describe("relay wiring", () => {
     for (const id of ["grok-build", "glm-acp-agent", "gemini", "opencode", "kimi", ""]) expect(questionFormsFor(id)).toBe(false);
   });
 });
+
+describe("yes word and cautious Recommended labels", () => {
+  test("a curly apostrophe and other negative words block the yes rule", () => {
+    expect(matchChoice("yes", ["Don\u2019t ship yet (Recommended)", "Ship now"])).toBeUndefined();
+    expect(matchChoice("yes", ["Skip the migration (Recommended)", "Migrate"])).toBeUndefined();
+    expect(matchChoice("yes", ["Won\u2019t fix (Recommended)", "Fix"])).toBeUndefined();
+    expect(matchChoice("yes", ["Ship now (Recommended)", "Wait"])).toBe("Ship now (Recommended)");
+  });
+});

@@ -156,8 +156,8 @@ function questionText(params: Json, count: number, index: number): string | unde
 
 const RECOMMENDED = /\s*\(\s*recommended\s*\)\s*$/i;
 const YES = new Set(["yes", "y", "ok", "okay", "approve", "approved", "go", "go ahead", "sure", "yes please"]);
-const NEGATIVE = ["no", "not", "reject", "cancel", "stop", "don't", "decline", "deny", "keep"];
-const clean = (v: string): string => v.trim().toLowerCase().replace(/\s+/g, " ");
+const NEGATIVE = ["no", "not", "reject", "cancel", "stop", "don't", "dont", "won't", "wont", "can't", "cant", "never", "skip", "abort", "later", "decline", "deny", "keep"];
+const clean = (v: string): string => v.replace(/[\u2018\u2019]/g, "'").trim().toLowerCase().replace(/\s+/g, " ");
 const hasWord = (haystack: string, word: string): boolean => new RegExp(`(?<![\\p{L}\\p{N}])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(haystack);
 
 /**
@@ -166,7 +166,8 @@ const hasWord = (haystack: string, word: string): boolean => new RegExp(`(?<![\\
  * (a) the label itself, case and spaces ignored; the full label first, then the label without a trailing "(Recommended)";
  * (b) an option number ("2", "option 2", "#2"), only when no label contains a digit;
  * (c) a lone yes word, for the one option marked "(Recommended)", only when no other label holds that word as a whole
- *     word and the Recommended label holds no negative word (no, not, reject, cancel, stop, don't, decline, deny, keep).
+ *     word and the Recommended label holds no negative word (NEGATIVE: no, not, reject, cancel, stop, don't, never,
+ *     skip, abort, later and similar). Curly apostrophes count as straight ones.
  * There is no prefix or fuzzy matching, and a negative word is never mapped.
  */
 export function matchChoice(typed: string, labels: string[]): string | undefined {
