@@ -99,7 +99,7 @@ test("grok create: env without secrets, launcher, token, auth.json", async () =>
   expect(entry.environment).toEqual([
     { name: "GROK_HOME", value: folder, sensitive: false },
     { name: "GROK_AUTH_PATH", value: join(folder, "cli-auth.json"), sensitive: false },
-    { name: "GROK_XAI_API_BASE_URL", value: "https://gw.example/gateway/xai", sensitive: false },
+    { name: "GROK_XAI_API_BASE_URL", value: "https://gw.example/gateway/xai/xai/v1", sensitive: false },
   ]);
   expect(JSON.stringify(await settings())).not.toContain(TOKEN);
   const src = await readFile(launcher, "utf8");
@@ -111,6 +111,7 @@ test("grok create: env without secrets, launcher, token, auth.json", async () =>
   expect(await mode(launcher)).toBe(0o755);
   expect(await readFile(join(folder, "token"), "utf8")).toBe(`${TOKEN}\n`);
   expect(await mode(join(folder, "token"))).toBe(0o600);
+  // T3 reads this login for its own Grok limit call, which the T3 preload sends to the gateway.
   expect(await readFile(join(folder, "auth.json"), "utf8")).toContain(TOKEN);
   expect(r.usage?.some((u) => u.status === "updated")).toBe(true);
   expect((await applyT3Instance(opts({ id: "g1", driver: "grok", app: "xai", gatewayUrl: "https://gw.example/gateway/xai", binary: "/opt/grok" }))).status).toBe("current");
@@ -161,6 +162,8 @@ test("a non-aisg token is refused and nothing is written", async () => {
   expect((await settings()).providerInstances.c1).toBeUndefined();
 });
 
+const GW_XAI = "https://gw.example/gateway/app/xai/v1";
+
 describe("grok launcher binary resolution", () => {
   const run = async (src: string, t3Home: string): Promise<string> => {
     const dir = await mkdtemp(join(tmpdir(), "grok-launcher-"));
@@ -169,7 +172,7 @@ describe("grok launcher binary resolution", () => {
       await writeFile(join(dir, "gh", "token"), "tok\n");
       const l = join(dir, "launch");
       await writeFile(l, src.replace('exec "$BIN"', 'echo "$BIN $XAI_API_KEY"; exit 0 #'));
-      const p = Bun.spawn(["sh", l], { env: { PATH: process.env.PATH ?? "", GROK_HOME: join(dir, "gh") }, stdout: "pipe" });
+      const p = Bun.spawn(["sh", l], { env: { PATH: process.env.PATH ?? "", GROK_HOME: join(dir, "gh"), GROK_XAI_API_BASE_URL: GW_XAI }, stdout: "pipe" });
       return (await new Response(p.stdout).text()).trim();
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -216,7 +219,7 @@ describe("grok launcher relay", () => {
       const l = join(dir, "launch");
       await writeFile(l, grokLauncherSource({ binary: fake, t3Home: dir, fallback: "/fb/grok", ais }));
       const go = async (...args: string[]) => {
-        const p = Bun.spawn(["sh", l, ...args], { env: { PATH: process.env.PATH ?? "", GROK_HOME: join(dir, "gh") }, stdout: "pipe" });
+        const p = Bun.spawn(["sh", l, ...args], { env: { PATH: process.env.PATH ?? "", GROK_HOME: join(dir, "gh"), GROK_XAI_API_BASE_URL: GW_XAI }, stdout: "pipe" });
         return (await new Response(p.stdout).text()).trim();
       };
       expect(await go("agent", "stdio")).toBe(`relay __acp_relay grok-build --binary=${fake} agent stdio`);
@@ -235,7 +238,7 @@ describe("grok launcher relay", () => {
 });
 
 describe("grok launcher models rewrite", () => {
-  const runFake = async (args: string[], body: string): Promise<{ out: string; code: number }> => {
+  const runFake = async (args: string[], body: string, extraEnv: Record<string, string> = {}): Promise<{ out: string; code: number }> => {
     const dir = await mkdtemp(join(tmpdir(), "grok-launcher-"));
     try {
       await mkdir(join(dir, "gh"), { recursive: true });
@@ -244,7 +247,7 @@ describe("grok launcher models rewrite", () => {
       await writeFile(fake, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
       const l = join(dir, "launch");
       await writeFile(l, grokLauncherSource({ binary: fake, t3Home: dir, fallback: "/fb/grok" }));
-      const p = Bun.spawn(["sh", l, ...args], { env: { PATH: process.env.PATH ?? "", GROK_HOME: join(dir, "gh") }, stdout: "pipe", stderr: "pipe" });
+      const p = Bun.spawn(["sh", l, ...args], { env: { PATH: process.env.PATH ?? "", GROK_HOME: join(dir, "gh"), GROK_XAI_API_BASE_URL: GW_XAI, ...extraEnv }, stdout: "pipe", stderr: "pipe" });
       const out = await new Response(p.stdout).text();
       return { out, code: await p.exited };
     } finally {
@@ -258,6 +261,17 @@ describe("grok launcher models rewrite", () => {
     expect(r.out).toContain("grok-3");
     expect(r.out).not.toContain("XAI_API_KEY");
     expect(r.code).toBe(0);
+  });
+  test("the launcher derives the chat-proxy URL from the xAI URL, for the grok process only", async () => {
+    const r = await runFake(["agent", "stdio"], 'echo "proxy=$GROK_CLI_CHAT_PROXY_BASE_URL xai=$GROK_XAI_API_BASE_URL key=$XAI_API_KEY"', { GROK_XAI_API_BASE_URL: "https://gw.example/gateway/app/xai/v1" });
+    expect(r.out).toBe("proxy=https://gw.example/gateway/app/cli-chat-proxy/v1 xai=https://gw.example/gateway/app/xai/v1 key=tok\n");
+  });
+  test("the launcher stops, and never starts grok with the gateway token, when the xAI URL is not a gateway .../xai/v1 URL", async () => {
+    for (const bad of ["https://gw.example/gateway/app", ""]) {
+      const r = await runFake(["agent", "stdio"], 'echo "started with $XAI_API_KEY"', { GROK_XAI_API_BASE_URL: bad });
+      expect(r.code).toBe(1);
+      expect(r.out).toBe("");
+    }
   });
   test("models: exit code is kept", async () => {
     const r = await runFake(["models"], 'echo "boom"; exit 3');

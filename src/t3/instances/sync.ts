@@ -11,7 +11,7 @@ import { applyT3Instance, flushSettingsBatch, keyOrderMoves, loadSettingsBatch, 
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
 import { AGY_APP_ENV, AGY_BINARY, AGY_ENV, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, agyNativeBin, agyNativeBinProblem, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxyEntries, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -65,7 +65,6 @@ export interface SyncItem {
 
 const ACP_AGENT: Record<string, { agentId: string; label: string; binary: string }> = {
   "acp-kimi": { agentId: "kimi-code", label: "Kimi", binary: "kimi" },
-  "acp-grok": { agentId: "grok-build", label: "Grok", binary: "grok" },
   "acp-zai": { agentId: "glm-acp-agent", label: "Z.AI", binary: "zai" },
   // Gemini runs the Antigravity CLI (`agy acp`) as a local ACP command, not a registry agent (see ./agy.ts). Its entry is built apart.
   "acp-gemini": { agentId: "agy", label: "Gemini", binary: AGY_BINARY },
@@ -188,7 +187,8 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
     case "claude":
       return viaWriter("claude", { source: await claudeSource(c, p.id) });
     case "grok":
-      return viaWriter("grok");
+      // A pod runs the real grok in the agent pod through the agent-run shim: the entry names the shim, no launcher and no token.
+      return viaWriter("grok", c.flavour === "pod" ? { agentPod: true } : {});
     case "opencode":
       if (c.flavour === "host") return viaWriter("opencode");
       return applyOpencodePod(c, p);
@@ -318,11 +318,6 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
       }
       else details.push("no connect proxy URL known: set AIS_GATEWAY_CONNECT_PROXY_URL, or agy's call to Google is not blocked");
     }
-  } else if (p.kind === "acp-grok") {
-    // Grok keeps each base URL as it is and appends one path segment, so each value ends in /v1. The two path prefixes tell
-    // the gateway which upstream host a request is for (gateway routes.ts, grokHostOf).
-    environment.push(env("GROK_HOME", folder), env("GROK_CLI_CHAT_PROXY_BASE_URL", `${url}/cli-chat-proxy/v1`), env("GROK_XAI_API_BASE_URL", `${url}/xai/v1`));
-    if (host) environment.push(env("XAI_API_KEY", token, true));
   } else {
     environment.push(env("ACP_GLM_BASE_URL", url));
     if (host) environment.push(env("Z_AI_API_KEY", token, true));
@@ -442,6 +437,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   };
   const plan = planT3Instances(o.apps, { geminiNative: nativeBin !== undefined });
   const out: SyncItem[] = [];
+  const missingBefore = new Set(plan.map((p) => p.id).filter((id) => instancesOf(c)[id] === undefined));
   if (binProblem !== undefined) out.push({ id: AGY_NATIVE_BIN_ENV, status: "failed", detail: `${binProblem}; the switch is ignored in this run: the -acp Gemini entries stay, and an existing native entry is rolled back to -acp in this run when its -acp twin is made or current` });
   for (const p of plan) {
     try {
@@ -457,30 +453,47 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   // Two Gemini forms of one instance never stay together. The `-acp` entry goes once its native twin was made or is current (switch
   // on). A native-shaped entry goes once its `-acp` twin was made or is current (switch off, or a failed adapter check: the rollback).
   // The twin replaces it, so these ids are outside the "more than half" guard below. A twin that was skipped or failed keeps the old entry.
+  // Grok has one direction only: the `-acp` twin of an earlier release goes once its native instance `t3-grok-<x>` is in place.
+  const grokNativeOf = (id: string): string | undefined => (isGrokTwinEntry(instancesOf(c)[id]) ? grokTwinNative(id) : undefined);
   const twinOf = (id: string): string | undefined => {
+    const grokNative = grokNativeOf(id);
+    if (grokNative !== undefined) return keep.has(grokNative) ? grokNative : undefined;
     if (/^t3-gemini-.+-acp$/.test(id)) {
       const native = id.slice(0, -"-acp".length);
       return nativeBin !== undefined && keep.has(native) ? native : undefined;
     }
     return isNativeGeminiId(id) && !keep.has(id) && keep.has(`${id}-acp`) ? `${id}-acp` : undefined;
   };
+  // With `onlyMissing` an existing entry is left as it is ("current" without a repair), so it is not a replacement: only an entry made in this run is.
   const twinOk = (twin: string): boolean => {
     const item = out.find((i) => i.id === twin);
-    return item !== undefined && item.status !== "skipped" && item.status !== "failed";
+    return item !== undefined && item.status !== "skipped" && item.status !== "failed" && (!c.o.onlyMissing || missingBefore.has(twin));
   };
   const managedIds = Object.keys(instancesOf(c)).filter((id) => managed(id) && twinOf(id) === undefined);
   const stale = managedIds.filter((id) => !keep.has(id));
   // A short or wrong app list must not wipe the instances: no removal when the plan holds no T3 app, or when it would remove more than half.
   const refuse = stale.length > 0 && (plan.length === 0 || (stale.length >= 2 && stale.length > managedIds.length / 2));
   const replaced = Object.keys(instancesOf(c)).filter((id) => managed(id) && twinOf(id) !== undefined && twinOk(twinOf(id)!));
+  // A twin whose native instance is planned but not ready (skipped, failed, or left as it was by `onlyMissing`) stays, and the run says so.
+  for (const id of Object.keys(instancesOf(c))) {
+    if (grokNativeOf(id) !== undefined && twinOf(id) !== undefined && !replaced.includes(id)) out.push({ id, status: "skipped", detail: `kept: the native instance ${twinOf(id)} is not ready` });
+  }
   for (const id of [...replaced, ...stale]) {
     if (refuse && !replaced.includes(id)) {
       out.push({ id, status: "skipped", detail: plan.length === 0 ? "removal refused: the app list holds no T3 app" : "removal refused: it would remove more than half of the gateway instances" });
       continue;
     }
     try {
+      // A user who ran Grok through the twin keeps running it: the native instance then becomes enabled. A twin that was disabled changes nothing.
+      const grokNative = replaced.includes(id) ? grokNativeOf(id) : undefined;
+      const twinEnabled = grokNative !== undefined && obj(instancesOf(c)[id])?.enabled === true;
       const r = await applyT3Instance({ id, driver: "claude", app: "", gatewayUrl: "", home, ...(o.env ? { env: o.env } : {}), check: c.check, remove: true, now: c.now, batch: c.batch });
-      out.push({ id, status: r.status === "removed" ? "removed" : "current" });
+      const item: SyncItem = { id, status: r.status === "removed" ? "removed" : "current" };
+      if (twinEnabled && r.status === "removed" && (c.check || obj(instancesOf(c)[grokNative!]) !== undefined)) {
+        if (!c.check && obj(instancesOf(c)[grokNative!]) !== undefined) await putEntry(c, grokNative!, (existing) => ({ ...existing, enabled: true }));
+        item.detail = `${grokNative} becomes enabled (the twin was enabled)`;
+      }
+      out.push(item);
     } catch (e) {
       out.push({ id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
@@ -492,7 +505,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     out.push({ id: "enableProviderUpdateChecks", status: have ? "current" : "updated" });
   }
   // T3 Code lists the instances in key order: the pools go first. This moves keys only, so it also runs with `onlyMissing`
-  // (a pod): that mode adds no instance and changes no field, and the order is the one part the pod's owner needs to see.
+  // (a hand-started run; pods run without it): that mode adds no instance and changes no field, and the order is the one part its owner needs to see.
   const keys = Object.keys(instancesOf(c));
   // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
   if (keyOrderMoves(keys, orderInstanceIds)) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
@@ -501,7 +514,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds);
     // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
     try {
-      const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}) });
+      const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}) });
       for (const r of usage) {
         const item = out.find((i) => i.id === r.id);
         if (item && r.status === "updated" && item.status === "current") item.status = "updated";

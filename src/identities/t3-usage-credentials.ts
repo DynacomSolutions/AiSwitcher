@@ -1,6 +1,7 @@
-import { chmod, mkdir, readFile, stat } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { appTokenKey, readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "./claude-gateway-entry.ts";
 import { writeFileAtomic } from "./pool/fs.ts";
@@ -29,12 +30,18 @@ export interface UsageOptions {
   secretsPath?: string;
   /** Writes nothing; "updated" then means "out of date". */
   check?: boolean;
+  /** Gives the gateway token of one app (a pod: read live from the gateway). Used when the instance folder has no token file. Undefined: no token. */
+  tokenFor?: (app: string) => Promise<string | undefined>;
+  /** The T3 server runs in a cluster pod: its grok entries name the agent-run shim, so GROK_AUTH_PATH is not needed. */
+  agentPod?: boolean;
+  /** A folder with one token file per app (`<dir>/<app>`), as in a pod. Used after `tokenFor`. */
+  tokenDir?: string;
 }
 
 const OPENCODE_GO = "opencode-go";
 const GROK_CREDENTIAL = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828";
-/** Grok env that makes T3 show no Grok usage. */
-const GROK_BLOCKING_ENV = [
+/** Grok env that makes T3 show no Grok usage. A native grok instance must hold none of these names (tests pin it). */
+export const GROK_BLOCKING_ENV = [
   "XAI_API_KEY",
   "GROK_OIDC_ISSUER",
   "GROK_OIDC_CLIENT_ID",
@@ -104,6 +111,14 @@ async function tokenFromFile(path: string): Promise<string | undefined> {
 
 async function tokenFromSecrets(app: string | undefined, opts: UsageOptions): Promise<string | undefined> {
   if (!app) return undefined;
+  if (opts.tokenFor) {
+    const live = (await opts.tokenFor(app))?.trim();
+    if (isToken(live)) return live;
+  }
+  if (opts.tokenDir) {
+    const t = await tokenFromFile(join(opts.tokenDir, app));
+    if (t) return t;
+  }
   const v = await readSecretsKey(appTokenKey(app), opts.secretsPath);
   return isToken(v) ? v : undefined;
 }
@@ -223,6 +238,18 @@ async function opencodeInstance(id: string, env: InstanceEnv, opts: UsageOptions
  */
 export const grokAccountEmail = (app: string): string => `${app}@gateway.invalid`;
 
+/** The keys of a GROK_HOME config.toml that hide usage in T3 (`auth`, `grok_com_config`, `endpoints`), as top-level keys or tables. An unreadable file counts as none. */
+async function grokConfigKeys(path: string): Promise<string[]> {
+  const text = await readText(path).catch(() => undefined);
+  if (text === undefined) return [];
+  try {
+    const parsed = parseToml(text) as Json;
+    return ["auth", "grok_com_config", "endpoints"].filter((k) => k in parsed);
+  } catch {
+    return [];
+  }
+}
+
 async function grokInstance(id: string, env: InstanceEnv, opts: UsageOptions, home: string): Promise<UsageResult[]> {
   const grokHome = env.values.get("GROK_HOME");
   if (!grokHome) return [{ id, driver: "grok", file: "-", status: "skipped", detail: "GROK_HOME not set on the instance" }];
@@ -232,11 +259,28 @@ async function grokInstance(id: string, env: InstanceEnv, opts: UsageOptions, ho
   const problem = (detail: string) => out.push({ id, driver: "grok", file: authFile, status: "problem", detail });
   const blocking = GROK_BLOCKING_ENV.filter((n) => env.names.has(n));
   if (blocking.length > 0) problem(`${blocking.join(", ")} set on the instance: T3 then shows no Grok usage`);
+  // In a pod the entry names the agent-run shim: grok runs in the agent pod, so it never reads this folder and needs no GROK_AUTH_PATH.
+  const launcherRun = opts.agentPod !== true;
   const authPath = env.values.get("GROK_AUTH_PATH");
-  if (!authPath) problem("GROK_AUTH_PATH is not set: the grok binary would read the T3-facing auth.json");
-  else if (resolve(expand(authPath, home, home)) === resolve(authFile)) problem("GROK_AUTH_PATH equals <GROK_HOME>/auth.json: the grok binary would read the T3-facing file");
+  if (launcherRun) {
+    if (!authPath) problem("GROK_AUTH_PATH is not set: the grok binary would read the T3-facing auth.json");
+    else if (resolve(expand(authPath, home, home)) === resolve(authFile)) problem("GROK_AUTH_PATH equals <GROK_HOME>/auth.json: the grok binary would read the T3-facing file");
+  }
+  const cfgKeys = await grokConfigKeys(join(dir, "config.toml"));
+  if (cfgKeys.length > 0) problem(`config.toml in GROK_HOME sets ${cfgKeys.join(", ")}: T3 then shows no Grok usage`);
   const app = appFromBaseUrl(env.values.get("GROK_XAI_API_BASE_URL"));
-  const token = (await tokenFromFile(join(dir, "token"))) ?? (await tokenFromSecrets(app, opts));
+  // In a pod the folder `token` of an earlier sync is stale after the token window (a persistent mount): the live token source comes first,
+  // and the old file is removed (a dry run reports it as out of date). Only a pod-format entry (no GROK_AUTH_PATH) loses the file: an
+  // old-format entry still starts the old launcher, which needs `$GROK_HOME/token`.
+  const oldToken = join(dir, "token");
+  let token: string | undefined;
+  if (opts.agentPod === true) {
+    token = await tokenFromSecrets(app, opts);
+    if (!authPath && (await readText(oldToken).catch(() => undefined)) !== undefined) {
+      if (opts.check !== true) await rm(oldToken, { force: true });
+      out.push({ id, driver: "grok", file: oldToken, status: "updated", detail: "stale folder token removed (a pod uses its live token source)" });
+    }
+  } else token = (await tokenFromFile(oldToken)) ?? (await tokenFromSecrets(app, opts));
   if (!token) {
     out.push({ id, driver: "grok", file: authFile, status: "failed", detail: `no gateway token (${GATEWAY_TOKEN_PREFIX}...)${app ? ` for app ${app}` : " (no /gateway/<app> in GROK_XAI_API_BASE_URL)"}` });
     return out;

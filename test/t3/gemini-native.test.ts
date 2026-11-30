@@ -150,6 +150,21 @@ describe("native gemini sync", () => {
     expect(Object.keys((await settings()).providerInstances)).toEqual([OLD_POOL]);
   });
 
+  test("onlyMissing leaves an existing native entry as it is, so it does not replace its -acp twin", async () => {
+    await run([POOL], { env: nativeEnv });
+    const s = await settings();
+    s.providerInstances[OLD_POOL] = { driver: "acpRegistry", enabled: true, config: { source: "local", commandPath: "/x" } };
+    // An unrepaired native entry (a user key) that onlyMissing must not touch.
+    s.providerInstances[POOL_ID].displayName = "Seeded";
+    await writeFile(settingsPath, JSON.stringify(s));
+    const items = await run([POOL], { env: nativeEnv, onlyMissing: true });
+    expect(items.find((i) => i.id === OLD_POOL)?.status).not.toBe("removed");
+    expect(Object.keys((await settings()).providerInstances)).toContain(OLD_POOL);
+    // Without onlyMissing the native entry is current, so the twin goes.
+    const again = await run([POOL], { env: nativeEnv });
+    expect(again.find((i) => i.id === OLD_POOL)?.status).toBe("removed");
+  });
+
   test("an existing native entry keeps the user's keys and loses the login and model keys", async () => {
     await run([POOL], { env: nativeEnv });
     const s = await settings();
