@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { aisZcodeDir } from "../shared/ais-home.ts";
@@ -106,6 +107,8 @@ export interface ZcodeInstallDeps {
   /** Folder of the versioned bundles. Default: `~/.ais/zcode`. */
   rootDir?: string;
   platformKey?: string;
+  /** The host part of the temporary names. Default: the host name. A test sets another host to see that its entries stay. */
+  hostTag?: string;
   /** The rename used for the two steps of the version swap (a test makes one fail). Default: `fs.rename`. */
   renameFn?: (from: string, to: string) => Promise<void>;
 }
@@ -130,37 +133,69 @@ const pidAlive = (pid: number): boolean => {
 };
 
 /**
- * Removes what a crashed run left in the zcode folder `root` (only direct entries of it, matched by exact name patterns, never a glob
- * outside it): `.work-<pid>` folders and `.<version>.<pid>.tmp` staging entries whose pid is gone, `.*.tmp` entries with no readable
- * pid, and `.<version>.<pid>.old` folders (the install that a swap moved aside) of a dead pid. A `.old` folder comes back as its
- * version when that version is missing, because a crash between the two swap renames then left no install.
+ * The host part of the names a run writes in the shared zcode and bin folders. A host and a pod can share `~/.ais`, and a process id
+ * means nothing across them: a pid of the pod can be a live or dead pid on the host. A name holds the host, and a run only judges
+ * (and removes) the entries of its own host. Letters, digits and underscores only, so it never holds a dot or a hyphen.
  */
-export async function cleanStaleZcodeEntries(root: string, ownPid: number = process.pid): Promise<void> {
+export const zcodeHostTag = (host: string = hostname()): string => host.replace(/[^A-Za-z0-9_]+/g, "_").slice(0, 40) || "host";
+
+/** The tag and pid of a name made by this version, or by the version before it (no host: only the pid rule can apply). */
+const owner = (tag: string | undefined, pid: string, ownTag: string): { pid: number; sameHost: boolean } => ({ pid: Number(pid), sameHost: tag === undefined || tag === ownTag });
+
+/**
+ * Removes what a crashed run left in the zcode folder `root` (only direct entries of it, matched by exact name patterns, never a glob
+ * outside it): `.work-<host>-<pid>` folders and `.<version>.<host>.<pid>.tmp` staging entries whose pid is gone, `.*.tmp` entries with no readable
+ * pid, and `.<version>.<host>.<pid>.old` folders (the install that a swap moved aside) of a dead pid. A `.old` folder comes back as its
+ * version when that version is missing, because a crash between the two swap renames then left no install. An entry of another host is
+ * never touched. Names from before the host part (`.work-<pid>`, `.<version>.<pid>.tmp`, `.<version>.<pid>.old`) follow the pid rule alone.
+ */
+export async function cleanStaleZcodeEntries(root: string, ownPid: number = process.pid, ownTag: string = zcodeHostTag()): Promise<void> {
   let entries: string[];
   try {
     entries = await readdir(root);
   } catch {
     return;
   }
-  const dead = (pid: number): boolean => pid !== ownPid && !pidAlive(pid);
+  const dead = (o: { pid: number; sameHost: boolean }): boolean => o.sameHost && o.pid !== ownPid && !pidAlive(o.pid);
   for (const entry of entries) {
     const path = join(root, entry);
-    const work = /^\.work-(\d+)$/.exec(entry);
+    const work = /^\.work-(?:([A-Za-z0-9_]+)-)?(\d+)$/.exec(entry);
     if (work) {
-      if (dead(Number(work[1]))) await rm(path, { recursive: true, force: true });
+      if (dead(owner(work[1], work[2]!, ownTag))) await rm(path, { recursive: true, force: true });
       continue;
     }
-    const aside = /^\.(\d+\.\d+\.\d+)\.(\d+)\.old$/.exec(entry);
+    // The version may be a pre-release (`3.19.0-rc.1`). With the host part the name ends in exactly two tokens, so the split is unambiguous.
+    // A name from before the host part holds a plain version only: a pre-release there could not be told from a host.
+    const aside = /^\.(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+?)?)\.([A-Za-z0-9_]+)\.(\d+)\.old$/.exec(entry) ?? /^\.(\d+\.\d+\.\d+)\.()(\d+)\.old$/.exec(entry);
     if (aside) {
-      if (!dead(Number(aside[2]))) continue;
+      if (!dead(owner(aside[2] || undefined, aside[3]!, ownTag))) continue;
       if (entries.includes(aside[1]!)) await rm(path, { recursive: true, force: true });
       else await rename(path, join(root, aside[1]!)).catch(() => undefined);
       continue;
     }
     if (/^\..*\.tmp$/.test(entry)) {
-      const pid = /\.(\d+)\.tmp$/.exec(entry);
-      if (pid === null || dead(Number(pid[1]))) await rm(path, { recursive: true, force: true });
+      const named = /^\.\d+\.\d+\.\d+\.(?:([A-Za-z0-9_]+)\.)?(\d+)\.tmp$/.exec(entry);
+      if (named === null || dead(owner(named[1], named[2]!, ownTag))) await rm(path, { recursive: true, force: true });
     }
+  }
+}
+
+/**
+ * Removes the shim staging files `.zcode.<host>.<pid>.tmp` (and the older `.zcode.<pid>.tmp`) that a crashed run left in the managed
+ * bin folder, by the same rule: a dead pid of this host. Only those exact names, and never the `zcode` shim itself.
+ */
+export async function cleanStaleZcodeShims(binDir: string, ownPid: number = process.pid, ownTag: string = zcodeHostTag()): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(binDir);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const m = /^\.zcode\.(?:([A-Za-z0-9_]+)\.)?(\d+)\.tmp$/.exec(entry);
+    if (!m) continue;
+    const o = owner(m[1], m[2]!, ownTag);
+    if (o.sameHost && o.pid !== ownPid && !pidAlive(o.pid)) await rm(join(binDir, entry), { force: true });
   }
 }
 
@@ -204,9 +239,11 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
   const root = deps.rootDir ?? aisZcodeDir();
   const binDir = deps.binDir ?? MANAGED_REAL_BIN_DIR;
   await mkdir(root, { recursive: true });
-  await cleanStaleZcodeEntries(root);
+  const tag = deps.hostTag ?? zcodeHostTag();
+  await cleanStaleZcodeEntries(root, process.pid, tag);
+  await cleanStaleZcodeShims(binDir, process.pid, tag);
   const swap = deps.renameFn ?? rename;
-  const work = join(root, `.work-${process.pid}`);
+  const work = join(root, `.work-${tag}-${process.pid}`);
   await rm(work, { recursive: true, force: true });
   await mkdir(work, { recursive: true });
   try {
@@ -222,7 +259,7 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
     const result = await deps.extract(payload, ZCODE_DEB_MEMBERS, out);
     if (result.exitCode !== 0) return result;
     const resources = join(out, UNPACKED_ROOT);
-    const staged = join(root, `.${ZCODE_APP_VERSION}.${process.pid}.tmp`);
+    const staged = join(root, `.${ZCODE_APP_VERSION}.${tag}.${process.pid}.tmp`);
     await rm(staged, { recursive: true, force: true });
     await mkdir(staged);
     try {
@@ -234,7 +271,7 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
       const final = join(root, ZCODE_APP_VERSION);
       // Not atomic by one call, so in three steps: move the old folder aside, move the new one in, delete the old one. A failure
       // after the first step moves the old folder back, so the version folder is never left missing or half-written.
-      const aside = join(root, `.${ZCODE_APP_VERSION}.${process.pid}.old`);
+      const aside = join(root, `.${ZCODE_APP_VERSION}.${tag}.${process.pid}.old`);
       await rm(aside, { recursive: true, force: true });
       let movedAside = false;
       try {
@@ -251,7 +288,7 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
       }
       if (movedAside) await rm(aside, { recursive: true, force: true });
       await mkdir(binDir, { recursive: true });
-      const shim = join(binDir, `.${ZCODE_BINARY}.${process.pid}.tmp`);
+      const shim = join(binDir, `.${ZCODE_BINARY}.${tag}.${process.pid}.tmp`);
       try {
         await writeFile(shim, zcodeShimText(final, deps.nodePath ?? Bun.which("node") ?? "node"), { mode: 0o755 });
         await chmod(shim, 0o755);
