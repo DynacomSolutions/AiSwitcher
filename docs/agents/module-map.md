@@ -278,7 +278,7 @@ src/
                              then promptForIdentity and exec through ~/.local/bin/<tool> shim
                              with --identity/--pool; or start a local model (no identity)
     local/dispatch.ts          `ais local list|start`: local llama.cpp model (shared/local-models.ts)
-    browser/                  `ais browser ...`: admin.ts (approve/list/revoke/agent-token), extension.ts
+    browser/                  `ais browser ...`: admin.ts (approve/list/revoke/agent-token; tokens and bindings are per (provider, identity), see browser.md), extension.ts
                              (`extension path|update [--from=<zip>]`: atomic install of the release asset
                              ais-browser-extension.zip into ~/.ais/browser-extension), dispatch.ts,
                              headers.ts + src/browser/headers.ts (`headers`, one registry per tool, no cross-provider read; the session label order, agent folder and session id lookup are in src/browser/session-label.ts, see browser.md: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), mcp-config.ts (`mcp-config --tool=<provider>|all`: the `ais-browser` entry in the config file of each client, shapes in src/browser/clients.ts) and codex-config.ts (`codex-config`, the old name: calls mcp-config with `--tool=codex`), upload.ts (`upload`: files from

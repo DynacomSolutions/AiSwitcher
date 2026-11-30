@@ -75,8 +75,8 @@ export interface GatewayDeps {
    */
   log?: (line: string) => void;
   /** Member accounts of a swap pool, or undefined for an unknown pool. */
-  browserPoolMembers?(pool: string): Promise<string[] | undefined>;
-  browserIdentityExists?(identity: string): Promise<string | undefined>;
+  browserPoolMembers?(pool: string, provider?: string): Promise<string[] | undefined>;
+  browserIdentityExists?(identity: string, provider?: string): Promise<string | undefined>;
   /** Browser relay; the agent call routes are only mounted when present. */
   browserHub?: CallHub;
   /** Resolves per-chat browser tokens for `/browser/mcp`. Without it, chat tokens get 401. */

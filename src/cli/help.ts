@@ -167,12 +167,12 @@ export const HELP: Record<string, HelpNode> = {
     desc: "AIS Browser: bind Chrome extensions to an identity or swap pool; agent tokens",
     examples: ["ais browser approve ABCD2345 --identity=work --name=work-chrome"],
     subs: {
-      approve: sub("ais browser approve <code> (--identity=<id> | --pool=<pool>) [--name=<n>]", "Approve a pairing code shown by the extension and bind that profile to the target"),
+      approve: sub("ais browser approve <code> (--identity=<id> | --pool=<pool>) [--provider=<provider>] [--name=<n>]", "Approve a pairing code shown by the extension and bind that profile to the target. With --provider the binding serves the agent tokens of that provider only (the same identity name under another provider is another identity). Without it the binding serves every provider that has the name"),
       list: sub("ais browser list [--json]", "List browser bindings"),
       revoke: sub("ais browser revoke <name>", "Revoke a browser binding and drop its connection"),
       "agent-token": sub(
-        "ais browser agent-token <identity> [--tool=<provider>] [--revoke]",
-        "Mint an agent token (replacing any earlier one); written to <configDir>/ais-browser-token (0600) in the registry folder of every provider that has the identity (claude, codex, kimi, grok, zai, opencode; --tool limits it to one) and to ~/.secrets as AIS_BROWSER_AGENT_<IDENTITY>_TOKEN, never printed. A Gemini login has no folder: it gets the server token and ~/.secrets only. --revoke removes it",
+        "ais browser agent-token <identity> [--tool=<provider>] [--revoke | --revoke-old]",
+        "Mint one agent token per provider that has the identity (replacing the earlier token of that provider only); each is written to <configDir>/ais-browser-token (0600) in the registry folder of its own provider (claude, codex, kimi, grok, zai, opencode; --tool limits it to one) and to ~/.secrets as AIS_BROWSER_AGENT_<PROVIDER>__<IDENTITY>_TOKEN, never printed. A Gemini login has no folder: it gets the server token and ~/.secrets only. A mint without --tool also revokes the old shared token from before providers once every token is written; if a write fails it keeps that token and prints the --revoke-old command. --revoke-old revokes only that old token and its ~/.secrets key. --revoke removes the tokens of every provider, or of --tool only",
       ),
       extension: sub(
         "ais browser extension path | update [--from=<zip>]",

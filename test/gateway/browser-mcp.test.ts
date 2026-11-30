@@ -60,7 +60,7 @@ beforeEach(async () => {
   metrics = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
   app = createGatewayApp({ store, now: () => new Date(), browserPoolMembers: async (p: string) => members[p], metrics, browserHub: hub } as never);
   const t = generateToken();
-  await inner.addAgentToken({ identity: "id1", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
+  await inner.addAgentToken({ provider: "claude", identity: "id1", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
   token = t.token;
 });
 
@@ -310,7 +310,7 @@ describe("cancel", () => {
 
   async function tokenFor(identity: string): Promise<string> {
     const t = generateToken();
-    await (store as unknown as MemoryGatewayStore).addAgentToken({ identity, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
+    await (store as unknown as MemoryGatewayStore).addAgentToken({ provider: "claude", identity, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
     return t.token;
   }
 

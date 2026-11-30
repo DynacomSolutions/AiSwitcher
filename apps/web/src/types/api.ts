@@ -613,7 +613,8 @@ export interface GatewayRotateResult {
 
 /* AIS Browser */
 
-export type BrowserTargetDto = { kind: "pool"; pool: string } | { kind: "identity"; identity: string };
+/** `provider` is absent on a binding from before providers: it serves every provider that has the name. */
+export type BrowserTargetDto = { kind: "pool"; pool: string; provider?: string } | { kind: "identity"; identity: string; provider?: string };
 
 export interface BrowserBindingDto {
   name: string;
