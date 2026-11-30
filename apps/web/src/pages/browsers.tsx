@@ -25,7 +25,8 @@ import { api } from "@/lib/api";
 import type { BrowserBindingDto, BrowserTargetDto } from "@/types/api";
 
 function targetText(t: BrowserTargetDto): string {
-  return t.kind === "pool" ? `pool: ${t.pool}` : `identity: ${t.identity}`;
+  const what = t.kind === "pool" ? `pool: ${t.pool}` : `identity: ${t.identity}`;
+  return t.provider ? `${what} (${t.provider})` : what;
 }
 
 function StateBadge({ binding }: { binding: BrowserBindingDto }) {
