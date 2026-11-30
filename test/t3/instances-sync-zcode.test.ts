@@ -7,7 +7,7 @@ import { acpRelayPaths, zcodeLauncherPath, zcodeLauncherSource } from "../../src
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
 import type { GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
-import { ZCODE_API_TYPE, ZCODE_PROVIDER_ID, zcodeProviderFileText } from "../../src/t3/instances/zcode.ts";
+import { ZCODE_API_TYPE, ZCODE_PROVIDER_ID, zcodeProviderFileIssues, zcodeProviderFileText } from "../../src/t3/instances/zcode.ts";
 
 const ROOT = "https://gw.example/gateway";
 const TOKEN = "aisg_SYNTHETIC_FIXTURE_zcode";
@@ -16,6 +16,7 @@ const ID = "t3-zai-pool-acp";
 const ZAI: GatewayApp = { name: "t3-zai-pool", provider: "zai", target: { kind: "pool" }, state: "active" };
 const URL = `${ROOT}/t3-zai-pool`;
 let home: string;
+let ACP: string;
 let secrets: string;
 let settingsPath: string;
 let clock = 1_700_000_000_000;
@@ -25,8 +26,11 @@ const folder = () => join(home, ".t3", "gateway", ID);
 const providerFile = () => join(folder(), ".zcode", "v2", "provider_config.json");
 const readProvider = async () => JSON.parse(await readFile(providerFile(), "utf8"));
 /** The rows of the Z.AI instance (a run also reports the key order of the instances). */
+const NO_FETCH = undefined as unknown as typeof fetch;
 const run = async (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  (await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => (clock += 5000), ...extra })).filter((i) => i.id === ID);
+  (await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => (clock += 5000), fetch: gateway(MODELS).fetchImpl, ...extra })).filter((i) => i.id === ID);
+/** The keys of an object in file order. */
+const keys = (o: unknown): string[] => Object.keys(o as object);
 const rule = (cfg: any) => cfg.config.providerConfigRules.providerRules.find((r: any) => r.providerId === ZCODE_PROVIDER_ID);
 
 /** A gateway model list in the shape of `GET <app>/models`, with the fetch calls it saw. */
@@ -42,10 +46,13 @@ const MODELS = { data: [{ id: "model-a", context_length: 200000, limit: { output
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "t3-zcode-"));
+  ACP = join(home, ".ais", "npm", "bin", "zcode-acp");
   secrets = join(home, "secrets");
   await writeFile(secrets, `AIS_GATEWAY_APP_T3_ZAI_POOL_TOKEN=${TOKEN}\n`);
   settingsPath = join(home, ".t3", "userdata", "settings.json");
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+  await mkdir(join(home, ".ais", "npm", "bin"), { recursive: true });
+  await writeFile(ACP, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   await writeFile(settingsPath, JSON.stringify({ providerInstances: { "t3-zcode-org-acp": { driver: "acpRegistry", enabled: true, config: { source: "local", commandPath: "/x/own-launcher" } } } }, null, 2) + "\n", { mode: 0o600 });
 });
 afterEach(() => rm(home, { recursive: true, force: true }));
@@ -61,6 +68,7 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
       { name: "ZCODE_HOME", value: join(folder(), ".zcode"), sensitive: false },
       { name: "ZCODE_GATEWAY_URL", value: URL, sensitive: false },
       { name: "ZCODE_ENDPOINT_ORIGIN", value: URL, sensitive: false },
+      { name: "ZCODE_PROVIDER", value: "ais-gateway", sensitive: false },
     ]);
     expect(basename(entry.environment[0].value)).toBe(".zcode");
     const text = JSON.stringify(await settings());
@@ -68,13 +76,66 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
     expect(text).not.toMatch(/glm-acp-agent|ACP_GLM|Z_AI_API_KEY/);
   });
 
-  test("the provider file: the gateway app, the app token, the anthropic-messages style, mode 0600, no model before the gateway answers", async () => {
+  test("the provider file: the gateway app, the app token, the anthropic-messages style, mode 0600", async () => {
     await run();
     const cfg = await readProvider();
     expect(cfg.schemaVersion).toBe(1);
-    expect(rule(cfg).config).toMatchObject({ group: "standard-personal", access: { type: "api-key", apiKey: TOKEN }, api: { type: ZCODE_API_TYPE, baseUrl: URL }, personalModelIds: [], modelOrder: [] });
+    expect(rule(cfg).config).toMatchObject({ group: "standard-personal", access: { type: "api-key", apiKey: TOKEN }, api: { type: ZCODE_API_TYPE, baseUrl: URL }, personalModelIds: ["model-a", "model-b"] });
     expect(ZCODE_API_TYPE).toBe("anthropic-messages");
     expect((await stat(providerFile())).mode & 0o777).toBe(0o600);
+  });
+
+  test("the file passes the strict schema of the ZCode CLI: both rule lists, no unknown key (ZCode 3.18.2 rejects a file with only providerModelRules)", async () => {
+    await run();
+    const cfg = await readProvider();
+    expect(zcodeProviderFileIssues(cfg)).toEqual([]);
+    expect(cfg.config.modelConfigRules.manualProviderModelRules).toEqual([]);
+    expect(keys(cfg.config.modelConfigRules)).toEqual(["providerModelRules", "manualProviderModelRules"]);
+    // The check itself sees what the CLI rejects.
+    const noManual = JSON.parse(JSON.stringify(cfg));
+    delete noManual.config.modelConfigRules.manualProviderModelRules;
+    expect(zcodeProviderFileIssues(noManual).join("\n")).toContain("manualProviderModelRules is required");
+    expect(zcodeProviderFileIssues({ ...cfg, extra: 1 }).join("\n")).toContain('unknown key "extra"');
+    const noModelRules = JSON.parse(JSON.stringify(cfg));
+    delete noModelRules.config.modelConfigRules;
+    expect(zcodeProviderFileIssues(noModelRules).join("\n")).toContain("modelConfigRules is required");
+    const badRule = JSON.parse(JSON.stringify(cfg));
+    rule(badRule).config.builtinModelIds = ["x"];
+    expect(zcodeProviderFileIssues(badRule).join("\n")).toContain('unknown key "builtinModelIds"');
+  });
+
+  test("the file is written in the key order of the CLI's own encoding, so the CLI does not rewrite it", async () => {
+    await run();
+    const cfg = await readProvider();
+    expect(keys(cfg)).toEqual(["schemaVersion", "config"]);
+    expect(keys(cfg.config)).toEqual(["providerConfigRules", "modelConfigRules", "defaultModelSelection"]);
+    const r = rule(cfg);
+    expect(keys(r)).toEqual(["providerId", "providerName", "config"]);
+    expect(keys(r.config)).toEqual(["group", "access", "api", "personalModelIds", "modelOrder"]);
+    expect(keys(r.config.access)).toEqual(["type", "apiKey"]);
+    expect(keys(r.config.api)).toEqual(["type", "baseUrl"]);
+    expect(keys(cfg.config.modelConfigRules.providerModelRules[0])).toEqual(["modelId", "config", "providerId"]);
+    // A file in another order, or without the manual list, is brought to this form, and a second run leaves it.
+    const messy = { config: { modelConfigRules: { providerModelRules: [] }, providerConfigRules: cfg.config.providerConfigRules }, schemaVersion: 1 };
+    await writeFile(providerFile(), JSON.stringify(messy), { mode: 0o600 });
+    await run();
+    const fixed = await readFile(providerFile(), "utf8");
+    expect(keys(JSON.parse(fixed).config)).toEqual(["providerConfigRules", "modelConfigRules", "defaultModelSelection"]);
+    expect(zcodeProviderFileIssues(JSON.parse(fixed))).toEqual([]);
+    await run();
+    expect(await readFile(providerFile(), "utf8")).toBe(fixed);
+  });
+
+  test("an existing manualProviderModelRules stays", async () => {
+    await run();
+    const cfg = await readProvider();
+    const manual = { modelId: "mine", providerId: "other", config: { enabled: true } };
+    cfg.config.modelConfigRules.manualProviderModelRules = [manual];
+    await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
+    await run({ fetch: gateway({ data: [{ id: "model-a" }, { id: "model-c" }] }).fetchImpl });
+    const after = await readProvider();
+    expect(after.config.modelConfigRules.manualProviderModelRules).toEqual([manual]);
+    expect(zcodeProviderFileIssues(after)).toEqual([]);
   });
 
   test("the legacy v2/config.json is never written: its key would go to a Z.AI quota host", async () => {
@@ -97,13 +158,13 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
     expect(rule(cfg).config.personalModelIds).toEqual(["model-a", "model-b"]);
     expect(rule(cfg).config.modelOrder).toEqual(["model-a", "model-b"]);
     expect(cfg.config.modelConfigRules.providerModelRules).toEqual([
-      { modelId: "model-a", providerId: ZCODE_PROVIDER_ID, config: { properties: { contextWindow: 200000 }, optionSpecs: { maxOutputTokens: { max: 8192 } } } },
-      { modelId: "model-b", providerId: ZCODE_PROVIDER_ID, config: {} },
+      { modelId: "model-a", config: { properties: { contextWindow: 200000 }, optionSpecs: { maxOutputTokens: { max: 8192 } } }, providerId: ZCODE_PROVIDER_ID },
+      { modelId: "model-b", config: {}, providerId: ZCODE_PROVIDER_ID },
     ]);
     expect(cfg.config.defaultModelSelection).toEqual({ providerId: ZCODE_PROVIDER_ID, modelId: "model-a" });
   });
 
-  test("a gateway that does not answer leaves the lists of the file as they are and says so", async () => {
+  test("a gateway that does not answer leaves a file that has models as it is and says so", async () => {
     await run({ fetch: gateway(MODELS).fetchImpl });
     const before = await readFile(providerFile(), "utf8");
     const items = await run({ fetch: gateway({}, 503).fetchImpl });
@@ -111,6 +172,33 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
     expect(items[0]!.detail).toContain("HTTP 503");
     expect(items[0]!.detail).not.toContain(TOKEN);
     expect(await readFile(providerFile(), "utf8")).toBe(before);
+  });
+
+  test("no model list and no models in the file: a new entry is not made, and nothing is written", async () => {
+    for (const fetchImpl of [gateway({}, 503).fetchImpl, gateway({ data: [] }).fetchImpl, NO_FETCH]) {
+      const items = await run({ fetch: fetchImpl });
+      expect(items[0]!.status).toBe("skipped");
+      expect(items[0]!.detail).toContain("no model list");
+      expect(items[0]!.detail).not.toContain(TOKEN);
+    }
+    await expect(stat(folder())).rejects.toThrow();
+    expect((await settings()).providerInstances[ID]).toBeUndefined();
+  });
+
+  test("the gateway is down: an entry of the earlier glm-acp-agent form stays as it is (the bridge would fall back to a vendor default model)", async () => {
+    const s = await settings();
+    const old = { driver: "acpRegistry", enabled: true, config: { source: "registry", agentId: "glm-acp-agent", commandPath: "/x/zai" }, environment: [{ name: "ACP_GLM_BASE_URL", value: URL, sensitive: false }] };
+    s.providerInstances[ID] = old;
+    await writeFile(settingsPath, JSON.stringify(s));
+    for (const extra of [{}, { onlyMissing: true }]) {
+      const items = await run({ fetch: gateway({}, 503).fetchImpl, ...extra });
+      expect(items[0]!.status).toBe("skipped");
+      expect((await settings()).providerInstances[ID]).toEqual(old);
+    }
+    await expect(stat(folder())).rejects.toThrow();
+    // The gateway answers: the entry is moved.
+    expect((await run()).map((i) => i.status)).toEqual(["updated"]);
+    expect((await settings()).providerInstances[ID].config.agentId).toBeUndefined();
   });
 
   test("a second run changes nothing; a rotated token changes the provider file only", async () => {
@@ -164,14 +252,57 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
 });
 
 describe("host launcher", () => {
-  test("it names the provider file and starts the ZCode ACP server; mode 0755", async () => {
+  test("it names the provider file and starts the ZCode ACP server by its absolute path; mode 0755", async () => {
     await run();
     const path = join(folder(), "zcode-launch");
     const text = await readFile(path, "utf8");
     expect(text).toContain(`export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE='${providerFile()}'`);
-    expect(text).toContain('exec zcode-acp server "$@"');
+    expect(text).toContain(`exec '${ACP}' server "$@"`);
+    expect(text).not.toMatch(/exec zcode-acp/);
     expect(text).not.toContain(TOKEN);
     expect((await stat(path)).mode & 0o777).toBe(0o755);
+  });
+
+  test("it pins the provider, drops proxy variables and shortens a long TMPDIR (the ZCode backend socket path must stay under 62 characters)", async () => {
+    await run();
+    const path = join(folder(), "zcode-launch");
+    const text = await readFile(path, "utf8");
+    expect(text).toContain("export ZCODE_PROVIDER=ais-gateway");
+    expect(text).toContain("unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy");
+    // Run it with a stub server that prints what it sees.
+    await writeFile(ACP, '#!/bin/sh\necho "$TMPDIR|$ZCODE_PROVIDER|${HTTPS_PROXY:-none}|$1"\n', { mode: 0o755 });
+    const out = async (env: Record<string, string>) => {
+      const p = Bun.spawn(["/bin/sh", path], { env: { PATH: "/usr/bin:/bin", ...env }, stdout: "pipe", stderr: "pipe" });
+      return (await new Response(p.stdout).text()).trim();
+    };
+    const long = `/var/folders/${"x".repeat(60)}/T`;
+    expect(await out({ TMPDIR: long, HTTPS_PROXY: "http://p.example:1" })).toBe("/tmp|ais-gateway|none|server");
+    expect(await out({ TMPDIR: long, XDG_RUNTIME_DIR: "/tmp", HTTPS_PROXY: "http://p.example:1" })).toBe("/tmp|ais-gateway|none|server");
+    expect(await out({ TMPDIR: "/tmp" })).toBe("/tmp|ais-gateway|none|server");
+  });
+
+  test("zcode-acp is not installed: the migration is skipped with a reason, and a working entry stays", async () => {
+    await rm(ACP);
+    // PATH holds a folder with no zcode-acp.
+    const items = await run({ env: { PATH: join(home, "nowhere") } });
+    expect(items[0]!.status).toBe("skipped");
+    expect(items[0]!.detail).toContain("zcode-acp is not installed");
+    await expect(stat(folder())).rejects.toThrow();
+    const s = await settings();
+    const old = { driver: "acpRegistry", enabled: true, config: { source: "registry", agentId: "glm-acp-agent", commandPath: "/x/zai" }, environment: [] };
+    s.providerInstances[ID] = old;
+    await writeFile(settingsPath, JSON.stringify(s));
+    expect((await run({ env: { PATH: join(home, "nowhere") } }))[0]!.status).toBe("skipped");
+    expect((await settings()).providerInstances[ID]).toEqual(old);
+  });
+
+  test("zcode-acp is found on PATH when it is not in the managed npm folder", async () => {
+    await rm(ACP);
+    const bin = join(home, "pathbin");
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "zcode-acp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    expect((await run({ env: { PATH: `${join(home, "nowhere")}:${bin}` } }))[0]!.status).toBe("created");
+    expect(await readFile(join(folder(), "zcode-launch"), "utf8")).toContain(`exec '${join(bin, "zcode-acp")}' server`);
   });
 
   test("the relay launcher of `ais gateway t3-acp` for it stays as commandPath; the relay launcher of another original does not", async () => {
@@ -222,7 +353,7 @@ describe("pod", () => {
     const entry = (await settings()).providerInstances[ID];
     expect(entry).toMatchObject({ displayName: "Mine", enabled: false, config: { source: "local", commandPath: "/opt/agents/zcode", commandArgs: [] } });
     expect(entry.config.agentId).toBeUndefined();
-    expect(entry.environment.map((e: { name: string }) => e.name)).toEqual(["ZCODE_HOME", "ZCODE_GATEWAY_URL", "ZCODE_ENDPOINT_ORIGIN"]);
+    expect(entry.environment.map((e: { name: string }) => e.name)).toEqual(["ZCODE_HOME", "ZCODE_GATEWAY_URL", "ZCODE_ENDPOINT_ORIGIN", "ZCODE_PROVIDER"]);
     // Now it is the new form: only-missing leaves it alone.
     const text = await readFile(settingsPath, "utf8");
     expect((await run({ flavour: "pod", binaryDir: "/opt/agents", onlyMissing: true })).map((i) => i.status)).toEqual(["current"]);
@@ -241,10 +372,58 @@ describe("model list sync and audit", () => {
     const text = await readFile(providerFile(), "utf8");
     expect((await run({ flavour: "pod", binaryDir: "/opt/agents", fetch: gateway(MODELS).fetchImpl })).map((i) => i.status)).toEqual(["current"]);
     expect(await readFile(providerFile(), "utf8")).toBe(text);
+    expect(zcodeProviderFileIssues(JSON.parse(text))).toEqual([]);
+  });
+
+  test("a user-made instance (t3-zcode-own-acp) with a vendor rule is not called and not rewritten", async () => {
+    const own = join(home, "own");
+    await mkdir(join(own, "v2"), { recursive: true });
+    const file = join(own, "v2", "provider_config.json");
+    const vendor = JSON.stringify({ schemaVersion: 1, config: { providerConfigRules: { providerRules: [{ providerId: "vendor", config: { api: { type: "anthropic-messages", baseUrl: "https://vendor.example/api/anthropic" }, access: { type: "api-key", apiKey: "vendor-key-SYNTHETIC_FIXTURE" }, personalModelIds: ["old"] } }, { providerId: ZCODE_PROVIDER_ID, config: { api: { type: "anthropic-messages", baseUrl: "https://vendor.example/other" }, access: { type: "api-key", apiKey: "vendor-key-SYNTHETIC_FIXTURE" }, personalModelIds: ["old"] } }] }, modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] } } }, null, 2) + "\n";
+    await writeFile(file, vendor, { mode: 0o600 });
+    const launcher = join(own, "launch");
+    await writeFile(launcher, `#!/bin/sh\nexport ZCODE_PERSONAL_PROVIDER_CONFIG_FILE='${file}'\nexec zcode-acp server\n`, { mode: 0o755 });
+    const s = await settings();
+    s.providerInstances["t3-zcode-own-acp"] = { driver: "acpRegistry", enabled: true, config: { source: "local", commandPath: launcher }, environment: [{ name: "ZCODE_HOME", value: join(own), sensitive: false }, { name: "ZCODE_GATEWAY_URL", value: URL, sensitive: false }] };
+    await writeFile(settingsPath, JSON.stringify(s));
+    const gw = gateway(MODELS);
+    const results = await syncT3GatewayModels({ home, env: { AIS_GATEWAY_PROXY_URL: ROOT }, fetch: gw.fetchImpl });
+    expect(results.filter((r) => r.file === file)).toEqual([]);
+    expect(gw.calls.some((c) => c.url.includes("vendor.example"))).toBe(false);
+    expect(await readFile(file, "utf8")).toBe(vendor);
+  });
+
+  test("a managed instance: only the rule ais-gateway on the gateway origin is called", async () => {
+    await run();
+    const cfg = await readProvider();
+    cfg.config.providerConfigRules.providerRules.push({ providerId: "vendor", config: { api: { type: "anthropic-messages", baseUrl: "https://vendor.example/api" }, access: { type: "api-key", apiKey: "vendor-key-SYNTHETIC_FIXTURE" }, personalModelIds: ["keep"] } });
+    await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
+    const gw = gateway({ data: [{ id: "model-z" }] });
+    await syncT3GatewayModels({ home, env: {}, fetch: gw.fetchImpl });
+    expect(gw.calls).toEqual([{ url: `${URL}/models`, auth: `Bearer ${TOKEN}` }]);
+    const after = await readProvider();
+    expect(rule(after).config.personalModelIds).toEqual(["model-z"]);
+    expect(after.config.providerConfigRules.providerRules.find((r: any) => r.providerId === "vendor").config.personalModelIds).toEqual(["keep"]);
+    // The base URL of the gateway rule moves to another host: nothing is called.
+    rule(after).config.api.baseUrl = "https://vendor.example/api/anthropic";
+    await writeFile(providerFile(), JSON.stringify(after), { mode: 0o600 });
+    const gw2 = gateway(MODELS);
+    await syncT3GatewayModels({ home, env: {}, fetch: gw2.fetchImpl });
+    expect(gw2.calls).toEqual([]);
+  });
+
+  test("a launcher whose quoted provider file path has a space is read whole", async () => {
+    const { zcodeConfigPathFromLauncher } = await import("../../src/identities/t3-gateway-models.ts");
+    const spaced = "/home/example/my folder/o'brien/.zcode/v2/provider_config.json";
+    const single = `export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE='${spaced.replace(/'/g, `'\\''`)}'\n`;
+    expect(zcodeConfigPathFromLauncher(single, "/h")).toBe(spaced);
+    expect(zcodeConfigPathFromLauncher('export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE="/home/example/my folder/p.json"\n', "/h")).toBe("/home/example/my folder/p.json");
+    expect(zcodeConfigPathFromLauncher('export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE="$HOME/my folder/p.json"\n', "/h")).toBe("/h/my folder/p.json");
+    expect(zcodeConfigPathFromLauncher("export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=/plain/p.json\n", "/h")).toBe("/plain/p.json");
   });
 
   test("the audit passes for the entry and fails when the provider file names another host or a foreign key", async () => {
-    await run({ fetch: gateway(MODELS).fetchImpl });
+    await run();
     const audit = () => auditT3Instances({ apps: [ZAI], gatewayRoot: ROOT, home, env: {}, secretsPath: secrets });
     expect((await audit())[0]).toMatchObject({ id: ID, verdict: "pass", host: "gw.example", tokenSource: "gateway app t3-zai-pool" });
     const cfg = await readProvider();
@@ -257,6 +436,27 @@ describe("model list sync and audit", () => {
     rule(cfg).config.access.apiKey = "vendor-key-SYNTHETIC_FIXTURE";
     await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
     expect((await audit())[0]!.reason).toContain("a key without the gateway prefix");
+  });
+
+  test("the audit fails when .zcode/v2/config.json exists, when ZCODE_ENDPOINT_ORIGIN is missing, and when the CLI would reject the file", async () => {
+    await run();
+    const audit = () => auditT3Instances({ apps: [ZAI], gatewayRoot: ROOT, home, env: {}, secretsPath: secrets });
+    await writeFile(join(folder(), ".zcode", "v2", "config.json"), "{}", { mode: 0o600 });
+    expect((await audit())[0]).toMatchObject({ verdict: "fail" });
+    expect((await audit())[0]!.reason).toContain("v2/config.json");
+    await rm(join(folder(), ".zcode", "v2", "config.json"));
+    expect((await audit())[0]!.verdict).toBe("pass");
+    const s = await settings();
+    s.providerInstances[ID].environment = s.providerInstances[ID].environment.filter((e: { name: string }) => e.name !== "ZCODE_ENDPOINT_ORIGIN");
+    await writeFile(settingsPath, JSON.stringify(s));
+    expect((await audit())[0]!.reason).toContain("ZCODE_ENDPOINT_ORIGIN is not set");
+    await run();
+    const cfg = await readProvider();
+    delete cfg.config.modelConfigRules.manualProviderModelRules;
+    await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
+    const [row] = await audit();
+    expect(row!.verdict).toBe("fail");
+    expect(row!.reason).toContain("rejected by the CLI");
   });
 });
 
