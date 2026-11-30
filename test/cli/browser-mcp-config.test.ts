@@ -11,10 +11,13 @@ const root = mkdtempSync(join(tmpdir(), "ais-mcp-config-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const GW = "https://gw.example.test/gateway";
 const TOKEN = "aisg_SYNTHETIC_FIXTURE_agy_token";
-const deps = (out: string[], extra: object = {}) => ({ gatewayUrl: async () => GW, aisBinary: () => "/bin/ais", defaultDirs: async () => [], out: (l: string) => out.push(l), home: () => join(root, "home"), env: {}, ...extra });
+/** Folders the tests make count as registry folders of every provider (the real registry is not read). */
+const known: string[] = [];
+const deps = (out: string[], extra: object = {}) => ({ gatewayUrl: async () => GW, aisBinary: () => "/bin/ais", defaultDirs: async () => [], registryDirs: async () => known, out: (l: string) => out.push(l), home: () => join(root, "home"), env: {}, ...extra });
 const folder = (name: string, files: Record<string, string> = {}): string => {
   const d = join(root, name);
   mkdirSync(d, { recursive: true });
+  known.push(d);
   for (const [f, text] of Object.entries(files)) {
     mkdirSync(join(d, f, ".."), { recursive: true });
     writeFileSync(join(d, f), text);
@@ -22,6 +25,8 @@ const folder = (name: string, files: Record<string, string> = {}): string => {
   return d;
 };
 const read = (p: string): string => readFileSync(p, "utf8");
+/** Per-provider registry folders for the ownership tests. */
+const registryOf = { codex: [] as string[], grok: [] as string[] };
 
 test("grok: config.toml block with bearer_token_file, idempotent, check, remove", async () => {
   const d = folder("grok-a", { "config.toml": 'theme = "x"\n' });
@@ -118,15 +123,58 @@ test("a foreign ais-browser entry, a symlinked file and a non-JSON file are skip
   expect(out.join("\n")).toContain("symlink");
 });
 
-test("a folder of another provider is skipped for every tool", async () => {
+test("a named folder that does not belong to the tool is a usage error, and nothing is written", async () => {
   const out: string[] = [];
   const k = folder("t3-kimi-pool-acp", { "config.toml": "x = 1\n" });
-  expect(await runMcpConfig([k], { tool: "codex" }, deps(out))).toBe(false);
+  await expect(runMcpConfig([k], { tool: "codex" }, deps(out))).rejects.toThrow(/does not belong to --tool=codex/);
   expect(read(join(k, "config.toml"))).toBe("x = 1\n");
   const c = folder("t3-codex-alpha");
-  expect(await runMcpConfig([c], { tool: "grok" }, deps(out))).toBe(false);
-  expect(out.join("\n")).toContain("belongs to kimi");
-  expect(out.join("\n")).toContain("belongs to codex");
+  await expect(runMcpConfig([c], { tool: "grok" }, deps(out))).rejects.toThrow(CliUsageError);
+  // A folder in no registry and no T3 folder is refused too (the Codex folder of a person who named it by hand).
+  const stray = join(root, "stray-codex");
+  mkdirSync(stray, { recursive: true });
+  writeFileSync(join(stray, "auth.json"), "{}");
+  await expect(runMcpConfig([stray], { tool: "codex" }, deps(out))).rejects.toThrow(/does not belong/);
+  await expect(runMcpConfig([stray], { tool: "all" }, deps(out))).rejects.toThrow(/does not belong to any provider/);
+  expect(() => readFileSync(join(stray, "config.toml"))).toThrow();
+});
+
+test("--tool=all on one Codex folder writes only the Codex block, and --check passes", async () => {
+  const d = folder("all-codex", { "auth.json": "{}" });
+  registryOf.codex.push(d);
+  const out: string[] = [];
+  const registry = async (p: string) => (registryOf[p as keyof typeof registryOf] ?? []) as string[];
+  const dd = deps(out, { registryDirs: registry });
+  expect(await runMcpConfig([d], { tool: "all" }, dd)).toBe(true);
+  const text = read(join(d, "config.toml"));
+  expect(text).toContain("http_headers_helper");
+  expect(text).not.toContain("bearer_token_file");
+  for (const f of ["opencode.json", "mcp.json", "crush.json"]) expect(() => readFileSync(join(d, f))).toThrow();
+  expect(await runMcpConfig([d], { tool: "all", check: true }, dd)).toBe(true);
+  expect(read(join(d, "config.toml"))).toBe(text);
+});
+
+test("Codex --remove keeps a Grok block in the same file, and Grok keeps a Codex block", async () => {
+  const d = folder("both-blocks", { "auth.json": "{}" });
+  registryOf.codex.push(d);
+  registryOf.grok.push(d);
+  const out: string[] = [];
+  const dd = deps(out, { registryDirs: async (p: string) => (registryOf[p as keyof typeof registryOf] ?? []) as string[] });
+  const { codexBlock } = await import("../../src/browser/clients.ts");
+  const { fileClients } = await import("../../src/browser/clients.ts");
+  const grokBlock = (fileClients("grok")[0]!.render({ gateway: GW, ais: "/bin/ais", dir: d, tokenFile: join(d, "t"), tokenFileExplicit: false }) as { block: string }).block;
+  writeFileSync(join(d, "config.toml"), `a = 1\n\n${codexBlock(GW, "/bin/ais", d)}\n${grokBlock}`);
+  expect(await runMcpConfig([d], { tool: "codex", remove: true }, dd)).toBe(true);
+  const after = read(join(d, "config.toml"));
+  expect(after).toContain("bearer_token_file");
+  expect(after).not.toContain("http_headers_helper");
+  // Grok --remove on a file with a Codex block leaves the Codex block.
+  writeFileSync(join(d, "config.toml"), `a = 1\n\n${codexBlock(GW, "/bin/ais", d)}`);
+  expect(await runMcpConfig([d], { tool: "grok", remove: true }, dd)).toBe(true);
+  expect(read(join(d, "config.toml"))).toContain("http_headers_helper");
+  // Grok write on a Codex block is skipped, never merged.
+  expect(await runMcpConfig([d], { tool: "grok" }, dd)).toBe(false);
+  expect(read(join(d, "config.toml"))).not.toContain("bearer_token_file");
 });
 
 test("--tool=all and a ACP-only tool: claude and relay clients need no file; a bad tool is a usage error", async () => {
@@ -148,18 +196,12 @@ test("default folders come from the client's registry list", async () => {
 test("ais browser mcp-config and the codex-config alias write the same Codex block", async () => {
   const a = folder("alias-a", { "config.toml": 'm = "x"\n' });
   const b = folder("alias-b", { "config.toml": 'm = "x"\n' });
-  const run = (sub: string, dir: string, flags: string[]) => {
-    const { positionals, flags: f } = parseArgs([sub, dir, ...flags]);
-    return runBrowserCommand(positionals, f, { out: () => {} });
-  };
-  const saved = process.env.AIS_GATEWAY_PROXY_URL;
-  process.env.AIS_GATEWAY_PROXY_URL = GW;
-  try {
-    await run("mcp-config", a, ["--tool=codex"]);
-    await run("codex-config", b, []);
-  } finally {
-    if (saved === undefined) delete process.env.AIS_GATEWAY_PROXY_URL;
-    else process.env.AIS_GATEWAY_PROXY_URL = saved;
-  }
+  const out: string[] = [];
+  const { runCodexConfig } = await import("../../src/cli/browser/codex-config.ts");
+  expect(await runMcpConfig([a], { tool: "codex" }, deps(out))).toBe(true);
+  expect(await runCodexConfig([b], {}, deps(out))).toBe(true);
   expect(read(join(a, "config.toml")).replaceAll(a, "D")).toBe(read(join(b, "config.toml")).replaceAll(b, "D"));
+  // The command dispatches both names.
+  const { positionals } = parseArgs(["mcp-config", a, "--tool=nope"]);
+  await expect(runBrowserCommand(positionals, { tool: "nope" }, { out: () => {} })).rejects.toBeInstanceOf(CliUsageError);
 });

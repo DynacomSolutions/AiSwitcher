@@ -17,7 +17,7 @@ import { join } from "node:path";
 import type { GatewayProvider } from "../gateway/types.ts";
 import { CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, OPENCODE_CONFIG, ZAI_CONFIG } from "../identities/tool-configs.ts";
 import type { ToolConfig } from "../identities/types.ts";
-import { tomlBlock, tomlString } from "./entry-file.ts";
+import { CODEX_MARKERS, GROK_MARKERS, tomlBlock, tomlString, type Markers } from "./entry-file.ts";
 import { launchHeaders } from "./mcp-launch.ts";
 
 export type BrowserTool = GatewayProvider;
@@ -75,6 +75,8 @@ export interface FileClient {
   /** The file format. A JSON client has `jsonPath`, the key path of its entry. */
   format: "toml" | "json";
   jsonPath?: string[];
+  /** TOML clients: the marker pair of the managed block. Each TOML client has its own. */
+  markers?: Markers;
   /** The files of an agent folder that hold the entry. `home` is the user's home (the second agy path). */
   targets(dir: string, home: string, pod: boolean): string[];
   /** The client has no file or env source for a token: the entry holds the token text (a 0600 file, pod use). */
@@ -117,6 +119,7 @@ const codex: FileClient = {
   id: "codex",
   provider: "codex",
   format: "toml",
+  markers: CODEX_MARKERS,
   t3Prefix: "t3-codex-",
   targets: (dir) => [join(dir, "config.toml")],
   render: (i) => ({ format: "toml", block: codexBlock(i.gateway, i.ais, i.dir, i.tokenFileExplicit ? i.tokenFile : undefined) }),
@@ -127,10 +130,11 @@ const grok: FileClient = {
   id: "grok",
   provider: "grok",
   format: "toml",
+  markers: GROK_MARKERS,
   t3Prefix: "t3-grok-",
   targets: (dir) => [join(dir, "config.toml")],
   // `bearer_token_file` is read on every request, so a new token needs no restart. No `auth`, `grok_com_config` or `endpoints` key: they empty T3's Grok limit panel.
-  render: (i) => ({ format: "toml", block: tomlBlock([`[mcp_servers.${SERVER_NAME}]`, `url = ${tomlString(gatewayUrl(i.gateway))}`, `bearer_token_file = ${tomlString(i.tokenFile)}`]) }),
+  render: (i) => ({ format: "toml", block: tomlBlock([`[mcp_servers.${SERVER_NAME}]`, `url = ${tomlString(gatewayUrl(i.gateway))}`, `bearer_token_file = ${tomlString(i.tokenFile)}`], GROK_MARKERS) }),
 };
 
 // OpenCode 2.x shape: `mcp.servers.<name>`. The 1.x shape (`mcp.<name>`) differs and is not written.

@@ -40,7 +40,7 @@ test("golden: Grok reads the token from a file on every request", () => {
   const e = client("grok").render(input);
   expect(e).toEqual({
     format: "toml",
-    block: ["# >>> ais-browser (managed by ais browser codex-config) >>>", "[mcp_servers.ais-browser]", 'url = "https://gw.example.test/gateway/browser/mcp"', 'bearer_token_file = "/run/ais-browser/token"', "# <<< ais-browser <<<", ""].join("\n"),
+    block: ["# >>> ais-browser (managed by ais browser mcp-config, grok) >>>", "[mcp_servers.ais-browser]", 'url = "https://gw.example.test/gateway/browser/mcp"', 'bearer_token_file = "/run/ais-browser/token"', "# <<< ais-browser (grok) <<<", ""].join("\n"),
   });
   // Keys that empty T3's Grok limit panel are never written.
   expect(JSON.stringify(e)).not.toMatch(/grok_com_config|endpoints|\bauth\b/);

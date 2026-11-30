@@ -184,7 +184,7 @@ export const HELP: Record<string, HelpNode> = {
       ),
       "mcp-config": sub(
         "ais browser mcp-config --tool=<provider>|all [<folder>...] [--check] [--remove] [--pod] [--token-file=<path>] [--gateway=<url>]",
-        "Writes the ais-browser MCP server in the config file of each agent folder, in the shape its client reads: Codex and Grok config.toml block, OpenCode opencode.json, Kimi mcp.json, Z.ai crush.json, Gemini (agy) mcp_config.json. No token is written, except the 0600 agy file. Kimi, ZCode and glm ACP agents and Claude need no file (the relay or the plugin adds the server). Skips a folder of another provider, a file with its own ais-browser entry and a symlink. --check reports only, --remove deletes the entry, --pod is for agent pods (folders named, created when missing, token file from AIS_BROWSER_AGENT_TOKEN_FILE)",
+        "Writes the ais-browser MCP server in the config file of each agent folder, in the shape its client reads: Codex and Grok config.toml block, OpenCode opencode.json, Kimi mcp.json, Z.ai crush.json, Gemini (agy) mcp_config.json. No token is written, except the 0600 agy file. Kimi, ZCode and glm ACP agents and Claude need no file (the relay or the plugin adds the server). A named folder must be a T3 instance folder of the tool or a config folder in its registry, else usage error (nothing is written). --tool=all applies each client to its own provider's folders only. Skips a file with its own ais-browser entry and a symlink. --check reports only, --remove deletes the entry, --pod is for agent pods (folders named, created when missing, token file from AIS_BROWSER_AGENT_TOKEN_FILE)",
       ),
       "codex-config": sub(
         "ais browser codex-config [<codex home>...] [--check] [--remove]",

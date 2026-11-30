@@ -11,13 +11,22 @@
 export const BEGIN = "# >>> ais-browser (managed by ais browser codex-config) >>>";
 export const END = "# <<< ais-browser <<<";
 
-/** `text` without the managed block. */
-export function stripBlock(text: string): string {
-  const a = text.indexOf(BEGIN);
+/** The marker lines of a managed block. Each TOML client has its own pair, so one client never strips another's block. */
+export interface Markers {
+  begin: string;
+  end: string;
+}
+/** Codex keeps the first marker pair: blocks written by earlier builds carry it. */
+export const CODEX_MARKERS: Markers = { begin: BEGIN, end: END };
+export const GROK_MARKERS: Markers = { begin: "# >>> ais-browser (managed by ais browser mcp-config, grok) >>>", end: "# <<< ais-browser (grok) <<<" };
+
+/** `text` without the managed block of `markers`. */
+export function stripBlock(text: string, markers: Markers = CODEX_MARKERS): string {
+  const a = text.indexOf(markers.begin);
   if (a < 0) return text;
-  const e = text.indexOf(END, a);
+  const e = text.indexOf(markers.end, a);
   if (e < 0) return text;
-  return `${text.slice(0, a)}${text.slice(e + END.length).replace(/^\n/, "")}`.replace(/\n{3,}/g, "\n\n");
+  return `${text.slice(0, a)}${text.slice(e + markers.end.length).replace(/^\n/, "")}`.replace(/\n{3,}/g, "\n\n");
 }
 
 /**
@@ -25,11 +34,11 @@ export function stripBlock(text: string): string {
  * (`[mcp_servers.ais-browser]`, `['ais-browser']`, `["ais-browser"]`, also sub-tables), an inline entry under `[mcp_servers]`,
  * or a dotted key (`mcp_servers.ais-browser.url = ...`, `mcp_servers."ais-browser" = {...}`).
  */
-export function hasForeignEntry(text: string): boolean {
+export function hasForeignEntry(text: string, markers: Markers = CODEX_MARKERS): boolean {
   const name = `(?:ais-browser|"ais-browser"|'ais-browser')`;
   const header = new RegExp(`^\\s*\\[\\s*mcp_servers\\s*\\.\\s*${name}\\s*[\\].]`, "m");
   const dotted = new RegExp(`^\\s*mcp_servers\\s*\\.\\s*${name}\\s*[.=]`, "m");
-  const rest = stripBlock(text);
+  const rest = stripBlock(text, markers);
   if (header.test(rest) || dotted.test(rest)) return true;
   // An inline entry inside a `[mcp_servers]` table.
   let inServers = false;
@@ -43,14 +52,14 @@ export function hasForeignEntry(text: string): boolean {
 }
 
 /** `text` with the managed block replaced by `block`, or removed when `block` is undefined. */
-export function applyBlock(text: string, block: string | undefined): string {
-  const base = stripBlock(text).replace(/\n*$/, "\n");
+export function applyBlock(text: string, block: string | undefined, markers: Markers = CODEX_MARKERS): string {
+  const base = stripBlock(text, markers).replace(/\n*$/, "\n");
   return block ? `${base === "\n" ? "" : `${base}\n`}${block}` : base === "\n" ? "" : base;
 }
 
 /** The managed block for a TOML client: the table lines between the two markers. */
-export function tomlBlock(lines: string[]): string {
-  return [BEGIN, ...lines, END, ""].join("\n");
+export function tomlBlock(lines: string[], markers: Markers = CODEX_MARKERS): string {
+  return [markers.begin, ...lines, markers.end, ""].join("\n");
 }
 
 /** A JSON string literal, which is also a valid TOML basic string for the values used here. */

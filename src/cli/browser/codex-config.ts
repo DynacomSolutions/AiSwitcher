@@ -11,6 +11,7 @@ export interface CodexConfigDeps {
   /** Codex folders to manage when none are named. */
   defaultHomes: () => Promise<string[]>;
   out: McpConfigDeps["out"];
+  registryDirs: McpConfigDeps["registryDirs"];
 }
 
 /**
