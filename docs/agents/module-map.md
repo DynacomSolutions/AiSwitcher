@@ -519,6 +519,11 @@ src/
                             Bedrock columns read through this one
                             implementation, so the two reconcile by
                             construction (see the spend guard case study)
+    local-day.ts            local calendar days as YYYY-MM-DD (localDay,
+                            localMonthStartDay, localNextDay): the Cost
+                            Explorer windows of the usage report and the spend
+                            guard use these, never an ISO (UTC) slice of a
+                            local date, which is a day off east of UTC
     migrate-ais-home.ts       self-healing, idempotent relocation of that data
                             from its old scattered locations (~/.cache/ais,
                             ~/.config/ais, ~/.local/share/ais/npm) into ~/.ais,

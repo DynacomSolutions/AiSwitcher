@@ -10,6 +10,7 @@ import {
   type CostExplorerWire,
 } from "../../../src/cli/usage/aws-bedrock-usage.ts";
 import type { Identity } from "../../../src/identities/types.ts";
+import { withTz, withTzAsync } from "../../support/with-tz.ts";
 import type { AsyncLocalEstimateDeps, LocalSpendRead } from "../../../src/shared/local-spend.ts";
 
 function identity(name = "acme-bedrock"): Identity {
@@ -34,6 +35,16 @@ describe("localMonthStartDay", () => {
     expect(localMonthStartDay(new Date(2026, 8, 1, 0, 0, 0))).toBe("2026-09-01");
     expect(localMonthStartDay(new Date(2026, 11, 31, 23, 59, 59))).toBe("2026-12-01");
     expect(localMonthStartDay(new Date(2026, 0, 1, 0, 0, 0))).toBe("2026-01-01");
+  });
+
+  test.each(["Asia/Bangkok", "America/New_York"])("%s: local midnight of the first of the month is that day, at the month and year edges", (tz) => {
+    // East of UTC, local midnight is the previous UTC day: an ISO slice would give the last day of the previous month.
+    withTz(tz, () => {
+      expect(localMonthStartDay(new Date(2026, 8, 1, 0, 0, 0))).toBe("2026-09-01");
+      expect(localMonthStartDay(new Date(2026, 8, 30, 23, 59, 59))).toBe("2026-09-01");
+      expect(localMonthStartDay(new Date(2026, 0, 1, 0, 0, 0))).toBe("2026-01-01");
+      expect(localMonthStartDay(new Date(2026, 11, 31, 23, 59, 59))).toBe("2026-12-01");
+    });
   });
 });
 
@@ -304,6 +315,25 @@ describe("fetchAwsBedrockUsage", () => {
     expect(realCost?.windowUsd).toBeCloseTo(34.2);
     expect(realCost?.note).toBeUndefined(); // real no longer trails the (zeroed) local estimate
     expect(dailyCostUsd).toEqual({ "2026-08-31": 30, "2026-09-09": 2.1, "2026-09-10": 2.1 });
+  });
+
+  test("east of UTC the month-to-date starts at the local month start: the last UTC day of the previous month is not counted", async () => {
+    // 2026-08-31T20:00Z is 03:00 on 1 September in Bangkok. The old UTC slice of the local month start gave "2026-08-31".
+    const { realCost } = await withTzAsync("Asia/Bangkok", () =>
+      fetchAwsBedrockUsage(identity(), {
+        awsProfileDeps: MAPPING_DEPS,
+        now: () => new Date("2026-08-31T20:00:00Z"),
+        costExplorer: {
+          async getCostAndUsage(granularity: "DAILY" | "MONTHLY") {
+            return granularity === "MONTHLY"
+              ? costWire([{ start: "2026-08-01", amount: "30.00" }, { start: "2026-09-01", amount: "1.50" }])
+              : costWire([{ start: "2026-08-31", amount: "30.00" }, { start: "2026-09-01", amount: "1.50" }]);
+          },
+        },
+        localSpend: () => ({ ...LOCAL_READ, usd: 0 }),
+      }),
+    );
+    expect(realCost?.monthToDateUsd).toBeCloseTo(1.5);
   });
 
   test("a Budgets failure drops the budget context but keeps the Cost Explorer figure", async () => {
