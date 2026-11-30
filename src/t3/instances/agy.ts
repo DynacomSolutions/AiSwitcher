@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
 import net from "node:net";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { BLOCKED_CONNECT_HOSTS } from "../../gateway/connect-guard.ts";
 
 /**
@@ -319,3 +320,35 @@ export function agyNativeBin(raw: string | undefined): string | undefined {
 
 /** The folder where the T3 server keeps the profile of one `antigravity` instance: `<T3 base dir>/userdata/providers/antigravity/<sha256 hex of the id>/antigravity-acp`. */
 export const t3AntigravityProfileDir = (t3Home: string, instanceId: string): string => join(t3Home, "userdata", "providers", "antigravity", createHash("sha256").update(instanceId).digest("hex"), "antigravity-acp");
+
+/** The file that T3 0.1.7 needs in the folder of the REAL path of the adapter (it passes it as `ANTIGRAVITY_HARNESS_PATH`). */
+export const AGY_HARNESS_FILE = "localharness_external";
+
+/**
+ * The check that T3 0.1.7 makes before it starts the adapter: the path resolves (`realpath`), the real file is a file with an
+ * execute bit, and an executable file `localharness_external` sits in the folder of the REAL path. Returns undefined when it
+ * passes, else one clear reason that names the path and the check that failed. Never throws.
+ */
+export async function agyNativeBinProblem(path: string): Promise<string | undefined> {
+  let real: string;
+  try {
+    real = await realpath(path);
+  } catch (e) {
+    return `${AGY_NATIVE_BIN_ENV} ${path} does not resolve (${(e as NodeJS.ErrnoException).code ?? "error"})`;
+  }
+  const exec = async (file: string): Promise<"missing" | "not a file" | "not executable" | undefined> => {
+    try {
+      const info = await stat(file);
+      if (!info.isFile()) return "not a file";
+      return (info.mode & 0o111) === 0 ? "not executable" : undefined;
+    } catch {
+      return "missing";
+    }
+  };
+  const bin = await exec(real);
+  if (bin !== undefined) return `${AGY_NATIVE_BIN_ENV} ${path}: the real file ${real} is ${bin}`;
+  const harness = join(dirname(real), AGY_HARNESS_FILE);
+  const h = await exec(harness);
+  if (h !== undefined) return `${AGY_NATIVE_BIN_ENV} ${path}: ${AGY_HARNESS_FILE} in the folder of the real file is ${h} (${harness})`;
+  return undefined;
+}

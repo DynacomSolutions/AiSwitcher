@@ -429,8 +429,20 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `ais upgrade` installs it only when a gemini T3 instance exists. A new agy release needs a new pin in a pull request.
 - **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
-  `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. Not set or empty: nothing changes and the
-  `-acp` entries stay as described above. A relative value fails the sync and the audit with a clear message, before any write.
+  `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
+  with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
+  **Not set or empty:** a node that never had the switch gets the `-acp` entries as before. A node that had it on gets the rollback:
+  the run plans the `-acp` entries and removes its native entries, but only when the `-acp` twin was made or is current in the same run.
+  A twin that was skipped or failed keeps the native entry, so a node never ends with no Gemini entry and never keeps both forms.
+  The rollback leaves `enableProviderUpdateChecks` as it is: the earlier value is not known, so AIS does not restore it.
+  **Adapter check.** Before any write, the sync makes the check that T3 0.1.7 makes: the path resolves (`realpath`), the real file
+  is a file with an execute bit, and an executable file `localharness_external` is in the folder of the REAL path. When one check
+  fails, the run goes on as if the switch were not set (the `-acp` entries are planned and kept, nothing native is written, no
+  top-level key is set) and reports one `failed` item named `AIS_GATEWAY_AGY_NATIVE_BIN` that gives the path and the failed check. It never
+  throws. The audit makes the same check and fails every native entry while it fails.
+  **Ownership.** With the switch on, an id `t3-gemini-<x>` without `-acp` is owned only when this run plans it, or when its entry has
+  `driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP` (`isNativeGeminiEntry`). A hand-made entry such as
+  `t3-gemini-mine` with another driver is never removed or changed.
   With the switch set, the plan for `gemini` holds one kind, `antigravity` (`src/t3/instances/plan.ts`, `geminiNative`), with ids
   `t3-gemini-pool` and `t3-gemini-<identity>`. The `acp-gemini` kind is not planned. The sync removes the old `t3-gemini-*-acp` entry of
   an instance with the usual removal path, once its native twin is made or current. A twin that is skipped or failed keeps the old entry.
@@ -439,7 +451,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   environment: [{name: "AIS_GATEWAY_AGY_APP", value: <gateway app name of the instance>, sensitive: false}]}`. `enabled: true` is
   required, because the T3 schema default is false. The sync keeps the keys that T3 or the user own (`displayName`, `enabled`,
   `accentColor`, other `config` keys). It removes `config.apiKey`, `gcpProject`, `gcpLocation`, `customModels` and every ACP key
-  (`command`, `commandPath`, `commandArgs`, `source`, `agentId`). The environment holds that one name only.
+  (`command`, `commandPath`, `commandArgs`, `source`, `agentId`, `authMethodId`, `distribution`). The environment holds that one name only.
   T3 starts `<binaryPath> --uid=` and speaks ACP. In a T3 pod that path is the cluster adapter, which starts the real `agy` in an
   agent pod. That pod holds the gateway URL and the placeholder login. T3 sends `authenticate` with `oauth-personal` and `agy` answers
   from the placeholder. The models and the `thought_level` option come from `agy` over ACP, so AIS holds no model list.
@@ -454,7 +466,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   absolute `binaryPath` equal to the switch, and exactly one `AIS_GATEWAY_AGY_APP` that is non-empty and names the planned app, with
   no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `HTTPS_PROXY` or `https_proxy`, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
-  exists in the T3 profile folder above. It prints the path of that file, never its content. A native row has no base URL host and
+  exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
   no token evidence: `host` and `token` read `none`. The audit of the `-acp` forms is unchanged.
   The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
   `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes

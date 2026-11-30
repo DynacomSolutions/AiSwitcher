@@ -6,7 +6,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNativeBin, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shownIn, t3AntigravityProfileDir } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNativeBin, agyNativeBinProblem, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shownIn, t3AntigravityProfileDir } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -327,18 +327,24 @@ function geminiReasons(ev: Evidence, gatewayHost: string): string[] {
 /** Names that a native entry must not hold: with any of them agy or T3 would reach Google or the public Gemini API on its own. */
 const NATIVE_FORBIDDEN_ENV = ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HTTPS_PROXY"];
 
-/** The login files in the T3 profile folder of a native instance (their paths, never their content). */
-async function nativeLoginFiles(dir: string): Promise<string[]> {
+/**
+ * The login files in the T3 profile folder of a native instance (their paths, never their content). A missing folder holds no login.
+ * Any other read error (for example `EACCES` on T3's 0700 folder) is reported, not read as "no login": the audit cannot see inside.
+ */
+async function nativeLoginFiles(dir: string): Promise<{ files: string[]; unreadable?: string }> {
   try {
-    return (await readdir(dir)).filter((n) => n === AGY_T3_LOGIN_FILE || LOGIN_FILE.test(n)).map((n) => join(dir, n));
-  } catch {
-    return []; // a missing folder holds no login
+    return { files: (await readdir(dir)).filter((n) => n === AGY_T3_LOGIN_FILE || LOGIN_FILE.test(n)).map((n) => join(dir, n)) };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { files: [] };
+    return { files: [], unreadable: dir };
   }
 }
 
 /** The verdict for a native entry (T3's `antigravity` driver). Pure: the login files found are an input. */
-export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string | undefined, loginFiles: readonly string[]): AuditRow {
+export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string | undefined, loginFiles: readonly string[], more: { unreadable?: string; adapterProblem?: string } = {}): AuditRow {
   const reasons: string[] = [];
+  if (more.adapterProblem !== undefined) reasons.push(`the adapter does not pass T3's check: ${more.adapterProblem}`);
+  if (more.unreadable !== undefined) reasons.push(`cannot read the T3 profile folder ${more.unreadable}`);
   const config = obj(entry.config);
   const driver = typeof entry.driver === "string" ? entry.driver : "unknown";
   if (driver !== "antigravity") reasons.push(`driver is ${driver}, not antigravity`);
@@ -434,14 +440,17 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
   const rows: AuditRow[] = [];
   // The native switch, as the sync reads it. A relative value throws, as in the sync.
   const nativeBin = agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
+  // The same adapter check as the sync. A failed check fails every native entry (the sync made none in that case).
+  const adapterProblem = nativeBin === undefined ? undefined : await agyNativeBinProblem(nativeBin);
   for (const p of planT3Instances(o.apps, { geminiNative: nativeBin !== undefined })) {
     const entry = obj(instances[p.id]);
     if (!entry) {
-      rows.push({ id: p.id, driver: "none", host: "none", tokenSource: "none", fingerprint: "", verdict: "fail", reason: "instance is not in settings.json" });
+      rows.push({ id: p.id, driver: "none", host: "none", tokenSource: "none", fingerprint: "", verdict: "fail", reason: `instance is not in settings.json${p.kind === "antigravity" && adapterProblem !== undefined ? ` (the adapter does not pass T3's check: ${adapterProblem})` : ""}` });
       continue;
     }
     if (p.kind === "antigravity") {
-      rows.push(judgeNative(p, entry, nativeBin, await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id))));
+      const login = await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id));
+      rows.push(judgeNative(p, entry, nativeBin, login.files, { ...(login.unreadable ? { unreadable: login.unreadable } : {}), ...(adapterProblem ? { adapterProblem } : {}) }));
       continue;
     }
     const folders = [join(root, p.id)];

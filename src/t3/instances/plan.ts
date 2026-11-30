@@ -106,14 +106,25 @@ export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions =
 
 const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
+/** True for a Gemini id without `-acp` (the native form). A hand-made `t3-gemini-*` entry has such an id too, see `isNativeGeminiEntry`. */
+export const isNativeGeminiId = (id: string): boolean => /^t3-gemini-.+/.test(id) && !id.endsWith("-acp") && !id.endsWith("-usage");
+
+/** True for an entry that this sync made in the native form: driver `antigravity` and an environment item named `AIS_GATEWAY_AGY_APP`. */
+export function isNativeGeminiEntry(entry: unknown): boolean {
+  const o = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : undefined;
+  if (o?.driver !== "antigravity" || !Array.isArray(o.environment)) return false;
+  return o.environment.some((e) => typeof e === "object" && e !== null && (e as Record<string, unknown>).name === "AIS_GATEWAY_AGY_APP");
+}
+
 /**
  * True for an instance id this tool owns: a pool id or `t3-<provider>-...` of a known provider. Usage-only (`-usage`) and
  * ZCode (`t3-zcode-*`) instances are never owned. A kimi, zai or gemini id must end in `-acp` (the sync only makes those).
- * With `geminiNative` a gemini id is owned with or without `-acp`: the native entry has no suffix, and the `-acp` ones are stale.
+ * A Gemini id without `-acp` (the native form) is owned only when this run plans it (`planned`) or its existing `entry` has the
+ * native shape (`isNativeGeminiEntry`). A hand-made `t3-gemini-mine` entry with another driver is never owned.
  */
-export function isManagedInstanceId(id: string, opts: PlanOptions = {}): boolean {
+export function isManagedInstanceId(id: string, opts: { planned?: boolean; entry?: unknown } = {}): boolean {
   if (!MANAGED.test(id) || id.endsWith("-usage")) return false;
-  if (opts.geminiNative && id.startsWith("t3-gemini-")) return true;
+  if (isNativeGeminiId(id)) return opts.planned === true || isNativeGeminiEntry(opts.entry);
   if (/^t3-(?:kimi|zai|gemini)-/.test(id)) return id.endsWith("-acp");
   return true;
 }
