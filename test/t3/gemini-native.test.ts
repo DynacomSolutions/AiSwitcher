@@ -97,11 +97,11 @@ describe("native gemini sync", () => {
 
   test("switch on: the exact entry shape, update checks off, nothing written in the instance folder", async () => {
     const items = await run([POOL, PIN], { env: nativeEnv });
-    expect(items.map((i) => [i.id, i.status])).toEqual([[PIN_ID, "created"], [POOL_ID, "created"], ["enableProviderUpdateChecks", "updated"], ["instance-order", "updated"]]);
+    expect(items.map((i) => [i.id, i.status])).toEqual([[PIN_ID, "created"], [POOL_ID, "created"], ["enableProviderUpdateChecks", "updated"]]);
     const s = await settings();
     expect(s.enableProviderUpdateChecks).toBe(false);
-    // Pools first (PR 1054): the native pool id leads the native pin id in the key order.
-    expect(Object.keys(s.providerInstances)).toEqual([POOL_ID, PIN_ID]);
+    // The key order is not used: T3 Code sorts by display name (see test/t3/instances-names.test.ts).
+    expect(Object.keys(s.providerInstances).sort()).toEqual([PIN_ID, POOL_ID].sort());
     const pin = s.providerInstances[PIN_ID];
     expect(pin).toEqual({
       driver: "antigravity",

@@ -8,11 +8,11 @@ import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { acpRelayPaths, isGeneratedZcode } from "../../identities/t3-acp-relay.ts";
 import { fetchGatewayModels, zcodeLauncherOriginal, zcodeHasModelRules, ZCODE_GATEWAY_PROVIDER_ID, type GatewayModel } from "../../identities/t3-gateway-models.ts";
-import { applyT3Instance, flushSettingsBatch, keyOrderMoves, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
+import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
 import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
@@ -66,7 +66,15 @@ export interface SyncItem {
 
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
 const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go", gemini: "Gemini" };
-const displayName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${PROVIDER_LABEL[p.provider] ?? p.provider})`;
+/** The star puts every pool first: T3 Code sorts each driver's list by display name (docs/agents/gateway.md, "Order in T3 Code"). */
+const POOL_MARK = "★ ";
+const baseName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${PROVIDER_LABEL[p.provider] ?? p.provider})`;
+/** The name a new instance gets. A pool carries the star, a pin does not. */
+const displayName = (p: PlannedInstance): string => `${p.who === "pool" ? POOL_MARK : ""}${baseName(p)}`;
+/** The name this tool generated before the star. An existing pool entry with exactly this name is renamed. Pins never were renamed. */
+const earlierName = (p: PlannedInstance, suffix = ""): string | undefined => (p.who === "pool" ? `${baseName(p)}${suffix}` : undefined);
+/** An existing name stays, unless it is the earlier generated name of a pool: that one becomes the starred name. */
+const keepName = (existing: string, p: PlannedInstance, suffix: string): string => (existing === earlierName(p, suffix) ? `${displayName(p)}${suffix}` : existing);
 
 async function fileText(path: string): Promise<string | undefined> {
   try {
@@ -131,9 +139,9 @@ async function hasInstance(c: Ctx, id: string): Promise<boolean> {
   return instancesOf(c)[id] !== undefined;
 }
 
-/** Display name and enabled flag: set on create only. An existing instance keeps what the user (or T3) has set. */
+/** Display name and enabled flag: set on create only. An existing instance keeps what the user (or T3) has set, except the earlier generated name of a pool, which gets the star. */
 const lead = (existing: Json | undefined, p: PlannedInstance, suffix = ""): Json => ({
-  displayName: typeof existing?.displayName === "string" ? existing.displayName : `${displayName(p)}${suffix}`,
+  displayName: typeof existing?.displayName === "string" ? keepName(existing.displayName, p, suffix) : `${displayName(p)}${suffix}`,
   enabled: typeof existing?.enabled === "boolean" ? existing.enabled : true,
 });
 
@@ -180,7 +188,7 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   }
   const base = { token, home: c.home, ...(c.o.gatewayDir ? { gatewayDir: c.o.gatewayDir } : {}), ...(c.o.env ? { env: c.o.env } : {}), ...(c.o.secretsPath ? { secretsPath: c.o.secretsPath } : {}), check: c.check, now: c.now };
   const viaWriter = async (driver: InstanceDriver, extra: Partial<T3InstanceOptions> = {}): Promise<SyncItem> => {
-    const r = await applyT3Instance({ id: p.id, driver, app: p.app, gatewayUrl: url, name: displayName(p), binary: c.bin(driver === "claude" ? "claude" : driver), keepExisting: true, batch: c.batch, ...base, ...extra });
+    const r = await applyT3Instance({ id: p.id, driver, app: p.app, gatewayUrl: url, name: displayName(p), ...(earlierName(p) ? { renameFrom: earlierName(p) } : {}), binary: c.bin(driver === "claude" ? "claude" : driver), keepExisting: true, batch: c.batch, ...base, ...extra });
     return { id: p.id, status: r.status === "absent" ? "current" : r.status, ...(r.warnings?.length ? { detail: r.warnings.join("; ") } : {}) };
   };
   switch (p.kind) {
@@ -662,10 +670,6 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       readyApps.delete(p.app);
     }
   }
-  // T3 Code lists the instances in key order. Reorder pools first in all modes.
-  const keys = Object.keys(instancesOf(c));
-  // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
-  if (keyOrderMoves(keys, orderInstanceIds)) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
     try {
@@ -673,7 +677,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       if (tokens) c.files.push(tokens);
       const geminiIds = plan.filter((p) => p.provider === "gemini").flatMap((p) =>
         [p.id, p.kind === "antigravity" ? `${p.id}-acp` : p.id.slice(0, -"-acp".length)]);
-      await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds,
+      await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(),
         geminiIds.length > 0 ? geminiIds : undefined);
     } catch (error) {
       const rolledBack = await Promise.allSettled(c.files.map((transaction) => transaction.rollback()));
