@@ -680,6 +680,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return new Response(JSON.stringify(refusalBody({ ...r, status: status as 403 | 404 }, req.method, app.name, rest)), { status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } });
   };
 
+  /** The live model bound of a public call: undefined when the model is in the app's live list, else the answer (404, or 503 when no list can be read). */
+  const geminiModelBound = async (wanted: string): Promise<Response | undefined> => {
+    // The list read has its own time limit: a client that leaves must not fail the other calls that share the read.
+    const known = await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id))));
+    if (known === undefined) return reject(503, "the live model list is not available, so the model cannot be checked", identityForRow, wanted, "model_list_unavailable", "model_list_unavailable");
+    if (known.has(wanted)) return undefined;
+    const shown = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(wanted) ? `models/${wanted}` : "the model";
+    return reject(404, `${shown} is not in the live model list of this app`, identityForRow, undefined, "model_not_found", "model_not_found");
+  };
+
   let identity = identityForRow;
   let model: string | undefined;
   const ctrl = new AbortController();
@@ -867,15 +877,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
   // A provider that adapts the request (Gemini: the member's project in the body) needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
-  // The model bound: a Gemini model call must name a model of the app's live pool list (the list that `GET models` answers). No static list.
-  if (codeAssist?.model) {
-    if (model === undefined) return reject(400, "the request names no model", identityForRow, undefined, undefined, "model_required");
-    const known = await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, ctrl.signal).then((l) => new Set(l.map((e) => e.id))));
-    if (known === undefined) return reject(503, "the live model list is not available, so the model cannot be checked", identityForRow, model, "model_list_unavailable", "model_list_unavailable");
-    if (!known.has(model)) {
-      const shown = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(model) ? `models/${model}` : "the model";
-      return reject(404, `${shown} is not in the live model list of this app`, identityForRow, undefined, "model_not_found", "model_not_found");
-    }
+  // The model bound: a PUBLIC Gemini model call (`/v1beta/models/<m>:<method>`) must name a model of the app's live pool list (the list that
+  // `GET models` answers). No static list. A Code Assist call (`/v1internal:<method>`) keeps the behaviour of main: agy uses tab, command, image
+  // and other models there that the chat list does not hold, and a Code Assist `countTokens` body has no top-level model.
+  if (publicCall) {
+    const bound = await geminiModelBound(publicCall.model);
+    if (bound) return bound;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
@@ -2206,7 +2213,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // Report the account validation refusal and relay the response unchanged.
     else if (up.status === 403 && p.whole && geminiValidationRequired(p.bytes)) geminiReason = "upstream_validation_required";
   }
-  if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()), ...(publicCall ? { frame: publicFrameOf(publicCall.method, url.search) } : {}) });
+  /** Gemini public call with an array or JSON frame: the adapter feeds the usage tap itself (see `tapWrite`), so the pump does not. */
+  let sideTap: ((chunk: Uint8Array) => void) | undefined;
+  /** Digest bytes that the adapter wrote before the tap existed (a JSON frame is read whole inside `transformResponse`). */
+  const pendingTap: Uint8Array[] = [];
+  if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()), ...(publicCall ? { frame: publicFrameOf(publicCall.method, url.search), ...(geminiCall.project ? { project: geminiCall.project } : {}), tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}) });
   // Google suspended the member's account: the marker keeps every later call (and every pool pick) away from it.
   if (up.headers.get(GATEWAY_ERROR_HEADER) === "upstream_suspended" && !blockedHere.has(servedBy)) await deps.creds.markBlocked?.(app.provider, servedBy, up.status).catch(() => undefined);
   const headers = new Headers(up.headers);
@@ -2222,7 +2233,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     headers.delete("content-length");
   }
   const contentType = up.headers.get("content-type") ?? "";
-  const tap = new UsageTap(adapter.usageStyle(style), contentType);
+  const sideFed = publicCall !== undefined && !refused && up.status < 400 && publicFrameOf(publicCall.method, url.search) !== "sse";
+  // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
+  const tap = new UsageTap(adapter.usageStyle(style), sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType);
+  if (sideFed) {
+    sideTap = (chunk) => tap.write(chunk);
+    for (const chunk of pendingTap.splice(0)) tap.write(chunk);
+  }
   const httpStatus = up.status;
   const okStatus = refused ? "rejected" : httpStatus >= 400 ? "upstream_error" : "ok";
   /** The provider's own words for a refusal, for the request log: the first bytes of the error body as it streams to the client. */
@@ -2265,7 +2282,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           return;
         }
         if (ttfbMs === undefined && !peekedUpload && r.value.length > 0) ttfbMs = Math.round(performance.now() - started);
-        tap.write(r.value);
+        if (!sideFed) tap.write(r.value);
         errorPeek?.write(r.value);
         c.enqueue(r.value);
       } catch {
@@ -2318,6 +2335,8 @@ async function credentialSignature(deps: GatewayDeps, provider: GatewayProvider,
 }
 
 const BURST_HOLD_DEFAULT_MS = 15_000;
+/** Longest read of the live model list (the model bound of a public Gemini call). */
+const LIVE_MODELS_READ_MS = 10_000;
 /** Internal marker on a Gemini 429 that the gateway classified (`quota` or `rate`); stripped before the client sees it. */
 const GEMINI_LIMIT_HEADER = "x-ais-gemini-limit";
 /** A Gemini 429 without a `RetryInfo` delay holds the member this long (seconds). */

@@ -13,6 +13,10 @@ import {
   unwrapSseStream,
   wrapCountTokens,
   wrapGenerate,
+  cleanPublicError,
+  UNOWNED_FILE_SLUG,
+  codeAssistStoredFileRef,
+  usageDigest,
   envelopeModel,
   isGeminiSuspension,
   mapAvailableModels,
@@ -22,6 +26,7 @@ import {
   MAX_UPSTREAM_ERROR_BYTES,
 } from "../gemini-wire.ts";
 import { geminiUserAgent } from "../gemini-ua.ts";
+import { refusedFamilies } from "../gemini-surface.ts";
 import { GATEWAY_ERROR_HEADER } from "../errors.ts";
 import type { PublicFrame } from "../gemini-wire.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
@@ -96,29 +101,35 @@ async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response>
     headers.delete("content-length");
     headers.delete("content-encoding");
     if (isGeminiSuspension(res.status, read.bytes)) headers.set(GATEWAY_ERROR_HEADER, "upstream_suspended");
-    let body: string;
-    try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(read.bytes));
-      body = typeof parsed === "object" && parsed !== null && "error" in parsed ? new TextDecoder().decode(read.bytes) : JSON.stringify(googleError(res.status, `AIS gateway: the Gemini upstream answered ${res.status}`));
-    } catch {
-      body = JSON.stringify(googleError(res.status, `AIS gateway: the Gemini upstream answered ${res.status}`));
-    }
+    const body = JSON.stringify(cleanPublicError(res.status, read.bytes, ctx.project));
     return new Response(body, { status: res.status, statusText: res.statusText, headers });
   }
   if (!res.body) return res;
   const headers = new Headers(res.headers);
   headers.delete("content-length");
   const seen = ctx.onCredits ? observeCredits(res.body, ctx.onCredits) : res.body;
+  const tapWrite = ctx.tapWrite;
   if (ctx.frame === "json") {
     const read = await readFull(new Response(seen, { status: res.status, headers }), MAX_JSON_ANSWER_BYTES);
     if (read.kind !== "ok") return upstreamFailure(read.kind);
     headers.set("content-type", "application/json; charset=UTF-8");
-    return new Response(unwrapJsonText(new TextDecoder().decode(read.bytes)), { status: res.status, statusText: res.statusText, headers });
+    const text = unwrapJsonText(new TextDecoder().decode(read.bytes));
+    // The usage tap reads a digest, not the whole answer: an answer over the tap's size limit still counts.
+    const digest = tapWrite ? usageDigest(text) : undefined;
+    if (tapWrite && digest) tapWrite(new TextEncoder().encode(digest));
+    return new Response(text, { status: res.status, statusText: res.statusText, headers });
   }
   const onTooLarge = (): void => ctx.log(JSON.stringify({ event: "gemini_stream_event_too_large", provider: "gemini", limit: MAX_SSE_EVENT_BYTES }));
   const unwrapped = unwrapSseStream(seen, { onTooLarge });
-  if (ctx.frame === "array") headers.set("content-type", "application/json; charset=UTF-8");
-  return new Response(ctx.frame === "array" ? sseToJsonArray(unwrapped) : unwrapped, { status: res.status, statusText: res.statusText, headers });
+  if (ctx.frame === "array") {
+    headers.set("content-type", "application/json; charset=UTF-8");
+    // The usage tap reads the unwrapped SSE events before they become the array: tokens count also when the client leaves, and for any size.
+    const tapped = tapWrite
+      ? unwrapped.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({ transform: (chunk, controller) => { tapWrite(chunk); controller.enqueue(chunk); } }))
+      : unwrapped;
+    return new Response(sseToJsonArray(tapped), { status: res.status, statusText: res.statusText, headers });
+  }
+  return new Response(unwrapped, { status: res.status, statusText: res.statusText, headers });
 }
 
 /** Reads a whole body with a byte cap, also when no content-length is declared. */
@@ -182,7 +193,12 @@ export const geminiAdapter: ProviderAdapter = {
       if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
       if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
       const wrapped = pub.method === "countTokens" ? wrapCountTokens(pub.model, body) : wrapGenerate(pub.model, cred.projectId, body);
-      if (wrapped.kind === "cached_content") return { refuse: { status: 403, message: "a request that names cachedContent is refused: stored resources have no app owner", slug: "stored_resource_cached_contents", family: "cachedContents" } };
+      if (wrapped.kind === "stored_resource") {
+        const f = refusedFamilies().find((x) => x.family === wrapped.family);
+        const file = wrapped.slug === UNOWNED_FILE_SLUG;
+        const reason = file ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : (f?.reason ?? "");
+        return { refuse: { status: 403, message: reason, slug: wrapped.slug ?? f?.slug ?? "stored_resource", family: wrapped.family } };
+      }
       if (wrapped.kind !== "ok") return { refuse: { status: 400, message: "the request body is not a Gemini request", slug: "body_invalid" } };
       // The URL is built here, never from the client's: its query (a key, a page size) never goes upstream, and a stream is always SSE.
       const url = `${GEMINI_DAILY_BASE}/v1internal:${pub.method}${pub.method === "streamGenerateContent" ? "?alt=sse" : ""}`;
@@ -191,6 +207,8 @@ export const geminiAdapter: ProviderAdapter = {
     }
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
+    // On Code Assist only a file reference to a stored resource (`files/...`, `cachedContents/...`, `gs://`) is refused; every other body passes as on main.
+    if (body && codeAssistStoredFileRef(body)) return { refuse: { status: 403, message: "A file reference to a stored resource is refused: no app owns it. Send the data inline instead.", slug: UNOWNED_FILE_SLUG, family: "files" } };
     // A member with no project makes no call: its token must never go out with a body that can hold another member's project.
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.

@@ -55,7 +55,7 @@ export interface ProviderAdapter {
    * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
    * are never changed. Runs after the quota and failover decisions.
    */
-  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void; /** Gemini: the call is a public one (`/v1beta/models/<m>:<method>`), so the answer is unwrapped and framed this way. */ frame?: "sse" | "array" | "json" }): Promise<Response>;
+  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void; /** Gemini: the call is a public one (`/v1beta/models/<m>:<method>`), so the answer is unwrapped and framed this way. */ frame?: "sse" | "array" | "json"; /** Gemini public call: the serving member's project, removed from error messages. */ project?: string; /** Gemini public call, frame `array` or `json`: receives what the usage tap reads (the unwrapped events, or a digest of the answer), instead of the bytes the client gets. */ tapWrite?: (chunk: Uint8Array) => void }): Promise<Response>;
   /**
    * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for
    * every provider with a plain list.

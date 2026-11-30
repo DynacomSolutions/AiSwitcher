@@ -1,4 +1,4 @@
-import { googleError } from "./gemini-wire.ts";
+import { googleError, parseGeminiListPath, parsePublicCall } from "./gemini-wire.ts";
 
 /**
  * The fixed Gemini vendor API surface of a gateway app (owner decision, 30 Nov 2026: "Most shit should be PROXIED so Gemini should
@@ -68,10 +68,14 @@ export const SURFACE: readonly SurfaceRow[] = [
   { family: "models", verdict: "pass", api: "public", http: "GET", route: "/{v1|v1beta}/models and /models (query pageSize, pageToken ignored)", shape: "collection", collection: "models", versions: LIST_V, kind: "list", upstream: "fetchAvailableModels", enforcement: "app token; the live pool list, never a static list" },
   { family: "model", verdict: "pass", api: "public", http: "GET", route: "/{v1|v1beta}/models/{model} and /models/{model}", shape: "item", collection: "models", versions: LIST_V, kind: "list", upstream: "fetchAvailableModels", enforcement: "app token; cut from the live pool list" },
 
-  // PASS: Code Assist methods (agy, Gemini CLI). Only model and read methods.
-  { family: "ca-generate", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:generateContent", shape: "verb", verb: "generateContent", kind: "code-assist", upstream: "generateContent", enforcement: `${ENFORCED_MODEL}; member project put in the envelope` },
-  { family: "ca-stream", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:streamGenerateContent", shape: "verb", verb: "streamGenerateContent", kind: "code-assist", upstream: "streamGenerateContent", enforcement: `${ENFORCED_MODEL}; member project put in the envelope` },
-  { family: "ca-count", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:countTokens", shape: "verb", verb: "countTokens", kind: "code-assist", upstream: "countTokens", enforcement: "app token, member pick, live model bound; member project put in the envelope" },
+  // REFUSE on Code Assist: the account writes that are not in the normal path of agy. Everything else on /v1internal keeps the behaviour of main (below).
+  { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:onboardUser", shape: "verb", verb: "onboardUser", upstream: "-", enforcement: "refused 403", slug: "account_change", reason: "This call changes the member account, so an app cannot make it." },
+  { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:setCodeAssistGlobalUserSetting", shape: "verb", verb: "setCodeAssistGlobalUserSetting", upstream: "-", enforcement: "refused 403", slug: "account_change", reason: "This call changes the member account settings, so an app cannot make it." },
+
+  // PASS: Code Assist methods (agy, Gemini CLI). Every /v1internal:<method> that main passes still passes, except the refused rows above.
+  { family: "ca-generate", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:generateContent", shape: "verb", verb: "generateContent", kind: "code-assist", upstream: "generateContent", enforcement: "app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here)" },
+  { family: "ca-stream", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:streamGenerateContent", shape: "verb", verb: "streamGenerateContent", kind: "code-assist", upstream: "streamGenerateContent", enforcement: "app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here)" },
+  { family: "ca-count", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:countTokens", shape: "verb", verb: "countTokens", kind: "code-assist", upstream: "countTokens", enforcement: "app token, member pick; member project put in the envelope; no live model bound" },
   { family: "ca-models", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:fetchAvailableModels", shape: "verb", verb: "fetchAvailableModels", kind: "code-assist", upstream: "fetchAvailableModels", enforcement: "app token, member pick; read; no model bound" },
   { family: "ca-load", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:loadCodeAssist", shape: "verb", verb: "loadCodeAssist", kind: "code-assist", upstream: "loadCodeAssist", enforcement: "app token, member pick; read; no model bound" },
   { family: "ca-quota", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:retrieveUserQuota", shape: "verb", verb: "retrieveUserQuota", kind: "code-assist", upstream: "retrieveUserQuota", enforcement: "app token, member pick; read; no model bound" },
@@ -79,6 +83,8 @@ export const SURFACE: readonly SurfaceRow[] = [
   { family: "ca-admin", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:fetchAdminControls", shape: "verb", verb: "fetchAdminControls", kind: "code-assist", upstream: "fetchAdminControls", enforcement: "app token, member pick; read (agy 1.5.20 capture, session start); no model bound" },
   { family: "ca-experiments", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:listExperiments", shape: "verb", verb: "listExperiments", kind: "code-assist", upstream: "listExperiments", enforcement: "app token, member pick; read (agy 1.5.20 capture, session start); no model bound" },
   { family: "ca-user-info", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:fetchUserInfo", shape: "verb", verb: "fetchUserInfo", kind: "code-assist", upstream: "fetchUserInfo", enforcement: "app token, member pick; read (agy 1.5.20 capture, session start); no model bound" },
+
+  { family: "ca-other", verdict: "pass", api: "code-assist", http: "POST", route: "/v1internal:<any other method>", shape: "verb", kind: "code-assist", upstream: "same method", enforcement: "as on main: forwarded unchanged with the member token and project, member pick and quota; no local answer. Includes writeTrajectoryAcls, recordCodeAssistMetrics and embedContent. The agy path inventory of the fixture owner confirms the list of refused methods" },
 
   // REFUSE: stored resources that have no app owner.
   { family: "files", verdict: "refuse", api: "public", http: "*", route: "/{version}/files/..., /upload/{version}/files", shape: "any", collection: "files", upstream: "-", enforcement: "refused 403", slug: "stored_resource_files", reason: STORED },
@@ -92,17 +98,10 @@ export const SURFACE: readonly SurfaceRow[] = [
   { family: "operations", verdict: "refuse", api: "public", http: "*", route: "/{version}/models/{model}/operations/...", shape: "deep", has: "operations", upstream: "-", enforcement: "refused 403", slug: "long_running_operations", reason: "A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it." },
   { family: "operations", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal/operations/...", shape: "any", collection: "operations", upstream: "-", enforcement: "refused 403", slug: "long_running_operations", reason: "A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it." },
 
-  // REFUSE: account and settings changes.
-  { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:onboardUser", shape: "verb", verb: "onboardUser", upstream: "-", enforcement: "refused 403", slug: "account_change", reason: "This call changes the member account, so an app cannot make it." },
-  { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:setCodeAssistGlobalUserSetting", shape: "verb", verb: "setCodeAssistGlobalUserSetting", upstream: "-", enforcement: "refused 403", slug: "account_change", reason: "This call changes the member account settings, so an app cannot make it." },
-  { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:writeTrajectoryAcls", shape: "verb", verb: "writeTrajectoryAcls", upstream: "-", enforcement: "refused 403 (a write; agy 1.5.20 calls it at session start)", slug: "account_change", reason: "This call writes access rules of the member account, so an app cannot make it." },
-  { family: "account", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:recordCodeAssistMetrics", shape: "verb", verb: "recordCodeAssistMetrics", upstream: "-", enforcement: "refused 403", slug: "account_change", reason: "This call writes telemetry for the member account, so an app cannot make it." },
-
   // REFUSE: calls that skip model or quota enforcement.
   { family: "embeddings", verdict: "refuse", api: "public", http: "*", route: "/{version}/models/{model}:embedContent, :batchEmbedContents, :asyncBatchEmbedContent", shape: "verb", verb: "embedContent", upstream: "-", enforcement: "refused 403 (Code Assist has no proved embedding method)", slug: "no_quota_path_embeddings", reason: "Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it." },
   { family: "embeddings", verdict: "refuse", api: "public", http: "*", route: "(same)", shape: "verb", verb: "batchEmbedContents", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_embeddings", reason: "Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it." },
   { family: "embeddings", verdict: "refuse", api: "public", http: "*", route: "(same)", shape: "verb", verb: "asyncBatchEmbedContent", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_embeddings", reason: "Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it." },
-  { family: "embeddings", verdict: "refuse", api: "code-assist", http: "*", route: "/v1internal:embedContent", shape: "verb", verb: "embedContent", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_embeddings", reason: "Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it." },
   { family: "predict", verdict: "refuse", api: "public", http: "*", route: "/{version}/models/{model}:predict", shape: "verb", verb: "predict", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_predict", reason: "Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it." },
   { family: "predict", verdict: "refuse", api: "public", http: "*", route: "/{version}/models/{model}:predictLongRunning", shape: "verb", verb: "predictLongRunning", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_predict", reason: "Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it." },
   { family: "live", verdict: "refuse", api: "public", http: "*", route: "/ws/... (Live API, bidirectional WebSocket)", shape: "any", collection: "ws", upstream: "-", enforcement: "refused 403", slug: "no_quota_path_live", reason: "The Live API is a WebSocket session that the gateway cannot meter or bound, so it is not served." },
@@ -195,7 +194,12 @@ export function classifySurface(method: string, rest: string): SurfaceDecision {
   const m = method.toUpperCase();
   for (const row of SURFACE) {
     if (!matches(row, p, m)) continue;
-    if (row.verdict === "pass") return { verdict: "pass", row };
+    if (row.verdict === "pass") {
+      // The table and the parsers of the adapter must agree: a pass row that its own parser would not read is not a pass (default deny).
+      if (row.kind === "model-call" && parsePublicCall(rest) === undefined) return UNKNOWN;
+      if (row.kind === "list" && parseGeminiListPath(rest) === undefined) return UNKNOWN;
+      return { verdict: "pass", row };
+    }
     return { verdict: "refuse", status: 403, family: row.family, slug: row.slug as string, reason: row.reason as string };
   }
   // A refused family answers 403 whatever the HTTP method or the verb spelling: the collection or verb says what it is.

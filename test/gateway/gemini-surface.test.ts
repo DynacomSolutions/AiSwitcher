@@ -99,7 +99,7 @@ async function rig(answer: (call: Call) => Response | Promise<Response>, over: {
       const { auth = true, ...rest } = init;
       const headers = { ...(auth ? { "x-goog-api-key": t.token } : {}), ...(rest.headers as Record<string, string> | undefined) };
       const res = await gw.request(`http://gw.test${path}`, { ...rest, headers });
-      return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
+      return new Response(await res.arrayBuffer().catch(() => new ArrayBuffer(0)), { status: res.status, headers: res.headers });
     },
     rows: async () => {
       await ledger.flush();
@@ -123,7 +123,7 @@ describe("gemini surface: the table", () => {
     expect(classifySurface("GET", "/v1beta/models/x")).toMatchObject({ verdict: "pass", row: { kind: "list" } });
     expect(classifySurface("GET", "/v1beta/models/x:generateContent")).toMatchObject({ verdict: "refuse", status: 404, family: "unknown" });
     // Only the exact spelling passes: a variant is refused as unknown, never forwarded.
-    for (const p of ["/v1alpha/models/x:generateContent", "/v1beta/Models/x:generateContent", "/v1beta/models/x:GenerateContent", "/v1beta/models/x/y:generateContent", "/oauth2/v2/token", "/v1internal:x/y", "/_prod/v1internal:loadCodeAssist", "/"]) {
+    for (const p of ["/V1BETA/models/x:generateContent", "/upload/v1beta/models/x:generateContent", "/v1beta/models/a:b:generateContent", "/v1beta/models/x%3AgenerateContent", "/v1alpha/models/x:generateContent", "/v1beta/Models/x:generateContent", "/v1beta/models/x:GenerateContent", "/v1beta/models/x/y:generateContent", "/oauth2/v2/token", "/v1internal:x/y", "/_prod/v1internal:loadCodeAssist", "/"]) {
       expect(classifySurface("POST", p)).toMatchObject({ verdict: "refuse", status: 404, family: "unknown" });
     }
   });
@@ -163,7 +163,16 @@ describe("gemini surface: the public v1beta routes", () => {
     const out = wrapGenerate("m", "p1", new TextEncoder().encode(JSON.stringify({ contents: [], model: "evil", project: "evil", labels: { a: "b" }, RequestId: "x" })), "rid");
     expect(out.kind).toBe("ok");
     if (out.kind === "ok") expect(JSON.parse(dec.decode(out.body))).toEqual({ project: "p1", requestId: "rid", model: "m", request: { contents: [] } });
-    expect(wrapGenerate("m", "p1", new TextEncoder().encode(JSON.stringify({ contents: [], cachedContent: "cachedContents/x" }))).kind).toBe("cached_content");
+    expect(wrapGenerate("m", "p1", new TextEncoder().encode(JSON.stringify({ contents: [], cachedContent: "cachedContents/x" }))).kind).toBe("stored_resource");
+    // Proto JSON also takes snake_case; stored resources named in tools or parts are refused too.
+    for (const body of [{ contents: [], cached_content: "cachedContents/x" }, { contents: [], CachedContent: "x" }, { contents: [], tools: [{ fileSearch: { fileSearchStoreNames: ["s"] } }] }, { contents: [], tools: [{ retrieval: {} }] }, { contents: [{ parts: [{ fileData: { fileUri: "https://example.invalid/v1beta/files/abc" } }] }] }]) {
+      expect(wrapGenerate("m", "p1", new TextEncoder().encode(JSON.stringify(body))).kind).toBe("stored_resource");
+    }
+    // Any fileData is refused on a public call (any case, underscores ignored, any depth); inlineData stays allowed.
+    for (const body of [{ contents: [{ parts: [{ fileData: { fileUri: "https://example.invalid/video.mp4" } }] }] }, { contents: [{ parts: [{ file_data: { file_uri: "x" } }] }] }, { contents: [], systemInstruction: { parts: [{ FILEDATA: { fileUri: "x" } }] } }]) {
+      expect(wrapGenerate("m", "p1", new TextEncoder().encode(JSON.stringify(body)))).toMatchObject({ kind: "stored_resource", family: "files", slug: "unowned_file_reference" });
+    }
+    expect(wrapGenerate("m", "p1", new TextEncoder().encode(JSON.stringify({ contents: [{ parts: [{ inlineData: { mimeType: "image/png", data: "SYNTHETIC_FIXTURE" } }] }] }))).kind).toBe("ok");
     expect(wrapGenerate("m", "p1", new TextEncoder().encode("[1]")).kind).toBe("invalid");
     const count = wrapCountTokens("m", new TextEncoder().encode(JSON.stringify({ generateContentRequest: { contents: [{ parts: [{ text: "x" }] }], model: "ignored" } })));
     expect(count.kind === "ok" && JSON.parse(dec.decode(count.body))).toEqual({ request: { model: "models/m", contents: [{ parts: [{ text: "x" }] }] } });
@@ -259,10 +268,6 @@ describe("gemini surface: the public v1beta routes", () => {
     expect(res.status).toBe(404);
     const body = (await res.json()) as { error: { code: number; status: string; message: string } };
     expect(body.error).toMatchObject({ code: 404, status: "NOT_FOUND" });
-    expect(upstreamCalls(r)).toHaveLength(0);
-    // Code Assist calls get the same bound.
-    const ca = await r.request("/gem/v1internal:generateContent", post({ project: "x", model: "models/gemini-not-in-the-pool", request: { contents: [] } }));
-    expect(ca.status).toBe(404);
     expect(upstreamCalls(r)).toHaveLength(0);
   });
 
@@ -428,5 +433,166 @@ describe("gemini surface: refusals", () => {
     const r = await rig(() => Response.json({}));
     const res = await r.request("/gem/v1beta/files", { auth: false, headers: { "x-goog-api-key": "aisg_wrong_SYNTHETIC_FIXTURE" } });
     expect(res.status).toBe(401);
+  });
+});
+
+describe("gemini surface: review fixes", () => {
+  test("H1/H2: a Code Assist call keeps the behaviour of main: no model bound, every method passes upstream except the account writes", async () => {
+    const r = await rig((c) => (c.url.endsWith(":countTokens") ? Response.json({ totalTokens: 3 }) : Response.json(wrapEvent({ ...part("ok"), usageMetadata }))));
+    // A model that the chat list does not hold (agy uses tab, command and image models here) is not refused.
+    const gen = await r.request("/gem/v1internal:generateContent", post({ project: "SYNTHETIC_FIXTURE-cached", model: "models/gemini-tab-model-not-listed", request: { contents: [] } }));
+    expect(gen.status).toBe(200);
+    // The Gemini CLI countTokens shape has no top-level model.
+    const count = await r.request("/gem/v1internal:countTokens", post({ request: { model: "models/gemini-x", contents: [] } }));
+    expect(count.status).toBe(200);
+    for (const method of ["writeTrajectoryAcls", "recordCodeAssistMetrics", "embedContent", "getCodeAssistGlobalUserSetting"]) {
+      const res = await r.request(`/gem/v1internal:${method}`, post({ trajectoryId: "SYNTHETIC_FIXTURE-traj" }));
+      expect(res.status).toBe(200);
+    }
+    const urls = upstreamCalls(r).map((c) => c.url);
+    expect(urls).toContain("https://daily-cloudcode-pa.googleapis.com/v1internal:writeTrajectoryAcls");
+    expect(urls).toContain("https://daily-cloudcode-pa.googleapis.com/v1internal:embedContent");
+    // Only the account writes are refused.
+    for (const method of ["onboardUser", "setCodeAssistGlobalUserSetting"]) expect((await r.request(`/gem/v1internal:${method}`, post({}))).status).toBe(403);
+    expect(urls).not.toContain("https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser");
+  });
+
+  test("M1: a public upstream error is rebuilt: no project, email or link; reason, quota reset and retry delay stay", async () => {
+    const dirty = JSON.stringify({
+      error: {
+        code: 403,
+        message: `Verify at https://accounts.example.invalid/verify?token=SYNTHETIC_FIXTURE-t for user@example.invalid in projects/${projectOf("a")}`,
+        status: "PERMISSION_DENIED",
+        details: [
+          { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", domain: "example.invalid", metadata: { consumer: `projects/${projectOf("a")}`, validationLink: "https://accounts.example.invalid/v", quotaResetDelay: "3600s" } },
+          { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "7s" },
+          { "@type": "type.googleapis.com/google.rpc.Help", links: [{ url: "https://accounts.example.invalid/help" }] },
+        ],
+      },
+    });
+    const r = await rig(() => new Response(dirty, { status: 403, headers: { "content-type": "application/json" } }));
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(publicBody));
+    expect(res.status).toBe(403);
+    const text = await res.text();
+    for (const secret of [projectOf("a"), "user@example.invalid", "accounts.example.invalid", "SYNTHETIC_FIXTURE-t", "validationLink", "consumer"]) expect(text).not.toContain(secret);
+    const body = JSON.parse(text) as { error: { status: string; details: Array<Record<string, unknown>> } };
+    expect(body.error.status).toBe("PERMISSION_DENIED");
+    expect(body.error.details).toEqual([
+      { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { quotaResetDelay: "3600s" } },
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "7s" },
+    ]);
+  });
+
+  test("M2: snake_case cachedContent, a file search tool and a Files API part are refused 403 with their family; no upstream call", async () => {
+    const r = await rig(() => Response.json(wrapEvent(part("x"))));
+    for (const [body, family] of [
+      [{ ...publicBody, cached_content: "cachedContents/SYNTHETIC_FIXTURE-c" }, "cachedContents"],
+      [{ ...publicBody, tools: [{ fileSearch: { fileSearchStoreNames: ["fileSearchStores/SYNTHETIC_FIXTURE-s"] } }] }, "corpora"],
+      [{ contents: [{ parts: [{ fileData: { fileUri: "https://example.invalid/v1beta/files/SYNTHETIC_FIXTURE-f" } }] }] }, "files"],
+    ] as const) {
+      const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(body));
+      expect(res.status).toBe(403);
+      const text = await res.text();
+      expect(text).toContain(`family ${family}`);
+      expect(text).not.toContain("SYNTHETIC_FIXTURE-");
+    }
+    expect(upstreamCalls(r)).toHaveLength(0);
+  });
+
+  test("M3: a JSON-array stream counts usage from its events when the stream breaks", async () => {
+    const enc = new TextEncoder();
+    const r = await rig(() => {
+      let sent = false;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(c) {
+            if (!sent) {
+              sent = true;
+              c.enqueue(enc.encode(sseText([wrapEvent({ ...part("a"), usageMetadata })])));
+              return;
+            }
+            c.error(new Error("upstream broke"));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    });
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:streamGenerateContent`, post(publicBody));
+    expect(res.status).toBe(200);
+    const [row] = await r.rows();
+    expect(row).toMatchObject({ status: "stream_error", inputTokens: 60, outputTokens: 25, cacheReadTokens: 40 });
+  });
+
+  test("M3: a JSON answer over the tap limit still counts usage", async () => {
+    const big = "x".repeat(5 * 1024 * 1024);
+    const r = await rig(() => Response.json(wrapEvent({ ...part(big), usageMetadata })));
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(publicBody));
+    expect(res.status).toBe(200);
+    expect((await res.text()).length).toBeGreaterThan(5 * 1024 * 1024);
+    const [row] = await r.rows();
+    expect(row).toMatchObject({ status: "ok", inputTokens: 60, outputTokens: 25 });
+  });
+
+  test("L2: the live list is used when stale for a short time only, and one shared read is not tied to one client", async () => {
+    const state = new GeminiState();
+    const t0 = 1_000_000;
+    expect([...(await state.liveModels("a", t0, async () => new Set(["m"])))!]).toEqual(["m"]);
+    const failing = async (): Promise<Set<string>> => {
+      throw new Error("down");
+    };
+    expect([...(await state.liveModels("a", t0 + 60_000, failing))!]).toEqual(["m"]);
+    expect(await state.liveModels("a", t0 + 11 * 60_000, failing)).toBeUndefined();
+    let calls = 0;
+    const slow = async (): Promise<Set<string>> => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Set(["n"]);
+    };
+    const [x, y] = await Promise.all([state.liveModels("b", t0, slow), state.liveModels("b", t0, slow)]);
+    expect(calls).toBe(1);
+    expect(x).toBe(y);
+  });
+});
+
+describe("gemini surface: file references", () => {
+  test("a public call with any fileData part is refused 403 (family files, unowned_file_reference), the URI is never echoed, and inlineData passes", async () => {
+    const r = await rig((c) => (c.url.endsWith(":countTokens") ? Response.json({ totalTokens: 1 }) : Response.json(wrapEvent({ ...part("ok"), usageMetadata }))));
+    const uri = "https://example.invalid/v1beta/files/SYNTHETIC_FIXTURE-unowned-file";
+    const bodies: Array<[string, unknown]> = [
+      ["generateContent", { contents: [{ role: "user", parts: [{ fileData: { mimeType: "video/mp4", fileUri: uri } }] }] }],
+      ["streamGenerateContent", { contents: [{ role: "user", parts: [{ file_data: { mime_type: "video/mp4", file_uri: uri } }] }] }],
+      ["countTokens", { contents: [{ role: "user", parts: [{ FileData: { fileUri: uri } }] }] }],
+      ["generateContent", { contents: [{ parts: [{ text: "x" }] }], systemInstruction: { parts: [{ fileData: { fileUri: uri } }] } }],
+    ];
+    for (const [method, body] of bodies) {
+      const res = await r.request(`/gem/v1beta/models/${MAIN}:${method}?alt=sse`, post(body));
+      expect(res.status).toBe(403);
+      expect(res.headers.get("x-ais-gateway-error")).toBe("unowned_file_reference");
+      const text = await res.text();
+      expect(text).toContain("family files");
+      expect(text).not.toContain("SYNTHETIC_FIXTURE");
+      expect(text).not.toContain("example.invalid");
+    }
+    expect(r.logs.join("\n")).not.toContain("SYNTHETIC_FIXTURE-unowned-file");
+    expect(upstreamCalls(r)).toHaveLength(0);
+    const inline = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post({ contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "SYNTHETIC_FIXTURE" } }] }] }));
+    expect(inline.status).toBe(200);
+    expect(upstreamCalls(r)).toHaveLength(1);
+  });
+
+  test("on v1internal only a fileUri that names a stored resource is refused; every other body passes as on main", async () => {
+    const r = await rig(() => Response.json(wrapEvent({ ...part("ok"), usageMetadata })));
+    const env = (fileUri: string) => ({ project: "x", model: `models/${MAIN}`, request: { contents: [{ parts: [{ fileData: { fileUri } }] }] } });
+    for (const uri of ["https://example.invalid/v1beta/files/SYNTHETIC_FIXTURE-f", "files/SYNTHETIC_FIXTURE-f", "cachedContents/SYNTHETIC_FIXTURE-c", "gs://synthetic-bucket/SYNTHETIC_FIXTURE.mp4"]) {
+      const res = await r.request("/gem/v1internal:generateContent", post(env(uri)));
+      expect(res.status).toBe(403);
+      expect(res.headers.get("x-ais-gateway-error")).toBe("unowned_file_reference");
+      expect(await res.text()).not.toContain("SYNTHETIC_FIXTURE");
+    }
+    expect(upstreamCalls(r)).toHaveLength(0);
+    for (const body of [env("https://example.invalid/video.mp4"), { project: "x", model: `models/${MAIN}`, request: { contents: [{ parts: [{ inlineData: { mimeType: "image/png", data: "SYNTHETIC_FIXTURE" } }] }] } }]) {
+      expect((await r.request("/gem/v1internal:generateContent", post(body))).status).toBe(200);
+    }
+    expect(upstreamCalls(r)).toHaveLength(2);
   });
 });

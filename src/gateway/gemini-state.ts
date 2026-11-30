@@ -30,6 +30,13 @@ export interface GeminiCreditReading {
 
 /** How long a live model list is kept for the model bound. */
 const LIVE_MODELS_TTL_MS = 30_000;
+/** A list that could not be read again is used for this long at most; later, the model bound answers 503. */
+const LIVE_MODELS_STALE_MS = 10 * 60_000;
+
+/** The last list when it is not older than the stale limit. */
+function staleIds(have: { at: number; ids: Set<string> } | undefined, nowMs: number): Set<string> | undefined {
+  return have && nowMs - have.at < LIVE_MODELS_STALE_MS ? have.ids : undefined;
+}
 
 export class GeminiState {
   /**
@@ -50,7 +57,7 @@ export class GeminiState {
     const have = this.modelSets.get(app);
     if (have && nowMs - have.at < LIVE_MODELS_TTL_MS) return have.ids;
     const running = this.modelLoads.get(app);
-    if (running) return (await running) ?? have?.ids;
+    if (running) return (await running) ?? staleIds(have, nowMs);
     const read = load().then(
       (ids) => {
         if (ids.size === 0) return undefined;
@@ -61,7 +68,7 @@ export class GeminiState {
     );
     this.modelLoads.set(app, read);
     try {
-      return (await read) ?? have?.ids;
+      return (await read) ?? staleIds(have, nowMs);
     } finally {
       this.modelLoads.delete(app);
     }

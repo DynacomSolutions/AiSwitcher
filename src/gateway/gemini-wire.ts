@@ -97,10 +97,16 @@ const enc = new TextEncoder();
  * - The envelope keys (`model`, `project`, `requestId`, ...): a client body must not set an envelope field.
  * - `labels`: client metadata (the Gemini SDK and agy send it). The Cloud Code `request` is not proved to accept it, so it is dropped.
  */
-const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "request_id", "useragent", "user_agent", "requesttype", "request_type", "enabledcredittypes", "enabled_credit_types", "labels"]);
+const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "useragent", "requesttype", "enabledcredittypes", "labels"]);
 
-/** The result of building the Cloud Code envelope of a public call. `cached_content`: the body names a stored resource, which the surface refuses. */
-export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid" | "cached_content" };
+/** A body key in its comparison form: lower case, no underscore (proto JSON accepts `cachedContent` and `cached_content`). */
+const norm = (k: string): string => k.toLowerCase().replace(/_/g, "");
+
+/** The surface family of a stored resource that a request body names. */
+export type StoredFamily = "cachedContents" | "corpora" | "files";
+
+/** The result of building the Cloud Code envelope of a public call. `stored_resource`: the body names a stored resource, which the surface refuses. */
+export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid" } | { kind: "stored_resource"; family: StoredFamily; slug?: string };
 
 /**
  * The Cloud Code envelope `{ project, requestId, model, request }` of a public `generateContent` or `streamGenerateContent` body
@@ -110,7 +116,7 @@ export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid
  */
 export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId()): PublicEnvelope {
   const request = validatedRequest(body);
-  if (request === "cached_content") return { kind: "cached_content" };
+  if (typeof request === "object" && "stored" in request) return { kind: "stored_resource", family: request.stored, ...(request.slug ? { slug: request.slug } : {}) };
   if (!request) return { kind: "invalid" };
   const head = JSON.stringify({ project, requestId, model });
   const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
@@ -121,21 +127,77 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
   return { kind: "ok", body: out };
 }
 
-/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
-const validated = new WeakMap<Uint8Array, Uint8Array | "cached_content" | null>();
+/**
+ * The stored resource that a request body points at, or undefined. A body-level default deny: the surface refuses stored resources, so a body
+ * must not use them either. Keys are compared without case and underscores. Checked: `cachedContent`; `fileSearch`, `fileSearchStoreNames` and
+ * `retrieval` (corpora and stores); `fileData.fileUri` that names `files/...` (the Files API). Depth is bounded.
+ */
+export function namesStoredResource(body: unknown, depth = 0): { family: StoredFamily; slug?: string } | undefined {
+  if (depth > 8) return undefined;
+  if (Array.isArray(body)) {
+    for (const v of body.slice(0, 200)) {
+      const hit = namesStoredResource(v, depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (!isObj(body)) return undefined;
+  for (const [k, v] of Object.entries(body)) {
+    const key = norm(k);
+    if (key === "cachedcontent" && depth <= 1) return { family: "cachedContents" };
+    if (key === "filesearch" || key === "filesearchstorenames" || key === "retrieval") return { family: "corpora" };
+    // Any file reference: the gateway cannot tie a file to the app, so a public call may carry inline data only (`inlineData` stays allowed).
+    if (key === "filedata") return { family: "files", slug: UNOWNED_FILE_SLUG };
+    const hit = namesStoredResource(v, depth + 1);
+    if (hit) return hit;
+  }
+  return undefined;
+}
 
-function validatedRequest(body: Uint8Array): Uint8Array | "cached_content" | undefined {
+/** The reason slug of a refused file reference. */
+export const UNOWNED_FILE_SLUG = "unowned_file_reference";
+
+/** A `fileUri` value that names a stored resource: `files/...`, `cachedContents/...` or a `gs://` URI. */
+const STORED_URI = /^gs:\/\/|(?:^|\/)(?:files|cachedContents)\/[^/\s]/i;
+
+/**
+ * True when a Code Assist body holds a `fileUri` (any key case, underscores ignored) that names a stored resource. Only this is refused on
+ * `/v1internal`; every other body passes as on main. The body is parsed only when its bytes mention `fileUri` or `file_uri`.
+ */
+export function codeAssistStoredFileRef(body: Uint8Array): boolean {
+  const text = new TextDecoder().decode(body);
+  if (!/file_?uri/i.test(text)) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const walk = (node: unknown, depth: number): boolean => {
+    if (depth > 12) return false;
+    if (Array.isArray(node)) return node.slice(0, 500).some((v) => walk(v, depth + 1));
+    if (!isObj(node)) return false;
+    return Object.entries(node).some(([k, v]) => (norm(k) === "fileuri" && typeof v === "string" && STORED_URI.test(v)) || walk(v, depth + 1));
+  };
+  return walk(parsed, 0);
+}
+
+/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
+const validated = new WeakMap<Uint8Array, Uint8Array | { stored: StoredFamily; slug?: string } | null>();
+
+function validatedRequest(body: Uint8Array): Uint8Array | { stored: StoredFamily; slug?: string } | undefined {
   const known = validated.get(body);
   if (known !== undefined) return known ?? undefined;
-  let result: Uint8Array | "cached_content" | null = null;
+  let result: Uint8Array | { stored: StoredFamily; slug?: string } | null = null;
   try {
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
     if (isObj(parsed)) {
       const keys = Object.keys(parsed);
-      if (keys.some((k) => k.toLowerCase() === "cachedcontent")) result = "cached_content";
-      else if (keys.some((k) => DROPPED_KEYS.has(k.toLowerCase()))) {
+      const stored = namesStoredResource(parsed);
+      if (stored) result = { stored: stored.family, ...(stored.slug ? { slug: stored.slug } : {}) };
+      else if (keys.some((k) => DROPPED_KEYS.has(norm(k)))) {
         const rest: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(parsed)) if (!DROPPED_KEYS.has(k.toLowerCase())) rest[k] = v;
+        for (const [k, v] of Object.entries(parsed)) if (!DROPPED_KEYS.has(norm(k))) rest[k] = v;
         result = enc.encode(JSON.stringify(rest));
       } else {
         // A byte order mark is valid before JSON text but not inside the envelope.
@@ -165,7 +227,8 @@ export function wrapCountTokens(model: string, body: Uint8Array): PublicEnvelope
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
     if (!isObj(parsed)) return { kind: "invalid" };
     const inner = isObj(parsed.generateContentRequest) ? parsed.generateContentRequest : parsed;
-    if (Object.keys(parsed).concat(Object.keys(inner)).some((k) => k.toLowerCase() === "cachedcontent")) return { kind: "cached_content" };
+    const stored = namesStoredResource(parsed);
+    if (stored) return { kind: "stored_resource", ...stored };
     if (!Array.isArray(inner.contents)) return { kind: "invalid" };
     return { kind: "ok", body: enc.encode(JSON.stringify({ request: { model: `models/${model}`, contents: inner.contents } })) };
   } catch {
@@ -289,6 +352,56 @@ export function sseToJsonArray(body: ReadableStream<Uint8Array>): ReadableStream
       },
     }),
   );
+}
+
+const ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo";
+const RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
+
+/**
+ * A Google error body for the client of a public call, rebuilt from the upstream error: the code, the status name, the message (cleaned of
+ * links, emails, project ids and long ids by `scrubGoogleText`), each `ErrorInfo` reason with its `quotaResetDelay` only, and each `RetryInfo`
+ * delay. Every other detail and metadata value (a project, an account, a validation link) is dropped, so an app never sees member data. A body
+ * that is not a Google error gives a plain one of the same status.
+ */
+export function cleanPublicError(status: number, bytes: Uint8Array, projectId?: string): { error: Json } {
+  const generic = `AIS gateway: the Gemini upstream answered ${status}`;
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  if (!err) return googleError(status, generic);
+  const message = typeof err.message === "string" ? scrubGoogleText(err.message, projectId).slice(0, 300) : "";
+  const base = googleError(status, message || generic).error;
+  const named = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+  const details: Json[] = [];
+  for (const d of (Array.isArray(err.details) ? err.details : []).slice(0, 20)) {
+    if (!isObj(d)) continue;
+    if (d["@type"] === ERROR_INFO_TYPE && typeof d.reason === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
+      const reset = isObj(d.metadata) && typeof d.metadata.quotaResetDelay === "string" && parseGoogleDuration(d.metadata.quotaResetDelay) !== undefined ? d.metadata.quotaResetDelay : undefined;
+      details.push({ "@type": ERROR_INFO_TYPE, reason: d.reason, ...(reset ? { metadata: { quotaResetDelay: reset } } : {}) });
+    } else if (d["@type"] === RETRY_INFO_TYPE && typeof d.retryDelay === "string" && parseGoogleDuration(d.retryDelay) !== undefined) {
+      details.push({ "@type": RETRY_INFO_TYPE, retryDelay: d.retryDelay });
+    }
+  }
+  return { error: { code: status, message: base.message, status: named ?? base.status, ...(details.length > 0 ? { details } : {}) } };
+}
+
+/**
+ * The part of one public JSON answer that the usage tap reads: `usageMetadata`, `modelVersion`, and per candidate its `finishReason` and the
+ * names of its `functionCall` parts. The tap gets this digest instead of the whole answer, so an answer over the tap's size limit still counts.
+ */
+export function usageDigest(text: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const root = isObj(parsed) && isObj(parsed.response) ? parsed.response : parsed;
+    if (!isObj(root)) return undefined;
+    const candidates = Array.isArray(root.candidates)
+      ? root.candidates.filter(isObj).map((c) => ({
+          ...(c.finishReason !== undefined ? { finishReason: c.finishReason } : {}),
+          content: { parts: (isObj(c.content) && Array.isArray(c.content.parts) ? c.content.parts : []).filter((p) => isObj(p) && isObj(p.functionCall)).map((p) => ({ functionCall: { name: ((p as Json).functionCall as Json).name } })) },
+        }))
+      : undefined;
+    return JSON.stringify({ ...(root.usageMetadata !== undefined ? { usageMetadata: root.usageMetadata } : {}), ...(root.modelVersion !== undefined ? { modelVersion: root.modelVersion } : {}), ...(candidates ? { candidates } : {}) });
+  } catch {
+    return undefined;
+  }
 }
 
 /** The bytes of a body that are read as text to find the leading member. A body can be 20 KiB or more, and the member is named in its first bytes. */
@@ -613,7 +726,7 @@ export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
 }
 
 /** Remove common identifiers from the non-validation model diagnostics. */
-function scrubGoogleText(text: string, projectId?: string): string {
+export function scrubGoogleText(text: string, projectId?: string): string {
   let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
