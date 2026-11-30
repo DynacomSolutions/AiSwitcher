@@ -217,6 +217,7 @@ export const geminiAdapter: ProviderAdapter = {
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.
     const result = withMemberProject(checked ?? new Uint8Array(0), cred.projectId, call.model);
+    if (result.kind === "duplicate") return { refuse: { status: 400, message: "the request body names the key project more than once", slug: "duplicate_project" } };
     if (result.kind === "refuse") return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
     return { url: codeAssistUrl(call, search), body: result.body };
   },

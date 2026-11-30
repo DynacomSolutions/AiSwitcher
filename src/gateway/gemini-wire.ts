@@ -528,9 +528,43 @@ const PROJECT_FIRST = /^(\s*\{\s*"project"\s*:\s*")((?:[^"\\]|\\.)*)(")/;
  * What `withMemberProject` did to a body. `refuse`: the body cannot take the member's project safely (a byte order mark, bytes that are
  * not UTF-8, or a top-level `project` that is not the leading member), so the call gets no upstream.
  */
-export type MemberProjectResult = { kind: "unchanged" | "rewritten"; body: Uint8Array } | { kind: "refuse" };
+export type MemberProjectResult = { kind: "unchanged" | "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "duplicate" };
 
 const REFUSE: MemberProjectResult = { kind: "refuse" };
+const DUPLICATE: MemberProjectResult = { kind: "duplicate" };
+
+/**
+ * True when the top-level object of the text holds the key `name` more than once (keys compared after unescaping, so `"pro\u006aect"` counts).
+ * The text is read only when it is valid JSON; nested objects are skipped. Undefined when the text is not one JSON object.
+ */
+function repeatsTopLevelKey(text: string, name: string): boolean | undefined {
+  const parsed = parseObject(text);
+  if (!parsed) return undefined;
+  let depth = 0;
+  let expectKey = false;
+  let seen = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      if (depth === 1 && expectKey) {
+        if ((JSON.parse(text.slice(i, j + 1)) as string) === name && ++seen > 1) return true;
+        expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      depth++;
+      expectKey = ch === "{" && depth === 1;
+    } else if (ch === "}" || ch === "]") depth--;
+    else if (ch === "," && depth === 1) expectKey = true;
+    i++;
+  }
+  return false;
+}
 
 /** The bytes decoded as UTF-8, or undefined when a byte of them is not UTF-8. `stream` holds back a character that the cut of the head splits. */
 function utf8(bytes: Uint8Array): string | undefined {
@@ -564,6 +598,11 @@ function parseObject(text: string): Json | undefined {
  * Three bodies are refused and never changed: one that starts with a byte order mark, one whose head is not UTF-8 (a replacement
  * character would move the bytes that follow), and one with a top-level `project` that is not the leading member (the gateway cannot
  * pair the token with that project). agy 1.5.20 sends none of them: its capture shows the leading member in every body.
+ *
+ * A body that names a top-level `project` twice (`{"project":"a","project":"b"}`) is `duplicate`: the gateway would replace the first
+ * and the upstream parser would keep the last, so another member's project could ride with this member's token. The call is refused
+ * (400), not re-serialised: writing the parsed object again would change number and string bytes that the client sent. The check
+ * reads the whole body, but only when its bytes hold `project` or a `\u` escape (a key can be spelled with an escape).
  */
 export function withMemberProject(body: Uint8Array, project: string | undefined, insert = false): MemberProjectResult {
   const unchanged: MemberProjectResult = { kind: "unchanged", body };
@@ -573,6 +612,9 @@ export function withMemberProject(body: Uint8Array, project: string | undefined,
   if (head === undefined) return REFUSE;
   const m = PROJECT_FIRST.exec(head);
   if (m) {
+    const text = utf8(body);
+    if (text === undefined) return REFUSE;
+    if ((text.includes("project", m[0].length) || text.includes("\\u")) && repeatsTopLevelKey(text, "project")) return DUPLICATE;
     if (m[2] === project) return unchanged;
     const headBytes = enc.encode(m[1] as string).length + enc.encode(m[2] as string).length + 1;
     const replacement = enc.encode(`${m[1]}${JSON.stringify(project).slice(1, -1)}"`);
@@ -586,7 +628,7 @@ export function withMemberProject(body: Uint8Array, project: string | undefined,
   if (OBJECT_OPEN.test(head) || /^\s*$/.test(head)) {
     const text = utf8(body);
     const parsed = text === undefined ? undefined : parseObject(text);
-    if (parsed && typeof parsed.project === "string") return REFUSE;
+    if (parsed && Object.hasOwn(parsed, "project") && (typeof parsed.project === "string" || insert)) return REFUSE;
   }
   return insert ? insertProject(body, head, project) : unchanged;
 }

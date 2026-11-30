@@ -149,6 +149,22 @@ describe("gemini wire: paths and the one body change", () => {
     sameAs(split, withMemberProject(split, PROJECT));
   });
 
+  test("a body that names a top-level project twice is refused as a duplicate; a nested or text project is not", () => {
+    const dup = (tail: string): Uint8Array => enc.encode(`{"project":"${PROJECT}",${tail}`);
+    // The first key is already the member's own: the second would still win upstream.
+    expect(withMemberProject(enc.encode(`{"project":"${PROJECT}","project":"${CACHED}","model":"models/x"}`), PROJECT, true)).toEqual({ kind: "duplicate" });
+    expect(withMemberProject(enc.encode(`{"project":"${CACHED}","project":"${PROJECT}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    // Later in the body, after nested values and an escaped spelling of the key.
+    expect(withMemberProject(dup(`"request":{"project":"n","a":[{"project":1}]},"project":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    expect(withMemberProject(dup(`"pro\\u006aect":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    // A non-string repeat, with no leading member: refused for a model method, which would insert a second key.
+    expect(withMemberProject(enc.encode('{"model":"models/x","project":null}'), PROJECT, true)).toEqual({ kind: "refuse" });
+    // One top-level project, with the word elsewhere (text, nested key): not a duplicate.
+    const fine = dup('"request":{"project":"n","contents":[{"parts":[{"text":"project project"}]}]},"model":"models/x"}');
+    expect(withMemberProject(fine, PROJECT).kind).toBe("unchanged");
+    expect(withMemberProject(dup(`"request":{"project":"n"}}`), "SYNTHETIC_FIXTURE-other").kind).toBe("rewritten");
+  });
+
   test("a model method always carries the member's project first: replaced when agy sent one, inserted when it sent none; any other method without a project stays as it came", () => {
     const noProject = enc.encode(JSON.stringify({ requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", userAgent: CLIENT_UA, requestType: "agent" }));
     const out = withMemberProject(noProject, PROJECT, true);
@@ -543,7 +559,7 @@ const DAILY = "https://daily-cloudcode-pa.googleapis.com";
 const requestLog = (r: Rig): Array<Record<string, unknown>> => r.logs.filter((l) => l.event === "request");
 /** The bytes of a body result that is not a refusal. */
 const bytesOf = (r: MemberProjectResult): Uint8Array => {
-  if (r.kind === "refuse") throw new Error("unexpected refusal");
+  if (r.kind === "refuse" || r.kind === "duplicate") throw new Error("unexpected refusal");
   return r.body;
 };
 /** The result is `unchanged` and holds the same array. */
@@ -681,6 +697,18 @@ describe("gateway: Gemini pass-through", () => {
     }
     expect(r.calls).toHaveLength(0);
     expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502], ["rejected", 502], ["rejected", 502]]);
+    expect(JSON.stringify(r.logs)).not.toContain(CACHED);
+  });
+
+  test("a body with a repeated project key is refused with 400 duplicate_project and the upstream hears nothing", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const dup = `{"project":"${PROJECT}","project":"${CACHED}","requestId":"${REQUEST_ID}","request":{"contents":[]},"model":"models/gemini-synthetic-1"}`;
+    for (const [path, body] of [[GEN, dup], ["/gem/v1internal:loadCodeAssist", `{"project":"${PROJECT}","project":"${CACHED}","metadata":{}}`]] as const) {
+      const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("x-ais-gateway-error")).toBe("duplicate_project");
+    }
+    expect(r.calls).toHaveLength(0);
     expect(JSON.stringify(r.logs)).not.toContain(CACHED);
   });
 
