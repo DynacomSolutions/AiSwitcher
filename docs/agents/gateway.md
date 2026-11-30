@@ -549,6 +549,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   unchanged. A member with no project gets 502 `no_project` for every Code Assist call. Its token never goes out with a body that
   can hold another member's project. Three bodies get 502 `unsupported_request_body` and no upstream call. The first starts with a
   byte order mark. The second has a head that is not UTF-8. The third has a top-level `project` that is not the leading member.
+  A body that names a top-level `project` twice (also with an escaped spelling) gets 400 `duplicate_project` and no upstream call:
+  the gateway would replace the first key and the upstream parser would keep the last. The gateway refuses it and does not write
+  the parsed object again, because that would change number and string bytes that the client sent.
   The client's path and its own query string pass as they came. The gateway adds no field: no `requestId`, no `userAgent`, no `requestType`, no `enabledCreditTypes` (the credit owner
   setting now decides the pool pick only, see "Credits"). The model of a generation call is the top-level `model` of the envelope
   (`models/<id>` or `<id>`, both read as the bare id; `envelopeModel`), so an app's model allowlist, the ledger and the hold family
