@@ -15,6 +15,7 @@ import type { LoginRenewal } from "./renewal.ts";
 import { adapterFor } from "./providers/index.ts";
 import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
+import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
@@ -151,7 +152,7 @@ export interface LimitHoldRow {
   replica?: string;
 }
 
-type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -404,6 +405,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.
   hono.get("/limits", async (c) => {
     if (!deps.usageFor) return err(404, "limits data is not available");
+    const wantBody = c.req.query("body") === "1";
     const providerFilter = c.req.query("provider");
     if (providerFilter !== undefined && !PROVIDERS.includes(providerFilter as GatewayProvider)) return err(400, "unknown provider");
     const identityFilter = c.req.query("identity");
@@ -473,7 +475,11 @@ export function createAdminApp(deps: AdminDeps): Hono {
         const failure = await deps.usageFailureFor?.(provider, identity).catch(() => undefined);
         // A login the provider refused for good: the host reads this flag from here and never opens a login file itself.
         const loginRevoked = failure || !hasFigure ? await deps.loginRevokedFor?.(provider, identity).catch(() => false) : false;
-        limits[index] = { provider, identity, ...(deps.poolMembers ? { poolMember } : {}), ...(usage ?? { status: "unavailable" as const, windows: [] }), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
+        // The stored raw body leaves only with `?body=1`, redacted again here. The row always says whether the body shows no 5-hour window.
+        const { providerBody: storedBody, providerBodyAt: storedBodyAt, ...usageRest } = usage ?? { status: "unavailable" as const, windows: [] };
+        const body = provider === "claude" ? redactUsageBody(storedBody) : undefined;
+        const noSessionLimit = body !== undefined && bodyHasNoSessionLimit(body) && !(usage?.windows ?? []).some((w) => w.label === "five-hour");
+        limits[index] = { provider, identity, ...(deps.poolMembers ? { poolMember } : {}), ...usageRest, ...(noSessionLimit ? { noSessionLimit: true as const } : {}), ...(wantBody && body !== undefined ? { providerBody: body, ...(typeof storedBodyAt === "string" ? { providerBodyAt: storedBodyAt } : {}) } : {}), ...(failure && (usage?.stale === true || !hasFigure) ? { error: failure.error } : {}), ...(manualReset ? { manualReset } : {}), ...(loginRevoked ? { loginRevoked: true as const } : {}), ...(holds.length > 0 ? { holds } : {}) };
       }
     });
     await Promise.all(workers);

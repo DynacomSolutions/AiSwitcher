@@ -146,7 +146,8 @@ src/
                           kinds, claude, codex, opencode, grok, kimi, zai, gemini), zcode.ts (the Z.ai
                           entry: the ZCode CLI behind its ACP server; the provider file text, the
                           environment and the host launcher; see gateway.md, "Z.ai in T3 Code"), sync.ts (writes
-                          settings.json and instance folders), live.ts (reads the apps), audit.ts
+                          settings.json and instance folders; removes the old grok ACP twin
+                          `t3-grok-<x>-acp` and enables the native instance when the twin was enabled), live.ts (reads the apps), audit.ts
                           (`ais gateway t3-instances --audit`: every instance uses the gateway host
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the

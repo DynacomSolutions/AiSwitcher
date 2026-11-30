@@ -2,7 +2,7 @@
 // A new app of a known provider gives its instances with no code change. Pattern (the one `src/t3/favourites/mapping.ts` reads):
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
-//   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
+//   grok:          `t3-grok-<x>` on T3's native `grok` driver only (the earlier ACP twin `t3-grok-<x>-acp` is removed by the sync)
 //   kimi:          ACP only, `t3-kimi-<x>-acp`
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command)
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
@@ -22,7 +22,7 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity";
 
 /** What changes the plan. `geminiNative`: Gemini is one T3 `antigravity` driver entry (no `-acp` twin). Off: nothing changes. */
 export interface PlanOptions {
@@ -49,7 +49,7 @@ const PROVIDERS: Record<string, ProviderShape> = {
   claude: { kinds: [{ kind: "claude", suffix: "" }], barePool: true },
   codex: { kinds: [{ kind: "codex", suffix: "" }], barePool: true },
   opencode: { kinds: [{ kind: "opencode", suffix: "" }] },
-  grok: { kinds: [{ kind: "grok", suffix: "" }, { kind: "acp-grok", suffix: "-acp" }] },
+  grok: { kinds: [{ kind: "grok", suffix: "" }] },
   kimi: { kinds: [{ kind: "acp-kimi", suffix: "-acp" }] },
   zai: { kinds: [{ kind: "acp-zai", suffix: "-acp" }] },
   gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
@@ -158,8 +158,23 @@ export function isNativeGeminiEntry(entry: unknown): boolean {
 export function isManagedInstanceId(id: string, opts: { planned?: boolean; entry?: unknown } = {}): boolean {
   if (!MANAGED.test(id) || id.endsWith("-usage")) return false;
   if (isNativeGeminiId(id)) return opts.planned === true || isNativeGeminiEntry(opts.entry);
+  // A `t3-grok-<x>-acp` id is owned only when its entry is the `grok-build` twin (an entry that is absent counts as a twin: callers that ask by id only).
+  if (grokTwinNative(id) !== undefined && opts.entry !== undefined && !opts.planned && !isGrokTwinEntry(opts.entry)) return false;
   if (/^t3-(?:kimi|zai|gemini)-/.test(id)) return id.endsWith("-acp");
   return true;
+}
+
+/** True for the entry of a Grok ACP twin: the registry agent `grok-build`. A native entry of an identity named `*-acp` is not one. */
+export function isGrokTwinEntry(entry: unknown): boolean {
+  const o = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : undefined;
+  const cfg = typeof o?.config === "object" && o.config !== null ? (o.config as Record<string, unknown>) : undefined;
+  return o?.driver === "acpRegistry" && cfg?.agentId === "grok-build";
+}
+
+/** The id of the ACP twin that an earlier release made for a Grok instance (`t3-grok-<x>-acp`), or undefined for any other id. */
+export function grokTwinNative(id: string): string | undefined {
+  const m = /^(t3-grok-[A-Za-z0-9][A-Za-z0-9._-]*)-acp$/.exec(id);
+  return m?.[1];
 }
 
 /**
@@ -180,8 +195,11 @@ export function parseInstanceId(id: string): { provider: string; who: string } |
   // Lenient on the identity part (T3 and the favourites accept `+`, `:` and `@`): only the sync's removal rule is strict (`isManagedInstanceId`).
   const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai)-/.test(id) && !id.endsWith("-acp"));
   if (!known || /^t3-claude-(?:kimi|zai)(?:-|$)/.test(id)) return undefined;
+  // The removed Grok ACP twin still maps to the Grok instance it twinned (a favourite of it follows the native instance).
+  const twin = grokTwinNative(id);
+  if (twin) return { provider: "grok", who: twin.slice("t3-grok-".length) };
   for (const [provider, shape] of Object.entries(PROVIDERS)) {
-    // Longest suffix first, so `t3-grok-x-acp` is the ACP twin of `t3-grok-x`.
+    // Longest suffix first, and a leftover Grok twin is handled above.
     for (const k of [...lookupKinds(provider, shape)].sort((a, b) => b.suffix.length - a.suffix.length)) {
       const prefix = shape.barePool && id === `${provider}-pool${k.suffix}` ? `${provider}-` : `t3-${provider}-`;
       if (!id.startsWith(prefix) || !id.endsWith(k.suffix) || id.length <= prefix.length + k.suffix.length) continue;

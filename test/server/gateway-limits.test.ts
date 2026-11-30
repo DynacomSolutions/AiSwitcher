@@ -524,3 +524,35 @@ describe("mapGatewayLimitRow: gateway member rows pass the provider figure throu
     }
   });
 });
+
+describe("mapGatewayLimitRow: raw provider body and the session label", () => {
+  const withBody = (body: unknown) => claudeRow(body, { providerBody: body, providerBodyAt: STAMP });
+  const noSessionBody = { five_hour: null, seven_day: { utilization: 71, resets_at: RESET_WEEK }, limits: [{ kind: "weekly_all", percent: 71, resets_at: RESET_WEEK }] };
+
+  test("the default mapping drops the body, and raw keeps it with its time", () => {
+    const row = withBody(upstreamBody());
+    expect("providerBody" in mapGatewayLimitRow(row)!).toBe(false);
+    expect("providerBodyAt" in mapGatewayLimitRow(row)!).toBe(false);
+    const raw = mapGatewayLimitRow(row, { raw: true })!;
+    expect(raw.providerBody).toEqual(upstreamBody());
+    expect(raw.providerBodyAt).toBe(STAMP);
+    expect(mapGatewayLimitRow(row, { raw: true })!.windows).toEqual(mapGatewayLimitRow(row)!.windows);
+  });
+
+  test("the body is redacted again on the way out", () => {
+    const dirty = { ...noSessionBody, owner: "SYNTHETIC_FIXTURE-person@example.com", account_uuid: "00000000-0000-4000-8000-000000000000" };
+    const raw = mapGatewayLimitRow(withBody(dirty), { raw: true })!;
+    expect(raw.providerBody).toEqual({ ...noSessionBody, owner: "REDACTED", account_uuid: "REDACTED" });
+  });
+
+  test("the gateway's noSessionLimit flag shows on the row, adds no window, and an older gateway claims nothing", () => {
+    expect(mapGatewayLimitRow(claudeRow(noSessionBody, { noSessionLimit: true }))!.noSessionLimit).toBe(true);
+    expect(mapGatewayLimitRow(claudeRow(upstreamBody()))!.noSessionLimit).toBeUndefined();
+    expect(mapGatewayLimitRow(claudeRow(noSessionBody))!.noSessionLimit).toBeUndefined();
+    expect(mapGatewayLimitRow(claudeRow(noSessionBody, { noSessionLimit: true }))!.windows.map((w) => w.label)).toEqual(["week (all)"]);
+  });
+
+  test("a flag on a row that has a session window is ignored", () => {
+    expect(mapGatewayLimitRow(claudeRow(upstreamBody(), { noSessionLimit: true }))!.noSessionLimit).toBeUndefined();
+  });
+});

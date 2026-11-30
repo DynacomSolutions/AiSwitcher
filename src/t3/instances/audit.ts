@@ -165,7 +165,6 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     TOKEN_FILE,
   ],
   grok: [TOKEN_FILE],
-  "acp-grok": [TOKEN_FILE],
   // ZCode: the provider file of the folder holds the app URL and the app token. Only the gateway provider rule counts, not other rules of the file.
   "acp-zai": [{ file: zcodeProviderFileRel, read: (ev, t) => zcodeProviderEvidence(ev, parseJson(t)) }],
   "acp-kimi": [

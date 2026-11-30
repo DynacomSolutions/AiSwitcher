@@ -306,7 +306,7 @@ export const fetchPoolUsage: FetchUsage = async (provider, identity, opts) => {
   const file = await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const found = findIdentityByNameOrAlias(file.identities, identity);
   if (provider === "zai") return found ? zaiTokenUsage(await fetchZaiLimits(found)) : undefined;
-  return found ? adapter!.fetchUsage(found, { noRefresh: true, ...(opts?.fresh ? { fresh: true } : {}) }) : undefined;
+  return found ? adapter!.fetchUsage(found, { noRefresh: true, ...(provider === "claude" ? { withProviderBody: true } : {}), ...(opts?.fresh ? { fresh: true } : {}) }) : undefined;
 };
 
 /**
