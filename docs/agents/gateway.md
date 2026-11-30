@@ -343,7 +343,7 @@ back; meeting it is the app's job.
   T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI chat client) use the Anthropic-style pool app
   `agents-zai` without a style change on the app. Before this rule the request went to
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
-  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style. (30 Nov 2026: the
+  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style. Model lists are the exception for zai: both styles read the one vendor list (the OpenAI-compatible base), see "Z.ai in T3 Code". (30 Nov 2026: the
   Z.ai T3 instance now runs the ZCode CLI, which sends `/v1/messages`, the Anthropic family; see "Z.ai in T3 Code: the ZCode CLI".)
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
@@ -1069,10 +1069,12 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
   of the file stay. The file follows the strict schema of the ZCode CLI 3.18.2 (every object is `.strict()`; both `providerModelRules` and
   `manualProviderModelRules` are required) and its own key order (`canonicalZcodeConfig`), so the CLI does not rewrite it. The CLI
   writes the file with mode 0600 (temporary file, then rename), so a rewrite by the CLI never loosens the mode.
-  **Not proved (no live call):** whether `GET <app>/models` of an Anthropic-style zai app (the pool app `agents-zai`) is served by the
-  vendor. The gateway forwards it to `<vendor Anthropic base>/v1/models` (`routes.ts`, `modelsRoute`); the OpenAI-style list
-  (`.../paas/v4/models`) is the one the gateway checks. If the Anthropic base serves no list, the sync skips the instance with the
-  reason and the old entry stays; the fix is then a gateway forward of that request to the vendor's real list endpoint, never a list AIS makes up.
+  **Model list of a zai app (30 Nov 2026):** `routes.ts` `modelsRoute` sends `GET /models` and `GET /v1/models` of every zai app, either
+  style, to the vendor's OpenAI-compatible list (`.../api/coding/paas/v4/models`) with the app's own upstream key (Bearer for both
+  styles). That is the list the gateway checks (`models-check.ts`) and that OpenAI-style apps read every day; the Anthropic base
+  (`.../api/anthropic/v1/models`) was never seen to answer. A client of an Anthropic-style zai app therefore gets an OpenAI-shaped list
+  (`{data: [{id, ...}]}`, no `display_name`). Chat is unchanged (`POST /v1/messages` still goes to the Anthropic base). The list is the
+  vendor's own, never one that AIS makes up.
 - **`v2/config.json` is never written.** It is the legacy credentials file of ZCode. The quota client of the ACP server reads the
   key from it and sends it to a Z.ai host (not to the gateway). Without that file the quota call fails before any request. A test
   pins that the folder holds only `v2/provider_config.json`.
