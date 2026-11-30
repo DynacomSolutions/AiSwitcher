@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { geminiUaKind, geminiUaRetryAllowed, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
+import { geminiUaKind, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
 import { postJson } from "../../src/gateway/gemini-quota.ts";
 import { fetchMemberList } from "../../src/gateway/models-union.ts";
 import { availableModelsRequest, mapAvailableModels } from "../../src/gateway/gemini-wire.ts";
@@ -30,9 +30,9 @@ describe("the User-Agent of the gateway's own reads is chosen for each kind of c
     expect(ANTIGRAVITY_USER_AGENT).toBe(OLD);
   });
 
-  test("list: the CLI string (the full catalogue); summary: antigravity/1.0; there is no generation string", () => {
+  test("list and summary: the CLI string (full catalogue, both quota groups); there is no generation string", () => {
     expect(geminiUserAgent("list", {})).toBe(CLI);
-    expect(geminiUserAgent("summary", {})).toBe(OLD);
+    expect(geminiUserAgent("summary", {})).toBe(CLI);
     expect(Object.keys(geminiAdapter.authHeaders(cred, new Headers()))).toEqual(["authorization"]);
   });
 
@@ -68,13 +68,6 @@ describe("the User-Agent of the gateway's own reads is chosen for each kind of c
   });
 });
 
-describe("the antigravity/1.0 retry allow-list", () => {
-  test("holds retrieveUserQuotaSummary and no generation, list or login method", () => {
-    expect(geminiUaRetryAllowed("retrieveUserQuotaSummary")).toBe(true);
-    for (const m of ["streamGenerateContent", "generateContent", "fetchAvailableModels", "loadCodeAssist", "countTokens", ""]) expect(geminiUaRetryAllowed(m)).toBe(false);
-  });
-});
-
 describe("the quota summary call", () => {
   const rig = (answer: (ua: string) => Response) => {
     const seen: string[] = [];
@@ -86,23 +79,25 @@ describe("the quota summary call", () => {
     return { fake, seen };
   };
 
-  test("by default it sends antigravity/1.0 and makes one call", async () => {
+  test("by default it sends the CLI string and makes one call, with no fallback flag", async () => {
     const r = rig(() => json(SUMMARY));
     const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake);
     expect(res.ok).toBe(true);
-    expect(r.seen).toEqual([OLD]);
+    expect(res.ok && res.fallback).toBeUndefined();
+    expect(r.seen).toEqual([CLI]);
   });
 
-  test("a 403 VALIDATION_REQUIRED for the CLI string is retried once with antigravity/1.0 and returns the buckets", async () => {
+  test("a 403 VALIDATION_REQUIRED for the CLI string is read once more with antigravity/1.0 (the default path) and is flagged", async () => {
     const r = rig((ua) => (ua === CLI ? json(VALIDATION, 403) : json(SUMMARY)));
-    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake, undefined, CLI);
+    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake);
     expect(res.ok).toBe(true);
+    expect(res.ok && res.fallback).toBe(true);
     expect(r.seen).toEqual([CLI, OLD]);
   });
 
-  test("a 403 VALIDATION_REQUIRED for antigravity/1.0 is final: one call", async () => {
+  test("a 403 VALIDATION_REQUIRED for antigravity/1.0 itself is final: one call", async () => {
     const r = rig(() => json(VALIDATION, 403));
-    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake);
+    const res = await postJson(cred, "retrieveUserQuotaSummary", "{}", r.fake, undefined, OLD);
     expect(res.ok).toBe(false);
     expect(r.seen).toEqual([OLD]);
   });

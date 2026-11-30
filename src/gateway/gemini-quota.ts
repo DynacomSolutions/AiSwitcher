@@ -99,7 +99,8 @@ function unknownBucketText(b: GeminiQuotaBucket): string {
   return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
-type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: unknown[] };
+/** `fallback` is set when the answer came from the read with `antigravity/1.0` after Google refused the client string (see `postJson`). */
+type PostResult = { ok: true; json: unknown; fallback?: true } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: unknown[] };
 
 /**
  * The text for a refused call. With Google's own words (status, reason, message) it reads `HTTP 403 PERMISSION_DENIED: <reason>`; with
@@ -161,16 +162,23 @@ async function postJsonOnce(cred: ProviderCredential, method: string, body: stri
   return daily.ok ? daily : prod;
 }
 
+/** The plain fact in the reading's `note` when the figures came from the fallback read. No link, no step for the owner, no Google text. */
+export const FALLBACK_NOTE = "Google refused the quota read for the client string (HTTP 403 VALIDATION_REQUIRED). These figures come from the fallback read and can lack the Gemini limits.";
+
 /**
- * One call with the summary User-Agent (`antigravity/1.0`). When the string sent is the Antigravity CLI one (a caller passes it) and
- * Google answers 403 VALIDATION_REQUIRED, Google refuses the client string, not the account: the call goes once more with
- * `antigravity/1.0`. A VALIDATION_REQUIRED answer for `antigravity/1.0` itself, or with the env override set, is final.
+ * The gateway's OWN quota read (for the console), not a client call. It sends the Antigravity CLI string first (`geminiUserAgent("summary")`):
+ * with it Google answers 200 with both groups, Gemini and third-party (Claude and GPT models), once the Google account is verified. When
+ * Google answers 403 VALIDATION_REQUIRED, it refuses the ACCOUNT until the owner verifies it; `antigravity/1.0` is a lesser client
+ * identity that still answered 200 in the same proof, but with the third-party group only (30 Nov 2026). So the read goes once more with
+ * `antigravity/1.0` and the result is flagged `fallback`: the reading says so in its `note`. A VALIDATION_REQUIRED answer for
+ * `antigravity/1.0` itself, or with the env override set, is final. Client calls are never retried (see `app.ts`).
  */
 export async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent: string = geminiUserAgent("summary")): Promise<PostResult> {
   const first = await postJsonOnce(cred, method, body, doFetch, signal, userAgent);
   if (first.ok || first.http !== 403 || !first.detail?.validationRequired || userAgent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() || signal?.aborted) return first;
   const second = await postJsonOnce(cred, method, body, doFetch, signal, ANTIGRAVITY_USER_AGENT);
-  return second.ok || second.http !== 403 || !second.detail?.validationRequired ? second : first;
+  if (second.ok) return { ...second, fallback: true };
+  return second.http !== 403 || !second.detail?.validationRequired ? second : first;
 }
 
 type Window = NonNullable<PoolUsage["windows"]>[number];
@@ -191,6 +199,12 @@ function onePerLabel(windows: Window[]): Window[] {
     if (have === undefined || w.utilization > have.utilization) best.set(key, w);
   }
   return [...best.values()];
+}
+/** The Gemini web usage page order (owner reference, 30 Nov 2026): Gemini group first, then third-party; in each group 5-hour first, then weekly. Stable. */
+function inPageOrder(windows: Window[]): Window[] {
+  const group = (w: Window): number => (w.model === undefined || w.model === "Gemini" ? 0 : w.model === "Third-party" ? 1 : 2);
+  const length = (w: Window): number => (w.label === FIVE_HOUR ? 0 : w.label === SEVEN_DAY ? 1 : 2);
+  return windows.map((w, i) => ({ w, i })).sort((a, b) => group(a.w) - group(b.w) || length(a.w) - length(b.w) || a.i - b.i).map((x) => x.w);
 }
 const hasLabel = (windows: Window[], label: string): boolean => windows.some((w) => w.label === label);
 
@@ -229,7 +243,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
     for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party") offered.add(b.window);
     const known = (parsed ?? []).filter((b): b is GeminiQuotaBucket & { remaining: number } => b.remaining !== undefined && isShown(b));
     for (const b of parsed ?? []) if (b.remaining === undefined && isShown(b)) unknown.push(unknownBucketText(b));
-    windows = onePerLabel(known.map(bucketWindow));
+    windows = inPageOrder(onePerLabel(known.map(bucketWindow)));
     if (known.length === 0) {
       why = parsed && parsed.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour or weekly figure` : parsed ? `${GEMINI_QUOTA_METHOD} listed no usable bucket` : `${GEMINI_QUOTA_METHOD} answered an unknown shape`;
       log?.(JSON.stringify({ event: "gemini-quota-summary-shape", outcome: parsed ? "no-usable-bucket" : "unknown-shape", keys: jsonShape(summary.json) }));
@@ -248,7 +262,9 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
     notes.push(`Google gave no weekly limit${names ? ` (its answer names: ${names})` : ""}; only the 5-hour limit is shown`);
   }
   if (unknown.length > 0) notes.push(`Share not given by Google, not used for any decision: ${unknown.join("; ")}`);
-  const note = notes.length > 0 ? notes.join(". ") : undefined;
+  const fellBack = summary.ok && summary.fallback === true;
+  const joined = notes.length > 0 ? notes.join(". ") : undefined;
+  const note = fellBack ? (joined ? `${FALLBACK_NOTE} ${joined}` : FALLBACK_NOTE) : joined;
   // No `maxUtilization`: a window limits one family of models only. The reserve and the pick read the windows that apply to the
   // request's model (select.ts `usageForModel`).
   // The status follows the Gemini windows when Google sent them, so a full third-party window does not block Gemini models.

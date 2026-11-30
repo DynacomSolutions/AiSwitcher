@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import { createAdminApp } from "../../src/gateway/admin.ts";
-import { createGatewayApp, resetGeminiUaMemo, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { fetchGeminiUsage, withGeminiUsage } from "../../src/gateway/gemini-quota.ts";
@@ -62,9 +62,6 @@ const SUMMARY_3P = { groups: [{ buckets: [bucket("3p-5h", "5h", 0.6, "2026-11-29
 const errBody = (code: number, status: string, details: unknown[], message = "m") => JSON.stringify({ error: { code, status, message, details } });
 const RETRY = (delay: string) => ({ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: delay });
 const INFO = (reason: string, metadata?: Record<string, string>) => ({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, ...(metadata ? { metadata } : {}) });
-
-// The User-Agent memo of the pass-through is shared module state.
-beforeEach(() => resetGeminiUaMemo());
 
 describe("gemini limits: wire reading of Google's answers", () => {
   test("the quota summary gives one real window per bucket with its share and reset", () => {
@@ -287,6 +284,81 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(usage.windows!.map((w) => [w.label, w.resetsAt])).toEqual([["five-hour", "2026-11-29T12:00:00.000Z"], ["seven-day", "2026-12-03T00:00:00.000Z"]]);
   });
 
+  describe("the client string first, antigravity/1.0 as the fallback (30 Nov 2026)", () => {
+    const FALLBACK = "Google refused the quota read for the client string (HTTP 403 VALIDATION_REQUIRED). These figures come from the fallback read and can lack the Gemini limits.";
+    /** One answer for each User-Agent; every call is recorded. */
+    const byUa = (answer: (ua: string) => Response): { fake: typeof fetch; seen: string[] } => {
+      const seen: string[] = [];
+      const fake = (async (_input: string | URL | Request, init?: RequestInit) => {
+        const ua = new Headers(init?.headers).get("user-agent") ?? "";
+        seen.push(ua);
+        return answer(ua);
+      }) as unknown as typeof fetch;
+      return { fake, seen };
+    };
+    // Google lists the third-party group and the weekly bucket first; the reading shows the web page order.
+    const BOTH_WEEKLY_FIRST = { groups: [{ buckets: [bucket("3p-weekly", "weekly", 0.9, "2026-12-02T00:00:00Z"), bucket("3p-5h", "5h", 0.6, "2026-11-29T11:00:00Z")] }, { buckets: [bucket("gemini-weekly", "weekly", 0.5, "2026-12-03T00:00:00Z"), bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z")] }] };
+    const THIRD_WEEKLY_FIRST = { groups: [{ buckets: [bucket("3p-weekly", "weekly", 0.9, "2026-12-02T00:00:00Z"), bucket("3p-5h", "5h", 0.6, "2026-11-29T11:00:00Z")] }] };
+    const withoutOverride = async (fn: () => Promise<void>): Promise<void> => {
+      const saved = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+      delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+      try {
+        await fn();
+      } finally {
+        if (saved === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+        else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = saved;
+      }
+    };
+
+    test("(a) the client string answers both groups: four windows, one call with the client string, no fallback note", () =>
+      withoutOverride(async () => {
+        const r = byUa(() => json(BOTH_WEEKLY_FIRST));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(r.seen).toEqual([ANTIGRAVITY_CLIENT_USER_AGENT]);
+        expect(usage.status).toBe("live");
+        expect(usage.windows!.map((w) => [w.model, w.label])).toEqual([["Gemini", "five-hour"], ["Gemini", "seven-day"], ["Third-party", "five-hour"], ["Third-party", "seven-day"]]);
+        expect(usage.note).toBeUndefined();
+      }));
+
+    test("(b) the client string is refused with VALIDATION_REQUIRED: antigravity/1.0 answers the third-party group, two windows plus the plain note", () =>
+      withoutOverride(async () => {
+        const r = byUa((ua) => (ua === ANTIGRAVITY_USER_AGENT ? json(THIRD_WEEKLY_FIRST) : new Response(refusal(), { status: 403 })));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(r.seen).toEqual([ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT]);
+        expect(usage.status).toBe("live");
+        expect(usage.windows!.map((w) => [w.model, w.label])).toEqual([["Third-party", "five-hour"], ["Third-party", "seven-day"]]);
+        expect(usage.note).toBe(FALLBACK);
+        expect(usage.note).not.toMatch(/https?:|verify your account/i);
+      }));
+
+    test("(b) an existing note is joined with the fallback note by one space", () =>
+      withoutOverride(async () => {
+        const fiveOnly = { groups: [{ buckets: [bucket("3p-5h", "5h", 0.6, "2026-11-29T11:00:00Z")] }] };
+        const r = byUa((ua) => (ua === ANTIGRAVITY_USER_AGENT ? json(fiveOnly) : new Response(refusal(), { status: 403 })));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(usage.note).toBe(`${FALLBACK} Google gave no weekly limit (its answer names: 5-hour); only the 5-hour limit is shown`);
+      }));
+
+    test("(c) both strings are refused: unavailable with the existing plain error text", () =>
+      withoutOverride(async () => {
+        const r = byUa(() => new Response(refusal(), { status: 403 }));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(r.seen).toEqual([ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT]);
+        expect(usage.status).toBe("unavailable");
+        expect(usage.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
+        expect(usage.note).toBeUndefined();
+      }));
+
+    test("(d) the env override is sent as it is and switches the fallback off", () =>
+      withoutOverride(async () => {
+        process.env.AIS_GATEWAY_GEMINI_USER_AGENT = "SYNTHETIC_FIXTURE-ua/1";
+        const r = byUa(() => new Response(refusal(), { status: 403 }));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(r.seen).toEqual(["SYNTHETIC_FIXTURE-ua/1"]);
+        expect(usage.status).toBe("unavailable");
+      }));
+  });
+
   describe("daily host fallback", () => {
     const hostOf = (input: string | URL | Request): string => new URL(String(input)).host;
     const PROD = "cloudcode-pa.googleapis.com";
@@ -321,7 +393,8 @@ describe("gemini limits: reading the quota from Google", () => {
     test("a refusal from production (HTTP 403) is final: the daily host is not asked", async () => {
       const hosts: string[] = [];
       const usage = await fetchGeminiUsage(cred, fakeWith(() => new Response(refusal(), { status: 403 }), hosts), () => T0);
-      expect(hosts).toEqual([PROD]);
+      // The refusal is VALIDATION_REQUIRED: the read goes once more with antigravity/1.0, and also on the production host only.
+      expect(hosts).toEqual([PROD, PROD]);
       expect(usage.status).toBe("unavailable");
       expect(usage.error).toContain("HTTP 403");
     });
@@ -351,8 +424,7 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(seen.some((c) => c.url.includes("daily-cloudcode-pa") || c.url.endsWith(":retrieveUserQuota"))).toBe(false);
     expect(summary.url).toBe("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
     expect(JSON.parse(summary.body)).toEqual({ project: PROJECT });
-    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
-    expect(summary.headers.get("user-agent")).toBe("antigravity/1.0");
+    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
     expect(summary.headers.get("accept-encoding")).toBe("gzip");
     expect(summary.headers.has("accept")).toBe(false);
     expect([...summary.headers.keys()].sort()).toEqual(["accept-encoding", "authorization", "content-type", "user-agent"]);
