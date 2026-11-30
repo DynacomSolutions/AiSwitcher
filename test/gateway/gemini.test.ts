@@ -743,6 +743,8 @@ describe("gateway: Gemini pass-through", () => {
         const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
         expect(res.status).toBe(400);
         expect(res.headers.get("x-ais-gateway-error")).toBe("body_invalid");
+        // One slug, one text, whichever check refused the body.
+        expect(await res.text()).toContain("the request body is not one JSON object");
       }
     }
     expect(r.calls).toHaveLength(0);

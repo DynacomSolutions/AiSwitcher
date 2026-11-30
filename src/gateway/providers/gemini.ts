@@ -214,7 +214,7 @@ export const geminiAdapter: ProviderAdapter = {
     // A body that is read for it is sent as the parsed object (what is checked is what is sent).
     const files = body ? checkCodeAssistFileRefs(body) : ({ kind: "unchanged" } as const);
     if (files.kind === "refuse") return { refuse: { status: 403, message: "A file reference to a stored resource is refused: no app owns it. Send the data inline instead.", slug: UNOWNED_FILE_SLUG, family: "files" } };
-    if (files.kind === "invalid") return { refuse: { status: 400, message: "the request body is not valid JSON", slug: "body_invalid" } };
+    if (files.kind === "invalid") return { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
     const checked = files.kind === "rewritten" ? files.body : body;
     // A member with no project makes no call: its token must never go out with a body that can hold another member's project.
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
