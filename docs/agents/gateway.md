@@ -486,8 +486,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   header it changes. One rule is the exception: Google refuses some client strings by name (403 `VALIDATION_REQUIRED`) and accepts `antigravity/1.0`
   for the same account. A 403 `VALIDATION_REQUIRED` (not a suspension) for any other `User-Agent` goes once more to the same target with
   `antigravity/1.0` and nothing else changed, and the second answer is the client's answer. After a 2xx retry, the gateway remembers the
-  identity and the method (in memory) and sends the next such call first with `antigravity/1.0`; a refusal of that pinned call is final and
-  drops the memory. `AIS_GATEWAY_GEMINI_USER_AGENT` set: no retry. Reason: #1029 removed the #1006 retry and `retrieveUserQuotaSummary` was refused. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  identity and the method (in memory) and sends the next such call first with `antigravity/1.0`; a pinned call that answers anything but 2xx or 429 is final
+  (no second call) and drops its entry. An entry lives 15 minutes, an expired entry counts as absent, and the memory is held in each
+  gateway process (one for each replica) with at most 256 entries (full when reached: it is emptied). `AIS_GATEWAY_GEMINI_USER_AGENT` set: no retry. Reason: #1029 removed the #1006 retry and `retrieveUserQuotaSummary` was refused. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
@@ -512,7 +513,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (`markBlocked` writes the marker; see "Google block") and the next member gets the request. When no member is left, the client
   gets Google's own answer with `x-ais-gateway-error: upstream_suspended`, never the pool's limit answer. A 403 blocks a member
   only on the `ErrorInfo` reason, never on text that holds the word. **403 `VALIDATION_REQUIRED`** passes through unchanged: the
-  member is not held, blocked or retried (report only, reason `upstream_validation_required` in the log). Any other 412 (for example
+  member is not held or blocked (report only, reason `upstream_validation_required` in the log). Pass-through calls get the one
+  `User-Agent` retry (see "Pass-through", "Request"). Any other 412 (for example
   "This model is disabled for your project tier") passes through as an honest error with no block marker. **Every member held:** the
   client gets the gateway's own limit answer in Gemini's shape (`429`, `RESOURCE_EXHAUSTED`, "Resets at ..." with the reset of the
   hold, a short `retry-after` for rate holds) and no upstream call is made. `503 MODEL_CAPACITY_EXHAUSTED` is a backoff for the
@@ -680,7 +682,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
     the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
     link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
-    `upstream_validation_required`; the member is not held, blocked or retried (reporting only).
+    `upstream_validation_required`; the member is not held or blocked (reporting only). The one `antigravity/1.0` retry of pass-through calls comes first (see "Request").
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` or `Third-party` (the two scopes shown now; the
     `Third-party` group is Google's "Claude and GPT models"). `Argon` windows are not read; the scope code stays for model matching. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.

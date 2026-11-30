@@ -274,8 +274,20 @@ export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredenti
 }
 
 /** Gemini pass-through: (identity|method) keys whose retry with `antigravity/1.0` answered 2xx. A later call goes first with that string. */
-const geminiUaMemo = new Set<string>();
+const geminiUaMemo = new Map<string, number>();
 const GEMINI_UA_MEMO_MAX = 256;
+/** How long a memo entry lives: 15 minutes. */
+const GEMINI_UA_MEMO_TTL_MS = 15 * 60_000;
+/** True when `key` holds an entry that has not expired; an expired entry is deleted when read. */
+function geminiUaPinned(key: string, nowMs: number): boolean {
+  const expiry = geminiUaMemo.get(key);
+  if (expiry === undefined) return false;
+  if (expiry <= nowMs) {
+    geminiUaMemo.delete(key);
+    return false;
+  }
+  return true;
+}
 /** Empties the memo (tests). */
 export function resetGeminiUaMemo(): void {
   geminiUaMemo.clear();
@@ -1436,7 +1448,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // A Code Assist call with a replayable body may be sent once more with `antigravity/1.0` (see `uaMemoKey`).
     const uaMemoKey = app.provider === "gemini" && codeAssist && body.kind !== "stream" && !process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() ? `${cred.identity}|${codeAssist.method}` : undefined;
-    const pinnedUa = uaMemoKey !== undefined && headers.get("user-agent") !== ANTIGRAVITY_USER_AGENT && geminiUaMemo.has(uaMemoKey);
+    const pinnedUa = uaMemoKey !== undefined && headers.get("user-agent") !== ANTIGRAVITY_USER_AGENT && geminiUaPinned(uaMemoKey, deps.now().getTime());
     if (pinnedUa) headers.set("user-agent", ANTIGRAVITY_USER_AGENT);
     if (app.provider === "gemini") {
       geminiCall.project = cred.projectId;
@@ -1448,25 +1460,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // request goes once more with `antigravity/1.0`, nothing else changed. No byte of the first answer reaches the client. A suspension,
     // another reason, or a refusal for `antigravity/1.0` itself is about the account: it passes unchanged and is never retried.
     const answered = uaMemoKey === undefined ? first : first.then(async (res) => {
-      if (res.status !== 403) return res;
-      const sent = headers.get("user-agent");
-      const seen = await peek(res, 64 * 1024, signal);
-      const refused = geminiValidationRequired(seen.bytes) && !isGeminiSuspension(403, seen.bytes);
-      if (sent === ANTIGRAVITY_USER_AGENT) {
-        // A pinned call that is refused: the memo was wrong. The answer is final.
-        if (pinnedUa && refused) geminiUaMemo.delete(uaMemoKey);
-        return seen.res;
+      // A pinned call that answers anything but 2xx or 429 shows the memo is wrong for this method: the entry goes, the answer is final.
+      if (pinnedUa) {
+        if (!res.ok && res.status !== 429) geminiUaMemo.delete(uaMemoKey);
+        return res;
       }
-      if (!refused) return seen.res;
+      if (res.status !== 403 || headers.get("user-agent") === ANTIGRAVITY_USER_AGENT) return res;
+      const seen = await peek(res, 64 * 1024, signal);
+      if (!geminiValidationRequired(seen.bytes) || isGeminiSuspension(403, seen.bytes)) return seen.res;
       await discard(seen.res);
-      log(JSON.stringify({ event: "gemini-ua-retry", path: rest, status: 403 }));
+      log(JSON.stringify({ event: "gemini-ua-retry", app: app.name, path: rest, status: 403 }));
       const retryHeaders = new Headers(headers);
       retryHeaders.set("user-agent", ANTIGRAVITY_USER_AGENT);
       geminiCall.ua = geminiUaKind(ANTIGRAVITY_USER_AGENT);
       const second = await deps.fetch(target, { ...init, headers: retryHeaders });
       if (second.ok) {
         if (geminiUaMemo.size >= GEMINI_UA_MEMO_MAX) geminiUaMemo.clear();
-        geminiUaMemo.add(uaMemoKey);
+        geminiUaMemo.set(uaMemoKey, deps.now().getTime() + GEMINI_UA_MEMO_TTL_MS);
       }
       return second;
     });
@@ -2192,7 +2202,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     else if (limit.kind === "quota") geminiReason = "provider_quota";
     else if (limit.kind === "rate") geminiReason = "provider_rate_limit";
     // Google refused with 403 VALIDATION_REQUIRED. Only reported: the answer passes through as it is, the
-    // member is not held or blocked, and no call is repeated.
+    // member is not held or blocked, and the call is repeated at most once with `antigravity/1.0` (in `send`).
     else if (up.status === 403 && p.whole && geminiValidationRequired(p.bytes)) geminiReason = "upstream_validation_required";
   }
   if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()) });

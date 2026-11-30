@@ -1336,7 +1336,7 @@ describe("gateway: Gemini pass-through User-Agent retry", () => {
     expect(r.calls[1]!.url).toBe(r.calls[0]!.url);
     expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
     expect(r.calls[1]!.headers.get("authorization")).toBe(r.calls[0]!.headers.get("authorization"));
-    expect(retryLines(r)).toEqual([{ event: "gemini-ua-retry", path: "/v1internal:retrieveUserQuotaSummary", status: 403 }]);
+    expect(retryLines(r)).toEqual([{ event: "gemini-ua-retry", app: "gem", path: "/v1internal:retrieveUserQuotaSummary", status: 403 }]);
     expect(requestLog(r).at(-1)).toMatchObject({ ua: "antigravity-1.0", http: 200 });
   });
 
@@ -1418,6 +1418,53 @@ describe("gateway: Gemini pass-through User-Agent retry", () => {
     r.calls.length = 0;
     await post(r, SUMMARY);
     expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("an expired memo entry counts as absent: the next call starts with the client string", async () => {
+    const r = await rig(picky, PIN);
+    let clock = NOW.getTime();
+    r.deps.now = () => new Date(clock);
+    await post(r, SUMMARY);
+    r.calls.length = 0;
+    clock += 14 * 60_000;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
+    r.calls.length = 0;
+    clock += 16 * 60_000;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("a pinned call that answers 404 removes the entry and makes one upstream call", async () => {
+    let mode: "ok" | "404" = "ok";
+    const missing = googleError(404, "NOT_FOUND", [info("NOT_FOUND")], "No such method.");
+    const r = await rig((c) => (mode === "404" ? json(missing, 404) : picky(c)), PIN);
+    await post(r, SUMMARY);
+    r.calls.length = 0;
+    mode = "404";
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toBe(missing);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
+    r.calls.length = 0;
+    mode = "ok";
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("a pinned call that answers 429 keeps the entry", async () => {
+    let limited = false;
+    const r = await rig((c) => (limited ? json(QUOTA, 429) : picky(c)), PIN);
+    await post(r, SUMMARY);
+    r.calls.length = 0;
+    limited = true;
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(429);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
+    r.calls.length = 0;
+    limited = false;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
   });
 
   test("AIS_GATEWAY_GEMINI_USER_AGENT set: no retry", async () => {

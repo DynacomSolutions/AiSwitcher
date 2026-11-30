@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import { createAdminApp } from "../../src/gateway/admin.ts";
-import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, resetGeminiUaMemo, type GatewayDeps } from "../../src/gateway/app.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { fetchGeminiUsage, withGeminiUsage } from "../../src/gateway/gemini-quota.ts";
@@ -62,6 +62,9 @@ const SUMMARY_3P = { groups: [{ buckets: [bucket("3p-5h", "5h", 0.6, "2026-11-29
 const errBody = (code: number, status: string, details: unknown[], message = "m") => JSON.stringify({ error: { code, status, message, details } });
 const RETRY = (delay: string) => ({ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: delay });
 const INFO = (reason: string, metadata?: Record<string, string>) => ({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, ...(metadata ? { metadata } : {}) });
+
+// The User-Agent memo of the pass-through is shared module state.
+beforeEach(() => resetGeminiUaMemo());
 
 describe("gemini limits: wire reading of Google's answers", () => {
   test("the quota summary gives one real window per bucket with its share and reset", () => {
