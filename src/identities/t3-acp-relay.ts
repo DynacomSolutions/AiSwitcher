@@ -48,7 +48,7 @@ export function zcodeLauncherPath(launchers: string, original: string): string {
 }
 
 /** True when `commandPath` is a launcher this module generated for ZCode (one per original, or the plain `zcode` of an early build). */
-function isGeneratedZcode(commandPath: string, launchers: string): boolean {
+export function isGeneratedZcode(commandPath: string, launchers: string): boolean {
   return dirname(commandPath) === launchers && /^zcode(-[0-9a-f]{8})?$/.test(basename(commandPath));
 }
 

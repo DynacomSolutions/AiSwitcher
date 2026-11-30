@@ -14,17 +14,17 @@ import { t3Paths } from "./t3-anthropic-proxy.ts";
  *   display_name, max_context_size, capabilities); keys AIS does not derive stay on a model that is still served.
  * - OpenCode (`opencode.json`): `provider.<p>.models` of a provider with `options.baseURL` is set to the gateway's ids;
  *   an entry that stays keeps its own keys, `name` follows the gateway.
- * - ZCode (the Z.ai ACP agent's personal provider config, a JSON file): the gateway provider's `personalModelIds` and
+ * - ZCode (the Z.ai agent's personal provider config, a JSON file): the gateway provider's `personalModelIds` and
  *   `modelOrder` are set to the gateway's ids, and its `providerModelRules` gain one entry per gateway model. A rule that
- *   stays keeps its own keys. The config file is found from the ZCode ACP launcher named in T3 Code's settings.json.
+ *   stays keeps its own keys. The config file is found from the launcher named in T3 Code's settings.json, or else from the
+ *   `ZCODE_HOME` variable of the instance (`<ZCODE_HOME>/v2/provider_config.json`).
  *
  * Everything else in each file is left as it is. A list that cannot be read (network, 401, empty) changes nothing.
  * The host profile-sync daemon runs `syncT3GatewayModels` on a timer, so a new gateway model appears without a command.
  *
  * Clients that list models themselves are not written: the Antigravity CLI (`agy acp`, the Gemini entries; it lists
  * `GET <base>/v1beta/models` itself), grok-build fetches the gateway list into its own models_cache.json,
- * and Codex fetches it through its CLI. The glm-acp-agent advertises a built-in list (or `ACP_GLM_AVAILABLE_MODELS`), but
- * T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch that list.
+ * and Codex fetches it through its CLI.
  */
 
 export interface GatewayModel {
@@ -263,7 +263,7 @@ async function resolveOpencodeValue(value: string, dir: string, env: Record<stri
   return result;
 }
 
-async function fetchGatewayModels(baseUrl: string, apiKey: string, headers: Record<string, string>, opts: SyncOptions): Promise<GatewayModel[]> {
+export async function fetchGatewayModels(baseUrl: string, apiKey: string, headers: Record<string, string>, opts: SyncOptions): Promise<GatewayModel[]> {
   const doFetch = opts.fetch ?? fetch;
   const url = `${baseUrl.replace(/\/+$/, "")}/models`;
   const res = await doFetch(url, { headers: { ...headers, authorization: `Bearer ${apiKey}`, accept: "application/json" }, signal: AbortSignal.timeout(opts.timeoutMs ?? FETCH_TIMEOUT_MS) });
@@ -465,6 +465,19 @@ export function zcodeConfigPathFromLauncher(launcherText: string, home: string):
   return isAbsolute(p) ? p : undefined;
 }
 
+/**
+ * The personal provider config of an instance that sets `ZCODE_HOME` in its environment: `<ZCODE_HOME>/v2/provider_config.json`
+ * (the file the ZCode ACP server reads). Undefined when the variable is missing or not an absolute path.
+ */
+export function zcodeConfigPathFromEnvironment(instance: Json): string | undefined {
+  for (const e of Array.isArray(instance.environment) ? instance.environment : []) {
+    if (!isObj(e) || e.name !== "ZCODE_HOME") continue;
+    const value = str(e.value);
+    return value && isAbsolute(value) ? join(value, "v2", "provider_config.json") : undefined;
+  }
+  return undefined;
+}
+
 const shUnquote = (s: string): string => s.slice(1, -1).replace(/'\\''/g, "'");
 
 /** The original launcher a generated ZCode launcher records, or undefined when the text is not one. */
@@ -532,7 +545,8 @@ async function syncZcodeConfigFile(file: string, opts: SyncOptions): Promise<Fol
 /**
  * ZCode ACP instances list only the models their personal provider config names. Find each instance's launcher in T3
  * Code's settings.json, read the config path it exports, and sync that file. Settings or a launcher that cannot be read
- * changes nothing. grok-build and glm-acp-agent launchers name no ZCode config, so they are left alone.
+ * changes nothing. An instance whose launcher names no config (the cluster adapter shim, grok-build) is read from its
+ * `ZCODE_HOME` variable. An instance with neither is left alone.
  */
 async function syncZcodeAcpInstances(opts: SyncOptions): Promise<FolderResult[]> {
   const home = opts.home ?? homedir();
@@ -551,8 +565,7 @@ async function syncZcodeAcpInstances(opts: SyncOptions): Promise<FolderResult[]>
   for (const inst of Object.values(instances)) {
     if (!isObj(inst) || inst.driver !== "acpRegistry") continue;
     const commandPath = str(isObj(inst.config) ? inst.config.commandPath : undefined);
-    if (!commandPath) continue;
-    const file = await zcodeConfigPathFromCommand(commandPath, home);
+    const file = (commandPath ? await zcodeConfigPathFromCommand(commandPath, home) : undefined) ?? zcodeConfigPathFromEnvironment(inst);
     if (!file || seen.has(file)) continue;
     seen.add(file);
     results.push(...(await syncZcodeConfigFile(file, opts)));
