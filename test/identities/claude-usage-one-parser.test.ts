@@ -170,13 +170,73 @@ describe("redactUsageBody (allowlist)", () => {
     });
   }
 
+  // Second review round: scenarios that the first allowlist still let through.
+  describe("strict shapes", () => {
+    const DIGITS = "482913";
+    test("an unknown key keeps only null: numbers, flags and times become REDACTED", () => {
+      const out = redactUsageBody({ otp: 482913, pin: 1234, member_number: 123456789012345, flag: true, when: "2026-11-30T05:00:00Z", gone: null, nest: { code: 77, ok: false } }) as Record<string, any>;
+      expect(out).toEqual({ otp: "REDACTED", pin: "REDACTED", member_number: "REDACTED", flag: "REDACTED", when: "REDACTED", gone: null, nest: { code: "REDACTED", ok: "REDACTED" } });
+      expect(JSON.stringify(out)).not.toContain(DIGITS);
+    });
+
+    test("a time carries at most 9 fraction digits, and only at a time key", () => {
+      const out = redactUsageBody({
+        five_hour: { utilization: 1, resets_at: "2026-11-30T05:00:00.48291348291348291Z" },
+        seven_day: { utilization: 1, resets_at: "2026-11-30T05:00:00.482913482Z" },
+        limits: [{ kind: "session", percent: 1, resets_at: "2026-11-30T05:00:00.5Z" }],
+        extra_usage: { disabled_reason: "2026-11-30T05:00:00Z" },
+      }) as Record<string, any>;
+      expect(out.five_hour.resets_at).toBe("REDACTED");
+      expect(out.seven_day.resets_at).toBe("2026-11-30T05:00:00.482913482Z");
+      expect(out.limits[0].resets_at).toBe("2026-11-30T05:00:00.5Z");
+      expect(out.extra_usage.disabled_reason).toBe("REDACTED");
+      expect(JSON.stringify(out)).not.toContain("48291348291348291");
+    });
+
+    const TOKENISH = ["Basic dXNlcjpwYXNz", ["sk", "-ant-api03-abcDEF-ghiJKL"].join(""), "SYNTHETIC_FIXTURE-1111-2222", "00000000-0000-4000-8000-000000000000", "deadbeefcafe1234", "rt_short_99", "a1b2c3d4e5f6a7b8"];
+    test("kind, group, surface, currency and the reason keys accept only lowercase snake_case words", () => {
+      for (const bad of TOKENISH) {
+        const out = redactUsageBody({
+          limits: [{ kind: bad, group: bad, scope: { surface: bad } }],
+          extra_usage: { currency: bad, disabled_reason: bad },
+          cedar_ember: { ineligible_reason: bad },
+        }) as Record<string, any>;
+        expect(JSON.stringify(out)).not.toContain(bad);
+        expect(out.limits[0]).toMatchObject({ kind: "REDACTED", group: "REDACTED" });
+      }
+      const ok = redactUsageBody({ limits: [{ kind: "weekly_scoped", group: "weekly" }], cedar_ember: { ineligible_reason: "surface" } }) as Record<string, any>;
+      expect(ok.limits[0]).toEqual({ kind: "weekly_scoped", group: "weekly" });
+      expect(ok.cedar_ember.ineligible_reason).toBe("surface");
+    });
+
+    test("a grant label is lowercase words joined by '-', and a display name is plain words", () => {
+      for (const bad of TOKENISH) {
+        const out = redactUsageBody({ cedar_ember: { grants: [{ label: bad }] }, limits: [{ scope: { model: { display_name: bad } } }] }) as Record<string, any>;
+        expect(out.cedar_ember.grants[0].label).toBe("REDACTED");
+        expect(out.limits[0].scope.model.display_name).toBe("REDACTED");
+      }
+      const tooLong = "a-".repeat(21) + "a";
+      expect((redactUsageBody({ cedar_ember: { grants: [{ label: tooLong }] } }) as any).cedar_ember.grants[0].label).toBe("REDACTED");
+      const ok = redactUsageBody({ cedar_ember: { grants: [{ label: "full-reset-2611" }, { label: "launch-2610-fable" }] }, limits: [{ scope: { model: { display_name: "Fable" } } }, { scope: { model: { display_name: "Opus 4.5" } } }] }) as Record<string, any>;
+      expect(ok.cedar_ember.grants.map((g: { label: string }) => g.label)).toEqual(["full-reset-2611", "launch-2610-fable"]);
+      expect(ok.limits.map((l: any) => l.scope.model.display_name)).toEqual(["Fable", "Opus 4.5"]);
+    });
+
+    test("key names stay only as short lowercase snake_case; any other key becomes REDACTED", () => {
+      const out = redactUsageBody({ deadbeefcafe1234: 1, sk_live_abc123: true, Mixed_Case: null, seven_day_sonnet: { utilization: 5 }, abc12: null, [`${"a".repeat(13)}`]: null, "a@b": null }) as Record<string, unknown>;
+      expect(Object.keys(out).sort()).toEqual(["REDACTED", "abc12", "seven_day_sonnet"].sort());
+      expect(JSON.stringify(out)).not.toMatch(/deadbeef|sk_live|Mixed_Case/);
+    });
+  });
+
   test("a secret used as a key name is replaced, and bodies that are no object or too large are dropped", () => {
     expect(JSON.stringify(redactUsageBody({ [SK_KEY]: 1, [EMAIL]: 2 }))).not.toMatch(/SYNTHETIC_FIXTURE/);
     expect(redactUsageBody("text")).toBeUndefined();
     expect(redactUsageBody(null)).toBeUndefined();
     expect(redactUsageBody({ big: "x".repeat(40_000) })).toBeDefined(); // the string is replaced, so the body is small
     // Over 32 KB (counted in bytes) the body is dropped, never cut.
-    expect(redactUsageBody({ five_hour: null, many: Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [`k${i}`, i])) })).toBeUndefined();
+    const letters = (i: number) => `a${i.toString(26).replace(/[0-9]/g, (d) => String.fromCharCode(112 + Number(d)))}`; // plain lowercase keys
+    expect(redactUsageBody({ five_hour: null, many: Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [letters(i), true])) })).toBeUndefined();
   });
 
   test("redaction is stable: a second pass changes nothing", () => {

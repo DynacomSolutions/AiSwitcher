@@ -247,9 +247,9 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
 const clearBackoff = (member: Identity, cacheDir: string) => rm(backoffPath(member, cacheDir), { force: true }).catch(() => {});
 
 // Redaction of a raw provider body before it is stored or shown. This is an ALLOWLIST: a value stays only where the usage schema
-// names its key and its type. Numbers, booleans and null stay; a string stays only when it is an ISO time, or sits at a key that
-// holds a short label (kind, group, model display name, grant label). Every other string becomes "REDACTED". A key that names an
-// identity or a credential (any case, camelCase or snake_case) takes its whole subtree with it.
+// names its key, and only when it fits that key's shape (a number, a flag, an ISO time or a strict label). Every other value becomes
+// "REDACTED", and an unknown key keeps only null. A key that names an identity or a credential (any case, camelCase or snake_case)
+// takes its whole subtree with it. Key names stay only as short lowercase snake_case.
 const REDACTED = "REDACTED";
 const BODY_MAX_BYTES = 32_768;
 const MAX_DEPTH = 8;
@@ -266,39 +266,63 @@ function keyWords(key: string): string[] {
 }
 const isSensitiveKey = (key: string): boolean => keyWords(key).some((w) => SENSITIVE_WORDS.has(w));
 
-type Shape = "num" | "bool" | "time" | "text" | { obj: Record<string, Shape> } | { arr: Shape };
+// Each shape names what one key may hold. A value that does not fit its shape becomes "REDACTED". A key with no shape keeps only null.
+type Shape = "num" | "bool" | "time" | "kind" | "label" | "display" | { obj: Record<string, Shape> } | { arr: Shape };
 const WINDOW: Shape = { obj: { utilization: "num", resets_at: "time" } };
-const GRANT: Shape = { obj: { label: "text", kind: "text", resets_left: "num", usable_now: "bool", paused: "bool", ends_at: "time" } };
+const GRANT: Shape = { obj: { label: "label", kind: "kind", resets_left: "num", usable_now: "bool", paused: "bool", ends_at: "time" } };
 /** The top level of a usage body. `seven_day_<model>` windows are added by `redactValue`. */
 const SHAPE: Record<string, Shape> = {
   five_hour: WINDOW,
   seven_day: WINDOW,
-  limits: { arr: { obj: { kind: "text", group: "text", percent: "num", resets_at: "time", is_active: "bool", scope: { obj: { model: { obj: { display_name: "text" } }, surface: "text" } } } } },
-  extra_usage: { obj: { is_enabled: "bool", monthly_limit: "num", used_credits: "num", utilization: "num", spend_limit_reached: "bool", disabled_reason: "text", currency: "text" } },
-  cedar_ember: { obj: { eligible: "bool", ineligible_reason: "text", at_limit: "bool", exhausted: { arr: GRANT }, grants: { arr: GRANT }, weekly_resets_at: "time", cooldown_until: "time" } },
+  limits: { arr: { obj: { kind: "kind", group: "kind", percent: "num", resets_at: "time", is_active: "bool", scope: { obj: { model: { obj: { display_name: "display" } }, surface: "kind" } } } } },
+  extra_usage: { obj: { is_enabled: "bool", monthly_limit: "num", used_credits: "num", utilization: "num", spend_limit_reached: "bool", disabled_reason: "kind", currency: "kind" } },
+  cedar_ember: { obj: { eligible: "bool", ineligible_reason: "kind", at_limit: "bool", exhausted: { arr: GRANT }, grants: { arr: GRANT }, weekly_resets_at: "time", cooldown_until: "time" } },
 };
 const SCOPED_WINDOW_KEY = /^seven_day_[a-z0-9_]+$/;
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
-const TEXT = /^[A-Za-z0-9 _.()-]{1,60}$/;
+// A time has at most 9 fraction digits, so a digit string cannot ride in it. Times are accepted at "time" keys only.
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/;
+const KIND = /^[a-z][a-z0-9_]{0,40}$/;
+const LABEL = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const DISPLAY = /^[A-Za-z0-9 .]{1,30}$/;
 
-function redactScalar(value: unknown, shape: Shape | undefined): unknown {
-  if (value === null || typeof value === "boolean") return value;
-  if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
-  if (typeof value !== "string") return REDACTED;
-  if (shape === "num") return /^-?\d{1,9}(\.\d+)?$/.test(value) ? Number(value) : REDACTED;
-  if (ISO_TIME.test(value) && Number.isFinite(Date.parse(value))) return value;
-  // A label: short, plain characters, and no long run that could be an identifier or a token.
-  if (shape === "text" && TEXT.test(value) && !/[A-Za-z0-9]{20,}/.test(value) && !/\d{6,}/.test(value)) return value;
-  return REDACTED;
+/** True when a word could be an identifier or a token: long and mixed letters and digits, long hex, or capitals inside the word. */
+function tokenShapedWord(word: string): boolean {
+  if (word.length > 12 && /[A-Za-z]/.test(word) && /\d/.test(word)) return true;
+  if (word.length >= 8 && /^[0-9a-f]+$/i.test(word)) return true;
+  return /[a-z][A-Z]/.test(word);
+}
+const wordsOf = (text: string): string[] => text.split(/[^A-Za-z0-9]+/).filter(Boolean);
+
+function labelOk(shape: "kind" | "label" | "display", value: string): boolean {
+  if (shape === "kind" && !KIND.test(value)) return false;
+  if (shape === "label" && (value.length > 40 || !LABEL.test(value))) return false;
+  if (shape === "display" && !DISPLAY.test(value)) return false;
+  const words = wordsOf(value);
+  if (words.length === 0 || words.some(tokenShapedWord)) return false;
+  // A kind never has a number as a word ("rt_short_99"); a grant label may ("full-reset-2611").
+  return shape !== "kind" || !words.some((w) => /^\d+$/.test(w));
 }
 
-/** A key that is plain and short stays; anything else (an email, a token or a long run of digits used as a key) is replaced. */
+function redactScalar(value: unknown, shape: Shape | undefined): unknown {
+  if (value === null) return null; // a missing window stays missing
+  if (typeof shape !== "string") return REDACTED; // an unknown key keeps nothing but null
+  if (shape === "bool") return typeof value === "boolean" ? value : REDACTED;
+  if (shape === "num") {
+    if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
+    return typeof value === "string" && /^-?\d{1,9}(\.\d{1,9})?$/.test(value) ? Number(value) : REDACTED;
+  }
+  if (typeof value !== "string") return REDACTED;
+  if (shape === "time") return ISO_TIME.test(value) && Number.isFinite(Date.parse(value)) ? value : REDACTED;
+  return labelOk(shape, value) ? value : REDACTED;
+}
+
+/** A key stays only as lowercase snake_case with short words that end in at most 2 digits; anything else (an email, a token) is replaced. */
 function safeKey(key: string): string {
-  return /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(key) && !/\d{6,}/.test(key) && !/[A-Za-z0-9]{24,}/.test(key) ? key : REDACTED;
+  return key.length <= 40 && /^[a-z]{1,12}\d{0,2}(_[a-z]{1,12}\d{0,2})*$/.test(key) ? key : REDACTED;
 }
 
 function redactValue(value: unknown, shape: Shape | undefined, depth: number): unknown {
-  if (value === null || typeof value !== "object") return redactScalar(value, typeof shape === "string" ? shape : undefined);
+  if (value === null || typeof value !== "object") return redactScalar(value, shape);
   if (depth >= MAX_DEPTH) return REDACTED;
   if (Array.isArray(value)) {
     const item = shape !== undefined && typeof shape === "object" && "arr" in shape ? shape.arr : undefined;
@@ -316,8 +340,9 @@ function redactValue(value: unknown, shape: Shape | undefined, depth: number): u
 
 /**
  * A raw provider usage body that is safe to keep. Only the usage schema survives: window figures and reset times, `limits[]`
- * kinds, groups and model display names, extra-usage figures and flags, and reset-grant labels and counts. Every other string
- * (ids, tokens, emails, links, names) becomes "REDACTED", and a key that names an identity or credential loses its whole subtree.
+ * kinds, groups and model display names, extra-usage figures and flags, and reset-grant labels and counts. Every other value
+ * (ids, tokens, emails, links, names, numbers at unknown keys) becomes "REDACTED", and a key that names an identity or credential
+ * loses its whole subtree.
  * Undefined when the body is not an object or is larger than 32 KB (bytes).
  */
 export function redactUsageBody(body: unknown): unknown {

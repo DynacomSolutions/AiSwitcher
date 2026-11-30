@@ -734,10 +734,11 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   console) both use it, so a saved copy gives the same windows as the direct read. Before this, the saved copy read only `limits[]`, and the week
   flipped between two figures every 60 seconds. Other `limits[]` kinds follow as extra windows on the host list only.
 - The raw body. The direct read keeps the last provider body per member in `<cache>/claude-usage-body/<identity>.json` (mode 0600, random
-  temp name), next to the saved copy. `redactUsageBody` is an ALLOWLIST: numbers, booleans, null, ISO times and the short labels at known keys
-  (`kind`, `group`, model `display_name`, grant `label`) stay; every other string becomes `"REDACTED"`; a key that names an identity or a
-  credential (any case or camelCase: id, uuid, account, org, user, email, token, secret, key, auth, session, url and the like) loses its
-  whole subtree. No header is kept. A body over 32 KB (bytes) is dropped. The redaction runs before the write, again on read, again in the
+  temp name), next to the saved copy. `redactUsageBody` is an ALLOWLIST with a strict shape per key: numbers, flags, ISO times (at time keys only, at most 9 fraction digits) and
+  short labels (`kind`, `group`, `surface`, `currency` and the reason keys: lowercase snake_case; grant `label`: lowercase words joined by `-`;
+  model `display_name`: plain words). A label with a token-shaped word (long mixed letters and digits, long hex, capitals inside a word)
+  is replaced. An unknown key keeps only null, and its value becomes `"REDACTED"`. A key that names an identity or a credential (any case or camelCase) loses its
+  whole subtree. A key name stays only as short lowercase snake_case, otherwise it becomes `"REDACTED"`. No header is kept. A body over 32 KB (bytes) is dropped. The redaction runs before the write, again on read, again in the
   admin route and again in the console.
 - Who gets the body. Only the gateway usage reading asks for it (`withProviderBody` in `fetchPoolUsage`), so it rides on the shared reading as
   `providerBody` and `providerBodyAt` and every replica returns it. Every other caller of `fetchMemberUsage` gets none, and `poolStatus` strips
