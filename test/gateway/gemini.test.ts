@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createGatewayApp, upstreamHeaders, type GatewayDeps } from "../../src/gateway/app.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
-import {
+import { levelModelId,
   codeAssistUrl,
   envelopeModel,
   geminiRefusalLog,
@@ -323,6 +323,23 @@ describe("gemini wire: model list", () => {
       imageGenerationModelIds: ["image-only-model"],
     });
     expect((out!.models as Array<{ name: string }>).map((m) => m.name)).toEqual(["models/model-a", "models/model-b", "models/model-c", "models/model-d"]);
+  });
+});
+
+describe("gemini wire: level model id", () => {
+  const known = new Set(["gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-pro-orchestrator-neon"]);
+  const body = (o: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(o));
+  test("a base model with a level in the body becomes the listed level id (agy 1.5.20 gateway form)", () => {
+    expect(levelModelId("gemini-4-neon", body({ contents: [], generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: "MEDIUM" } } }), known)).toBe("gemini-4-neon-medium");
+    expect(levelModelId("gemini-4-neon", body({ generation_config: { thinking_config: { thinking_level: "low" } } }), known)).toBe("gemini-4-neon-low");
+  });
+  test("the model stays when the level id is not listed, the body names no level, or the body is not JSON", () => {
+    expect(levelModelId("gemini-4-neon", body({ generationConfig: { thinkingConfig: { thinkingLevel: "XHIGH" } } }), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-4-neon", body({ generationConfig: {} }), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-4-neon", body({ generationConfig: { thinkingConfig: { thinkingLevel: "../x" } } }), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-pro-orchestrator-neon", body({ generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } } }), known)).toBe("gemini-pro-orchestrator-neon");
+    expect(levelModelId("gemini-4-neon", new TextEncoder().encode("{not json"), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-4-neon", undefined, known)).toBe("gemini-4-neon");
   });
 });
 

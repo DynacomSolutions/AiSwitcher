@@ -187,13 +187,13 @@ export const geminiAdapter: ProviderAdapter = {
    * The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving
    * member's project. A member with no project, and a body that cannot take the project safely, get a refusal and make no call.
    */
-  prepare: ({ cred, method, rest, search, body }) => {
+  prepare: ({ cred, method, rest, search, body, publicModel }) => {
     const pub = parsePublicCall(rest);
     if (pub) {
       if (method.toUpperCase() !== "POST") return undefined;
       if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
       if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
-      const wrapped = pub.method === "countTokens" ? wrapCountTokens(pub.model, body) : wrapGenerate(pub.model, cred.projectId, body);
+      const wrapped = pub.method === "countTokens" ? wrapCountTokens(publicModel ?? pub.model, body) : wrapGenerate(publicModel ?? pub.model, cred.projectId, body);
       if (wrapped.kind === "stored_resource") {
         const f = refusedFamilies().find((x) => x.family === wrapped.family);
         const reason = wrapped.slug === UNOWNED_FILE_SLUG ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : wrapped.slug === FILE_SCAN_LIMIT_SLUG ? "The request is nested too deeply to check for file references, so it is refused." : (f?.reason ?? "");
