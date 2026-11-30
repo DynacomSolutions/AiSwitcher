@@ -7,7 +7,7 @@ import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../../identities/
 import { boolFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
 import { connect, table, type GatewayCliDeps } from "../gateway/apps.ts";
-import { appendSecretsFile, readSecretsKey, removeSecretsKey } from "../gateway/secrets-file.ts";
+import { appendSecretsFile, removeSecretsKey } from "../gateway/secrets-file.ts";
 
 
 export const BROWSER_TOKEN_FILE = "ais-browser-token";
@@ -78,21 +78,15 @@ function namedIdentity(json: Record<string, unknown>, local: LocalIdentity, give
 
 const upper = (s: string): string => s.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
 
-/** AIS_BROWSER_AGENT_<PROVIDER>_<IDENTITY_UPPER_SNAKE>_TOKEN: one key per (provider, identity). */
-export const agentTokenKey = (provider: string, identity: string): string => `AIS_BROWSER_AGENT_${upper(provider)}_${upper(identity)}_TOKEN`;
-
-/** The key before tokens were per provider: AIS_BROWSER_AGENT_<IDENTITY_UPPER_SNAKE>_TOKEN. Its token is a claude token on the gateway. */
-export const legacyAgentTokenKey = (identity: string): string => `AIS_BROWSER_AGENT_${upper(identity)}_TOKEN`;
-
 /**
- * The agent token in ~/.secrets for one (provider, identity). For claude it falls back to the key before providers, because that token
- * is the claude token of the identity. No other provider reads the old key: a name on the old key was never provider specific.
+ * AIS_BROWSER_AGENT_<PROVIDER>__<IDENTITY_UPPER_SNAKE>_TOKEN: one key per (provider, identity). The double underscore ends the provider.
+ * A provider name has no underscore, and `upper` turns every run of other characters into one underscore, so no identity name makes
+ * this key equal to `legacyAgentTokenKey` of another identity (the key of `claude-work` is not the key of `work` under claude).
  */
-export async function readAgentTokenSecret(provider: string, identity: string, secretsPath?: string): Promise<string | undefined> {
-  const own = await readSecretsKey(agentTokenKey(provider, identity), secretsPath);
-  if (own !== undefined || provider !== "claude") return own;
-  return readSecretsKey(legacyAgentTokenKey(identity), secretsPath);
-}
+export const agentTokenKey = (provider: string, identity: string): string => `AIS_BROWSER_AGENT_${upper(provider)}__${upper(identity)}_TOKEN`;
+
+/** The key before tokens were per provider: AIS_BROWSER_AGENT_<IDENTITY_UPPER_SNAKE>_TOKEN. It holds the old shared token (no provider on the gateway). */
+export const legacyAgentTokenKey = (identity: string): string => `AIS_BROWSER_AGENT_${upper(identity)}_TOKEN`;
 
 async function writeTokenFile(dir: string, token: string): Promise<void> {
   await mkdir(dir, { recursive: true });
@@ -186,8 +180,8 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
           if (m.name === named && (tool === undefined || m.provider === tool)) await rm(join(m.dir, BROWSER_TOKEN_FILE), { force: true });
         }
         for (const provider of tool ? [tool] : GATEWAY_PROVIDERS) await removeSecretsKey(agentTokenKey(provider, named), secretsPath);
-        // The key from before providers held the claude token of the identity.
-        if (tool === undefined || tool === "claude") await removeSecretsKey(legacyAgentTokenKey(named), secretsPath);
+        // The key from before providers holds the old shared token. Only a revoke of every provider revokes that token.
+        if (tool === undefined) await removeSecretsKey(legacyAgentTokenKey(named), secretsPath);
         deps.out(`revoked: agent token for ${tool ? `${tool}/` : ""}${named}`);
         return;
       }
@@ -214,8 +208,6 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         try {
           for (const dir of targets) await writeTokenFile(dir, token);
           await appendSecretsFile(key, token, secretsPath);
-          // The key from before providers is replaced: its token was the claude token of this identity, and a new claude token revoked it.
-          if (!oldGateway && provider === "claude") await removeSecretsKey(legacyAgentTokenKey(identity), secretsPath);
         } catch (e) {
           deps.out(`token write failed after the server token was rotated; re-run ais browser agent-token ${given} to mint again (provider ${provider})`);
           throw e;

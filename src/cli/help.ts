@@ -172,7 +172,7 @@ export const HELP: Record<string, HelpNode> = {
       revoke: sub("ais browser revoke <name>", "Revoke a browser binding and drop its connection"),
       "agent-token": sub(
         "ais browser agent-token <identity> [--tool=<provider>] [--revoke]",
-        "Mint one agent token per provider that has the identity (replacing the earlier token of that provider only); each is written to <configDir>/ais-browser-token (0600) in the registry folder of its own provider (claude, codex, kimi, grok, zai, opencode; --tool limits it to one) and to ~/.secrets as AIS_BROWSER_AGENT_<PROVIDER>_<IDENTITY>_TOKEN, never printed. A Gemini login has no folder: it gets the server token and ~/.secrets only. --revoke removes the tokens of every provider, or of --tool only",
+        "Mint one agent token per provider that has the identity (replacing the earlier token of that provider only); each is written to <configDir>/ais-browser-token (0600) in the registry folder of its own provider (claude, codex, kimi, grok, zai, opencode; --tool limits it to one) and to ~/.secrets as AIS_BROWSER_AGENT_<PROVIDER>__<IDENTITY>_TOKEN, never printed. A Gemini login has no folder: it gets the server token and ~/.secrets only. --revoke removes the tokens of every provider, or of --tool only",
       ),
       extension: sub(
         "ais browser extension path | update [--from=<zip>]",
