@@ -3,6 +3,7 @@ import {
   AwsNoProfileMappedError,
   costExplorerWindow,
   fetchAwsBedrockUsage,
+  localMonthStartDay,
   realCostFromCostExplorer,
   REAL_COST_LABEL,
   reportFromLocalRead,
@@ -26,6 +27,15 @@ function costWire(buckets: Array<{ start: string; amount: string }>): CostExplor
     })),
   };
 }
+
+describe("localMonthStartDay", () => {
+  test("is the local calendar month start, whatever the time zone (local midnight is not the same UTC day)", () => {
+    expect(localMonthStartDay(new Date(2026, 8, 10, 12, 0, 0))).toBe("2026-09-01");
+    expect(localMonthStartDay(new Date(2026, 8, 1, 0, 0, 0))).toBe("2026-09-01");
+    expect(localMonthStartDay(new Date(2026, 11, 31, 23, 59, 59))).toBe("2026-12-01");
+    expect(localMonthStartDay(new Date(2026, 0, 1, 0, 0, 0))).toBe("2026-01-01");
+  });
+});
 
 describe("costExplorerWindow", () => {
   test("spans the trailing three calendar months in UTC, end exclusive", () => {
@@ -156,19 +166,20 @@ describe("fetchAwsBedrockUsage", () => {
   const localSpend = () => LOCAL_READ;
 
   test("report row is ALL-TIME (pre-current-month usage included) while realCost stays month-to-date", async () => {
+    // Mid-day UTC stamps: the local day of each rollout is the same in every time zone from UTC-11 to UTC+11.
     // Real reader over an in-memory codex tree: one August rollout, one September.
     const rollout = (day: string) =>
       [
-        JSON.stringify({ timestamp: `${day}T03:00:00.000Z`, type: "turn_context", payload: { model: "openai.gpt-6-astra" } }),
+        JSON.stringify({ timestamp: `${day}T12:00:00.000Z`, type: "turn_context", payload: { model: "openai.gpt-6-astra" } }),
         JSON.stringify({
-          timestamp: `${day}T03:00:01.000Z`,
+          timestamp: `${day}T12:00:01.000Z`,
           type: "event_msg",
           payload: { type: "token_count", info: { last_token_usage: { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 50 } } },
         }),
       ].join("\n");
     const files: Record<string, { text: string; mtimeMs: number }> = {
-      "/id/sessions/2026/08/20/a.jsonl": { text: rollout("2026-08-20"), mtimeMs: Date.parse("2026-08-20T04:00:00Z") },
-      "/id/sessions/2026/09/09/b.jsonl": { text: rollout("2026-09-09"), mtimeMs: Date.parse("2026-09-09T04:00:00Z") },
+      "/id/sessions/2026/08/20/a.jsonl": { text: rollout("2026-08-20"), mtimeMs: Date.parse("2026-08-20T12:30:00Z") },
+      "/id/sessions/2026/09/09/b.jsonl": { text: rollout("2026-09-09"), mtimeMs: Date.parse("2026-09-09T12:30:00Z") },
     };
     const dirs = new Set(["/id/sessions", "/id/sessions/2026", "/id/sessions/2026/08", "/id/sessions/2026/09", "/id/sessions/2026/08/20", "/id/sessions/2026/09/09"]);
     const fsDeps: AsyncLocalEstimateDeps = {
@@ -198,7 +209,7 @@ describe("fetchAwsBedrockUsage", () => {
     expect(result.report.totalInput).toBe(2000);
     expect(result.report.totalCost).toBeGreaterThan(0);
     expect(Object.keys(result.dailyUsage ?? {}).sort()).toEqual(["2026-08-20", "2026-09-09"]);
-    expect(result.dateSpan?.firstMs).toBe(Date.parse("2026-08-20T03:00:01.000Z"));
+    expect(result.dateSpan?.firstMs).toBe(Date.parse("2026-08-20T12:00:01.000Z"));
     // Real figures keep their month-to-date meaning (October has no bucket here).
     expect(result.realCost?.label).toBe(REAL_COST_LABEL);
     expect(result.realCost?.monthToDateUsd).toBe(0);

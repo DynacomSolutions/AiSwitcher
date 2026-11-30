@@ -179,6 +179,11 @@ export interface AwsBedrockUsageResult {
 
 const WINDOW_MONTHS = 3;
 
+/** The first day of the local calendar month of `now`, as `YYYY-MM-DD`. Not `isoDay`: local midnight is the previous UTC day east of UTC. */
+export function localMonthStartDay(now: Date): string {
+  return `${String(now.getFullYear()).padStart(4, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+}
+
 function isoDay(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
@@ -283,7 +288,7 @@ async function fetchRealCost(
     const [monthly, daily] = await withAwsTransientRetry(() =>
       Promise.all([api.getCostAndUsage("MONTHLY", start, end), api.getCostAndUsage("DAILY", start, end)]),
     );
-    const mapped = realCostFromCostExplorer(monthly, daily, isoDay(new Date(now.getFullYear(), now.getMonth(), 1)));
+    const mapped = realCostFromCostExplorer(monthly, daily, localMonthStartDay(now));
     monthToDateUsd = mapped.monthToDateUsd;
     windowUsd = mapped.windowUsd;
     dailyCostUsd = mapped.dailyCostUsd;
