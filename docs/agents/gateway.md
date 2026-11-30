@@ -818,20 +818,29 @@ speech call is not a model call); the daily token cap does.
   is never logged.
   **Destination guard** (`src/gateway/connect-guard.ts`, owner priority 30 Nov 2026, board row 24.464): the proxy must never be an
   open forward proxy to the cluster network. For EVERY client a CONNECT that is not to an intercepted host (port 443 and covered by
-  the certificate) or to the pod-local probe is checked: the host is read as an address or a name; a literal in any form
-  (decimal, octal, hex, short such as `127.1`) is normalised as `inet_aton` reads it and a numeric-looking host that does not parse
-  is refused; a name is resolved ONCE and EVERY answer is checked (one refused answer refuses the name); the checked address is
-  dialled itself, so there is no second lookup (no DNS rebinding). Refused: this-network, loopback, private, shared (CGNAT),
+  the certificate) or to the pod-local probe is checked. The host is first put in one normal form (lower case, one trailing dot
+  removed) and every later check, the log line included, uses that form. The host is read as an address or a name; a literal in any
+  form (decimal, octal, hex, short such as `127.1`) is normalised as `inet_aton` reads it and a numeric-looking host that does not
+  parse is refused; a name is resolved ONCE and EVERY answer is checked (one refused answer refuses the name); the checked address is
+  dialled itself, so there is no second lookup (no DNS rebinding). The lookup and the dials share ONE deadline of 15 s, and at most
+  the first 4 resolved addresses are dialled. Refused: this-network, loopback, private, shared (CGNAT),
   link-local, documentation, benchmarking, protocol, multicast and reserved IPv4; IPv6 unique-local, link-local, multicast,
   documentation, Teredo and everything outside global unicast; the forms that carry IPv4 (mapped, compatible, NAT64
   `64:ff9b::/96`, 6to4) judged by the embedded address; plus the addresses of the proxy's own interfaces and the operator list
   `AIS_GATEWAY_CONNECT_DENY_ADDRESSES` (comma separated addresses or ranges: set it to the node public addresses; no address sits in
-  the repository). A bad entry stops `ais gateway serve`. A refusal is `403 Forbidden` with a short reason (`502` for a name that
-  does not resolve) and one log line `connect-proxy refused CONNECT user=<proxy user or -> host=<host> port=<port> reason=<reason>`
-  (host cut to 80 printable characters, at most 20 lines a second, no header value). The probe (`isProbeTarget`) is exempt by exact
-  match only (loopback literal or `localhost`, and the gateway port) and dials the loopback literal; any other loopback target is refused.
+  the repository). A bad entry stops `ais gateway serve`.
+  **Fail closed:** when `AIS_GATEWAY_CONNECT_DENY_ADDRESSES` is unset or empty, the proxy refuses EVERY tunnel except the loopback
+  probe and the intercepted hosts: `403 Forbidden`, reason `node deny list not set`, one log line. The single value `none` is the
+  explicit opt-out: only the private ranges and the own interfaces are refused (`none` cannot be mixed with addresses). The start
+  log names the active mode (`node deny list set (N entries)`, `opted out (none)` or `not set`). A deployment must set the node
+  public addresses or `none` on purpose. A refusal is `403 Forbidden` with a short reason (`502` for a name that
+  does not resolve) and one log line `connect-proxy refused CONNECT user=<agy|other|-> host=<host> port=<port> reason=<reason>`
+  (the proxy user is NEVER logged, only whether it is `agy`, another user or none; host cut to 80 printable characters, at most 20
+  lines a second, no header value). The probe (`isProbeTarget`) is exempt by exact match only (loopback literal or `localhost`, and
+  the gateway port) AND only when the client peer address is itself loopback; it dials the loopback literal. Any other loopback
+  target, or the probe target from a non-loopback peer, is refused.
   **agy allowlist** (default deny): the proxy user `agy` may tunnel only to `AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS` (exact names or
-  `*.suffix`, never an address; default EMPTY); any other host is `403`, and the three blocked hosts stay `502` even when listed.
+  `*.suffix`, never an address; default EMPTY); any other host is `403`, and the three blocked hosts stay `502` even when listed (also as `www.googleapis.com.` with a trailing dot or in upper case).
   Proof of the empty default (a probe run of agy 1.5.20 against a logging proxy that refuses every tunnel: its only tunnel request is
   `www.googleapis.com:443`, and it continues) is described in the board row 24.464 notes and the PR. A host agy proves to need is added
   by this variable, not by code.

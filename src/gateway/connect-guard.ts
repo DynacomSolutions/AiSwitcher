@@ -148,6 +148,11 @@ export function parseCidrList(text: string | undefined): Cidr[] {
   return (text ?? "").split(/[\s,]+/).filter(Boolean).map(parseCidr);
 }
 
+/** The operator deny list from its environment text: the single word `none` is the explicit opt-out, empty or unset is an empty list (the proxy then fails closed). */
+export function parseDenyAddresses(text: string | undefined): Cidr[] | "none" {
+  return (text ?? "").trim().toLowerCase() === "none" ? "none" : parseCidrList(text);
+}
+
 /** The addresses of this process's own interfaces, as single-address ranges. */
 export function localInterfaceRanges(): Cidr[] {
   const out: Cidr[] = [];
@@ -297,17 +302,28 @@ export async function checkDestination(host: string, opts: GuardOptions = {}): P
   return { ok: true, addresses };
 }
 
-/** Dials the checked addresses in order and returns the first socket that connects. The address itself is dialled, so no second lookup happens. */
-export async function dialChecked(addresses: readonly string[], port: number, timeoutMs = 10_000, connect: (opts: net.NetConnectOpts) => net.Socket = net.connect): Promise<net.Socket> {
+/** The most resolved addresses one CONNECT dials (the first ones in answer order). */
+export const CONNECT_MAX_ADDRESSES = 4;
+/** One deadline for the name lookup and every dial of one CONNECT. */
+export const CONNECT_TOTAL_DEADLINE_MS = 15_000;
+
+/**
+ * Dials the checked addresses in order (at most CONNECT_MAX_ADDRESSES) and returns the first socket that connects. The
+ * address itself is dialled, so no second lookup happens. `deadlineAt` (epoch ms) ends the whole attempt: no dial starts
+ * after it and a running dial is cut at it.
+ */
+export async function dialChecked(addresses: readonly string[], port: number, timeoutMs = 10_000, connect: (opts: net.NetConnectOpts) => net.Socket = net.connect, deadlineAt = Number.POSITIVE_INFINITY): Promise<net.Socket> {
   let last: Error = new Error("no address");
-  for (const host of addresses) {
+  for (const host of addresses.slice(0, CONNECT_MAX_ADDRESSES)) {
+    const budget = Math.min(timeoutMs, deadlineAt - Date.now());
+    if (budget <= 0) throw new Error("connect deadline");
     try {
       return await new Promise<net.Socket>((resolve, reject) => {
         const s = connect({ host, port });
         const timer = setTimeout(() => {
           s.destroy();
           reject(new Error("connect timeout"));
-        }, timeoutMs);
+        }, budget);
         timer.unref?.();
         s.once("connect", () => {
           clearTimeout(timer);
@@ -325,6 +341,21 @@ export async function dialChecked(addresses: readonly string[], port: number, ti
     }
   }
   throw last;
+}
+
+/** True for a loopback peer address as a socket reports it (127.0.0.0/8, ::1 and the mapped form of 127/8). */
+export function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  const a = address.toLowerCase().replace(/^::ffff:/, "");
+  if (a === "::1") return true;
+  const b = net.isIPv4(a) ? a.split(".").map(Number) : undefined;
+  return b !== undefined && b[0] === 127;
+}
+
+/** One CONNECT host in its single normal form: lower case and without one trailing dot. */
+export function normaliseConnectHost(host: string): string {
+  const h = host.toLowerCase();
+  return h.endsWith(".") ? h.slice(0, -1) : h;
 }
 
 /** A host shown in a log line: printable ASCII only, and cut short. */

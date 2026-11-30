@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import net from "node:net";
-import { bytesToText, checkDestination, dialChecked, hostMatchesPatterns, logHost, parseConnectHost, parseCidr, parseCidrList, parseHostPatterns, parseLooseIpv4, refusalReason } from "../../src/gateway/connect-guard.ts";
+import { bytesToText, checkDestination, CONNECT_MAX_ADDRESSES, dialChecked, hostMatchesPatterns, normaliseConnectHost, parseDenyAddresses, logHost, parseConnectHost, parseCidr, parseCidrList, parseHostPatterns, parseLooseIpv4, refusalReason } from "../../src/gateway/connect-guard.ts";
 
 /** An IPv4 text built from numbers, so the source holds no address literal (the identifier guard). */
 const ip = (...parts: number[]): string => parts.join(".");
@@ -174,6 +174,47 @@ describe("connect guard: dialling and patterns", () => {
     expect(seen.every((h) => net.isIP(String(h)) !== 0)).toBe(true);
     await expect(dialChecked(["127.0.0.1"], 1, 2000)).rejects.toBeDefined();
     server.close();
+  });
+
+  test("dialChecked tries at most the first 4 addresses", async () => {
+    const tried: string[] = [];
+    const failing = (o: net.NetConnectOpts): net.Socket => {
+      tried.push(String((o as net.TcpNetConnectOpts).host));
+      const s = new net.Socket();
+      queueMicrotask(() => s.emit("error", new Error("refused")));
+      return s;
+    };
+    const many = Array.from({ length: 9 }, (_, i) => ip(1, 2, 3, i + 1));
+    await expect(dialChecked(many, 443, 1000, failing)).rejects.toBeDefined();
+    expect(CONNECT_MAX_ADDRESSES).toBe(4);
+    expect(tried).toEqual(many.slice(0, 4));
+  });
+
+  test("dialChecked stops at the total deadline: no dial after it, a running dial is cut at it", async () => {
+    const tried: string[] = [];
+    const silent = (o: net.NetConnectOpts): net.Socket => (tried.push(String((o as net.TcpNetConnectOpts).host)), new net.Socket());
+    const started = Date.now();
+    await expect(dialChecked([ip(1, 2, 3, 4), ip(1, 2, 3, 5), ip(1, 2, 3, 6)], 443, 10_000, silent, Date.now() + 120)).rejects.toBeDefined();
+    // The first dial uses the whole budget; the rest never start.
+    expect(tried).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(1500);
+    await expect(dialChecked([ip(1, 2, 3, 4)], 443, 10_000, silent, Date.now() - 1)).rejects.toThrow("connect deadline");
+    expect(tried).toHaveLength(1);
+  });
+
+  test("the node deny list text: none opts out, empty is an empty list, entries parse", () => {
+    expect(parseDenyAddresses("none")).toBe("none");
+    expect(parseDenyAddresses(" None ")).toBe("none");
+    expect(parseDenyAddresses(undefined)).toEqual([]);
+    expect(parseDenyAddresses("")).toEqual([]);
+    expect(parseDenyAddresses(`${ip(5, 6, 7, 8)}, ${ip(5, 7, 0, 0)}/16`)).toHaveLength(2);
+    expect(() => parseDenyAddresses(`none,${ip(5, 6, 7, 8)}`)).toThrow();
+  });
+
+  test("normaliseConnectHost lowers the case and removes one trailing dot only", () => {
+    expect(normaliseConnectHost("WWW.Example.TEST.")).toBe("www.example.test");
+    expect(normaliseConnectHost("a.test..")).toBe("a.test.");
+    expect(normaliseConnectHost("a.test")).toBe("a.test");
   });
 
   test("host patterns: exact names and *.suffix, never an address, fail closed on a bad entry", () => {

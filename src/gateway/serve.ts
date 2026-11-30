@@ -102,7 +102,7 @@ export interface GatewayOptions {
   /** Install SIGTERM and SIGINT handlers that drain and exit. The CLI sets this. */
   handleSignals?: boolean;
   /** The CONNECT proxy for gateway-routed Claude Code (usage-proxy.ts). Off when absent. */
-  connect?: { port: number; tlsDir: string; publishCaTo?: string; denyAddresses?: readonly Cidr[]; agyAllowHosts?: readonly string[] };
+  connect?: { port: number; tlsDir: string; publishCaTo?: string; denyAddresses?: readonly Cidr[] | "none"; agyAllowHosts?: readonly string[] };
   /**
    * Logins in the PostgreSQL credential store (home-store.ts) instead of host files. `key`: AIS_GATEWAY_STORE_KEY.
    * `fileStore`: this replica's HOME holds the host's real files (write-back and import). `importOnStart`: run the import first.

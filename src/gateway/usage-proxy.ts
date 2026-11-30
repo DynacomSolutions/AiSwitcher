@@ -3,7 +3,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { queryCarriesToken } from "./app.ts";
-import { checkDestination, dialChecked, hostMatchesPatterns, logHost, localInterfaceRanges, type Cidr, type Verdict } from "./connect-guard.ts";
+import { CONNECT_TOTAL_DEADLINE_MS, checkDestination, dialChecked, hostMatchesPatterns, isLoopbackAddress, logHost, localInterfaceRanges, normaliseConnectHost, type Cidr, type Verdict } from "./connect-guard.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX } from "./errors.ts";
 import { collapseSlashes } from "./routes.ts";
 import type { ApiStyle, GatewayProvider } from "./types.ts";
@@ -134,8 +134,15 @@ export interface UsageProxyOptions {
    * tunnels, so a draining pod answers /healthz and /readyz to the kubelet until it exits.
    */
   isProbeTarget?(host: string, port: number): boolean;
-  /** Extra refused destinations (the node public addresses), as addresses or ranges. The addresses of this process's own interfaces are always refused too. */
-  denyAddresses?: readonly Cidr[];
+  /**
+   * Extra refused destinations (the node public addresses), as addresses or ranges. The addresses of this process's own
+   * interfaces are always refused too. FAIL CLOSED: when this is absent or empty the proxy refuses every tunnel except the
+   * probe and the intercepted hosts (403, "node deny list not set"). `"none"` is the explicit opt-out: the private ranges and the
+   * own interfaces are still refused, and nothing more.
+   */
+  denyAddresses?: readonly Cidr[] | "none";
+  /** Tests: one deadline for the name lookup and the dials of one CONNECT (default CONNECT_TOTAL_DEADLINE_MS). */
+  connectDeadlineMs?: number;
   /**
    * Host names the Antigravity CLI (proxy user `agy`) may tunnel to: an exact name or `*.suffix`. Default none: agy needs no
    * tunnel (its Code Assist calls go to the gateway app and its one account call is blocked). A CONNECT of agy to any other
@@ -311,7 +318,11 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
   let lastArrivalAt = 0;
   let refusing = false;
   /** Refused destinations: the operator list plus the addresses of this process's own interfaces. */
-  const deny: Cidr[] = [...(opts.denyAddresses ?? []), ...localInterfaceRanges()];
+  const operatorDeny: readonly Cidr[] = opts.denyAddresses === "none" ? [] : (opts.denyAddresses ?? []);
+  const deny: Cidr[] = [...operatorDeny, ...localInterfaceRanges()];
+  /** No node deny list and no opt-out: only the probe and the intercepted hosts get a tunnel. */
+  const failClosed = opts.denyAddresses !== "none" && operatorDeny.length === 0;
+  log(failClosed ? "gateway: connect-proxy node deny list not set: every tunnel except the probe and the intercepted hosts is refused (AIS_GATEWAY_CONNECT_DENY_ADDRESSES)" : opts.denyAddresses === "none" ? "gateway: connect-proxy node deny list opted out (none): only the private ranges and own interfaces are refused" : `gateway: connect-proxy node deny list set (${operatorDeny.length} entries)`);
   // One log line per refusal, at most REFUSAL_LOG_PER_SECOND a second, so a scan cannot flood the log; the rest is counted.
   let logWindow = 0;
   let logCount = 0;
@@ -354,19 +365,21 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       const line = head.subarray(0, head.indexOf("\r\n")).toString("latin1");
       const m = /^CONNECT\s+(\[[^\]]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec(line);
       if (!m) return fail("405 Method Not Allowed", NOT_CONNECT_BODY);
-      const host = m[1]!.replace(/^\[|\]$/g, "").toLowerCase();
+      // One normal form (lower case, one trailing dot removed) for every check below: blocked, probe, intercept, allowlist, guard, log.
+      const host = normaliseConnectHost(m[1]!.replace(/^\[|\]$/g, ""));
       const port = Number(m[2]);
       if (port < 1 || port > 65535) return fail("400 Bad Request");
       const user = proxyUserOf(head.subarray(0, end).toString("latin1"));
       const isAgy = user === AGY_PROXY_USER;
       /** One refusal: the status line, one log line (client user, host, port, reason; never a header value) and no tunnel. */
       const refuse = (status: string, reason: string): void => {
-        logRefusal(`gateway: connect-proxy refused CONNECT user=${user ? logHost(user.slice(0, 40)) : "-"} host=${logHost(host)} port=${port} reason=${reason}`);
+        logRefusal(`gateway: connect-proxy refused CONNECT user=${isAgy ? "agy" : user ? "other" : "-"} host=${logHost(host)} port=${port} reason=${reason}`);
         fail(status, status.startsWith("403") ? `${GATEWAY_MESSAGE_PREFIX}CONNECT refused: ${reason}\n` : "");
       };
       // A blocked host gets no tunnel for the Antigravity CLI, before any counting or probing; every other client passes.
       if (isAgy && BLOCKED_CONNECT_HOSTS.has(host)) return refuse("502 Bad Gateway", "agy blocked host");
-      const probe = opts.isProbeTarget?.(host, port) === true;
+      // The probe is the kubelet's own check from inside the pod: only a loopback peer may use the exemption.
+      const probe = isLoopbackAddress(client.remoteAddress) && opts.isProbeTarget?.(host, port) === true;
       // The Antigravity CLI tunnels only to the hosts on its allowlist (default none). The probe is never agy's.
       if (isAgy && !hostMatchesPatterns(host, opts.agyAllowHosts ?? [])) return refuse("403 Forbidden", "agy host not allowed");
       if (!probe) {
@@ -378,9 +391,12 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       // The pod-local probe and an intercepted host (the loopback TLS end) name a fixed, known target. Everything else is
       // checked: a name is resolved once and the checked address is dialled.
       const fixed = probe || intercept;
+      const deadlineAt = Date.now() + (opts.connectDeadlineMs ?? CONNECT_TOTAL_DEADLINE_MS);
       void (async (): Promise<void> => {
         let verdict: Verdict = { ok: true, addresses: [] };
-        if (!fixed) verdict = await checkDestination(host, { deny, ...(opts.resolveHost ? { resolve: opts.resolveHost } : {}) });
+        if (!fixed && failClosed) return refuse("403 Forbidden", "node deny list not set");
+        // One deadline covers the lookup and the dials: the lookup may use at most what the deadline leaves.
+        if (!fixed) verdict = await checkDestination(host, { deny, resolveTimeoutMs: Math.max(1, Math.min(5000, deadlineAt - Date.now())), ...(opts.resolveHost ? { resolve: opts.resolveHost } : {}) });
         if (client.destroyed) return;
         if (!verdict.ok) return refuse(verdict.status === 403 ? "403 Forbidden" : "502 Bad Gateway", verdict.reason);
         let upstream: net.Socket;
@@ -395,7 +411,7 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
           upstream = net.connect(hooked.port, hooked.host);
         } else {
           try {
-            upstream = await dialChecked(verdict.addresses, port);
+            upstream = await dialChecked(verdict.addresses, port, undefined, undefined, deadlineAt);
           } catch {
             if (!client.destroyed) fail("502 Bad Gateway");
             return;

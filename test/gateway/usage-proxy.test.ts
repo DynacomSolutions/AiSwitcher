@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import net from "node:net";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { parseCidr } from "../../src/gateway/connect-guard.ts";
+import { isLoopbackAddress, parseCidr } from "../../src/gateway/connect-guard.ts";
 import { AGY_PROXY_USER, BLOCKED_CONNECT_HOSTS, INTERCEPTED_HOSTS, proxyUserOf, startUsageProxy, type RunningUsageProxy } from "../../src/gateway/usage-proxy.ts";
 
 /** An IPv4 text built from numbers, so the source holds no address literal. */
@@ -76,6 +76,8 @@ async function proxy(calls: Call[], extra: Partial<Parameters<typeof startUsageP
     passthroughOrigin: "https://upstream.test",
     // Every name resolves to a public address (built from parts: no address literal in the source).
     resolveHost: async () => [ip(1, 2, 3, 4)],
+    // The node deny list is the explicit opt-out here; the fail-closed tests below set their own.
+    denyAddresses: "none",
     log: () => {},
     ...extra,
   });
@@ -682,7 +684,7 @@ describe("usage proxy: refuses CONNECT to private destinations", () => {
     expect(targets).toEqual([]);
     const refusals = lines.filter((l) => l.includes("refused CONNECT"));
     expect(refusals).toHaveLength(privateTargets.length);
-    expect(refusals[0]).toBe(`gateway: connect-proxy refused CONNECT user=someone host=${ip(10, 0, 0, 1)} port=443 reason=address private`);
+    expect(refusals[0]).toBe(`gateway: connect-proxy refused CONNECT user=other host=${ip(10, 0, 0, 1)} port=443 reason=address private`);
     expect(lines.join("\n")).not.toContain("SYNTHETIC_FIXTURE-pw");
     expect(lines.join("\n")).not.toContain(SECRET);
   });
@@ -776,7 +778,7 @@ describe("usage proxy: refuses CONNECT to private destinations", () => {
 
   test("the real dial path connects to the checked address (no hook)", async () => {
     // A public-looking address cannot be reached in a test, so the check is on the failure: the dial goes to the checked address and fails with 502.
-    const p = await proxy([], { resolveHost: async () => [ip(1, 2, 3, 4)], denyAddresses: [] });
+    const p = await proxy([], { resolveHost: async () => [ip(1, 2, 3, 4)], denyAddresses: "none" });
     // Port 1 on a documentation-free public address fails fast or times out; the tunnel must not open.
     const res = await Promise.race([connect(p.port, "dial.test:1"), Bun.sleep(1500).then(() => undefined)]);
     if (res) expect(res.status).toBe("HTTP/1.1 502 Bad Gateway");
@@ -799,3 +801,91 @@ describe("usage proxy: refuses CONNECT to private destinations", () => {
 });
 
 afterAll(() => rm(dir, { recursive: true, force: true }));
+
+describe("usage proxy: review hardening (fail closed, host form, log, probe peer, deadline)", () => {
+  const basic = (s: string): string => `Basic ${Buffer.from(s).toString("base64")}`;
+
+  test("fail closed: no node deny list (unset or empty) refuses every tunnel but the probe and the intercepted host", async () => {
+    for (const denyAddresses of [undefined, []] as const) {
+      const targets: string[] = [];
+      const lines: string[] = [];
+      const { p } = await echoingProxy(targets, { denyAddresses: denyAddresses as never, log: (l) => lines.push(l), isProbeTarget: (host, port) => host === "127.0.0.1" && port === 47130 });
+      expect(lines.some((l) => l.includes("node deny list not set"))).toBe(true);
+      const res = await connect(p.port, "public.test:443");
+      expect(res.status).toBe("HTTP/1.1 403 Forbidden");
+      expect(targets).toEqual([]);
+      expect(lines.filter((l) => l.includes("refused CONNECT") && l.includes("reason=node deny list not set"))).toHaveLength(1);
+      // The probe and the intercepted host still work.
+      expect((await connect(p.port, "127.0.0.1:47130")).status).toBe("HTTP/1.1 200 Connection Established");
+      expect((await connect(p.port, "api.anthropic.com:443")).status).toBe("HTTP/1.1 200 Connection Established");
+    }
+  });
+
+  test("fail closed: the value none opts out and a set list keeps the tunnel; the start log names the mode", async () => {
+    const lines: string[] = [];
+    const { p } = await echoingProxy([], { denyAddresses: "none", log: (l) => lines.push(l) });
+    expect((await connect(p.port, "public.test:443")).status).toBe("HTTP/1.1 200 Connection Established");
+    expect(lines.filter((l) => l.includes("node deny list opted out (none)"))).toHaveLength(1);
+    const set: string[] = [];
+    const second = await echoingProxy([], { denyAddresses: [parseCidr(`${ip(5, 6, 0, 0)}/16`)], log: (l) => set.push(l) });
+    expect((await connect(second.p.port, "public.test:443")).status).toBe("HTTP/1.1 200 Connection Established");
+    expect(set.filter((l) => l.includes("node deny list set (1 entries)"))).toHaveLength(1);
+  });
+
+  test("the host is normalised once: a trailing dot and upper case still meet the agy blocked list, even when allowlisted", async () => {
+    const targets: string[] = [];
+    const { p } = await echoingProxy(targets, { agyAllowHosts: ["*.googleapis.com"] });
+    const AGY = { "proxy-authorization": basic("agy:") };
+    for (const host of ["www.googleapis.com.", "WWW.GoogleAPIs.com", "www.googleapis.com"]) {
+      expect((await connect(p.port, `${host}:443`, AGY)).status).toBe("HTTP/1.1 502 Bad Gateway");
+    }
+    expect(targets).toEqual([]);
+    // A listed host with a trailing dot still tunnels for agy, and the log shows the normal form.
+    expect((await connect(p.port, "maps.googleapis.com.:443", AGY)).status).toBe("HTTP/1.1 200 Connection Established");
+    expect(targets).toEqual(["maps.googleapis.com:443"]);
+  });
+
+  test("the refusal log never holds the proxy user: only agy, other or -", async () => {
+    const lines: string[] = [];
+    const { p } = await echoingProxy([], { log: (l) => lines.push(l) });
+    await connect(p.port, `${ip(10, 0, 0, 1)}:443`, { "proxy-authorization": basic("SYNTHETIC_FIXTURE-user:SYNTHETIC_FIXTURE-pw") });
+    await connect(p.port, `${ip(10, 0, 0, 1)}:443`, { "proxy-authorization": basic("agy:") });
+    await connect(p.port, `${ip(10, 0, 0, 1)}:443`);
+    const refusals = lines.filter((l) => l.includes("refused CONNECT"));
+    expect(refusals.map((l) => /user=(\S+)/.exec(l)?.[1])).toEqual(["other", "agy", "-"]);
+    expect(lines.join("\n")).not.toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("loopback peer test: only 127/8, ::1 and the mapped form count", () => {
+    for (const a of [ip(127, 0, 0, 1), ip(127, 9, 9, 9), "::1", `::ffff:${ip(127, 0, 0, 1)}`]) expect(isLoopbackAddress(a)).toBe(true);
+    for (const a of [undefined, "", ip(10, 0, 0, 1), ip(1, 2, 3, 4), "fd00::1", `::ffff:${ip(10, 0, 0, 1)}`, "::"]) expect(isLoopbackAddress(a)).toBe(false);
+  });
+
+  test("the probe exemption needs a loopback peer: the same target from a non-loopback address is refused", async () => {
+    // A non-loopback address of this machine, found at run time (none in a bare sandbox: then the unit test above is the proof).
+    const own = Object.values(os.networkInterfaces()).flat().find((i) => i && !i.internal && i.family === "IPv4")?.address;
+    if (!own) return;
+    const lines: string[] = [];
+    const echo = net.createServer((s) => s.pipe(s));
+    await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
+    running.push({ stop: () => echo.close() });
+    const echoPort = (echo.address() as net.AddressInfo).port;
+    const p = await proxy([], { host: "0.0.0.0", isProbeTarget: (host, port) => host === "127.0.0.1" && port === 47130, connectTarget: () => ({ host: "127.0.0.1", port: echoPort }), log: (l) => lines.push(l) });
+    const viaLoopback = await connect(p.port, "127.0.0.1:47130");
+    expect(viaLoopback.status).toBe("HTTP/1.1 200 Connection Established");
+    const status = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(p.port, own, () => socket.write("CONNECT 127.0.0.1:47130 HTTP/1.1\r\nhost: x\r\n\r\n"));
+      socket.once("data", (d: Buffer) => resolve(d.toString().split("\r\n")[0]!));
+      socket.once("error", reject);
+    });
+    expect(status).toBe("HTTP/1.1 403 Forbidden");
+    expect(lines.some((l) => l.includes("refused CONNECT") && l.includes("host=127.0.0.1"))).toBe(true);
+  });
+
+  test("one deadline covers the lookup: a slow resolver is cut at the deadline, not at the resolver timeout", async () => {
+    const started = Date.now();
+    const { p } = await echoingProxy([], { connectDeadlineMs: 150, resolveHost: () => new Promise<string[]>(() => {}) });
+    expect((await connect(p.port, "slow.test:443")).status).toBe("HTTP/1.1 502 Bad Gateway");
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
