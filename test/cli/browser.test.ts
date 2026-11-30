@@ -13,8 +13,10 @@ let out: string[];
 let seen: { method: string; path: string; body: unknown }[];
 let app: Hono;
 let dirs: string[];
+/** The identity the mock gateway names in its mint answer (the real one always does). */
+let mintedIdentity: string | undefined;
 
-const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<{ name: string; dirs: string[]; gatewayOnly?: boolean }>) => {
+const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<{ name: string; dirs: string[]; gatewayOnly?: boolean; matches?: Array<{ dir: string; name: string; retired?: boolean }> }>) => {
   const { positionals, flags } = parseArgs(line.split(" ").filter(Boolean));
   return runBrowserCommand(positionals.slice(1), flags, {
     secretsPath: secrets,
@@ -32,6 +34,7 @@ beforeEach(() => {
   dirs = [join(dir, "claude-work"), join(dir, "codex-work")];
   out = [];
   seen = [];
+  mintedIdentity = undefined;
   app = new Hono();
   app.all("*", async (c) => {
     const body = c.req.method === "POST" || c.req.method === "PUT" ? await c.req.json().catch(() => undefined) : undefined;
@@ -39,7 +42,7 @@ beforeEach(() => {
     const p = new URL(c.req.url).pathname;
     if (p.endsWith("/approve")) return c.json({ binding: { name: "my-chrome", target: (body as { target: unknown }).target, profileLabel: "P", state: "active" } });
     if (p === "/browser/bindings") return c.json({ bindings: [{ name: "my-chrome", target: { kind: "pool", pool: "p1" }, profileLabel: "P", state: "active" }] });
-    if (p.endsWith("/tokens") && c.req.method === "POST") return c.json({ token: TOKEN });
+    if (p.endsWith("/tokens") && c.req.method === "POST") return c.json({ token: TOKEN, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     return c.json({ ok: true });
   });
 });
@@ -105,6 +108,30 @@ describe("agent-token", () => {
     expect(asked).toEqual(["kimi"]);
     expect(readFileSync(join(kimiDir, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
     expect(statSync(join(kimiDir, "ais-browser-token")).mode & 0o777).toBe(0o600);
+  });
+  test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
+    const mine = join(dir, "claude-work");
+    const other = join(dir, "kimi-other");
+    const retired = join(dir, "grok-work-old");
+    mintedIdentity = "work";
+    await run("browser agent-token w", async () => ({
+      name: "work",
+      dirs: [mine, other],
+      matches: [{ dir: mine, name: "work" }, { dir: other, name: "other" }, { dir: retired, name: "work", retired: true }],
+    }));
+    expect(readFileSync(join(mine, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
+    expect(existsSync(join(other, "ais-browser-token"))).toBe(false);
+    expect(existsSync(join(retired, "ais-browser-token"))).toBe(false);
+    expect(readFileSync(secrets, "utf8")).toContain(`AIS_BROWSER_AGENT_WORK_TOKEN=${TOKEN}`);
+    expect(out.join("\n")).toContain("belong to another identity");
+    // Revoke clears only the folders of the named identity, retired ones included.
+    mkdirSync(retired, { recursive: true });
+    writeFileSync(join(retired, "ais-browser-token"), "x");
+    writeFileSync(join(other, "ais-browser-token"), "keep");
+    await run("browser agent-token w --revoke", async () => ({ name: "work", dirs: [mine, other], matches: [{ dir: mine, name: "work" }, { dir: other, name: "other" }, { dir: retired, name: "work", retired: true }] }));
+    expect(existsSync(join(mine, "ais-browser-token"))).toBe(false);
+    expect(existsSync(join(retired, "ais-browser-token"))).toBe(false);
+    expect(readFileSync(join(other, "ais-browser-token"), "utf8")).toBe("keep");
   });
   test("a gateway-only identity (gemini) gets the server token and ~/.secrets, no folder", async () => {
     await run("browser agent-token gem", async () => ({ name: "gem", dirs: [], gatewayOnly: true }));
