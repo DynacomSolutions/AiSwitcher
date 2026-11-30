@@ -534,7 +534,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
   header it changes. One rule is the exception: Google refuses some client strings by name (403 `VALIDATION_REQUIRED`) and accepts `antigravity/1.0`
-  for the same account. A 403 `VALIDATION_REQUIRED` (not a suspension) for any other `User-Agent` goes once more to the same target with
+  for the same account. The rule covers read methods only: the allow-list `geminiUaRetryAllowed` in `src/gateway/gemini-ua.ts` holds
+  `retrieveUserQuotaSummary` and nothing else. Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41) and it
+  cannot serve the agent models; generation with it answered 404 NOT_FOUND (proved 30 Nov 2026). A generation refusal passes as the
+  real 403, so the owner can verify the account; there is no retry and no memo for it. For a method on the list, a 403 `VALIDATION_REQUIRED` (not a suspension) for any other `User-Agent` goes once more to the same target with
   `antigravity/1.0` and nothing else changed, and the second answer is the client's answer. After a 2xx retry, the gateway remembers the
   identity and the method (in memory) and sends the next such call first with `antigravity/1.0`; a pinned call that answers anything but 2xx or 429 is final
   (no second call) and drops its entry. An entry lives 15 minutes, an expired entry counts as absent, and the memory is held in each

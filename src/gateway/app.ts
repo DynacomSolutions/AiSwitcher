@@ -29,7 +29,7 @@ import { listUrl, poolModels } from "./models-union.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
-import { geminiUaKind } from "./gemini-ua.ts";
+import { geminiUaKind, geminiUaRetryAllowed } from "./gemini-ua.ts";
 import { ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
@@ -273,7 +273,7 @@ export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredenti
   return headers;
 }
 
-/** Gemini pass-through: (identity|method) keys whose retry with `antigravity/1.0` answered 2xx. A later call goes first with that string. */
+/** Gemini pass-through: (identity|method) keys, read methods only (`geminiUaRetryAllowed`), whose retry with `antigravity/1.0` answered 2xx. A later call goes first with that string. */
 const geminiUaMemo = new Map<string, number>();
 const GEMINI_UA_MEMO_MAX = 256;
 /** How long a memo entry lives: 15 minutes. */
@@ -1446,8 +1446,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       target = prepared.url;
       init.body = prepared.body;
     }
-    // A Code Assist call with a replayable body may be sent once more with `antigravity/1.0` (see `uaMemoKey`).
-    const uaMemoKey = app.provider === "gemini" && codeAssist && body.kind !== "stream" && !process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() ? `${cred.identity}|${codeAssist.method}` : undefined;
+    // A read method (`geminiUaRetryAllowed`) with a replayable body may be sent once more with `antigravity/1.0` (see `uaMemoKey`).
+    // Generation never is: `antigravity/1.0` cannot serve the agent models (404 NOT_FOUND, proved 30 Nov 2026), so its 403 passes as it is.
+    const uaMemoKey = app.provider === "gemini" && codeAssist && geminiUaRetryAllowed(codeAssist.method) && body.kind !== "stream" && !process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() ? `${cred.identity}|${codeAssist.method}` : undefined;
     const pinnedUa = uaMemoKey !== undefined && headers.get("user-agent") !== ANTIGRAVITY_USER_AGENT && geminiUaPinned(uaMemoKey, deps.now().getTime());
     if (pinnedUa) headers.set("user-agent", ANTIGRAVITY_USER_AGENT);
     if (app.provider === "gemini") {

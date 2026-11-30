@@ -1310,6 +1310,7 @@ describe("gateway: Gemini 429 details", () => {
 
 describe("gateway: Gemini pass-through User-Agent retry", () => {
   const VERIFY = googleError(403, "PERMISSION_DENIED", [info("VALIDATION_REQUIRED")], "Verify your account to continue.");
+  const NOT_FOUND = googleError(404, "NOT_FOUND", [info("NOT_FOUND")], "Requested entity was not found.");
   const OTHER = googleError(403, "PERMISSION_DENIED", [info("SOMETHING_ELSE")], "Denied.");
   const SUMMARY = "/gem/v1internal:retrieveUserQuotaSummary";
   const OK = JSON.stringify({ response: { summary: "SYNTHETIC_FIXTURE-ok" } });
@@ -1356,10 +1357,10 @@ describe("gateway: Gemini pass-through User-Agent retry", () => {
     const res = await post(r, SUMMARY);
     expect(await res.text()).toBe(OK);
     expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
-    // Another method still starts with the client string.
+    // Another method still starts with the client string (and, not being a read method on the list, is never retried).
     r.calls.length = 0;
     await post(r, "/gem/v1internal:fetchAvailableModels");
-    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
   });
 
   test("a pinned call that is refused passes through, drops the memo and the next call starts with the client string", async () => {
@@ -1378,14 +1379,44 @@ describe("gateway: Gemini pass-through User-Agent retry", () => {
     expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
   });
 
-  test("a generation call (streamGenerateContent) gets the same retry", async () => {
+  test("a generation call (streamGenerateContent) refused with VALIDATION_REQUIRED is not retried: the real 403 reaches the client", async () => {
+    const r = await rig((c) => (uaOf(c) === ANTIGRAVITY_USER_AGENT ? json(NOT_FOUND, 404) : json(VERIFY, 403)), PIN);
+    const res = await post(r, GEN);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(VERIFY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    expect(retryLines(r)).toEqual([]);
+    // No memo entry: a later summary call starts with the client string.
+    r.calls.length = 0;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("a generateContent call refused with VALIDATION_REQUIRED is not retried either", async () => {
+    const r = await rig((c) => (uaOf(c) === ANTIGRAVITY_USER_AGENT ? json(NOT_FOUND, 404) : json(VERIFY, 403)), PIN);
+    const res = await post(r, "/gem/v1internal:generateContent");
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(VERIFY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    expect(retryLines(r)).toEqual([]);
+    r.calls.length = 0;
+    await post(r, "/gem/v1internal:generateContent");
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+  });
+
+  test("a pinned retrieveUserQuotaSummary entry never changes the User-Agent of a later generation call", async () => {
     const stream = wrapped({ ...chunk("hi", { finishReason: "STOP" }), usageMetadata: usage });
-    const r = await rig((c) => (uaOf(c) === ANTIGRAVITY_USER_AGENT ? sse(stream) : json(VERIFY, 403)), PIN);
+    const r = await rig((c) => (c.url.includes("retrieveUserQuotaSummary") ? picky(c) : uaOf(c) === ANTIGRAVITY_USER_AGENT ? json(NOT_FOUND, 404) : sse(stream)), PIN);
+    await post(r, SUMMARY);
+    r.calls.length = 0;
     const res = await post(r, GEN);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe(stream);
-    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
-    expect(retryLines(r)).toHaveLength(1);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    // The summary entry is still pinned.
+    r.calls.length = 0;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
   });
 
   test("a refusal for antigravity/1.0 itself passes through after one call", async () => {
@@ -1474,6 +1505,16 @@ describe("gateway: Gemini pass-through User-Agent retry", () => {
     expect(res.status).toBe(403);
     expect(await res.text()).toBe(VERIFY);
     expect(r.calls).toHaveLength(1);
+    expect(retryLines(r)).toEqual([]);
+    // Nothing is pinned either: the next summary call is again one call with the client's own string.
+    r.calls.length = 0;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    // A generation call is unchanged by the override: one call, the real 403.
+    r.calls.length = 0;
+    const gen = await post(r, GEN);
+    expect(gen.status).toBe(403);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
     expect(retryLines(r)).toEqual([]);
   });
 });

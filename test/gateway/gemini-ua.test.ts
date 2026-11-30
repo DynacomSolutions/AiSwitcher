@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { geminiUaKind, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
+import { geminiUaKind, geminiUaRetryAllowed, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
 import { postJson } from "../../src/gateway/gemini-quota.ts";
 import { fetchMemberList } from "../../src/gateway/models-union.ts";
 import { availableModelsRequest, mapAvailableModels } from "../../src/gateway/gemini-wire.ts";
@@ -65,6 +65,13 @@ describe("the User-Agent of the gateway's own reads is chosen for each kind of c
     expect(res.status).toBe(200);
     expect(seen).toEqual([CLI]);
     expect(JSON.parse(availableModelsRequest(cred.projectId).body)).toEqual({ project: cred.projectId });
+  });
+});
+
+describe("the antigravity/1.0 retry allow-list", () => {
+  test("holds retrieveUserQuotaSummary and no generation, list or login method", () => {
+    expect(geminiUaRetryAllowed("retrieveUserQuotaSummary")).toBe(true);
+    for (const m of ["streamGenerateContent", "generateContent", "fetchAvailableModels", "loadCodeAssist", "countTokens", ""]) expect(geminiUaRetryAllowed(m)).toBe(false);
   });
 });
 
