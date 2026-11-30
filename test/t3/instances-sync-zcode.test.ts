@@ -27,6 +27,12 @@ const providerFile = () => join(folder(), ".zcode", "v2", "provider_config.json"
 const readProvider = async () => JSON.parse(await readFile(providerFile(), "utf8"));
 /** The rows of the Z.AI instance (a run also reports the key order of the instances). */
 const NO_FETCH = undefined as unknown as typeof fetch;
+/** A manual model rule in the CLI's own encoding (schema `u8`): the key order is the CLI's. */
+const MANUAL_CONFIG = {
+  enabled: true,
+  properties: { contextWindow: 128000, supportsJsonSchemaOutput: true, supportsNativeWebSearch: false, supportsMidConversationSystem: true, inputFormat: { supportsImage: true, supportsVideo: false, supportsPdf: false } },
+  optionSpecs: { reasoningLevel: { values: ["low", "high"], map: "SYNTHETIC_FIXTURE_map" }, maxOutputTokens: { max: 8192 } },
+};
 const run = async (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
   (await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => (clock += 5000), fetch: gateway(MODELS).fetchImpl, ...extra })).filter((i) => i.id === ID);
 /** The keys of an object in file order. */
@@ -126,10 +132,55 @@ describe("Z.AI runs the real ZCode CLI through the gateway", () => {
     expect(await readFile(providerFile(), "utf8")).toBe(fixed);
   });
 
+  test("a manual rule in the CLI's own encoding round-trips byte for byte, and an incomplete manual rule is reported", async () => {
+    await run();
+    const cfg = await readProvider();
+    cfg.config.modelConfigRules.manualProviderModelRules = [{ modelId: "mine", config: MANUAL_CONFIG, providerId: "other" }];
+    const bytes = `${JSON.stringify(cfg, null, 2)}\n`;
+    await writeFile(providerFile(), bytes, { mode: 0o600 });
+    // The model sync (same gateway list) and the instance sync both leave the file as the CLI wrote it.
+    await run();
+    expect(await readFile(providerFile(), "utf8")).toBe(bytes);
+    await syncT3GatewayModels({ home, env: {}, fetch: gateway(MODELS).fetchImpl });
+    expect(await readFile(providerFile(), "utf8")).toBe(bytes);
+    expect(zcodeProviderFileIssues(cfg)).toEqual([]);
+    // The same rule written in another key order is brought to the CLI's order.
+    const messy = JSON.parse(bytes);
+    const rule0 = messy.config.modelConfigRules.manualProviderModelRules[0];
+    rule0.config = { optionSpecs: MANUAL_CONFIG.optionSpecs, properties: { inputFormat: MANUAL_CONFIG.properties.inputFormat, contextWindow: 128000, supportsMidConversationSystem: true, supportsNativeWebSearch: false, supportsJsonSchemaOutput: true }, enabled: true };
+    await writeFile(providerFile(), JSON.stringify(messy), { mode: 0o600 });
+    await run();
+    expect(await readFile(providerFile(), "utf8")).toBe(bytes);
+    // An incomplete manual rule is a CLI schema error.
+    for (const config of [{ enabled: true }, { ...MANUAL_CONFIG, enabled: undefined }, { ...MANUAL_CONFIG, properties: { contextWindow: 1 } }, { ...MANUAL_CONFIG, optionSpecs: { maxOutputTokens: { max: 5 } } }]) {
+      const bad = JSON.parse(bytes);
+      bad.config.modelConfigRules.manualProviderModelRules = [{ modelId: "mine", config, providerId: "other" }];
+      expect(zcodeProviderFileIssues(bad).length).toBeGreaterThan(0);
+    }
+  });
+
+  test("ids in the file without a providerModelRules entry are not a model list: no entry is made while the gateway is down", async () => {
+    await run();
+    const cfg = await readProvider();
+    cfg.config.modelConfigRules.providerModelRules = [];
+    await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
+    const s = await settings();
+    const old = { driver: "acpRegistry", enabled: true, config: { source: "registry", agentId: "glm-acp-agent", commandPath: "/x/zai" }, environment: [] };
+    s.providerInstances[ID] = old;
+    await writeFile(settingsPath, JSON.stringify(s));
+    const items = await run({ fetch: gateway({}, 503).fetchImpl });
+    expect(items[0]!.status).toBe("skipped");
+    expect((await settings()).providerInstances[ID]).toEqual(old);
+    // With a rule for the gateway provider the same file counts as a list.
+    cfg.config.modelConfigRules.providerModelRules = [{ modelId: "model-a", config: {}, providerId: ZCODE_PROVIDER_ID }];
+    await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
+    expect((await run({ fetch: gateway({}, 503).fetchImpl }))[0]!.status).toBe("updated");
+  });
+
   test("an existing manualProviderModelRules stays", async () => {
     await run();
     const cfg = await readProvider();
-    const manual = { modelId: "mine", providerId: "other", config: { enabled: true } };
+    const manual = { modelId: "mine", config: MANUAL_CONFIG, providerId: "other" };
     cfg.config.modelConfigRules.manualProviderModelRules = [manual];
     await writeFile(providerFile(), JSON.stringify(cfg), { mode: 0o600 });
     await run({ fetch: gateway({ data: [{ id: "model-a" }, { id: "model-c" }] }).fetchImpl });

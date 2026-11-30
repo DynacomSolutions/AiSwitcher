@@ -390,6 +390,12 @@ export function zcodeGatewayProviders(config: Json): { providerId: string; baseU
   return out;
 }
 
+/** True when the file has a `providerModelRules` entry of `providerId`. The bridge lists the models of a provider from these rules, not from `personalModelIds`. */
+export function zcodeHasModelRules(config: Json, providerId: string): boolean {
+  const rules = asObj(asObj(config.config).modelConfigRules).providerModelRules;
+  return Array.isArray(rules) && rules.some((r) => isObj(r) && r.providerId === providerId && typeof r.modelId === "string" && r.modelId !== "");
+}
+
 /** The `personalModelIds` a ZCode provider rule lists now. */
 export function zcodeModelIds(config: Json, providerId: string): string[] {
   const inner = isObj(config.config) ? config.config : {};
@@ -429,16 +435,35 @@ export function canonicalZcodeConfig(config: Json): Json {
       : r.config;
     return inOrder({ ...r, config: rc }, ["providerId", "templateId", "providerName", "enabled", "config"]);
   });
-  const modelRule = (r: unknown): unknown => {
+  const inputFormat = (v: unknown, keys: readonly string[]): unknown => inOrderIf(v, keys);
+  // A provider model rule has the full model schema; a manual rule has the narrower `u8` schema, whose properties come in another order
+  // (`pick` of four keys, then `inputFormat` added at the end). The CLI encodes each in its own order.
+  const modelRule = (manual: boolean) => (r: unknown): unknown => {
     if (!isObj(r)) return r;
     const mc = isObj(r.config)
-      ? inOrder({ ...r.config, properties: inOrderIf(r.config.properties, ["requiresMfjsToolSchema", "contextWindow", "inputFormat", "outputFormat", "supportsToolCall", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"]), optionSpecs: inOrderIf(r.config.optionSpecs, ["reasoningLevel", "maxOutputTokens"]) }, ["enabled", "properties", "optionSpecs"])
+      ? inOrder(
+          {
+            ...r.config,
+            properties: isObj(r.config.properties)
+              ? inOrder(
+                  { ...r.config.properties, inputFormat: inputFormat(r.config.properties.inputFormat, manual ? ["supportsImage", "supportsVideo", "supportsPdf"] : ["supportsText", "supportsImage", "supportsVideo", "supportsAudio", "supportsPdf"]) },
+                  manual
+                    ? ["contextWindow", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem", "inputFormat"]
+                    : ["requiresMfjsToolSchema", "contextWindow", "inputFormat", "outputFormat", "supportsToolCall", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"],
+                )
+              : r.config.properties,
+            optionSpecs: isObj(r.config.optionSpecs)
+              ? inOrder({ ...r.config.optionSpecs, reasoningLevel: inOrderIf(r.config.optionSpecs.reasoningLevel, ["values", "map"]), maxOutputTokens: inOrderIf(r.config.optionSpecs.maxOutputTokens, ["max", "map"]) }, ["reasoningLevel", "maxOutputTokens"])
+              : r.config.optionSpecs,
+          },
+          ["enabled", "properties", "optionSpecs"],
+        )
       : r.config;
     return inOrder({ ...r, config: mc }, ["modelId", "config", "providerId"]);
   };
   const modelRoot = asObj(inner.modelConfigRules);
   const modelRules = inOrder(
-    { ...modelRoot, providerModelRules: (Array.isArray(modelRoot.providerModelRules) ? modelRoot.providerModelRules : []).map(modelRule), manualProviderModelRules: (Array.isArray(modelRoot.manualProviderModelRules) ? modelRoot.manualProviderModelRules : []).map(modelRule) },
+    { ...modelRoot, providerModelRules: (Array.isArray(modelRoot.providerModelRules) ? modelRoot.providerModelRules : []).map(modelRule(false)), manualProviderModelRules: (Array.isArray(modelRoot.manualProviderModelRules) ? modelRoot.manualProviderModelRules : []).map(modelRule(true)) },
     ["providerModelRules", "manualProviderModelRules"],
   );
   const next = inOrder({ ...inner, providerConfigRules: inOrder({ ...rulesRoot, providerRules: rules }, ["providerRules"]), modelConfigRules: modelRules, defaultModelSelection: inOrderIf(inner.defaultModelSelection, ["providerId", "modelId", "options"]) }, ["providerOrder", "providerConfigRules", "modelConfigRules", "defaultModelSelection"]);
