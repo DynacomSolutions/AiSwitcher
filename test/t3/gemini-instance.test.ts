@@ -43,12 +43,6 @@ const resetSettings = async (): Promise<void> => {
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
   await writeFile(settingsPath, "{}\n", { mode: 0o600 });
 };
-/** A failed run disables an entry that still has the Google form. An operator (or a later healthy run of a new entry) enables it again. */
-const reenable = async (id: string): Promise<void> => {
-  const state = await settings();
-  state.providerInstances[id].enabled = true;
-  await writeFile(settingsPath, JSON.stringify(state));
-};
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
 const settingsFileOf = (id: string) => join(folderOf(id), "antigravity-acp", "settings.json");
 const loginFileOf = (id: string) => join(folderOf(id), "antigravity-cli", "antigravity-oauth-token");
@@ -195,7 +189,9 @@ describe("gemini sync, Google form", () => {
     expect((await run([POOL], noToken))[0]).toMatchObject({ status: "failed" });
     // A Google-form entry that fails stays without its proxy variables and is disabled.
     expect(await entryOf(POOL_ID)).toEqual({ ...old, enabled: false, environment: old.environment.slice(0, -1) });
-    await reenable(POOL_ID);
+    // The next healthy run enables it again (the failed run left a marker) and the one after changes nothing.
+    expect((await run([POOL]))[0]?.status).toBe("updated");
+    expect((await entryOf(POOL_ID)).enabled).toBe(true);
     expect((await run([POOL]))[0]?.status).toBe("current");
   });
 
@@ -278,8 +274,8 @@ describe("gemini sync, Google form", () => {
     expect(await entryOf(PIN_ID)).toEqual({ ...before, enabled: false });
     expect(await readFile(history, "utf8")).toBe("synthetic history");
     await rm(path, { recursive: true });
-    await reenable(PIN_ID);
     expect((await run([PIN], gateway))[0]?.status).toBe("updated");
+    expect((await entryOf(PIN_ID)).enabled).toBe(true);
     expect((await run([PIN], gateway))[0]?.status).toBe("current");
   });
 
@@ -360,7 +356,11 @@ describe("gemini sync, Google form", () => {
     } finally {
       await chmod(parent, 0o700);
     }
-    await reenable(POOL_ID);
+    // The folder was read-only, so no restore marker could be written: the entry stays disabled until someone enables it.
+    expect((await run([POOL]))[0]).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+    const state = await settings();
+    state.providerInstances[POOL_ID].enabled = true;
+    await writeFile(settingsPath, JSON.stringify(state));
     expect((await run([POOL]))[0]?.status).toBe("current");
   });
 
@@ -378,7 +378,7 @@ describe("gemini sync, Google form", () => {
     expect((await entryOf(POOL_ID)).enabled).toBe(false);
     expect(await readFile(dir, "utf8")).toBe("synthetic obstruction");
     await rm(dir);
-    await reenable(POOL_ID);
+    expect((await run([POOL]))[0]?.status).toBe("updated");
     expect((await run([POOL]))[0]?.status).toBe("current");
     expect((await audit([POOL]))[0]?.verdict).toBe("pass");
   });
@@ -547,6 +547,77 @@ describe("failed Gemini entries keep no proxy variable (review of PR 1086)", () 
       await noProxy(PIN_ID);
       expect(envOf(entry).AGY_LLM_GATEWAY_URL?.value).toBe(`${ROOT}/t3-gemini-org`);
     }
+  });
+
+  const markerOf = (id: string) => join(folderOf(id), ".ais-sync-disabled");
+  const exists = (path: string) => stat(path).then(() => true, () => false);
+  const stagedFor = (apps: string[][]) => ({ stageTokens: async (ready: ReadonlySet<string>) => { apps.push([...ready]); return undefined; } });
+
+  test("a disable that a failed run made is undone by the next successful run: gateway form, enabled, token staged, marker gone", async () => {
+    await run([POOL]);
+    await poison(POOL_ID);
+    const failed = (await run([POOL], { tokenFor: async () => undefined })).find((item) => item.id === POOL_ID);
+    expect(failed?.status).toBe("failed");
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
+    // The marker holds no secret and is private.
+    expect((await stat(markerOf(POOL_ID))).mode & 0o777).toBe(0o600);
+    expect(await readFile(markerOf(POOL_ID), "utf8")).not.toMatch(/aisg_|PROXY|http/);
+    const staged: string[][] = [];
+    const items = await run([POOL], { env: { [GATE]: "0" }, ...stagedFor(staged) });
+    expect(items.find((item) => item.id === POOL_ID)).toEqual({ id: POOL_ID, status: "updated", detail: "agy form: gateway" });
+    const entry = await entryOf(POOL_ID);
+    expect(entry.enabled).toBe(true);
+    expect(entry.config.commandArgs).toEqual(["acp"]);
+    expect(JSON.stringify(entry)).not.toMatch(/PROXY|cloud_code_endpoint/);
+    expect(staged.flat()).toContain("agents-gemini");
+    expect(await exists(markerOf(POOL_ID))).toBe(false);
+    expect((await run([POOL], { env: { [GATE]: "0" } }))[0]?.status).toBe("current");
+  });
+
+  test("a disable that the user made is never undone and never gets a marker", async () => {
+    await run([POOL]);
+    await poison(POOL_ID);
+    const state = await settings();
+    state.providerInstances[POOL_ID].enabled = false;
+    await writeFile(settingsPath, JSON.stringify(state));
+    const staged: string[][] = [];
+    expect((await run([POOL], { tokenFor: async () => undefined })).find((item) => item.id === POOL_ID)?.status).toBe("failed");
+    expect(await exists(markerOf(POOL_ID))).toBe(false);
+    const items = await run([POOL], stagedFor(staged));
+    expect(items.find((item) => item.id === POOL_ID)).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
+    expect(staged.flat()).not.toContain("agents-gemini");
+    expect(await exists(markerOf(POOL_ID))).toBe(false);
+  });
+
+  test("a dry run writes no marker and removes none", async () => {
+    await run([POOL]);
+    await poison(POOL_ID);
+    const saved = await readFile(settingsPath, "utf8");
+    expect((await run([POOL], { check: true, tokenFor: async () => undefined }))[0]?.status).toBe("failed");
+    expect(await exists(markerOf(POOL_ID))).toBe(false);
+    expect(await readFile(settingsPath, "utf8")).toBe(saved);
+    // A real failed run leaves the marker; dry runs (failed or healthy) leave it and the entry as they are.
+    await run([POOL], { tokenFor: async () => undefined });
+    const disabled = await readFile(settingsPath, "utf8");
+    expect(await exists(markerOf(POOL_ID))).toBe(true);
+    expect((await run([POOL], { check: true, tokenFor: async () => undefined }))[0]?.status).toBe("failed");
+    const dry = await run([POOL], { check: true });
+    expect(dry[0]).toMatchObject({ status: "updated" });
+    expect(await exists(markerOf(POOL_ID))).toBe(true);
+    expect(await readFile(settingsPath, "utf8")).toBe(disabled);
+    expect((await run([POOL]))[0]?.status).toBe("updated");
+    expect(await exists(markerOf(POOL_ID))).toBe(false);
+  });
+
+  test("a marker that cannot be written still disables the entry and says so", async () => {
+    await run([POOL]);
+    await poison(POOL_ID);
+    await mkdir(markerOf(POOL_ID), { recursive: true });
+    const item = (await run([POOL], { tokenFor: async () => undefined })).find((i) => i.id === POOL_ID);
+    expect(item).toMatchObject({ status: "failed", detail: expect.stringContaining("restore marker could not be written") });
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
+    await noProxy(POOL_ID);
   });
 
   test("an unknown login file fails the run and still removes every proxy variable", async () => {
