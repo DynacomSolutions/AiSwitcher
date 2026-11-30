@@ -51,7 +51,7 @@ export interface SyncT3InstancesOptions {
   tokenFor?: (app: string) => Promise<string | undefined>;
   /** The gateway CONNECT proxy URL for agy (`HTTPS_PROXY` of a gemini instance). Default: the environment variable AIS_GATEWAY_CONNECT_PROXY_URL, else the gateway base on port 47132. */
   connectProxyUrl?: string;
-  /** Leave an instance that already exists exactly as it is (a pod: the chart seeds its own entries). Only missing ones are made. */
+  /** Leave an instance that already exists exactly as it is (a pod: the chart seeds its own entries). Only missing ones are made. The pools-first key order still applies (it moves keys only). */
   onlyMissing?: boolean;
   check?: boolean;
   now?: () => number;
@@ -437,14 +437,14 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
       out.push({ id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
   }
-  // T3 Code lists the instances in key order: the pools go first. A pod with `onlyMissing` keeps its seeded file as it is.
+  // T3 Code lists the instances in key order: the pools go first. This moves keys only, so it also runs with `onlyMissing`
+  // (a pod): that mode adds no instance and changes no field, and the order is the one part the pod's owner needs to see.
   const keys = Object.keys(instancesOf(c));
-  const ordered = o.onlyMissing ? undefined : orderInstanceIds;
   // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
-  if (ordered && ordered(keys).some((id, i) => id !== keys[i])) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
+  if (orderInstanceIds(keys).some((id, i) => id !== keys[i])) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
-    await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), ordered);
+    await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds);
     // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
     try {
       const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}) });

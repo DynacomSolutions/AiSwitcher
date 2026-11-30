@@ -132,9 +132,14 @@ describe("syncT3Instances order", () => {
     expect(s.providerInstances["t3-zcode-org-acp"]).toEqual({ driver: "acpRegistry" });
   });
 
-  test("a pod that keeps seeded entries (onlyMissing) keeps its order", async () => {
-    await seed({ "t3-grok-alpha": { driver: "grok" }, "codex-pool": { driver: "codex" } });
-    await run({ onlyMissing: true });
-    expect((await keys()).slice(0, 2)).toEqual(["t3-grok-alpha", "codex-pool"]);
+  test("a pod that keeps seeded entries (onlyMissing) is reordered and no seeded entry changes", async () => {
+    const seeded = { "t3-grok-alpha": { driver: "grok", displayName: "Seeded" }, "my-own": OWN["my-own"], "codex-pool": { driver: "codex", enabled: false } };
+    await seed(seeded);
+    const items = await run({ onlyMissing: true });
+    expect(items.find((i) => i.id === "instance-order")?.status).toBe("updated");
+    const s = await read();
+    expect(Object.keys(s.providerInstances).filter(isPoolInstanceId)).toEqual(Object.keys(s.providerInstances).slice(0, POOLS.length));
+    expect(Object.keys(s.providerInstances).indexOf("codex-pool")).toBeLessThan(Object.keys(s.providerInstances).indexOf("t3-grok-alpha"));
+    for (const [id, entry] of Object.entries(seeded)) expect(s.providerInstances[id]).toEqual(entry);
   });
 });
