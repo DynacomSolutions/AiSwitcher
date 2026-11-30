@@ -474,7 +474,7 @@ export function canonicalZcodeConfig(config: Json): Json {
  * New ZCode config whose gateway provider lists exactly `models` (gateway order). `personalModelIds` and `modelOrder`
  * become the gateway ids. The provider's `providerModelRules` gain one entry per model: a rule that stays keeps its keys
  * (its `contextWindow` follows the gateway when the gateway gives one), a new model gets the gateway's context and output
- * limits when present. Rules of other providers, `manualProviderModelRules` and every other key stay. A
+ * limits when present. Rules of other providers, `manualProviderModelRules` and every other key stay. A model with a manual rule of this provider gets no `providerModelRules` entry. A
  * `defaultModelSelection` naming a model that is gone moves to the first gateway model. Idempotent.
  */
 export function transformZcodeConfig(config: Json, providerId: string, models: GatewayModel[]): Json {
@@ -497,7 +497,10 @@ export function transformZcodeConfig(config: Json, providerId: string, models: G
   const modelRoot: Json = isObj(inner.modelConfigRules) ? { ...inner.modelConfigRules } : {};
   const oldRules = Array.isArray(modelRoot.providerModelRules) ? modelRoot.providerModelRules : [];
   const otherRules = oldRules.filter((r) => isObj(r) && r.providerId !== providerId);
-  const ownRules = models.map((m) => {
+  // A model that the user moved to a manual rule of this provider keeps only that rule: the CLI rejects the whole file when one model has
+  // both a provider rule and a manual rule.
+  const manualIds = new Set((Array.isArray(modelRoot.manualProviderModelRules) ? modelRoot.manualProviderModelRules : []).filter((r) => isObj(r) && r.providerId === providerId && typeof r.modelId === "string").map((r) => (r as Json).modelId as string));
+  const ownRules = models.filter((m) => !manualIds.has(m.id)).map((m) => {
     const old = oldRules.find((r) => isObj(r) && r.providerId === providerId && r.modelId === m.id);
     if (isObj(old)) {
       const oc: Json = isObj(old.config) ? { ...old.config } : {};
