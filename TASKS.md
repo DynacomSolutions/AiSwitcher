@@ -585,7 +585,7 @@ ETA: 2026-12-12 18:00 ICT
 | 463 | Agents count: refusals with no model are not counted | todo | claude | | 23.451 | 2026-12-02 12:00 ICT | Known limit of PR #1027 (accepted by the cluster coordinator 30 Nov 05:09 ICT).<br>A refusal that names no model (for example a daily_cap hit before the body is read) looks like a probe row and is not counted, so an agent that only hits a daily cap is missed.<br>Example: headlamp-agent-grok2 gets a daily_cap 429 about once a minute (21:48 to 22:10 UTC, identity "-"); the likely caller is pod headlamp-agent (hq0), the only pod with a grok2 secret.<br>Plan: record the route kind (model or account call) in the ledger row, then count model refusals. |
 
 ## 24. Google One Ultra (Antigravity) in AIS
-ETA: 2026-11-30 23:00 ICT
+ETA: 2026-12-01 02:00 ICT
 - Gateway provider "gemini" on a Google One AI Ultra login. Route is the owner's choice (29 Nov).
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
@@ -622,6 +622,7 @@ ETA: 2026-11-30 23:00 ICT
 | 486 | Preserve an enabled Gemini instance and its mounted app token | in_progress | Codex | | | 2026-11-30 22:30 ICT | [PR 1086](https://github.com/DynacomSolutions/AiSwitcher/pull/1086) at 05eb73ab passes single-sync tests. A losing rollback can delete the winning profile. A failed mixed save leaves Kimi credentials inconsistent.<br>Correct missing-mount dry checks and validate ACP app binding before retirement. Review and eu3 proof precede release. |
 | 481 | Gemini: decide the Google hosts that the connect proxy refuses for agy | todo | claude thread mcp:launch:d204c9bc | | | | Real agy calls three hosts that the proxy refuses today: the aicode host (config twice per session, licences once), the Google userinfo host and the avatar host.<br>Turns work with them refused (eu4, 30 Nov 14:41 ICT). What agy loses is not proved.<br>Plan only: no proxy change before the owner agrees. Evidence: scratch/20261130-agy-direct/REPORT.md, section 2. |
 | 482 | Gemini: compare the console sign-in scopes with agy's own sign-in | todo | claude thread mcp:launch:d204c9bc | | | | agy asks seven scopes; the console sign-in asks five (no aicode scope, no openid) and uses another endpoint and redirect. Same OAuth client.<br>Not the cause of the 403: real agy with all scopes got it too. Whether a missing scope changes any answer is not proved.<br>Plan only. Evidence: scratch/20261130-agy-direct/REPORT.md, section 3. |
+| 487 | Gemini vendor API surface in the AIS gateway (allowlist, default deny) | in_progress | claude thread mcp:launch:66f1ee269c66 | gemini-native-generation | 24.453 | 2026-12-01 02:00 ICT | Owner 30 Nov 14:19 GMT: Gemini model calls via AIS base URL, rest direct.<br>PASS generate, stream, countTokens, models, Code Assist reads; REFUSE stored resources, account writes, unknown, with reason.<br>Release held until agy 1.5.20 fixture pass and Opus review; embeddings move to PASS if agy needs them.<br>Pin roll after CPU-limit roll; done before 02:20 ICT or after 03:00 ICT. |
 
 ## 25. Provider completeness: CLI, gateway apps and T3 entries
 ETA: 2026-12-01 12:00 ICT
