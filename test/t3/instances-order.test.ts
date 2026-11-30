@@ -18,8 +18,8 @@ const APPS: GatewayApp[] = [
   app("t3-grok-pool", "grok", pool),
   app("t3-kimi-pool", "kimi", pool),
 ];
-const POOLS = ["codex-pool", "t3-opencode-pool", "t3-grok-pool", "t3-grok-pool-acp", "t3-kimi-pool-acp"];
-const PINS = ["t3-codex-alpha", "t3-grok-alpha", "t3-grok-alpha-acp"];
+const POOLS = ["codex-pool", "t3-opencode-pool", "t3-grok-pool", "t3-kimi-pool-acp"];
+const PINS = ["t3-codex-alpha", "t3-grok-alpha"];
 const OWN = { "my-own": { driver: "codex", enabled: false, displayName: "Mine", accentColor: "#123456", config: { homePath: "/synthetic/own" } } };
 
 let home: string;

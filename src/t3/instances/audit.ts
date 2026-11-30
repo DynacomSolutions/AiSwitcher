@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shownIn } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNativeBin, agyNativeBinProblem, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shownIn, t3AntigravityProfileDir } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -33,6 +33,10 @@ import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
  *     (the host and app rules above), `antigravity-acp/settings.json` must select the `gateway` auth type, no login file may exist
  *     in an agy folder, and the entry holds no variable of the google form. Its token evidence is the key entry (redacted or not)
  *     or the token folder.
+ * native (T3's own `antigravity` driver, switch `AIS_GATEWAY_AGY_NATIVE_BIN`): no URL and no token live in the entry, so it is judged by
+ *   shape alone (`judgeNative`): driver `antigravity`, `authMethod` `oauth-personal`, `binaryPath` equal to the switch, one non-empty
+ *   `AIS_GATEWAY_AGY_APP` that names the planned app and no other variable. It fails on a Google or proxy variable, on `config.apiKey`,
+ *   and on a login file in the T3 profile folder of the instance (T3's usage probe would call Google with the token in it).
  * unverified: the only token evidence is a redacted entry (T3 blanks a sensitive value after it reads it) and `.gateway-token-sha` is
  *   missing or no token is known to compare it with. A redacted entry whose hash differs from the current token is a fail.
  */
@@ -155,6 +159,8 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "providers", "gateway", "base_url")); secret(ev, at(j, "providers", "gateway", "api_key")); } },
     TOKEN_FILE,
   ],
+  // The native form holds no file of its own: the audit reads the T3 profile folder (`auditNative`).
+  antigravity: [],
   "acp-gemini": [
     // The settings file of the gateway form. The google form fails while it selects the `gateway` auth type; the gateway form needs it.
     { file: join("antigravity-acp", "settings.json"), read: (ev, t) => { const a = str(at(parseJson(t), "auth", "type")); if (a !== undefined) ev.geminiAuthType = a; } },
@@ -317,6 +323,49 @@ function geminiReasons(ev: Evidence, gatewayHost: string): string[] {
   return out;
 }
 
+/** Names that a native entry must not hold: with any of them agy or T3 would reach Google or the public Gemini API on its own. */
+const NATIVE_FORBIDDEN_ENV = ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HTTPS_PROXY"];
+
+/**
+ * The login files in the T3 profile folder of a native instance (their paths, never their content). A missing folder holds no login.
+ * Any other read error (for example `EACCES` on T3's 0700 folder) is reported, not read as "no login": the audit cannot see inside.
+ */
+async function nativeLoginFiles(dir: string): Promise<{ files: string[]; unreadable?: string }> {
+  try {
+    return { files: (await readdir(dir)).filter((n) => n === AGY_T3_LOGIN_FILE || LOGIN_FILE.test(n)).map((n) => join(dir, n)) };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { files: [] };
+    return { files: [], unreadable: dir };
+  }
+}
+
+/** The verdict for a native entry (T3's `antigravity` driver). Pure: the login files found are an input. */
+export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string | undefined, loginFiles: readonly string[], more: { unreadable?: string; adapterProblem?: string } = {}): AuditRow {
+  const reasons: string[] = [];
+  if (more.adapterProblem !== undefined) reasons.push(`the adapter does not pass T3's check: ${more.adapterProblem}`);
+  if (more.unreadable !== undefined) reasons.push(`cannot read the T3 profile folder ${more.unreadable}`);
+  const config = obj(entry.config);
+  const driver = typeof entry.driver === "string" ? entry.driver : "unknown";
+  if (driver !== "antigravity") reasons.push(`driver is ${driver}, not antigravity`);
+  if (config?.authMethod !== AGY_NATIVE_AUTH_METHOD) reasons.push(`authMethod is not ${AGY_NATIVE_AUTH_METHOD}`);
+  const bin = config?.binaryPath;
+  if (typeof bin !== "string" || !isAbsolute(bin)) reasons.push("binaryPath is not an absolute path");
+  else if (nativeBin !== undefined && bin !== nativeBin) reasons.push(`binaryPath is not the value of ${AGY_NATIVE_BIN_ENV}`);
+  if (config?.apiKey !== undefined && config.apiKey !== "") reasons.push("config.apiKey is set");
+  const envs = (Array.isArray(entry.environment) ? entry.environment : []).map(obj);
+  const names = envs.map((e) => (typeof e?.name === "string" ? e.name : ""));
+  const forbidden = names.filter((n) => NATIVE_FORBIDDEN_ENV.includes(n.toUpperCase()));
+  if (forbidden.length > 0) reasons.push(`the entry holds ${[...new Set(forbidden)].join(", ")}`);
+  const mine = envs.filter((e) => e?.name === AGY_APP_ENV);
+  if (mine.length !== 1) reasons.push(`${AGY_APP_ENV} must be set exactly once (found ${mine.length})`);
+  else if (typeof mine[0]!.value !== "string" || mine[0]!.value.trim() === "") reasons.push(`${AGY_APP_ENV} has no value`);
+  else if (mine[0]!.value !== p.app) reasons.push(`${AGY_APP_ENV} is not the planned app ${p.app}`);
+  const other = names.filter((n) => n !== AGY_APP_ENV && !NATIVE_FORBIDDEN_ENV.includes(n.toUpperCase()));
+  if (other.length > 0) reasons.push(`the entry holds other variables (${[...new Set(other)].join(", ")})`);
+  if (loginFiles.length > 0) reasons.push(`a Google login file exists in the T3 profile folder (T3 would call Google with it): ${loginFiles.join(", ")}`);
+  return { id: p.id, driver, host: "none", tokenSource: "none", fingerprint: "", verdict: reasons.length > 0 ? "fail" : "pass", ...(reasons.length > 0 ? { reason: reasons.join("; ") } : {}) };
+}
+
 /** The verdict for one instance, from its evidence. Pure. */
 export function judge(p: PlannedInstance, driver: string, ev: Evidence, gatewayHost: string): AuditRow {
   const hosts = [...new Set(ev.urls.map((u) => hostOf(u) ?? `invalid(${u.length})`))];
@@ -388,10 +437,19 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
   const gatewayHost = hostOf(o.gatewayRoot) ?? "";
   const root = o.gatewayDir ?? join(t3Home, "gateway");
   const rows: AuditRow[] = [];
-  for (const p of planT3Instances(o.apps)) {
+  // The native switch, as the sync reads it. A relative value throws, as in the sync.
+  const nativeBin = agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
+  // The same adapter check as the sync. A failed check fails every native entry (the sync made none in that case).
+  const adapterProblem = nativeBin === undefined ? undefined : await agyNativeBinProblem(nativeBin);
+  for (const p of planT3Instances(o.apps, { geminiNative: nativeBin !== undefined })) {
     const entry = obj(instances[p.id]);
     if (!entry) {
-      rows.push({ id: p.id, driver: "none", host: "none", tokenSource: "none", fingerprint: "", verdict: "fail", reason: "instance is not in settings.json" });
+      rows.push({ id: p.id, driver: "none", host: "none", tokenSource: "none", fingerprint: "", verdict: "fail", reason: `instance is not in settings.json${p.kind === "antigravity" && adapterProblem !== undefined ? ` (the adapter does not pass T3's check: ${adapterProblem})` : ""}` });
+      continue;
+    }
+    if (p.kind === "antigravity") {
+      const login = await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id));
+      rows.push(judgeNative(p, entry, nativeBin, login.files, { ...(login.unreadable ? { unreadable: login.unreadable } : {}), ...(adapterProblem ? { adapterProblem } : {}) }));
       continue;
     }
     const folders = [join(root, p.id)];
