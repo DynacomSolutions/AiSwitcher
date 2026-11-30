@@ -533,7 +533,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   headers, the headers that carry the gateway token (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
-  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"; direct run of agy 1.5.20 against Google, 30 Nov 2026). The prod to daily host retry (`retryOnOtherHost`) is a different thing and stays (the gateway's own quota read only, `gemini-quota.ts`; a client call is sent to one host, with one `fetch` in `app.ts`). A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"; direct run of agy 1.5.20 against Google, 30 Nov 2026). A client call is sent to one host (one `fetch` in `app.ts`). The gateway's own quota read has no host retry either: it asks the daily host only (see "Hosts for the summary call"). A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
@@ -655,14 +655,16 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     `retrieveUserQuotaSummary` (an Antigravity method, not in gemini-cli; cortexkit antigravity-auth, cq, sub2api), which gives the
     5-hour and weekly buckets that match the web page. Per-model windows are dropped on purpose. A third-party window is scoped to Claude and GPT
     models (`geminiScopeApplies`), so it never limits a Gemini request.
-  - *Hosts for the summary call (proved live, 30 Nov 2026).* With the one Antigravity `User-Agent`, the production host
-    `cloudcode-pa.googleapis.com` answers the summary 200 WITH `resetTime`. The daily host answers 200 with the shares but NO `resetTime`,
-    so a reading from it has no reset times. So the call goes to the production host first. The daily host is the fallback only when the
-    production call gets no answer (network error, timeout) or HTTP 404 or 5xx. A 401 or 403 is final and is not asked again on the daily
-    host. When both hosts fail, the error names the production answer. The model list read of the gateway stays on the daily host;
-    a client call goes to the host the client named (see "Routes served").
+  - *Hosts for the summary call (proved live, 30 Nov 2026, same account, same token, client string).* The DAILY host
+    (`daily-cloudcode-pa.googleapis.com`) is the host that serves the client's calls (real agy never called the other host in any run). It
+    answers the real state: `gemini-5h` 0.9912 and `gemini-weekly` 0.9978 left, each with a FIXED `resetTime` (the same in every read
+    since the window began). The PRODUCTION host (`cloudcode-pa.googleapis.com`) answers 200 too, but every bucket is 1 and `resetTime` is
+    the second of the request plus the window: an untouched counter that this client never uses (generation there answers 429
+    RESOURCE_EXHAUSTED for the same account). A 200 from it is wrong data, a fabricated zero, so the gateway never asks it and has no host
+    fallback. So the call goes to the daily host only. When it fails (any error), the reading is its honest error (`unavailable`) and the
+    usage source keeps its last reading as stale. A client call goes to the host the client named (see "Routes served").
     The limits mapping turns the bucket reset into `resetsAt` (the label from `formatResetLabel`) and `resetsAtMs`.
-  - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the production host (daily host as fallback) with the member's own login. The
+  - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host only with the member's own login. The
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h` and `3p-weekly` become windows (`gemini-argon-wtu-weekly` does not) with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
     The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
