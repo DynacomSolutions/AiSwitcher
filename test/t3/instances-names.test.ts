@@ -173,4 +173,90 @@ describe("picker order as T3 Code 0.1.7 sorts it", () => {
     for (const name of ["Claude", "Dynacom", "Pool", "Alpha (Claude)", "0 Test"]) expect("★ Pool (Claude)".localeCompare(name)).toBeLessThan(0);
     expect("★ Pool (Claude)".localeCompare("★ Pool (Codex)")).toBeLessThan(0);
   });
+
+  test("a user name that starts with punctuation sorts before the star", () => {
+    for (const name of ["(Work)", "_work", "-work", "[work]", "!work"]) expect(name.localeCompare("★ Pool (Claude)")).toBeLessThan(0);
+  });
+});
+
+// Z.AI and Gemini pools: the ZCode ACP entry, the Gemini ACP entry (pod) and the native Gemini entry (no `-acp`).
+describe("Z.AI and Gemini pool names", () => {
+  const ZAI = app("t3-zai-pool", "zai", pool);
+  const GEMINI = app("agents-gemini", "gemini", pool);
+  const modelList = (async () => Response.json({ data: [{ id: "model-a" }] })) as unknown as typeof fetch;
+  const SWITCH = "AIS_GATEWAY_AGY_NATIVE_BIN";
+  const ZAI_ID = "t3-zai-pool-acp";
+  let adapter = "";
+  const runAll = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
+    syncT3Instances({ apps: [...APPS, ZAI, GEMINI], home, env: {}, secretsPath: appKeys, gatewayRoot: "https://gw.example/gateway", now: () => (clock += 5000), fetch: modelList, flavour: "pod", binaryDir: "/opt/agents", ...extra });
+
+  beforeEach(async () => {
+    const more = ["T3_ZAI_POOL", "AGENTS_GEMINI"].map((n) => `AIS_GATEWAY_APP_${n}_TOKEN=${TOKEN}\n`).join("");
+    await writeFile(appKeys, `${await readFile(appKeys, "utf8")}${more}`);
+    adapter = join(home, "adapter", "agy-adapter");
+    await mkdir(join(home, "adapter"), { recursive: true });
+    await writeFile(adapter, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(join(home, "adapter", "localharness_external"), "#!/bin/sh\n", { mode: 0o755 });
+  });
+
+  test("a new Z.AI pool and a new Gemini ACP pool get the star", async () => {
+    const items = await runAll();
+    expect(items.filter((i) => i.status === "failed")).toEqual([]);
+    const got = await names();
+    expect(got[ZAI_ID]).toBe("★ Pool (Z.AI)");
+    expect(got["t3-gemini-pool-acp"]).toBe("★ Pool (Gemini)");
+  });
+
+  test("a new native Gemini pool gets the star", async () => {
+    const items = await runAll({ env: { [SWITCH]: adapter } });
+    expect(items.filter((i) => i.status === "failed")).toEqual([]);
+    const got = await names();
+    expect(got["t3-gemini-pool"]).toBe("★ Pool (Gemini)");
+    expect(got["t3-gemini-pool-acp"]).toBeUndefined();
+  });
+
+  test("an existing Z.AI and Gemini pool (ACP and native) with the earlier generated name is renamed, and a name of the user stays", async () => {
+    for (const [gem, native] of [["t3-gemini-pool-acp", false], ["t3-gemini-pool", true]] as const) {
+      const env = native ? { [SWITCH]: adapter } : {};
+      await seed({});
+      await runAll({ env });
+      const s = (await read()).providerInstances as Record<string, Record<string, unknown>>;
+      s[ZAI_ID]!.displayName = "Pool (Z.AI)";
+      s[gem]!.displayName = "Pool (Gemini)";
+      await seed(s);
+      await runAll({ env });
+      const after = await names();
+      expect(after[ZAI_ID]).toBe("★ Pool (Z.AI)");
+      expect(after[gem]).toBe("★ Pool (Gemini)");
+      s[ZAI_ID]!.displayName = "My Z.AI";
+      s[gem]!.displayName = "My Gemini";
+      await seed(s);
+      await runAll({ env });
+      const kept = await names();
+      expect(kept[ZAI_ID]).toBe("My Z.AI");
+      expect(kept[gem]).toBe("My Gemini");
+    }
+  });
+
+  test("--only-missing keeps the earlier name of a Claude or Z.AI pool, but still renames the Gemini pool", async () => {
+    await runAll();
+    const s = (await read()).providerInstances as Record<string, Record<string, unknown>>;
+    s["claude-pool"]!.displayName = "Pool (Claude)";
+    s[ZAI_ID]!.displayName = "Pool (Z.AI)";
+    s["t3-gemini-pool-acp"]!.displayName = "Pool (Gemini)";
+    await seed(s);
+    await runAll({ onlyMissing: true });
+    const got = await names();
+    expect(got["claude-pool"]).toBe("Pool (Claude)");
+    // A Gemini entry is always applied. A Z.AI entry is applied only when it is of the earlier GLM kind, and this one is not.
+    expect(got[ZAI_ID]).toBe("Pool (Z.AI)");
+    expect(got["t3-gemini-pool-acp"]).toBe("★ Pool (Gemini)");
+    // The earlier GLM form of the Z.AI entry (sync.ts, applyInstance) is applied too, so it is renamed.
+    const glm = (await read()).providerInstances as Record<string, Record<string, unknown>>;
+    glm[ZAI_ID]!.displayName = "Pool (Z.AI)";
+    glm[ZAI_ID]!.config = { ...(glm[ZAI_ID]!.config as object), agentId: "glm-acp-agent" };
+    await seed(glm);
+    await runAll({ onlyMissing: true });
+    expect((await names())[ZAI_ID]).toBe("★ Pool (Z.AI)");
+  });
 });
