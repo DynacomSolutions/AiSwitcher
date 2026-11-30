@@ -470,3 +470,57 @@ describe("mapGatewayLimitRow: a dead login", () => {
     expect(cached?.loginRevoked).toBe(true);
   });
 });
+
+describe("mapGatewayLimitRow: gateway member rows pass the provider figure through", () => {
+  // Synthetic rows shaped like the admin /limits answer for pool members (row 24.471). The console must show the figure the
+  // gateway sends: never 100 for a lower figure, never a session window that the row does not hold.
+  const WEEK = "2026-12-06T15:00:00.747Z";
+  const MONTH = "2026-12-18T05:22:00.000Z";
+  const member = (provider: string, windows: GatewayLimitRow["windows"], over: Partial<GatewayLimitRow> = {}): GatewayLimitRow => ({
+    provider, identity: "member-1", poolMember: true, status: "live", windows, capturedAt: STAMP, ...over,
+  });
+  const shape = (r: ToolLimitResult | undefined) => r?.windows.map((w) => [w.label, w.category, w.usedPercent, w.model]);
+
+  test("claude: a weekly-only row keeps week (all) and the Fable week, and shows no session window", () => {
+    const r = mapGatewayLimitRow(member("claude", [
+      { label: "seven-day", utilization: 71, resetsAt: WEEK },
+      { label: "seven-day (Fable)", model: "Fable", utilization: 34, resetsAt: WEEK },
+    ]))!;
+    expect(shape(r)).toEqual([["week (all)", "week", 71, undefined], ["week (Fable)", "week", 34, "Fable"]]);
+    expect(r.gatewayPoolMember).toBe(true);
+    expect(r.status).toBe("live");
+  });
+
+  test("claude: a row with a session window maps session (5h), week (all) and week per model in order", () => {
+    const r = mapGatewayLimitRow(member("claude", [
+      { label: "five-hour", utilization: 72, resetsAt: RESET_SESSION },
+      { label: "seven-day", utilization: 15, resetsAt: WEEK },
+      { label: "seven-day (Fable)", model: "Fable", utilization: 8, resetsAt: WEEK },
+    ]))!;
+    expect(shape(r)).toEqual([["session (5h)", "session", 72, undefined], ["week (all)", "week", 15, undefined], ["week (Fable)", "week", 8, "Fable"]]);
+  });
+
+  test("codex: session and week stay separate and a 40 percent week stays 40", () => {
+    const r = mapGatewayLimitRow(member("codex", [
+      { label: "session", utilization: 5, resetsAt: RESET_SESSION },
+      { label: "week", utilization: 40, resetsAt: WEEK },
+    ]))!;
+    expect(shape(r)).toEqual([["session", "session", 5, undefined], ["week", "week", 40, undefined]]);
+  });
+
+  test("opencode: session, week and month keep their own figures", () => {
+    const r = mapGatewayLimitRow(member("opencode", [
+      { label: "session (5h)", utilization: 0, resetsAt: RESET_SESSION },
+      { label: "week", utilization: 0, resetsAt: WEEK },
+      { label: "month", utilization: 37, resetsAt: MONTH },
+    ]))!;
+    expect(shape(r)).toEqual([["session (5h)", "session", 0, undefined], ["week", "week", 0, undefined], ["month", "month", 37, undefined]]);
+  });
+
+  test("a weekly figure of 100 stays 100 and a lower figure is never raised to it", () => {
+    for (const figure of [71, 91, 100]) {
+      const r = mapGatewayLimitRow(member("claude", [{ label: "seven-day", utilization: figure, resetsAt: WEEK }]))!;
+      expect(shape(r)).toEqual([["week (all)", "week", figure, undefined]]);
+    }
+  });
+});
