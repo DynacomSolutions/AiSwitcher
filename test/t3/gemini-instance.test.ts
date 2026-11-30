@@ -7,7 +7,7 @@ import { syncT3GatewayModels } from "../../src/identities/t3-gateway-models.ts";
 import { isRelayAgent } from "../../src/identities/t3-acp-relay.ts";
 import { AGY_PROXY_USER as GATEWAY_AGY_PROXY_USER } from "../../src/gateway/usage-proxy.ts";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyEntries, agyNoProxyRequired, agyPlaceholderLoginText, noProxyEntryMatchesHost, noProxyGoogleLeaks, noProxyNames, shown, strictNoProxyEntry } from "../../src/t3/instances/agy.ts";
+import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyEntries, agyNoProxyRequired, agyPlaceholderLoginText, noProxyEntryMatchesHost, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, listHoldsAt, shown, shownIn, strictNoProxyEntry } from "../../src/t3/instances/agy.ts";
 import { hasGeminiT3Instance } from "../../src/t3/instances/present.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
@@ -35,6 +35,24 @@ const PW = "SYNTHETIC_FIXTURE_entry_pw";
 const G_TLD = "com";
 const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
 const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
+// The 14 forms of the delta review of PR 1038. Each one holds a synthetic password or token in a pasted list. The text of no refused entry reaches the output.
+const PASTES: Array<[string, string]> = [
+  ["user and password", `u:${PW}@host.example`],
+  ["url with userinfo", `https://u:${PW}@host.example/x`],
+  ["slash in the password", `u:pa/${PW}@host.example`],
+  ["at sign in the password", `u:p@${PW}@host.example`],
+  ["token only, no scheme", `${PW}@host.example`],
+  ["encoded colon", `u%3A${PW}@host.example`],
+  ["comma in the password", `u:pa,${PW}@host.example`],
+  ["comma in a url password", `https://u:pa,${PW}@host.example/x`],
+  ["comma after the password", `u:${PW},x@host.example`],
+  ["query token", `host.example?token=${PW}`],
+  ["fragment", `host.example#${PW}`],
+  ["port-less secret", `host.example:${PW}`],
+  ["backslash", `host.example\\${PW}`],
+  ["fullwidth at sign", `u:${PW}\uFF20host.example`],
+];
+
 const POOL = app("agents-gemini", { kind: "pool" });
 const PIN = app("t3-gemini-org", { kind: "pin", identity: "org" });
 const POOL_ID = "t3-gemini-pool-acp";
@@ -195,21 +213,44 @@ describe("agy NO_PROXY strict entries", () => {
     expect(noProxyNames(clean.value)).not.toContain(["ais-gateway-connect", "dev"].join("."));
   });
 
-  test("a dropped entry is cut at the first `@` or `/`, so a pasted URL or password stays out of the text", () => {
-    const urlForm = `https://u:${PW}@host.example/x`;
-    const userForm = `u:${PW}@host.example`;
+  test("a dropped entry is cut at the first `/`, `?`, `#` or `\\`, and after a `:` that digits do not follow", () => {
     const pathForm = "host.example/secret-path";
-    const r = agyNoProxyEntries("http://app.example/x", { extra: [urlForm, userForm, pathForm].join(",") });
-    expect(r.dropped).toEqual(['"https..."', '"u..."', '"host.example..."']);
+    const r = agyNoProxyEntries("http://app.example/x", { extra: [pathForm, `host.example?token=${PW}`, `host.example#${PW}`, `host.example\\${PW}`, `host.example:${PW}`, "host.example:8443/x"].join(",") });
+    // Each cut gives the same text, and the builder names a text once.
+    expect(r.dropped).toEqual(['"host.example..."', '"host.example:..."', '"host.example:8443..."']);
     expect(r.dropped.join(" ")).not.toContain(PW);
     // A long entry is cut at 64 characters; a plain entry is shown whole.
     expect(shown("a".repeat(70))).toBe(`"${"a".repeat(64)}..."`);
     expect(shown("host.example")).toBe('"host.example"');
   });
 
+  test("no refused entry of a pasted list shows a password, a token or a fragment (builder)", () => {
+    for (const [name, paste] of PASTES) {
+      const r = agyNoProxyEntries("http://app.example/x", { extra: paste });
+      const text = r.dropped.join(" ");
+      expect(text.toLowerCase(), name).not.toContain("synthetic");
+      expect(text.toLowerCase(), name).not.toContain("fixture");
+    }
+  });
+
+  test("a list that holds an `@` shows the position of each refused entry and no text", () => {
+    const r = agyNoProxyEntries("http://app.example/x", { extra: `ok.example, u:pa,${PW}@host.example,*` });
+    expect(r.dropped).toEqual(['entry 2 (not shown: the list holds "@")', 'entry 3 (not shown: the list holds "@")', 'entry 4 (not shown: the list holds "@")']);
+    expect(r.value.split(",")).toContain("ok.example");
+    // Every form of the at sign counts, also fullwidth (U+FF20), small (U+FE6B), `%40` in any case and `%2540`.
+    for (const at of ["@", "\uFF20", "\uFE6B", "%40", "%2540"]) expect(listHoldsAt(`a${at}b`), at).toBe(true);
+    expect(listHoldsAt("host.example:8443,*.bad.example")).toBe(false);
+    expect(shownIn("a,b", "b", 2)).toBe('"b"');
+  });
+
+  test("a list without an `@` keeps a cut, useful text of a refused entry", () => {
+    const r = agyNoProxyEntries("http://app.example/x", { extra: `*.bad.example,${CIDR4},a b,host.example:` });
+    expect(r.dropped).toEqual(['"*.bad.example"', `"${CIDR4.split("/")[0]}..."`, '"a b"', '"host.example:"']);
+  });
+
   test("a sync detail holds no password of a refused extra entry", async () => {
     const [item] = await syncT3Instances({ apps: [POOL], home, env: { AIS_GATEWAY_NO_PROXY_HOSTS: `https://u:${PW}@host.example/x,u:${PW}@host.example` }, secretsPath: store, gatewayRoot: ROOT, connectProxyUrl: PROXY });
-    expect(item!.detail).toContain('NO_PROXY dropped: "https...", "u..."');
+    expect(item!.detail).toContain('NO_PROXY dropped: entry 1 (not shown: the list holds "@"), entry 2 (not shown: the list holds "@")');
     expect(item!.detail).not.toContain(PW);
   });
 
@@ -687,6 +728,57 @@ describe("T3 instance audit, gemini", () => {
     expect(row.verdict).toBe("fail");
     expect(row.reason).toContain("(not a strict entry");
     expect(row.reason).not.toContain(PW);
+  });
+
+  test("the audit reason shows no password, token or fragment of a pasted NO_PROXY entry", async () => {
+    await run([POOL]);
+    const setValue = (name: string, value: string) => (entry: Entry): void => {
+      entry.environment = entry.environment.map((e) => (e.name === name ? { ...e, value } : e));
+    };
+    for (const [name, paste] of PASTES) {
+      for (const spelling of ["NO_PROXY", "no_proxy"]) {
+        const row = await withEntry(setValue(spelling, `${NO_PROXY_VALUE},${paste}`));
+        expect(row.verdict, name).toBe("fail");
+        const reason = (row.reason ?? "").toLowerCase();
+        expect(reason, name).not.toContain("synthetic");
+        expect(reason, name).not.toContain("fixture");
+      }
+    }
+    // The position stands in for the text when the list holds an `@`; a list without one keeps the cut text.
+    let row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},u:pa,${PW}@host.example`));
+    expect(row.reason).toContain('(not shown: the list holds "@")');
+    expect(row.reason).toMatch(/entry \d+ \(not shown/);
+    row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},host.example:${PW}`));
+    expect(row.reason).toContain('NO_PROXY holds "host.example:..."');
+    expect((await one()).verdict).toBe("pass");
+  });
+
+  test("fails when NO_PROXY or no_proxy has a value that is not a string, and says so", async () => {
+    await run([POOL]);
+    for (const name of ["NO_PROXY", "no_proxy"]) {
+      for (const value of [42, ["x"], undefined]) {
+        const row = await withEntry((entry) => {
+          entry.environment = entry.environment.map((e) => (e.name === name ? ({ name, value, sensitive: false } as unknown as EnvVar) : e));
+        });
+        expect(row.verdict).toBe("fail");
+        expect(row.reason).toContain(`${name} is not a string, the audit cannot check it`);
+        expect(row.reason).not.toContain(`${name} is redacted`);
+      }
+    }
+    expect((await one()).verdict).toBe("pass");
+  });
+
+  test("fails when an entry names HTTPS_PROXY or https_proxy twice", async () => {
+    await run([POOL]);
+    for (const name of ["HTTPS_PROXY", "https_proxy"]) {
+      // An empty value first and the synced value last: the audit reads the last one, so the entry fails on the repeat.
+      const row = await withEntry((entry) => {
+        entry.environment = [{ name, value: "", sensitive: false }, ...entry.environment, ...(name === "https_proxy" ? [{ name, value: PROXY_VALUE, sensitive: false }] : [])];
+      });
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain(`${name} is set more than once`);
+    }
+    expect((await one()).verdict).toBe("pass");
   });
 
   test("fails when NO_PROXY or no_proxy is redacted: the audit cannot check it", async () => {

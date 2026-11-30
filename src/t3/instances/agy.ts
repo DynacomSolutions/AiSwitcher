@@ -202,15 +202,34 @@ export function noProxyGoogleLeaks(value: string): string[] {
 }
 
 /**
- * A `NO_PROXY` entry as a log or detail text. An operator may paste a URL or `user:password@host` into the list, so the text is cut at the first
- * `@` or `/` (and at the first `:` when the entry holds an `@`) and `...` follows. At most 64 characters stay, and every character
- * outside printable ASCII is written as a `\uXXXX` escape.
+ * True when a whole list holds an `@` in any form: the plain one, a fullwidth or small form (NFKC maps them to `@`), or `%40` (also percent-encoded
+ * again, as `%2540`). The list is then one that may hold `user:password@host`, so the text of its refused entries is never shown.
+ */
+export function listHoldsAt(list: string): boolean {
+  return /@|\uFF20|\uFE6B|%(?:25)*40/i.test(list) || list.normalize("NFKC").includes("@");
+}
+
+/**
+ * A `NO_PROXY` entry as a log or detail text. An operator may paste a URL, a token or `user:password@host` into the list, so the text is cut
+ * at the first `/`, `?`, `#` or `\`, and after any `:` that digits alone do not follow, and `...` follows. At most 64 characters stay,
+ * and every character outside printable ASCII is written as a `\uXXXX` escape. A list that holds an `@` shows no entry text (see `shownIn`),
+ * because a comma split can cut a password in two and a token can stand with no scheme or colon.
  */
 export function shown(s: string): string {
-  const cut = s.search(s.includes("@") ? /[:@/]/ : /\//);
-  let text = cut >= 0 ? `${s.slice(0, cut)}...` : s;
+  let text = s;
+  const cut = text.search(/[/?#\\]/);
+  if (cut >= 0) text = `${text.slice(0, cut)}...`;
+  text = text.replace(/:(?!\d*(\.\.\.)?$)[\s\S]*$/, ":...");
   if (text.length > 64) text = `${text.slice(0, 64)}...`;
   return JSON.stringify(text).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/**
+ * The text of one refused entry of a list. When the whole raw list holds an `@` (any form), only the 1-based position of the entry shows,
+ * never its text and never a hash of it (a short fragment can be brute forced). Else `shown` cuts the entry.
+ */
+export function shownIn(rawList: string, entry: string, position: number): string {
+  return listHoldsAt(rawList) ? `entry ${position} (not shown: the list holds "@")` : shown(entry);
 }
 
 /** The entries of a `NO_PROXY` value that `strictNoProxyEntry` refuses and that are no Google leak (a leak is named on its own): `\u0085*`, `host:`, `[host]:443`, a fullwidth name. */
@@ -244,15 +263,20 @@ export function agyNoProxyEntries(url: string, opts: { gatewayRoot?: string; nam
   const askedNamespace = opts.namespace?.trim().toLowerCase();
   if (askedNamespace) {
     if (DNS_LABEL.test(askedNamespace)) namespace = askedNamespace;
-    else dropped.push(`namespace ${shown(askedNamespace)} (not a DNS label; ${GATEWAY_NAMESPACE_DEFAULT} used)`);
+    else dropped.push(`namespace ${shownIn(opts.namespace ?? "", askedNamespace, 1)} (not a DNS label; ${GATEWAY_NAMESPACE_DEFAULT} used)`);
   }
   hosts.push(...GATEWAY_SERVICE_NAMES, ...CLUSTER_SUFFIXES, ...LOOPBACK_NAMES, ...serviceNamesWithNamespace(namespace));
-  for (const h of (opts.extra ?? "").split(",")) if (h.trim()) hosts.push(h);
+  // The position of an extra entry is its place among the non-empty entries of the raw list (one number for the operator to find it).
+  const extra = (opts.extra ?? "").split(",").map((h) => h.trim()).filter(Boolean);
+  const extraAt = new Map<string, number>();
+  extra.forEach((h, i) => { if (!extraAt.has(h)) extraAt.set(h, i + 1); });
+  hosts.push(...extra);
   const kept: string[] = [];
   for (const raw of hosts) {
     if (!raw.trim()) continue;
     const entry = strictNoProxyEntry(raw);
-    if (!entry) dropped.push(shown(raw.trim()));
+    // An extra entry that holds an `@` (anywhere in the list) shows its position only. The other hosts come from URLs, whose userinfo is gone.
+    if (!entry) dropped.push(extraAt.has(raw.trim()) ? shownIn(opts.extra ?? "", raw.trim(), extraAt.get(raw.trim())!) : shown(raw.trim()));
     else if (noProxyGoogleLeaks(entry).length > 0) dropped.push(`${shown(entry)} (matches a Google host)`);
     else kept.push(entry);
   }
