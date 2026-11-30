@@ -138,13 +138,28 @@ const pidAlive = (pid: number): boolean => {
 
 /**
  * The host part of the names a run writes in the shared zcode and bin folders. A host and a pod can share `~/.ais`, and a process id
- * means nothing across them: a pid of the pod can be a live or dead pid on the host. A name holds the host, and a run only judges
- * (and removes) the entries of its own host. Letters, digits and underscores only, so it never holds a dot or a hyphen.
+ * means nothing across them: a pod pid can be a live or dead pid on the host. A name holds the host, and a run only judges
+ * (and removes) the entries of its own host. Letters, digits and underscores only, so it never holds a dot or a hyphen. The readable
+ * part alone is not unique (`a-b` and `a.b` both give `a_b`, and a long name is cut), so 8 hex characters of the SHA-256 of the raw
+ * host name end the tag: `<readable>_<hash>`.
  */
-export const zcodeHostTag = (host: string = hostname()): string => host.replace(/[^A-Za-z0-9_]+/g, "_").slice(0, 40) || "host";
+export const zcodeHostTag = (host: string = hostname()): string => {
+  const hash = createHash("sha256").update(host).digest("hex").slice(0, 8);
+  return `${host.replace(/[^A-Za-z0-9_]+/g, "_").slice(0, 40) || "host"}_${hash}`;
+};
 
-/** The tag and pid of a name made by this version, or by the version before it (no host: only the pid rule can apply). */
-const owner = (tag: string | undefined, pid: string, ownTag: string): { pid: number; sameHost: boolean } => ({ pid: Number(pid), sameHost: tag === undefined || tag === ownTag });
+/** The tag a version before the hash wrote for this host: the readable part only. `undefined` when the tag has no hash. */
+const legacyTag = (tag: string): string | undefined => /^(.+)_[0-9a-f]{8}$/.exec(tag)?.[1];
+
+/**
+ * The tag and pid of a name made by this version, or by an older one. A name with no host (the oldest form) follows the pid rule alone.
+ * A name with the readable part only (the form before the hash) counts as this host when it equals the readable part of the own tag:
+ * that form cannot tell two such hosts apart, so it keeps the rule it always had.
+ */
+const owner = (tag: string | undefined, pid: string, ownTag: string): { pid: number; sameHost: boolean } => ({
+  pid: Number(pid),
+  sameHost: tag === undefined || tag === ownTag || (legacyTag(ownTag) !== undefined && tag === legacyTag(ownTag)),
+});
 
 /**
  * Removes what a crashed run left in the zcode folder `root` (only direct entries of it, matched by exact name patterns, never a glob

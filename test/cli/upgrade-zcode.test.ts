@@ -260,7 +260,7 @@ describe("stale entries of a crashed run", () => {
     const tag = zcodeHostTag();
     const other = "pod_other_host";
     expect(tag).toMatch(/^[A-Za-z0-9_]+$/);
-    expect(zcodeHostTag("my-host.example.invalid")).toBe("my_host_example_invalid");
+    expect(zcodeHostTag("my-host.example.invalid")).toMatch(/^my_host_example_invalid_[0-9a-f]{8}$/);
     // The same pid on another host may be alive there: its entries stay. The entries of this host with a dead pid go.
     await mkdir(join(root, `.work-${other}-${dead}`), { recursive: true });
     await mkdir(join(root, `.${ZCODE_APP_VERSION}.${other}.${dead}.tmp`), { recursive: true });
@@ -269,6 +269,42 @@ describe("stale entries of a crashed run", () => {
     await mkdir(join(root, `.${ZCODE_APP_VERSION}.${tag}.${dead}.tmp`), { recursive: true });
     await cleanStaleZcodeEntries(root);
     expect((await readdir(root)).sort()).toEqual([`.${ZCODE_APP_VERSION}.${other}.${dead}.old`, `.${ZCODE_APP_VERSION}.${other}.${dead}.tmp`, `.work-${other}-${dead}`].sort());
+  });
+
+  test("host names that share a readable form still give different tags, and a run keeps the entries of the other one", async () => {
+    expect(zcodeHostTag("a-b")).not.toBe(zcodeHostTag("a.b"));
+    expect(zcodeHostTag("a-b")).toBe(zcodeHostTag("a-b"));
+    const long = "h".repeat(50);
+    expect(zcodeHostTag(`${long}1`)).not.toBe(zcodeHostTag(`${long}2`));
+    for (const t of [zcodeHostTag("a-b"), zcodeHostTag("a.b"), zcodeHostTag(`${long}1`)]) expect(t).toMatch(/^[A-Za-z0-9_]+$/);
+    const dead = await deadPid();
+    const mine = zcodeHostTag("a-b");
+    const theirs = zcodeHostTag("a.b");
+    await mkdir(join(root, `.work-${theirs}-${dead}`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${theirs}.${dead}.tmp`), { recursive: true });
+    await mkdir(join(root, `.work-${mine}-${dead}`), { recursive: true });
+    await cleanStaleZcodeEntries(root, process.pid, mine);
+    expect((await readdir(root)).sort()).toEqual([`.${ZCODE_APP_VERSION}.${theirs}.${dead}.tmp`, `.work-${theirs}-${dead}`].sort());
+    await mkdir(bin, { recursive: true });
+    for (const name of [`.zcode.${mine}.${dead}.tmp`, `.zcode.${theirs}.${dead}.tmp`]) await writeFile(join(bin, name), "x");
+    await cleanStaleZcodeShims(bin, process.pid, mine);
+    expect(await readdir(bin)).toEqual([`.zcode.${theirs}.${dead}.tmp`]);
+  });
+
+  test("names from before the hash (readable host part only, or no host) are still read and cleaned for this host", async () => {
+    const dead = await deadPid();
+    const own = zcodeHostTag("my-host.example.invalid");
+    const readable = "my_host_example_invalid";
+    await mkdir(join(root, `.work-${readable}-${dead}`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${readable}.${dead}.tmp`), { recursive: true });
+    await mkdir(join(root, `.work-${dead}`), { recursive: true });
+    await mkdir(join(root, `.work-pod_other_host-${dead}`), { recursive: true });
+    await cleanStaleZcodeEntries(root, process.pid, own);
+    expect(await readdir(root)).toEqual([`.work-pod_other_host-${dead}`]);
+    await mkdir(bin, { recursive: true });
+    for (const name of [`.zcode.${readable}.${dead}.tmp`, `.zcode.${dead}.tmp`, `.zcode.pod_other_host.${dead}.tmp`]) await writeFile(join(bin, name), "x");
+    await cleanStaleZcodeShims(bin, process.pid, own);
+    expect(await readdir(bin)).toEqual([`.zcode.pod_other_host.${dead}.tmp`]);
   });
 
   test("a run writes its own temporary names with the host, and leaves none behind", async () => {
