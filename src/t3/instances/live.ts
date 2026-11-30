@@ -100,7 +100,7 @@ export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyn
     }
     extra = failed;
   }
-  const items = await syncT3Instances({ ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  const items = await syncT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   if (onAudit) onAudit(await auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) }));
   return [...items, ...extra];
 }

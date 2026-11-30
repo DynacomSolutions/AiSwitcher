@@ -9,6 +9,7 @@ import { parse as parseTomlText } from "smol-toml";
 import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNativeBin, agyNativeBinProblem, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shownIn, t3AntigravityProfileDir } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
+import { ZCODE_PROVIDER_ID } from "./zcode.ts";
 
 /**
  * Owner rule 29 Nov 2026: every T3 provider goes through the AIS gateway with its gateway app token, never direct. The audit reads
@@ -57,7 +58,7 @@ export interface AuditRow {
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
 
-const BASE_KEY = /(?:base_?url|gateway_url)$/i;
+const BASE_KEY = /(?:base_?url|gateway_url|endpoint_origin)$/i;
 const SECRET_KEY = /(?:^|_)(?:api_?key|auth_?token|access_?token)$/i;
 
 export interface Evidence {
@@ -133,6 +134,16 @@ const secret = (ev: Evidence, v: unknown): void => {
   if (t) ev.secrets.push(t);
 };
 
+const zcodeProviderFileRel = join(".zcode", "v2", "provider_config.json");
+function zcodeProviderEvidence(ev: Evidence, j: Json | undefined): void {
+  const rules = at(j, "config", "providerConfigRules", "providerRules");
+  for (const r of Array.isArray(rules) ? rules : []) {
+    if (obj(r)?.providerId !== ZCODE_PROVIDER_ID) continue;
+    url(ev, at(obj(r), "config", "api", "baseUrl"));
+    secret(ev, at(obj(r), "config", "access", "apiKey"));
+  }
+}
+
 /** The bare token file every driver writes into the instance folder. */
 const TOKEN_FILE: FileSpec = { file: "token", read: (ev, text) => secret(ev, text) };
 
@@ -155,7 +166,8 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
   ],
   grok: [TOKEN_FILE],
   "acp-grok": [TOKEN_FILE],
-  "acp-zai": [TOKEN_FILE],
+  // ZCode: the provider file of the folder holds the app URL and the app token. Only the gateway provider rule counts, not other rules of the file.
+  "acp-zai": [{ file: zcodeProviderFileRel, read: (ev, t) => zcodeProviderEvidence(ev, parseJson(t)) }],
   "acp-kimi": [
     { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "providers", "gateway", "base_url")); secret(ev, at(j, "providers", "gateway", "api_key")); } },
     TOKEN_FILE,

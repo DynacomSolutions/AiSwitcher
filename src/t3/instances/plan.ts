@@ -3,15 +3,17 @@
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
 //   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
-//   kimi, zai:     ACP only, `t3-<provider>-<x>-acp`
+//   kimi:          ACP only, `t3-kimi-<x>-acp`
+//   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command)
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
  * The fields of one gateway app (`GET /apps`) that the plan reads. The plan works for either app style (anthropic or openai):
  * a zai app of either style gives the same `-acp` instance, because the gateway routes a Z.ai request by its path family
- * (`effectiveStyle` in `src/gateway/routes.ts`). The glm-acp-agent speaks OpenAI chat completions to `agents-zai`
- * (Anthropic style) and the gateway sends it to the OpenAI base. `t3-zcode-*` instances are never planned here.
+ * (`effectiveStyle` in `src/gateway/routes.ts`). The `-acp` instance of Z.ai runs the real ZCode CLI (`./zcode.ts`): it calls
+ * `<app>/v1/messages` (the Anthropic path family), whatever the style of the app. The ids `t3-zcode-*` stay the user's: they are
+ * never planned here.
  */
 export interface GatewayApp {
   name: string;
