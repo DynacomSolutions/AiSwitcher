@@ -90,12 +90,100 @@ describe("gateway rows without an account", () => {
     const results = gatewayUsageResults(view(rows));
     expect(results.filter((r) => r.identity.name === "-")).toHaveLength(0);
     const none = results.filter((r) => r.identity.name === GATEWAY_NO_ACCOUNT_NAME);
-    expect(none.map((r) => r.provider)).toEqual(["anthropic", "openai"]);
+    // The codex "-" row holds no tokens and no model: it is no usage, so it builds no row.
+    expect(none.map((r) => r.provider)).toEqual(["anthropic"]);
     const anthropic = none[0]!;
     expect(anthropic.report?.totalMessages).toBe(74840);
     expect(anthropic.report?.totalInput).toBe(2);
     expect(anthropic.report?.totalOutput).toBe(1);
     expect(results.find((r) => r.identity.name === "m1")?.report?.totalInput).toBe(10);
+  });
+});
+
+describe("ledger rows that report no usage", () => {
+  test("a no-account row with no model and no tokens builds no usage row", () => {
+    const rows = [
+      modelRow("kimi", "-", "web", null, { requests: 13 }),
+      modelRow("kimi", "-", "web", "SYNTHETIC_FIXTURE-model", { requests: 3 }),
+      modelRow("claude", "m1", "web", "sonnet", { inputTokens: 10, requests: 1 }),
+    ];
+    const results = gatewayUsageResults(view(rows));
+    expect(results.map((r) => `${r.provider}/${r.identity.name}`)).toEqual(["anthropic/m1"]);
+  });
+
+  test("a probe row with no model and no tokens on a real account is dropped, a named model with no tokens stays", () => {
+    const rows = [
+      modelRow("claude", "m1", "web", null, { requests: 40 }),
+      modelRow("claude", "m1", "web", "sonnet", { requests: 2 }),
+    ];
+    const [r] = gatewayUsageResults(view(rows));
+    expect(r!.report!.entries.map((e) => e.model)).toEqual(["sonnet"]);
+    expect(r!.report!.totalMessages).toBe(2);
+  });
+
+  test("an identity with only probe rows has no row at all", () => {
+    expect(gatewayUsageResults(view([modelRow("claude", "m1", "web", null, { requests: 40 })]))).toEqual([]);
+  });
+
+  test("the per-day rows follow the same rule, so the days still add up to the report", () => {
+    const daily: ModelDailyUsageRow[] = [
+      { day: "2026-11-19", provider: "kimi", identity: "-", model: null, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 9 },
+      { day: "2026-11-19", provider: "claude", identity: "m1", model: null, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 9 },
+      { day: "2026-11-19", provider: "claude", identity: "m1", model: "sonnet", inputTokens: 4, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.2, unpricedRequests: 0, requests: 1 },
+    ];
+    const results = gatewayUsageResults(view([modelRow("claude", "m1", "web", "sonnet", { inputTokens: 4, outputTokens: 1, estCostUsd: 0.2, requests: 1 })], { daily }));
+    expect(results).toHaveLength(1);
+    expect(results[0]!.dailyUsage).toEqual({ "2026-11-19": 5 });
+    expect(results[0]!.dailyTotals).toEqual({ "2026-11-19": [4, 1, 0, 0, 1, 0.2] });
+  });
+});
+
+describe("report total and per-day sum stay equal", () => {
+  const day = (d: string, model: string | null, over: Partial<ModelDailyUsageRow>): ModelDailyUsageRow => ({ day: d, provider: "claude", identity: "m1", model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0, ...over });
+  const perDayMessages = (r: { dailyTotals?: Record<string, number[]> }) => Object.values(r.dailyTotals ?? {}).reduce((t, d) => t + d[4]!, 0);
+
+  test("case A: a bucket with no tokens on one day and tokens on another keeps both days", () => {
+    const rows = [modelRow("claude", "m1", "web", null, { inputTokens: 10, requests: 6 })];
+    const daily = [day("2026-11-19", null, { requests: 5 }), day("2026-11-20", null, { inputTokens: 10, requests: 1 })];
+    const [r] = gatewayUsageResults(view(rows, { daily }));
+    expect(r!.report!.totalMessages).toBe(6);
+    expect(perDayMessages(r!)).toBe(6);
+  });
+
+  test("case B: a bucket with no tokens on one app and tokens on another keeps both apps", () => {
+    const rows = [modelRow("claude", "m1", "web", null, { requests: 5 }), modelRow("claude", "m1", "cli", null, { inputTokens: 10, requests: 1 })];
+    const daily = [day("2026-11-19", null, { inputTokens: 10, requests: 6 })];
+    const [r] = gatewayUsageResults(view(rows, { daily }));
+    expect(r!.report!.totalMessages).toBe(6);
+    expect(perDayMessages(r!)).toBe(6);
+  });
+
+  test("a bucket with no usage on any app or day drops from the report and the days together", () => {
+    const rows = [modelRow("claude", "m1", "web", null, { requests: 3 }), modelRow("claude", "m1", "cli", null, { requests: 2 }), modelRow("claude", "m1", "web", "sonnet", { inputTokens: 4, requests: 1 })];
+    const daily = [day("2026-11-19", null, { requests: 3 }), day("2026-11-20", null, { requests: 2 }), day("2026-11-20", "sonnet", { inputTokens: 4, requests: 1 })];
+    const [r] = gatewayUsageResults(view(rows, { daily }));
+    expect(r!.report!.totalMessages).toBe(1);
+    expect(perDayMessages(r!)).toBe(1);
+  });
+});
+
+describe("a removed provider", () => {
+  test("alibaba stays visible: only the retired ali tool name is hidden", () => {
+    const rows = [modelRow("alibaba", "m1", "web", "SYNTHETIC_FIXTURE-qwen", { inputTokens: 10, requests: 1 })];
+    expect(gatewayUsageResults(view(rows)).map((r) => r.provider)).toEqual(["alibaba"]);
+  });
+
+  test("ledger rows of ali build no usage row, other providers stay", () => {
+    const rows = [
+      modelRow("ali", "m1", "web", "SYNTHETIC_FIXTURE-qwen", { inputTokens: 10, outputTokens: 5, estCostUsd: 1, requests: 4 }),
+      modelRow("ali", "-", "web", null, { requests: 13 }),
+      modelRow("claude", "m1", "web", "sonnet", { inputTokens: 1, requests: 1 }),
+    ];
+    const daily: ModelDailyUsageRow[] = [
+      { day: "2026-11-19", provider: "ali", identity: "m1", model: "SYNTHETIC_FIXTURE-qwen", inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 1, unpricedRequests: 0, requests: 4 },
+    ];
+    const results = gatewayUsageResults(view(rows, { daily }));
+    expect(results.map((r) => r.provider)).toEqual(["anthropic"]);
   });
 });
 
@@ -276,7 +364,8 @@ describe("mergeGatewayUsage", () => {
       { day: "2026-11-19", provider: "claude", identity: "m1", model: "s", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 1 },
       { day: "2026-11-19", provider: "codex", identity: "c1", model: "g", inputTokens: 2, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 1 },
     ];
-    const results = gatewayUsageResults(view([], { daily }), { tool: "codex" });
+    const rows = [modelRow("claude", "m1", "web", "s", { inputTokens: 1, outputTokens: 1, requests: 1 }), modelRow("codex", "c1", "web", "g", { inputTokens: 2, outputTokens: 2, requests: 1 })];
+    const results = gatewayUsageResults(view(rows, { daily }), { tool: "codex" });
     expect(results.map((r) => r.identity.name)).toEqual(["c1"]);
     expect(results[0]!.dailyUsage).toEqual({ "2026-11-19": 4 });
   });
