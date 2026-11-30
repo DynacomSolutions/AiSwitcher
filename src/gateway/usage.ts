@@ -211,7 +211,10 @@ export class UsageTap {
           at += p.length;
         }
         this.parts.length = 0;
-        this.apply(JSON.parse(new TextDecoder().decode(buf)));
+        const parsed: unknown = JSON.parse(new TextDecoder().decode(buf));
+        // A Gemini stream without `alt=sse` is a JSON array of chunks; usage is cumulative, so the last one wins.
+        if (this.style === "gemini" && Array.isArray(parsed)) for (const chunk of parsed) this.apply(chunk);
+        else this.apply(parsed);
       }
     } catch {
       this.bad = true; // Malformed body: keep whatever was parsed so far.

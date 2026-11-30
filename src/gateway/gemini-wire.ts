@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { scanModel } from "./model-scan.ts";
 
 /**
@@ -54,7 +55,241 @@ export function parseGeminiListPath(rest: string): { id: string } | undefined {
   return id === "" || /[\s/\\]/.test(id) ? undefined : { id };
 }
 
+/** The public model methods the gateway serves (restored from commit 567308c038, which had the native public form). */
+export type GeminiPublicMethod = "streamGenerateContent" | "generateContent" | "countTokens";
+
+/** Exactly `/v1beta/models/<model>:<method>` or `/v1/models/<model>:<method>`: no other version prefix and no sub-path. */
+const PUBLIC_MODEL_CALL = /^\/v1(?:beta)?\/models\/([^/:]+):(streamGenerateContent|generateContent|countTokens)$/;
+
+function decodeSegment(s: string): string | undefined {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The model and the method of a public model call, or undefined when the path is not one of the three. An id with a slash (also an encoded one) is refused. */
+export function parsePublicCall(rest: string): { model: string; method: GeminiPublicMethod } | undefined {
+  const m = PUBLIC_MODEL_CALL.exec(rest.endsWith("/") ? rest.slice(0, -1) : rest);
+  if (!m) return undefined;
+  const id = decodeSegment(m[1] as string);
+  if (id === undefined || id === "" || /[\s/\\]/.test(id)) return undefined;
+  return { model: id, method: m[2] as GeminiPublicMethod };
+}
+
+/** The model a public call names in its path (the adapter's `modelFromPath`). */
+export const publicModelFromPath = (rest: string): string | undefined => parsePublicCall(rest)?.model;
+
+/** How the answer of a public call is framed for the client: SSE events, a JSON array of chunks (a stream without `alt=sse`), or one JSON body. */
+export type PublicFrame = "sse" | "array" | "json";
+
+/** The framing the client asked for. The upstream is always asked for SSE on a stream; `array` is built from it. */
+export function publicFrameOf(method: GeminiPublicMethod, search: string): PublicFrame {
+  if (method !== "streamGenerateContent") return "json";
+  return new URLSearchParams(search).get("alt") === "sse" ? "sse" : "array";
+}
+
 const enc = new TextEncoder();
+
+/**
+ * Keys of a public request body that never go into the Cloud Code `request`.
+ * - The envelope keys (`model`, `project`, `requestId`, ...): a client body must not set an envelope field.
+ * - `labels`: client metadata (the Gemini SDK and agy send it). The Cloud Code `request` is not proved to accept it, so it is dropped.
+ */
+const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "request_id", "useragent", "user_agent", "requesttype", "request_type", "enabledcredittypes", "enabled_credit_types", "labels"]);
+
+/** The result of building the Cloud Code envelope of a public call. `cached_content`: the body names a stored resource, which the surface refuses. */
+export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid" | "cached_content" };
+
+/**
+ * The Cloud Code envelope `{ project, requestId, model, request }` of a public `generateContent` or `streamGenerateContent` body
+ * (field names as in the Gemini CLI's Code Assist client and the agy capture, see the head of this file). The client's body goes
+ * under `request` and nowhere else, minus the dropped keys, so no client key can set an envelope field. A body that is not one JSON
+ * object is `invalid`; one that names `cachedContent` is `cached_content`. Nothing is written back out when no key is dropped.
+ */
+export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId()): PublicEnvelope {
+  const request = validatedRequest(body);
+  if (request === "cached_content") return { kind: "cached_content" };
+  if (!request) return { kind: "invalid" };
+  const head = JSON.stringify({ project, requestId, model });
+  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
+  const out = new Uint8Array(prefix.length + request.length + 1);
+  out.set(prefix, 0);
+  out.set(request, prefix.length);
+  out[out.length - 1] = 0x7d;
+  return { kind: "ok", body: out };
+}
+
+/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
+const validated = new WeakMap<Uint8Array, Uint8Array | "cached_content" | null>();
+
+function validatedRequest(body: Uint8Array): Uint8Array | "cached_content" | undefined {
+  const known = validated.get(body);
+  if (known !== undefined) return known ?? undefined;
+  let result: Uint8Array | "cached_content" | null = null;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (isObj(parsed)) {
+      const keys = Object.keys(parsed);
+      if (keys.some((k) => k.toLowerCase() === "cachedcontent")) result = "cached_content";
+      else if (keys.some((k) => DROPPED_KEYS.has(k.toLowerCase()))) {
+        const rest: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(parsed)) if (!DROPPED_KEYS.has(k.toLowerCase())) rest[k] = v;
+        result = enc.encode(JSON.stringify(rest));
+      } else {
+        // A byte order mark is valid before JSON text but not inside the envelope.
+        result = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? body.subarray(3) : body;
+      }
+    }
+  } catch {
+    result = null;
+  }
+  validated.set(body, result);
+  return result ?? undefined;
+}
+
+/** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
+export function newRequestId(now: number = Date.now()): string {
+  return `agent/${randomUUID()}/${now}/${randomUUID()}/1`;
+}
+
+/**
+ * The Cloud Code count-tokens envelope, built from the client's `{ contents }` (or `{ generateContentRequest: { contents } }`):
+ * `{ request: { model: "models/<id>", contents } }`, as the upstream contract table says and as the Gemini CLI's Code Assist client sends it
+ * (it adds no other field, no `project`).
+ * Not proved live. An upstream refusal reaches the client as it is. A body that names `cachedContent` is `cached_content`.
+ */
+export function wrapCountTokens(model: string, body: Uint8Array): PublicEnvelope {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (!isObj(parsed)) return { kind: "invalid" };
+    const inner = isObj(parsed.generateContentRequest) ? parsed.generateContentRequest : parsed;
+    if (Object.keys(parsed).concat(Object.keys(inner)).some((k) => k.toLowerCase() === "cachedcontent")) return { kind: "cached_content" };
+    if (!Array.isArray(inner.contents)) return { kind: "invalid" };
+    return { kind: "ok", body: enc.encode(JSON.stringify({ request: { model: `models/${model}`, contents: inner.contents } })) };
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
+/** The JSON text of an answer or of one stream event with the Cloud Code `response` envelope removed. Text without an envelope is returned as it is. */
+export function unwrapJsonText(text: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  return isObj(parsed) && isObj(parsed.response) ? JSON.stringify(parsed.response) : text;
+}
+
+/** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
+export const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
+
+/** The message of the SSE error event sent when one event is longer than the cap. */
+export const SSE_EVENT_TOO_LARGE_MESSAGE = "AIS gateway: the Gemini upstream sent one stream event that is too large; the stream ends here";
+
+/** Largest non-streamed answer that is unwrapped. */
+export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Unwraps each `data:` line of an SSE stream (`data: {"response":{...}}` becomes `data: {...}`). Other lines pass as they are. Lines end
+ * with LF, CRLF or a bare CR and each leaves with its own end. Each complete line leaves as soon as it is whole, and at most one
+ * unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one SSE `error` event (Google error
+ * shape) and `onTooLarge` runs once. Restored from commit 567308c038.
+ */
+export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void } = {}): ReadableStream<Uint8Array> {
+  const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
+  const decoder = new TextDecoder();
+  let held = "";
+  let scanFrom = 0;
+  let stopped = false;
+  const line = (raw: string): string => {
+    if (!raw.startsWith("data:")) return raw;
+    const value = raw.slice(5);
+    const lead = value.startsWith(" ") ? " " : "";
+    return `data:${lead}${unwrapJsonText(value.slice(lead.length))}`;
+  };
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (stopped) return;
+        held += decoder.decode(chunk, { stream: true });
+        let out = "";
+        let start = 0;
+        let i = scanFrom;
+        while (i < held.length) {
+          const ch = held[i];
+          if (ch === "\n") {
+            out += `${line(held.slice(start, i))}\n`;
+            start = i = i + 1;
+          } else if (ch === "\r") {
+            // A CR at the end of the text may be the first half of a CRLF split across chunks: wait for the next byte.
+            if (i + 1 >= held.length) break;
+            const end = held[i + 1] === "\n" ? "\r\n" : "\r";
+            out += `${line(held.slice(start, i))}${end}`;
+            start = i = i + end.length;
+          } else i++;
+        }
+        held = held.slice(start);
+        scanFrom = Math.min(i - start, held.length);
+        if (out) controller.enqueue(enc.encode(out));
+        if (held.length > max) {
+          stopped = true;
+          held = "";
+          try {
+            opts.onTooLarge?.();
+          } catch {
+            // Observation must never affect the stream.
+          }
+          controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify(googleError(502, SSE_EVENT_TOO_LARGE_MESSAGE))}\n\n`));
+          controller.terminate();
+        }
+      },
+      flush(controller) {
+        if (stopped) return;
+        const rest = held + decoder.decode();
+        held = "";
+        if (!rest) return;
+        controller.enqueue(enc.encode(rest.endsWith("\r") ? `${line(rest.slice(0, -1))}\r` : line(rest)));
+      },
+    }),
+  );
+}
+
+/**
+ * Re-frames an (already unwrapped) SSE stream as the JSON array of chunks that the public API answers a `streamGenerateContent`
+ * call without `alt=sse` with: `[{...},\n{...}]`. Each `data:` payload is one element; other lines are dropped. An empty stream is `[]`.
+ */
+export function sseToJsonArray(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  let held = "";
+  let count = 0;
+  const element = (raw: string): string => {
+    if (!raw.startsWith("data:")) return "";
+    const v = raw.slice(5).trim();
+    if (v === "" || v === "[DONE]") return "";
+    const lead = count === 0 ? "[" : ",\n";
+    count += 1;
+    return `${lead}${v}`;
+  };
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        held += decoder.decode(chunk, { stream: true });
+        const parts = held.split(/\r\n|\n|\r/);
+        held = parts.pop() ?? "";
+        const out = parts.map(element).join("");
+        if (out) controller.enqueue(enc.encode(out));
+      },
+      flush(controller) {
+        const rest = element(held + decoder.decode());
+        controller.enqueue(enc.encode(`${rest}${count === 0 ? "[" : ""}]`));
+      },
+    }),
+  );
+}
 
 /** The bytes of a body that are read as text to find the leading member. A body can be 20 KiB or more, and the member is named in its first bytes. */
 const HEAD_BYTES = 512;

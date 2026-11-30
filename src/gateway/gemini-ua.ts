@@ -5,7 +5,7 @@ import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identi
  * `AIS_GATEWAY_GEMINI_USER_AGENT` sets the User-Agent for both reads when configured.
  * The gateway forwards each client call once with the client's User-Agent.
  */
-export type GeminiCallKind = "list" | "summary";
+export type GeminiCallKind = "list" | "summary" | "generation";
 
 /** The User-Agent for a call of this kind: the env override, else the string of the kind. */
 export function geminiUserAgent(_kind: GeminiCallKind, env: Record<string, string | undefined> = process.env): string {
