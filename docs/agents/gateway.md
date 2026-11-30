@@ -1006,13 +1006,16 @@ under `~/.t3/gateway/` (`T3CODE_HOME` honoured), and reads the ZCode ACP launche
 - `opencode.json`: for each `provider.<p>` with `options.baseURL`, `options.apiKey` and a `models` map, the map becomes the
   gateway ids; an entry that stays keeps its keys and `name` follows the gateway. `{file:...}` and `{env:...}` in the key,
   base URL and headers are resolved as OpenCode does; the request sends the provider's headers (`x-opencode-session`).
-- ZCode personal provider config (JSON): for each `acpRegistry` instance in settings.json whose launcher exports
-  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, or else whose environment sets `ZCODE_HOME` (`<ZCODE_HOME>/v2/provider_config.json`, the
-  form of the Z.ai instances and of a pod shim that names no file), that file's gateway provider rule (an `api.baseUrl` with an `access.apiKey`) has its
+- ZCode personal provider config (JSON): for each `acpRegistry` instance in settings.json. A managed Z.ai instance (`t3-zai-<x>-acp`)
+  names its file by `ZCODE_HOME` (`<ZCODE_HOME>/v2/provider_config.json`); any other instance (one a user made, `t3-zcode-*`) by the
+  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` its launcher exports (a quoted path with spaces is read whole). Only the rule `ais-gateway`
+  is synced, and only when its `api.baseUrl` is on the gateway origin of the entry (`ZCODE_GATEWAY_URL`) or of `AIS_GATEWAY_PROXY_URL`:
+  the call carries the rule's key, so a vendor rule is never called and never rewritten. That rule has its
   `personalModelIds` and `modelOrder` set to the gateway ids, in gateway order. Its `providerModelRules` gain one entry per
   model: a rule that stays keeps its keys (`contextWindow` follows the gateway when the gateway gives one), a new model gets
   the gateway's context and output limits when present. Rules of other providers, `manualProviderModelRules` and every other
-  key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model.
+  key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model. The file is written in the
+  encoding of the ZCode CLI (strict schema, both rule lists, its key order).
 
 Clients that list models themselves are not written. grok-build fetches the gateway list (`GET <xai base>/models`, the
 pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members).
@@ -1039,15 +1042,20 @@ all sign-in goes through it and AIS tracks all usage. For Z.ai the real CLI is Z
 3.18.2 in the cluster images), started through its ACP server `zcode-acp-server`. The earlier entry (`glm-acp-agent` from the T3
 registry, a community agent) is gone. The instance ids stay (`t3-zai-<x>-acp`), so the favourites, the audit and the cluster
 adapter map keep working; the sync rewrites an old entry in place (also with `--only-missing`) and leaves the old `sessions`
-folder on disk. The instances `t3-zcode-*` that a user made are never planned or changed.
+folder on disk (and the `.gateway-token-sha` file of the old form: nothing reads it for a ZCode entry). The instances `t3-zcode-*`
+that a user made are never planned or changed, and the model sync reads only the rule `ais-gateway` on the gateway origin.
+The sync makes or moves an entry only after it has a model list (see "Provider file"), and on a host only when `zcode-acp` is installed.
 
 - **Entry.** `{driver: "acpRegistry", config: {source: "local", commandPath, commandArgs: []}, environment}`, no `agentId`.
   Environment (none is a secret): `ZCODE_HOME=<folder>/.zcode`, `ZCODE_GATEWAY_URL=<proxy>/<app>` and
-  `ZCODE_ENDPOINT_ORIGIN=<proxy>/<app>`. The ACP server reads `ZCODE_HOME` for its own files, and the ZCode backend honours it
+  `ZCODE_ENDPOINT_ORIGIN=<proxy>/<app>` and `ZCODE_PROVIDER=ais-gateway` (pins the provider: the bridge otherwise picks its built-in vendor
+  default when the file lists no model). The ACP server reads `ZCODE_HOME` for its own files, and the ZCode backend honours it
   only when the last segment is `.zcode` (otherwise the session database goes to the home folder of the user, shared by every
   instance). `ZCODE_GATEWAY_URL` is what the cluster adapter reads to find the gateway app.
 - **Command.** A host gets the launcher `<folder>/zcode-launch` (mode 0755, written by the sync): it exports
-  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` and runs `zcode-acp server`. `ais gateway t3-acp` then puts the relay in front of it (the
+  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` and `ZCODE_PROVIDER`, unsets the proxy variables (the call to the gateway is direct), shortens
+  a `TMPDIR` of more than 15 characters (the ZCode backend socket path must stay under 62 characters) and runs `zcode-acp server` by
+  the absolute path the sync found (the managed npm folder, then `PATH`; without it the sync skips the instance and keeps the old entry). `ais gateway t3-acp` then puts the relay in front of it (the
   generic ZCode path); the sync keeps the relay's launcher as `commandPath` while it records this launcher as its original. A host
   needs `zcode-acp` (the npm package `zcode-acp-server`) and the ZCode CLI installed: AIS does not install them yet. A pod gets the
   agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.
@@ -1056,8 +1064,15 @@ folder on disk. The instances `t3-zcode-*` that a user made are never planned or
   `POST <proxy>/<app>/v1/messages` with the token, which every zai app serves whatever its style (`zaiPathFamily`), so no new
   gateway app is needed. The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
   output limits): the sync reads them when it is given `fetch` (the live sync is), and `ais gateway t3-models` and the profile-sync
-  daemon keep them equal later. When the gateway does not answer, the lists of the file stay; a new file has empty lists. There is no
-  built-in list. Other rules and keys of the file stay.
+  daemon keep them equal later. When the gateway does not answer, the lists of a file that has models stay. A file with none makes no
+  entry and moves no old one (`skipped`): there is no built-in list, and the bridge would use a vendor default model. Other rules and keys
+  of the file stay. The file follows the strict schema of the ZCode CLI 3.18.2 (every object is `.strict()`; both `providerModelRules` and
+  `manualProviderModelRules` are required) and its own key order (`canonicalZcodeConfig`), so the CLI does not rewrite it. The CLI
+  writes the file with mode 0600 (temporary file, then rename), so a rewrite by the CLI never loosens the mode.
+  **Not proved (no live call):** whether `GET <app>/models` of an Anthropic-style zai app (the pool app `agents-zai`) is served by the
+  vendor. The gateway forwards it to `<vendor Anthropic base>/v1/models` (`routes.ts`, `modelsRoute`); the OpenAI-style list
+  (`.../paas/v4/models`) is the one the gateway checks. If the Anthropic base serves no list, the sync skips the instance with the
+  reason and the old entry stays; the fix is then a gateway forward of that request to the vendor's real list endpoint, never a list AIS makes up.
 - **`v2/config.json` is never written.** It is the legacy credentials file of ZCode. The quota client of the ACP server reads the
   key from it and sends it to a Z.ai host (not to the gateway). Without that file the quota call fails before any request. A test
   pins that the folder holds only `v2/provider_config.json`.
@@ -1070,7 +1085,8 @@ folder on disk. The instances `t3-zcode-*` that a user made are never planned or
   call never leaves the gateway, and no gateway route exists for it: a route would need an open path to a vendor host, or an
   invented answer. The cost is one 401 row per backend start in the request log, and no dynamic-workflow commands in ZCode.
 - **Audit.** The provider file is the token evidence of the instance (`audit.ts`): its `api.baseUrl` must be the gateway host and
-  name the app, its key must carry the gateway prefix. `ZCODE_ENDPOINT_ORIGIN` is checked like a base URL.
+  name the app, its key must carry the gateway prefix. `ZCODE_ENDPOINT_ORIGIN` is checked like a base URL and must be set. The audit also
+  fails when `.zcode/v2/config.json` exists, or when the provider file breaks the CLI schema (`zcodeProviderFileIssues`).
 - **Not proved yet (no live run was made):** the exact reasoning level list of a custom model, the session index tables of
   `cli/db/db.sqlite`, whether the plugin marketplace and account calls of the CLI stay silent with egress denied, and the
   telemetry switch `ZCODE_MODEL_TELEMETRY_ENABLED`. The cluster proves the egress with one session on a synthetic prompt.

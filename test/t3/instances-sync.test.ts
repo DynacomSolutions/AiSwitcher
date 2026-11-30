@@ -23,8 +23,10 @@ const APPS: GatewayApp[] = [
   app("t3-zai-pool", "zai", pool),
 ];
 let clock = 1_700_000_000_000;
+// The Z.AI entry needs a model list from the gateway and, on a host, an installed zcode-acp (a fake file in the managed npm folder).
+const modelList = (async () => Response.json({ data: [{ id: "model-a" }] })) as unknown as typeof fetch;
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ apps, home, env: {}, secretsPath: secrets, gatewayRoot: "https://gw.example/gateway", now: () => (clock += 5000), ...extra });
+  syncT3Instances({ apps, home, env: {}, secretsPath: secrets, gatewayRoot: "https://gw.example/gateway", now: () => (clock += 5000), fetch: modelList, ...extra });
 const settings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
 const backups = async () => (await readdir(join(home, ".t3", "backups")).catch(() => [])).length;
 
@@ -35,6 +37,8 @@ beforeEach(async () => {
   await writeFile(secrets, names.map((n) => `AIS_GATEWAY_APP_${n}_TOKEN=${TOKEN}\n`).join(""));
   settingsPath = join(home, ".t3", "userdata", "settings.json");
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+  await mkdir(join(home, ".ais", "npm", "bin"), { recursive: true });
+  await writeFile(join(home, ".ais", "npm", "bin", "zcode-acp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   await writeFile(settingsPath, JSON.stringify({ theme: "dark", providerInstances: { "my-own": { driver: "codex", enabled: true }, "t3-zcode-org-acp": { driver: "acpRegistry", enabled: true } } }, null, 2) + "\n", { mode: 0o600 });
 });
 afterEach(() => rm(home, { recursive: true, force: true }));
