@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { scanModel } from "./model-scan.ts";
 
 /**
@@ -54,7 +55,441 @@ export function parseGeminiListPath(rest: string): { id: string } | undefined {
   return id === "" || /[\s/\\]/.test(id) ? undefined : { id };
 }
 
+/** The public model methods the gateway serves (restored from commit 567308c038, which had the native public form). */
+export type GeminiPublicMethod = "streamGenerateContent" | "generateContent" | "countTokens";
+
+/** Exactly `/v1beta/models/<model>:<method>` or `/v1/models/<model>:<method>`: no other version prefix and no sub-path. */
+const PUBLIC_MODEL_CALL = /^\/v1(?:beta)?\/models\/([^/:]+):(streamGenerateContent|generateContent|countTokens)$/;
+
+function decodeSegment(s: string): string | undefined {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The model and the method of a public model call, or undefined when the path is not one of the three. An id with a slash (also an encoded one) is refused. */
+export function parsePublicCall(rest: string): { model: string; method: GeminiPublicMethod } | undefined {
+  const m = PUBLIC_MODEL_CALL.exec(rest.endsWith("/") ? rest.slice(0, -1) : rest);
+  if (!m) return undefined;
+  const id = decodeSegment(m[1] as string);
+  if (id === undefined || id === "" || /[\s/\\]/.test(id)) return undefined;
+  return { model: id, method: m[2] as GeminiPublicMethod };
+}
+
+/** The model a public call names in its path (the adapter's `modelFromPath`). */
+export const publicModelFromPath = (rest: string): string | undefined => parsePublicCall(rest)?.model;
+
+/** How the answer of a public call is framed for the client: SSE events, a JSON array of chunks (a stream without `alt=sse`), or one JSON body. */
+export type PublicFrame = "sse" | "array" | "json";
+
+/** The framing the client asked for. The upstream is always asked for SSE on a stream; `array` is built from it. */
+export function publicFrameOf(method: GeminiPublicMethod, search: string): PublicFrame {
+  if (method !== "streamGenerateContent") return "json";
+  return new URLSearchParams(search).get("alt") === "sse" ? "sse" : "array";
+}
+
 const enc = new TextEncoder();
+
+/**
+ * Keys of a public request body that never go into the Cloud Code `request`.
+ * - The envelope keys (`model`, `project`, `requestId`, ...): a client body must not set an envelope field.
+ * - `labels`: client metadata (the Gemini SDK and agy send it). The Cloud Code `request` is not proved to accept it, so it is dropped.
+ */
+const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "useragent", "requesttype", "enabledcredittypes", "labels"]);
+
+/** A body key in its comparison form: lower case, no underscore (proto JSON accepts `cachedContent` and `cached_content`). */
+const norm = (k: string): string => k.toLowerCase().replace(/_/g, "");
+
+/** The surface family of a stored resource that a request body names. */
+export type StoredFamily = "cachedContents" | "corpora" | "files";
+
+/** The result of building the Cloud Code envelope of a public call. `stored_resource`: the body names a stored resource, which the surface refuses. */
+export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid" } | { kind: "stored_resource"; family: StoredFamily; slug?: string };
+
+/** The reason slug of a refused file reference. */
+export const UNOWNED_FILE_SLUG = "unowned_file_reference";
+/** The reason slug of a body that is too deeply nested to check for file references (refused: fail closed). */
+export const FILE_SCAN_LIMIT_SLUG = "file_scan_limit";
+
+type Stored = { family: StoredFamily; slug?: string };
+const UNOWNED: Stored = { family: "files", slug: UNOWNED_FILE_SLUG };
+const SCAN_LIMIT: Stored = { family: "files", slug: FILE_SCAN_LIMIT_SLUG };
+
+/** The parts of a content: any `fileData` is refused, and `functionResponse.parts` are walked. Every entry is read; a nesting limit refuses. */
+function partsStored(parts: unknown, depth: number): Stored | undefined {
+  if (depth > 6) return SCAN_LIMIT;
+  for (const part of Array.isArray(parts) ? parts : [parts]) {
+    if (!isObj(part)) continue;
+    for (const [k, v] of Object.entries(part)) {
+      const key = norm(k);
+      if (key === "filedata") return UNOWNED;
+      if (key === "functionresponse" && isObj(v)) {
+        for (const [fk, fv] of Object.entries(v)) {
+          if (norm(fk) !== "parts") continue;
+          const hit = partsStored(fv, depth + 1);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** One content, or a list of contents: only their `parts` (the content positions) are read. */
+function contentStored(content: unknown): Stored | undefined {
+  for (const c of Array.isArray(content) ? content : [content]) {
+    if (!isObj(c)) continue;
+    for (const [k, v] of Object.entries(c)) {
+      if (norm(k) !== "parts") continue;
+      const hit = partsStored(v, 0);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The stored resource that a public request body points at, or undefined. A body-level default deny: the surface refuses stored resources, so
+ * a body must not use them either. Keys are compared without case and underscores. Only the schema positions are read, so a tool schema or a
+ * function argument named `fileData` is not a file reference: `cachedContent`; `contents[].parts[]` and `systemInstruction.parts[]` (and
+ * `functionResponse.parts[]`) must hold no `fileData`; the keys of `tools[]` must not be `fileSearch` or `retrieval`. Every entry is read, with no
+ * size limit; a nesting limit refuses (fail closed).
+ */
+export function namesStoredResource(req: Json, depth = 0): Stored | undefined {
+  if (depth > 2) return SCAN_LIMIT;
+  for (const [k, v] of Object.entries(req)) {
+    const key = norm(k);
+    if (key === "cachedcontent") return { family: "cachedContents" };
+    if (key === "contents" || key === "systeminstruction") {
+      const hit = contentStored(v);
+      if (hit) return hit;
+    } else if (key === "tools") {
+      for (const tool of Array.isArray(v) ? v : [v]) {
+        if (!isObj(tool)) continue;
+        for (const tk of Object.keys(tool)) if (norm(tk) === "filesearch" || norm(tk) === "retrieval") return { family: "corpora" };
+      }
+    } else if (key === "generatecontentrequest" && isObj(v)) {
+      const hit = namesStoredResource(v, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The Cloud Code envelope `{ project, requestId, model, request }` of a public `generateContent` or `streamGenerateContent` body
+ * (field names as in the Gemini CLI's Code Assist client and the agy capture, see the head of this file). The client's body goes
+ * under `request` and nowhere else, minus the dropped keys, so no client key can set an envelope field. A body that is not one JSON
+ * object is `invalid`; one that names a stored resource is `stored_resource`. What is checked is what is sent: the body is parsed once and
+ * the parsed object is written out again, so a duplicate key cannot show one value to the check and another to the upstream.
+ */
+export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId()): PublicEnvelope {
+  const request = validatedRequest(body);
+  if (typeof request === "object" && "stored" in request) return { kind: "stored_resource", family: request.stored, ...(request.slug ? { slug: request.slug } : {}) };
+  if (!request) return { kind: "invalid" };
+  const head = JSON.stringify({ project, requestId, model });
+  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
+  const out = new Uint8Array(prefix.length + request.length + 1);
+  out.set(prefix, 0);
+  out.set(request, prefix.length);
+  out[out.length - 1] = 0x7d;
+  return { kind: "ok", body: out };
+}
+
+/** A `fileUri` value that names a stored resource: `files/...`, `cachedContents/...` (after any non-word character) or a `gs://` URI. */
+const STORED_URI = /^gs:\/\/|(?:^|[^A-Za-z0-9])(?:files|cachedContents)\/[^/\s]/i;
+
+/** What `checkCodeAssistFileRefs` found. `rewritten`: the body had a repeated key, so the parsed object (what was checked) is the one to send. */
+export type CodeAssistFileCheck = { kind: "unchanged" } | { kind: "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "invalid" };
+
+/**
+ * A Code Assist body is read only when its bytes hold `fileUri`, `file_uri` or a `\u` escape (a key can be spelled with an escape, so the
+ * bytes alone cannot show it). Such a body is parsed; a `fileUri` (any key case, underscores ignored, the value trimmed) that names a stored
+ * resource is refused, and a body that does not parse is `invalid`. A body with a repeated key is sent as the parsed object, so what is checked
+ * is what is sent (a duplicate key cannot show one value to the check and another to the upstream). Every other body passes as it came, as on main.
+ * Every array entry is read, with no size limit.
+ */
+export function checkCodeAssistFileRefs(body: Uint8Array): CodeAssistFileCheck {
+  const text = new TextDecoder().decode(body);
+  if (!/file_?uri|\\u/i.test(text)) return { kind: "unchanged" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { kind: "invalid" };
+  }
+  const stack: unknown[] = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (Array.isArray(node)) {
+      for (const v of node) stack.push(v);
+    } else if (isObj(node)) {
+      for (const [k, v] of Object.entries(node)) {
+        if (norm(k) === "fileuri" && typeof v === "string" && STORED_URI.test(v.trim())) return { kind: "refuse" };
+        stack.push(v);
+      }
+    }
+  }
+  // Bytes pass as they came, unless a key repeats: JSON.parse keeps the last value, another parser may keep the first. Then the parsed object is sent.
+  return hasDuplicateKeys(text) ? { kind: "rewritten", body: enc.encode(JSON.stringify(parsed)) } : { kind: "unchanged" };
+}
+
+/** True when any JSON object of the text has the same key twice (keys compared after unescaping). The text is valid JSON. */
+export function hasDuplicateKeys(text: string): boolean {
+  const stack: Array<{ keys: Set<string> | null; expectKey: boolean }> = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.keys && top.expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (top.keys.has(key)) return true;
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "{") stack.push({ keys: new Set(), expectKey: true });
+    else if (ch === "[") stack.push({ keys: null, expectKey: false });
+    else if (ch === "}" || ch === "]") stack.pop();
+    else if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (top?.keys) top.expectKey = true;
+    }
+    i++;
+  }
+  return false;
+}
+
+/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
+const validated = new WeakMap<Uint8Array, Uint8Array | { stored: StoredFamily; slug?: string } | null>();
+
+function validatedRequest(body: Uint8Array): Uint8Array | { stored: StoredFamily; slug?: string } | undefined {
+  const known = validated.get(body);
+  if (known !== undefined) return known ?? undefined;
+  let result: Uint8Array | { stored: StoredFamily; slug?: string } | null = null;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (isObj(parsed)) {
+      const stored = namesStoredResource(parsed);
+      if (stored) result = { stored: stored.family, ...(stored.slug ? { slug: stored.slug } : {}) };
+      else {
+        const rest: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(parsed)) if (!DROPPED_KEYS.has(norm(k))) rest[k] = v;
+        result = enc.encode(JSON.stringify(rest));
+      }
+    }
+  } catch {
+    result = null;
+  }
+  validated.set(body, result);
+  return result ?? undefined;
+}
+
+/** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
+export function newRequestId(now: number = Date.now()): string {
+  return `agent/${randomUUID()}/${now}/${randomUUID()}/1`;
+}
+
+/**
+ * The Cloud Code count-tokens envelope, built from the client's `{ contents }` (or `{ generateContentRequest: { contents } }`):
+ * `{ request: { model: "models/<id>", contents } }`, as the upstream contract table says and as the Gemini CLI's Code Assist client sends it
+ * (it adds no other field, no `project`).
+ * Not proved live. An upstream refusal reaches the client as it is. A body that names `cachedContent` is `cached_content`.
+ */
+export function wrapCountTokens(model: string, body: Uint8Array): PublicEnvelope {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (!isObj(parsed)) return { kind: "invalid" };
+    const inner = isObj(parsed.generateContentRequest) ? parsed.generateContentRequest : parsed;
+    const stored = namesStoredResource(parsed);
+    if (stored) return { kind: "stored_resource", ...stored };
+    if (!Array.isArray(inner.contents)) return { kind: "invalid" };
+    return { kind: "ok", body: enc.encode(JSON.stringify({ request: { model: `models/${model}`, contents: inner.contents } })) };
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
+/**
+ * The JSON text of an answer or of one stream event with the Cloud Code `response` envelope removed. Text without an envelope is returned as
+ * it is, except an error (`{ error }`): it is rebuilt with `cleanPublicError`, so an error event inside a 200 stream shows no member data.
+ */
+export function unwrapJsonText(text: string, projectId?: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!isObj(parsed)) return text;
+  if (isObj(parsed.response)) return JSON.stringify(parsed.response);
+  if (isObj(parsed.error)) return JSON.stringify(cleanPublicError(typeof parsed.error.code === "number" ? parsed.error.code : 500, enc.encode(text), projectId));
+  return text;
+}
+
+/** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
+export const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
+
+/** The message of the SSE error event sent when one event is longer than the cap. */
+export const SSE_EVENT_TOO_LARGE_MESSAGE = "AIS gateway: the Gemini upstream sent one stream event that is too large; the stream ends here";
+
+/** Largest non-streamed answer that is unwrapped. */
+export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Unwraps each `data:` line of an SSE stream (`data: {"response":{...}}` becomes `data: {...}`). Other lines pass as they are. Lines end
+ * with LF, CRLF or a bare CR and each leaves with its own end. Each complete line leaves as soon as it is whole, and at most one
+ * unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one SSE `error` event (Google error
+ * shape) and `onTooLarge` runs once. Restored from commit 567308c038.
+ */
+export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void; project?: string } = {}): ReadableStream<Uint8Array> {
+  const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
+  const decoder = new TextDecoder();
+  let held = "";
+  let scanFrom = 0;
+  let stopped = false;
+  const line = (raw: string): string => {
+    if (!raw.startsWith("data:")) return raw;
+    const value = raw.slice(5);
+    const lead = value.startsWith(" ") ? " " : "";
+    return `data:${lead}${unwrapJsonText(value.slice(lead.length), opts.project)}`;
+  };
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (stopped) return;
+        held += decoder.decode(chunk, { stream: true });
+        let out = "";
+        let start = 0;
+        let i = scanFrom;
+        while (i < held.length) {
+          const ch = held[i];
+          if (ch === "\n") {
+            out += `${line(held.slice(start, i))}\n`;
+            start = i = i + 1;
+          } else if (ch === "\r") {
+            // A CR at the end of the text may be the first half of a CRLF split across chunks: wait for the next byte.
+            if (i + 1 >= held.length) break;
+            const end = held[i + 1] === "\n" ? "\r\n" : "\r";
+            out += `${line(held.slice(start, i))}${end}`;
+            start = i = i + end.length;
+          } else i++;
+        }
+        held = held.slice(start);
+        scanFrom = Math.min(i - start, held.length);
+        if (out) controller.enqueue(enc.encode(out));
+        if (held.length > max) {
+          stopped = true;
+          held = "";
+          try {
+            opts.onTooLarge?.();
+          } catch {
+            // Observation must never affect the stream.
+          }
+          controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify(googleError(502, SSE_EVENT_TOO_LARGE_MESSAGE))}\n\n`));
+          controller.terminate();
+        }
+      },
+      flush(controller) {
+        if (stopped) return;
+        const rest = held + decoder.decode();
+        held = "";
+        if (!rest) return;
+        controller.enqueue(enc.encode(rest.endsWith("\r") ? `${line(rest.slice(0, -1))}\r` : line(rest)));
+      },
+    }),
+  );
+}
+
+/**
+ * Re-frames an (already unwrapped) SSE stream as the JSON array of chunks that the public API answers a `streamGenerateContent`
+ * call without `alt=sse` with: `[{...},\n{...}]`. Each `data:` payload is one element; other lines are dropped. An empty stream is `[]`.
+ */
+export function sseToJsonArray(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  let held = "";
+  let count = 0;
+  const element = (raw: string): string => {
+    if (!raw.startsWith("data:")) return "";
+    const v = raw.slice(5).trim();
+    if (v === "" || v === "[DONE]") return "";
+    const lead = count === 0 ? "[" : ",\n";
+    count += 1;
+    return `${lead}${v}`;
+  };
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        held += decoder.decode(chunk, { stream: true });
+        const parts = held.split(/\r\n|\n|\r/);
+        held = parts.pop() ?? "";
+        const out = parts.map(element).join("");
+        if (out) controller.enqueue(enc.encode(out));
+      },
+      flush(controller) {
+        const rest = element(held + decoder.decode());
+        controller.enqueue(enc.encode(`${rest}${count === 0 ? "[" : ""}]`));
+      },
+    }),
+  );
+}
+
+const ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo";
+const RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
+
+/**
+ * A Google error body for the client of a public call, rebuilt from the upstream error: the code, the status name, the message (cleaned of
+ * links, emails, project ids and long ids by `scrubGoogleText`), each `ErrorInfo` reason with its `quotaResetDelay` only, and each `RetryInfo`
+ * delay. Every other detail and metadata value (a project, an account, a validation link) is dropped, so an app never sees member data. A body
+ * that is not a Google error gives a plain one of the same status.
+ */
+export function cleanPublicError(status: number, bytes: Uint8Array, projectId?: string): { error: Json } {
+  const generic = `AIS gateway: the Gemini upstream answered ${status}`;
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  if (!err) return googleError(status, generic);
+  const message = typeof err.message === "string" ? scrubGoogleText(err.message, projectId).slice(0, 300) : "";
+  const base = googleError(status, message || generic).error;
+  const named = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+  const details: Json[] = [];
+  for (const d of (Array.isArray(err.details) ? err.details : []).slice(0, 20)) {
+    if (!isObj(d)) continue;
+    if (d["@type"] === ERROR_INFO_TYPE && typeof d.reason === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
+      const reset = isObj(d.metadata) && typeof d.metadata.quotaResetDelay === "string" && parseGoogleDuration(d.metadata.quotaResetDelay) !== undefined ? d.metadata.quotaResetDelay : undefined;
+      details.push({ "@type": ERROR_INFO_TYPE, reason: d.reason, ...(reset ? { metadata: { quotaResetDelay: reset } } : {}) });
+    } else if (d["@type"] === RETRY_INFO_TYPE && typeof d.retryDelay === "string" && parseGoogleDuration(d.retryDelay) !== undefined) {
+      details.push({ "@type": RETRY_INFO_TYPE, retryDelay: d.retryDelay });
+    }
+  }
+  return { error: { code: status, message: base.message, status: named ?? base.status, ...(details.length > 0 ? { details } : {}) } };
+}
+
+/**
+ * The part of one public JSON answer that the usage tap reads: `usageMetadata`, `modelVersion`, and per candidate its `finishReason` and the
+ * names of its `functionCall` parts. The tap gets this digest instead of the whole answer, so an answer over the tap's size limit still counts.
+ */
+export function usageDigest(text: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const root = isObj(parsed) && isObj(parsed.response) ? parsed.response : parsed;
+    if (!isObj(root)) return undefined;
+    const candidates = Array.isArray(root.candidates)
+      ? root.candidates.filter(isObj).map((c) => ({
+          ...(c.finishReason !== undefined ? { finishReason: c.finishReason } : {}),
+          content: { parts: (isObj(c.content) && Array.isArray(c.content.parts) ? c.content.parts : []).filter((p) => isObj(p) && isObj(p.functionCall)).map((p) => ({ functionCall: { name: ((p as Json).functionCall as Json).name } })) },
+        }))
+      : undefined;
+    return JSON.stringify({ ...(root.usageMetadata !== undefined ? { usageMetadata: root.usageMetadata } : {}), ...(root.modelVersion !== undefined ? { modelVersion: root.modelVersion } : {}), ...(candidates ? { candidates } : {}) });
+  } catch {
+    return undefined;
+  }
+}
 
 /** The bytes of a body that are read as text to find the leading member. A body can be 20 KiB or more, and the member is named in its first bytes. */
 const HEAD_BYTES = 512;
@@ -378,7 +813,7 @@ export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
 }
 
 /** Remove common identifiers from the non-validation model diagnostics. */
-function scrubGoogleText(text: string, projectId?: string): string {
+export function scrubGoogleText(text: string, projectId?: string): string {
   let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");

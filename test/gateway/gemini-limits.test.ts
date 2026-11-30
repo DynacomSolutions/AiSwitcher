@@ -838,11 +838,18 @@ class CapturingStore extends MemoryGatewayStore {
   }
 }
 
+/** A state whose live model list holds every model: the model bound is tested in gemini.test.ts. */
+class OpenModelsState extends GeminiState {
+  override async liveModels(): Promise<Set<string> | undefined> {
+    return { has: () => true } as unknown as Set<string>;
+  }
+}
+
 class Rig {
   clock = T0;
   calls: Call[] = [];
   logs: Array<Record<string, unknown>> = [];
-  state = new GeminiState();
+  state: GeminiState = new OpenModelsState();
   blocked: string[] = [];
   token = "";
   gw!: ReturnType<typeof createGatewayApp>;
