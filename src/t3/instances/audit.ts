@@ -6,7 +6,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyAcpLaunch, agyAppToken, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable, t3AntigravityProfileDir, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable, t3AntigravityProfileDir, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
 import { agyProfileReasons, readAgyProfile, type AgyProfile } from "./agy-profile.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
@@ -208,15 +208,16 @@ function geminiAcpReasons(entry: Json, launch: ReturnType<typeof agyAcpLaunch>, 
   if (JSON.stringify(config?.commandArgs) !== JSON.stringify(launch.commandArgs)) reasons.push(`commandArgs must match the selected ${launch.form} form and app endpoint`);
   if (config?.apiKey !== undefined) reasons.push("config.apiKey is set");
   const form = gateway ? AGY_GATEWAY_ENV : AGY_ENV;
-  const required = [[form.home, folder], [form.fileStorage, "1"]];
+  const required = [[form.home, folder]];
   if (gateway) required.push([AGY_GATEWAY_ENV.url, url]);
+  else required.push([AGY_ENV.fileStorage, "1"]);
   for (const [name, value] of required) {
     const matching = envs.filter((e) => typeof e.name === "string" && e.name.toUpperCase() === name);
     if (matching.length !== 1 || matching[0]?.name !== name || matching[0].value !== value || matching[0].valueRedacted === true || matching[0].sensitive === true) {
       reasons.push(`${name} must name the configured value exactly once`);
     }
   }
-  const otherStorage = gateway ? AGY_ENV.fileStorage : AGY_GATEWAY_ENV.fileStorage;
+  const otherStorage = gateway ? AGY_ENV.fileStorage : "AGY_ACP_FORCE_FILE_STORAGE";
   if (envs.some((e) => typeof e.name === "string" && e.name.toUpperCase() === otherStorage)) reasons.push(`the entry holds ${otherStorage} from the other form`);
 
   return reasons;
@@ -266,10 +267,11 @@ export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string |
 /** Validate the same saved or proposed Gemini instance before publish and in standalone audit. */
 export async function auditGeminiEntry(p: PlannedInstance, entry: Json, context: {
   folder: string; t3Home: string; gatewayRoot: string; options: AgyLaunchOptions;
-  nativeBin?: string; token?: string; profile?: AgyProfile;
+  nativeBin?: string; token?: string; profile?: AgyProfile; allowDisabled?: boolean;
 }): Promise<AuditRow> {
   const { folder, t3Home, gatewayRoot, options, nativeBin, token } = context;
   const tokenProblem = token ? [] : [`no gateway token for app ${p.app}`];
+  if (!context.allowDisabled && !agyInstanceEnabled(entry)) tokenProblem.push("Gemini instance is disabled in T3");
   if (p.kind === "antigravity") {
     const login = await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id));
     const row = judgeNative(p, entry, nativeBin, login.files, { ...(login.unreadable ? { unreadable: login.unreadable } : {}) });

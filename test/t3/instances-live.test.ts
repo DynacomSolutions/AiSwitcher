@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncT3InstancesLive } from "../../src/t3/instances/live.ts";
@@ -59,7 +59,7 @@ test("a host with both tokens uses the admin path only", async () => {
   expect(calls.map((c) => `${c.method} ${c.path} ${c.auth}`)).toEqual(["GET /apps Bearer adm"]);
 });
 
-test("a stale token file of a removed app is deleted, and a 5xx on one app keeps its file and does not stop the run", async () => {
+test("an incomplete fetch keeps all existing files and does not stop unrelated healthy updates", async () => {
   const tokenDir = join(home, "run");
   await mkdir(tokenDir, { recursive: true });
   await writeFile(join(tokenDir, "gone-app"), "aisg_old\n");
@@ -69,7 +69,7 @@ test("a stale token file of a removed app is deleted, and a 5xx on one app keeps
     return fetchStub(url, init);
   }) as unknown as typeof fetch;
   const items = await syncT3InstancesLive({ ...deps(), fetch: flaky }, { home, env: {}, tokenDir, flavour: "pod", binaryDir: "/opt/agents" });
-  await expect(stat(join(tokenDir, "gone-app"))).rejects.toThrow();
+  expect((await readFile(join(tokenDir, "gone-app"), "utf8")).trim()).toBe("aisg_old");
   expect((await readFile(join(tokenDir, "t3-zai-pool"), "utf8")).trim()).toBe("aisg_zai_old");
   expect((await readFile(join(tokenDir, "t3-kimi-pool"), "utf8")).trim()).toBe("aisg_fromgw");
   expect(items.some((i) => i.id === "t3-zai-pool" && i.status === "failed")).toBe(true);
@@ -90,4 +90,64 @@ test("a relative native switch fails before any token file is written", async ()
   await expect(syncT3InstancesLive(deps(), { home, env: { AIS_GATEWAY_AGY_NATIVE_BIN: "adapter/agy" }, tokenDir })).rejects.toThrow(/absolute path/);
   expect(calls).toEqual([]);
   await expect(stat(tokenDir)).rejects.toThrow();
+});
+
+test("scoped Gemini failures preserve the mounted token and settings until a healthy retry", async () => {
+  const name = "agents-gemini";
+  const tokenDir = join(home, "run");
+  const tokenPath = join(tokenDir, name);
+  const settingsPath = join(home, ".t3", "userdata", "settings.json");
+  const bin = join(home, "adapter", "agy");
+  await mkdir(join(bin, ".."), { recursive: true });
+  for (const path of [bin, join(bin, "..", "localharness_external")]) {
+    await writeFile(path, "#!/bin/sh\n");
+    await chmod(path, 0o700);
+  }
+  const app = { name, provider: "gemini", state: "active", target: { kind: "pool" } };
+  let apps = [app];
+  const priorToken = "aisg_SYNTHETIC_FIXTURE_prior";
+  const nextToken = "aisg_SYNTHETIC_FIXTURE_next";
+  let reply: unknown = { token: priorToken };
+  const fetch = (async (url: string) => Response.json(new URL(url).pathname === "/apps" ? { apps } : reply)) as unknown as typeof globalThis.fetch;
+  const options = { home, tokenDir, flavour: "pod" as const, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0" } };
+  const run = (opts: Parameters<typeof syncT3InstancesLive>[1] = options) => syncT3InstancesLive({ ...deps(), fetch }, opts);
+  await run({ ...options, env: { ...options.env, AIS_GATEWAY_AGY_NATIVE_BIN: bin } });
+  const previous = await readFile(settingsPath, "utf8");
+  const stale = join(tokenDir, "stale-app");
+  await writeFile(stale, "aisg_SYNTHETIC_FIXTURE_stale\n");
+  const manual = join(tokenDir, "operator-notes");
+  await writeFile(manual, "keep this\n");
+  const assertPreserved = async () => {
+    expect(await readFile(settingsPath, "utf8")).toBe(previous);
+    expect(await readFile(tokenPath, "utf8")).toBe(`${priorToken}\n`);
+    expect(await readFile(stale, "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_stale\n");
+  };
+
+  for (const malformed of [null, {}, { token: "aisg_SYNTHETIC_FIXTURE_bad suffix" }, { token: nextToken, app: "other-app" }]) {
+    reply = malformed;
+    await expect(run()).rejects.toThrow("malformed instance token");
+    await assertPreserved();
+  }
+  reply = { token: nextToken };
+  apps = [];
+  await expect(run()).rejects.toThrow("no gateway apps");
+  await assertPreserved();
+
+  apps = [app];
+  const backups = join(home, ".t3", "backups");
+  await rm(backups, { recursive: true });
+  await writeFile(backups, "synthetic obstruction");
+  const profile = join(home, ".t3", "gateway", "t3-gemini-pool-acp", "antigravity-acp", "settings.json");
+  await expect(run()).rejects.toThrow();
+  await expect(stat(profile)).rejects.toThrow();
+  await assertPreserved();
+
+  await rm(backups);
+  const result = await run();
+  expect(result.find((item) => item.id === "t3-gemini-pool")?.status).toBe("removed");
+  expect(await readFile(tokenPath, "utf8")).toBe(`${nextToken}\n`);
+  await expect(stat(stale)).rejects.toThrow();
+  expect(await readFile(manual, "utf8")).toBe("keep this\n");
+  expect(JSON.parse(await readFile(profile, "utf8"))).toEqual({ auth: { type: "gateway" } });
+  expect((await run()).every((item) => item.status === "current")).toBe(true);
 });

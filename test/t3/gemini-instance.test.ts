@@ -20,7 +20,7 @@ const PROXY_NAMES = [
 ];
 const LEGACY_PROXY = "http://agy:SYNTHETIC_FIXTURE_password@gw.example:47132";
 const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME"];
-const GATEWAY_ENV_NAMES = ["AGY_ACP_FORCE_FILE_STORAGE", "AGY_LLM_GATEWAY_URL", "GEMINI_HOME"];
+const GATEWAY_ENV_NAMES = ["AGY_LLM_GATEWAY_URL", "GEMINI_HOME"];
 const GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
 const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
 const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
@@ -395,7 +395,7 @@ describe("gemini sync, Google form", () => {
 });
 
 describe("gemini sync, gateway form (a pod with no gate: v0.5.144)", () => {
-  test("a pod without AIS_GATEWAY_AGY_PASSTHROUGH gets the gateway form: the acp argument, three environment variables, the settings file and no login file", async () => {
+  test("a pod without AIS_GATEWAY_AGY_PASSTHROUGH gets the gateway form: the acp argument, two environment variables, the settings file and no login file", async () => {
     await withGate(async () => {
       const tokens = await podTokens();
       expect(await run([PIN], { ...POD, tokenDir: tokens })).toEqual([{ id: PIN_ID, status: "created", detail: "agy form: gateway" }]);
@@ -406,7 +406,6 @@ describe("gemini sync, gateway form (a pod with no gate: v0.5.144)", () => {
       expect(Object.keys(env).sort()).toEqual(GATEWAY_ENV_NAMES);
       expect(env.GEMINI_HOME).toEqual({ name: "GEMINI_HOME", value: folder, sensitive: false });
       expect(env.AGY_LLM_GATEWAY_URL).toEqual({ name: "AGY_LLM_GATEWAY_URL", value: `${ROOT}/t3-gemini-org`, sensitive: false });
-      expect(env.AGY_ACP_FORCE_FILE_STORAGE).toEqual({ name: "AGY_ACP_FORCE_FILE_STORAGE", value: "1", sensitive: false });
       expect(JSON.parse(await readFile(settingsFileOf(PIN_ID), "utf8"))).toEqual({ auth: { type: "gateway" } });
       expect((await stat(settingsFileOf(PIN_ID))).mode & 0o777).toBe(0o600);
       await expect(readFile(loginFileOf(PIN_ID), "utf8")).rejects.toThrow();

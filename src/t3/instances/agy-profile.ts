@@ -1,21 +1,15 @@
-import { access, chmod, constants, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { access, constants, readdir, readFile, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
   AGY_GATEWAY_AUTH_TYPE, AGY_PLACEHOLDER_EMAIL, AGY_PLACEHOLDER_REFRESH, LOGIN_FILE,
   agyLoginDirs, agyLoginFilePath, agySettingsPath, cleanLegacyAgyEnv, isAgyAppToken, legacyGeminiDir, legacyGeminiEnvPath, type AgyForm,
 } from "./agy.ts";
+import { instanceFileStat, type InstanceFileEdit } from "./file-transaction.ts";
 
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT";
-
-async function info(path: string): Promise<Stats | undefined> {
-  return lstat(path).catch((error: unknown) => {
-    if (missing(error)) return undefined;
-    throw error;
-  });
-}
 
 interface ProfileFile {
   path: string;
@@ -25,7 +19,7 @@ interface ProfileFile {
 
 async function readProfileFile(path: string): Promise<ProfileFile> {
   try {
-    const stat = await info(path);
+    const stat = await instanceFileStat(path);
     if (!stat) return { path };
     if (stat.isFile()) {
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readFile(path));
@@ -45,12 +39,6 @@ function json(text: string | undefined): Json | undefined {
   }
 }
 
-interface ProfileEdit {
-  file: ProfileFile;
-  text?: string;
-  mode?: number;
-}
-
 export interface AgyProfile {
   settings: ProfileFile;
   config?: Json;
@@ -60,13 +48,13 @@ export interface AgyProfile {
   /** A marker and the exact identity fields of the AIS or runtime writer. */
   ownedPlaceholder: boolean;
   otherLogin: boolean;
-  legacy?: ProfileEdit;
+  legacy?: InstanceFileEdit;
   problems: string[];
 }
 
 async function directoryExists(path: string): Promise<boolean> {
   try {
-    const stat = await info(path);
+    const stat = await instanceFileStat(path);
     if (!stat) return false;
     if (stat.isDirectory()) {
       await access(path, constants.R_OK | constants.W_OK | constants.X_OK);
@@ -78,7 +66,7 @@ async function directoryExists(path: string): Promise<boolean> {
   throw new Error(`Gemini profile directory ${basename(path)} is not usable`);
 }
 
-export async function readAgyLegacyEnv(folder: string, url: string): Promise<ProfileEdit | undefined> {
+export async function readAgyLegacyEnv(folder: string, url: string): Promise<InstanceFileEdit | undefined> {
   if (!await directoryExists(folder) || !await directoryExists(legacyGeminiDir(folder))) return undefined;
   const file = await readProfileFile(legacyGeminiEnvPath(folder));
   if (file.text === undefined) return undefined;
@@ -147,7 +135,7 @@ export async function readAgyProfile(folder: string, url: string, form: AgyForm)
 }
 
 /** Apply only known changes to the profile view before checking the candidate. */
-export function planAgyProfile(profile: AgyProfile, form: AgyForm): { profile: AgyProfile; edits: ProfileEdit[] } {
+export function planAgyProfile(profile: AgyProfile, form: AgyForm): { profile: AgyProfile; edits: InstanceFileEdit[] } {
   const edits = profile.legacy ? [profile.legacy] : [];
   const { legacy: _legacy, ...desired } = profile;
   if (form === "gateway" && profile.ownedPlaceholder) {
@@ -188,61 +176,4 @@ export function agyProfileReasons(profile: AgyProfile, form: AgyForm): string[] 
     if (profile.auth?.type === AGY_GATEWAY_AUTH_TYPE) reasons.push("antigravity-acp/settings.json selects the gateway auth type");
   }
   return reasons;
-}
-
-export interface AgyProfileTransaction {
-  finish(): Promise<void>;
-  rollback(): Promise<void>;
-}
-
-function sameFile(before: Stats | undefined, after: Stats | undefined): boolean {
-  return before?.ino === after?.ino && before?.dev === after?.dev && before?.size === after?.size && before?.mtimeMs === after?.mtimeMs;
-}
-
-/** Stage all writes before touching the original files. Keep backups until T3 settings are published. */
-export async function stageAgyProfile(edits: ProfileEdit[]): Promise<AgyProfileTransaction> {
-  const staged: { edit: ProfileEdit; dir: string; applied: boolean; next?: Stats }[] = [];
-  const finish = async () => {
-    for (const item of staged) await rm(item.dir, { recursive: true, force: true });
-  };
-  const rollback = async () => {
-    for (const item of [...staged].reverse()) {
-      if (!item.applied) continue;
-      const path = item.edit.file.path;
-      if (!sameFile(item.next, await info(path))) throw new Error("Gemini profile changed before rollback");
-      if (item.edit.file.stat) await rename(join(item.dir, "previous"), path);
-      else await unlink(path);
-    }
-    await finish();
-  };
-  try {
-    for (const edit of edits) {
-      const parent = dirname(edit.file.path);
-      await mkdir(parent, { recursive: true });
-      const dir = await mkdtemp(join(parent, ".ais-gemini-"));
-      const item: typeof staged[number] = { edit, dir, applied: false };
-      staged.push(item);
-      const before = edit.file.stat;
-      const current = await info(edit.file.path);
-      if (!sameFile(before, current) || before?.ctimeMs !== current?.ctimeMs) throw new Error("Gemini profile changed during sync");
-      if (before) await link(edit.file.path, join(dir, "previous"));
-      if (edit.text !== undefined) {
-        const file = join(dir, "next");
-        const mode = edit.mode ?? 0o600;
-        await writeFile(file, edit.text, { mode, flag: "wx" });
-        await chmod(file, mode);
-        item.next = await lstat(file);
-      }
-    }
-    for (const item of staged) {
-      if (!sameFile(item.edit.file.stat, await info(item.edit.file.path))) throw new Error("Gemini profile changed during sync");
-      if (item.edit.text === undefined) await unlink(item.edit.file.path);
-      else await rename(join(item.dir, "next"), item.edit.file.path);
-      item.applied = true;
-    }
-  } catch {
-    await rollback().catch(() => { throw new Error("Gemini profile rollback needs attention"); });
-    throw new Error("Gemini profile changes could not be completed");
-  }
-  return { finish, rollback };
 }

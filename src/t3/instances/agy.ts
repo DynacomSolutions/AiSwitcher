@@ -40,7 +40,6 @@ export const AGY_GATEWAY_AUTH_TYPE = "gateway";
 export const AGY_GATEWAY_ENV = {
   home: "GEMINI_HOME",
   url: "AGY_LLM_GATEWAY_URL",
-  fileStorage: "AGY_ACP_FORCE_FILE_STORAGE",
 } as const;
 /** `GEMINI_HOME` is the instance folder of the gateway form; agy reads and writes its ACP settings under `antigravity-acp`. */
 export const agySettingsPath = (folder: string): string => join(folder, "antigravity-acp", "settings.json");
@@ -68,6 +67,14 @@ const AGY_OVERRIDE_ENV = new Set([
 
 export function isAgyOverrideVariable(name: string): boolean {
   return AGY_OVERRIDE_ENV.has(name.toUpperCase());
+}
+
+/** T3 0.1.7 gives either explicit false priority. Native defaults to disabled, registry to enabled. */
+export function agyInstanceEnabled(entry: Record<string, unknown>): boolean {
+  const raw = entry.config;
+  const config = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+  if (entry.enabled === false || config?.enabled === false) return false;
+  return entry.enabled === true || config?.enabled === true || entry.driver === "acpRegistry";
 }
 
 /** Match the keys themselves, including blank values and values that T3 redacts. */

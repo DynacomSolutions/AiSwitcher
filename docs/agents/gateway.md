@@ -399,8 +399,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   reads `<HOME>/.gemini/antigravity-cli/`, where a personal Google login can be. The sync never writes there.
   **Gateway form** (v0.5.144, agy in its own gateway mode, the public Gemini API through the gateway app): a pod without the gate
   keeps it unchanged. `commandArgs` is `["acp"]`; the environment is `GEMINI_HOME=<instance folder>`, `AGY_LLM_GATEWAY_URL=<proxy>/<app>`
-  and `AGY_ACP_FORCE_FILE_STORAGE=1`, with no key in the entry; the settings file `antigravity-acp/settings.json` selects auth type
-  `gateway`; no login file is written. The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
+  with no key in the entry. The settings file `antigravity-acp/settings.json` selects gateway auth.
+  The stage-2 relay authenticates privately. It does not require `AGY_ACP_FORCE_FILE_STORAGE`, which the publisher removes.
+  The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
   The Google form sets `GEMINI_HOME` for the cluster adapter and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for agy.
   Normal sync removes proxy variable names in any case, including `AIS_AGY_PROXY` and the retired bypass settings.
   It keeps unrelated ACP environment entries. The Google form omits `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`
@@ -439,7 +440,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
   with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
   **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
-  A disabled replacement cannot displace an enabled twin. Pod Gemini sync requires the token directory that the launcher reads.
+  Either explicit disable flag takes precedence. A disabled replacement cannot displace an enabled twin.
+  Pod Gemini sync requires the token directory that the launcher reads. A malformed scoped token reply or empty app list leaves
+  the previous settings and mounts intact. Token writes roll back with the settings batch. Pruning requires a successful sync.
   If a managed setting changes during sync, the write stops and the profile rolls back. A retry starts from the current settings.
   If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
   On a host, unverified direct ACP fails. Any existing native entry keeps its ID.

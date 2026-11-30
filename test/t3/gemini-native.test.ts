@@ -182,24 +182,30 @@ describe("native gemini sync", () => {
     await expect(readFile(placeholder, "utf8")).rejects.toThrow();
   });
 
-  test("a disabled ACP candidate cannot replace an enabled native twin", async () => {
-    await run([POOL]);
-    const original = await entryOf(OLD_POOL);
-    await run([POOL], { env: nativeEnv });
-    const state = await settings();
-    state.providerInstances[OLD_POOL] = { ...original, enabled: false };
-    await writeFile(settingsPath, JSON.stringify(state));
-    const unchanged = await readFile(settingsPath, "utf8");
-    expect((await run([POOL], { check: true })).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
-    expect(await readFile(settingsPath, "utf8")).toBe(unchanged);
-    expect((await run([POOL])).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
-    expect((await entryOf(POOL_ID)).enabled).toBe(true);
-    expect((await entryOf(OLD_POOL)).enabled).toBe(false);
-    const enabled = await settings();
-    enabled.providerInstances[OLD_POOL].enabled = true;
-    await writeFile(settingsPath, JSON.stringify(enabled));
-    expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
-  });
+  for (const nested of [false, true]) {
+    test(`a disabled ACP candidate cannot replace an enabled native twin (nested = ${nested})`, async () => {
+      await run([POOL]);
+      const original = await entryOf(OLD_POOL);
+      await run([POOL], { env: nativeEnv });
+      const state = await settings();
+      state.providerInstances[OLD_POOL] = nested
+        ? { ...original, enabled: true, config: { ...original.config, enabled: false } }
+        : { ...original, enabled: false };
+      await writeFile(settingsPath, JSON.stringify(state));
+      const unchanged = await readFile(settingsPath, "utf8");
+      expect((await run([POOL], { check: true })).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
+      expect(await readFile(settingsPath, "utf8")).toBe(unchanged);
+      expect((await run([POOL])).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
+      expect((await entryOf(POOL_ID)).enabled).toBe(true);
+      const row = (await audit([POOL], { flavour: "pod", env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0" } })).find((r) => r.id === OLD_POOL);
+      expect(row).toMatchObject({ verdict: "fail", reason: "Gemini instance is disabled in T3" });
+      const enabled = await settings();
+      enabled.providerInstances[OLD_POOL].enabled = true;
+      delete enabled.providerInstances[OLD_POOL].config.enabled;
+      await writeFile(settingsPath, JSON.stringify(enabled));
+      expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    });
+  }
 
   test("concurrent deletion of an audited replacement leaves the native and other edits intact", async () => {
     await run([POOL]);

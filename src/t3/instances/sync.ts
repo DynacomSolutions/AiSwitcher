@@ -13,8 +13,9 @@ import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
-import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
-import { planAgyProfile, readAgyLegacyEnv, readAgyProfile, stageAgyProfile, type AgyProfileTransaction } from "./agy-profile.ts";
+import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
+import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
+import { stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
 import { auditGeminiEntry } from "./audit.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
@@ -49,6 +50,8 @@ export interface SyncT3InstancesOptions {
   /** Keep existing instances, except for managed Gemini launch repairs and the earlier Z.AI migration. */
   onlyMissing?: boolean;
   check?: boolean;
+  /** Scoped token writes share the rollback boundary of the settings publication. */
+  stageTokens?: (apps: ReadonlySet<string>) => Promise<InstanceFileTransaction | undefined>;
   now?: () => number;
 }
 
@@ -97,7 +100,7 @@ interface Ctx {
   now: () => number;
   /** The adapter path of the native Gemini form (`AIS_GATEWAY_AGY_NATIVE_BIN`), or undefined when the switch is off. */
   nativeBin: string | undefined;
-  agyProfiles: AgyProfileTransaction[];
+  files: InstanceFileTransaction[];
 }
 
 const folderOf = (c: Ctx, id: string): string => join(c.o.gatewayDir ?? join(c.t3Home, "gateway"), id);
@@ -276,9 +279,10 @@ async function applyGeminiAcp(c: Ctx, p: PlannedInstance, url: string, token: st
   const folder = folderOf(c, p.id);
   const launch = agyAcpLaunch(c.o, url, folder);
   const form = launch.form === "google" ? AGY_ENV : AGY_GATEWAY_ENV;
-  const environment = [agyEnv(form.home, folder), agyEnv(form.fileStorage, "1")];
+  const environment = [agyEnv(form.home, folder)];
   if (launch.form === "gateway") environment.push(agyEnv(AGY_GATEWAY_ENV.url, url));
-  const managed = new Set<string>([...Object.values(AGY_ENV), ...Object.values(AGY_GATEWAY_ENV), "AGY_CLI_FORCE_FILE_STORAGE"]);
+  else environment.push(agyEnv(AGY_ENV.fileStorage, "1"));
+  const managed = new Set<string>([...Object.values(AGY_ENV), ...Object.values(AGY_GATEWAY_ENV), "AGY_ACP_FORCE_FILE_STORAGE", "AGY_CLI_FORCE_FILE_STORAGE"]);
 
   const existing = obj(instancesOf(c)[p.id]);
   const { agentId: _agentId, command: _command, apiKey: _apiKey, ...config } = obj(existing?.config) ?? {};
@@ -290,18 +294,18 @@ async function applyGeminiAcp(c: Ctx, p: PlannedInstance, url: string, token: st
   };
 
   const { profile, edits } = planAgyProfile(await readAgyProfile(folder, url, launch.form), launch.form);
-  const context = { folder, t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, token };
+  const context = { folder, t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, token, allowDisabled: true };
   const before = await auditGeminiEntry(p, candidate, { ...context, profile });
   if (before.verdict !== "pass") return { id: p.id, status: "failed", detail: before.reason ?? "Gemini profile validation failed" };
 
   if (!c.check && edits.length > 0) {
-    const transaction = await stageAgyProfile(edits);
+    const transaction = await stageInstanceFiles(edits, "Gemini profile");
     const after = await auditGeminiEntry(p, candidate, context);
     if (after.verdict !== "pass") {
       await transaction.rollback();
       return { id: p.id, status: "failed", detail: after.reason ?? "Gemini profile validation failed" };
     }
-    c.agyProfiles.push(transaction);
+    c.files.push(transaction);
   }
   const entryChanged = await putEntry(c, p.id, () => candidate);
   return { id: p.id, status: entryChanged || edits.length > 0 ? (existing ? "updated" : "created") : "current", detail: `agy form: ${launch.form}` };
@@ -425,7 +429,7 @@ async function applyAntigravity(c: Ctx, p: PlannedInstance, token: string): Prom
     environment: [agyEnv(AGY_APP_ENV, p.app), ...kept],
   };
   const audit = await auditGeminiEntry(p, candidate, {
-    folder: folderOf(c, p.id), t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, nativeBin: binaryPath, token,
+    folder: folderOf(c, p.id), t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, nativeBin: binaryPath, token, allowDisabled: true,
   });
   if (audit.verdict !== "pass") return { id: p.id, status: "failed", detail: audit.reason ?? "Gemini profile validation failed" };
   const changed = await putEntry(c, p.id, () => candidate);
@@ -472,15 +476,18 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     check: o.check === true,
     now: o.now ?? Date.now,
     nativeBin,
-    agyProfiles: [],
+    files: [],
   };
   const plan = planT3Instances(o.apps, { geminiNative: nativeBin !== undefined });
   const out: SyncItem[] = [];
+  const readyApps = new Set<string>();
   const missingBefore = new Set(plan.map((p) => p.id).filter((id) => instancesOf(c)[id] === undefined));
   if (binProblem !== undefined) out.push({ id: AGY_NATIVE_BIN_ENV, status: "failed", detail: `${binProblem}; the switch is ignored in this run: the -acp Gemini entries stay, and an existing native entry is rolled back to -acp in this run when its -acp twin is made or current` });
   for (const p of plan) {
     try {
-      out.push(await applyOne(c, p));
+      const item = await applyOne(c, p);
+      out.push(item);
+      if (item.status !== "skipped" && item.status !== "failed") readyApps.add(p.app);
     } catch (e) {
       out.push({ id: p.id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
@@ -512,8 +519,12 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   const stale = managedIds.filter((id) => !keep.has(id));
   // A short or wrong app list must not wipe the instances: no removal when the plan holds no T3 app, or when it would remove more than half.
   const refuse = stale.length > 0 && (plan.length === 0 || (stale.length >= 2 && stale.length > managedIds.length / 2));
-  const disabledReplacement = (id: string, twin: string): boolean => id.startsWith("t3-gemini-")
-    && obj(instancesOf(c)[id])?.enabled === true && obj(instancesOf(c)[twin])?.enabled === false;
+  const disabledReplacement = (id: string, twin: string): boolean => {
+    const previous = obj(instancesOf(c)[id]);
+    const next = obj(instancesOf(c)[twin]);
+    return id.startsWith("t3-gemini-") && previous !== undefined && agyInstanceEnabled(previous)
+      && next !== undefined && !agyInstanceEnabled(next);
+  };
   const replaced = Object.keys(instancesOf(c)).filter((id) => {
     const twin = twinOf(id);
     return managed(id) && twin !== undefined && twinOk(twin) && !disabledReplacement(id, twin);
@@ -527,6 +538,10 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     const disable = c.flavour === "host" && id.endsWith("-acp");
     await cleanRetainedGemini(c, id, disable);
     const twin = twinOf(id);
+    if (twin && disabledReplacement(id, twin)) {
+      const app = plan.find((entry) => entry.id === twin)?.app;
+      if (app) readyApps.delete(app);
+    }
     const detail = disable ? AGY_HOST_ACP_PROBLEM
       : twin && disabledReplacement(id, twin) ? "kept enabled Gemini instance because its replacement is disabled"
       : "retained Gemini entry is outside the active plan";
@@ -547,7 +562,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
         if (flavour === "host") await cleanRetainedGemini(c, id, true);
         if (target) {
           const edit = await readAgyLegacyEnv(folderOf(c, id), `${o.gatewayRoot.replace(/\/+$/, "")}/${target.app}`);
-          if (edit && !c.check) c.agyProfiles.push(await stageAgyProfile([edit]));
+          if (edit && !c.check) c.files.push(await stageInstanceFiles([edit], "Gemini profile"));
         }
       }
       const r = await applyT3Instance({ id, driver: "claude", app: "", gatewayUrl: "", home, ...(o.env ? { env: o.env } : {}), check: c.check, remove: true, now: c.now, batch: c.batch });
@@ -574,16 +589,18 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
     try {
+      const tokens = await o.stageTokens?.(readyApps);
+      if (tokens) c.files.push(tokens);
       const geminiIds = plan.filter((p) => p.provider === "gemini").flatMap((p) =>
         [p.id, p.kind === "antigravity" ? `${p.id}-acp` : p.id.slice(0, -"-acp".length)]);
       await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds,
         geminiIds.length > 0 ? geminiIds : undefined);
     } catch (error) {
-      const rolledBack = await Promise.allSettled(c.agyProfiles.map((profile) => profile.rollback()));
-      if (rolledBack.some((result) => result.status === "rejected")) throw new Error("Gemini profile rollback needs attention after a T3 settings write failure");
+      const rolledBack = await Promise.allSettled(c.files.map((transaction) => transaction.rollback()));
+      if (rolledBack.some((result) => result.status === "rejected")) throw new Error("Instance file rollback needs attention after a T3 settings write failure");
       throw error;
     }
-    for (const profile of c.agyProfiles) await profile.finish();
+    for (const profile of c.files) await profile.finish();
     // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
     try {
       const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}) });
