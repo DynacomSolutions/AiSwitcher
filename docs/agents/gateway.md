@@ -343,7 +343,8 @@ back; meeting it is the app's job.
   T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI chat client) use the Anthropic-style pool app
   `agents-zai` without a style change on the app. Before this rule the request went to
   `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
-  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style.
+  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style. (30 Nov 2026: the
+  Z.ai T3 instance now runs the ZCode CLI, which sends `/v1/messages`, the Anthropic family; see "Z.ai in T3 Code: the ZCode CLI".)
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
@@ -1006,16 +1007,15 @@ under `~/.t3/gateway/` (`T3CODE_HOME` honoured), and reads the ZCode ACP launche
   gateway ids; an entry that stays keeps its keys and `name` follows the gateway. `{file:...}` and `{env:...}` in the key,
   base URL and headers are resolved as OpenCode does; the request sends the provider's headers (`x-opencode-session`).
 - ZCode personal provider config (JSON): for each `acpRegistry` instance in settings.json whose launcher exports
-  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, that file's gateway provider rule (an `api.baseUrl` with an `access.apiKey`) has its
+  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, or else whose environment sets `ZCODE_HOME` (`<ZCODE_HOME>/v2/provider_config.json`, the
+  form of the Z.ai instances and of a pod shim that names no file), that file's gateway provider rule (an `api.baseUrl` with an `access.apiKey`) has its
   `personalModelIds` and `modelOrder` set to the gateway ids, in gateway order. Its `providerModelRules` gain one entry per
   model: a rule that stays keeps its keys (`contextWindow` follows the gateway when the gateway gives one), a new model gets
   the gateway's context and output limits when present. Rules of other providers, `manualProviderModelRules` and every other
   key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model.
 
 Clients that list models themselves are not written. grok-build fetches the gateway list (`GET <xai base>/models`, the
-pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members). The glm-acp-agent advertises a built-in
-list (or `ACP_GLM_AVAILABLE_MODELS`), but T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch
-that list. It is left as it is.
+pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members).
 
 A list that cannot be read (network error, non-2xx such as an expired upstream key, empty list) leaves the file as it is.
 Files keep their mode. The host profile-sync daemon (`ais __profile_sync_daemon`) runs the sync at start and every
@@ -1032,9 +1032,52 @@ Jev, typesafe or telemetry plugin, marketplace, hook or env key is copied. `ais 
 (`--source=<identity>|none`; `--like` only gives the binary path). `ais gateway t3-claude-sync [--check]` repairs or reports all homes;
 the profile-sync daemon runs the check every 10 minutes and logs drift (`src/shared/t3-claude-sync.ts`).
 
+### Z.ai in T3 Code: the ZCode CLI (`src/t3/instances/zcode.ts`, `applyZcode` in `sync.ts`)
+
+Owner order, 30 Nov 2026: every T3 provider except Gemini runs its real CLI, the gateway is only a proxy to the original API,
+all sign-in goes through it and AIS tracks all usage. For Z.ai the real CLI is ZCode (the headless CLI of the ZCode desktop app,
+3.18.2 in the cluster images), started through its ACP server `zcode-acp-server`. The earlier entry (`glm-acp-agent` from the T3
+registry, a community agent) is gone. The instance ids stay (`t3-zai-<x>-acp`), so the favourites, the audit and the cluster
+adapter map keep working; the sync rewrites an old entry in place (also with `--only-missing`) and leaves the old `sessions`
+folder on disk. The instances `t3-zcode-*` that a user made are never planned or changed.
+
+- **Entry.** `{driver: "acpRegistry", config: {source: "local", commandPath, commandArgs: []}, environment}`, no `agentId`.
+  Environment (none is a secret): `ZCODE_HOME=<folder>/.zcode`, `ZCODE_GATEWAY_URL=<proxy>/<app>` and
+  `ZCODE_ENDPOINT_ORIGIN=<proxy>/<app>`. The ACP server reads `ZCODE_HOME` for its own files, and the ZCode backend honours it
+  only when the last segment is `.zcode` (otherwise the session database goes to the home folder of the user, shared by every
+  instance). `ZCODE_GATEWAY_URL` is what the cluster adapter reads to find the gateway app.
+- **Command.** A host gets the launcher `<folder>/zcode-launch` (mode 0755, written by the sync): it exports
+  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` and runs `zcode-acp server`. `ais gateway t3-acp` then puts the relay in front of it (the
+  generic ZCode path); the sync keeps the relay's launcher as `commandPath` while it records this launcher as its original. A host
+  needs `zcode-acp` (the npm package `zcode-acp-server`) and the ZCode CLI installed: AIS does not install them yet. A pod gets the
+  agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.
+- **Provider file.** `<folder>/.zcode/v2/provider_config.json` (mode 0600): provider `ais-gateway`, `access.type: "api-key"`
+  with the app token, `api.type: "anthropic-messages"` and `api.baseUrl: <proxy>/<app>`. ZCode then calls
+  `POST <proxy>/<app>/v1/messages` with the token, which every zai app serves whatever its style (`zaiPathFamily`), so no new
+  gateway app is needed. The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
+  output limits): the sync reads them when it is given `fetch` (the live sync is), and `ais gateway t3-models` and the profile-sync
+  daemon keep them equal later. When the gateway does not answer, the lists of the file stay; a new file has empty lists. There is no
+  built-in list. Other rules and keys of the file stay.
+- **`v2/config.json` is never written.** It is the legacy credentials file of ZCode. The quota client of the ACP server reads the
+  key from it and sends it to a Z.ai host (not to the gateway). Without that file the quota call fails before any request. A test
+  pins that the folder holds only `v2/provider_config.json`.
+- **Reasoning.** It is a separate ACP option, not a repeated model: the ACP server sends `configOptions` with id `thought` and
+  category `thought_level`, and the model option is `<provider>\<model>`. T3's generic ACP reasoning field uses it. The level list
+  per model is the fallback of the server (`low`, `high`, `max`) unless the provider file names levels; the sync writes none.
+- **The one call outside the provider.** At each backend start the ACP server asks `GET <origin>/api/v1/client/configs` (an
+  anonymous call that decides if the dynamic-workflow feature is on). `ZCODE_ENDPOINT_ORIGIN` points it at the gateway app. The
+  gateway answers 401 (`bad_token`: the call has no token), and the server then treats the gate as off (fail closed). So the
+  call never leaves the gateway, and no gateway route exists for it: a route would need an open path to a vendor host, or an
+  invented answer. The cost is one 401 row per backend start in the request log, and no dynamic-workflow commands in ZCode.
+- **Audit.** The provider file is the token evidence of the instance (`audit.ts`): its `api.baseUrl` must be the gateway host and
+  name the app, its key must carry the gateway prefix. `ZCODE_ENDPOINT_ORIGIN` is checked like a base URL.
+- **Not proved yet (no live run was made):** the exact reasoning level list of a custom model, the session index tables of
+  `cli/db/db.sqlite`, whether the plugin marketplace and account calls of the CLI stay silent with egress denied, and the
+  telemetry switch `ZCODE_MODEL_TELEMETRY_ENABLED`. The cluster proves the egress with one session on a synthetic prompt.
+
 ### T3 Code ACP agents: a failed turn shows its error (`src/acp/`)
 
-T3 Code runs Kimi and Z.ai through ACP agents from its registry (`kimi-code`, `glm-acp-agent`). Grok runs on T3's native `grok` driver (an earlier release also made an ACP twin on `grok-build`; the sync removes it). It
+T3 Code runs Kimi through an ACP agent from its registry (`kimi-code`). Z.ai runs the ZCode CLI (see above, it was `glm-acp-agent` until 30 Nov 2026). Grok runs on T3's native `grok` driver (an earlier release also made an ACP twin on `grok-build`; the sync removes it). It
 shows a turn as failed, with a message, only when the agent answers `session/prompt` with a JSON-RPC error. Measured on
 18 Nov 2026 with each real agent against a stub provider:
 
