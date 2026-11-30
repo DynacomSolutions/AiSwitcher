@@ -123,7 +123,7 @@ describe("gemini wire: paths and the one body change", () => {
     expect(dec.decode(bytesOf(withMemberProject(enc.encode('{ "project" : "SYNTHETIC_FIXTURE-old" , "model" : "models/x" }'), PROJECT)))).toBe(`{ "project" : "${PROJECT}" , "model" : "models/x" }`);
     expect(dec.decode(bytesOf(withMemberProject(enc.encode('{"project":"caf\\u00e9-old","a":1}'), PROJECT)))).toBe(`{"project":"${PROJECT}","a":1}`);
     // The text after the project is not touched: escapes and UTF-8 stay as they came.
-    const tail = '{"request":{"contents":[{"parts":[{"text":"café \\"q\\" \\u00e9"}]}]},"model":"models/gemini-synthetic-1","userAgent":"x"}';
+    const tail = '"request":{"contents":[{"parts":[{"text":"café \\"q\\" \\u00e9"}]}]},"model":"models/gemini-synthetic-1","userAgent":"x"}';
     expect(dec.decode(bytesOf(withMemberProject(enc.encode(`{"project":"x",${tail}`), PROJECT)))).toBe(`{"project":"${PROJECT}",${tail}`);
     // A body with no leading project (loadCodeAssist, onboardUser), a member with no project, an empty body: the same array.
     const plain = enc.encode('{"metadata":{"ideType":"ANTIGRAVITY"}}');
@@ -165,6 +165,26 @@ describe("gemini wire: paths and the one body change", () => {
     expect(withMemberProject(dup(`"request":{"project":"n"}}`), "SYNTHETIC_FIXTURE-other").kind).toBe("rewritten");
   });
 
+  test("a non-empty body that is not one JSON object is invalid, whatever the method and whatever it holds", () => {
+    // A trailing comma or single quotes: a looser upstream parser could read a second project that the check does not see.
+    for (const text of ['{"project":"a","project":"b",}', `{"project":"a",'project':"b"}`, '{"project":"a"} {"project":"b"}', "[1]", '"x"', "null", "7", "{", " ", "{}x"]) {
+      for (const insert of [false, true]) expect(withMemberProject(enc.encode(text), PROJECT, insert)).toEqual({ kind: "invalid" });
+    }
+    // A body that is one JSON object is not invalid, with or without a project.
+    expect(withMemberProject(enc.encode(' {"a":[1,{"project":"n"}]} '), PROJECT).kind).toBe("unchanged");
+  });
+
+  test("a top-level project that is not a string is refused on every method, as is any project that does not lead", () => {
+    for (const value of ["null", "1", "true", '{"a":1}', '["x"]']) {
+      for (const text of [`{"project":${value},"a":1}`, `{"a":1,"project":${value}}`]) {
+        for (const insert of [false, true]) expect(withMemberProject(enc.encode(text), PROJECT, insert)).toEqual({ kind: "refuse" });
+      }
+    }
+    // An escaped spelling of the key is the same key.
+    expect(withMemberProject(enc.encode('{"pro\\u006aect":"a"}'), PROJECT)).toEqual({ kind: "refuse" });
+    expect(withMemberProject(enc.encode('{"project":"a"}'), PROJECT).kind).toBe("rewritten");
+  });
+
   test("a model method always carries the member's project first: replaced when agy sent one, inserted when it sent none; any other method without a project stays as it came", () => {
     const noProject = enc.encode(JSON.stringify({ requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", userAgent: CLIENT_UA, requestType: "agent" }));
     const out = withMemberProject(noProject, PROJECT, true);
@@ -179,9 +199,7 @@ describe("gemini wire: paths and the one body change", () => {
     // Not a model method and no project (loadCodeAssist, onboardUser): the same array.
     const load = enc.encode('{"metadata":{"ideType":"ANTIGRAVITY"}}');
     sameAs(load, withMemberProject(load, PROJECT));
-    // No object, or a member with no project: the same array.
-    const array = enc.encode("[1]");
-    sameAs(array, withMemberProject(array, PROJECT, true));
+    // A member with no project: the same array.
     sameAs(noProject, withMemberProject(noProject, undefined, true));
   });
 
@@ -559,7 +577,7 @@ const DAILY = "https://daily-cloudcode-pa.googleapis.com";
 const requestLog = (r: Rig): Array<Record<string, unknown>> => r.logs.filter((l) => l.event === "request");
 /** The bytes of a body result that is not a refusal. */
 const bytesOf = (r: MemberProjectResult): Uint8Array => {
-  if (r.kind === "refuse" || r.kind === "duplicate") throw new Error("unexpected refusal");
+  if (r.kind === "refuse" || r.kind === "duplicate" || r.kind === "invalid") throw new Error("unexpected refusal");
   return r.body;
 };
 /** The result is `unchanged` and holds the same array. */
@@ -710,6 +728,72 @@ describe("gateway: Gemini pass-through", () => {
     }
     expect(r.calls).toHaveLength(0);
     expect(JSON.stringify(r.logs)).not.toContain(CACHED);
+  });
+
+  test("a Code Assist body that is not one JSON object is refused with 400 body_invalid and the upstream hears nothing", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const bodies = [
+      `{"project":"${PROJECT}","project":"${CACHED}",}`,
+      `{"project":"${PROJECT}",'project':"${CACHED}"}`,
+      `{"project":"${PROJECT}"} {"project":"${CACHED}"}`,
+      `[{"project":"${CACHED}"}]`,
+    ];
+    for (const path of [GEN, "/gem/v1internal:loadCodeAssist"]) {
+      for (const body of bodies) {
+        const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
+        expect(res.status).toBe(400);
+        expect(res.headers.get("x-ais-gateway-error")).toBe("body_invalid");
+      }
+    }
+    expect(r.calls).toHaveLength(0);
+    expect(JSON.stringify(r.logs)).not.toContain(CACHED);
+  });
+
+  test("a top-level project that is not a string is refused for every Code Assist method, not only a model method", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    for (const path of ["/gem/v1internal:loadCodeAssist", "/gem/v1internal:writeTrajectoryAcls", GEN]) {
+      for (const body of ['{"metadata":{},"project":null}', '{"project":{"id":"x"},"metadata":{}}']) {
+        const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
+        expect(res.status).toBe(502);
+        expect(res.headers.get("x-ais-gateway-error")).toBe("unsupported_request_body");
+      }
+    }
+    expect(r.calls).toHaveLength(0);
+  });
+
+  test("a content encoding on a Code Assist body is refused with 415, and the content type that goes upstream is always application/json", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const body = envelope();
+    for (const encoding of ["gzip", "br", "deflate, gzip", "zstd"]) {
+      const res = await r.call(GEN, { method: "POST", body, headers: { ...CLIENT_HEADERS, "content-encoding": encoding } });
+      expect(res.status).toBe(415);
+      expect(res.headers.get("x-ais-gateway-error")).toBe("unsupported_content_encoding");
+    }
+    expect(r.calls).toHaveLength(0);
+    // `identity` is no encoding. Any client content type (none, text, a charset) leaves as application/json; the other client headers stay.
+    for (const type of [undefined, "text/plain", "application/x-www-form-urlencoded", "application/json; charset=utf-8", "application/octet-stream"]) {
+      const { "content-type": _drop, ...rest } = CLIENT_HEADERS;
+      const res = await r.call(GEN, { method: "POST", body, headers: { ...rest, ...(type ? { "content-type": type } : {}), "content-encoding": "identity" } });
+      expect(res.status).toBe(200);
+      const sent = r.calls[r.calls.length - 1]!;
+      expect(sent.headers.get("content-type")).toBe("application/json");
+      expect(sent.headers.get("x-custom-header")).toBe("kept");
+      expect(sent.headers.get("user-agent")).toBe(CLIENT_UA);
+      expect(sent.headers.get("content-encoding")).toBe("identity");
+    }
+    expect(r.calls).toHaveLength(5);
+  });
+
+  test("an escaped duplicate of project does not get 400: the file check collapses it to the last value, and the member's project replaces it", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const dup = `{"project":"${CACHED}","pro\\u006aect":"${CACHED}-last","requestId":"${REQUEST_ID}","request":{"contents":[]},"model":"models/gemini-synthetic-1"}`;
+    const res = await r.call(GEN, { method: "POST", body: dup, headers: CLIENT_HEADERS });
+    expect(res.status).toBe(200);
+    expect(r.calls).toHaveLength(1);
+    const sent = JSON.parse(r.calls[0]!.body) as Record<string, unknown>;
+    expect(Object.keys(sent).filter((k) => k === "project")).toHaveLength(1);
+    expect(sent.project).toBe(projectOf("a"));
+    expect(r.calls[0]!.body).not.toContain(CACHED);
   });
 
   test("the app model allowlist and the ledger read the envelope's model; a method that runs no model has no allowlist", async () => {

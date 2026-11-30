@@ -548,10 +548,18 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Any other method without a `project` (`loadCodeAssist` is `{"metadata":{...}}`, `onboardUser`, `writeTrajectoryAcls`) passes
   unchanged. A member with no project gets 502 `no_project` for every Code Assist call. Its token never goes out with a body that
   can hold another member's project. Three bodies get 502 `unsupported_request_body` and no upstream call. The first starts with a
-  byte order mark. The second has a head that is not UTF-8. The third has a top-level `project` that is not the leading member.
-  A body that names a top-level `project` twice (also with an escaped spelling) gets 400 `duplicate_project` and no upstream call:
+  byte order mark. The second is not UTF-8. The third has a top-level `project` that is not the leading member, or that is not a
+  string (every method, not only a model method). A non-empty body that is not one JSON object (an array, a trailing comma,
+  single quotes, text after the object) gets 400 `body_invalid` and no upstream call: a looser upstream parser could read a second
+  `project` in it. An empty body passes as it came. A `Content-Encoding` other than `identity` gets 415
+  `unsupported_content_encoding` (the gateway never decodes a body, so it cannot check one). The upstream always gets
+  `Content-Type: application/json`, whatever the client sent.
+  A body that names a top-level `project` twice, both keys spelled in plain text, gets 400 `duplicate_project` and no upstream call:
   the gateway would replace the first key and the upstream parser would keep the last. The gateway refuses it and does not write
-  the parsed object again, because that would change number and string bytes that the client sent.
+  the parsed object again, because that would change number and string bytes that the client sent. An escaped duplicate
+  (`"pro\u006aect"`) does not reach that check: the file-reference check reads every body that holds a `\u` escape and sends a body
+  with a repeated key as the parsed object (the last value wins, one `project` key stays). The member's project then replaces it, so
+  the call is served with one `project`, the member's own (proved by a gateway test).
   The client's path and its own query string pass as they came. The gateway adds no field: no `requestId`, no `userAgent`, no `requestType`, no `enabledCreditTypes` (the credit owner
   setting now decides the pool pick only, see "Credits"). The model of a generation call is the top-level `model` of the envelope
   (`models/<id>` or `<id>`, both read as the bare id; `envelopeModel`), so an app's model allowlist, the ledger and the hold family
