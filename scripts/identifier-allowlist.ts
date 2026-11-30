@@ -45,7 +45,7 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "anthropic.com", reason: "Anthropic API: GET /api/oauth/usage for claude swap pool limits (src/identities/claude-usage-api.ts), plus OAuth context in src/identities/oauth-refresh.ts" },
   { domain: "x.ai", reason: "xAI (Grok) OAuth and installer domains (src/cli/upgrade.ts, oauth-refresh.ts)" },
   { domain: "grok.com", reason: "Grok CLI chat proxy upstream (src/gateway/providers/grok.ts)" },
-  { domain: "z.ai", reason: "Zai provider API and docs (src/identities/zai-auth.ts, src/cli/limits/zai-limits.ts)" },
+  { domain: "z.ai", reason: "Zai provider API and docs (src/identities/zai-auth.ts, src/cli/limits/zai-limits.ts); the pinned ZCode release deb on the vendor CDN cdn-zcode.z.ai (src/cli/upgrade-zcode.ts)" },
   { domain: "opencode.ai", reason: "OpenCode provider usage API (src/cli/limits/opencode-limits.ts)" },
   { domain: "models.dev", reason: "public model pricing/catalogue data source (src/identities/model-pricing.ts)" },
   { domain: "no-color.org", reason: "NO_COLOR convention this CLI implements, cited in a comment (src/cli/colors.ts)" },

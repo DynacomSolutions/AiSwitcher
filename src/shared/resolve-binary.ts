@@ -140,7 +140,7 @@ export function nativeBinaryForNodeLauncher(realCandidate: string): string | nul
  * `grok` invocations, unlike claude/codex.
  */
 export function resolveRealBinary(
-  name: "claude" | "codex" | "grok" | "kimi" | "crush" | "pi" | "opencode" | "gemini" | "agy" | "open",
+  name: "claude" | "codex" | "grok" | "kimi" | "crush" | "pi" | "opencode" | "gemini" | "agy" | "zcode" | "zcode-acp" | "open",
   deps: ResolveDeps = {},
 ): string {
   const env = deps.env ?? process.env;
@@ -200,6 +200,8 @@ export function resolveRealBinary(
                   ? `Run 'ais upgrade' to install the managed @opencode/cli (OpenCode 2) instance.`
                 : name === "agy"
                   ? `Run 'ais upgrade' to install the managed Antigravity CLI (agy).`
+                : name === "zcode" || name === "zcode-acp"
+                  ? `Run 'ais upgrade' to install the pinned ZCode CLI and its ACP server (a Z.AI T3 instance must exist).`
                 : `Run 'ais upgrade' to install the managed Claude Code instance.`;
     throw new BinaryResolutionError(
       `Could not locate the real '${name}' binary on PATH (after excluding our own shim dir ${SHIM_DIR}).\n${hint}`,

@@ -135,6 +135,9 @@ Sync, data and upgrades:
   never trust exit codes alone, always re-probe `--version`; never use
   `--dangerously-allow-all-scripts`; native updaters only as capability-checked fallback.
 - `ais update` only refreshes this project's shims; `ais upgrade` upgrades real CLIs.
+- Every gateway provider ships its CLI (owner rule, 29 Nov 2026): `src/cli/provider-clis.ts` is typed over `GatewayProvider`, and the
+  `cli` capability of `test/provider-contract.test.ts` fails on a missing CLI, installer, pin, checksum or T3 binary. `agy`, `zcode` and
+  `zcode-acp-server` are exact checksummed pins (`ais upgrade --pins`, `src/cli/cli-pins.json`); the cluster images use the same pins.
 
 Console, reporting and credentials:
 - The console is a thin HTTP surface over the existing engines. Loopback bind only,

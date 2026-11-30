@@ -42,6 +42,7 @@ const FILES: Array<{ path: string; why: string }> = [
   { path: "src/shared/cli-args.ts", why: "argv parsing and non-interactive hints per tool" },
   { path: "src/cli/update.ts", why: "MANAGED_BINARIES" },
   { path: "src/cli/upgrade.ts", why: "UPGRADE_SPECS" },
+  { path: "src/cli/provider-clis.ts", why: "PROVIDER_CLIS: the CLI (install, pin, upgrade) of every provider" },
   { path: "src/installer.ts", why: "the interactive install menu" },
   { path: "src/cli/usage/providers.ts", why: "providerForTool and the provider alias/label tables" },
   { path: "src/cli/usage/tokscale.ts", why: "tokscaleInvocationFor and the merged-env rules" },

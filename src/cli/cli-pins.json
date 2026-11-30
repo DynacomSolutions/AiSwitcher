@@ -1,0 +1,148 @@
+{
+  "schema": 1,
+  "providers": {
+    "claude": [
+      {
+        "binary": "claude",
+        "roles": [
+          "wrapper",
+          "t3"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@anthropic-ai/claude-code"
+        },
+        "podArgs": {
+          "version": "CLAUDE_CODE_VERSION"
+        }
+      }
+    ],
+    "codex": [
+      {
+        "binary": "codex",
+        "roles": [
+          "wrapper",
+          "t3"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@openai/codex"
+        },
+        "podArgs": {
+          "version": "CODEX_VERSION"
+        }
+      }
+    ],
+    "kimi": [
+      {
+        "binary": "kimi",
+        "roles": [
+          "wrapper",
+          "t3"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@moonshot-ai/kimi-code"
+        },
+        "podArgs": {
+          "version": "KIMI_CODE_VERSION"
+        }
+      }
+    ],
+    "grok": [
+      {
+        "binary": "grok",
+        "roles": [
+          "wrapper",
+          "t3"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "xai-stable-channel"
+        },
+        "podArgs": {
+          "version": "GROK_VERSION"
+        }
+      }
+    ],
+    "opencode": [
+      {
+        "binary": "opencode",
+        "roles": [
+          "wrapper",
+          "t3"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@opencode/cli"
+        },
+        "podArgs": {
+          "version": "OPENCODE_VERSION"
+        }
+      }
+    ],
+    "zai": [
+      {
+        "binary": "crush",
+        "roles": [
+          "wrapper"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@charmland/crush"
+        },
+        "podArgs": {}
+      },
+      {
+        "binary": "zcode",
+        "roles": [
+          "t3"
+        ],
+        "pin": {
+          "kind": "source",
+          "version": "3.18.2",
+          "probeVersion": "0.17.1",
+          "sha512": "6b0138b11007d533c186f2c65a8149c619f93f22f4262e247cc7f7f985bfc3506f19625a1386e21da060ed047f51935760fb583efb2e613772620632160c8cb3"
+        },
+        "podArgs": {
+          "version": "ZCODE_VERSION",
+          "sha512": "ZCODE_DEB_SHA512"
+        }
+      },
+      {
+        "binary": "zcode-acp",
+        "roles": [
+          "t3"
+        ],
+        "pin": {
+          "kind": "source",
+          "version": "0.88.1",
+          "probeVersion": "0.88.1",
+          "npmPackage": "zcode-acp-server"
+        },
+        "podArgs": {
+          "version": "ZCODE_ACP_SERVER_VERSION"
+        }
+      }
+    ],
+    "gemini": [
+      {
+        "binary": "agy",
+        "roles": [
+          "t3"
+        ],
+        "pin": {
+          "kind": "source",
+          "version": "1.5.20",
+          "probeVersion": "1.5.20",
+          "sha256": "7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb",
+          "sha512": "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c"
+        },
+        "podArgs": {
+          "version": "AGY_VERSION",
+          "sha512": "AGY_SHA512"
+        }
+      }
+    ]
+  }
+}

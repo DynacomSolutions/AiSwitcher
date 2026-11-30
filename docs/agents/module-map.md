@@ -331,6 +331,13 @@ src/
                               refreshes this project's own shims
     upgrade-agy.ts             pinned Antigravity CLI (`agy`) tarball install for `ais upgrade`: sha256
                                 check before unpacking, atomic save as `agy` in the managed bin folder
+    upgrade-zcode.ts           pinned ZCode CLI release deb install for `ais upgrade`: sha512 check,
+                                `ar` read in TypeScript, `tar -xJ` of the `glm` bundle to `~/.ais/zcode/<v>`,
+                                `zcode` shim in the managed bin folder; the `zcode-acp-server` pins
+    provider-clis.ts           PROVIDER_CLIS: the CLI of every gateway provider (typed exhaustive), T3 kind
+                                binaries, pins, `providerCliGaps` (the `cli` contract); `cli-pins.json` is its
+                                committed copy for the cluster tests
+    upgrade-pins.ts            `ais upgrade --pins`: the pins as JSON plus the installed version of `latest` CLIs
     upgrade-status.ts             pure status model behind `ais upgrade`'s status list:
                               rows + transition events + reducer + row formatting, no
                               process/terminal access, unit-testable without a TTY
