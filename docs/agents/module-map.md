@@ -138,6 +138,14 @@ src/
                           JSON-RPC error with its reason, a generic error message gets the detail
                           from `data`, an empty turn gets a notice; every other line unchanged),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
+                          question-form.ts rewrites a ZCode or Kimi Code `elicitation/create`
+                          question form so T3 0.1.7's card shows `enum` buttons (it ignores `oneOf`,
+                          and effect-acp strips `enum` from an array field, so a Kimi multi-select
+                          becomes a string field with `enum` and an "Options:" line), and maps the
+                          answer back (Kimi keeps only a declared label; typed text is matched by
+                          exact label, an option number when no label has a digit, or a yes word for
+                          the one safe "(Recommended)" option, never by prefix; no match passes
+                          unchanged),
                           relay-process.ts runs the agent and passes both streams. Installed by
                           `ais gateway t3-acp` (identities/t3-acp-relay.ts: launchers in
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).

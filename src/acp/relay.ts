@@ -77,7 +77,7 @@ export interface RelayOptions {
   answerIdlePermissions?: boolean;
   /**
    * Whether an `elicitation/create` question form is rewritten into the shape T3 Code shows as option buttons, and the
-   * answer mapped back (question-form.ts). On for ZCode only.
+   * answer mapped back (question-form.ts). On for ZCode and Kimi Code only.
    */
   questionForms?: boolean;
 }
@@ -242,7 +242,7 @@ export class AcpRelay {
     const result = obj(msg.result);
     if (key === undefined || !map || !result) return undefined;
     this.forms.delete(key);
-    return JSON.stringify({ ...msg, result: fromButtonAnswer(result, map) });
+    return JSON.stringify({ ...msg, result: fromButtonAnswer(result, map, () => this.opts.log?.("acp-relay: a typed question answer matches no option, so the agent gets it as typed")) });
   }
 
   private trackClient(line: string): void {

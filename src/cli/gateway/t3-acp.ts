@@ -46,6 +46,11 @@ export async function runT3AcpCommand(args: string[], flags: ParsedArgs["flags"]
   deps.out(r.changed ? "t3-acp: done; sessions started from now on use the relay (a running agent keeps going as it is)" : "t3-acp: already in place");
 }
 
+/** Agents whose question forms the relay rewrites for T3 (question-form.ts): ZCode and Kimi Code only, the shapes measured. */
+export function questionFormsFor(agentId: string): boolean {
+  return agentId === ZCODE_AGENT_ID || agentId === "kimi-code";
+}
+
 /**
  * `ais __acp_relay <agentId> [--binary=<executable> | --fallback=<executable>] [agent arguments]`: what a launcher starts.
  * Takes the agent's place on stdin and stdout and runs the agent T3 Code installed behind the relay; with no install
@@ -77,5 +82,5 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   const adapter = adapterFor(agentId, env);
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
-  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const, questionForms: true } : {}) });
+  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}) });
 }
