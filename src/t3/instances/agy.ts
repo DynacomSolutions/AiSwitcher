@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import net from "node:net";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { BLOCKED_CONNECT_HOSTS } from "../../gateway/connect-guard.ts";
 
 /**
@@ -295,3 +296,26 @@ export function noProxyNames(value: string): string[] {
 
 /** The gate of the google form in a pod: with `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync. The cluster chart sets it after the fixed image is live. */
 export const AGY_PASSTHROUGH_GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
+
+/**
+ * The switch of the native form (T3's own `antigravity` driver), read from the environment of the sync and of the audit. Its value is
+ * the absolute path of the adapter that T3 starts as `<path> --uid=`. Not set or empty: the entries of the `-acp` forms stay.
+ */
+export const AGY_NATIVE_BIN_ENV = "AIS_GATEWAY_AGY_NATIVE_BIN";
+/** The variable of a native entry that names its gateway app. The adapter reads it. */
+export const AGY_APP_ENV = "AIS_GATEWAY_AGY_APP";
+/** The only `config.authMethod` of a native entry: agy answers it from the placeholder login of its own pod. */
+export const AGY_NATIVE_AUTH_METHOD = "oauth-personal";
+/** The login file T3's usage probe reads. With it, the T3 server calls Google with the token in it. */
+export const AGY_T3_LOGIN_FILE = "acp_token.json";
+
+/** The value of the native switch: undefined when not set or empty, else an absolute path. Anything else throws. */
+export function agyNativeBin(raw: string | undefined): string | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (!isAbsolute(value)) throw new Error(`${AGY_NATIVE_BIN_ENV} must be an absolute path (got a relative value); nothing is changed`);
+  return value;
+}
+
+/** The folder where the T3 server keeps the profile of one `antigravity` instance: `<T3 base dir>/userdata/providers/antigravity/<sha256 hex of the id>/antigravity-acp`. */
+export const t3AntigravityProfileDir = (t3Home: string, instanceId: string): string => join(t3Home, "userdata", "providers", "antigravity", createHash("sha256").update(instanceId).digest("hex"), "antigravity-acp");

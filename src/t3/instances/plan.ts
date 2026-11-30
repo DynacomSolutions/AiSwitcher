@@ -3,7 +3,8 @@
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
 //   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
-//   kimi, zai, gemini: ACP only, `t3-<provider>-<x>-acp`
+//   kimi, zai:     ACP only, `t3-<provider>-<x>-acp`
+//   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
@@ -19,7 +20,12 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity";
+
+/** What changes the plan. `geminiNative`: Gemini is one T3 `antigravity` driver entry (no `-acp` twin). Off: nothing changes. */
+export interface PlanOptions {
+  geminiNative?: boolean;
+}
 
 export interface PlannedInstance {
   id: string;
@@ -47,11 +53,14 @@ const PROVIDERS: Record<string, ProviderShape> = {
   gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
 };
 
+const NATIVE_GEMINI: ProviderShape = { kinds: [{ kind: "antigravity", suffix: "" }] };
+const shapeOf = (provider: string, opts: PlanOptions): ProviderShape | undefined => (provider === "gemini" && opts.geminiNative ? NATIVE_GEMINI : PROVIDERS[provider]);
+
 const baseId = (provider: string, shape: ProviderShape, who: string): string => (who === "pool" && shape.barePool ? `${provider}-pool` : `t3-${provider}-${who}`);
 
 /** Who the app serves, or undefined when it is not a T3 app of a known provider. */
-function appWho(app: GatewayApp): string | undefined {
-  const shape = PROVIDERS[app.provider];
+function appWho(app: GatewayApp, opts: PlanOptions = {}): string | undefined {
+  const shape = shapeOf(app.provider, opts);
   if (!shape || app.state !== "active") return undefined;
   const who = app.target.kind === "pool" ? "pool" : app.target.identity;
   if (!who || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(who)) return undefined;
@@ -70,11 +79,11 @@ export function instanceIdsForApp(app: GatewayApp): string[] {
 }
 
 /** The instances the live app list asks for. Sorted by id. */
-export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] {
+export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions = {}): PlannedInstance[] {
   const byId = new Map<string, PlannedInstance>();
   for (const app of apps) {
-    const who = appWho(app);
-    const shape = PROVIDERS[app.provider];
+    const who = appWho(app, opts);
+    const shape = shapeOf(app.provider, opts);
     if (!who || !shape) continue;
     for (const k of shape.kinds) {
       const id = `${baseId(app.provider, shape, who)}${k.suffix}`;
@@ -93,9 +102,11 @@ const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi
 /**
  * True for an instance id this tool owns: a pool id or `t3-<provider>-...` of a known provider. Usage-only (`-usage`) and
  * ZCode (`t3-zcode-*`) instances are never owned. A kimi, zai or gemini id must end in `-acp` (the sync only makes those).
+ * With `geminiNative` a gemini id is owned with or without `-acp`: the native entry has no suffix, and the `-acp` ones are stale.
  */
-export function isManagedInstanceId(id: string): boolean {
+export function isManagedInstanceId(id: string, opts: PlanOptions = {}): boolean {
   if (!MANAGED.test(id) || id.endsWith("-usage")) return false;
+  if (opts.geminiNative && id.startsWith("t3-gemini-")) return true;
   if (/^t3-(?:kimi|zai|gemini)-/.test(id)) return id.endsWith("-acp");
   return true;
 }

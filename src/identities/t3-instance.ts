@@ -63,6 +63,8 @@ export interface SettingsBatch {
   settings: Json;
   /** Instance ids this run set or removed. Only these are merged into the file when it is flushed. */
   dirty: Set<string>;
+  /** Top-level settings keys this run sets (for example `enableProviderUpdateChecks`). They are merged into the file when it is flushed. */
+  topLevel?: Record<string, unknown>;
 }
 
 export async function loadSettingsBatch(settingsPath: string): Promise<SettingsBatch> {
@@ -76,7 +78,8 @@ export async function loadSettingsBatch(settingsPath: string): Promise<SettingsB
  * when the result differs. Anything T3 or another tool changed since the batch was loaded stays. Returns the backup path.
  */
 export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number): Promise<string | undefined> {
-  if (batch.dirty.size === 0) return undefined;
+  const top = batch.topLevel ?? {};
+  if (batch.dirty.size === 0 && Object.keys(top).length === 0) return undefined;
   const text = await readText(settingsPath);
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
   const instances = { ...obj(fresh.providerInstances) };
@@ -85,9 +88,10 @@ export async function flushSettingsBatch(settingsPath: string, batch: SettingsBa
     if (mine[id] === undefined) delete instances[id];
     else instances[id] = mine[id];
   }
-  if (stable(instances) === stable(obj(fresh.providerInstances) ?? {})) return undefined;
-  fresh.providerInstances = instances;
-  return writeSettings(settingsPath, text, fresh, backupsDir, now);
+  const next: Json = { ...fresh, ...top };
+  if (stable(instances) !== stable(obj(fresh.providerInstances) ?? {})) next.providerInstances = instances;
+  if (stable(next) === stable(fresh)) return undefined;
+  return writeSettings(settingsPath, text, next, backupsDir, now);
 }
 
 export interface T3InstanceResult {
