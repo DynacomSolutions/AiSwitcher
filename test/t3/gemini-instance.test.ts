@@ -128,14 +128,15 @@ describe("gemini plan", () => {
       [PIN_ID, "acp-gemini"],
       [POOL_ID, "acp-gemini"],
     ]);
-    expect(instanceIdsFor("gemini", "pool")).toEqual([POOL_ID]);
+    // The lookup also lists the native id (no suffix): a node holds one of the two forms.
+    expect(instanceIdsFor("gemini", "pool")).toEqual([POOL_ID, "t3-gemini-pool"]);
     expect(instanceIdsForApp(PIN)).toEqual([PIN_ID]);
     expect(parseInstanceId(PIN_ID)).toEqual({ provider: "gemini", who: "org" });
   });
-  test("only the -acp id is managed", () => {
+  test("only the -acp id is managed (without the native switch), and both forms parse", () => {
     expect(isManagedInstanceId(POOL_ID)).toBe(true);
     expect(isManagedInstanceId("t3-gemini-pool")).toBe(false);
-    expect(parseInstanceId("t3-gemini-pool")).toBeUndefined();
+    expect(parseInstanceId("t3-gemini-pool")).toEqual({ provider: "gemini", who: "pool" });
   });
   test("a revoked app makes no instance", () => {
     expect(planT3Instances([{ ...POOL, state: "revoked" }])).toEqual([]);
@@ -891,5 +892,17 @@ describe("agy upgrade", () => {
     expect(await hasGeminiT3Instance({ home, env: {} })).toBe(true);
     const plan = await planUpgrades([{ ...spec, presence: () => hasGeminiT3Instance({ home, env: {} }) }], async () => false);
     expect(plan.planned.map((p) => p.spec.cfg.toolName)).toEqual(["agy"]);
+  });
+  test("a host whose T3 settings hold a native gemini instance counts the same as one with an -acp instance", async () => {
+    const w = async (ids: string[]) => writeFile(settingsPath, JSON.stringify({ providerInstances: Object.fromEntries(ids.map((id) => [id, { driver: "antigravity" }])) }));
+    await w(["t3-gemini-pool"]);
+    expect(await hasGeminiT3Instance({ home, env: {} })).toBe(true);
+    await w(["t3-gemini-org"]);
+    expect(await hasGeminiT3Instance({ home, env: {} })).toBe(true);
+    await w(["t3-gemini-org-acp"]);
+    expect(await hasGeminiT3Instance({ home, env: {} })).toBe(true);
+    // Not Gemini instances: a usage twin and other tools.
+    await w(["t3-gemini-org-usage", "t3-kimi-org-acp", "t3-kimi-org"]);
+    expect(await hasGeminiT3Instance({ home, env: {} })).toBe(false);
   });
 });

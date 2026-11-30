@@ -62,7 +62,7 @@ describe("native gemini plan", () => {
     expect(isManagedInstanceId(POOL_ID, { geminiNative: true })).toBe(true);
     expect(isManagedInstanceId(OLD_POOL, { geminiNative: true })).toBe(true);
     expect(isManagedInstanceId("t3-gemini-pool-usage", { geminiNative: true })).toBe(false);
-    expect(instanceIdsFor("gemini", "pool")).toEqual([OLD_POOL]);
+    expect(instanceIdsFor("gemini", "pool")).toEqual([OLD_POOL, POOL_ID]);
   });
 });
 

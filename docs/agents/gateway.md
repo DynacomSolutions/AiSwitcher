@@ -456,6 +456,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `GOOGLE_API_KEY`, `HTTPS_PROXY` or `https_proxy`, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
   exists in the T3 profile folder above. It prints the path of that file, never its content. A native row has no base URL host and
   no token evidence: `host` and `token` read `none`. The audit of the `-acp` forms is unchanged.
+  The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
+  `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes
+  `ais upgrade` install `agy`) treat both forms alike. The plan, the sync and the removal rule still choose one form by the switch.
 - **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
   source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
