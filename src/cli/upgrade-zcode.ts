@@ -110,6 +110,16 @@ export interface ZcodeInstallDeps {
   renameFn?: (from: string, to: string) => Promise<void>;
 }
 
+const VERSION_DIR = /^\d+\.\d+\.\d+$/;
+const versionParts = (v: string): number[] => v.split(".").map((n) => Number.parseInt(n, 10));
+/** Orders two `x.y.z` folder names, oldest first. */
+export function compareZcodeVersions(a: string, b: string): number {
+  const x = versionParts(a);
+  const y = versionParts(b);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return (x[i] ?? 0) - (y[i] ?? 0);
+  return 0;
+}
+
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** The shim text: runs the bundle with Node, and gives the ACP server its built-in provider table unless the caller set one. */
@@ -205,10 +215,9 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
         await rm(shim, { force: true });
         throw err;
       }
-      // Older bundles are no longer used: keep the current version only.
-      for (const entry of await readdir(root)) {
-        if (/^\d+\.\d+\.\d+$/.test(entry) && entry !== ZCODE_APP_VERSION) await rm(join(root, entry), { recursive: true, force: true });
-      }
+      // A running session may still use the previous bundle: keep the current and the previous version, and delete older ones only.
+      const older = (await readdir(root)).filter((e) => VERSION_DIR.test(e) && compareZcodeVersions(e, ZCODE_APP_VERSION) < 0).sort(compareZcodeVersions);
+      for (const entry of older.slice(0, -1)) await rm(join(root, entry), { recursive: true, force: true });
     } catch (err) {
       await rm(staged, { recursive: true, force: true });
       throw err;

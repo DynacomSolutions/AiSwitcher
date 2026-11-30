@@ -7,6 +7,7 @@ import { spawnCaptured } from "../../src/shared/exec.ts";
 import { t3Paths } from "../../src/identities/t3-anthropic-proxy.ts";
 import { hasZaiT3Instance } from "../../src/t3/instances/present.ts";
 import {
+  compareZcodeVersions,
   defaultZcodeInstallDeps,
   extractArMember,
   installZcodeRelease,
@@ -126,12 +127,22 @@ describe("installZcodeRelease", () => {
     expect(shim).toContain("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE");
   });
 
-  test("a second run gives the same result (idempotent) and prunes an older bundle", async () => {
+  test("a second run gives the same result (idempotent) and keeps the previous bundle", async () => {
     await mkdir(join(root, "1.0.0"), { recursive: true });
     await installZcodeRelease(deps());
     await installZcodeRelease(deps());
-    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
+    expect((await readdir(root)).sort()).toEqual(["1.0.0", ZCODE_APP_VERSION]);
     expect(await readdir(bin)).toEqual(["zcode"]);
+  });
+
+  test("prune keeps the current and the previous version and deletes older ones", async () => {
+    const [major] = ZCODE_APP_VERSION.split(".").map(Number) as [number];
+    const previous = `${major - 1}.20.0`;
+    const newer = `${major + 1}.0.0`;
+    for (const v of ["0.1.0", `${major - 1}.3.0`, previous, newer]) await mkdir(join(root, v), { recursive: true });
+    await installZcodeRelease(deps());
+    // The previous version is the highest one below the current (compared by number, not text); a newer folder is left alone.
+    expect((await readdir(root)).sort(compareZcodeVersions)).toEqual([previous, ZCODE_APP_VERSION, newer]);
   });
 
   test("a failure between the two swap steps keeps the working install and leaves nothing behind", async () => {
