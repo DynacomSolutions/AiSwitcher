@@ -181,7 +181,10 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         const { json } = await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens${tool ? `?provider=${tool}` : ""}`);
         const named = namedIdentity(json, local, given);
         if (named === undefined) {
-          deps.out(`revoked on the gateway: agent token for "${given}". The gateway did not name the identity and "${given}" is no canonical name, so no folder or ~/.secrets entry was cleared. Run it again with the canonical name.`);
+          // A mint that the gateway did not name wrote its keys under the name typed, so those keys go. No folder is cleared: an alias can match another identity.
+          for (const provider of tool ? [tool] : GATEWAY_PROVIDERS) await removeSecretsKey(agentTokenKey(provider, given), secretsPath);
+          if (tool === undefined) await removeSecretsKey(legacyAgentTokenKey(given), secretsPath);
+          deps.out(`revoked on the gateway: agent token for "${given}". The gateway did not name the identity and "${given}" is no canonical name, so no folder was cleared. The ~/.secrets entries under "${given}" were removed. Run it again with the canonical name to clear the folders.`);
           return;
         }
         for (const m of local.matches) {

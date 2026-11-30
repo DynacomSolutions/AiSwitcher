@@ -186,6 +186,19 @@ describe("agent-token", () => {
     expect(fileToken(grok)).toBe(tokenFor("grok"));
     expect(readFileSync(join(kimi, "ais-browser-token"), "utf8")).toBe("keep");
   });
+  test("a revoke by alias on a gateway that names no identity removes the keys under the typed name", async () => {
+    const matches: Match[] = [{ provider: "kimi", dir: join(dir, "kimi-wolf"), name: "wolf" }];
+    mintedIdentity = undefined;
+    await run("browser agent-token w", async () => ({ name: "wolf", matches }));
+    expect(secretsText()).toContain(agentTokenKey("kimi", "w"));
+    writeFileSync(secrets, `${secretsText()}${legacyAgentTokenKey("w")}=old-shared-value\n${agentTokenKey("kimi", "wolf")}=keep\n`, { mode: 0o600 });
+    await run("browser agent-token w --revoke", async () => ({ name: "wolf", matches }));
+    expect(secretsText()).not.toContain(agentTokenKey("kimi", "w") + "=");
+    expect(secretsText()).not.toContain(legacyAgentTokenKey("w") + "=");
+    // The key of the canonical identity is another key and stays.
+    expect(secretsText()).toContain(`${agentTokenKey("kimi", "wolf")}=keep`);
+    expect(out.join("\n")).toContain("no folder was cleared");
+  });
   test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
     const mine = join(dir, "claude-work");
     const other = join(dir, "kimi-other");
