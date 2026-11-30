@@ -8,6 +8,19 @@ import { questionFormsFor } from "../../src/cli/gateway/t3-acp.ts";
 // multi-select is an array with `items.anyOf`). The reply Kimi reads (`elicitationResponseToQuestionAnswers`) is
 // `{action: "accept", content: {q<i>: <option label>}}`; a value that is not a declared label is dropped, and an accept
 // with no kept answer is the tool result `User dismissed the question without answering.` Synthetic text only.
+// Vendored, minimal: the keys of effect-acp's `ElicitationPropertySchema` in T3 Code v0.1.7
+// (packages/effect-acp/src/_generated/schema.gen.ts). A key outside its type's list is stripped when T3 decodes the request.
+const T3_017_PROPERTY_KEYS: Record<string, readonly string[]> = {
+  string: ["type", "title", "description", "minLength", "maxLength", "pattern", "format", "default", "enum", "oneOf", "_meta"],
+  array: ["type", "title", "description", "minItems", "maxItems", "items", "default", "_meta"],
+};
+/** What T3 0.1.7 keeps of a property after decoding, and the options its card builds from it (a top-level `enum` only). */
+function t3Decoded017(property: Record<string, unknown>): { kept: Record<string, unknown>; options: string[] } {
+  const allowed = T3_017_PROPERTY_KEYS[String(property.type)] ?? [];
+  const kept = Object.fromEntries(Object.entries(property).filter(([k]) => allowed.includes(k)));
+  return { kept, options: Array.isArray(kept.enum) ? (kept.enum as string[]) : [] };
+}
+
 const OPTIONS = [
   { const: "Approve 20 jobs (Recommended)", title: "Approve 20 jobs (Recommended)", description: "Raise the limit to 20." },
   { const: "Keep current limit", title: "Keep current limit", description: "Stay at 10." },
@@ -59,7 +72,6 @@ describe("Kimi question forms", () => {
     for (const [typed, want] of [
       ["keep current limit", "Keep current limit"],
       ["  Approve 20 jobs  ", "Approve 20 jobs (Recommended)"],
-      ["2", "Keep current limit"],
       ["yes", "Approve 20 jobs (Recommended)"],
       ["Yes please", "Approve 20 jobs (Recommended)"],
     ] as const) {
@@ -83,19 +95,35 @@ describe("Kimi question forms", () => {
     expect(JSON.parse(r.fromClient(accept(7, { q0: "keep" }))!).result.content).toEqual({ q0: "keep" });
   });
 
-  test("a form with several questions maps each answer; a multi-select offers its options and returns labels", async () => {
+  test("a multi-select is offered as a string field with enum, which T3 0.1.7 keeps and shows as options", async () => {
     const { r } = relay();
     const form = JSON.parse(kimiForm(8));
     form.params.requestedSchema.properties.q1 = { type: "array", title: "Scenes", minItems: 1, items: { anyOf: [{ const: "Intro", title: "Intro" }, { const: "Outro", title: "Outro" }] } };
     form.params.requestedSchema.required = ["q0", "q1"];
+    form.params.message = "May I use more render jobs?\nWhich scenes?";
     const out = JSON.parse((await r.fromAgent(JSON.stringify(form)))[0]!);
-    // T3 0.1.7 reads a top-level enum of any field; newer T3 reads items.enum for a multi-select.
-    expect(out.params.requestedSchema.properties.q1.items).toEqual({ type: "string", enum: ["Intro", "Outro"] });
-    expect(out.params.requestedSchema.properties.q1.enum).toEqual(["Intro", "Outro"]);
-    expect(out.params.requestedSchema.properties.q1.type).toBe("array");
-    expect(out.params.requestedSchema.properties.q1.minItems).toBe(1);
-    const back = JSON.parse(r.fromClient(accept(8, { q0: "1", q1: ["Outro", "Intro"] }))!);
-    expect(back.result.content).toEqual({ q0: "Approve 20 jobs (Recommended)", q1: ["Outro", "Intro"] });
+    const q1 = out.params.requestedSchema.properties.q1;
+    expect(q1).toEqual({ type: "string", title: "Scenes", description: "Which scenes?\nOptions: Intro, Outro", enum: ["Intro", "Outro"] });
+    expect(out.params.requestedSchema.required).toEqual(["q0", "q1"]);
+    // With T3 0.1.7's own property schema: nothing is stripped, and the card gets both options.
+    expect(t3Decoded017(q1)).toEqual({ kept: q1, options: ["Intro", "Outro"] });
+    // The shape Kimi sent would show no options at all: an array field has no `enum` in T3 0.1.7.
+    expect(t3Decoded017({ ...q1, type: "array", items: { type: "string", enum: ["Intro", "Outro"] } }).options).toEqual([]);
+    expect(t3Decoded017(JSON.parse(kimiForm()).params.requestedSchema.properties.q0).options).toEqual([]);
+    expect(t3Decoded017(out.params.requestedSchema.properties.q0).options).toEqual(["Approve 20 jobs (Recommended)", "Keep current limit"]);
+    // A picked label reaches Kimi as a one-item list; a typed list as several; a list answer is de-duplicated.
+    expect(JSON.parse(r.fromClient(accept(8, { q0: "keep current limit", q1: "Outro" }))!).result.content).toEqual({ q0: "Keep current limit", q1: ["Outro"] });
+    await r.fromAgent(JSON.stringify(form));
+    expect(JSON.parse(r.fromClient(accept(8, { q1: ["Outro", "Intro", "Outro"] }))!).result.content).toEqual({ q1: ["Outro", "Intro"] });
+  });
+
+  test("a form without a message line for each question keeps only the title and options", async () => {
+    const { r } = relay();
+    const form = JSON.parse(kimiForm(8));
+    form.params.requestedSchema.properties.q1 = { type: "array", title: "Scenes", description: "Pick scenes", items: { anyOf: [{ const: "Intro", title: "Intro" }] } };
+    form.params.message = "one line only";
+    const q1 = JSON.parse((await r.fromAgent(JSON.stringify(form)))[0]!).params.requestedSchema.properties.q1;
+    expect(q1.description).toBe("Pick scenes\nOptions: Intro");
   });
 
   test("cancel, decline and an unknown request id pass unchanged", async () => {
@@ -143,7 +171,7 @@ describe("Kimi question forms", () => {
     await r.fromAgent(kimiForm(7));
     await r.fromAgent(JSON.stringify(second));
     expect(JSON.parse(r.fromClient(accept(8, { q0: "yes" }))!).result.content).toEqual({ q0: "Red (Recommended)" });
-    expect(JSON.parse(r.fromClient(accept(7, { q0: "2" }))!).result.content).toEqual({ q0: "Keep current limit" });
+    expect(JSON.parse(r.fromClient(accept(7, { q0: "keep current limit" }))!).result.content).toEqual({ q0: "Keep current limit" });
     expect((r as unknown as { forms: Map<string, unknown> }).forms.size).toBe(0);
   });
 });
@@ -173,6 +201,29 @@ describe("typed text matching", () => {
     expect(matchChoice("yes", ["A", "B"])).toBeUndefined();
     expect(matchChoice("yes", ["A (Recommended)", "B (Recommended)"])).toBeUndefined();
     for (const w of ["yes", "y", "ok", "okay", "approve", "approved", "go", "go ahead", "sure", "yes please", " YES "]) expect(matchChoice(w, ["A", "B (Recommended)"])).toBe("B (Recommended)");
+  });
+
+  test("a yes word is not mapped when another label holds it, or the Recommended label is negative", () => {
+    expect(matchChoice("approve", ["Approve all", "Reject (Recommended)"])).toBeUndefined();
+    expect(matchChoice("go", ["Go back", "Delete all (Recommended)"])).toBeUndefined();
+    expect(matchChoice("yes", ["No (Recommended)", "Yes, but later"])).toBeUndefined();
+    for (const neg of ["Do not ship", "Keep it", "Stop now", "Cancel it", "Decline", "Deny access", "Don't ship", "Reject it"]) expect(matchChoice("yes", [`${neg} (Recommended)`, "Other"])).toBeUndefined();
+    expect(matchChoice("yes", ["Ship now (Recommended)", "Nothing"])).toBe("Ship now (Recommended)");
+    expect(matchChoice("ok", ["Notify (Recommended)", "Later"])).toBe("Notify (Recommended)");
+  });
+
+  test("an option number is not used when any label holds a digit", () => {
+    expect(matchChoice("option 2", ["Option 2: fast", "Option 1: slow"])).toBeUndefined();
+    expect(matchChoice("#1", ["#2 hotfix", "#1 rollback"])).toBeUndefined();
+    expect(matchChoice("2", ["v2 release", "v1 release"])).toBeUndefined();
+    expect(matchChoice("1", ["Fast", "Slow v1"])).toBeUndefined();
+    expect(matchChoice("#1 rollback", ["#2 hotfix", "#1 rollback"])).toBe("#1 rollback");
+  });
+
+  test("inner spaces are collapsed, and the full label is tried before the label without Recommended", () => {
+    expect(matchChoice("keep   current\tlimit", ["Keep current limit", "Stop"])).toBe("Keep current limit");
+    expect(matchChoice("ship", ["Ship (Recommended)", "Ship"])).toBe("Ship");
+    expect(matchChoice("ship (recommended)", ["Ship (Recommended)", "Ship"])).toBe("Ship (Recommended)");
   });
 
   test("an exact label wins over a yes word, case and spaces ignored, with or without the Recommended suffix", () => {

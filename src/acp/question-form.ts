@@ -108,10 +108,13 @@ function choiceLabels(list: unknown): Map<string, string> {
 /**
  * Kimi Code (@moonshot-ai/kimi-code 2.5.2, acp-server `questionRequestToElicitationParams`) asks AskUserQuestion with a
  * form of fields `q<i>`: a string with `oneOf` {const, title, description}, or for a multi-select an array with
- * `items.anyOf`. T3 0.1.7 reads button choices from a top-level `enum` only (measured in its v0.1.7 source,
- * packages/provider-acp adapter.ts), so `oneOf` shows as free text with no options. The field is rewritten with `enum`
- * (a multi-select also gets `items.enum`, which T3 from 7 Nov 2026 reads as a multi-select); the title, description, `required` and `minItems` stay. Kimi keeps an
- * answer only when it is a declared label (`elicitationResponseToQuestionAnswers`), see fromButtonAnswer.
+ * `items.anyOf`. T3 0.1.7 decodes the request with effect-acp first (its `ElicitationPropertySchema`: a string field
+ * may carry `enum` and `oneOf`, an array field has no `enum` key, so a top-level `enum` on it is stripped), then builds
+ * card options from a top-level `enum` only (v0.1.7 source, packages/provider-acp adapter.ts). So `oneOf` shows as free
+ * text with no options, and an array field shows no options at all. Each field is rewritten as `type: "string"` with
+ * `enum`. A multi-select therefore offers one pick, its options are also listed in the description ("Options: A, B, C")
+ * so a typed answer can name several, and fromKimiAnswer turns the answer back into a list. Title and `required` stay.
+ * Kimi keeps an answer only when it is a declared label (`elicitationResponseToQuestionAnswers`), see fromButtonAnswer.
  */
 function toKimiForm(params: Json, schema: Json, props: Json): { params: Json; map: FormMap } | undefined {
   const ids = Object.keys(props);
@@ -131,41 +134,61 @@ function toKimiForm(params: Json, schema: Json, props: Json): { params: Json; ma
       const items = obj(field.items);
       const choices = choiceLabels(items?.anyOf);
       if (!items || choices.size === 0) return undefined;
-      // T3 0.1.7 reads a top-level `enum` of any field (one pick, as a string); newer T3 reads `items.enum` (many picks).
       const labels = [...choices.keys()];
-      properties[id] = { ...field, enum: labels, items: { type: "string", enum: labels } };
+      const { type: _t, items: _i, minItems: _min, maxItems: _max, enum: _e, description, ...rest } = field;
+      const question = questionText(params, ids.length, ids.indexOf(id));
+      const lines = [question, typeof description === "string" && description.trim() !== "" ? description : undefined, `Options: ${labels.join(", ")}`];
+      properties[id] = { ...rest, type: "string", description: lines.filter((l) => l !== undefined).join("\n"), enum: labels };
       map.set(id, { zcodeId: id, choices, kimi: "multi" });
     } else return undefined;
   }
   return { params: { ...params, requestedSchema: { ...schema, properties } }, map };
 }
 
+/** The question text of field `index` from the form message (Kimi joins the question texts with a newline), if clear. */
+function questionText(params: Json, count: number, index: number): string | undefined {
+  const message = text(params.message);
+  if (message === undefined) return undefined;
+  if (count === 1) return message;
+  const lines = message.split("\n");
+  return lines.length === count ? lines[index] : undefined;
+}
+
 const RECOMMENDED = /\s*\(\s*recommended\s*\)\s*$/i;
 const YES = new Set(["yes", "y", "ok", "okay", "approve", "approved", "go", "go ahead", "sure", "yes please"]);
-const clean = (v: string): string => v.trim().toLowerCase();
+const NEGATIVE = ["no", "not", "reject", "cancel", "stop", "don't", "decline", "deny", "keep"];
+const clean = (v: string): string => v.trim().toLowerCase().replace(/\s+/g, " ");
+const hasWord = (haystack: string, word: string): boolean => new RegExp(`(?<![\\p{L}\\p{N}])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(haystack);
 
 /**
  * The declared option that a typed answer names, or undefined. Kimi accepts only its own labels, so typed text is
  * mapped with three rules only, tried in this order, and a rule that finds two candidates is no match:
- * (a) the label itself, case and surrounding spaces ignored, also without a trailing "(Recommended)";
- * (b) an option number ("2", "option 2", "#2"), only when no label starts with a digit;
- * (c) a lone yes word, for the one option marked "(Recommended)" (none or two options: no match).
+ * (a) the label itself, case and spaces ignored; the full label first, then the label without a trailing "(Recommended)";
+ * (b) an option number ("2", "option 2", "#2"), only when no label contains a digit;
+ * (c) a lone yes word, for the one option marked "(Recommended)", only when no other label holds that word as a whole
+ *     word and the Recommended label holds no negative word (no, not, reject, cancel, stop, don't, decline, deny, keep).
  * There is no prefix or fuzzy matching, and a negative word is never mapped.
  */
 export function matchChoice(typed: string, labels: string[]): string | undefined {
   const t = clean(typed);
   if (t === "") return undefined;
-  const exact = labels.filter((l) => clean(l) === t || clean(l.replace(RECOMMENDED, "")) === t);
-  if (exact.length === 1) return exact[0];
-  if (exact.length > 1) return undefined;
-  if (!labels.some((l) => /^\s*\d/.test(l))) {
+  const full = labels.filter((l) => clean(l) === t);
+  if (full.length > 0) return full.length === 1 ? full[0] : undefined;
+  const bare = labels.filter((l) => clean(l.replace(RECOMMENDED, "")) === t);
+  if (bare.length > 0) return bare.length === 1 ? bare[0] : undefined;
+  if (!labels.some((l) => /\d/.test(l))) {
     const index = /^(?:option\s+|#)(\d{1,3})$|^(\d{1,3})$/.exec(t);
     const n = index ? Number(index[1] ?? index[2]) : undefined;
     if (n !== undefined) return labels[n - 1];
   }
   if (YES.has(t)) {
     const recommended = labels.filter((l) => /\(\s*recommended\s*\)/i.test(l));
-    if (recommended.length === 1) return recommended[0];
+    if (recommended.length !== 1) return undefined;
+    const pick = recommended[0]!;
+    if (labels.some((l) => l !== pick && hasWord(clean(l), t))) return undefined;
+    const body = clean(pick.replace(RECOMMENDED, ""));
+    if (NEGATIVE.some((w) => hasWord(body, w))) return undefined;
+    return pick;
   }
   return undefined;
 }
@@ -199,7 +222,7 @@ export function fromKimiAnswer(result: Json, map: FormMap, onUnmatched?: (id: st
   for (const [qid, q] of map) {
     const picked = content[qid];
     if (q.kimi === "multi") {
-      // T3 0.1.7 has no multi-select card and answers with one string; a newer T3 answers with a list.
+      // T3 0.1.7 shows the field as a string with `enum` (one pick, or typed text) and answers with one string.
       if (typeof picked === "string" && picked.trim() !== "") {
         const parts = kimiParts(picked, q);
         if (parts) out[qid] = parts;
@@ -216,7 +239,7 @@ export function fromKimiAnswer(result: Json, map: FormMap, onUnmatched?: (id: st
         if (v === undefined) onUnmatched?.(qid);
         return [v ?? p];
       });
-      if (values.length > 0) out[qid] = values;
+      if (values.length > 0) out[qid] = [...new Set(values)];
       continue;
     }
     if (typeof picked !== "string" || picked.trim() === "") continue;
