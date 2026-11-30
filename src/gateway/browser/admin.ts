@@ -109,7 +109,7 @@ export function registerBrowserAdmin(hono: Hono, deps: BrowserDeps): void {
     const t = generateToken();
     await store.addAgentToken({ identity: canonical, prefix: t.prefix, hash: t.hash, createdAt: deps.now().toISOString() });
     // The only time the token is ever returned.
-    return c.json({ token: t.token });
+    return c.json({ token: t.token, identity: canonical });
   });
 
   hono.delete("/browser/agents/:identity/tokens", async (c) => {

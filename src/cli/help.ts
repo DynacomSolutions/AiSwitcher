@@ -163,7 +163,7 @@ export const HELP: Record<string, HelpNode> = {
     },
   },
   browser: {
-    usage: "ais browser approve|list|revoke|agent-token|extension|headers|codex-config|mcp|upload ...",
+    usage: "ais browser approve|list|revoke|agent-token|extension|headers|mcp-config|codex-config|mcp|upload ...",
     desc: "AIS Browser: bind Chrome extensions to an identity or swap pool; agent tokens",
     examples: ["ais browser approve ABCD2345 --identity=work --name=work-chrome"],
     subs: {
@@ -171,20 +171,24 @@ export const HELP: Record<string, HelpNode> = {
       list: sub("ais browser list [--json]", "List browser bindings"),
       revoke: sub("ais browser revoke <name>", "Revoke a browser binding and drop its connection"),
       "agent-token": sub(
-        "ais browser agent-token <identity> [--revoke]",
-        "Mint an agent token (replacing any earlier one); written to <configDir>/ais-browser-token (0600) for claude and codex and to ~/.secrets as AIS_BROWSER_AGENT_<IDENTITY>_TOKEN, never printed. --revoke removes it",
+        "ais browser agent-token <identity> [--tool=<provider>] [--revoke]",
+        "Mint an agent token (replacing any earlier one); written to <configDir>/ais-browser-token (0600) in the registry folder of every provider that has the identity (claude, codex, kimi, grok, zai, opencode; --tool limits it to one) and to ~/.secrets as AIS_BROWSER_AGENT_<IDENTITY>_TOKEN, never printed. A Gemini login has no folder: it gets the server token and ~/.secrets only. --revoke removes it",
       ),
       extension: sub(
         "ais browser extension path | update [--from=<zip>]",
         "path prints the folder to Load unpacked (~/.ais/browser-extension); update installs the latest ais-browser-extension.zip release asset there atomically (gh, else GITHUB_TOKEN/GH_TOKEN), or --from=<zip> for a local file",
       ),
       headers: sub(
-        "ais browser headers [--tool=claude|codex] [--config-dir=<dir>] [--reveal]",
-        "Prints the JSON headers (bearer token of the session's identity or pool member, session id, session name, chat id, pool) for the gateway MCP endpoint /browser/mcp. Claude runs it as headersHelper of the shared-skills plugin, Codex as http_headers_helper. Prints {} for a folder with no identity, a Kimi or Z.ai folder, or no token. Plain `ais browser headers` masks the bearer token (first 4 characters, then an ellipsis): use it to inspect. With --tool or --reveal it prints the real token: only the Claude and Codex helper entries use that form. Agents must never run the helper form or --reveal by hand",
+        "ais browser headers [--tool=<provider>] [--config-dir=<dir>] [--reveal]",
+        "Prints the JSON headers (bearer token of the session's identity or pool member, session id, session name, chat id, pool) for the gateway MCP endpoint /browser/mcp. Claude runs it as headersHelper of the shared-skills plugin, Codex as http_headers_helper. Prints {} for a folder with no identity, a T3 folder of another provider, or no token. A tool reads only its own identity registry. Plain `ais browser headers` masks the bearer token (first 4 characters, then an ellipsis): use it to inspect. With --tool or --reveal it prints the real token: only the Claude and Codex helper entries use that form. Agents must never run the helper form or --reveal by hand",
+      ),
+      "mcp-config": sub(
+        "ais browser mcp-config --tool=<provider>|all [<folder>...] [--check] [--remove] [--pod] [--token-file=<path>] [--gateway=<url>]",
+        "Writes the ais-browser MCP server in the config file of each agent folder, in the shape its client reads: Codex and Grok config.toml block, OpenCode opencode.json, Kimi mcp.json, Z.ai crush.json, Gemini (agy) mcp_config.json. No token is written, except the 0600 agy file. Kimi, ZCode and glm ACP agents and Claude need no file (the relay or the plugin adds the server). A named folder must be a T3 instance folder of the tool or a config folder in its registry, else usage error (nothing is written). --tool=all applies each client to its own provider's folders only. Skips a file with its own ais-browser entry and a symlink. --check reports only, --remove deletes the entry, --pod is for agent pods (folders named, created when missing, token file from AIS_BROWSER_AGENT_TOKEN_FILE)",
       ),
       "codex-config": sub(
         "ais browser codex-config [<codex home>...] [--check] [--remove]",
-        "Writes the ais-browser MCP server (gateway URL and headers helper, no token) in a managed block of each Codex folder's config.toml. Without folders: every Codex identity folder and every t3-codex-* folder. Skips Kimi and Z.ai folders. --check reports only, --remove deletes the block",
+        "The old name of `ais browser mcp-config --tool=codex`: it calls that command",
       ),
       upload: sub(
         "ais browser upload --session <id> [--label <name>] --tab <tabId> (--ref <ref> | --coordinate <x,y>) [--browser <name>] <paths...>",

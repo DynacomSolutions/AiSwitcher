@@ -1,3 +1,4 @@
+import { browserEntryFor } from "../../acp/browser-entry.ts";
 import { adapterFor, runAcpRelay } from "../../acp/relay-process.ts";
 import { checkAcpRelay, installAcpRelay, removeAcpRelay, resolveAgentInstall, ZCODE_AGENT_ID, type AcpRelayOptions, type AcpRelayResult } from "../../identities/t3-acp-relay.ts";
 import { boolFlag, type ParsedArgs } from "../args.ts";
@@ -80,7 +81,8 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   const env = { ...process.env };
   if (install.binDirectory) env.PATH = `${install.binDirectory}${process.platform === "win32" ? ";" : ":"}${env.PATH ?? ""}`;
   const adapter = adapterFor(agentId, env);
+  const browserEntry = await browserEntryFor(agentId, env).catch(() => undefined);
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
-  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}) });
+  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
 }

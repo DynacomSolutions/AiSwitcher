@@ -179,6 +179,12 @@ describe("browser pairing", () => {
     expect((await adm("/browser/agents/ghost/tokens", { method: "POST" })).status).toBe(404);
   });
 
+  test("the mint answer names the identity the token belongs to", async () => {
+    const body = (await (await adm("/browser/agents/id1/tokens", { method: "POST" })).json()) as { token: string; identity: string };
+    expect(body.identity).toBe("id1");
+    expect(typeof body.token).toBe("string");
+  });
+
   test("rate limit keys on the rightmost x-forwarded-for entry", async () => {
     const send = (i: number) =>
       proxy.request("http://gw.test/browser/pair", { method: "POST", headers: { "x-forwarded-for": `spoof-${i}, real-peer` }, body: JSON.stringify({ profileLabel: "x" }) });
