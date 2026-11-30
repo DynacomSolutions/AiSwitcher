@@ -500,6 +500,19 @@ describe("usage source with shared readings", () => {
     return { now: () => t, advance: (ms: number) => void (t += ms) };
   };
   const mk = (c: ReturnType<typeof clock>) => new MemoryUsageReadings(c.now);
+  class ReconnectingStore extends MemoryUsageReadings {
+    offline = false;
+
+    override async load(...args: Parameters<MemoryUsageReadings["load"]>) {
+      if (this.offline) throw new Error("synthetic store outage");
+      return super.load(...args);
+    }
+
+    override async observationTime() {
+      if (this.offline) throw new Error("synthetic store outage");
+      return super.observationTime();
+    }
+  }
 
   test("a young shared reading skips upstream", async () => {
     const c = clock();
@@ -705,26 +718,16 @@ describe("usage source with shared readings", () => {
     expect(a.lastFailure("gemini", "g1")).toBeUndefined();
   });
 
-  test("a Gemini shared refusal supersedes a local observation from a host clock 120 seconds fast", async () => {
+  test("consecutive Gemini shared refusals preserve local windows from a host clock 120 seconds fast", async () => {
     const c = clock();
-    let offline = true;
-    class ReconnectingStore extends MemoryUsageReadings {
-      override async load(...args: Parameters<MemoryUsageReadings["load"]>) {
-        if (offline) throw new Error("synthetic store outage");
-        return super.load(...args);
-      }
-      override async observationTime() {
-        if (offline) throw new Error("synthetic store outage");
-        return super.observationTime();
-      }
-    }
     const shared = new ReconnectingStore(c.now);
+    shared.offline = true;
     const fastClock = () => c.now() + 120_000;
     const lastGood: PoolUsage = {
       status: "rate-limited", capturedAt: new Date(fastClock()).toISOString(),
       windows: [{ label: "five-hour", utilization: 100, model: "Gemini" }],
     };
-    const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+    let error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
     const a = createUsageSource({ fetchUsage: async () => lastGood, shared, now: fastClock });
     const b = createUsageSource({
       fetchUsage: async () => ({ status: "unavailable", windows: [], error, capturedAt: new Date(c.now()).toISOString() }),
@@ -736,13 +739,60 @@ describe("usage source with shared readings", () => {
     expect(await pick()).toEqual({ reject: "reserve" });
     expect(await a.get("gemini", "g1")).toEqual(lastGood);
 
-    offline = false;
+    shared.offline = false;
     c.advance(16_000);
     await b.refreshNow("gemini", "g1");
     expect(await b.get("gemini", "g1")).toMatchObject({ status: "unavailable", windows: [], error });
     expect(await a.get("gemini", "g1")).toEqual({ ...lastGood, stale: true, error });
     expect(a.lastFailure("gemini", "g1")).toEqual({ error, at: new Date(c.now()).toISOString() });
     expect(await pick()).toEqual({ identity: "g1" });
+
+    c.advance(16_000);
+    error = "retrieveUserQuotaSummary answered HTTP 503";
+    await b.refreshNow("gemini", "g1");
+    expect(await b.get("gemini", "g1")).toMatchObject({ status: "unavailable", windows: [], error });
+    expect(await a.get("gemini", "g1")).toEqual({ ...lastGood, stale: true, error });
+    expect(a.lastFailure("gemini", "g1")).toEqual({ error, at: new Date(c.now()).toISOString() });
+    expect(await pick()).toEqual({ identity: "g1" });
+  });
+
+  test("an unchanged Gemini shared success cannot clear a newer local refusal on reconnect", async () => {
+    const c = clock();
+    const shared = new ReconnectingStore(c.now);
+    const full: PoolUsage = {
+      status: "rate-limited", capturedAt: new Date(c.now()).toISOString(),
+      windows: [{ label: "five-hour", utilization: 100, model: "Gemini" }],
+    };
+    await shared.save("gemini", "g1", full, 0, c.now());
+    const fastClock = () => c.now() + 120_000;
+    const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+    const source = createUsageSource({
+      fetchUsage: async () => ({ status: "unavailable", windows: [], error, capturedAt: new Date(fastClock()).toISOString() }),
+      shared, now: fastClock,
+    });
+    const pinned: GatewayApp = { ...app, provider: "gemini", style: "gemini", target: { kind: "pin", identity: "g1" } };
+    const pick = () => pickIdentity(pinned, { usageFor: source.get, poolMembers: async () => ["g1"] }, undefined, "gemini-example");
+    await source.prefill("gemini", "g1");
+    expect(await pick()).toEqual({ reject: "reserve" });
+
+    c.advance(10_000);
+    shared.offline = true;
+    await source.refreshNow("gemini", "g1");
+    const localFailure = { error, at: new Date(fastClock()).toISOString() };
+    expect(source.lastFailure("gemini", "g1")).toEqual(localFailure);
+
+    c.advance(1000);
+    shared.offline = false;
+    expect(await source.get("gemini", "g1")).toEqual({ ...full, stale: true, error });
+    expect(source.lastFailure("gemini", "g1")).toEqual(localFailure);
+    expect(await pick()).toEqual({ identity: "g1" });
+
+    c.advance(1000);
+    const recovered = { ...full, capturedAt: new Date(c.now()).toISOString() };
+    await shared.save("gemini", "g1", recovered, 0, c.now());
+    expect(await source.get("gemini", "g1")).toEqual(recovered);
+    expect(source.lastFailure("gemini", "g1")).toBeUndefined();
+    expect(await pick()).toEqual({ reject: "reserve" });
   });
 
   test("a warm and cold Gemini replica both mark 100% stale at 46 seconds with refresh jitter", async () => {

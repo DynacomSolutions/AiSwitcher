@@ -464,19 +464,26 @@ export function createUsageSource(opts: {
     const { observedAtMs } = s;
     const failure = geminiFailure(s.reading);
     const freshnessAt = now() - s.ageMs;
+    let lastGood = current?.value;
+    // For an outage refusal, compare elapsed ages. Its host timestamp has no order in the store clock.
+    if (fromStore && !failure && current?.fromStore === false && current.observedAtMs === undefined
+      && current.value && geminiFailure(current.value) && freshnessAt < (current.freshnessAt ?? current.at)) return;
     if (observedAtMs !== undefined && current?.observedAtMs !== undefined) {
       const recovery = observedAtMs === current.observedAtMs && !failure && current.value && geminiFailure(current.value);
       // A repair can move the shared date backwards. A read already in progress cannot replace a newer local observation.
       const repair = fromStore && beforeLoad === current && current.fromStore;
-      if (observedAtMs < current.observedAtMs && !repair) return;
+      if (observedAtMs < current.observedAtMs) {
+        if (!repair) return;
+        // A repaired future row cannot supply last-good windows.
+        lastGood = undefined;
+      }
       if (observedAtMs === current.observedAtMs && !recovery) {
         if (fromStore) current.freshnessAt = Math.min(current.freshnessAt ?? current.at, freshnessAt);
         return;
       }
     }
-    const local = current?.fromStore === false ? current.value : undefined;
-    const value = fromStore && failure && !hasFigure(s.reading) && local && hasFigure(local)
-      ? { ...local, stale: true, error: failure }
+    const value = fromStore && failure && !hasFigure(s.reading) && lastGood && hasFigure(lastGood)
+      ? { ...lastGood, stale: true, error: failure }
       : s.ageMs >= ttl && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
     const at = freshnessAt + (sharedHit && s.ageMs < ttl ? jitter() : 0);
     entries.set(key, { value, at, freshnessAt, observedAtMs, fromStore, publishedAt: current?.publishedAt });
@@ -581,7 +588,10 @@ export function createUsageSource(opts: {
           const beforeLoad = entries.get(key);
           const latest = await loadShared(provider, identity);
           if (newerPublication()) return;
+          const predatesLocalRefusal = observedAtMs === undefined && geminiFailure(reading) && latest
+            && !geminiFailure(latest.reading) && latest.ageMs > now() - readStartedAt;
           if (latest && validGeminiObservation(identity, latest) && usableShared(provider, latest.reading)
+            && !predatesLocalRefusal
             && (observedAtMs === undefined || latest.observedAtMs === undefined || latest.observedAtMs >= observedAtMs)) {
             useGeminiObservation(identity, latest, true, beforeLoad, false);
           } else {
