@@ -20,21 +20,29 @@ const text = (v: unknown): string | undefined => (typeof v === "string" && v.tri
 
 export const SKIP_VALUE = "__skip__";
 
-/** One question: its ZCode field id and the ZCode value of each button label. */
+/**
+ * One question: its agent field id and the agent value of each button label. `kimi` marks a Kimi Code question: its
+ * field is `q<i>`, there is no `_other` companion, and a value that is not a declared option is dropped by Kimi.
+ */
 export interface QuestionMap {
   zcodeId: string;
   choices: Map<string, string>;
+  kimi?: "single" | "multi";
 }
 
 /** Maps a rewritten form's answer back to the ZCode fields, by field id. */
 export type FormMap = Map<string, QuestionMap>;
 
-/** The form as T3 gets it, and the map to translate its answer. Undefined when the form is not a ZCode question form. */
+/** The form as T3 gets it, and the map to translate its answer. Undefined when the form is not a ZCode or Kimi question form. */
 export function toButtonForm(params: Json): { params: Json; map: FormMap } | undefined {
   if (params.mode !== "form") return undefined;
   const schema = obj(params.requestedSchema);
   const props = obj(schema?.properties);
   if (!props) return undefined;
+  return toZcodeForm(params, schema!, props) ?? toKimiForm(params, schema!, props);
+}
+
+function toZcodeForm(params: Json, schema: Json, props: Json): { params: Json; map: FormMap } | undefined {
   const ids = Object.keys(props).filter((k) => /^q_\d+$/.test(k));
   if (ids.length === 0 || Object.keys(props).length !== ids.length * 2) return undefined;
   const properties: Json = {};
@@ -65,7 +73,8 @@ export function toButtonForm(params: Json): { params: Json; map: FormMap } | und
  * The client's answer to a rewritten form, with the ZCode field names. A button gives its original value; other text
  * gives the typed text in the `_other` field. Anything that is not an accepted answer passes unchanged.
  */
-export function fromButtonAnswer(result: Json, map: FormMap): Json {
+export function fromButtonAnswer(result: Json, map: FormMap, onUnmatched?: (id: string) => void): Json {
+  if ([...map.values()].some((q) => q.kimi !== undefined)) return fromKimiAnswer(result, map, onUnmatched);
   if (result.action !== "accept") return result;
   const content = obj(result.content);
   if (!content) return result;
@@ -76,6 +85,122 @@ export function fromButtonAnswer(result: Json, map: FormMap): Json {
     const value = q.choices.get(picked);
     if (value !== undefined) out[q.zcodeId] = value;
     else out[`${q.zcodeId}_other`] = picked;
+  }
+  return { ...result, content: out };
+}
+
+/** The labels of a `oneOf` or `anyOf` list (const and title), in order; a repeated label gets a number. Empty when none. */
+function choiceLabels(list: unknown): Map<string, string> {
+  const choices = new Map<string, string>();
+  if (!Array.isArray(list)) return choices;
+  for (const raw of list) {
+    const o = obj(raw);
+    const value = text(o?.const);
+    if (!o || value === undefined) continue;
+    const base = text(o.title) ?? value;
+    let label = base;
+    for (let n = 2; choices.has(label); n += 1) label = `${base} (${n})`;
+    choices.set(label, value);
+  }
+  return choices;
+}
+
+/**
+ * Kimi Code (@moonshot-ai/kimi-code 2.5.2, acp-server `questionRequestToElicitationParams`) asks AskUserQuestion with a
+ * form of fields `q<i>`: a string with `oneOf` {const, title, description}, or for a multi-select an array with
+ * `items.anyOf`. T3 reads button choices from `enum` only, so `oneOf` shows as free text with no options. The field
+ * is rewritten with `enum` (and `items.enum`); the title, description, `required` and `minItems` stay. Kimi keeps an
+ * answer only when it is a declared label (`elicitationResponseToQuestionAnswers`), see fromButtonAnswer.
+ */
+function toKimiForm(params: Json, schema: Json, props: Json): { params: Json; map: FormMap } | undefined {
+  const ids = Object.keys(props);
+  if (ids.length === 0 || !ids.every((k) => /^q\d+$/.test(k))) return undefined;
+  const properties: Json = {};
+  const map: FormMap = new Map();
+  for (const id of ids) {
+    const field = obj(props[id]);
+    if (!field) return undefined;
+    if (field.type === "string") {
+      const choices = choiceLabels(field.oneOf);
+      if (choices.size === 0) return undefined;
+      const { oneOf: _drop, ...rest } = field;
+      properties[id] = { ...rest, enum: [...choices.keys()] };
+      map.set(id, { zcodeId: id, choices, kimi: "single" });
+    } else if (field.type === "array") {
+      const items = obj(field.items);
+      const choices = choiceLabels(items?.anyOf);
+      if (!items || choices.size === 0) return undefined;
+      properties[id] = { ...field, items: { type: "string", enum: [...choices.keys()] } };
+      map.set(id, { zcodeId: id, choices, kimi: "multi" });
+    } else return undefined;
+  }
+  return { params: { ...params, requestedSchema: { ...schema, properties } }, map };
+}
+
+const norm = (v: string): string =>
+  v
+    .toLowerCase()
+    .replace(/\(\s*recommended\s*\)/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+const YES = new Set(["yes", "y", "yes please", "ok", "okay", "sure", "go ahead", "do it", "proceed", "approve", "approved"]);
+
+/**
+ * The declared option that a typed answer names, or undefined. Kimi accepts only its own labels, so typed text is
+ * mapped: the label itself (case, spaces and a trailing "(Recommended)" ignored), a 1-based option number, one label
+ * that starts with the text, or a plain yes for the one option marked "(Recommended)". Two candidates is no match.
+ */
+export function matchChoice(typed: string, labels: string[]): string | undefined {
+  const t = norm(typed);
+  if (t === "") return undefined;
+  const exact = labels.filter((l) => norm(l) === t);
+  if (exact.length === 1) return exact[0];
+  const index = /^(?:option\s+|number\s+|no\s+)?(\d{1,3})$/.exec(t);
+  if (index) return labels[Number(index[1]) - 1];
+  if (t.length >= 2) {
+    const prefix = labels.filter((l) => norm(l).startsWith(t));
+    if (prefix.length === 1) return prefix[0];
+  }
+  if (YES.has(t)) {
+    const recommended = labels.filter((l) => /\(\s*recommended\s*\)/i.test(l));
+    if (recommended.length === 1) return recommended[0];
+  }
+  return undefined;
+}
+
+function kimiValue(typed: string, q: QuestionMap): string | undefined {
+  if (q.choices.has(typed)) return q.choices.get(typed);
+  const label = matchChoice(typed, [...q.choices.keys()]);
+  return label === undefined ? undefined : q.choices.get(label);
+}
+
+/**
+ * The client's answer to a rewritten Kimi form: each field gets a declared label (a multi-select: a list of them). Typed
+ * text that names no option is passed unchanged, because nothing else can be sent; Kimi then reports a dismissed
+ * question. `onUnmatched` is told the field id for each such text (never the text).
+ */
+export function fromKimiAnswer(result: Json, map: FormMap, onUnmatched?: (id: string) => void): Json {
+  if (result.action !== "accept") return result;
+  const content = obj(result.content);
+  if (!content) return result;
+  const out: Json = {};
+  for (const [qid, q] of map) {
+    const picked = content[qid];
+    if (q.kimi === "multi") {
+      if (!Array.isArray(picked)) continue;
+      const values = picked.flatMap((p) => {
+        if (typeof p !== "string" || p.trim() === "") return [];
+        const v = kimiValue(p, q);
+        if (v === undefined) onUnmatched?.(qid);
+        return [v ?? p];
+      });
+      if (values.length > 0) out[qid] = values;
+      continue;
+    }
+    if (typeof picked !== "string" || picked.trim() === "") continue;
+    const v = kimiValue(picked, q);
+    if (v === undefined) onUnmatched?.(qid);
+    out[qid] = v ?? picked;
   }
   return { ...result, content: out };
 }
