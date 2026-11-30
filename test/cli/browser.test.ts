@@ -3,10 +3,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { join } from "node:path";
 import { Hono } from "hono";
 import { parseArgs } from "../../src/cli/args.ts";
+import { agentTokenKey, legacyAgentTokenKey, readAgentTokenSecret } from "../../src/cli/browser/admin.ts";
 import { runBrowserCommand } from "../../src/cli/browser/dispatch.ts";
 
 const SCRATCH = process.env.AIS_TEST_SCRATCH_DIR ? join(process.env.AIS_TEST_SCRATCH_DIR, "browser-cli") : join(import.meta.dir, "..", "gateway", ".tmp", "browser-cli");
 const TOKEN = "aisbr_SECRETTOKEN0123456789";
+/** The token the mock gateway mints for a provider: one per (provider, identity). */
+const tokenFor = (provider: string): string => `${TOKEN}_${provider}`;
+type Match = { provider: string; dir: string; name: string; retired?: boolean };
+type Local = { name: string; matches: Match[]; gatewayOnly?: boolean };
 let dir: string;
 let secrets: string;
 let out: string[];
@@ -15,14 +20,18 @@ let app: Hono;
 let dirs: string[];
 /** The identity the mock gateway names in its mint answer (the real one always does). */
 let mintedIdentity: string | undefined;
+/** True: the mock is a gateway from before providers: one shared token, no provider in the answer. */
+let oldGateway = false;
+let nextOld = 0;
 
-const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<{ name: string; dirs: string[]; gatewayOnly?: boolean; matches?: Array<{ dir: string; name: string; retired?: boolean }> }>) => {
+const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<Local>) => {
   const { positionals, flags } = parseArgs(line.split(" ").filter(Boolean));
   return runBrowserCommand(positionals.slice(1), flags, {
     secretsPath: secrets,
     fetch: ((url: string, init: RequestInit) => app.request(url, init)) as unknown as typeof fetch,
     out: (s) => out.push(s),
-    identityDirs: identityDirs ?? (async () => ({ name: "work", dirs })),
+    // The default registry: `work` in the claude and codex registries. Like the real lookup, `tool` limits it to one provider.
+    identityDirs: identityDirs ?? (async (_id, tool) => ({ name: "work", matches: ([{ provider: "claude", dir: dirs[0]!, name: "work" }, { provider: "codex", dir: dirs[1]!, name: "work" }] as Match[]).filter((m) => tool === undefined || m.provider === tool) })),
   });
 };
 
@@ -35,14 +44,19 @@ beforeEach(() => {
   out = [];
   seen = [];
   mintedIdentity = undefined;
+  oldGateway = false;
+  nextOld = 0;
   app = new Hono();
   app.all("*", async (c) => {
     const body = c.req.method === "POST" || c.req.method === "PUT" ? await c.req.json().catch(() => undefined) : undefined;
-    seen.push({ method: c.req.method, path: new URL(c.req.url).pathname, body });
+    seen.push({ method: c.req.method, path: new URL(c.req.url).pathname + new URL(c.req.url).search, body });
     const p = new URL(c.req.url).pathname;
     if (p.endsWith("/approve")) return c.json({ binding: { name: "my-chrome", target: (body as { target: unknown }).target, profileLabel: "P", state: "active" } });
-    if (p === "/browser/bindings") return c.json({ bindings: [{ name: "my-chrome", target: { kind: "pool", pool: "p1" }, profileLabel: "P", state: "active" }] });
-    if (p.endsWith("/tokens") && c.req.method === "POST") return c.json({ token: TOKEN, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
+    if (p === "/browser/bindings") return c.json({ bindings: [{ name: "my-chrome", target: { kind: "pool", pool: "p1" }, profileLabel: "P", state: "active" }, { name: "old-one", target: { kind: "identity", identity: "a" }, profileLabel: "Q", state: "active" }] });
+    if (p.endsWith("/tokens") && c.req.method === "POST") {
+      const provider = (body as { provider?: string } | undefined)?.provider ?? "claude";
+      return c.json({ token: oldGateway ? `${TOKEN}_old${nextOld++}` : tokenFor(provider), ...(oldGateway ? {} : { provider }), ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
+    }
     if (p.endsWith("/tokens") && c.req.method === "DELETE") return c.json({ revoked: true, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     return c.json({ ok: true });
   });
@@ -55,6 +69,20 @@ describe("approve", () => {
     await run("browser approve ABCD2345 --identity=work --name=my-chrome");
     expect(seen[0]).toEqual({ method: "POST", path: "/browser/pairings/ABCD2345/approve", body: { target: { kind: "identity", identity: "work" }, name: "my-chrome" } });
     expect(seen[0]!.body).not.toHaveProperty("pool");
+    // No provider: the binding is the older kind, and the user is told.
+    expect(out.join("\n")).toContain("No --provider");
+  });
+  test("the provider goes into the target for an identity and for a pool", async () => {
+    await run("browser approve ABCD2345 --identity=work --provider=codex");
+    expect(seen[0]!.body).toEqual({ target: { kind: "identity", identity: "work", provider: "codex" } });
+    expect(out.join("\n")).toContain("identity:work (codex)");
+    expect(out.join("\n")).not.toContain("No --provider");
+    await run("browser approve ABCD2346 --pool=p1 --provider=kimi");
+    expect(seen[1]!.body).toEqual({ target: { kind: "pool", pool: "p1", provider: "kimi" } });
+  });
+  test("an unknown provider is a usage error and nothing is sent", async () => {
+    await expect(run("browser approve ABCD2345 --identity=work --provider=nope")).rejects.toThrow(/--provider="nope"/);
+    expect(seen).toEqual([]);
   });
   test("pool target body, no name", async () => {
     await run("browser approve ABCD2345 --pool=p1");
@@ -70,7 +98,7 @@ describe("approve", () => {
 
 test("list and revoke", async () => {
   await run("browser list");
-  expect(out.join("\n")).toContain("pool:p1");
+  expect(out.join("\n")).toContain("pool:p1 (any provider)");
   await run("browser revoke my-chrome");
   expect(seen[1]).toMatchObject({ method: "DELETE", path: "/browser/bindings/my-chrome" });
 });
@@ -80,43 +108,67 @@ test("approve trims and uppercases the pairing code", async () => {
   expect(seen[0]?.path).toBe("/browser/pairings/ABCD2345/approve");
 });
 
+const secretsText = (): string => readFileSync(secrets, "utf8");
+const fileToken = (d: string): string => readFileSync(join(d, "ais-browser-token"), "utf8").trim();
+
 describe("agent-token", () => {
-  test("unwritable target fails before the server token is rotated", async () => {
+  test("unwritable target fails before any server token is rotated", async () => {
     writeFileSync(join(dir, "blocker"), "x");
-    await expect(run("browser agent-token work", async () => ({ name: "work", dirs: [dirs[0]!, join(dir, "blocker", "sub")] }))).rejects.toThrow();
+    await expect(run("browser agent-token work", async () => ({ name: "work", matches: [{ provider: "claude", dir: dirs[0]!, name: "work" }, { provider: "codex", dir: join(dir, "blocker", "sub"), name: "work" }] }))).rejects.toThrow();
     expect(seen).toEqual([]);
   });
   test("a later write failure tells the user to re-run", async () => {
     mkdirSync(join(dirs[1]!, "ais-browser-token", "x"), { recursive: true });
     await expect(run("browser agent-token work")).rejects.toThrow();
-    expect(out.join("\n")).toContain("re-run ais browser agent-token work to mint again");
+    expect(out.join("\n")).toContain("re-run ais browser agent-token work to mint again (provider codex)");
   });
-  test("writes 0600 files and secrets key, never prints token", async () => {
+  test("mints one token per provider: each folder gets its own, 0600, and each key carries the provider; no token is printed", async () => {
     await run("browser agent-token work");
-    for (const d of dirs) {
-      const f = join(d, "ais-browser-token");
-      expect(readFileSync(f, "utf8").trim()).toBe(TOKEN);
-      expect(statSync(f).mode & 0o777).toBe(0o600);
-    }
-    expect(readFileSync(secrets, "utf8")).toContain(`AIS_BROWSER_AGENT_WORK_TOKEN=${TOKEN}`);
-    expect(readFileSync(secrets, "utf8")).toContain("OTHER=keep");
+    expect(seen.map((x) => [x.method, x.path, x.body])).toEqual([
+      ["POST", "/browser/agents/work/tokens", { provider: "claude" }],
+      ["POST", "/browser/agents/work/tokens", { provider: "codex" }],
+    ]);
+    expect(fileToken(dirs[0]!)).toBe(tokenFor("claude"));
+    expect(fileToken(dirs[1]!)).toBe(tokenFor("codex"));
+    for (const d of dirs) expect(statSync(join(d, "ais-browser-token")).mode & 0o777).toBe(0o600);
+    expect(secretsText()).toContain(`AIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN=${tokenFor("claude")}`);
+    expect(secretsText()).toContain(`AIS_BROWSER_AGENT_CODEX_WORK_TOKEN=${tokenFor("codex")}`);
+    expect(secretsText()).toContain("OTHER=keep");
     expect(out.join("\n")).not.toContain(TOKEN);
   });
-  test("mints for a Kimi or Z.ai identity folder like any other, and passes --tool on", async () => {
+  test("the same name under two providers: a folder gets the token of its own provider only", async () => {
+    const codex = join(dir, "codex-dynacom");
+    const kimi = join(dir, "kimi-dynacom");
+    mintedIdentity = "dynacom";
+    await run("browser agent-token dynacom", async () => ({ name: "dynacom", matches: [{ provider: "codex", dir: codex, name: "dynacom" }, { provider: "kimi", dir: kimi, name: "dynacom" }] }));
+    expect(fileToken(codex)).toBe(tokenFor("codex"));
+    expect(fileToken(kimi)).toBe(tokenFor("kimi"));
+    expect(fileToken(codex)).not.toBe(fileToken(kimi));
+    expect(secretsText()).toContain("AIS_BROWSER_AGENT_CODEX_DYNACOM_TOKEN=");
+    expect(secretsText()).toContain("AIS_BROWSER_AGENT_KIMI_DYNACOM_TOKEN=");
+  });
+  test("--tool mints for that provider only and passes it on", async () => {
     const asked: Array<string | undefined> = [];
     const kimiDir = join(dir, "kimi-work");
-    await run("browser agent-token work --tool=kimi", async (_id, tool) => (asked.push(tool), { name: "work", dirs: [kimiDir] }));
+    await run("browser agent-token work --tool=kimi", async (_id, tool) => (asked.push(tool), { name: "work", matches: [{ provider: "kimi", dir: kimiDir, name: "work" }] }));
     expect(asked).toEqual(["kimi"]);
-    expect(readFileSync(join(kimiDir, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
+    expect(seen).toHaveLength(1);
+    expect(fileToken(kimiDir)).toBe(tokenFor("kimi"));
     expect(statSync(join(kimiDir, "ais-browser-token")).mode & 0o777).toBe(0o600);
+    expect(secretsText()).toContain("AIS_BROWSER_AGENT_KIMI_WORK_TOKEN=");
+    expect(secretsText()).not.toContain("AIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN");
+  });
+  test("an unknown --tool is a usage error", async () => {
+    await expect(run("browser agent-token work --tool=nope")).rejects.toThrow(/--tool="nope"/);
+    expect(seen).toEqual([]);
   });
   test("an older gateway that names no identity: an alias collision writes no folder, the canonical name writes its own", async () => {
     const kimi = join(dir, "kimi-wolf");
     const grok = join(dir, "grok-work");
-    const matches = [{ dir: kimi, name: "wolf" }, { dir: grok, name: "work" }];
+    const matches: Match[] = [{ provider: "kimi", dir: kimi, name: "wolf" }, { provider: "grok", dir: grok, name: "work" }];
     mintedIdentity = undefined;
     // "w" is an alias of both and the canonical name of neither: nothing is written to a folder.
-    await run("browser agent-token w", async () => ({ name: "wolf", dirs: [kimi, grok], matches }));
+    await run("browser agent-token w", async () => ({ name: "wolf", matches }));
     expect(existsSync(join(kimi, "ais-browser-token"))).toBe(false);
     expect(existsSync(join(grok, "ais-browser-token"))).toBe(false);
     expect(out.join("\n")).toContain("no folder was written");
@@ -124,11 +176,11 @@ describe("agent-token", () => {
     // Revoke with the same alias clears nothing.
     mkdirSync(kimi, { recursive: true });
     writeFileSync(join(kimi, "ais-browser-token"), "keep");
-    await run("browser agent-token w --revoke", async () => ({ name: "wolf", dirs: [kimi, grok], matches }));
+    await run("browser agent-token w --revoke", async () => ({ name: "wolf", matches }));
     expect(readFileSync(join(kimi, "ais-browser-token"), "utf8")).toBe("keep");
     // The exact canonical name writes only the folder of that identity.
-    await run("browser agent-token work", async () => ({ name: "wolf", dirs: [kimi, grok], matches }));
-    expect(readFileSync(join(grok, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
+    await run("browser agent-token work", async () => ({ name: "wolf", matches }));
+    expect(fileToken(grok)).toBe(tokenFor("grok"));
     expect(readFileSync(join(kimi, "ais-browser-token"), "utf8")).toBe("keep");
   });
   test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
@@ -136,42 +188,85 @@ describe("agent-token", () => {
     const other = join(dir, "kimi-other");
     const retired = join(dir, "grok-work-old");
     mintedIdentity = "work";
-    await run("browser agent-token w", async () => ({
-      name: "work",
-      dirs: [mine, other],
-      matches: [{ dir: mine, name: "work" }, { dir: other, name: "other" }, { dir: retired, name: "work", retired: true }],
-    }));
-    expect(readFileSync(join(mine, "ais-browser-token"), "utf8").trim()).toBe(TOKEN);
+    const matches: Match[] = [{ provider: "claude", dir: mine, name: "work" }, { provider: "kimi", dir: other, name: "other" }, { provider: "grok", dir: retired, name: "work", retired: true }];
+    await run("browser agent-token w", async () => ({ name: "work", matches }));
+    expect(fileToken(mine)).toBe(tokenFor("claude"));
     expect(existsSync(join(other, "ais-browser-token"))).toBe(false);
     expect(existsSync(join(retired, "ais-browser-token"))).toBe(false);
-    expect(readFileSync(secrets, "utf8")).toContain(`AIS_BROWSER_AGENT_WORK_TOKEN=${TOKEN}`);
+    // The kimi registry holds only another identity, so no kimi token is minted at all, and no grok token for the retired one.
+    expect(seen.map((x) => (x.body as { provider: string }).provider)).toEqual(["claude", "kimi"]);
+    expect(secretsText()).toContain(`AIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN=${tokenFor("claude")}`);
     expect(out.join("\n")).toContain("belong to another identity");
     // Revoke clears only the folders of the named identity, retired ones included.
     mkdirSync(retired, { recursive: true });
     writeFileSync(join(retired, "ais-browser-token"), "x");
     writeFileSync(join(other, "ais-browser-token"), "keep");
-    await run("browser agent-token w --revoke", async () => ({ name: "work", dirs: [mine, other], matches: [{ dir: mine, name: "work" }, { dir: other, name: "other" }, { dir: retired, name: "work", retired: true }] }));
+    await run("browser agent-token w --revoke", async () => ({ name: "work", matches }));
     expect(existsSync(join(mine, "ais-browser-token"))).toBe(false);
     expect(existsSync(join(retired, "ais-browser-token"))).toBe(false);
     expect(readFileSync(join(other, "ais-browser-token"), "utf8")).toBe("keep");
   });
   test("a gateway-only identity (gemini) gets the server token and ~/.secrets, no folder", async () => {
-    await run("browser agent-token gem", async () => ({ name: "gem", dirs: [], gatewayOnly: true }));
-    expect(seen.at(-1)).toMatchObject({ method: "POST", path: "/browser/agents/gem/tokens" });
-    expect(readFileSync(secrets, "utf8")).toContain(`AIS_BROWSER_AGENT_GEM_TOKEN=${TOKEN}`);
+    await run("browser agent-token gem", async () => ({ name: "gem", matches: [], gatewayOnly: true }));
+    expect(seen.at(-1)).toMatchObject({ method: "POST", path: "/browser/agents/gem/tokens", body: { provider: "gemini" } });
+    expect(secretsText()).toContain(`AIS_BROWSER_AGENT_GEMINI_GEM_TOKEN=${tokenFor("gemini")}`);
     expect(out.join("\n")).not.toContain(TOKEN);
   });
   test("errors when no tool has the identity, without minting", async () => {
-    await expect(run("browser agent-token ghost", async () => ({ name: "ghost", dirs: [] }))).rejects.toThrow(/not found/);
+    await expect(run("browser agent-token ghost", async () => ({ name: "ghost", matches: [] }))).rejects.toThrow(/not found/);
     expect(seen).toEqual([]);
   });
-  test("--revoke deletes files and key", async () => {
+  test("a gateway from before providers: one token for all folders under the old key, one mint only", async () => {
+    oldGateway = true;
+    await run("browser agent-token work");
+    expect(seen.filter((x) => x.method === "POST")).toHaveLength(1);
+    expect(fileToken(dirs[0]!)).toBe(`${TOKEN}_old0`);
+    expect(fileToken(dirs[1]!)).toBe(`${TOKEN}_old0`);
+    expect(secretsText()).toContain(`${legacyAgentTokenKey("work")}=${TOKEN}_old0`);
+    expect(secretsText()).not.toContain("AIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN");
+    expect(out.join("\n")).toContain("older than this AIS");
+  });
+  test("--revoke without --tool revokes every provider; with --tool, that provider only", async () => {
     await run("browser agent-token work");
     await run("browser agent-token work --revoke");
     expect(seen.at(-1)).toMatchObject({ method: "DELETE", path: "/browser/agents/work/tokens" });
     for (const d of dirs) expect(existsSync(join(d, "ais-browser-token"))).toBe(false);
-    const text = readFileSync(secrets, "utf8");
-    expect(text).not.toContain("AIS_BROWSER_AGENT_WORK_TOKEN");
-    expect(text).toContain("OTHER=keep");
+    expect(secretsText()).not.toContain("AIS_BROWSER_AGENT_");
+    expect(secretsText()).toContain("OTHER=keep");
+
+    await run("browser agent-token work");
+    await run("browser agent-token work --tool=codex --revoke");
+    expect(seen.at(-1)).toMatchObject({ method: "DELETE", path: "/browser/agents/work/tokens?provider=codex" });
+    expect(existsSync(join(dirs[1]!, "ais-browser-token"))).toBe(false);
+    expect(fileToken(dirs[0]!)).toBe(tokenFor("claude"));
+    expect(secretsText()).not.toContain("AIS_BROWSER_AGENT_CODEX_WORK_TOKEN");
+    expect(secretsText()).toContain("AIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN");
+  });
+});
+
+describe("~/.secrets key names", () => {
+  test("the key carries the provider; the older key is the claude key's fallback only", async () => {
+    expect(agentTokenKey("codex", "My-Work")).toBe("AIS_BROWSER_AGENT_CODEX_MY_WORK_TOKEN");
+    expect(legacyAgentTokenKey("My-Work")).toBe("AIS_BROWSER_AGENT_MY_WORK_TOKEN");
+    writeFileSync(secrets, "AIS_BROWSER_AGENT_WORK_TOKEN=old-claude-value\n", { mode: 0o600 });
+    expect(await readAgentTokenSecret("claude", "work", secrets)).toBe("old-claude-value");
+    // No other provider reads the old key: it was never provider specific.
+    expect(await readAgentTokenSecret("codex", "work", secrets)).toBeUndefined();
+    writeFileSync(secrets, "AIS_BROWSER_AGENT_WORK_TOKEN=old-claude-value\nAIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN=new-claude-value\n", { mode: 0o600 });
+    expect(await readAgentTokenSecret("claude", "work", secrets)).toBe("new-claude-value");
+  });
+  test("a new claude mint replaces the older key with the provider key; a codex mint leaves it", async () => {
+    writeFileSync(secrets, `${secretsText()}${legacyAgentTokenKey("work")}=old-claude-value\n`, { mode: 0o600 });
+    await run("browser agent-token work --tool=codex");
+    expect(secretsText()).toContain(`${legacyAgentTokenKey("work")}=old-claude-value`);
+    await run("browser agent-token work --tool=claude");
+    expect(secretsText()).not.toContain(`${legacyAgentTokenKey("work")}=`);
+    expect(secretsText()).toContain(`AIS_BROWSER_AGENT_CLAUDE_WORK_TOKEN=${tokenFor("claude")}`);
+    expect(secretsText()).toContain(`AIS_BROWSER_AGENT_CODEX_WORK_TOKEN=${tokenFor("codex")}`);
+  });
+  test("a revoke without --tool clears the older key too", async () => {
+    writeFileSync(secrets, `${secretsText()}${legacyAgentTokenKey("work")}=old-claude-value\n`, { mode: 0o600 });
+    await run("browser agent-token work --revoke");
+    expect(secretsText()).not.toContain("AIS_BROWSER_AGENT_WORK_TOKEN");
   });
 });
