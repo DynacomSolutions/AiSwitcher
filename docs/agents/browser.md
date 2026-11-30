@@ -22,7 +22,7 @@ The extension updates itself, separately from the AIS command line. Chrome does 
 ## Connect and bind
 
 1. Open the AIS Browser side panel (toolbar button). Type the address of your AIS Console (for example `https://ais.example.com`) and press Connect. The panel names the Chrome account email as the profile label, or "Chrome on <platform> <id>" when no account is signed in.
-2. Chrome opens the console page `/browser/authorize`: "Connect <label> to AIS". Pick a pool (the first is preselected) or an identity and press Approve. An identity binding serves that identity; a pool binding serves every identity in the swap pool.
+2. Chrome opens the console page `/browser/authorize`: "Connect <label> to AIS". Pick a pool (the first is preselected) or an identity and press Approve. An identity binding serves that identity; a pool binding serves every identity in the swap pool. The page also asks for a provider. The default is automatic: the binding takes the provider of the identity when only one provider registry holds the name. When several do, the page asks the user to pick one. "Every provider" makes the older kind with no provider.
 3. The page returns to the extension, which stores the token and the gateway relay address the console handed out, and shows Connected. Nothing needs the CLI.
 4. `ais browser list [--json]` shows bindings and when each browser last connected. `ais browser approve <CODE> (--identity=<id> | --pool=<pool>) [--provider=<provider>]` remains an admin command for the older pairing-code flow. The console page makes bindings with no provider (see "Agent tokens").
 

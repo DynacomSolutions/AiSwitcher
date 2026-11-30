@@ -134,3 +134,38 @@ describe("POST /browser/authorize", () => {
     expect(await res.text()).toContain("not a known swap pool");
   });
 });
+
+describe("the provider of the binding", () => {
+  const providers = { "identity:solo": ["codex"], "identity:dyn": ["claude", "codex"], "pool:pool-one": ["claude"] };
+  const approveBody = async (fields: Record<string, string>, over: Partial<BrowserAuthConfig> = {}) => {
+    const { app, calls } = setup({ targets: async () => ({ pools: ["pool-one"], identities: ["solo", "dyn"], providers }), ...over });
+    const { csrf, cookie } = await page(app);
+    const res = await post(app, { csrf, redirect_uri: REDIRECT, state: "s", action: "approve", ...fields }, cookie);
+    return { res, calls, body: calls.find((c) => c.url.includes("/approve"))?.body };
+  };
+
+  test("the page offers the providers, with automatic selected", async () => {
+    const { app } = setup();
+    const { html } = await page(app);
+    expect(html).toContain('<select name="provider"><option value="auto" selected>');
+    for (const p of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"]) expect(html).toContain(`<option value="${p}">${p}</option>`);
+    expect(html).toContain('<option value="any">');
+  });
+  test("automatic takes the provider of an identity that only one provider has", async () => {
+    expect((await approveBody({ target: "identity:solo" })).body).toEqual({ target: { kind: "identity", identity: "solo", provider: "codex" } });
+    expect((await approveBody({ target: "pool:pool-one", provider: "auto" })).body).toEqual({ target: { kind: "pool", pool: "pool-one", provider: "claude" } });
+  });
+  test("automatic asks for a choice when several providers have the name, and calls no gateway", async () => {
+    const { res, calls } = await approveBody({ target: "identity:dyn" });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("claude, codex");
+    expect(calls).toEqual([]);
+  });
+  test("a named provider is sent, \"any\" sends none, and an unknown provider is refused", async () => {
+    expect((await approveBody({ target: "identity:dyn", provider: "claude" })).body).toEqual({ target: { kind: "identity", identity: "dyn", provider: "claude" } });
+    expect((await approveBody({ target: "identity:dyn", provider: "any" })).body).toEqual({ target: { kind: "identity", identity: "dyn" } });
+    const bad = await approveBody({ target: "identity:dyn", provider: "nope" });
+    expect(bad.res.status).toBe(400);
+    expect(bad.calls).toEqual([]);
+  });
+});

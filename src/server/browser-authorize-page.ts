@@ -45,6 +45,8 @@ export interface AuthorizeView {
   identities: string[];
   /** "pool:<name>" or "identity:<name>" selected first. */
   selected: string;
+  /** The providers a binding may be limited to. */
+  providers: readonly string[];
 }
 
 export function renderAuthorize(v: AuthorizeView): string {
@@ -61,6 +63,8 @@ export function renderAuthorize(v: AuthorizeView): string {
 <input type="hidden" name="label" value="${escapeHtml(v.label)}">
 <label class="field"><span>Agents that may use this browser</span><select name="target">${pools}${ids}</select></label>
 <p class="hint">Pick a pool to share the browser with every agent in it, or a single identity.</p>
+<label class="field"><span>Provider</span><select name="provider"><option value="auto" selected>Automatic: the provider of the identity</option>${v.providers.map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("")}<option value="any">Every provider (older kind)</option></select></label>
+<p class="hint">A binding serves the agent tokens of one provider. Automatic picks it when only one provider has that name, and asks you to choose when several do.</p>
 <div class="actions"><button class="primary" type="submit" name="action" value="approve">Approve</button><button type="submit" name="action" value="cancel">Cancel</button></div>
 </form></div><p class="foot">Only approve if you just clicked Connect in the AIS Browser extension.</p>`);
 }
