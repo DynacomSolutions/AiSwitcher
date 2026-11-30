@@ -12,7 +12,7 @@ import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
-import { AGY_BINARY, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxy, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
+import { AGY_BINARY, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxyEntries, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
 /**
@@ -308,7 +308,8 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
       if (proxy) {
         // The tools agy starts inherit these variables, and the CONNECT proxy refuses every host off the agy allowlist (403): the
         // gateway and cluster names go direct. Both spellings carry the same value.
-        const noProxy = agyNoProxy(url, { gatewayRoot: c.o.gatewayRoot, namespace: c.o.env?.AIS_GATEWAY_NAMESPACE ?? process.env.AIS_GATEWAY_NAMESPACE, extra: c.o.env?.[AGY_NO_PROXY_EXTRA_ENV] ?? process.env[AGY_NO_PROXY_EXTRA_ENV] });
+        const { value: noProxy, dropped } = agyNoProxyEntries(url, { gatewayRoot: c.o.gatewayRoot, namespace: c.o.env?.AIS_GATEWAY_NAMESPACE ?? process.env.AIS_GATEWAY_NAMESPACE, extra: c.o.env?.[AGY_NO_PROXY_EXTRA_ENV] ?? process.env[AGY_NO_PROXY_EXTRA_ENV] });
+        if (dropped.length > 0) details.push(`NO_PROXY dropped: ${dropped.join(", ")}`);
         environment.push(env(AGY_ENV.proxy, agyProxyUrl(proxy)), env(AGY_ENV.noProxy, noProxy), env(AGY_ENV.noProxyLower, noProxy));
       }
       else details.push("no connect proxy URL known: set AIS_GATEWAY_CONNECT_PROXY_URL, or agy's call to Google is not blocked");
