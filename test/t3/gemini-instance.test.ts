@@ -7,7 +7,7 @@ import { syncT3GatewayModels } from "../../src/identities/t3-gateway-models.ts";
 import { isRelayAgent } from "../../src/identities/t3-acp-relay.ts";
 import { AGY_PROXY_USER as GATEWAY_AGY_PROXY_USER } from "../../src/gateway/usage-proxy.ts";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyEntries, agyNoProxyRequired, agyPlaceholderLoginText, noProxyEntryMatchesHost, noProxyGoogleLeaks, noProxyNames, strictNoProxyEntry } from "../../src/t3/instances/agy.ts";
+import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyEntries, agyNoProxyRequired, agyPlaceholderLoginText, noProxyEntryMatchesHost, noProxyGoogleLeaks, noProxyNames, shown, strictNoProxyEntry } from "../../src/t3/instances/agy.ts";
 import { hasGeminiT3Instance } from "../../src/t3/instances/present.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
@@ -30,6 +30,8 @@ const CIDR4 = `${[10, 0, 0, 0].join(".")}/8`;
 /** The Google hosts of the CONNECT block list, built from parts. */
 const G_WWW = ["www", "googleapis", "com"].join(".");
 const G_SUFFIX = ["googleapis", "com"].join(".");
+/** A synthetic password in a refused entry: it must never reach the audit or sync text. */
+const PW = "SYNTHETIC_FIXTURE_entry_pw";
 const G_TLD = "com";
 const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
 const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
@@ -176,7 +178,7 @@ describe("agy NO_PROXY strict entries", () => {
     const names = noProxyNames(r.value);
     expect(names).toContain("good.example");
     for (const bad of ["*", "*.bad.example", CIDR4, "a b"]) expect(names).not.toContain(bad);
-    expect(r.dropped).toEqual(['"*"', '"*.bad.example"', `"${CIDR4}"`, '"a b"']);
+    expect(r.dropped).toEqual(['"*"', '"*.bad.example"', `"${CIDR4.split("/")[0]}..."`, '"a b"']);
     // A namespace that is no DNS label gives the default and is named.
     const ns = agyNoProxyEntries("http://app.example/x", { namespace: "x,*,y" });
     expect(noProxyNames(ns.value)).toEqual(noProxyNames(agyNoProxy("http://app.example/x")));
@@ -191,6 +193,24 @@ describe("agy NO_PROXY strict entries", () => {
     expect(clean.dropped).toEqual([]);
     expect(noProxyNames(clean.value)).not.toContain(["ais-gateway", "dev"].join("."));
     expect(noProxyNames(clean.value)).not.toContain(["ais-gateway-connect", "dev"].join("."));
+  });
+
+  test("a dropped entry is cut at the first `@` or `/`, so a pasted URL or password stays out of the text", () => {
+    const urlForm = `https://u:${PW}@host.example/x`;
+    const userForm = `u:${PW}@host.example`;
+    const pathForm = "host.example/secret-path";
+    const r = agyNoProxyEntries("http://app.example/x", { extra: [urlForm, userForm, pathForm].join(",") });
+    expect(r.dropped).toEqual(['"https..."', '"u..."', '"host.example..."']);
+    expect(r.dropped.join(" ")).not.toContain(PW);
+    // A long entry is cut at 64 characters; a plain entry is shown whole.
+    expect(shown("a".repeat(70))).toBe(`"${"a".repeat(64)}..."`);
+    expect(shown("host.example")).toBe('"host.example"');
+  });
+
+  test("a sync detail holds no password of a refused extra entry", async () => {
+    const [item] = await syncT3Instances({ apps: [POOL], home, env: { AIS_GATEWAY_NO_PROXY_HOSTS: `https://u:${PW}@host.example/x,u:${PW}@host.example` }, secretsPath: store, gatewayRoot: ROOT, connectProxyUrl: PROXY });
+    expect(item!.detail).toContain('NO_PROXY dropped: "https...", "u..."');
+    expect(item!.detail).not.toContain(PW);
   });
 
   test("the builder also drops an entry that Go matches to a Google host of the block list", () => {
@@ -635,6 +655,64 @@ describe("T3 instance audit, gemini", () => {
     // Names next to a Google host, and the other Google names, do not fail.
     const row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},x.${G_SUFFIX},my${G_SUFFIX}`));
     expect(row.verdict).toBe("pass");
+  });
+
+  test("fails when NO_PROXY or no_proxy holds an entry that is not strict, and names it cut and escaped", async () => {
+    await run([POOL]);
+    const setValue = (name: string, value: string) => (entry: Entry): void => {
+      entry.environment = entry.environment.map((e) => (e.name === name ? { ...e, value } : e));
+    };
+    // Go reads each of these in a way that the strict model does not: an empty port, a bracketed name, U+0085 (Go trims it), a fullwidth name (Go maps it with IDNA).
+    const fullwidth = (s: string): string => [...s].map((c) => (c === "." ? "\uFF0E" : String.fromCharCode(c.charCodeAt(0) + 0xfee0))).join("");
+    for (const bad of [`${G_SUFFIX}:`, `[${G_SUFFIX}]:`, "\u0085*", fullwidth(`.${G_SUFFIX}`)]) {
+      let row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},${bad}`));
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain("NO_PROXY holds ");
+      expect(row.reason).toContain("(not a strict entry");
+      expect(row.reason).toContain(shown(bad));
+      expect(row.reason).not.toContain("no_proxy holds");
+      row = await withEntry(setValue("no_proxy", `${bad},${NO_PROXY_VALUE}`));
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain("no_proxy holds ");
+    }
+    // A non-ASCII entry is written as an escape, never raw.
+    expect(shown("\u0085*")).toBe('"\\u0085*"');
+    // A clean synced value, also with extra strict entries, still passes.
+    let row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},extra.example,${IP4}:80,[::1]:80`));
+    expect(row.verdict).toBe("pass");
+    row = await withEntry(setValue("NO_PROXY", NO_PROXY_VALUE));
+    expect(row.verdict).toBe("pass");
+    // An entry with a password is cut before the audit prints it.
+    row = await withEntry(setValue("NO_PROXY", `${NO_PROXY_VALUE},u:${PW}@host.example/x`));
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("(not a strict entry");
+    expect(row.reason).not.toContain(PW);
+  });
+
+  test("fails when NO_PROXY or no_proxy is redacted: the audit cannot check it", async () => {
+    await run([POOL]);
+    for (const name of ["NO_PROXY", "no_proxy"]) {
+      const row = await withEntry((entry) => {
+        entry.environment = entry.environment.map((e) => (e.name === name ? ({ name, value: "", sensitive: true, valueRedacted: true } as EnvVar) : e));
+      });
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain(`${name} is redacted, the audit cannot check it`);
+      expect(row.reason).not.toContain(`${name} is not set`);
+    }
+    expect((await one()).verdict).toBe("pass");
+  });
+
+  test("fails when an entry names NO_PROXY or no_proxy twice", async () => {
+    await run([POOL]);
+    for (const name of ["NO_PROXY", "no_proxy"]) {
+      // `*` first and the clean synced value last: the audit reads the last one, so the entry fails on the repeat.
+      const row = await withEntry((entry) => {
+        entry.environment = [{ name, value: "*", sensitive: false }, ...entry.environment];
+      });
+      expect(row.verdict).toBe("fail");
+      expect(row.reason).toContain(`${name} is set more than once`);
+    }
+    expect((await one()).verdict).toBe("pass");
   });
 
   test("fails for a direct instance: another host in the endpoint argument and a vendor key in the login file", async () => {

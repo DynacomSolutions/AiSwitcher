@@ -201,7 +201,23 @@ export function noProxyGoogleLeaks(value: string): string[] {
   return noProxyNames(value).filter((entry) => [...BLOCKED_CONNECT_HOSTS].some((host) => noProxyEntryMatchesHost(entry, host)));
 }
 
-const shown = (s: string): string => JSON.stringify(s.length > 64 ? `${s.slice(0, 64)}...` : s);
+/**
+ * A `NO_PROXY` entry as a log or detail text. An operator may paste a URL or `user:password@host` into the list, so the text is cut at the first
+ * `@` or `/` (and at the first `:` when the entry holds an `@`) and `...` follows. At most 64 characters stay, and every character
+ * outside printable ASCII is written as a `\uXXXX` escape.
+ */
+export function shown(s: string): string {
+  const cut = s.search(s.includes("@") ? /[:@/]/ : /\//);
+  let text = cut >= 0 ? `${s.slice(0, cut)}...` : s;
+  if (text.length > 64) text = `${text.slice(0, 64)}...`;
+  return JSON.stringify(text).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** The entries of a `NO_PROXY` value that `strictNoProxyEntry` refuses and that are no Google leak (a leak is named on its own): `\u0085*`, `host:`, `[host]:443`, a fullwidth name. */
+export function noProxyRefusedEntries(value: string): string[] {
+  const leaks = new Set(noProxyGoogleLeaks(value));
+  return noProxyNames(value).filter((entry) => !leaks.has(entry) && strictNoProxyEntry(entry) === undefined);
+}
 
 /**
  * The `NO_PROXY` value of an agy instance, comma separated, and the entries it dropped (each one named, for the sync detail).
