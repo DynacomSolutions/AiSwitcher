@@ -11,7 +11,7 @@ import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type In
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { isManagedInstanceId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
 import { AGY_BINARY, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxyEntries, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -437,9 +437,14 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
       out.push({ id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
   }
+  // T3 Code lists the instances in key order: the pools go first. A pod with `onlyMissing` keeps its seeded file as it is.
+  const keys = Object.keys(instancesOf(c));
+  const ordered = o.onlyMissing ? undefined : orderInstanceIds;
+  // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
+  if (ordered && ordered(keys).some((id, i) => id !== keys[i])) out.push({ id: "instance-order", status: "updated", detail: "pools first" });
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
-    await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now());
+    await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), ordered);
     // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
     try {
       const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}) });

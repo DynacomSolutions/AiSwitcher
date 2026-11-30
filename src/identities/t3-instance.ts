@@ -75,17 +75,21 @@ export async function loadSettingsBatch(settingsPath: string): Promise<SettingsB
  * Writes the batch: re-reads settings.json now, applies only the instances this run touched, and writes once (atomic, one backup)
  * when the result differs. Anything T3 or another tool changed since the batch was loaded stays. Returns the backup path.
  */
-export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number): Promise<string | undefined> {
-  if (batch.dirty.size === 0) return undefined;
+export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, order?: (ids: string[]) => string[]): Promise<string | undefined> {
+  if (batch.dirty.size === 0 && !order) return undefined;
   const text = await readText(settingsPath);
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
-  const instances = { ...obj(fresh.providerInstances) };
+  let instances = { ...obj(fresh.providerInstances) };
+  const before = Object.keys(instances);
   const mine = obj(batch.settings.providerInstances) ?? {};
   for (const id of batch.dirty) {
     if (mine[id] === undefined) delete instances[id];
     else instances[id] = mine[id];
   }
-  if (stable(instances) === stable(obj(fresh.providerInstances) ?? {})) return undefined;
+  // `order` only moves keys: T3 Code lists the instances in key order. No value changes.
+  if (order) instances = Object.fromEntries(order(Object.keys(instances)).map((id) => [id, instances[id]]));
+  const moved = Object.keys(instances).some((id, i) => id !== before[i]);
+  if (!moved && stable(instances) === stable(obj(fresh.providerInstances) ?? {})) return undefined;
   fresh.providerInstances = instances;
   return writeSettings(settingsPath, text, fresh, backupsDir, now);
 }
