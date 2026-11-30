@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { join } from "node:path";
 import { Hono } from "hono";
 import { parseArgs } from "../../src/cli/args.ts";
-import { agentTokenKey, legacyAgentTokenKey } from "../../src/cli/browser/admin.ts";
+import { agentTokenKey, legacyAgentTokenKey, localIdentityDirs } from "../../src/cli/browser/admin.ts";
+import { writeGeminiGrant } from "../../src/identities/gemini-grant.ts";
 import { runBrowserCommand } from "../../src/cli/browser/dispatch.ts";
 
 const SCRATCH = process.env.AIS_TEST_SCRATCH_DIR ? join(process.env.AIS_TEST_SCRATCH_DIR, "browser-cli") : join(import.meta.dir, "..", "gateway", ".tmp", "browser-cli");
@@ -217,6 +218,22 @@ describe("agent-token", () => {
     expect(errs.join("\n")).toContain('also the key of the identity "foo_bar"');
     expect(errs.join("\n")).not.toContain("keep-");
     expect(seen.some((r) => r.method === "DELETE")).toBe(true);
+  });
+  test("the real lookup sees a gemini-only identity, so a revoke keeps its key and warns", async () => {
+    // "foo-bar" is an alias of "wolf" in the kimi registry; "foo_bar" exists only in the gemini member store and builds the same key.
+    const kimiFile = join(dir, "kimi-identities.json");
+    writeFileSync(kimiFile, JSON.stringify({ version: 1, identities: [{ name: "wolf", label: "wolf", configDir: join(dir, "kimi-wolf"), aliases: ["foo-bar"] }] }));
+    const geminiRoot = join(dir, "gemini-members");
+    await writeGeminiGrant("foo_bar", { accessToken: "a-SYNTHETIC_FIXTURE", refreshToken: "r-SYNTHETIC_FIXTURE", expiresAt: Date.now() + 1_000_000, projectId: "p-SYNTHETIC_FIXTURE", mintedAt: Date.now() }, geminiRoot);
+    const sources = { registries: { kimi: { identitiesJsonPath: kimiFile } }, geminiRoot, geminiRegistryPaths: [] as string[] };
+    const local = await localIdentityDirs("foo-bar", undefined, sources);
+    expect(local.canonicalNames).toEqual(expect.arrayContaining(["wolf", "foo_bar"]));
+    mintedIdentity = undefined;
+    writeFileSync(secrets, `${secretsText()}${agentTokenKey("gemini", "foo_bar")}=keep-1\n`, { mode: 0o600 });
+    await run("browser agent-token foo-bar --revoke", (id, tool) => localIdentityDirs(id, tool, sources));
+    expect(secretsText()).toContain(`${agentTokenKey("gemini", "foo_bar")}=keep-1`);
+    expect(errs.join("\n")).toContain('also the key of the identity "foo_bar"');
+    expect(errs.join("\n")).not.toContain("keep-");
   });
   test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
     const mine = join(dir, "claude-work");

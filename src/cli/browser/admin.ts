@@ -42,10 +42,18 @@ export interface BrowserCliDeps extends GatewayCliDeps {
   err?(line: string): void;
 }
 
-async function localIdentityDirs(identity: string, tool?: string): Promise<LocalIdentity> {
+/** Where `localIdentityDirs` reads from. Tests point it at synthetic folders; the default is the real registries and member store. */
+export interface IdentitySources {
+  registries?: Record<string, { identitiesJsonPath: string }>;
+  /** The gemini member store root and the registry files its eligibility check reads. */
+  geminiRoot?: string;
+  geminiRegistryPaths?: readonly string[];
+}
+
+export async function localIdentityDirs(identity: string, tool?: string, sources: IdentitySources = {}): Promise<LocalIdentity> {
   const matches: IdentityMatch[] = [];
   const canonicalNames = new Set<string>();
-  for (const [provider, cfg] of Object.entries(BROWSER_REGISTRIES)) {
+  for (const [provider, cfg] of Object.entries(sources.registries ?? BROWSER_REGISTRIES)) {
     const file = await loadIdentitiesFile(cfg.identitiesJsonPath).catch(() => undefined);
     for (const i of file?.identities ?? []) canonicalNames.add(i.name);
     if (tool !== undefined && tool !== provider) continue;
@@ -53,9 +61,13 @@ async function localIdentityDirs(identity: string, tool?: string): Promise<Local
     if (!found) continue;
     matches.push({ provider, dir: found.configDir, name: found.name, ...(isRetired(found) ? { retired: true } : {}) });
   }
+  // Gemini has no registry file: its identities are the folders of the member store. They are always read, because their names fold into
+  // the same ~/.secrets keys as every other identity's, so a clash check that missed them could remove a gemini token.
+  const { loadRegistryFor } = await import("../../gateway/credentials.ts");
+  const gemini = (await loadRegistryFor("gemini", sources.geminiRoot, sources.geminiRegistryPaths).catch(() => ({ identities: [] }))).identities;
+  for (const i of gemini) canonicalNames.add(i.name);
   if (matches.length === 0 && (tool === undefined || tool === "gemini")) {
-    const { loadRegistryFor } = await import("../../gateway/credentials.ts");
-    const found = findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, identity);
+    const found = findIdentityByNameOrAlias(gemini, identity);
     if (found) return { name: found.name, matches: [], gatewayOnly: true, canonicalNames: [...canonicalNames] };
   }
   const live = matches.filter((m) => !m.retired);
