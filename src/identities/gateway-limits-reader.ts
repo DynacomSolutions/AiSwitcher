@@ -2,7 +2,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { categorizeByLabel, categorizeByMinutes } from "../cli/limits/bucket.ts";
 import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolName, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
 import { providerForTool } from "../cli/usage/providers.ts";
-import { claudePlanLabel, redactUsageBody, resetGrantKind, usageWindowsFromBody } from "./claude-usage-api.ts";
+import { claudePlanLabel, redactUsageBody, resetGrantKind } from "./claude-usage-api.ts";
 import type { Identity } from "./types.ts";
 import { GEMINI_POOL_NAME, withGeminiPoolRow } from "./pool/gemini-pool.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
@@ -36,6 +36,9 @@ export interface GatewayLimitRow {
   /** Other providers: the short plan display label from the limits fetch. */
   planLabel?: string;
   /** Claude: the last raw provider usage body, redacted by the gateway. Admin route only. */
+  /** Claude: the provider body shows no 5-hour window. Always sent by the gateway. */
+  noSessionLimit?: boolean;
+  /** Claude: the last raw provider usage body, redacted by the gateway. Sent only for `?body=1`. */
   providerBody?: unknown;
   providerBodyAt?: string;
   error?: string;
@@ -198,16 +201,6 @@ export interface MapGatewayRowOptions {
   raw?: boolean;
 }
 
-/**
- * True when the provider body of a Claude row shows no 5-hour session window: `five_hour` is null or missing and `limits[]` has no
- * session entry, while the body does carry a week window (so it is a real usage body, not an empty or foreign one).
- */
-function bodyHasNoSessionLimit(providerBody: unknown): boolean {
-  if (typeof providerBody !== "object" || providerBody === null) return false;
-  const found = usageWindowsFromBody(providerBody);
-  return found.fiveHour === undefined && found.sevenDay !== undefined;
-}
-
 export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions = {}): ToolLimitResult | undefined {
   const r = raw as Record<string, unknown> | null;
   if (!r || typeof r.provider !== "string" || !LIMIT_TOOLS.has(r.provider) || typeof r.identity !== "string" || r.identity === "") return undefined;
@@ -248,7 +241,8 @@ export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions =
   const extraUsage = parseExtraUsage(r.extraUsage);
   // The body is redacted again here, so a gateway that stored it before redaction cannot leak through the console.
   const providerBody = r.provider === "claude" ? redactUsageBody(r.providerBody) : undefined;
-  const noSessionLimit = providerBody !== undefined && bodyHasNoSessionLimit(providerBody) && !windows.some((w) => w.category === "session");
+  // The gateway decides from the stored body whether the plan has no 5-hour limit; the body itself travels only with `?body=1`.
+  const noSessionLimit = r.provider === "claude" && r.noSessionLimit === true && !windows.some((w) => w.category === "session");
   const providerBodyAt = typeof r.providerBodyAt === "string" && Number.isFinite(Date.parse(r.providerBodyAt)) ? r.providerBodyAt : undefined;
   const manualReset = r.provider === "claude" ? parseManualReset(r.manualReset) : r.provider === "codex" ? parseCodexReset(r.manualReset) : undefined;
   return {
@@ -313,6 +307,7 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
     if (deps.provider) query.set("provider", deps.provider);
     if (deps.identity && !poolOnly) query.set("identity", deps.identity);
     if (deps.fresh) query.set("fresh", "1");
+    if (deps.raw) query.set("body", "1");
     const qs = query.size > 0 ? `?${query}` : "";
     const res = await doFetch(`${url.replace(/\/+$/, "")}/limits${qs}`, {
       headers: { authorization: `Bearer ${token}` },

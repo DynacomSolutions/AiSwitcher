@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { windowsFromUsageBody } from "../../src/cli/limits/claude-limits.ts";
@@ -8,8 +8,14 @@ import { fetchMemberUsage, parseUsageBody, redactUsageBody, usageWindowsFromBody
 const WEEK = "2026-12-02T19:00:00.000Z";
 const SESSION = "2026-11-30T06:01:00.000Z";
 
+const roots: string[] = [];
+afterAll(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "ais-one-parser-"));
+  roots.push(root);
   const configDir = join(root, "acct");
   mkdirSync(configDir, { recursive: true });
   writeFileSync(join(configDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "access-SYNTHETIC_FIXTURE", refreshToken: "refresh-SYNTHETIC_FIXTURE", expiresAt: Date.now() + 3600_000, scopes: ["x"], subscriptionType: "max" } }));
@@ -26,7 +32,7 @@ async function bothReads(body: unknown) {
     return Response.json(body);
   }) as unknown as typeof fetch;
   const now = Date.parse("2026-11-30T05:00:00.000Z");
-  const base = { fetchImpl, cacheDir, claudeRegistryPath, noRefresh: true };
+  const base = { fetchImpl, cacheDir, claudeRegistryPath, noRefresh: true, withProviderBody: true };
   const direct = await fetchMemberUsage(identity, { ...base, now: () => now, fresh: true });
   const saved = await fetchMemberUsage(identity, { ...base, now: () => now + 10_000 });
   expect(usageCalls).toBe(1); // the second read came from the saved copy
@@ -101,10 +107,11 @@ const UUID = "00000000-0000-4000-8000-000000000000";
 const rawBody = () => ({
   five_hour: null,
   seven_day: { utilization: 71, resets_at: WEEK },
+  seven_day_sonnet: { utilization: 5, resets_at: WEEK },
   account_uuid: UUID,
   organization: { id: "org-SYNTHETIC_FIXTURE", name: "Org SYNTHETIC_FIXTURE", uuid: UUID },
-  limits: [{ kind: "weekly_all", percent: 71, resets_at: WEEK, scope: { model: { id: "model-SYNTHETIC_FIXTURE", display_name: "Fable" }, surface: null } }],
-  extra_usage: { is_enabled: false, disabled_reason: "seat_type_not_eligible" },
+  limits: [{ kind: "weekly_all", group: "weekly", percent: 71, resets_at: WEEK, scope: { model: { id: "model-SYNTHETIC_FIXTURE", display_name: "Fable" }, surface: null } }],
+  extra_usage: { is_enabled: false, monthly_limit: null, disabled_reason: "seat_type_not_eligible" },
   cedar_ember: {
     eligible: true, next_grant_id: "grant-SYNTHETIC_FIXTURE-2", exhausted: [],
     grants: [{ id: "grant-SYNTHETIC_FIXTURE-1", label: "full-reset-2611", resets_left: 1, ends_at: WEEK }],
@@ -113,33 +120,63 @@ const rawBody = () => ({
   stray: { bearer: `Bearer ${OPAQUE}`, jwt: JWT, key: SK_KEY, other: OPAQUE, deep: [{ value: SK_KEY }] },
 });
 
-describe("redactUsageBody", () => {
-  test("removes ids, tokens and emails and keeps the figures", () => {
+describe("redactUsageBody (allowlist)", () => {
+  test("keeps the usage schema and replaces everything else", () => {
     const redacted = redactUsageBody(rawBody()) as Record<string, any>;
     const text = JSON.stringify(redacted);
-    for (const secret of [JWT, SK_KEY, EMAIL, OPAQUE, UUID, "grant-SYNTHETIC_FIXTURE", "org-SYNTHETIC_FIXTURE", "model-SYNTHETIC_FIXTURE"]) expect(text).not.toContain(secret);
-    expect(text).not.toContain("SYNTHETIC_FIXTURE-person");
+    for (const secret of [JWT, SK_KEY, EMAIL, OPAQUE, UUID, "SYNTHETIC_FIXTURE"]) expect(text).not.toContain(secret);
     expect(redacted.account_uuid).toBe("REDACTED");
-    expect(redacted.organization.id).toBe("REDACTED");
+    expect(redacted.organization).toBe("REDACTED"); // the whole subtree goes with a sensitive key
     expect(redacted.cedar_ember.next_grant_id).toBe("REDACTED");
-    expect(redacted.cedar_ember.grants[0].id).toBe("REDACTED");
+    expect(redacted.cedar_ember.grants[0]).toEqual({ id: "REDACTED", label: "full-reset-2611", resets_left: 1, ends_at: WEEK });
     expect(redacted.note).toBe("REDACTED");
-    expect(redacted.stray.jwt).toBe("REDACTED");
     expect(redacted.stray.deep[0].value).toBe("REDACTED");
+    expect(redacted.limits[0].scope.model).toEqual({ id: "REDACTED", display_name: "Fable" });
     // Figures, times, kinds, labels and the missing session window stay as the provider sent them.
     expect(redacted.five_hour).toBeNull();
     expect(redacted.seven_day).toEqual({ utilization: 71, resets_at: WEEK });
-    expect(redacted.limits[0].kind).toBe("weekly_all");
-    expect(redacted.limits[0].scope.model.display_name).toBe("Fable");
-    expect(redacted.cedar_ember.grants[0].label).toBe("full-reset-2611");
-    expect(redacted.extra_usage.disabled_reason).toBe("seat_type_not_eligible");
+    expect(redacted.seven_day_sonnet).toEqual({ utilization: 5, resets_at: WEEK });
+    expect(redacted.limits[0]).toMatchObject({ kind: "weekly_all", group: "weekly", percent: 71, resets_at: WEEK });
+    expect(redacted.extra_usage).toEqual({ is_enabled: false, monthly_limit: null, disabled_reason: "seat_type_not_eligible" });
   });
 
-  test("a secret used as a key name is redacted too, and a body that is no object or is too large is dropped", () => {
+  // Every probe input of the PR review. None may leave a trace of its value.
+  const probes: Record<string, unknown> = {
+    nestedUnderTokenKey: { access_token: { value: "abc123short" } },
+    arrayUnderTokenKey: { refresh_token: ["rt-short-99"] },
+    urlWithQueryToken: { upgrade_url: "https://example.com/pay?token=SYNTHETIC_FIXTURE_Zx81kQ0pLm2nB4vC6xD8eF0gH2jK4lM6" },
+    urlShortToken: { link: "https://example.com/a?session=ab12cd34" },
+    shortHexToken: { trace: "deadbeefcafe1234" },
+    hex40: { trace: "0123456789abcdef0123456789abcdef01234567" },
+    basicAuth: { hdr: "Basic dXNlcjpwYXNz" },
+    tokenPrefix: { hdr: "Token abcdef123456" },
+    emailMixedPlus: { note: ["First.Last+Tag", "@", "Example.COM"].join("") },
+    emailEncoded: { note: ["user%40", "example", ".test"].join("") },
+    emailUpperKey: { EMAIL: "x" },
+    apiKeyCamel: { apiKey: "short1" },
+    authCap: { Authorization: "short1" },
+    upperToken: { ACCESS_TOKEN: "short1" },
+    numericStringId: { member: "123456789012345678901234567890" },
+    numberUnderIdKey: { account_id: 1234567 },
+    displayNameOrg: { organization: { display_name: "Person Name Org" } },
+    base64NoDigit: { blob: "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY" },
+    emailAddressKey: { emailAddress: "short" },
+    sessionKeyCamel: { sessionKey: "sk_short" },
+  };
+  const LEAK = /abc123short|rt-short|Zx81|ab12cd34|deadbeef|01234567|dXNlcjpw|abcdef123456|Last\+Tag|user%40|short1|sk_short|1234567|Person Name|QUJDREVG|"x"|123456789012/i;
+  for (const [name, input] of Object.entries(probes)) {
+    test(`probe ${name} leaves no value`, () => {
+      expect(JSON.stringify(redactUsageBody(input))).not.toMatch(LEAK);
+    });
+  }
+
+  test("a secret used as a key name is replaced, and bodies that are no object or too large are dropped", () => {
     expect(JSON.stringify(redactUsageBody({ [SK_KEY]: 1, [EMAIL]: 2 }))).not.toMatch(/SYNTHETIC_FIXTURE/);
     expect(redactUsageBody("text")).toBeUndefined();
     expect(redactUsageBody(null)).toBeUndefined();
-    expect(redactUsageBody({ big: "x".repeat(40_000) })).toBeUndefined();
+    expect(redactUsageBody({ big: "x".repeat(40_000) })).toBeDefined(); // the string is replaced, so the body is small
+    // Over 32 KB (counted in bytes) the body is dropped, never cut.
+    expect(redactUsageBody({ five_hour: null, many: Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [`k${i}`, i])) })).toBeUndefined();
   });
 
   test("redaction is stable: a second pass changes nothing", () => {
@@ -149,18 +186,31 @@ describe("redactUsageBody", () => {
 });
 
 describe("the stored raw body", () => {
-  test("the direct read stores the redacted body and every later read returns it, from the saved copy too", async () => {
+  test("the direct read stores the redacted body, every gateway read returns it, and the file is private", async () => {
     const { directFull, savedFull, cacheDir } = await bothReads(rawBody());
     for (const read of [directFull, savedFull]) {
       expect(JSON.stringify(read.providerBody)).not.toMatch(/SYNTHETIC_FIXTURE/);
       expect((read.providerBody as { seven_day: unknown }).seven_day).toEqual({ utilization: 71, resets_at: WEEK });
       expect(read.providerBodyAt).toBe("2026-11-30T05:00:00.000Z");
     }
-    // The file on disk holds no secret either.
-    const file = readFileSync(join(cacheDir, "claude-usage-body", "acct.json"), "utf8");
+    const path = join(cacheDir, "claude-usage-body", "acct.json");
+    const file = readFileSync(path, "utf8");
     expect(file).not.toMatch(/SYNTHETIC_FIXTURE/);
     expect(file).not.toContain("example.com");
     expect(file).not.toContain(UUID);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  test("without the gateway flag no answer carries the body", async () => {
+    const { identity, cacheDir, claudeRegistryPath } = setup();
+    const fetchImpl = (async (url: unknown) => (String(url).endsWith("/api/oauth/profile") ? new Response("{}", { status: 500 }) : Response.json(rawBody()))) as unknown as typeof fetch;
+    const deps = { fetchImpl, cacheDir, claudeRegistryPath, noRefresh: true, now: () => Date.parse("2026-11-30T05:00:00.000Z") };
+    for (const read of [await fetchMemberUsage(identity, { ...deps, fresh: true }), await fetchMemberUsage(identity, deps)]) {
+      expect("providerBody" in read).toBe(false);
+      expect("providerBodyAt" in read).toBe(false);
+    }
+    // The body is stored all the same, for the gateway reading.
+    expect((await fetchMemberUsage(identity, { ...deps, withProviderBody: true })).providerBodyAt).toBe("2026-11-30T05:00:00.000Z");
   });
 
   test("a stored file that holds a secret (written by another version) is redacted again on read", async () => {
@@ -168,7 +218,7 @@ describe("the stored raw body", () => {
     mkdirSync(join(cacheDir, "claude-usage-body"), { recursive: true });
     writeFileSync(join(cacheDir, "claude-usage-body", "acct.json"), JSON.stringify({ at: "2026-11-30T04:00:00.000Z", body: rawBody() }));
     const fetchImpl = (async () => new Response("{}", { status: 500 })) as unknown as typeof fetch;
-    const usage = await fetchMemberUsage(identity, { fetchImpl, cacheDir, claudeRegistryPath, noRefresh: true, fresh: true });
+    const usage = await fetchMemberUsage(identity, { fetchImpl, cacheDir, claudeRegistryPath, noRefresh: true, fresh: true, withProviderBody: true });
     expect(usage.providerBodyAt).toBe("2026-11-30T04:00:00.000Z");
     expect(JSON.stringify(usage.providerBody)).not.toMatch(/SYNTHETIC_FIXTURE|example\.com/);
   });

@@ -42,8 +42,16 @@ export interface PoolOpsDeps<U extends PoolUsage = PoolUsage> {
   fetchUsage?: (member: Identity) => Promise<U>;
 }
 
+/** A usage reading without the raw provider body: pool rows reach `ais swap status --json` and `GET /api/claude-swap`, which never carry it. */
+function withoutProviderBody<U extends PoolUsage>(usage: U): U {
+  if (!("providerBody" in usage) && !("providerBodyAt" in usage)) return usage;
+  const { providerBody: _body, providerBodyAt: _at, ...rest } = usage;
+  return rest as U;
+}
+
 function usageOf<U extends PoolUsage>(adapter: PoolAdapter<U>, deps: PoolOpsDeps<U>) {
-  return deps.fetchUsage ?? ((member: Identity) => adapter.fetchUsage(member, deps));
+  const read = deps.fetchUsage ?? ((member: Identity) => adapter.fetchUsage(member, deps));
+  return async (member: Identity): Promise<U> => withoutProviderBody(await read(member));
 }
 
 async function load(adapter: PoolAdapter<any>, deps: PoolOpsDeps<any>, poolKey: string | undefined) {

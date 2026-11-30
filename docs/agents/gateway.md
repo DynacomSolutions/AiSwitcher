@@ -733,12 +733,17 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `parseUsageBody` (the direct read) and `windowsFromUsageBody` (`src/cli/limits/claude-limits.ts`: the saved copy, `ais limits` and the
   console) both use it, so a saved copy gives the same windows as the direct read. Before this, the saved copy read only `limits[]`, and the week
   flipped between two figures every 60 seconds. Other `limits[]` kinds follow as extra windows on the host list only.
-- The raw body. The direct read keeps the last provider body per member in `<cache>/claude-usage-body/<identity>.json`, next to the saved
-  copy, so every read of the member (a saved copy, a 429) carries it. `redactUsageBody` replaces account, organisation, grant and user ids, tokens
-  (JWT, `sk-` keys, long opaque strings) and email addresses with `"REDACTED"` before the write, and again on read and in the console. No header is kept.
-  A body over 32 KB is dropped. The body rides on the shared reading as `providerBody` and `providerBodyAt`, so every replica returns it.
-- Access. Only the admin `GET /limits` row carries it (admin token). The console returns it on `GET /api/limits?tool=claude&raw=1` only.
-  No web page shows it. `noSessionLimit` marks a member whose body has no 5-hour window (see `docs/API.md`).
+- The raw body. The direct read keeps the last provider body per member in `<cache>/claude-usage-body/<identity>.json` (mode 0600, random
+  temp name), next to the saved copy. `redactUsageBody` is an ALLOWLIST: numbers, booleans, null, ISO times and the short labels at known keys
+  (`kind`, `group`, model `display_name`, grant `label`) stay; every other string becomes `"REDACTED"`; a key that names an identity or a
+  credential (any case or camelCase: id, uuid, account, org, user, email, token, secret, key, auth, session, url and the like) loses its
+  whole subtree. No header is kept. A body over 32 KB (bytes) is dropped. The redaction runs before the write, again on read, again in the
+  admin route and again in the console.
+- Who gets the body. Only the gateway usage reading asks for it (`withProviderBody` in `fetchPoolUsage`), so it rides on the shared reading as
+  `providerBody` and `providerBodyAt` and every replica returns it. Every other caller of `fetchMemberUsage` gets none, and `poolStatus` strips
+  it, so `GET /api/claude-swap` and `ais swap status --json` never print it.
+- Access. The admin `GET /limits` row carries the body only with `?body=1` (admin token). The row always carries `noSessionLimit` when the
+  stored body shows no 5-hour window. The console asks for `?body=1` only on `GET /api/limits?tool=claude&raw=1`. No web page shows the body.
 
 ### Extra routes (`src/gateway/routes.ts`)
 

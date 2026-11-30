@@ -13,9 +13,10 @@ test("raw=1 returns the redacted provider body per Claude member, and the defaul
   const week = "2026-12-02T19:00:00.000Z";
   const secretEmail = "SYNTHETIC_FIXTURE-person@example.com";
   const secretKey = ["sk", "-ant-", "SYNTHETIC_FIXTURE-abcdef0123456789"].join("");
-  const row = (identity: string, providerBody: unknown) => ({
+  const row = (identity: string, providerBody: { five_hour?: unknown } & Record<string, unknown>): Record<string, unknown> => ({
     provider: "claude", identity, status: "live", capturedAt: "2026-11-30T05:00:00.000Z",
     windows: [{ label: "seven-day", utilization: 71, resetsAt: week }],
+    ...(providerBody.five_hour === null ? { noSessionLimit: true } : {}),
     providerBody, providerBodyAt: "2026-11-30T05:00:00.000Z",
   });
   const gateway = Bun.serve({
@@ -24,11 +25,13 @@ test("raw=1 returns the redacted provider body per Claude member, and the defaul
     fetch(req) {
       const url = new URL(req.url);
       asked.push(url.pathname + url.search);
+      // Like the real admin route, the body travels only with ?body=1.
+      const send = (r: Record<string, unknown>) => (url.searchParams.get("body") === "1" ? r : Object.fromEntries(Object.entries(r).filter(([k]) => !k.startsWith("providerBody"))));
       return Response.json({ limits: [
         // No session limit on this plan: five_hour is null. The body carries values that must never leave the console.
         row("no-session", { five_hour: null, seven_day: { utilization: 71, resets_at: week }, account_uuid: "00000000-0000-4000-8000-000000000000", note: secretEmail, other: secretKey }),
         row("with-session", { five_hour: { utilization: 40, resets_at: "2026-11-30T09:00:00.000Z" }, seven_day: { utilization: 71, resets_at: week } }),
-      ] });
+      ].map(send) });
     },
   });
   try {
@@ -81,7 +84,7 @@ test("raw=1 returns the redacted provider body per Claude member, and the defaul
     // raw=1 is for Claude only.
     expect(out.rawNoTool.status).toBe(400);
     expect(out.rawOtherTool.status).toBe(400);
-    expect(asked).toEqual(["/limits", "/limits?provider=claude", "/limits?provider=claude&identity=with-session"]);
+    expect(asked).toEqual(["/limits", "/limits?provider=claude&body=1", "/limits?provider=claude&identity=with-session&body=1"]);
   } finally {
     gateway.stop(true);
     await rm(home, { recursive: true, force: true });

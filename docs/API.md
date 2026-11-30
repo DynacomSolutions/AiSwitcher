@@ -568,8 +568,9 @@ could not be read. Clients render nothing then, never a guessed label.
 
 `GET /api/limits?tool=claude&raw=1` (optionally with `identity=`) adds two fields to each Claude gateway row, for diagnosis:
 `providerBody` is the last raw Anthropic usage body that the gateway read for the member, and `providerBodyAt` is the time of that read.
-Ids (account, organisation, grant, user), tokens (JWT, `sk-` keys, long opaque strings) and email addresses in the body are replaced with
-`"REDACTED"` before the gateway stores it and again before the console returns it. Figures, times, kinds and model names stay. `raw=1`
+Only the usage schema survives redaction (figures, flags, ISO times, `limits[]` kinds and groups, model display names, grant labels). Every other
+string, and any subtree under a key that names an identity or a credential, is replaced with `"REDACTED"` before the gateway stores it and again
+before the console returns it. The gateway admin route returns the body only for `?body=1`, which the console sends only for `raw=1`. `raw=1`
 needs `tool=claude` (otherwise 400), skips the shared 45 second event cache and has the same access as the rest of the console API. The default
 answer never carries `providerBody`, and no web page shows it.
 

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isGatewayAccessToken } from "./claude-gateway-entry.ts";
@@ -173,6 +174,16 @@ export function usageWindowsFromBody(body: unknown): { fiveHour?: UsageWindowRea
   return { ...(fiveHour ? { fiveHour } : {}), ...(sevenDay ? { sevenDay } : {}), scoped: scopedWindowsFromBody(body) };
 }
 
+/**
+ * True when a provider usage body shows no 5-hour session window: `five_hour` is null or missing and `limits[]` has no session
+ * entry, while the body does carry a week window (so it is a real usage body, not an empty or foreign one).
+ */
+export function bodyHasNoSessionLimit(body: unknown): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const found = usageWindowsFromBody(body);
+  return found.fiveHour === undefined && found.sevenDay !== undefined;
+}
+
 /** Defensive parse of the usage body: unknown/missing windows are skipped. */
 export function parseUsageBody(body: unknown, capturedAt: string = new Date().toISOString()): MemberUsage {
   const { fiveHour, sevenDay, scoped } = usageWindowsFromBody(body);
@@ -199,6 +210,8 @@ export interface FetchUsageDeps extends ClaudeGatewayUsageDeps {
   cacheDir?: string;
   /** Never refresh an expired token: report the account unavailable instead. For callers that must not rotate grants (the gateway). */
   noRefresh?: boolean;
+  /** Attach the last redacted raw provider body (`providerBody`, `providerBodyAt`) to the answer. Only the gateway usage reading sets it; every other caller gets no body. */
+  withProviderBody?: boolean;
   /** Ask the endpoint now, even when another process read it less than a minute ago (the gateway, right after a quota 429). The 429 backoff still applies. */
   fresh?: boolean;
 }
@@ -233,63 +246,103 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
 
 const clearBackoff = (member: Identity, cacheDir: string) => rm(backoffPath(member, cacheDir), { force: true }).catch(() => {});
 
-// Redaction of a raw provider body before it is stored or shown. Keys that name an account, organisation, grant, user or
-// credential are replaced whatever their value is; any string value shaped like a secret or an identifier is replaced too.
+// Redaction of a raw provider body before it is stored or shown. This is an ALLOWLIST: a value stays only where the usage schema
+// names its key and its type. Numbers, booleans and null stay; a string stays only when it is an ISO time, or sits at a key that
+// holds a short label (kind, group, model display name, grant label). Every other string becomes "REDACTED". A key that names an
+// identity or a credential (any case, camelCase or snake_case) takes its whole subtree with it.
 const REDACTED = "REDACTED";
-const SENSITIVE_KEY = /(^|_)(id|ids|uuid|account|accounts|organi[sz]ation|org|grant|user|email|token|secret|key|bearer|authorization|password|cookie|device)(_|$)|(^|[a-z])(Id|Uuid|Email|Token)$|^(name|full_name|username)$/;
-const SECRET_VALUE: RegExp[] = [
-  /eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*/, // JWT
-  /\bsk-[\w-]{6,}/i, // sk- API keys, including sk-ant-
-  /\bBearer\s+\S+/i,
-  /[^\s@"'<>]+@[^\s@"'<>]+\.[A-Za-z]{2,}/, // email address
-  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i, // UUID
-  /^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_\-+/=.]{24,}$/, // a long opaque token
-];
 const BODY_MAX_BYTES = 32_768;
-const looksSecret = (v: string): boolean => SECRET_VALUE.some((re) => re.test(v));
+const MAX_DEPTH = 8;
+const MAX_ITEMS = 50;
+const SENSITIVE_WORDS = new Set([
+  "id", "ids", "uuid", "guid", "account", "accounts", "org", "orgs", "organization", "organisation", "user", "users", "username", "email", "mail",
+  "token", "tokens", "secret", "key", "keys", "bearer", "auth", "authorization", "password", "passwd", "cookie", "session", "device", "credential",
+  "credentials", "grant", "name", "fullname", "phone", "address", "url", "uri", "link", "href", "jwt", "signature",
+]);
 
-function redactValue(value: unknown, depth: number): unknown {
-  if (typeof value === "string") return looksSecret(value) ? REDACTED : value;
-  if (value === null || typeof value === "number" || typeof value === "boolean") return value;
-  if (depth >= 8) return REDACTED;
-  if (Array.isArray(value)) return value.slice(0, 50).map((v) => redactValue(v, depth + 1));
-  if (typeof value !== "object") return REDACTED;
+/** The words of a key: `apiKey`, `API_KEY` and `api-key` all give `api`, `key`. */
+function keyWords(key: string): string[] {
+  return key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+const isSensitiveKey = (key: string): boolean => keyWords(key).some((w) => SENSITIVE_WORDS.has(w));
+
+type Shape = "num" | "bool" | "time" | "text" | { obj: Record<string, Shape> } | { arr: Shape };
+const WINDOW: Shape = { obj: { utilization: "num", resets_at: "time" } };
+const GRANT: Shape = { obj: { label: "text", kind: "text", resets_left: "num", usable_now: "bool", paused: "bool", ends_at: "time" } };
+/** The top level of a usage body. `seven_day_<model>` windows are added by `redactValue`. */
+const SHAPE: Record<string, Shape> = {
+  five_hour: WINDOW,
+  seven_day: WINDOW,
+  limits: { arr: { obj: { kind: "text", group: "text", percent: "num", resets_at: "time", is_active: "bool", scope: { obj: { model: { obj: { display_name: "text" } }, surface: "text" } } } } },
+  extra_usage: { obj: { is_enabled: "bool", monthly_limit: "num", used_credits: "num", utilization: "num", spend_limit_reached: "bool", disabled_reason: "text", currency: "text" } },
+  cedar_ember: { obj: { eligible: "bool", ineligible_reason: "text", at_limit: "bool", exhausted: { arr: GRANT }, grants: { arr: GRANT }, weekly_resets_at: "time", cooldown_until: "time" } },
+};
+const SCOPED_WINDOW_KEY = /^seven_day_[a-z0-9_]+$/;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
+const TEXT = /^[A-Za-z0-9 _.()-]{1,60}$/;
+
+function redactScalar(value: unknown, shape: Shape | undefined): unknown {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
+  if (typeof value !== "string") return REDACTED;
+  if (shape === "num") return /^-?\d{1,9}(\.\d+)?$/.test(value) ? Number(value) : REDACTED;
+  if (ISO_TIME.test(value) && Number.isFinite(Date.parse(value))) return value;
+  // A label: short, plain characters, and no long run that could be an identifier or a token.
+  if (shape === "text" && TEXT.test(value) && !/[A-Za-z0-9]{20,}/.test(value) && !/\d{6,}/.test(value)) return value;
+  return REDACTED;
+}
+
+/** A key that is plain and short stays; anything else (an email, a token or a long run of digits used as a key) is replaced. */
+function safeKey(key: string): string {
+  return /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(key) && !/\d{6,}/.test(key) && !/[A-Za-z0-9]{24,}/.test(key) ? key : REDACTED;
+}
+
+function redactValue(value: unknown, shape: Shape | undefined, depth: number): unknown {
+  if (value === null || typeof value !== "object") return redactScalar(value, typeof shape === "string" ? shape : undefined);
+  if (depth >= MAX_DEPTH) return REDACTED;
+  if (Array.isArray(value)) {
+    const item = shape !== undefined && typeof shape === "object" && "arr" in shape ? shape.arr : undefined;
+    return value.slice(0, MAX_ITEMS).map((v) => redactValue(v, item, depth + 1));
+  }
+  const fields = shape !== undefined && typeof shape === "object" && "obj" in shape ? shape.obj : undefined;
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    const safeKey = looksSecret(key) ? REDACTED : key;
-    // null stays null so a missing window still reads as missing.
-    out[safeKey] = v !== null && v !== undefined && SENSITIVE_KEY.test(key) && typeof v !== "object" ? REDACTED : redactValue(v, depth + 1);
+    const known = fields?.[key] ?? (fields === SHAPE && SCOPED_WINDOW_KEY.test(key) ? WINDOW : undefined);
+    // An unknown key that names an identity or a credential takes its whole subtree with it (null stays null).
+    out[safeKey(key)] = known === undefined && isSensitiveKey(key) ? (v === null ? null : REDACTED) : redactValue(v, known, depth + 1);
   }
   return out;
 }
 
 /**
- * A raw provider usage body that is safe to keep: account, organisation, grant and user ids, tokens (JWT, `sk-` keys, long opaque
- * strings) and email addresses become "REDACTED". Figures, times, kinds and model names stay. Undefined when the body is not an
- * object or is too large to keep.
+ * A raw provider usage body that is safe to keep. Only the usage schema survives: window figures and reset times, `limits[]`
+ * kinds, groups and model display names, extra-usage figures and flags, and reset-grant labels and counts. Every other string
+ * (ids, tokens, emails, links, names) becomes "REDACTED", and a key that names an identity or credential loses its whole subtree.
+ * Undefined when the body is not an object or is larger than 32 KB (bytes).
  */
 export function redactUsageBody(body: unknown): unknown {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
-  const redacted = redactValue(body, 0);
-  return JSON.stringify(redacted).length > BODY_MAX_BYTES ? undefined : redacted;
+  const redacted = redactValue(body, { obj: SHAPE }, 0);
+  return Buffer.byteLength(JSON.stringify(redacted), "utf8") > BODY_MAX_BYTES ? undefined : redacted;
 }
 
 function providerBodyPath(member: Identity, cacheDir: string): string {
   return join(cacheDir, "claude-usage-body", `${encodeURIComponent(member.name)}.json`);
 }
 
-/** Keeps the redacted raw body next to the saved copy (same cache directory), so every read of this member can serve it. */
+/** Keeps the redacted raw body next to the saved copy (same cache directory), so every gateway read of this member can serve it. */
 async function saveProviderBody(member: Identity, cacheDir: string, body: unknown, at: string): Promise<void> {
   const redacted = redactUsageBody(body);
   if (redacted === undefined) return;
+  const path = providerBodyPath(member, cacheDir);
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    const path = providerBodyPath(member, cacheDir);
-    await mkdir(join(cacheDir, "claude-usage-body"), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify({ at, body: redacted }));
+    await mkdir(join(cacheDir, "claude-usage-body"), { recursive: true, mode: 0o700 });
+    await writeFile(tmp, JSON.stringify({ at, body: redacted }), { mode: 0o600 });
     await rename(tmp, path);
   } catch {
     // Diagnostics only; never fail a fetch over it.
+    await rm(tmp, { force: true }).catch(() => {});
   }
 }
 
@@ -298,7 +351,7 @@ async function loadProviderBody(member: Identity, cacheDir: string): Promise<{ b
   try {
     const parsed = JSON.parse(await readFile(providerBodyPath(member, cacheDir), "utf8")) as { at?: unknown; body?: unknown };
     const body = redactUsageBody(parsed.body);
-    return body !== undefined && typeof parsed.at === "string" ? { body, at: parsed.at } : undefined;
+    return body !== undefined && typeof parsed.at === "string" && Number.isFinite(Date.parse(parsed.at)) ? { body, at: new Date(parsed.at).toISOString() } : undefined;
   } catch {
     return undefined;
   }
@@ -507,7 +560,8 @@ export async function fetchMemberUsage(member: Identity, deps: FetchUsageDeps = 
   if (claudeReadsViaGateway(member, deps.memberRoot)) return fetchMemberUsageViaGateway(member, deps);
   const cacheDir = deps.cacheDir ?? aisCacheDir();
   const usage = await fetchMemberUsageRead(member, deps, cacheDir);
-  // Every answer carries the last raw provider body of the member (a saved copy, a 429 and a failed read included).
+  // Only the gateway reading asks for the body. It then rides on every answer (a saved copy, a 429 and a failed read included).
+  if (deps.withProviderBody !== true) return usage;
   const stored = await loadProviderBody(member, cacheDir);
   return stored ? { ...usage, providerBody: stored.body, providerBodyAt: stored.at } : usage;
 }

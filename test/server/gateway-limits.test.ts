@@ -545,19 +545,14 @@ describe("mapGatewayLimitRow: raw provider body and the session label", () => {
     expect(raw.providerBody).toEqual({ ...noSessionBody, owner: "REDACTED", account_uuid: "REDACTED" });
   });
 
-  test("five_hour null or missing marks no session limit; five_hour present does not", () => {
-    expect(mapGatewayLimitRow(withBody(noSessionBody))!.noSessionLimit).toBe(true);
-    const { five_hour: _f, ...missing } = noSessionBody;
-    expect(mapGatewayLimitRow(withBody(missing))!.noSessionLimit).toBe(true);
-    expect(mapGatewayLimitRow(withBody(upstreamBody()))!.noSessionLimit).toBeUndefined();
-    // An older gateway sends no body: nothing is claimed.
+  test("the gateway's noSessionLimit flag shows on the row, adds no window, and an older gateway claims nothing", () => {
+    expect(mapGatewayLimitRow(claudeRow(noSessionBody, { noSessionLimit: true }))!.noSessionLimit).toBe(true);
+    expect(mapGatewayLimitRow(claudeRow(upstreamBody()))!.noSessionLimit).toBeUndefined();
     expect(mapGatewayLimitRow(claudeRow(noSessionBody))!.noSessionLimit).toBeUndefined();
-    // The marker adds no window and no percentage.
-    expect(mapGatewayLimitRow(withBody(noSessionBody))!.windows.map((w) => w.label)).toEqual(["week (all)"]);
+    expect(mapGatewayLimitRow(claudeRow(noSessionBody, { noSessionLimit: true }))!.windows.map((w) => w.label)).toEqual(["week (all)"]);
   });
 
-  test("a body with a session entry only in limits[] still has a session window, so no marker", () => {
-    const body = { five_hour: null, seven_day: { utilization: 71, resets_at: RESET_WEEK }, limits: [{ kind: "session", percent: 30, resets_at: RESET_SESSION }] };
-    expect(mapGatewayLimitRow(withBody(body))!.noSessionLimit).toBeUndefined();
+  test("a flag on a row that has a session window is ignored", () => {
+    expect(mapGatewayLimitRow(claudeRow(upstreamBody(), { noSessionLimit: true }))!.noSessionLimit).toBeUndefined();
   });
 });
