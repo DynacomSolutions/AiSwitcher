@@ -66,13 +66,12 @@ function windowDisplay(provider: string, label: string, model?: string): { label
   }
   if (provider === "gemini") {
     // The Gemini web usage page shows two limits, "Current usage" (5 hours) and "Weekly limit"; the console uses its words. The scope
-    // (Gemini) rides in `model` for model matching. Any other label keeps its own text.
+    // (Gemini) rides in `model` for model matching. Any other label is not shown (see `mapGatewayLimitRow`).
     // The third-party group is Google's "Claude and GPT models" group (bucket ids `3p-*`); its label names the group so two rows never
     // look alike. Another scope (Argon) stays in the label in brackets.
     const scope = model === undefined || model === "Gemini" ? "" : model === "Third-party" ? ", Claude and GPT models" : ` (${model})`;
     if (label === "five-hour") return { label: `Current usage (5 hours)${scope}`, category: "session", ...(model ? { model } : {}) };
     if (label === "seven-day") return { label: `Weekly limit${scope}`, category: "week", ...(model ? { model } : {}) };
-    return { label: model ? `${label} (${model})` : label, category: categorizeByLabel(label), ...(model ? { model } : {}) };
   }
   const approx = /^~(\d+)([dh])$/.exec(label);
   if (approx) return { label, category: categorizeByMinutes(Number(approx[1]) * (approx[2] === "d" ? 1440 : 60)) };
@@ -202,6 +201,8 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;
     if (!w || typeof w.label !== "string" || typeof w.utilization !== "number" || !Number.isFinite(w.utilization)) continue;
+    // Gemini shows two limits only, the 5-hour and the weekly one. A per-model or other window, from a stale stored reading, is dropped.
+    if (r.provider === "gemini" && w.label !== "five-hour" && w.label !== "seven-day") continue;
     const model = typeof w.model === "string" && w.model ? w.model : undefined;
     const display = windowDisplay(r.provider, w.label, model);
     windows.push({
