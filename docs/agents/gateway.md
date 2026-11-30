@@ -1169,7 +1169,7 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
 - **Command.** A host gets the launcher `<folder>/zcode-launch` (mode 0755, written by the sync): it exports
   `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` and `ZCODE_PROVIDER`, unsets the proxy variables (the call to the gateway is direct), shortens
   a `TMPDIR` of more than 15 characters (the ZCode backend socket path must stay under 62 characters) and runs `zcode-acp server` by
-  the absolute path the sync found (the managed npm folder, then `PATH`; without it the sync skips the instance and keeps the old entry). `ais gateway t3-acp` then puts the relay in front of it (the
+  the absolute path the sync found (the managed npm folder, then `PATH`; without it the sync skips the instance and keeps the old entry). When the sync also finds `zcode` (the same folders), the launcher exports it as `ZCODE_BIN`, because T3 starts the launcher with a `PATH` that lacks the managed folder; a pod writes no launcher and keeps the `zcode` of its image. `ais gateway t3-acp` then puts the relay in front of it (the
   generic ZCode path); the sync keeps the relay's launcher as `commandPath` while it records this launcher as its original. A host
   needs `zcode-acp` (the npm package `zcode-acp-server`) and the ZCode CLI: `ais upgrade` installs both at pinned versions when a Z.AI T3 instance exists (docs/agents/upgrade.md). A pod gets the
   agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.

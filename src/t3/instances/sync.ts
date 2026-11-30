@@ -426,15 +426,18 @@ async function applyZcode(c: Ctx, p: PlannedInstance, url: string, token: string
   }
   // A host needs the ZCode ACP server at an absolute path: T3 starts the launcher with its own PATH, and a bare name would break a working entry.
   let acpPath: string | undefined;
+  let zcodePath: string | undefined;
   if (host) {
-    acpPath = await findZcodeAcp(c);
+    acpPath = await findZcodeBinary(c, "zcode-acp");
     if (acpPath === undefined) return { id: p.id, status: "skipped", detail: "zcode-acp is not installed (npm package zcode-acp-server): the entry stays as it is" };
+    // The ACP server finds the CLI through ZCODE_BIN or the PATH that T3 gives, which lacks the managed folder: name it in the launcher.
+    zcodePath = await findZcodeBinary(c, "zcode");
   }
   let changed = await putFile(file, zcodeProviderFileText(fileBefore, url, token, models), 0o600, c.check);
   let commandPath = c.bin("zcode");
   if (host) {
     const launcher = zcodeLauncherOf(folder);
-    changed = (await putFile(launcher, zcodeLauncherText(folder, acpPath!), 0o755, c.check)) || changed;
+    changed = (await putFile(launcher, zcodeLauncherText(folder, acpPath!, zcodePath), 0o755, c.check)) || changed;
     commandPath = launcher;
     const have = obj(obj(instancesOf(c)[p.id])?.config)?.commandPath;
     if (typeof have === "string" && isGeneratedZcode(have, acpRelayPaths({ home: c.home, ...(c.o.env ? { env: c.o.env } : {}) }).launchers)) {
@@ -451,11 +454,11 @@ async function applyZcode(c: Ctx, p: PlannedInstance, url: string, token: string
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(details.length > 0 ? { detail: details.join("; ") } : {}) };
 }
 
-/** The absolute path of `zcode-acp`: the managed npm folder of AIS first, then each `PATH` folder. Undefined when it is not installed. */
-async function findZcodeAcp(c: Ctx): Promise<string | undefined> {
+/** The absolute path of a ZCode binary (`zcode-acp`, `zcode`): the managed npm folder of AIS first, then each `PATH` folder. Undefined when it is not installed. */
+async function findZcodeBinary(c: Ctx, name: "zcode-acp" | "zcode"): Promise<string | undefined> {
   const dirs = [join(aisNpmDir(c.home), "bin"), ...(c.o.env?.PATH ?? process.env.PATH ?? "").split(delimiter).filter((d) => d !== "" && isAbsolute(d))];
   for (const dir of dirs) {
-    const path = join(dir, "zcode-acp");
+    const path = join(dir, name);
     try {
       await access(path, fsConstants.X_OK);
       if ((await stat(path)).isFile()) return path;
