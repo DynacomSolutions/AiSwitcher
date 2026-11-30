@@ -20,7 +20,7 @@ function setup(over: Partial<BrowserAuthConfig> = {}) {
   }) as unknown as typeof fetch;
   const config: BrowserAuthConfig = {
     proxyUrl: "http://gw.example.com/gateway", adminUrl: "http://admin.example.com", adminToken: "adm-value", relayUrl: "wss://ais.example.com/gateway",
-    extensionIds: [], fetch: fakeFetch, targets: async () => ({ pools: ["pool-one", "other"], identities: ["solo"] }), ...over,
+    extensionIds: [], fetch: fakeFetch, targets: async () => ({ pools: ["pool-one", "other"], identities: ["solo"], providers: { "pool:pool-one": ["claude"], "pool:other": ["claude"], "identity:solo": ["codex"] } }), ...over,
   };
   const app = new Hono();
   mountBrowserAuthorize(app, config);
@@ -99,7 +99,7 @@ describe("POST /browser/authorize", () => {
     expect(calls.map((c) => c.url)).toEqual(["http://gw.example.com/gateway/browser/pair", "http://admin.example.com/browser/pairings/ABCD2345/approve", "http://gw.example.com/gateway/browser/pair/poll"]);
     expect(calls[0]!.auth).toBeNull();
     expect(calls[1]!.auth).toBe(["Bearer", "adm-value"].join(" "));
-    expect(calls[1]!.body).toEqual({ target: { kind: "pool", pool: "pool-one" } });
+    expect(calls[1]!.body).toEqual({ target: { kind: "pool", pool: "pool-one", provider: "claude" } });
     expect(await res.text()).not.toContain("adm-value");
   });
   test("cancel redirects with an error and calls no gateway", async () => {
@@ -160,6 +160,18 @@ describe("the provider of the binding", () => {
     expect(res.status).toBe(400);
     expect(await res.text()).toContain("claude, codex");
     expect(calls).toEqual([]);
+  });
+  test("automatic refuses a name that no provider holds, and calls no gateway; \"any\" stays an explicit choice", async () => {
+    const unknown = await approveBody({ target: "identity:ghost" });
+    expect(unknown.res.status).toBe(400);
+    expect(await unknown.res.text()).toContain("No provider holds");
+    expect(unknown.calls).toEqual([]);
+    // The targets read fails: the catch gives no providers, so automatic has nothing to choose from.
+    let reads = 0;
+    const failed = await approveBody({ target: "identity:solo" }, { targets: async () => { if (++reads > 1) throw new Error("read failed"); return { pools: [], identities: ["solo"] }; } });
+    expect(failed.res.status).toBe(400);
+    expect(failed.calls).toEqual([]);
+    expect((await approveBody({ target: "identity:ghost", provider: "any" })).body).toEqual({ target: { kind: "identity", identity: "ghost" } });
   });
   test("a named provider is sent, \"any\" sends none, and an unknown provider is refused", async () => {
     expect((await approveBody({ target: "identity:dyn", provider: "claude" })).body).toEqual({ target: { kind: "identity", identity: "dyn", provider: "claude" } });

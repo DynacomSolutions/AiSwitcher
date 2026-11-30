@@ -78,7 +78,8 @@ export async function defaultTargets(): Promise<AuthorizeTargets> {
 
 /**
  * The provider of a binding the page makes. A named provider must be a gateway provider; "any" makes the older kind with none. "auto"
- * (the default) takes the provider of the target when only one registry holds the name, and asks the user to pick when several do.
+ * (the default) takes the provider of the target when only one registry holds the name, and asks the user to pick when several do or none does:
+ * a binding for every provider is never made by chance, only by the explicit "any".
  */
 export function chooseProvider(raw: string | null, target: string, targets: AuthorizeTargets): { provider?: string } | { error: string } {
   const value = raw ?? "auto";
@@ -87,7 +88,7 @@ export function chooseProvider(raw: string | null, target: string, targets: Auth
   const fits = targets.providers?.[target] ?? [];
   if (fits.length === 1) return { provider: fits[0]! };
   if (fits.length > 1) return { error: `"${target.slice(target.indexOf(":") + 1)}" exists under several providers (${fits.join(", ")}). Go back and pick one provider.` };
-  return {};
+  return { error: `No provider holds "${target.slice(target.indexOf(":") + 1)}". Go back and pick a provider from the list, or choose "any" to serve every provider.` };
 }
 
 function readCookie(header: string | undefined, name: string): string | undefined {
