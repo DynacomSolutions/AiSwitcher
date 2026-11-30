@@ -199,7 +199,7 @@ export const geminiAdapter: ProviderAdapter = {
         const reason = wrapped.slug === UNOWNED_FILE_SLUG ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : wrapped.slug === FILE_SCAN_LIMIT_SLUG ? "The request is nested too deeply to check for file references, so it is refused." : (f?.reason ?? "");
         return { refuse: { status: 403, message: reason, slug: wrapped.slug ?? f?.slug ?? "stored_resource", family: wrapped.family } };
       }
-      if (wrapped.kind !== "ok") return { refuse: { status: 400, message: "the request body is not a Gemini request", slug: "body_invalid" } };
+      if (wrapped.kind !== "ok") return { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
       // The URL is built here, never from the client's: its query (a key, a page size) never goes upstream, and a stream is always SSE.
       const url = `${GEMINI_DAILY_BASE}/v1internal:${pub.method}${pub.method === "streamGenerateContent" ? "?alt=sse" : ""}`;
       // Own headers only: the client's SDK headers (x-goog-api-client, x-goog-user-project, ...) never go to Code Assist.

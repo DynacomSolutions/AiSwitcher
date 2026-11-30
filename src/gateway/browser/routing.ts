@@ -34,6 +34,21 @@ export async function allowedBindings(agent: BrowserAgent, connected: BrowserBin
 }
 
 /**
+ * Connected provider-scoped bindings that would serve this agent if its token had a provider: the cause of a "no browser" answer for a
+ * token from before providers. Empty for a token that has a provider.
+ */
+async function providerBindingsOf(agent: BrowserAgent, connected: BrowserBinding[], poolMembers: (pool: string, provider?: string) => Promise<string[]>): Promise<BrowserBinding[]> {
+  if (agent.provider !== undefined) return [];
+  const out: BrowserBinding[] = [];
+  for (const b of connected) {
+    const bound = b.target.provider;
+    if (bound === undefined) continue;
+    if (b.target.kind === "identity" ? b.target.identity === agent.identity : (await poolMembers(b.target.pool, bound)).includes(agent.identity)) out.push(b);
+  }
+  return out;
+}
+
+/**
  * Session sent to the extension. Identity bindings keep the caller's real identity. A pool
  * binding owns tabs per pool, not per member (the active member changes on every swap), so the
  * identity is `pool:<P>` and the tab group title is the session name alone; the caller was already checked
@@ -150,6 +165,11 @@ export function createBrowserCaller(deps: CallDeps): (agent: CallerRef, body: un
         return fail(id, tool, "no_browser", "That browser is not connected.");
       }
     } else if (allowed.length === 0) {
+      const blocking = await providerBindingsOf(agent, connected, poolMembers);
+      if (blocking.length > 0) {
+        const providers = [...new Set(blocking.map((b) => b.target.provider))].join(", ");
+        return fail(id, tool, "no_browser", `This agent token has no provider (it is from before providers), and the connected browser binding for ${identity} serves a token of provider ${providers} only. Mint a token for that provider: ais browser agent-token ${identity} --tool=${blocking[0]!.target.provider}`);
+      }
       return fail(id, tool, "no_browser", "No browser is bound to this identity and connected.");
     } else if (allowed.length > 1) {
       return fail(id, tool, "ambiguous_browser", `Several browsers are connected (${allowed.map((b) => b.name).join(", ")}); pass \`browser\`.`);

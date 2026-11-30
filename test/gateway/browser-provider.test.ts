@@ -213,9 +213,14 @@ describe("tokens and bindings from before providers", () => {
     const old = await storedOldToken("dyn");
     const claudeOnly = await bind("chrome-claude", { kind: "identity", identity: "dyn", provider: "claude" });
     const stop = answerAll(claudeOnly.ws);
-    expect(await tabs(old)).toStartWith("error: no_browser");
+    const refused = await tabs(old);
+    expect(refused).toStartWith("error: no_browser");
+    // The answer names the cause and the command that fixes it.
+    expect(refused).toContain("no provider");
+    expect(refused).toContain("ais browser agent-token dyn --tool=claude");
     const codex = (await mint("dyn", "codex")).body.token!;
     expect(await tabs(codex)).toStartWith("error: no_browser");
+    expect(await tabs(codex)).not.toContain("no provider");
     // The claude token of the same name reaches it.
     const claude = (await mint("dyn", "claude")).body.token!;
     expect(await tabs(claude)).toBe("ok: done");

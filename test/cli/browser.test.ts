@@ -23,6 +23,8 @@ let mintedIdentity: string | undefined;
 /** True: the mock is a gateway from before providers: one shared token, no provider in the answer. */
 let oldGateway = false;
 let nextOld = 0;
+/** True: the mock gateway fails every mint with a 500. */
+let failMint = false;
 
 const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<Local>) => {
   const { positionals, flags } = parseArgs(line.split(" ").filter(Boolean));
@@ -46,6 +48,7 @@ beforeEach(() => {
   mintedIdentity = undefined;
   oldGateway = false;
   nextOld = 0;
+  failMint = false;
   app = new Hono();
   app.all("*", async (c) => {
     const body = c.req.method === "POST" || c.req.method === "PUT" ? await c.req.json().catch(() => undefined) : undefined;
@@ -53,12 +56,13 @@ beforeEach(() => {
     const p = new URL(c.req.url).pathname;
     if (p.endsWith("/approve")) return c.json({ binding: { name: "my-chrome", target: (body as { target: unknown }).target, profileLabel: "P", state: "active" } });
     if (p === "/browser/bindings") return c.json({ bindings: [{ name: "my-chrome", target: { kind: "pool", pool: "p1" }, profileLabel: "P", state: "active" }, { name: "old-one", target: { kind: "identity", identity: "a" }, profileLabel: "Q", state: "active" }] });
+    if (p.endsWith("/tokens") && c.req.method === "POST" && failMint) return c.json({ error: { message: "down" } }, 500);
     if (p.endsWith("/tokens") && c.req.method === "POST") {
       const provider = (body as { provider?: string } | undefined)?.provider ?? "claude";
       return c.json({ token: oldGateway ? `${TOKEN}_old${nextOld++}` : tokenFor(provider), ...(oldGateway ? {} : { provider }), ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     }
     if (p.endsWith("/tokens/unscoped") && c.req.method === "DELETE") return c.json({ revoked: true, unscoped: true, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
-    if (p.endsWith("/tokens") && c.req.method === "DELETE") return c.json({ revoked: true, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
+    if (p.endsWith("/tokens") && c.req.method === "DELETE") return c.json({ revoked: true, ...(!oldGateway && c.req.query("provider") ? { provider: c.req.query("provider") } : {}), ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     return c.json({ ok: true });
   });
 });
@@ -186,6 +190,19 @@ describe("agent-token", () => {
     expect(fileToken(grok)).toBe(tokenFor("grok"));
     expect(readFileSync(join(kimi, "ais-browser-token"), "utf8")).toBe("keep");
   });
+  test("a revoke by alias on a gateway that names no identity removes the keys under the typed name", async () => {
+    const matches: Match[] = [{ provider: "kimi", dir: join(dir, "kimi-wolf"), name: "wolf" }];
+    mintedIdentity = undefined;
+    await run("browser agent-token w", async () => ({ name: "wolf", matches }));
+    expect(secretsText()).toContain(agentTokenKey("kimi", "w"));
+    writeFileSync(secrets, `${secretsText()}${legacyAgentTokenKey("w")}=old-shared-value\n${agentTokenKey("kimi", "wolf")}=keep\n`, { mode: 0o600 });
+    await run("browser agent-token w --revoke", async () => ({ name: "wolf", matches }));
+    expect(secretsText()).not.toContain(agentTokenKey("kimi", "w") + "=");
+    expect(secretsText()).not.toContain(legacyAgentTokenKey("w") + "=");
+    // The key of the canonical identity is another key and stays.
+    expect(secretsText()).toContain(`${agentTokenKey("kimi", "wolf")}=keep`);
+    expect(out.join("\n")).toContain("no folder was cleared");
+  });
   test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
     const mine = join(dir, "claude-work");
     const other = join(dir, "kimi-other");
@@ -296,6 +313,14 @@ describe("~/.secrets key names", () => {
     expect(secretsText()).toContain(`${legacyAgentTokenKey("work")}=old-shared-value`);
     expect(out.join("\n")).toContain("not revoked. After a full mint, run: ais browser agent-token work --revoke-old");
   });
+  test("a failed POST in a full mint prints the revoke-old command; a mint with --tool does not", async () => {
+    failMint = true;
+    await expect(run("browser agent-token work")).rejects.toThrow();
+    expect(out.join("\n")).toContain("not revoked. After a full mint, run: ais browser agent-token work --revoke-old");
+    out.length = 0;
+    await expect(run("browser agent-token work --tool=codex")).rejects.toThrow();
+    expect(out.join("\n")).not.toContain("--revoke-old");
+  });
   test("a mint where the gateway names no identity keeps the old token and prints the revoke command", async () => {
     writeFileSync(secrets, `${secretsText()}${legacyAgentTokenKey("w")}=old-shared-value\n`, { mode: 0o600 });
     // "w" is no canonical name here, and this gateway answers without one: no folder is written.
@@ -303,6 +328,25 @@ describe("~/.secrets key names", () => {
     expect(seen.some((x) => x.path.endsWith("/tokens/unscoped"))).toBe(false);
     expect(secretsText()).toContain(`${legacyAgentTokenKey("w")}=old-shared-value`);
     expect(out.join("\n")).toContain("run: ais browser agent-token w --revoke-old");
+    // The gateway named no identity, so the "belongs to another identity" line has nothing to compare and is not printed.
+    expect(out.join("\n")).not.toContain("belong to another identity");
+  });
+  test("a --tool mint or revoke on a new gateway says the old token is still valid and names --revoke-old", async () => {
+    await run("browser agent-token work --tool=codex");
+    expect(out.join("\n")).toContain("still valid");
+    expect(out.join("\n")).toContain("ais browser agent-token work --revoke-old");
+    out.length = 0;
+    mintedIdentity = "work";
+    await run("browser agent-token work --tool=codex --revoke");
+    expect(out.join("\n")).toContain("ais browser agent-token work --revoke-old");
+    // A full mint or revoke says nothing of the kind, and an older gateway has no provider-scoped tokens to compare.
+    out.length = 0;
+    await run("browser agent-token work --revoke");
+    expect(out.join("\n")).not.toContain("still valid");
+    out.length = 0;
+    oldGateway = true;
+    await run("browser agent-token work --tool=codex");
+    expect(out.join("\n")).not.toContain("still valid");
   });
   test("--revoke-old revokes the old token and its key only: the per-provider tokens and files stay", async () => {
     await run("browser agent-token work");

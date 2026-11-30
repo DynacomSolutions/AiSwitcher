@@ -66,3 +66,17 @@ test("the wrapper sets it for kimi only, in the env of the launch and never in a
   expect(src).toContain('cfg.toolName === "kimi" ? await kimiBrowserEnv(resolved.configDirValue)');
   expect(src).not.toMatch(/launchArgs[^\n]*kimiBrowserEnv/);
 });
+
+test("a T3 gateway folder reads the token from the identity's own folder, as the headers helper does", async () => {
+  const idDir = folder("t3-identity", OWN);
+  const gateway = join(root, "t3-home", "gateway");
+  const t3Folder = join(gateway, "t3-kimi-reg-acp");
+  mkdirSync(t3Folder, { recursive: true });
+  const registry = { t3Gateway: gateway, loadFile: async () => ({ version: 1 as const, identities: [{ name: "reg", aliases: [], configDir: idDir }] as any }) };
+  expect(await kimiBrowserEnv(t3Folder, {}, registry)).toEqual({ AIS_BROWSER_AGENT_TOKEN: OWN });
+  // The identity has no token file: the T3 folder gets none, and never the pod token.
+  const pod = join(root, "pod-file-3");
+  writeFileSync(pod, "aisg_SYNTHETIC_FIXTURE_pod\n");
+  const bare = { t3Gateway: gateway, loadFile: async () => ({ version: 1 as const, identities: [{ name: "reg", aliases: [], configDir: folder("t3-identity-bare") }] as any }) };
+  expect((await kimiBrowserEnv(t3Folder, { AIS_BROWSER_AGENT_TOKEN_FILE: pod }, bare)).AIS_BROWSER_AGENT_TOKEN).toBeUndefined();
+});

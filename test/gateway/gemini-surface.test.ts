@@ -190,6 +190,15 @@ describe("gemini surface: the public v1beta routes", () => {
     expect(await new Response(sseToJsonArray(new Response("").body!)).text()).toBe("[]");
   });
 
+  test("a public body that is not a Gemini request gets the same body_invalid text as a Code Assist body", async () => {
+    const r = await rig(() => Response.json(wrapEvent(part("never"))));
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent?key=${r.token}`, { method: "POST", auth: false, headers: { "content-type": "application/json" }, body: "[1,2]" });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("body_invalid");
+    expect(await res.text()).toContain("the request body is not one JSON object");
+    expect(upstreamCalls(r)).toHaveLength(0);
+  });
+
   test("generateContent: the envelope has the member project, the model and the body; the app token and the client headers never go upstream", async () => {
     const r = await rig(() => Response.json(wrapEvent({ ...part("hello"), usageMetadata })));
     const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent?key=${r.token}&x=1`, { ...post(toolBody), auth: false, headers: { "content-type": "application/json", "x-goog-user-project": "SYNTHETIC_FIXTURE-billing", "x-goog-api-client": "genai-js/1.0" } });

@@ -18,7 +18,9 @@ import {
   ZCODE_CLI_VERSION,
   ZCODE_RELEASE_BUILDS,
   zcodePlatformKey,
+  zcodeHostTag,
   zcodeShimText,
+  cleanStaleZcodeShims,
   type ZcodeInstallDeps,
 } from "../../src/cli/upgrade-zcode.ts";
 
@@ -171,6 +173,17 @@ describe("installZcodeRelease", () => {
     expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
   });
 
+  test("a prune that fails after a good install is a warning, and the install stands", async () => {
+    for (const v of ["1.0.0", "1.1.0", "1.2.0"]) await mkdir(join(root, v), { recursive: true });
+    const warnings: string[] = [];
+    const result = await installZcodeRelease(deps({ warn: (m) => warnings.push(m), removeFn: async () => Promise.reject(new Error("simulated EBUSY")) }));
+    expect(result.exitCode).toBe(0);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("could not be removed: simulated EBUSY");
+    expect((await readdir(root)).sort()).toEqual(["1.0.0", "1.1.0", "1.2.0", ZCODE_APP_VERSION]);
+    expect((await readdir(bin)).sort()).toEqual(["zcode"]);
+  });
+
   test("a checksum mismatch unpacks nothing and installs nothing", async () => {
     let extracted = false;
     await expect(
@@ -240,6 +253,57 @@ describe("stale entries of a crashed run", () => {
     await mkdir(join(root, "1.0.0"), { recursive: true });
     await installZcodeRelease(deps());
     expect((await readdir(root)).sort()).toEqual([`.${ZCODE_APP_VERSION}.${live}.tmp`, `.work-${live}`, "1.0.0", ZCODE_APP_VERSION, "notes.txt"].sort());
+  });
+
+  test("the names hold the host, and a run never judges the entries of another host by pid", async () => {
+    const dead = await deadPid();
+    const tag = zcodeHostTag();
+    const other = "pod_other_host";
+    expect(tag).toMatch(/^[A-Za-z0-9_]+$/);
+    expect(zcodeHostTag("my-host.example.invalid")).toBe("my_host_example_invalid");
+    // The same pid on another host may be alive there: its entries stay. The entries of this host with a dead pid go.
+    await mkdir(join(root, `.work-${other}-${dead}`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${other}.${dead}.tmp`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${other}.${dead}.old`), { recursive: true });
+    await mkdir(join(root, `.work-${tag}-${dead}`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${tag}.${dead}.tmp`), { recursive: true });
+    await cleanStaleZcodeEntries(root);
+    expect((await readdir(root)).sort()).toEqual([`.${ZCODE_APP_VERSION}.${other}.${dead}.old`, `.${ZCODE_APP_VERSION}.${other}.${dead}.tmp`, `.work-${other}-${dead}`].sort());
+  });
+
+  test("a run writes its own temporary names with the host, and leaves none behind", async () => {
+    const names: string[] = [];
+    await installZcodeRelease(deps({ hostTag: "synthetic_host", extract: async (a, m, i) => { names.push(...(await readdir(root))); return await goodExtract(a, m, i); } }));
+    expect(names).toContain(`.work-synthetic_host-${process.pid}`);
+    expect(await readdir(root)).toEqual([ZCODE_APP_VERSION]);
+    expect((await readdir(bin)).sort()).toEqual(["zcode"]);
+  });
+
+  test("an install moved aside under a pre-release version comes back, with and without the host part of the name", async () => {
+    const dead = await deadPid();
+    const tag = zcodeHostTag();
+    const aside = join(root, `.3.19.0-rc.1.${tag}.${dead}.old`);
+    await mkdir(join(aside, "glm"), { recursive: true });
+    await writeFile(join(aside, "glm", "zcode.cjs"), "// rc\n");
+    await cleanStaleZcodeEntries(root);
+    expect(await readdir(root)).toEqual(["3.19.0-rc.1"]);
+    expect(await readFile(join(root, "3.19.0-rc.1", "glm", "zcode.cjs"), "utf8")).toBe("// rc\n");
+    // A numeric host and a pre-release with a number still split the right way.
+    const numeric = join(root, `.3.19.0-rc.2.7.${dead}.old`);
+    await mkdir(join(numeric, "glm"), { recursive: true });
+    await cleanStaleZcodeEntries(root, process.pid, "7");
+    expect((await readdir(root)).sort()).toEqual(["3.19.0-rc.1", "3.19.0-rc.2"]);
+  });
+
+  test("the shim staging files of a dead pid in the bin folder are removed; a live pid, another host and every other file stay", async () => {
+    const dead = await deadPid();
+    const live = process.ppid;
+    const tag = zcodeHostTag();
+    await mkdir(bin, { recursive: true });
+    for (const name of [`.zcode.${dead}.tmp`, `.zcode.${tag}.${dead}.tmp`, `.zcode.${tag}.${live}.tmp`, `.zcode.pod_other_host.${dead}.tmp`, "zcode", "other-tool", ".zcode.keep"]) await writeFile(join(bin, name), "x");
+    await installZcodeRelease(deps());
+    expect((await readdir(bin)).sort()).toEqual([`.zcode.${tag}.${live}.tmp`, ".zcode.keep", ".zcode.pod_other_host." + dead + ".tmp", "other-tool", "zcode"].sort());
+    await cleanStaleZcodeShims(join(work, "absent"));
   });
 
   test("the cleanup touches only the zcode folder: a sibling with the same kind of name stays", async () => {
