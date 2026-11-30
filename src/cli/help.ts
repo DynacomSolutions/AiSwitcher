@@ -18,7 +18,7 @@ const sub = (usage: string, desc: string): HelpNode => ({ usage, desc });
 export const HELP: Record<string, HelpNode> = {
   version: { usage: "ais version", desc: "Print the installed version" },
   update: { usage: "ais update [--no-backup]", desc: "Re-download the latest ais and wrapper binaries (backs up tool configs first unless --no-backup)" },
-  upgrade: { usage: "ais upgrade", desc: "Install or upgrade every real CLI the shims need" },
+  upgrade: { usage: "ais upgrade [--pins]", desc: "Install or upgrade every real CLI the shims need (--pins prints the provider CLI pins as JSON)" },
   identities: {
     usage: "ais identities [subcommand] [flags]",
     desc: "Manage identities",

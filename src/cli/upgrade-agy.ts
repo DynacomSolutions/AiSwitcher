@@ -23,12 +23,15 @@ export const AGY_ARCHIVE_MEMBER = "antigravity";
 export interface AgyBuild {
   url: string;
   sha256: string;
+  /** The checksum the cluster images carry (`AGY_SHA512`). When set, it is checked as well as the SHA-256. */
+  sha512?: string;
 }
 
 export const AGY_RELEASE_BUILDS: Record<string, AgyBuild> = {
   "linux-x64": {
     url: `${AGY_BASE_URL}/linux-x64/cli_linux_x64.tar.gz`,
     sha256: "7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb",
+    sha512: "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c",
   },
 };
 
@@ -62,6 +65,10 @@ export async function installAgyRelease(deps: AgyInstallDeps): Promise<CapturedR
   const bytes = await deps.download(build.url);
   const actual = sha256Hex(bytes);
   if (actual !== build.sha256) throw new Error(`agy ${AGY_VERSION} archive checksum mismatch (got sha256 ${actual.slice(0, 12)}..., pinned ${build.sha256.slice(0, 12)}...); nothing was unpacked`);
+  if (build.sha512 !== undefined) {
+    const actual512 = createHash("sha512").update(bytes).digest("hex");
+    if (actual512 !== build.sha512) throw new Error(`agy ${AGY_VERSION} archive checksum mismatch (got sha512 ${actual512.slice(0, 12)}..., pinned ${build.sha512.slice(0, 12)}...); nothing was unpacked`);
+  }
   const work = await mkdtemp(join(tmpdir(), "ais-agy-install."));
   try {
     const archive = join(work, "archive.tar.gz");

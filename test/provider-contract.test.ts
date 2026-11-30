@@ -11,7 +11,8 @@ import { adapterFor } from "../src/gateway/providers/index.ts";
 import { routeFor } from "../src/gateway/routes.ts";
 import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayProvider } from "../src/gateway/types.ts";
 import { UsageTap } from "../src/gateway/usage.ts";
-import { instanceIdsFor } from "../src/t3/instances/plan.ts";
+import { instanceIdsFor, planT3Instances, type InstanceKind } from "../src/t3/instances/plan.ts";
+import { buildPins, providerCliGaps, PROVIDER_CLIS, type CliGapInputs, type CliPinsFile } from "../src/cli/provider-clis.ts";
 import { TOOL_CONFIGS } from "../src/cli/identities/resolve-tool.ts";
 import { LOGIN_FLOW_SPECS } from "../src/server/login-specs.ts";
 import { GATEWAY_ONLY_READERS } from "../src/server/registries.ts";
@@ -92,6 +93,18 @@ export function browserCell(p: string, clients: BrowserClient[] | undefined, has
   return yes(clients.map((c) => `${c.id}:${c.kind}`).join(","));
 }
 
+/** The T3 kinds a provider's instances can have (the plan of a pool app, in both Gemini forms). */
+const t3KindsOf = (provider: string): InstanceKind[] => {
+  const app = { name: `t3-${provider}-pool`, provider, target: { kind: "pool" as const }, state: "active" };
+  const kinds = [false, true].flatMap((geminiNative) => planT3Instances([app], { geminiNative }).map((i) => i.kind));
+  return [...new Set(kinds)];
+};
+const cliInputs = (): CliGapInputs => ({
+  specs: UPGRADE_SPECS,
+  kindsOf: t3KindsOf,
+  pinsFile: JSON.parse(readFileSync(join(ROOT, "src/cli/cli-pins.json"), "utf8")) as CliPinsFile,
+});
+
 function probe(p: GatewayProvider, cap: Cap): Cell {
   const adapter = adapterFor(p);
   switch (cap) {
@@ -124,10 +137,10 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return route?.kind === "upstream" && route.models === "list" ? yes("models route") : no("no model list route");
     }
     case "cli": {
-      // The gemini provider runs the Antigravity CLI (`agy acp`), so its upgrade spec is named agy.
-      const cli = p === "gemini" ? "agy" : p;
-      const spec = UPGRADE_SPECS.find((s) => s.cfg.toolName === cli || s.cfg.realBinaryName === cli);
-      return spec ? yes(`UPGRADE_SPECS ${spec.cfg.toolName}`) : no("no UPGRADE_SPECS entry");
+      // Every provider ships its CLI (owner rule, 29 Nov 2026): the registry lists it, `ais upgrade` installs it, a source pin has its
+      // checksum and a row in cli-pins.json, and every binary that a T3 kind of the provider starts is listed (Z.ai: crush AND zcode).
+      const gaps = providerCliGaps([p], cliInputs());
+      return gaps.length === 0 ? yes(PROVIDER_CLIS[p].map((c) => c.binary).join(",")) : no(gaps.join("; "));
     }
     case "t3": {
       const ids = instanceIdsFor(p, "pool");
@@ -238,5 +251,43 @@ describe("provider contract", () => {
 
   test("no provider has a T3 gap", () => {
     expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok).map(() => r.p))).toEqual([]);
+  });
+
+  test("a provider with no CLI support fails the cli capability", () => {
+    const base = cliInputs();
+    expect(providerCliGaps(["newprov"], base).join("\n")).toMatch(/newprov: no CLI in PROVIDER_CLIS/);
+    expect(providerCliGaps(["newprov"], { ...base, registry: { newprov: [] } })).toHaveLength(1);
+  });
+
+  test("a CLI with no installer, no pin or no cli-pins row fails the cli capability", () => {
+    const base = cliInputs();
+    const one = PROVIDER_CLIS.gemini[0]!;
+    const noInstaller = providerCliGaps(["gemini"], { ...base, specs: base.specs.filter((s) => s.cfg.toolName !== "agy") });
+    expect(noInstaller.join("\n")).toMatch(/gemini\/agy: no UPGRADE_SPECS entry/);
+    const noChecksum = providerCliGaps(["gemini"], { ...base, registry: { gemini: [{ ...one, pin: { kind: "source", version: "1.5.20", probeVersion: "1.5.20" } }] } });
+    expect(noChecksum.join("\n")).toMatch(/no checksum/);
+    const noRow = providerCliGaps(["gemini"], { ...base, pinsFile: { schema: 1, providers: {} } });
+    expect(noRow.join("\n")).toMatch(/cli-pins.json does not carry this pin/);
+    const noArg = providerCliGaps(["gemini"], { ...base, registry: { gemini: [{ ...one, podArgs: {} }] } });
+    expect(noArg.join("\n")).toMatch(/must name its pod ARG/);
+  });
+
+  test("Z.ai passes only with the CLI that T3 runs, not with crush alone", () => {
+    const base = cliInputs();
+    expect(providerCliGaps(["zai"], base)).toEqual([]);
+    const crushOnly = PROVIDER_CLIS.zai.filter((c) => c.binary === "crush");
+    const gaps = providerCliGaps(["zai"], { ...base, registry: { zai: crushOnly } });
+    expect(gaps.join("\n")).toMatch(/T3 kind acp-zai runs zcode, which PROVIDER_CLIS does not list with role t3/);
+    expect(gaps.join("\n")).toMatch(/acp-zai runs zcode-acp/);
+  });
+
+  test("every T3 kind of every provider is covered, and Gemini lists both kinds", () => {
+    expect(t3KindsOf("gemini").sort()).toEqual(["acp-gemini", "antigravity"]);
+    for (const p of PROVIDERS) expect(t3KindsOf(p).length).toBeGreaterThan(0);
+  });
+
+  test("cli-pins.json equals the pins of the registry", () => {
+    const committed = JSON.parse(readFileSync(join(ROOT, "src/cli/cli-pins.json"), "utf8")) as CliPinsFile;
+    expect(committed).toEqual(buildPins());
   });
 });

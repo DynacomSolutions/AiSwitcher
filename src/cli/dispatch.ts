@@ -8,6 +8,7 @@ import { runLimitsCommand } from "./limits/dispatch.ts";
 import { runResumeCommand } from "./resume/dispatch.ts";
 import { runUpdate } from "./update.ts";
 import { runUpgrade } from "./upgrade.ts";
+import { runUpgradePins } from "./upgrade-pins.ts";
 import { runUsageCommand } from "./usage/dispatch.ts";
 import { runVersion } from "./version.ts";
 import { runSyncCommand } from "./sync/dispatch.ts";
@@ -81,7 +82,7 @@ export async function runCli(argv: string[]): Promise<void> {
       case "update":
         return await runUpdate({ skipBackup: boolFlag(flags, "no-backup") });
       case "upgrade":
-        return await runUpgrade();
+        return boolFlag(flags, "pins") ? await runUpgradePins() : await runUpgrade();
       case "identities":
         await runIdentitiesCommand(rest, flags);
         break;
