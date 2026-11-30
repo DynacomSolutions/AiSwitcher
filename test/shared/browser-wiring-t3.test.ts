@@ -31,7 +31,13 @@ test("t3-claude-<name> without links maps by name", () => {
   expect(map(join(gw, "t3-claude-alpha"))).toBe("alpha");
 });
 
-test("Kimi and Z.ai folders never map to a Claude identity", () => {
+test("t3-<provider>-<x>[-acp] folders map to <x> for every provider", () => {
+  for (const f of ["t3-kimi-alpha-acp", "t3-zai-alpha-acp", "t3-grok-alpha", "t3-opencode-alpha", "t3-codex-alpha", "t3-gemini-alpha", "t3-gemini-alpha-acp"]) expect(map(join(gw, f))).toBe("alpha");
+  // A pool folder maps to the only swap pool of the registry it is looked up in.
+  expect(map(join(gw, "t3-kimi-pool-acp"))).toBe("team-pool");
+});
+
+test("the retired t3-claude-kimi-* and t3-claude-zai-* homes still map to nothing", () => {
   expect(map(join(gw, "t3-claude-kimi-alpha"))).toBeUndefined();
   expect(map(join(gw, "t3-claude-zai-alpha"))).toBeUndefined();
   expect(map(join(gw, "t3-claude-kimi-pool"))).toBeUndefined();
