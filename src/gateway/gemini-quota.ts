@@ -67,13 +67,11 @@ interface Reading {
   windows: NonNullable<PoolUsage["windows"]>;
 }
 
-const pct = (remaining: number): number => Math.round((1 - remaining) * 1000) / 10;
-
 const bucketLabel = (b: GeminiQuotaBucket): string => (b.window === "5h" ? "five-hour" : b.window === "weekly" ? "seven-day" : b.window === "monthly" ? "monthly" : b.window || b.id);
 
 /** A bucket with a known share as a window. Only these feed utilisation, selection and holds. */
 function bucketWindow(b: GeminiQuotaBucket & { remaining: number }): NonNullable<PoolUsage["windows"]>[number] {
-  return { label: bucketLabel(b), utilization: pct(b.remaining), ...(b.resetsAt ? { resetsAt: b.resetsAt } : {}), ...(b.scope ? { model: b.scope } : {}) };
+  return { label: bucketLabel(b), utilization: 100 - b.remaining * 100, ...(b.resetsAt ? { resetsAt: b.resetsAt } : {}), ...(b.scope ? { model: b.scope } : {}) };
 }
 
 const ictParts = (ms: number, zone: string, name: "short" | undefined): string => {
@@ -250,8 +248,9 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
     }
     logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
   }
-  if (!hasLabel(windows, FIVE_HOUR)) return failed(`${why || (unknown.length > 0 ? `${GEMINI_QUOTA_METHOD} gave no trusted 5-hour figure` : "Google gave no 5-hour limit")}`);
+  if (windows.length === 0) return failed(why);
   const notes: string[] = [];
+  if (!hasLabel(windows, FIVE_HOUR)) notes.push("Google gave no 5-hour limit figure");
   if (!hasLabel(windows, SEVEN_DAY)) {
     const names = [...offered].sort().map(windowText).join(", ");
     notes.push(`Google gave no weekly limit${names ? ` (its answer names: ${names})` : ""}; only the 5-hour limit is shown`);
