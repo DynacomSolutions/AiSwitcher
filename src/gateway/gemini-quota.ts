@@ -168,17 +168,17 @@ export const FALLBACK_NOTE = "Google refused the quota read for the client strin
 /**
  * The gateway's OWN quota read (for the console), not a client call. It sends the Antigravity CLI string first (`geminiUserAgent("summary")`):
  * with it Google answers 200 with both groups, Gemini and third-party (Claude and GPT models), once the Google account is verified. When
- * Google answers 403 VALIDATION_REQUIRED, it refuses the ACCOUNT until the owner verifies it; `antigravity/1.0` is a lesser client
- * identity that still answered 200 in the same proof, but with the third-party group only (30 Nov 2026). So the read goes once more with
- * `antigravity/1.0` and the result is flagged `fallback`: the reading says so in its `note`. A VALIDATION_REQUIRED answer for
- * `antigravity/1.0` itself, or with the env override set, is final. Client calls are never retried (see `app.ts`).
+ * Google answers 403 VALIDATION_REQUIRED, it refuses the full client identity until the Google account is verified; `antigravity/1.0` is a
+ * lesser client identity that still answered 200 in the same proof, but with the third-party group only (30 Nov 2026). So the read goes once more with
+ * `antigravity/1.0` and the result is flagged `fallback`: the reading says so in its `note`. Only a 2xx fallback answer is used: when the
+ * fallback fails in any way (403, 5xx, timeout, network error), the FIRST result is returned, so the reading reports the client-string
+ * refusal. A suspension, another reason, a call for `antigravity/1.0` itself, or the env override set: no fallback. Client calls are never retried (see `app.ts`).
  */
 export async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent: string = geminiUserAgent("summary")): Promise<PostResult> {
   const first = await postJsonOnce(cred, method, body, doFetch, signal, userAgent);
   if (first.ok || first.http !== 403 || !first.detail?.validationRequired || userAgent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() || signal?.aborted) return first;
   const second = await postJsonOnce(cred, method, body, doFetch, signal, ANTIGRAVITY_USER_AGENT);
-  if (second.ok) return { ...second, fallback: true };
-  return second.http !== 403 || !second.detail?.validationRequired ? second : first;
+  return second.ok ? { ...second, fallback: true } : first;
 }
 
 type Window = NonNullable<PoolUsage["windows"]>[number];

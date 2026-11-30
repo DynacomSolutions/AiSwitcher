@@ -357,6 +357,69 @@ describe("gemini limits: reading the quota from Google", () => {
         expect(r.seen).toEqual(["SYNTHETIC_FIXTURE-ua/1"]);
         expect(usage.status).toBe("unavailable");
       }));
+
+    /** Every call as `host ua`, for the exact list of upstream calls. */
+    const recorder = (answer: (host: string, ua: string) => Response): { fake: typeof fetch; calls: string[] } => {
+      const calls: string[] = [];
+      const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+        const host = new URL(String(input)).host;
+        const ua = new Headers(init?.headers).get("user-agent") ?? "";
+        calls.push(`${host} ${ua === ANTIGRAVITY_CLIENT_USER_AGENT ? "client" : ua === ANTIGRAVITY_USER_AGENT ? "antigravity/1.0" : ua}`);
+        return answer(host, ua);
+      }) as unknown as typeof fetch;
+      return { fake, calls };
+    };
+    const PROD_HOST = "cloudcode-pa.googleapis.com";
+    const DAILY_HOST = "daily-cloudcode-pa.googleapis.com";
+    const CLIENT_REFUSAL = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+
+    test("a 403 TOS_VIOLATION on the quota read: exactly one upstream call, no fallback", () =>
+      withoutOverride(async () => {
+        const r = recorder(() => new Response(refusal("TOS_VIOLATION", "Suspended."), { status: 403 }));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(r.calls).toEqual([`${PROD_HOST} client`]);
+        expect(usage.status).toBe("unavailable");
+        expect(usage.note).toBeUndefined();
+      }));
+
+    test("the client string is refused and the fallback answers 5xx on both hosts: the error is the client-string refusal, no note", () =>
+      withoutOverride(async () => {
+        const r = recorder((_host, ua) => (ua === ANTIGRAVITY_CLIENT_USER_AGENT ? new Response(refusal(), { status: 403 }) : json({}, 503)));
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0);
+        expect(r.calls).toEqual([`${PROD_HOST} client`, `${PROD_HOST} antigravity/1.0`, `${DAILY_HOST} antigravity/1.0`]);
+        expect(usage.status).toBe("unavailable");
+        expect(usage.error).toBe(CLIENT_REFUSAL);
+        expect(usage.note).toBeUndefined();
+      }));
+
+    test("the client string is refused and the fallback has a network error: the error is the client-string refusal, no note", () =>
+      withoutOverride(async () => {
+        const calls: string[] = [];
+        const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+          const ua = new Headers(init?.headers).get("user-agent");
+          calls.push(`${new URL(String(input)).host} ${ua === ANTIGRAVITY_CLIENT_USER_AGENT ? "client" : "antigravity/1.0"}`);
+          if (ua === ANTIGRAVITY_CLIENT_USER_AGENT) return new Response(refusal(), { status: 403 });
+          throw new TypeError("network down");
+        }) as unknown as typeof fetch;
+        const usage = await fetchGeminiUsage(cred, fake, () => T0);
+        expect(calls).toEqual([`${PROD_HOST} client`, `${PROD_HOST} antigravity/1.0`, `${DAILY_HOST} antigravity/1.0`]);
+        expect(usage.status).toBe("unavailable");
+        expect(usage.error).toBe(CLIENT_REFUSAL);
+        expect(usage.note).toBeUndefined();
+      }));
+
+    test("the signal is aborted after the first read: no second read", () =>
+      withoutOverride(async () => {
+        const ctrl = new AbortController();
+        const r = recorder(() => {
+          ctrl.abort();
+          return new Response(refusal(), { status: 403 });
+        });
+        const usage = await fetchGeminiUsage(cred, r.fake, () => T0, ctrl.signal);
+        expect(r.calls).toEqual([`${PROD_HOST} client`]);
+        expect(usage.status).toBe("unavailable");
+        expect(usage.error).toBe(CLIENT_REFUSAL);
+      }));
   });
 
   describe("daily host fallback", () => {
@@ -390,7 +453,7 @@ describe("gemini limits: reading the quota from Google", () => {
       expect(usage.windows).toEqual([FIVE, WEEK]);
     });
 
-    test("a refusal from production (HTTP 403) is final: the daily host is not asked", async () => {
+    test("a 403 VALIDATION_REQUIRED from production goes to the fallback read on the production host only: the daily host is never asked", async () => {
       const hosts: string[] = [];
       const usage = await fetchGeminiUsage(cred, fakeWith(() => new Response(refusal(), { status: 403 }), hosts), () => T0);
       // The refusal is VALIDATION_REQUIRED: the read goes once more with antigravity/1.0, and also on the production host only.

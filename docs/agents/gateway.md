@@ -533,7 +533,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   headers, the headers that carry the gateway token (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
-  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"). The prod to daily host retry (`retryOnOtherHost`) is a different thing and stays. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"; direct run of agy 1.5.20 against Google, 30 Nov 2026). The prod to daily host retry (`retryOnOtherHost`) is a different thing and stays (the gateway's own quota read only, `gemini-quota.ts`; a client call is sent to one host, with one `fetch` in `app.ts`). A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
@@ -687,17 +687,20 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     "Gemini Models" and "Claude and GPT models"; `antigravity/1.0` gave 200 with the third-party group only, so the console showed no
     Gemini limit). There is no generation string. `AIS_GATEWAY_GEMINI_USER_AGENT` wins for both kinds and switches the fallback off.
     The gateway logs one line `gemini-ua-policy` at start (the two strings).
-    *Fallback of the gateway's own summary read.* Google answers 403 VALIDATION_REQUIRED for the CLI string until the Google account is
-    verified (it is a check on the account, not on the string). The summary call (`postJson` in `gemini-quota.ts`; a read for the console,
-    not a client call) then goes once more with `antigravity/1.0` and the result carries `fallback`. The reading then holds this plain
-    fact in its `note`: `Google refused the quota read for the client string (HTTP 403 VALIDATION_REQUIRED). These figures come from the
-    fallback read and can lack the Gemini limits.` (joined by a space with any other note; no link, no step, no Google text). A suspension
-    (`TOS_VIOLATION`) is never retried. A VALIDATION_REQUIRED answer for `antigravity/1.0` itself is final. Login calls (`loadCodeAssist`, user info in `gemini-oauth.ts`)
-    keep `antigravity/1.0`. Earlier proofs stay valid for those reads: with one token, one project and one host, `antigravity/1.0`
+    *Fallback of the gateway's own summary read.* Proved 30 Nov 2026: until the Google account is verified, Google refuses the full client
+    identity (the CLI string) with 403 VALIDATION_REQUIRED, while `antigravity/1.0` answers 200 with a lesser result (18 of 41 models,
+    only the third-party quota group). After the verification the CLI string answers 200. So the check depends on the account and the
+    string together. The summary call (`postJson` in `gemini-quota.ts`; a read for the console, not a client call) then goes once more
+    with `antigravity/1.0`. Only a 2xx fallback answer is used: it carries `fallback`, and the reading holds this plain fact in its `note`:
+    `Google refused the quota read for the client string (HTTP 403 VALIDATION_REQUIRED). These figures come from the fallback read and can
+    lack the Gemini limits.` (joined by a space with any other note; no link, no step, no Google text). When the fallback fails in any
+    way (403, 5xx, timeout, network error), the reading reports the client-string refusal. A suspension (`TOS_VIOLATION`) is never
+    retried. Login calls (`loadCodeAssist`, user info in `gemini-oauth.ts`) keep `antigravity/1.0`. Earlier proofs (before the account was
+    verified): with one token, one project and one host, `antigravity/1.0`
     and `antigravity` answered 200 where `GeminiCLI/0.67.0`, `google-api-nodejs-client/9.15.1`, `node`, `bun` and
     `Antigravity/2.0.0 linux/amd64` answered 403 `VALIDATION_REQUIRED`; the older real string `antigravity/cli/1.5.8 (...;
     cl=1020628950; ...)` gave 41 models but 403 on the summary; `antigravity/1.0` gave 200 but only 18 models. The catalogue and
-    the 403 depend on the client version in the string.
+    the 403 depend on the client version in the string and on the account.
   - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
     (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
     written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the
