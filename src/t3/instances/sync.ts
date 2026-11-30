@@ -505,7 +505,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     out.push({ id: "enableProviderUpdateChecks", status: have ? "current" : "updated" });
   }
   // T3 Code lists the instances in key order: the pools go first. This moves keys only, so it also runs with `onlyMissing`
-  // (a pod): that mode adds no instance and changes no field, and the order is the one part the pod's owner needs to see.
+  // (a hand-started run; pods run without it): that mode adds no instance and changes no field, and the order is the one part its owner needs to see.
   const keys = Object.keys(instancesOf(c));
   // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
   if (keyOrderMoves(keys, orderInstanceIds)) out.push({ id: "instance-order", status: "updated", detail: "pools first" });

@@ -270,12 +270,13 @@ async function grokInstance(id: string, env: InstanceEnv, opts: UsageOptions, ho
   if (cfgKeys.length > 0) problem(`config.toml in GROK_HOME sets ${cfgKeys.join(", ")}: T3 then shows no Grok usage`);
   const app = appFromBaseUrl(env.values.get("GROK_XAI_API_BASE_URL"));
   // In a pod the folder `token` of an earlier sync is stale after the token window (a persistent mount): the live token source comes first,
-  // and the old file is removed (a dry run reports it as out of date).
+  // and the old file is removed (a dry run reports it as out of date). Only a pod-format entry (no GROK_AUTH_PATH) loses the file: an
+  // old-format entry still starts the old launcher, which needs `$GROK_HOME/token`.
   const oldToken = join(dir, "token");
   let token: string | undefined;
   if (opts.agentPod === true) {
     token = await tokenFromSecrets(app, opts);
-    if ((await readText(oldToken).catch(() => undefined)) !== undefined) {
+    if (!authPath && (await readText(oldToken).catch(() => undefined)) !== undefined) {
       if (opts.check !== true) await rm(oldToken, { force: true });
       out.push({ id, driver: "grok", file: oldToken, status: "updated", detail: "stale folder token removed (a pod uses its live token source)" });
     }

@@ -177,7 +177,7 @@ test("check reports the twin as removed and writes nothing", async () => {
   expect(await readFile(settingsPath, "utf8")).toBe(before);
 });
 
-test("a twin whose native instance is not planned stays (the app list may be short)", async () => {
+test("a twin whose native instance is not planned is a stale id: the size guard refuses to remove it (the app list may be short)", async () => {
   await seedOld({ "t3-grok-pool": true });
   // Only the org app is live: the pool twin has no native instance in the plan, so the size guard decides, not the twin rule.
   const items = await run({ apps: [APPS[1]!] });

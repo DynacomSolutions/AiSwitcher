@@ -172,6 +172,23 @@ test("grok in a pod: no GROK_AUTH_PATH is no problem, and tokenFor gives the tok
   expect(statuses(await syncT3UsageCredentials({ ...pod, agentPod: false }))).toEqual(["g:problem", "g:current"]);
 });
 
+test("grok in a pod: the folder token goes only for a pod-format entry, an old-format entry (GROK_AUTH_PATH) keeps it for its launcher", async () => {
+  const s = await scratch({});
+  const pod = { home: s.home, env: {}, secretsPath: join(s.home, "none"), agentPod: true, tokenFor: async (app: string) => (app === "myapp" ? "aisg_SYNTHETIC_FIXTURE_podtoken" : undefined) };
+  const old = grokInstance(join(s.home, "old"));
+  const fresh = grokInstance(join(s.home, "fresh"), [], false);
+  for (const g of [old, fresh]) {
+    await mkdir(g.dir, { recursive: true });
+    await writeFile(join(g.dir, "token"), "aisg_SYNTHETIC_FIXTURE_stale\n");
+  }
+  await writeFile(join(s.home, ".t3", "userdata", "settings.json"), JSON.stringify({ providerInstances: { old: old.instance, fresh: fresh.instance } }));
+  await syncT3UsageCredentials(pod);
+  expect(await readFile(join(old.dir, "token"), "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_stale\n");
+  await expect(stat(join(fresh.dir, "token"))).rejects.toThrow();
+  expect(JSON.parse(await readFile(join(old.dir, "auth.json"), "utf8"))[GROK_KEY].key).toBe("aisg_SYNTHETIC_FIXTURE_podtoken");
+  expect(JSON.parse(await readFile(join(fresh.dir, "auth.json"), "utf8"))[GROK_KEY].key).toBe("aisg_SYNTHETIC_FIXTURE_podtoken");
+});
+
 test("--check writes nothing and fails; the second normal run reports current; T3CODE_HOME is honoured", async () => {
   const s = await scratch({}, secretsFor(TOKEN));
   const g = grokInstance(s.home);
