@@ -76,6 +76,9 @@ function namedIdentity(json: Record<string, unknown>, local: LocalIdentity, give
   return local.matches.some((m) => m.name === given) ? given : undefined;
 }
 
+/** What a `--tool` mint or revoke says about the shared token from before providers: it stays valid and keeps its reach. */
+const oldTokenNote = (given: string): string => `A token from before providers, if one exists, is still valid and serves every provider. To revoke it, run: ais browser agent-token ${given} --revoke-old`;
+
 const upper = (s: string): string => s.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
 
 /**
@@ -194,6 +197,8 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         // The key from before providers holds the old shared token. Only a revoke of every provider revokes that token.
         if (tool === undefined) await removeSecretsKey(legacyAgentTokenKey(named), secretsPath);
         deps.out(`revoked: agent token for ${tool ? `${tool}/` : ""}${named}`);
+        // A gateway that scopes tokens by provider names the provider in its answer. It keeps the old shared token, so say so.
+        if (tool !== undefined && json.provider === tool) deps.out(oldTokenNote(given));
         return;
       }
       const providers = local.gatewayOnly ? ["gemini"] : [...new Set(local.matches.filter((m) => !m.retired).map((m) => m.provider))];
@@ -249,6 +254,8 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         if (named !== undefined && other > 0) deps.out(`${other} ${provider} folder(s) matched "${given}" but belong to another identity; they were left alone`);
       }
       // An older gateway replaced the shared token with its one mint, so there is nothing left to revoke.
+      // A mint with --tool leaves it alone: the old shared token stays valid until the user revokes it.
+      if (tool !== undefined && !oldGatewayMint) deps.out(oldTokenNote(given));
       if (tool === undefined && !oldGatewayMint) {
         if (complete) {
           await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens/unscoped`);

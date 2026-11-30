@@ -62,7 +62,7 @@ beforeEach(() => {
       return c.json({ token: oldGateway ? `${TOKEN}_old${nextOld++}` : tokenFor(provider), ...(oldGateway ? {} : { provider }), ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     }
     if (p.endsWith("/tokens/unscoped") && c.req.method === "DELETE") return c.json({ revoked: true, unscoped: true, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
-    if (p.endsWith("/tokens") && c.req.method === "DELETE") return c.json({ revoked: true, ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
+    if (p.endsWith("/tokens") && c.req.method === "DELETE") return c.json({ revoked: true, ...(!oldGateway && c.req.query("provider") ? { provider: c.req.query("provider") } : {}), ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
     return c.json({ ok: true });
   });
 });
@@ -330,6 +330,23 @@ describe("~/.secrets key names", () => {
     expect(out.join("\n")).toContain("run: ais browser agent-token w --revoke-old");
     // The gateway named no identity, so the "belongs to another identity" line has nothing to compare and is not printed.
     expect(out.join("\n")).not.toContain("belong to another identity");
+  });
+  test("a --tool mint or revoke on a new gateway says the old token is still valid and names --revoke-old", async () => {
+    await run("browser agent-token work --tool=codex");
+    expect(out.join("\n")).toContain("still valid");
+    expect(out.join("\n")).toContain("ais browser agent-token work --revoke-old");
+    out.length = 0;
+    mintedIdentity = "work";
+    await run("browser agent-token work --tool=codex --revoke");
+    expect(out.join("\n")).toContain("ais browser agent-token work --revoke-old");
+    // A full mint or revoke says nothing of the kind, and an older gateway has no provider-scoped tokens to compare.
+    out.length = 0;
+    await run("browser agent-token work --revoke");
+    expect(out.join("\n")).not.toContain("still valid");
+    out.length = 0;
+    oldGateway = true;
+    await run("browser agent-token work --tool=codex");
+    expect(out.join("\n")).not.toContain("still valid");
   });
   test("--revoke-old revokes the old token and its key only: the per-provider tokens and files stay", async () => {
     await run("browser agent-token work");
