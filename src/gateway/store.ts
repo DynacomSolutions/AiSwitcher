@@ -100,6 +100,8 @@ export interface GatewayStore {
   agentTokenByPrefix(prefix: string): Promise<AgentTokenRecord | undefined>;
   /** Revokes the agent tokens of one (provider, identity). Without `provider`: those of the identity under every provider, and those with no provider. */
   revokeAgentTokens(identity: string, provider?: string): Promise<void>;
+  /** Revokes only the agent tokens of the identity that have no provider (stored before tokens were per provider). */
+  revokeUnscopedAgentTokens(identity: string): Promise<void>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -481,6 +483,13 @@ export class MemoryGatewayStore implements GatewayStore {
   async agentTokenByPrefix(prefix: string): Promise<AgentTokenRecord | undefined> {
     const r = this.agentTokens.find((t) => t.prefix === prefix && t.revokedAt === undefined);
     return r ? { ...r } : undefined;
+  }
+
+  async revokeUnscopedAgentTokens(identity: string): Promise<void> {
+    const at = new Date().toISOString();
+    for (const t of this.agentTokens) {
+      if (t.identity === identity && t.provider === undefined && t.revokedAt === undefined) t.revokedAt = at;
+    }
   }
 
   async revokeAgentTokens(identity: string, provider?: string): Promise<void> {

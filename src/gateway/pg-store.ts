@@ -994,6 +994,11 @@ export class PgGatewayStore implements GatewayStore {
     return { ...(r.provider !== null && r.provider !== undefined ? { provider: r.provider as string } : {}), identity: r.identity, prefix: r.prefix, hash: r.hash, createdAt: iso(r.created_at) };
   }
 
+  async revokeUnscopedAgentTokens(identity: string): Promise<void> {
+    await this.sql`
+      UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND provider IS NULL AND revoked_at IS NULL`;
+  }
+
   async revokeAgentTokens(identity: string, provider?: string): Promise<void> {
     if (provider === undefined) {
       await this.sql`

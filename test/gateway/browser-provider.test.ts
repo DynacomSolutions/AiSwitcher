@@ -11,7 +11,7 @@ import { generateToken } from "../../src/gateway/tokens.ts";
 
 const ADMIN = "adm-test-value-0001-0123456789abcdef";
 /** Identity names per provider registry. `dyn` exists under codex and kimi, `old` only under claude. */
-const REGISTRY: Record<string, string[]> = { claude: ["old", "dyn"], codex: ["dyn"], kimi: ["dyn"] };
+const REGISTRY: Record<string, string[]> = { claude: ["old", "dyn"], codex: ["dyn", "other"], kimi: ["dyn"] };
 /** Pool members per provider registry. */
 const POOLS: Record<string, Record<string, string[]>> = { claude: { team: ["dyn"] }, codex: { team: ["other"] }, kimi: {} };
 
@@ -126,10 +126,18 @@ describe("agent tokens per (provider, identity)", () => {
     expect((await revoke("dyn", "nope")).status).toBe(400);
   });
 
-  test("a mint with no provider (an older CLI) is a claude token", async () => {
-    const m = await mint("old");
-    expect(m.body).toMatchObject({ provider: "claude", identity: "old" });
-    expect(await authAgentToken(store, m.body.token!)).toEqual({ provider: "claude", identity: "old" });
+  test("a mint with no provider (an older CLI) makes a token with no provider and revokes every token of the identity, as before providers", async () => {
+    const codex = (await mint("dyn", "codex")).body.token!;
+    const claude = (await mint("dyn", "claude")).body.token!;
+    const m = await mint("dyn");
+    expect(m.body).toEqual({ token: expect.any(String), identity: "dyn" });
+    expect(await authAgentToken(store, m.body.token!)).toEqual({ identity: "dyn" });
+    expect(await authAgentToken(store, codex)).toBeUndefined();
+    expect(await authAgentToken(store, claude)).toBeUndefined();
+    // The next mint with no provider replaces it.
+    const again = (await mint("dyn")).body.token!;
+    expect(await authAgentToken(store, m.body.token!)).toBeUndefined();
+    expect(await authAgentToken(store, again)).toEqual({ identity: "dyn" });
   });
 });
 
@@ -235,7 +243,23 @@ describe("tokens and bindings from before providers", () => {
     stop();
   });
 
-  test("a mint never touches an old token; only a revoke with no provider does", async () => {
+  test("a mint with no provider gives a token with no provider that passes the Codex pool check", async () => {
+    // `other` is a member of the codex pool `team` only. The old CLI writes this token into the Codex folder.
+    const token = (await mint("other")).body.token!;
+    const browser = await bind("chrome-team", { kind: "pool", pool: "team" });
+    const stop = answerAll(browser.ws);
+    const res = await proxy.request("http://gw.test/browser/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-ais-session-id": "s1", "x-ais-pool": "team" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tabs_context", arguments: {} } }),
+    });
+    const body = (await res.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(body.result.isError).toBeUndefined();
+    expect(body.result.content[0]!.text).toBe("done");
+    stop();
+  });
+
+  test("a mint with a provider never touches an old token; a revoke with no provider does", async () => {
     const old = await storedOldToken("dyn");
     const codex = (await mint("dyn", "codex")).body.token!;
     expect(await authAgentToken(store, old)).toEqual({ identity: "dyn" });
@@ -244,5 +268,17 @@ describe("tokens and bindings from before providers", () => {
     await revoke("dyn");
     expect(await authAgentToken(store, old)).toBeUndefined();
     expect(await authAgentToken(store, codex)).toBeUndefined();
+  });
+
+  test("the unscoped revoke ends the old token only and leaves the tokens of every provider", async () => {
+    const old = await storedOldToken("dyn");
+    const codex = (await mint("dyn", "codex")).body.token!;
+    const kimi = (await mint("dyn", "kimi")).body.token!;
+    const res = await adm("/browser/agents/dyn/tokens/unscoped", { method: "DELETE" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ identity: "dyn", revoked: true, unscoped: true });
+    expect(await authAgentToken(store, old)).toBeUndefined();
+    expect(await authAgentToken(store, codex)).toEqual({ provider: "codex", identity: "dyn" });
+    expect(await authAgentToken(store, kimi)).toEqual({ provider: "kimi", identity: "dyn" });
   });
 });

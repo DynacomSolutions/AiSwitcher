@@ -6,9 +6,6 @@
  */
 export type BrowserTarget = { kind: "identity"; identity: string; provider?: string } | { kind: "pool"; pool: string; provider?: string };
 
-/** The provider of a token minted by a caller that names none (an older CLI). */
-export const DEFAULT_BROWSER_PROVIDER = "claude";
-
 /**
  * Who a browser agent token stands for: one identity of one provider. A token stored before tokens were per provider has NO
  * provider. It was one token for the identity, written into the folders of every provider, so no single provider is right for

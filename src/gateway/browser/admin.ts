@@ -1,5 +1,5 @@
 import type { Hono } from "hono";
-import { DEFAULT_BROWSER_PROVIDER, type BrowserBinding, type BrowserTarget } from "../../browser/types.ts";
+import { type BrowserBinding, type BrowserTarget } from "../../browser/types.ts";
 import { GATEWAY_PROVIDERS } from "../types.ts";
 import { generateToken } from "../tokens.ts";
 import { BINDING_NAME, type BrowserDeps } from "./deps.ts";
@@ -119,9 +119,11 @@ export function registerBrowserAdmin(hono: Hono, deps: BrowserDeps): void {
   });
 
   /**
-   * One agent token per (provider, identity). The body names the provider. A caller that names none (an older CLI) gets a
-   * `claude` token. A new mint never touches a token from before providers (it has no provider): only a revoke without a provider does. The answer names the provider and the canonical identity, so a caller can tell
-   * a gateway that scopes tokens by provider from an older one that does not.
+   * One agent token per (provider, identity). The body names the provider. A mint with a provider replaces the token of that
+   * provider only: it never touches a token from before providers (that token has no provider). A caller that names none (an
+   * older CLI) gets what it got before providers: a token with no provider, and every token of the identity is revoked. The
+   * answer names the provider (when there is one) and the canonical identity, so a caller can tell a gateway that scopes tokens
+   * by provider from an older one that does not.
    */
   hono.post("/browser/agents/:identity/tokens", async (c) => {
     const identity = c.req.param("identity");
@@ -134,14 +136,28 @@ export function registerBrowserAdmin(hono: Hono, deps: BrowserDeps): void {
     }
     const p = parseProvider(isObj(raw) ? raw.provider : undefined, "provider");
     if (typeof p === "string") return err(400, p);
-    const provider = p.provider ?? DEFAULT_BROWSER_PROVIDER;
+    const { provider } = p;
     const canonical = deps.browserIdentityExists ? await deps.browserIdentityExists(identity, provider) : identity;
-    if (canonical === undefined) return err(404, `no such identity${p.provider ? ` of provider ${provider}` : ""}`);
+    if (canonical === undefined) return err(404, `no such identity${provider ? ` of provider ${provider}` : ""}`);
+    // With no provider this revokes every token of the identity, as a mint did before providers.
     await store.revokeAgentTokens(canonical, provider);
     const t = generateToken();
-    await store.addAgentToken({ provider, identity: canonical, prefix: t.prefix, hash: t.hash, createdAt: deps.now().toISOString() });
+    await store.addAgentToken({ ...(provider !== undefined ? { provider } : {}), identity: canonical, prefix: t.prefix, hash: t.hash, createdAt: deps.now().toISOString() });
     // The only time the token is ever returned.
-    return c.json({ token: t.token, provider, identity: canonical });
+    return c.json({ token: t.token, ...(provider !== undefined ? { provider } : {}), identity: canonical });
+  });
+
+  /**
+   * Revokes the token of the identity that has no provider (the one shared token of before providers) and nothing else. The CLI calls
+   * it once a full mint has replaced that token in every folder. A gateway from before providers has no such route (404), so the
+   * call can never revoke the tokens that the mint made.
+   */
+  hono.delete("/browser/agents/:identity/tokens/unscoped", async (c) => {
+    const given = c.req.param("identity");
+    const canonical = (await deps.browserIdentityExists?.(given)) ?? given;
+    await store.revokeUnscopedAgentTokens(canonical);
+    if (canonical !== given) await store.revokeUnscopedAgentTokens(given);
+    return c.json({ identity: canonical, revoked: true, unscoped: true });
   });
 
   /** `?provider=<p>` revokes that provider's token only. Without it the identity's tokens under every provider go (the older meaning). */
