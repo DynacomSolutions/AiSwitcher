@@ -164,10 +164,18 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
     }
     case "agent-token": {
       const given = rest[0];
-      if (!given) throw new CliUsageError(`Usage: ais browser agent-token <identity> [--tool=<provider>] [--revoke]`);
+      if (!given) throw new CliUsageError(`Usage: ais browser agent-token <identity> [--tool=<provider>] [--revoke | --revoke-old]`);
       const tool = providerFlag(flags, "tool");
       const { admin, secretsPath } = await connect(deps);
       const local = await (deps.identityDirs ?? localIdentityDirs)(given, tool);
+      if (boolFlag(flags, "revoke-old")) {
+        // The one shared token from before providers, and its key in ~/.secrets. The per-provider tokens stay.
+        const { json } = await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens/unscoped`);
+        const named = namedIdentity(json, local, given);
+        if (named !== undefined) await removeSecretsKey(legacyAgentTokenKey(named), secretsPath);
+        deps.out(`revoked: the agent token of ${named ?? `"${given}"`} from before providers${named === undefined ? ". The gateway did not name the identity, so no ~/.secrets entry was cleared" : ""}`);
+        return;
+      }
       if (boolFlag(flags, "revoke")) {
         // With --tool: that provider's token only. Without: the identity's token under every provider.
         const { json } = await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens${tool ? `?provider=${tool}` : ""}`);
@@ -193,12 +201,20 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         await mkdir(m.dir, { recursive: true });
         await access(m.dir, constants.W_OK);
       }
+      // A full mint (no --tool) replaces the one shared token from before providers in every folder, so that token is revoked at the end,
+      // and only when every provider's token was written. `complete` turns false when a mint could not be written to a folder.
+      const revokeOld = `ais browser agent-token ${given} --revoke-old`;
+      let complete = true;
+      const namedAll = new Set<string>();
+      let oldGatewayMint = false;
       for (const provider of providers) {
         const { json } = await admin.call("POST", `/browser/agents/${encodeURIComponent(given)}/tokens`, { provider });
         const token = json.token;
         if (typeof token !== "string" || !token) throw new Error("gateway admin returned no token");
         const named = namedIdentity(json, local, given);
         const identity = named ?? given;
+        if (named === undefined) complete = false;
+        else namedAll.add(named);
         // An older gateway does not know providers: it answers without one and holds one token for the identity. A second mint would revoke the first.
         // Write that one token everywhere the identity has a folder, under the key from before providers, and stop.
         const oldGateway = json.provider !== provider;
@@ -210,15 +226,27 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
           await appendSecretsFile(key, token, secretsPath);
         } catch (e) {
           deps.out(`token write failed after the server token was rotated; re-run ais browser agent-token ${given} to mint again (provider ${provider})`);
+          if (tool === undefined) deps.out(`The old token from before providers was not revoked. After a full mint, run: ${revokeOld}`);
           throw e;
         }
         deps.out(`agent token for ${oldGateway ? "" : `${provider}/`}${identity} written to ${[...targets.map((d) => join(d, BROWSER_TOKEN_FILE)), "~/.secrets"].join(", ")} (${key})`);
         if (oldGateway) {
           deps.out("This gateway is older than this AIS: it holds one token per identity, not per provider. The token is shared by every provider. Upgrade the gateway and mint again.");
+          oldGatewayMint = true;
           break;
         }
         const other = local.matches.filter((m) => m.provider === provider && m.name !== named && !m.retired).length;
         if (other > 0) deps.out(`${other} ${provider} folder(s) matched "${given}" but belong to another identity; they were left alone`);
+      }
+      // An older gateway replaced the shared token with its one mint, so there is nothing left to revoke.
+      if (tool === undefined && !oldGatewayMint) {
+        if (complete) {
+          await admin.call("DELETE", `/browser/agents/${encodeURIComponent(given)}/tokens/unscoped`);
+          for (const n of namedAll) await removeSecretsKey(legacyAgentTokenKey(n), secretsPath);
+          deps.out(`revoked: the agent token of ${given} from before providers (every folder now holds a token of its own provider)`);
+        } else {
+          deps.out(`The old token from before providers was not revoked, because a token was not written to a folder. After the mint is complete, run: ${revokeOld}`);
+        }
       }
       deps.out("Mint once per identity, not per host: ais sync distributes the token file to your other hosts.");
       return;
