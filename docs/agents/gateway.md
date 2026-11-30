@@ -779,9 +779,13 @@ relayed, so the member token cannot go to another host. The app token never goes
 set an envelope key (`model`, `project`, `requestId`, `userAgent`, `requestType`, `enabledCreditTypes`): those keys are removed. The client
 `labels` field is dropped: client metadata, not proved to be accepted by the Cloud Code `request`. A body that names a stored resource is
 refused (403): `cachedContent` or `cached_content` (family `cachedContents`), `fileSearch`, `fileSearchStoreNames` or `retrieval` (family `corpora`),
-and any `fileData` or `file_data` part at any depth (family `files`, slug `unowned_file_reference`, 403, the URI is never echoed; `inlineData`
-stays allowed). On `/v1internal` only a `fileUri` that names a stored resource (`files/...`, `cachedContents/...`, `gs://`) is refused, with the same slug;
-every other Code Assist body passes as on main. The `countTokens` envelope is not proved live; an upstream refusal reaches the client as it is.
+and any `fileData` or `file_data` part of `contents[].parts[]`, `systemInstruction.parts[]` or `functionResponse.parts[]` (family `files`, slug
+`unowned_file_reference`, 403, the URI is never echoed; `inlineData` stays allowed; a tool schema or function argument named `fileData` is not a
+file reference). Every entry is read, with no size limit; a nesting limit refuses (`file_scan_limit`, fail closed). A public body is sent as the parsed
+object, so what is checked is what is sent (a repeated key cannot hide a reference). On `/v1internal` only a `fileUri` that names a stored resource
+(`files/...`, `cachedContents/...`, `gs://`, value trimmed, key escapes decoded) is refused, with the same slug. That check reads the parsed JSON, so an
+escaped key is caught; a body with a repeated key is sent as the parsed object; every other Code Assist body passes as on main. An error event
+inside a 200 public stream is rebuilt like a public error body. The `countTokens` envelope is not proved live; an upstream refusal reaches the client as it is.
 The `streamGenerateContent` SDK framing: the Gemini SDKs (JavaScript, Python, Go) and the Gemini CLI send `alt=sse`; the JSON array form
 is the answer to a plain REST call without it (the public API documents it).
 

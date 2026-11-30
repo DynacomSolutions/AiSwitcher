@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
 import { classifySurface, refusedFamilies, sanitiseSurfacePath, surfaceTableMarkdown, SURFACE } from "../../src/gateway/gemini-surface.ts";
-import { parsePublicCall, sseToJsonArray, unwrapJsonText, unwrapSseStream, wrapCountTokens, wrapGenerate } from "../../src/gateway/gemini-wire.ts";
+import { checkCodeAssistFileRefs, hasDuplicateKeys, parsePublicCall, sseToJsonArray, unwrapJsonText, unwrapSseStream, wrapCountTokens, wrapGenerate } from "../../src/gateway/gemini-wire.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
@@ -622,5 +622,80 @@ describe("gemini surface: regression tests of the fixture probe (H1, H2)", () =>
     expect((await r.request(`/gem/v1beta/models/${MAIN}:generateContent${q}`, { ...post(publicBody), auth: false })).status).toBe(200);
     expect((await r.request(`/gem/v1beta/models/${MAIN}:streamGenerateContent${q}&alt=sse`, { ...post(publicBody), auth: false })).status).toBe(200);
     expect((await r.request(`/gem/v1/models/${MAIN}:countTokens${q}`, { ...post({ contents: publicBody.contents }), auth: false })).status).toBe(200);
+  });
+});
+
+describe("gemini surface: file reference checks are complete (delta review N1 to N6)", () => {
+  const enc = new TextEncoder();
+  const filePart = { fileData: { fileUri: "https://example.invalid/v1beta/files/SYNTHETIC_FIXTURE-f" } };
+  const text = { parts: [{ text: "x" }] };
+
+  test("N1: a fileData part after 200 contents or 200 parts is still refused; a nesting limit refuses", () => {
+    const manyContents = { contents: [...Array.from({ length: 250 }, () => ({ role: "user", ...text })), { role: "user", parts: [filePart] }] };
+    expect(wrapGenerate("m", "p", enc.encode(JSON.stringify(manyContents)))).toMatchObject({ kind: "stored_resource", slug: "unowned_file_reference" });
+    const manyParts = { contents: [{ role: "user", parts: [...Array.from({ length: 250 }, () => ({ text: "x" })), filePart] }] };
+    expect(wrapGenerate("m", "p", enc.encode(JSON.stringify(manyParts)))).toMatchObject({ kind: "stored_resource", slug: "unowned_file_reference" });
+    expect(wrapCountTokens("m", enc.encode(JSON.stringify({ generateContentRequest: manyParts })))).toMatchObject({ kind: "stored_resource", slug: "unowned_file_reference" });
+    const deep = (n: number): unknown => (n === 0 ? { text: "x" } : { functionResponse: { name: "f", parts: [deep(n - 1)] } });
+    expect(wrapGenerate("m", "p", enc.encode(JSON.stringify({ contents: [{ parts: [deep(9)] }] })))).toMatchObject({ kind: "stored_resource", slug: "file_scan_limit" });
+    expect(wrapGenerate("m", "p", enc.encode(JSON.stringify({ contents: [{ parts: [deep(3)] }] }))).kind).toBe("ok");
+  });
+
+  test("N5: a tool schema or a function argument named fileData is not a file reference", () => {
+    const body = {
+      contents: [{ parts: [{ functionCall: { name: "f", args: { fileData: "x" } } }] }],
+      tools: [{ functionDeclarations: [{ name: "f", parameters: { type: "OBJECT", properties: { fileData: { type: "STRING" } } } }] }],
+    };
+    expect(wrapGenerate("m", "p", enc.encode(JSON.stringify(body))).kind).toBe("ok");
+  });
+
+  test("N3: what is checked is what is sent: a duplicate key cannot hide a file reference on a public call", () => {
+    const raw = `{"contents":[{"parts":[${JSON.stringify(filePart)}]}],"contents":[{"parts":[{"text":"x"}]}]}`;
+    const out = wrapGenerate("m", "p", enc.encode(raw));
+    // JSON.parse keeps the last value; the body that goes out is that parsed value, so the file part is gone, never forwarded.
+    expect(out.kind).toBe("ok");
+    if (out.kind === "ok") expect(dec.decode(out.body)).not.toContain("fileData");
+    const dupCall = checkCodeAssistFileRefs(enc.encode(`{"request":{"contents":[{"parts":[{"fileData":{"fileUri":"files/x"}}]}]},"request":{"contents":[]}}`));
+    expect(dupCall.kind).toBe("rewritten");
+    if (dupCall.kind === "rewritten") expect(dec.decode(dupCall.body)).toBe('{"request":{"contents":[]}}');
+  });
+
+  test("N2/N4: Code Assist decides on the parsed JSON: an escaped key, a long array, white space and a gs:// case are all refused; others pass", () => {
+    const refuse = (json: string): string => checkCodeAssistFileRefs(enc.encode(json)).kind;
+    expect(refuse('{"request":{"contents":[{"parts":[{"fileData":{"file\\u0055ri":"files/x"}}]}]}}')).toBe("refuse");
+    const long = Array.from({ length: 700 }, () => ({ text: "x" }));
+    expect(refuse(JSON.stringify({ request: { contents: [{ parts: [...long, { fileData: { fileUri: "files/x" } }] }] } }))).toBe("refuse");
+    expect(refuse(JSON.stringify({ request: { contents: [{ parts: [{ fileData: { fileUri: "  files/x" } }] }] } }))).toBe("refuse");
+    expect(refuse(JSON.stringify({ request: { contents: [{ parts: [{ file_data: { file_uri: "\tGS://bucket/x" } }] }] } }))).toBe("refuse");
+    expect(refuse(JSON.stringify({ request: { contents: [{ parts: [{ fileData: { fileUri: "cachedContents/x" } }] }] } }))).toBe("refuse");
+    expect(refuse(JSON.stringify({ request: { contents: [{ parts: [{ fileData: { fileUri: "https://example.invalid/clip.mp4" } }] }] } }))).toBe("unchanged");
+    expect(refuse(JSON.stringify({ request: { contents: [{ parts: [{ text: "plain" }] }] } }))).toBe("unchanged");
+    expect(refuse("{ not json with fileUri")).toBe("invalid");
+    // The scanner for repeated keys: only a real repeat in the same object counts.
+    expect(hasDuplicateKeys('{"a":1,"b":{"a":2},"c":[{"a":1},{"a":2}],"d":"a","e":"x\\"a\\""}')).toBe(false);
+    expect(hasDuplicateKeys('{"a":1,"b":2,"a":3}')).toBe(true);
+    expect(hasDuplicateKeys('{"b":{"x":1,"y":2,"x":3}}')).toBe(true);
+    expect(hasDuplicateKeys('{"k\\u0041":1,"kA":2}')).toBe(true);
+  });
+
+  test("N2 end to end: an escaped fileUri key on /v1internal is refused 403, and a rewritten body keeps the member project first", async () => {
+    const r = await rig(() => Response.json(wrapEvent({ ...part("ok"), usageMetadata })));
+    const refused = await r.request("/gem/v1internal:generateContent", { method: "POST", headers: { "content-type": "application/json" }, body: `{"project":"x","model":"models/${MAIN}","request":{"contents":[{"parts":[{"fileData":{"file\\u0055ri":"files/SYNTHETIC_FIXTURE-f"}}]}]}}` });
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).not.toContain("SYNTHETIC_FIXTURE");
+    expect(upstreamCalls(r)).toHaveLength(0);
+    const ok = await r.request("/gem/v1internal:generateContent", post({ project: "other-project", model: `models/${MAIN}`, request: { contents: [{ parts: [{ fileData: { fileUri: "https://example.invalid/clip.mp4" } }] }] } }));
+    expect(ok.status).toBe(200);
+    expect((JSON.parse(upstreamCalls(r)[0]!.body) as { project: string }).project).toBe(projectOf("a"));
+  });
+
+  test("N6: an error event inside a 200 public stream is rebuilt without member data", async () => {
+    const dirty = { error: { code: 500, message: `failed in projects/${projectOf("a")} for user@example.invalid see https://accounts.example.invalid/x`, status: "INTERNAL", details: [{ "@type": "type.googleapis.com/google.rpc.Help", links: [{ url: "https://accounts.example.invalid/help" }] }] } };
+    const r = await rig(() => new Response(`data: ${JSON.stringify(wrapEvent(part("a")))}\n\ndata: ${JSON.stringify(dirty)}\n\n`, { headers: { "content-type": "text/event-stream" } }));
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:streamGenerateContent?alt=sse`, post(publicBody));
+    const out = await res.text();
+    for (const secret of [projectOf("a"), "user@example.invalid", "accounts.example.invalid"]) expect(out).not.toContain(secret);
+    expect(out).toContain('"status":"INTERNAL"');
+    expect(unwrapJsonText(JSON.stringify(dirty), projectOf("a"))).not.toContain("user@example.invalid");
   });
 });

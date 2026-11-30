@@ -15,7 +15,8 @@ import {
   wrapGenerate,
   cleanPublicError,
   UNOWNED_FILE_SLUG,
-  codeAssistStoredFileRef,
+  FILE_SCAN_LIMIT_SLUG,
+  checkCodeAssistFileRefs,
   usageDigest,
   envelopeModel,
   isGeminiSuspension,
@@ -113,14 +114,14 @@ async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response>
     const read = await readFull(new Response(seen, { status: res.status, headers }), MAX_JSON_ANSWER_BYTES);
     if (read.kind !== "ok") return upstreamFailure(read.kind);
     headers.set("content-type", "application/json; charset=UTF-8");
-    const text = unwrapJsonText(new TextDecoder().decode(read.bytes));
+    const text = unwrapJsonText(new TextDecoder().decode(read.bytes), ctx.project);
     // The usage tap reads a digest, not the whole answer: an answer over the tap's size limit still counts.
     const digest = tapWrite ? usageDigest(text) : undefined;
     if (tapWrite && digest) tapWrite(new TextEncoder().encode(digest));
     return new Response(text, { status: res.status, statusText: res.statusText, headers });
   }
   const onTooLarge = (): void => ctx.log(JSON.stringify({ event: "gemini_stream_event_too_large", provider: "gemini", limit: MAX_SSE_EVENT_BYTES }));
-  const unwrapped = unwrapSseStream(seen, { onTooLarge });
+  const unwrapped = unwrapSseStream(seen, { onTooLarge, ...(ctx.project ? { project: ctx.project } : {}) });
   if (ctx.frame === "array") {
     headers.set("content-type", "application/json; charset=UTF-8");
     // The usage tap reads the unwrapped SSE events before they become the array: tokens count also when the client leaves, and for any size.
@@ -195,8 +196,7 @@ export const geminiAdapter: ProviderAdapter = {
       const wrapped = pub.method === "countTokens" ? wrapCountTokens(pub.model, body) : wrapGenerate(pub.model, cred.projectId, body);
       if (wrapped.kind === "stored_resource") {
         const f = refusedFamilies().find((x) => x.family === wrapped.family);
-        const file = wrapped.slug === UNOWNED_FILE_SLUG;
-        const reason = file ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : (f?.reason ?? "");
+        const reason = wrapped.slug === UNOWNED_FILE_SLUG ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : wrapped.slug === FILE_SCAN_LIMIT_SLUG ? "The request is nested too deeply to check for file references, so it is refused." : (f?.reason ?? "");
         return { refuse: { status: 403, message: reason, slug: wrapped.slug ?? f?.slug ?? "stored_resource", family: wrapped.family } };
       }
       if (wrapped.kind !== "ok") return { refuse: { status: 400, message: "the request body is not a Gemini request", slug: "body_invalid" } };
@@ -208,11 +208,15 @@ export const geminiAdapter: ProviderAdapter = {
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
     // On Code Assist only a file reference to a stored resource (`files/...`, `cachedContents/...`, `gs://`) is refused; every other body passes as on main.
-    if (body && codeAssistStoredFileRef(body)) return { refuse: { status: 403, message: "A file reference to a stored resource is refused: no app owns it. Send the data inline instead.", slug: UNOWNED_FILE_SLUG, family: "files" } };
+    // A body that is read for it is sent as the parsed object (what is checked is what is sent).
+    const files = body ? checkCodeAssistFileRefs(body) : ({ kind: "unchanged" } as const);
+    if (files.kind === "refuse") return { refuse: { status: 403, message: "A file reference to a stored resource is refused: no app owns it. Send the data inline instead.", slug: UNOWNED_FILE_SLUG, family: "files" } };
+    if (files.kind === "invalid") return { refuse: { status: 400, message: "the request body is not valid JSON", slug: "body_invalid" } };
+    const checked = files.kind === "rewritten" ? files.body : body;
     // A member with no project makes no call: its token must never go out with a body that can hold another member's project.
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.
-    const result = withMemberProject(body ?? new Uint8Array(0), cred.projectId, call.model);
+    const result = withMemberProject(checked ?? new Uint8Array(0), cred.projectId, call.model);
     if (result.kind === "refuse") return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
     return { url: codeAssistUrl(call, search), body: result.body };
   },

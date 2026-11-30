@@ -108,11 +108,82 @@ export type StoredFamily = "cachedContents" | "corpora" | "files";
 /** The result of building the Cloud Code envelope of a public call. `stored_resource`: the body names a stored resource, which the surface refuses. */
 export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid" } | { kind: "stored_resource"; family: StoredFamily; slug?: string };
 
+/** The reason slug of a refused file reference. */
+export const UNOWNED_FILE_SLUG = "unowned_file_reference";
+/** The reason slug of a body that is too deeply nested to check for file references (refused: fail closed). */
+export const FILE_SCAN_LIMIT_SLUG = "file_scan_limit";
+
+type Stored = { family: StoredFamily; slug?: string };
+const UNOWNED: Stored = { family: "files", slug: UNOWNED_FILE_SLUG };
+const SCAN_LIMIT: Stored = { family: "files", slug: FILE_SCAN_LIMIT_SLUG };
+
+/** The parts of a content: any `fileData` is refused, and `functionResponse.parts` are walked. Every entry is read; a nesting limit refuses. */
+function partsStored(parts: unknown, depth: number): Stored | undefined {
+  if (depth > 6) return SCAN_LIMIT;
+  for (const part of Array.isArray(parts) ? parts : [parts]) {
+    if (!isObj(part)) continue;
+    for (const [k, v] of Object.entries(part)) {
+      const key = norm(k);
+      if (key === "filedata") return UNOWNED;
+      if (key === "functionresponse" && isObj(v)) {
+        for (const [fk, fv] of Object.entries(v)) {
+          if (norm(fk) !== "parts") continue;
+          const hit = partsStored(fv, depth + 1);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** One content, or a list of contents: only their `parts` (the content positions) are read. */
+function contentStored(content: unknown): Stored | undefined {
+  for (const c of Array.isArray(content) ? content : [content]) {
+    if (!isObj(c)) continue;
+    for (const [k, v] of Object.entries(c)) {
+      if (norm(k) !== "parts") continue;
+      const hit = partsStored(v, 0);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The stored resource that a public request body points at, or undefined. A body-level default deny: the surface refuses stored resources, so
+ * a body must not use them either. Keys are compared without case and underscores. Only the schema positions are read, so a tool schema or a
+ * function argument named `fileData` is not a file reference: `cachedContent`; `contents[].parts[]` and `systemInstruction.parts[]` (and
+ * `functionResponse.parts[]`) must hold no `fileData`; the keys of `tools[]` must not be `fileSearch` or `retrieval`. Every entry is read, with no
+ * size limit; a nesting limit refuses (fail closed).
+ */
+export function namesStoredResource(req: Json, depth = 0): Stored | undefined {
+  if (depth > 2) return SCAN_LIMIT;
+  for (const [k, v] of Object.entries(req)) {
+    const key = norm(k);
+    if (key === "cachedcontent") return { family: "cachedContents" };
+    if (key === "contents" || key === "systeminstruction") {
+      const hit = contentStored(v);
+      if (hit) return hit;
+    } else if (key === "tools") {
+      for (const tool of Array.isArray(v) ? v : [v]) {
+        if (!isObj(tool)) continue;
+        for (const tk of Object.keys(tool)) if (norm(tk) === "filesearch" || norm(tk) === "retrieval") return { family: "corpora" };
+      }
+    } else if (key === "generatecontentrequest" && isObj(v)) {
+      const hit = namesStoredResource(v, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
 /**
  * The Cloud Code envelope `{ project, requestId, model, request }` of a public `generateContent` or `streamGenerateContent` body
  * (field names as in the Gemini CLI's Code Assist client and the agy capture, see the head of this file). The client's body goes
  * under `request` and nowhere else, minus the dropped keys, so no client key can set an envelope field. A body that is not one JSON
- * object is `invalid`; one that names `cachedContent` is `cached_content`. Nothing is written back out when no key is dropped.
+ * object is `invalid`; one that names a stored resource is `stored_resource`. What is checked is what is sent: the body is parsed once and
+ * the parsed object is written out again, so a duplicate key cannot show one value to the check and another to the upstream.
  */
 export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId()): PublicEnvelope {
   const request = validatedRequest(body);
@@ -127,59 +198,73 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
   return { kind: "ok", body: out };
 }
 
-/**
- * The stored resource that a request body points at, or undefined. A body-level default deny: the surface refuses stored resources, so a body
- * must not use them either. Keys are compared without case and underscores. Checked: `cachedContent`; `fileSearch`, `fileSearchStoreNames` and
- * `retrieval` (corpora and stores); `fileData.fileUri` that names `files/...` (the Files API). Depth is bounded.
- */
-export function namesStoredResource(body: unknown, depth = 0): { family: StoredFamily; slug?: string } | undefined {
-  if (depth > 8) return undefined;
-  if (Array.isArray(body)) {
-    for (const v of body.slice(0, 200)) {
-      const hit = namesStoredResource(v, depth + 1);
-      if (hit) return hit;
-    }
-    return undefined;
-  }
-  if (!isObj(body)) return undefined;
-  for (const [k, v] of Object.entries(body)) {
-    const key = norm(k);
-    if (key === "cachedcontent" && depth <= 1) return { family: "cachedContents" };
-    if (key === "filesearch" || key === "filesearchstorenames" || key === "retrieval") return { family: "corpora" };
-    // Any file reference: the gateway cannot tie a file to the app, so a public call may carry inline data only (`inlineData` stays allowed).
-    if (key === "filedata") return { family: "files", slug: UNOWNED_FILE_SLUG };
-    const hit = namesStoredResource(v, depth + 1);
-    if (hit) return hit;
-  }
-  return undefined;
-}
+/** A `fileUri` value that names a stored resource: `files/...`, `cachedContents/...` (after any non-word character) or a `gs://` URI. */
+const STORED_URI = /^gs:\/\/|(?:^|[^A-Za-z0-9])(?:files|cachedContents)\/[^/\s]/i;
 
-/** The reason slug of a refused file reference. */
-export const UNOWNED_FILE_SLUG = "unowned_file_reference";
-
-/** A `fileUri` value that names a stored resource: `files/...`, `cachedContents/...` or a `gs://` URI. */
-const STORED_URI = /^gs:\/\/|(?:^|\/)(?:files|cachedContents)\/[^/\s]/i;
+/** What `checkCodeAssistFileRefs` found. `rewritten`: the body had a repeated key, so the parsed object (what was checked) is the one to send. */
+export type CodeAssistFileCheck = { kind: "unchanged" } | { kind: "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "invalid" };
 
 /**
- * True when a Code Assist body holds a `fileUri` (any key case, underscores ignored) that names a stored resource. Only this is refused on
- * `/v1internal`; every other body passes as on main. The body is parsed only when its bytes mention `fileUri` or `file_uri`.
+ * A Code Assist body is read only when its bytes hold `fileUri`, `file_uri` or a `\u` escape (a key can be spelled with an escape, so the
+ * bytes alone cannot show it). Such a body is parsed; a `fileUri` (any key case, underscores ignored, the value trimmed) that names a stored
+ * resource is refused, and a body that does not parse is `invalid`. A body with a repeated key is sent as the parsed object, so what is checked
+ * is what is sent (a duplicate key cannot show one value to the check and another to the upstream). Every other body passes as it came, as on main.
+ * Every array entry is read, with no size limit.
  */
-export function codeAssistStoredFileRef(body: Uint8Array): boolean {
+export function checkCodeAssistFileRefs(body: Uint8Array): CodeAssistFileCheck {
   const text = new TextDecoder().decode(body);
-  if (!/file_?uri/i.test(text)) return false;
+  if (!/file_?uri|\\u/i.test(text)) return { kind: "unchanged" };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return false;
+    return { kind: "invalid" };
   }
-  const walk = (node: unknown, depth: number): boolean => {
-    if (depth > 12) return false;
-    if (Array.isArray(node)) return node.slice(0, 500).some((v) => walk(v, depth + 1));
-    if (!isObj(node)) return false;
-    return Object.entries(node).some(([k, v]) => (norm(k) === "fileuri" && typeof v === "string" && STORED_URI.test(v)) || walk(v, depth + 1));
-  };
-  return walk(parsed, 0);
+  const stack: unknown[] = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (Array.isArray(node)) {
+      for (const v of node) stack.push(v);
+    } else if (isObj(node)) {
+      for (const [k, v] of Object.entries(node)) {
+        if (norm(k) === "fileuri" && typeof v === "string" && STORED_URI.test(v.trim())) return { kind: "refuse" };
+        stack.push(v);
+      }
+    }
+  }
+  // Bytes pass as they came, unless a key repeats: JSON.parse keeps the last value, another parser may keep the first. Then the parsed object is sent.
+  return hasDuplicateKeys(text) ? { kind: "rewritten", body: enc.encode(JSON.stringify(parsed)) } : { kind: "unchanged" };
+}
+
+/** True when any JSON object of the text has the same key twice (keys compared after unescaping). The text is valid JSON. */
+export function hasDuplicateKeys(text: string): boolean {
+  const stack: Array<{ keys: Set<string> | null; expectKey: boolean }> = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.keys && top.expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (top.keys.has(key)) return true;
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "{") stack.push({ keys: new Set(), expectKey: true });
+    else if (ch === "[") stack.push({ keys: null, expectKey: false });
+    else if (ch === "}" || ch === "]") stack.pop();
+    else if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (top?.keys) top.expectKey = true;
+    }
+    i++;
+  }
+  return false;
 }
 
 /** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
@@ -192,16 +277,12 @@ function validatedRequest(body: Uint8Array): Uint8Array | { stored: StoredFamily
   try {
     const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
     if (isObj(parsed)) {
-      const keys = Object.keys(parsed);
       const stored = namesStoredResource(parsed);
       if (stored) result = { stored: stored.family, ...(stored.slug ? { slug: stored.slug } : {}) };
-      else if (keys.some((k) => DROPPED_KEYS.has(norm(k)))) {
+      else {
         const rest: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(parsed)) if (!DROPPED_KEYS.has(norm(k))) rest[k] = v;
         result = enc.encode(JSON.stringify(rest));
-      } else {
-        // A byte order mark is valid before JSON text but not inside the envelope.
-        result = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? body.subarray(3) : body;
       }
     }
   } catch {
@@ -236,15 +317,21 @@ export function wrapCountTokens(model: string, body: Uint8Array): PublicEnvelope
   }
 }
 
-/** The JSON text of an answer or of one stream event with the Cloud Code `response` envelope removed. Text without an envelope is returned as it is. */
-export function unwrapJsonText(text: string): string {
+/**
+ * The JSON text of an answer or of one stream event with the Cloud Code `response` envelope removed. Text without an envelope is returned as
+ * it is, except an error (`{ error }`): it is rebuilt with `cleanPublicError`, so an error event inside a 200 stream shows no member data.
+ */
+export function unwrapJsonText(text: string, projectId?: string): string {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return text;
   }
-  return isObj(parsed) && isObj(parsed.response) ? JSON.stringify(parsed.response) : text;
+  if (!isObj(parsed)) return text;
+  if (isObj(parsed.response)) return JSON.stringify(parsed.response);
+  if (isObj(parsed.error)) return JSON.stringify(cleanPublicError(typeof parsed.error.code === "number" ? parsed.error.code : 500, enc.encode(text), projectId));
+  return text;
 }
 
 /** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
@@ -262,7 +349,7 @@ export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
  * unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one SSE `error` event (Google error
  * shape) and `onTooLarge` runs once. Restored from commit 567308c038.
  */
-export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void } = {}): ReadableStream<Uint8Array> {
+export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void; project?: string } = {}): ReadableStream<Uint8Array> {
   const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
   const decoder = new TextDecoder();
   let held = "";
@@ -272,7 +359,7 @@ export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEve
     if (!raw.startsWith("data:")) return raw;
     const value = raw.slice(5);
     const lead = value.startsWith(" ") ? " " : "";
-    return `data:${lead}${unwrapJsonText(value.slice(lead.length))}`;
+    return `data:${lead}${unwrapJsonText(value.slice(lead.length), opts.project)}`;
   };
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
