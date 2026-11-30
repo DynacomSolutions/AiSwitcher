@@ -115,25 +115,25 @@ describe("T3 instance audit, codex", () => {
 });
 
 describe("T3 instance audit, redacted keys", () => {
-  const GEMINI: GatewayApp = { name: "agents-gemini", provider: "gemini", style: "anthropic", target: { kind: "pool" }, state: "active" };
-  const KEY = "aisg_SYNTHETIC_FIXTURE_gemini";
-  const id = "t3-gemini-pool-acp";
+  const ZAI: GatewayApp = { name: "agents-zai", provider: "zai", style: "openai", target: { kind: "pool" }, state: "active" };
+  const KEY = "aisg_SYNTHETIC_FIXTURE_zai";
+  const id = "t3-zai-pool-acp";
   const folder = () => join(home, ".t3", "gateway", id);
-  const run = (extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps: [GEMINI], gatewayRoot: ROOT, home, env: {}, secretsPath: store, ...extra });
+  const run = (extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps: [ZAI], gatewayRoot: ROOT, home, env: {}, secretsPath: store, ...extra });
 
   /** A host instance as T3 leaves it: the key entry is redacted, and no plaintext key is left in the folder. */
   async function redacted(): Promise<void> {
-    await writeFile(store, `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${KEY}\n`);
-    await syncT3Instances({ apps: [GEMINI], home, env: {}, secretsPath: store, gatewayRoot: ROOT });
+    await writeFile(store, `AIS_GATEWAY_APP_AGENTS_ZAI_TOKEN=${KEY}\n`);
+    await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: store, gatewayRoot: ROOT });
     const s = JSON.parse(await readFile(settingsPath(), "utf8"));
-    s.providerInstances[id].environment = s.providerInstances[id].environment.map((e: { name: string }) => (e.name === "AGY_LLM_GATEWAY_API_KEY" ? { name: e.name, value: "", sensitive: true, valueRedacted: true } : e));
+    s.providerInstances[id].environment = s.providerInstances[id].environment.map((e: { name: string }) => (e.name === "Z_AI_API_KEY" ? { name: e.name, value: "", sensitive: true, valueRedacted: true } : e));
     await writeFile(settingsPath(), JSON.stringify(s));
     await rm(join(folder(), "token"), { force: true });
   }
 
   test("a redacted key is proved by the hash of the current token", async () => {
     await redacted();
-    expect((await run())[0]).toMatchObject({ verdict: "pass", tokenSource: "gateway app agents-gemini" });
+    expect((await run())[0]).toMatchObject({ verdict: "pass", tokenSource: "gateway app agents-zai" });
   });
   test("a redacted key with no hash file is unverified, not a pass", async () => {
     await redacted();
@@ -150,7 +150,7 @@ describe("T3 instance audit, redacted keys", () => {
   });
   test("a redacted key whose hash is of another token fails", async () => {
     await redacted();
-    await writeFile(store, "AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=aisg_SYNTHETIC_FIXTURE_rotated\n");
+    await writeFile(store, "AIS_GATEWAY_APP_AGENTS_ZAI_TOKEN=aisg_SYNTHETIC_FIXTURE_rotated\n");
     const [row] = await run();
     expect(row!.verdict).toBe("fail");
     expect(row!.reason).toContain("does not match the current gateway token");

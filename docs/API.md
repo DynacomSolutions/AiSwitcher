@@ -726,16 +726,32 @@ directory. The Kubernetes example sets a separate push directory on its AIS
 home mount. Browsers must subscribe again after a switch from an ephemeral store.
 
 With subscribers, Console checks gateway pool usage every five minutes. A
-fully observed window average of at least 90% starts a pool alert. Console
-records the crossing in `<push state dir>/pool-threshold-push.json` before delivery.
+fully observed window average of at least 90% is a crossing. Console alerts
+for a crossing only when the gateway review says `available`: a reset credit is
+ready to use. With `unsupported`, `no_credit` or `unavailable`, or with no
+review, Console sends nothing and starts no episode. A reset that becomes
+available later in the same stay above the threshold then gets its one alert.
+Console keeps a "not available" review answer for 30 minutes before it asks
+the gateway again, because a review makes live provider calls. It never keeps
+an `available` answer. A failed review is asked again on the next check.
+Console records the episode in `<push state dir>/pool-threshold-push.json`
+before delivery and marks it `alerted`. Only an alerted episode gets a later
+"below" or "reset verified" update. Console drops episodes from older state
+files that lack the mark, and sends nothing for them.
 All observed windows must have current readings to prove usage below 90%.
 A verified reset can replace an alert while usage remains above the threshold.
 The pool must fall below 90% before a new crossing. `AIS_RESET_PUSH=0` also
 turns off these pool alerts.
 
-`Dismiss` closes the notification. `Use reset` opens
-`/limits/pools/:tool/:pool?reset=1` when the gateway finds an eligible credit.
+An alert carries the `Use reset` and `Dismiss` actions. `Dismiss` closes the
+notification. `Use reset` opens `/limits/pools/:tool/:pool?reset=1`.
 A notification tap opens the same review on iOS Home Screen installations.
+The pool page shows the `Review reset` button only when the review says
+`available`. `?reset=1` on a pool with no available reset opens no dialog:
+the page removes the parameter (history replace) and shows "No reset is
+available for this pool." After a failed review the page shows the error
+with a `Try again` button. A reset attempt that Console confirms refreshes the
+review, so the button does not stay on a spent credit.
 
 `GET /api/limits/pools/:tool/:pool` reads the gateway's current review.
 `POST /api/limits/pools/codex/:pool` takes `candidate` and `redeemRequestId`.

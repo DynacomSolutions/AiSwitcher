@@ -65,6 +65,23 @@ function credentialFailure(style: ApiStyle, answers: MemberAnswer[]): Response |
   return providerError(style, err.loggedOut ? 401 : 502, err.clientMessage, err.loggedOut ? "login_dead" : "credential_unavailable");
 }
 
+/**
+ * The Gemini list entries carry `aisQuota` (the model's quota, for the console only). A client never sees it: this removes it from an
+ * entry or from a whole list before the answer leaves the gateway.
+ */
+export function withoutAisQuota<T>(value: T): T {
+  const strip = (e: unknown): unknown => {
+    if (typeof e !== "object" || e === null || Array.isArray(e) || !("aisQuota" in e)) return e;
+    const { aisQuota: _drop, ...rest } = e as Record<string, unknown>;
+    return rest;
+  };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  const o = value as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...(strip(o) as Record<string, unknown>) };
+  for (const key of ["models", "data"]) if (Array.isArray(out[key])) out[key] = (out[key] as unknown[]).map(strip);
+  return out as T;
+}
+
 export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const { app, deps, style, url, signal } = input;
   let names: string[];
@@ -114,7 +131,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
         // The provider answers with its whole list: the one model is cut from it.
         const entry = listOf(a.json)?.entries.find((e) => entryName(e) === input.modelId);
         await a.res.body?.cancel().catch(() => undefined);
-        if (entry !== undefined) return new Response(JSON.stringify(entry), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
+        if (entry !== undefined) return new Response(JSON.stringify(withoutAisQuota(entry)), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
         listed = true;
         continue;
       }
@@ -137,7 +154,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
     return first ? passThrough(first, app.provider) : (credentialFailure(style, answers) ?? providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable"));
   }
   for (const a of answers) if (!lists.includes(a)) await a.res?.body?.cancel().catch(() => undefined);
-  const merged = mergeModelLists(lists.map((a) => a.json));
+  const merged = withoutAisQuota(mergeModelLists(lists.map((a) => a.json)));
   const body = JSON.stringify(merged);
   const headers = new Headers({ "content-type": "application/json" });
   // Codex keeps the list's ETag in its models cache: give the union its own, stable for the same content.

@@ -1,81 +1,61 @@
 import {
   GEMINI_DAILY_BASE,
-  GEMINI_PROD_BASE,
   GEMINI_LIST_METHOD,
-  MAX_JSON_ANSWER_BYTES,
-  MAX_UPSTREAM_ERROR_BYTES,
-  MAX_SSE_EVENT_BYTES,
-  googleError,
   availableModelsRequest,
-  geminiModelFromPath,
+  codeAssistUrl,
+  envelopeModel,
+  isGeminiSuspension,
   mapAvailableModels,
-  mapGeminiError,
-  parseGeminiPath,
-  unwrapJsonText,
-  unwrapSseStream,
-  upstreamQuery,
-  wrapCountTokens,
-  wrapGenerate,
+  observeCredits,
+  parseCodeAssistPath,
+  withMemberProject,
+  MAX_UPSTREAM_ERROR_BYTES,
 } from "../gemini-wire.ts";
 import { geminiUserAgent } from "../gemini-ua.ts";
-import { geminiCreditTypes } from "../gemini-settings.ts";
+import { GATEWAY_ERROR_HEADER } from "../errors.ts";
 import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
 
 /**
  * The Google One AI Ultra subscription through the Antigravity route. It is the owner's choice and it is against Google's terms.
  *
- * Sources (third-party open-source Antigravity clients, not Google; ROUTE notes of 29 Nov 2026):
- * - hosts: `daily-cloudcode-pa.googleapis.com` first, then `cloudcode-pa.googleapis.com`; paths `/v1internal:<method>`.
- * - the request envelope, the `{ response }` answer envelope and the `User-Agent` form: gemini-wire.ts.
- * - the credential is the member's OAuth access token (`Authorization: Bearer`) and its Cloud Code project, read from the grant the console
- *   sign-in stores (`src/identities/gemini-grant.ts`).
- * - the access token lives about an hour. `refreshable` is true: the gateway's credential cache refreshes through `ensureFreshGeminiGrant`
- *   (the one refresh path, under its lock) before a send when the token is near expiry, and once after a 401.
+ * A pass-through (30 Nov 2026, owner design): `agy` runs in its own Google sign-in mode and builds every call (path, query, body,
+ * `User-Agent`, envelope, project, model, request id). The gateway forwards the call to the Code Assist host the client asked for
+ * and changes two things only: `Authorization` (the member's token) and, in the body, the leading `project` (the member's own
+ * project, because agy caches the project of the latest `loadCodeAssist` answer, which any pool member may have given).
+ * The gateway builds nothing and holds no static model list. It only READS the answer (usage tap, credit balances, limit errors).
+ *
+ * - the credential is the member's OAuth access token and its Cloud Code project, from the grant the console sign-in stores
+ *   (`src/identities/gemini-grant.ts`). `refreshable` is true: the credential cache refreshes through `ensureFreshGeminiGrant`.
+ * - `listRequest` and `mapList` serve the gateway's own list read (`GET /<app>/v1beta/models`, the union of the pool for the console).
  */
-/** The `User-Agent` of an Antigravity call, chosen for each kind of call (`gemini-ua.ts`); `AIS_GATEWAY_GEMINI_USER_AGENT` replaces it. */
-export { geminiUserAgent };
 
-const SSE_TYPE = /text\/event-stream/i;
-
-/** Reads a whole body with a byte cap, also when no content-length is declared. `big`: over the cap. `failed`: the read broke. */
-async function readCapped(res: Response, cap: number): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "big" | "failed" }> {
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > cap) {
-    await res.body?.cancel().catch(() => undefined);
-    return { kind: "big" };
-  }
-  if (!res.body) return { kind: "ok", bytes: new Uint8Array(0) };
+/** Reads at most `cap` bytes of an error body, then cancels. Undefined when the read breaks. */
+async function readCapped(res: Response, cap: number): Promise<Uint8Array | undefined> {
+  if (!res.body) return new Uint8Array(0);
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
-    for (;;) {
+    while (size <= cap) {
       const r = await reader.read();
       if (r.done) break;
-      size += r.value.length;
-      if (size > cap) {
-        await reader.cancel().catch(() => undefined);
-        return { kind: "big" };
-      }
       chunks.push(r.value);
+      size += r.value.length;
     }
   } catch {
     await reader.cancel().catch(() => undefined);
-    return { kind: "failed" };
+    return undefined;
   }
-  const bytes = new Uint8Array(size);
+  await reader.cancel().catch(() => undefined);
+  const out = new Uint8Array(Math.min(size, cap));
   let at = 0;
   for (const c of chunks) {
-    bytes.set(c, at);
-    at += c.length;
+    const take = c.subarray(0, out.length - at);
+    out.set(take, at);
+    at += take.length;
+    if (at >= out.length) break;
   }
-  return { kind: "ok", bytes };
-}
-
-/** The honest 502 for an upstream answer that was too large or broke while it was read. Never a 500. */
-function upstreamFailure(kind: "big" | "failed"): Response {
-  const message = kind === "big" ? "AIS gateway: upstream answer too large" : "AIS gateway: the Gemini upstream answer broke while it was read";
-  return new Response(JSON.stringify(googleError(502, message)), { status: 502, headers: { "content-type": "application/json" } });
+  return out;
 }
 
 export const geminiAdapter: ProviderAdapter = {
@@ -84,53 +64,46 @@ export const geminiAdapter: ProviderAdapter = {
     if (style !== "gemini") throw unsupportedStyle("gemini", style);
     return GEMINI_DAILY_BASE;
   },
-  // An allowlist: the call carries exactly these headers and `accept-encoding: identity` (set by `upstreamHeaders`). Nothing of the
-  // client's request is forwarded (no x-goog-fieldmask, origin, x-stainless-*, anthropic-*, cookie or any other header).
-  ownHeadersOnly: true,
-  authHeaders: (cred) => ({ authorization: bearer(cred.accessToken), "content-type": "application/json", "user-agent": geminiUserAgent("generation") }),
+  // The client's own headers go on as they are (User-Agent, content type, x-goog-*, ...). The gateway's credential headers are removed
+  // and `Authorization` is the one header that is set: the member's token.
   stripRequestHeaders: [...BASE_STRIP_HEADERS],
+  authHeaders: (cred) => ({ authorization: bearer(cred.accessToken) }),
   refreshable: true,
   usageStyle: () => "gemini",
-  modelFromPath: geminiModelFromPath,
+  /** The model of the envelope (`model`, `models/<id>` or `<id>`), as the bare id the list, the allowlist and the ledger use. */
+  modelFromBody: (bytes) => (bytes ? envelopeModel(bytes) : undefined),
+  /**
+   * The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving
+   * member's project. A member with no project, and a body that cannot take the project safely, get a refusal and make no call.
+   */
   prepare: ({ cred, method, rest, search, body }) => {
-    const parsed = parseGeminiPath(rest);
-    if (!parsed || method.toUpperCase() !== "POST") return undefined;
+    const call = parseCodeAssistPath(rest);
+    if (!call || method.toUpperCase() !== "POST") return undefined;
+    // A member with no project makes no call: its token must never go out with a body that can hold another member's project.
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
-    if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
-    const wrapped = parsed.method === "countTokens" ? wrapCountTokens(parsed.model, body) : wrapGenerate(parsed.model, cred.projectId, body, undefined, geminiCreditTypes());
-    if (!wrapped) return { refuse: { status: 400, message: "the request body is not a Gemini request", slug: "body_invalid" } };
-    const query = upstreamQuery(search, parsed.method);
-    // Without alt=sse the public API answers a JSON array stream, a shape the unwrap does not rewrite: refused, never forced.
-    if (parsed.method === "streamGenerateContent" && query === "") return { refuse: { status: 400, message: "streamGenerateContent needs ?alt=sse; this route streams server-sent events only", slug: "stream_needs_sse" } };
-    const path = `/v1internal:${parsed.method}${query}`;
-    return { url: `${GEMINI_DAILY_BASE}${path}`, fallbackUrl: `${GEMINI_PROD_BASE}${path}`, body: wrapped };
+    // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.
+    const result = withMemberProject(body ?? new Uint8Array(0), cred.projectId, call.model);
+    if (result.kind === "refuse") return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
+    return { url: codeAssistUrl(call, search), body: result.body };
   },
   transformResponse: async (res, ctx) => {
     if (res.status >= 400) {
-      const read = await readCapped(res, MAX_UPSTREAM_ERROR_BYTES);
-      if (read.kind !== "ok") return upstreamFailure(read.kind);
-      const mapped = mapGeminiError(res.status, read.bytes);
+      // Read only: a suspension gets the marker header (so the member is blocked), the body is never rewritten.
+      if (res.status !== 403 && res.status !== 412) return res;
+      const [peeked, kept] = res.body ? res.body.tee() : [undefined, undefined];
+      const bytes = peeked ? await readCapped(new Response(peeked), MAX_UPSTREAM_ERROR_BYTES) : new Uint8Array(0);
       const headers = new Headers(res.headers);
-      headers.set("content-type", "application/json");
-      headers.delete("content-length");
-      headers.delete("content-encoding");
-      if (mapped.suspended) headers.set("x-ais-gateway-error", "upstream_suspended");
-      return new Response(mapped.body, { status: res.status, statusText: res.statusText, headers });
+      if (bytes && isGeminiSuspension(res.status, bytes)) headers.set(GATEWAY_ERROR_HEADER, "upstream_suspended");
+      return new Response(kept ?? null, { status: res.status, statusText: res.statusText, headers });
     }
-    if (!res.body) return res;
-    const headers = new Headers(res.headers);
-    headers.delete("content-length");
-    if (SSE_TYPE.test(res.headers.get("content-type") ?? "")) {
-      const onTooLarge = (): void => ctx?.log(JSON.stringify({ event: "gemini_stream_event_too_large", message: "event too large", provider: "gemini", limit: MAX_SSE_EVENT_BYTES }));
-      return new Response(unwrapSseStream(res.body, { onTooLarge, ...(ctx?.onCredits ? { onCredits: ctx.onCredits } : {}) }), { status: res.status, statusText: res.statusText, headers });
-    }
-    const read = await readCapped(res, MAX_JSON_ANSWER_BYTES);
-    if (read.kind !== "ok") return upstreamFailure(read.kind);
-    return new Response(unwrapJsonText(new TextDecoder().decode(read.bytes), ctx?.onCredits), { status: res.status, statusText: res.statusText, headers });
+    // Read only: the credit balances go to the state; every byte of the answer reaches the client.
+    if (!res.body || !ctx?.onCredits) return res;
+    return new Response(observeCredits(res.body, ctx.onCredits), { status: res.status, statusText: res.statusText, headers: res.headers });
   },
   listRequest: (cred, url) => {
     if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
-    // Built here, never from the caller's URL: a client query string (a key, a page size) cannot reach the upstream.
+    // Built here, never from the caller's URL: a client query string (a key, a page size) cannot reach the upstream. A gateway read
+    // (the console model check), never a client call.
     return { url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, init: { method: "POST", body: availableModelsRequest(cred.projectId).body, headers: { "user-agent": geminiUserAgent("list") } } };
   },
   mapList: (body) => mapAvailableModels(body),

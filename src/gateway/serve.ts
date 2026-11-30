@@ -1,4 +1,5 @@
 import { startUsageProxy, type RunningUsageProxy } from "./usage-proxy.ts";
+import type { Cidr } from "./connect-guard.ts";
 import { DrainStats, drainTiming, settle, waitIdle, type DrainTiming } from "./drain.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
 import { startModelPriceRefresh } from "../identities/model-price-source.ts";
@@ -101,7 +102,7 @@ export interface GatewayOptions {
   /** Install SIGTERM and SIGINT handlers that drain and exit. The CLI sets this. */
   handleSignals?: boolean;
   /** The CONNECT proxy for gateway-routed Claude Code (usage-proxy.ts). Off when absent. */
-  connect?: { port: number; tlsDir: string; publishCaTo?: string };
+  connect?: { port: number; tlsDir: string; publishCaTo?: string; denyAddresses?: readonly Cidr[] | "none"; agyAllowHosts?: readonly string[] };
   /**
    * Logins in the PostgreSQL credential store (home-store.ts) instead of host files. `key`: AIS_GATEWAY_STORE_KEY.
    * `fileStore`: this replica's HOME holds the host's real files (write-back and import). `importOnStart`: run the import first.
@@ -1915,8 +1916,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       });
   }, hooks.geminiKeepAliveMs ?? GEMINI_KEEP_ALIVE_TICK_MS);
   geminiKeepAliveTimer.unref?.();
-  // Google One AI User-Agent: one string for each kind of call (gemini-ua.ts). No start-up probe is needed; one line says which strings go out.
-  console.warn(JSON.stringify({ event: "gemini-ua-policy", list: geminiUserAgent("list"), summary: geminiUserAgent("summary"), generation: geminiUserAgent("generation") }));
+  // Google One AI User-Agent of the gateway's own reads (gemini-ua.ts): the model list and the quota summary. One line says which strings go out.
+  console.warn(JSON.stringify({ event: "gemini-ua-policy", list: geminiUserAgent("list"), summary: geminiUserAgent("summary") }));
   // Side-panel chat: broker, frames, catalogue. Built after the server, because a test's MCP URL needs the bound port.
   let chat: { broker: ChatBroker; frames: ChatFrames; store: ChatStore } | undefined;
   if (chatOn) {
@@ -2156,6 +2157,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           ...(hooks.host ? { host: hooks.host } : {}),
           tlsDir: connect.tlsDir,
           ...(connect.publishCaTo ? { publishCaTo: connect.publishCaTo } : {}),
+          ...(connect.denyAddresses ? { denyAddresses: connect.denyAddresses } : {}),
+          ...(connect.agyAllowHosts ? { agyAllowHosts: connect.agyAllowHosts } : {}),
           appForToken,
           // The kubelet's readiness and liveness probes tunnel to the proxy port on loopback: they are not client traffic.
           isProbeTarget: (host: string, port: number) => port === (server.port as number) && (host === "127.0.0.1" || host === "localhost" || host === "::1"),

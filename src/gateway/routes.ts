@@ -7,7 +7,7 @@ import { GROK_CHAT_PROXY_BASE, GROK_XAI_BASE } from "./providers/grok.ts";
 import { KIMI_ANTHROPIC_BASE } from "./providers/kimi.ts";
 import { allowedMembers, memberUsages, utilisationOf } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
-import { GEMINI_DAILY_BASE, GEMINI_LIST_METHOD, parseGeminiListPath, parseGeminiPath } from "./gemini-wire.ts";
+import { GEMINI_DAILY_BASE, GEMINI_LIST_METHOD, parseCodeAssistPath, parseGeminiListPath } from "./gemini-wire.ts";
 import { codexGatewayAccountId } from "../identities/codex-gateway-home.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 
@@ -219,12 +219,15 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const { orig, n, path: classified } = classifiedPath(rest);
   const strict = provider === "claude" || provider === "codex";
   if (provider === "gemini") {
-    // Only the public Gemini model calls and lists are served. Every other path would reach a Google endpoint with a member's login.
+    // The public model list is a read of the gateway: the union of the pool (the console, and the Antigravity CLI lists the models).
     if (m === "GET") {
       const list = parseGeminiListPath(orig);
       if (list) return modelsRoute(provider, style, list.id === "" ? "" : `/${list.id}`);
     }
-    return m === "POST" && parseGeminiPath(orig) ? undefined : { kind: "deny", status: 404 };
+    // A pass-through for every Code Assist call of the Antigravity CLI (`POST /v1internal:<method>`), on the model path: each method
+    // gets the member pick, the refresh after a 401 and the failover after a limit answer. Everything else is denied: any other
+    // path would reach a Google endpoint with a member's login.
+    return m === "POST" && parseCodeAssistPath(orig) ? undefined : { kind: "deny", status: 404 };
   }
   // A model list is a side route of its own (the id may carry an encoded slash, which pathAllowed has already vetted).
   if (m === "GET") {

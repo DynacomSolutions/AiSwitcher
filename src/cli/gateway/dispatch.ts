@@ -9,6 +9,7 @@ import { installDrainHandlers, LOCAL_GATEWAY_DEFAULT_PORT, startLocalGateway } f
 import { parseStoreKey, STORE_KEY_ENV } from "../../gateway/home-store.ts";
 import { DEFAULT_GATEWAY_ADMIN_PORT, DEFAULT_GATEWAY_CONNECT_PORT, DEFAULT_GATEWAY_PORT, startGateway } from "../../gateway/serve.ts";
 import { SESSIONS_DEFAULT_FLUSH_GAP_SECONDS } from "../../gateway/admin-sessions.ts";
+import { parseDenyAddresses, parseHostPatterns } from "../../gateway/connect-guard.ts";
 
 function portOf(flag: string | undefined, env: string | undefined, fallback: number, name: string): number {
   const raw = flag ?? env;
@@ -103,8 +104,20 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
   const adminPort = portOf(stringFlag(flags, "admin-port"), process.env.AIS_GATEWAY_ADMIN_PORT, DEFAULT_GATEWAY_ADMIN_PORT, "AIS_GATEWAY_ADMIN_PORT");
   // The CONNECT proxy runs when the deployment mounts its certificate (AIS_GATEWAY_CONNECT_TLS_DIR).
   const tlsDir = process.env.AIS_GATEWAY_CONNECT_TLS_DIR;
+  // AIS_GATEWAY_CONNECT_DENY_ADDRESSES: the node public addresses and any other range the proxy must refuse (comma separated,
+  // address or range); the private ranges are always refused. Unset or empty FAILS CLOSED (every tunnel but the probe and the
+  // intercepted hosts is refused); the single value `none` opts out explicitly. AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS: the host names the Antigravity
+  // CLI may tunnel to (default none). A bad entry stops the start, so a typo never leaves the proxy more open.
+  let denyAddresses: ReturnType<typeof parseDenyAddresses>;
+  let agyAllowHosts: string[];
+  try {
+    denyAddresses = parseDenyAddresses(process.env.AIS_GATEWAY_CONNECT_DENY_ADDRESSES);
+    agyAllowHosts = parseHostPatterns(process.env.AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS);
+  } catch (err) {
+    throw new CliUsageError(`AIS_GATEWAY_CONNECT_DENY_ADDRESSES or AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS: ${(err as Error).message}`);
+  }
   const connect = tlsDir
-    ? { port: portOf(undefined, process.env.AIS_GATEWAY_CONNECT_PORT, DEFAULT_GATEWAY_CONNECT_PORT, "AIS_GATEWAY_CONNECT_PORT"), tlsDir, ...(process.env.AIS_GATEWAY_CONNECT_CA_PUBLISH ? { publishCaTo: process.env.AIS_GATEWAY_CONNECT_CA_PUBLISH } : {}) }
+    ? { port: portOf(undefined, process.env.AIS_GATEWAY_CONNECT_PORT, DEFAULT_GATEWAY_CONNECT_PORT, "AIS_GATEWAY_CONNECT_PORT"), tlsDir, ...(process.env.AIS_GATEWAY_CONNECT_CA_PUBLISH ? { publishCaTo: process.env.AIS_GATEWAY_CONNECT_CA_PUBLISH } : {}), denyAddresses, agyAllowHosts }
     : undefined;
   const credentialStore = credentialStoreFromEnv(process.env);
   const replicaUrl = replicaUrlFromEnv(process.env, adminPort);

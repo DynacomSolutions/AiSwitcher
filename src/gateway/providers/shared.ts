@@ -12,11 +12,9 @@ export interface ProviderCredential {
   projectId?: string;
 }
 
-/** A client request rewritten for the provider (Gemini: the v1internal envelope). */
+/** A client request adapted for the provider (Gemini: the same call, with the serving member's project in the body). */
 export interface PreparedRequest {
   url: string;
-  /** Tried once when `url` cannot be reached or answers 404, 500, 502 or 504. Never tried after a 403 or 412. */
-  fallbackUrl?: string;
   body: Uint8Array;
 }
 
@@ -30,25 +28,28 @@ export interface ProviderAdapter {
   upstreamBase(style: ApiStyle): string;
   /** Final credential header values for the upstream call. `incoming` is the client request's headers, so an adapter can merge rather than clobber. */
   authHeaders(cred: ProviderCredential, incoming: Headers): Record<string, string>;
-  /**
-   * True: the upstream call carries only the headers `authHeaders` returns (plus `accept-encoding: identity`). Nothing of the client's
-   * request is forwarded. A provider that wants this (Gemini) lists every header it sends, so a client header never reaches Google.
-   */
-  ownHeadersOnly?: boolean;
   /** Lower-case request headers removed before the upstream call (gateway auth and anything the adapter sets). */
   stripRequestHeaders: string[];
   refreshable: boolean;
   usageStyle(style: ApiStyle): UsageStyle;
   /**
-   * The model a request names in its path (Gemini puts it there, not in the body). Absent: the model is read from the body.
+   * The model a request names in its path (Gemini used to put it there). Absent: the model is read from the body.
    */
   modelFromPath?(rest: string): string | undefined;
   /**
-   * Rewrites a client model call (URL, query and body) into the provider's own request. Undefined: the path is not one the
-   * provider serves. Only called for a buffered body.
+   * The model a request names in its body (its bytes, or the first bytes of a streamed body), read the provider's own way. Absent: the
+   * gateway reads the top-level `model` as it is (Gemini: the envelope's `model`, `models/<id>` or `<id>`, as the bare id).
+   */
+  modelFromBody?(bytes: Uint8Array | undefined): string | undefined;
+  /**
+   * Adapts a client call before it goes out (Gemini: the URL of the host the client named, and the serving member's project in the
+   * body). Undefined: the path is not one the provider serves. Only called for a buffered body.
    */
   prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined }): PreparedRequest | RequestRefusal | undefined;
-  /** Rewrites the provider's answer for the client (Gemini: unwraps `response`, clears a suspension message). Runs after quota and failover decisions. */
+  /**
+   * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
+   * are never changed. Runs after the quota and failover decisions.
+   */
   transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void }): Promise<Response>;
   /**
    * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for

@@ -37,7 +37,7 @@ export interface PushMessage {
   tag?: string;
   /** Console path the notification opens. */
   url?: string;
-  poolAlert?: "review" | "dismiss";
+  poolAlert?: "review";
 }
 
 export interface SendResult {

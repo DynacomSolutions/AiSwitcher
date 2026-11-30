@@ -84,6 +84,18 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   VAPID; a test pins the RFC 8291 Appendix A vector), no web-push dependency. The daemon checks hourly through the shared
   limits scan, only while a subscription exists, and records each grant's sent stage (7d, 3d, 24h) only after a device
   accepted it, so a push service outage retries. Pool rows are skipped. Contract in `docs/API.md` (Push notifications).
+- Pool threshold alerts (owner rule, 30 Nov 2026; `ResetExpiryNotifier.tickPools`, `apps/web/src/lib/pool-reset-view.ts`): a pool
+  at 90% or more is alerted ONLY when the gateway review says `available`. For any other answer (`unsupported`, `no_credit`,
+  `unavailable`, missing review or a review that throws) nothing is sent and no episode is saved, so a reset that appears later in
+  the same stay above 90% still gets one alert. A "below" or "verified" follow-up exists only for an alerted episode. Trigger: a zai
+  pool at 92% pushed an alert whose `?reset=1` link opened "This provider has no supported pool reset credit." The review is asked
+  for every provider, not only codex: the gateway decides. The pool page shows the `Review reset` button and opens the dialog only
+  for `available`; `?reset=1` without a reset is removed with history replace and the card says "No reset is available for this
+  pool." Loading and error never claim that no reset exists; an error shows `Try again`.
+  New episodes carry `alerted: 1`; `loadPoolEpisodes` drops older ones (old code saved every crossing, so a zai pool would get a
+  "Pool usage update"). A "not available" review is held 30 minutes per pool in memory (`POOL_REVIEW_RECHECK_MS`; the review
+  makes live provider calls); `available` is never held and a failed review is retried on the next tick. The pool page
+  invalidates the review after a confirmed reset and focuses "Back to Limits" when the review button is gone.
 - Running agents (owner fault 30 Nov): the console pod sees only its own `/proc`, but agent sessions run in other pods. So the count of
   running agents is the gateway session ledger (`src/server/gateway-agents.ts`, admin `GET /usage/sessions`): a session with a request
   in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
