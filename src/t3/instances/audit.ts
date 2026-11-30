@@ -9,6 +9,7 @@ import { parse as parseTomlText } from "smol-toml";
 import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNativeBin, agyNativeBinProblem, agyNoProxyRequired, noProxyGoogleLeaks, noProxyNames, noProxyRefusedEntries, shownIn, t3AntigravityProfileDir } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
+import { ZCODE_PROVIDER_ID, zcodeProviderFileIssues } from "./zcode.ts";
 
 /**
  * Owner rule 29 Nov 2026: every T3 provider goes through the AIS gateway with its gateway app token, never direct. The audit reads
@@ -57,7 +58,7 @@ export interface AuditRow {
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
 
-const BASE_KEY = /(?:base_?url|gateway_url)$/i;
+const BASE_KEY = /(?:base_?url|gateway_url|endpoint_origin)$/i;
 const SECRET_KEY = /(?:^|_)(?:api_?key|auth_?token|access_?token)$/i;
 
 export interface Evidence {
@@ -133,6 +134,16 @@ const secret = (ev: Evidence, v: unknown): void => {
   if (t) ev.secrets.push(t);
 };
 
+const zcodeProviderFileRel = join(".zcode", "v2", "provider_config.json");
+function zcodeProviderEvidence(ev: Evidence, j: Json | undefined): void {
+  const rules = at(j, "config", "providerConfigRules", "providerRules");
+  for (const r of Array.isArray(rules) ? rules : []) {
+    if (obj(r)?.providerId !== ZCODE_PROVIDER_ID) continue;
+    url(ev, at(obj(r), "config", "api", "baseUrl"));
+    secret(ev, at(obj(r), "config", "access", "apiKey"));
+  }
+}
+
 /** The bare token file every driver writes into the instance folder. */
 const TOKEN_FILE: FileSpec = { file: "token", read: (ev, text) => secret(ev, text) };
 
@@ -154,7 +165,8 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     TOKEN_FILE,
   ],
   grok: [TOKEN_FILE],
-  "acp-zai": [TOKEN_FILE],
+  // ZCode: the provider file of the folder holds the app URL and the app token. Only the gateway provider rule counts, not other rules of the file.
+  "acp-zai": [{ file: zcodeProviderFileRel, read: (ev, t) => zcodeProviderEvidence(ev, parseJson(t)) }],
   "acp-kimi": [
     { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "providers", "gateway", "base_url")); secret(ev, at(j, "providers", "gateway", "api_key")); } },
     TOKEN_FILE,
@@ -424,6 +436,25 @@ async function currentToken(o: AuditOptions, app: string): Promise<string | unde
   }
 }
 
+/**
+ * What a managed Z.AI (ZCode) entry must also have. `ZCODE_ENDPOINT_ORIGIN` sends the one call of the ACP server outside the provider to the
+ * gateway (it is a base URL for the audit, so a vendor host there already fails). The provider file must pass the CLI schema (`zcodeProviderFileIssues`). The legacy `v2/config.json` must not exist: the
+ * quota client of the ACP server sends the key in it to a vendor host.
+ */
+async function zcodeReasons(entry: Json, folder: string): Promise<string[]> {
+  const reasons: string[] = [];
+  const envs = (Array.isArray(entry.environment) ? entry.environment : []).map(obj);
+  const origin = envs.find((e) => e?.name === "ZCODE_ENDPOINT_ORIGIN");
+  if (typeof origin?.value !== "string" || origin.value.trim() === "") reasons.push("ZCODE_ENDPOINT_ORIGIN is not set (ZCode would ask the vendor host for its client configuration)");
+  const legacy = join(folder, ".zcode", "v2", "config.json");
+  if ((await readIf(legacy)) !== undefined) reasons.push("the legacy ZCode credentials file .zcode/v2/config.json exists (its key goes to a vendor host)");
+  // A provider file that the CLI rejects leaves ZCode on its built-in vendor provider.
+  const text = await readIf(join(folder, zcodeProviderFileRel));
+  const issues = text === undefined ? [] : zcodeProviderFileIssues(parseJson(text));
+  if (issues.length > 0) reasons.push(`the ZCode provider file would be rejected by the CLI (${issues.slice(0, 3).join("; ")})`);
+  return reasons;
+}
+
 /** One row per instance the plan owns. An instance that is missing from settings.json is a fail. */
 export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
   const home = o.home ?? homedir();
@@ -471,7 +502,9 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       const t = (await readIf(join(o.tokenDir, p.app)))?.trim();
       if (t) ev.secrets.push(t);
     }
-    rows.push(judge(p, typeof entry.driver === "string" ? entry.driver : "unknown", ev, gatewayHost));
+    const row = judge(p, typeof entry.driver === "string" ? entry.driver : "unknown", ev, gatewayHost);
+    const extra = p.kind === "acp-zai" ? await zcodeReasons(entry, folders[0]!) : [];
+    rows.push(extra.length === 0 ? row : { ...row, verdict: "fail", reason: [...(row.verdict === "fail" && row.reason ? [row.reason] : []), ...extra].join("; ") });
   }
   return rows;
 }

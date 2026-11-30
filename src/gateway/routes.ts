@@ -207,6 +207,10 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
       // One POST of the project lists a member's models (the adapter's `listRequest`); the id only cuts one entry from it.
       return { kind: "upstream", url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, side: true, models, ...(id === "" ? {} : { modelId: id.slice(1) }) };
     case "zai":
+      // Z.ai lists its models at one path: the OpenAI-compatible base (`/api/coding/paas/v4/models`, the list the gateway checks and
+      // that OpenAI-style apps read every day). An Anthropic-style app asks the same list: the credential is the same bearer key, and
+      // both answers are `{data: [{id, ...}]}`. Chat is not changed: `/v1/messages` still goes to the Anthropic base (`zaiPathFamily`).
+      return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/models${id}`, side: true, models };
     case "grok":
     case "opencode": {
       const base = adapterFor(provider).upstreamBase(style);

@@ -14,17 +14,18 @@ import { t3Paths } from "./t3-anthropic-proxy.ts";
  *   display_name, max_context_size, capabilities); keys AIS does not derive stay on a model that is still served.
  * - OpenCode (`opencode.json`): `provider.<p>.models` of a provider with `options.baseURL` is set to the gateway's ids;
  *   an entry that stays keeps its own keys, `name` follows the gateway.
- * - ZCode (the Z.ai ACP agent's personal provider config, a JSON file): the gateway provider's `personalModelIds` and
+ * - ZCode (the Z.ai agent's personal provider config, a JSON file): the gateway provider's `personalModelIds` and
  *   `modelOrder` are set to the gateway's ids, and its `providerModelRules` gain one entry per gateway model. A rule that
- *   stays keeps its own keys. The config file is found from the ZCode ACP launcher named in T3 Code's settings.json.
+ *   stays keeps its own keys. The file is written in the encoding of the ZCode CLI (`canonicalZcodeConfig`). The file of a managed Z.AI instance (`t3-zai-<x>-acp`) is found from
+ *   its `ZCODE_HOME` variable (`<ZCODE_HOME>/v2/provider_config.json`), any other from the launcher named in T3 Code's settings.json.
+ *   Only the rule `ais-gateway` on the gateway origin is read or written.
  *
  * Everything else in each file is left as it is. A list that cannot be read (network, 401, empty) changes nothing.
  * The host profile-sync daemon runs `syncT3GatewayModels` on a timer, so a new gateway model appears without a command.
  *
  * Clients that list models themselves are not written: the Antigravity CLI (`agy acp`, the Gemini entries; it lists
  * `GET <base>/v1beta/models` itself), grok-build fetches the gateway list into its own models_cache.json,
- * and Codex fetches it through its CLI. The glm-acp-agent advertises a built-in list (or `ACP_GLM_AVAILABLE_MODELS`), but
- * T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch that list.
+ * and Codex fetches it through its CLI.
  */
 
 export interface GatewayModel {
@@ -263,7 +264,7 @@ async function resolveOpencodeValue(value: string, dir: string, env: Record<stri
   return result;
 }
 
-async function fetchGatewayModels(baseUrl: string, apiKey: string, headers: Record<string, string>, opts: SyncOptions): Promise<GatewayModel[]> {
+export async function fetchGatewayModels(baseUrl: string, apiKey: string, headers: Record<string, string>, opts: SyncOptions): Promise<GatewayModel[]> {
   const doFetch = opts.fetch ?? fetch;
   const url = `${baseUrl.replace(/\/+$/, "")}/models`;
   const res = await doFetch(url, { headers: { ...headers, authorization: `Bearer ${apiKey}`, accept: "application/json" }, signal: AbortSignal.timeout(opts.timeoutMs ?? FETCH_TIMEOUT_MS) });
@@ -389,6 +390,12 @@ export function zcodeGatewayProviders(config: Json): { providerId: string; baseU
   return out;
 }
 
+/** True when the file has a `providerModelRules` entry of `providerId`. The bridge lists the models of a provider from these rules, not from `personalModelIds`. */
+export function zcodeHasModelRules(config: Json, providerId: string): boolean {
+  const rules = asObj(asObj(config.config).modelConfigRules).providerModelRules;
+  return Array.isArray(rules) && rules.some((r) => isObj(r) && r.providerId === providerId && typeof r.modelId === "string" && r.modelId !== "");
+}
+
 /** The `personalModelIds` a ZCode provider rule lists now. */
 export function zcodeModelIds(config: Json, providerId: string): string[] {
   const inner = isObj(config.config) ? config.config : {};
@@ -400,6 +407,67 @@ export function zcodeModelIds(config: Json, providerId: string): string[] {
     return Array.isArray(rc.personalModelIds) ? rc.personalModelIds.filter((x): x is string => typeof x === "string") : [];
   }
   return [];
+}
+
+/** `o` with the keys of `keys` first, in that order (undefined values dropped); any other key follows, so nothing a user wrote is lost. */
+function inOrder(o: Json, keys: readonly string[]): Json {
+  const out: Json = {};
+  for (const k of keys) if (o[k] !== undefined) out[k] = o[k];
+  for (const k of Object.keys(o)) if (!(k in out) && o[k] !== undefined) out[k] = o[k];
+  return out;
+}
+const asObj = (v: unknown): Json => (isObj(v) ? v : {});
+const inOrderIf = (v: unknown, keys: readonly string[]): unknown => (isObj(v) ? inOrder(v, keys) : v);
+
+/**
+ * The ZCode CLI (3.18.2) reads the personal provider file with strict schemas and writes it back whenever
+ * `JSON.stringify(file)` differs from its own encoding (`encodeProviderConfigFile`). This is that encoding: the key order of
+ * each schema, and both rule lists of `modelConfigRules` always present (the CLI rejects a file with only one of them). Rules,
+ * ids and unknown keys keep their values, so a file that is in this form already comes back equal and the CLI never rewrites it.
+ */
+export function canonicalZcodeConfig(config: Json): Json {
+  const inner = asObj(config.config);
+  const rulesRoot = asObj(inner.providerConfigRules);
+  const rules = (Array.isArray(rulesRoot.providerRules) ? rulesRoot.providerRules : []).map((r) => {
+    if (!isObj(r)) return r;
+    const rc = isObj(r.config)
+      ? inOrder({ ...r.config, access: inOrderIf(r.config.access, ["type", "apiKey", "apiKeyManagementUrl"]), api: inOrderIf(r.config.api, ["type", "baseUrl", "headers"]) }, ["group", "logo", "access", "api", "builtinModelIds", "personalModelIds", "modelOrder", "visibility"])
+      : r.config;
+    return inOrder({ ...r, config: rc }, ["providerId", "templateId", "providerName", "enabled", "config"]);
+  });
+  const inputFormat = (v: unknown, keys: readonly string[]): unknown => inOrderIf(v, keys);
+  // A provider model rule has the full model schema; a manual rule has the narrower `u8` schema, whose properties come in another order
+  // (`pick` of four keys, then `inputFormat` added at the end). The CLI encodes each in its own order.
+  const modelRule = (manual: boolean) => (r: unknown): unknown => {
+    if (!isObj(r)) return r;
+    const mc = isObj(r.config)
+      ? inOrder(
+          {
+            ...r.config,
+            properties: isObj(r.config.properties)
+              ? inOrder(
+                  { ...r.config.properties, inputFormat: inputFormat(r.config.properties.inputFormat, manual ? ["supportsImage", "supportsVideo", "supportsPdf"] : ["supportsText", "supportsImage", "supportsVideo", "supportsAudio", "supportsPdf"]) },
+                  manual
+                    ? ["contextWindow", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem", "inputFormat"]
+                    : ["requiresMfjsToolSchema", "contextWindow", "inputFormat", "outputFormat", "supportsToolCall", "supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"],
+                )
+              : r.config.properties,
+            optionSpecs: isObj(r.config.optionSpecs)
+              ? inOrder({ ...r.config.optionSpecs, reasoningLevel: inOrderIf(r.config.optionSpecs.reasoningLevel, ["values", "map"]), maxOutputTokens: inOrderIf(r.config.optionSpecs.maxOutputTokens, ["max", "map"]) }, ["reasoningLevel", "maxOutputTokens"])
+              : r.config.optionSpecs,
+          },
+          ["enabled", "properties", "optionSpecs"],
+        )
+      : r.config;
+    return inOrder({ ...r, config: mc }, ["modelId", "config", "providerId"]);
+  };
+  const modelRoot = asObj(inner.modelConfigRules);
+  const modelRules = inOrder(
+    { ...modelRoot, providerModelRules: (Array.isArray(modelRoot.providerModelRules) ? modelRoot.providerModelRules : []).map(modelRule(false)), manualProviderModelRules: (Array.isArray(modelRoot.manualProviderModelRules) ? modelRoot.manualProviderModelRules : []).map(modelRule(true)) },
+    ["providerModelRules", "manualProviderModelRules"],
+  );
+  const next = inOrder({ ...inner, providerConfigRules: inOrder({ ...rulesRoot, providerRules: rules }, ["providerRules"]), modelConfigRules: modelRules, defaultModelSelection: inOrderIf(inner.defaultModelSelection, ["providerId", "modelId", "options"]) }, ["providerOrder", "providerConfigRules", "modelConfigRules", "defaultModelSelection"]);
+  return inOrder({ ...config, schemaVersion: config.schemaVersion ?? 1, config: next }, ["schemaVersion", "config"]);
 }
 
 /**
@@ -433,12 +501,12 @@ export function transformZcodeConfig(config: Json, providerId: string, models: G
     const old = oldRules.find((r) => isObj(r) && r.providerId === providerId && r.modelId === m.id);
     if (isObj(old)) {
       const oc: Json = isObj(old.config) ? { ...old.config } : {};
-      if (m.contextLength) oc.properties = { ...(isObj(oc.properties) ? oc.properties : {}), contextWindow: m.contextLength };
+      if (m.contextLength) oc.properties = { ...(isObj(oc.properties) ? oc.properties : {}), contextWindow: Math.floor(m.contextLength) };
       return { ...old, config: oc };
     }
     const nc: Json = {};
-    if (m.contextLength) nc.properties = { contextWindow: m.contextLength };
-    if (m.maxOutput) nc.optionSpecs = { maxOutputTokens: { max: m.maxOutput } };
+    if (m.contextLength) nc.properties = { contextWindow: Math.floor(m.contextLength) };
+    if (m.maxOutput) nc.optionSpecs = { maxOutputTokens: { max: Math.floor(m.maxOutput) } };
     return { modelId: m.id, providerId, config: nc };
   });
   modelRoot.providerModelRules = [...otherRules, ...ownRules];
@@ -450,7 +518,7 @@ export function transformZcodeConfig(config: Json, providerId: string, models: G
     inner.defaultModelSelection = dms;
   }
   out.config = inner;
-  return out;
+  return canonicalZcodeConfig(out);
 }
 
 /**
@@ -458,12 +526,43 @@ export function transformZcodeConfig(config: Json, providerId: string, models: G
  * `~` expanded. Undefined when the launcher does not name one (it is not a ZCode launcher).
  */
 export function zcodeConfigPathFromLauncher(launcherText: string, home: string): string | undefined {
-  const m = /ZCODE_PERSONAL_PROVIDER_CONFIG_FILE\s*=\s*["']?([^"'\s]+)/.exec(launcherText);
+  const m = /ZCODE_PERSONAL_PROVIDER_CONFIG_FILE\s*=\s*('(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[^\s'"]+)/.exec(launcherText);
   if (!m) return undefined;
-  let p = m[1]!.replace(/\$\{HOME\}|\$HOME/g, home);
-  if (p.startsWith("~/")) p = join(home, p.slice(2));
-  return isAbsolute(p) ? p : undefined;
+  const raw = m[1]!;
+  // A shell word: single quotes hold the text as it is (`'\''` is one quote), double quotes allow a backslash before `"`, `\`, `$` and a backtick.
+  let value = raw.startsWith("'") ? shUnquote(raw) : raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1") : raw;
+  value = value.replace(/\$\{HOME\}|\$HOME/g, home);
+  if (value.startsWith("~/")) value = join(home, value.slice(2));
+  return isAbsolute(value) ? value : undefined;
 }
+
+/**
+ * The personal provider config of an instance that sets `ZCODE_HOME` in its environment: `<ZCODE_HOME>/v2/provider_config.json`
+ * (the file the ZCode ACP server reads). Undefined when the variable is missing or not an absolute path.
+ */
+export function zcodeConfigPathFromEnvironment(instance: Json): string | undefined {
+  const value = environmentValue(instance, "ZCODE_HOME");
+  return value && isAbsolute(value) ? join(value, "v2", "provider_config.json") : undefined;
+}
+
+/** The value of a plain (not redacted) variable of an instance entry's `environment`. */
+function environmentValue(instance: Json, name: string): string | undefined {
+  for (const e of Array.isArray(instance.environment) ? instance.environment : []) if (isObj(e) && e.name === name) return str(e.value);
+  return undefined;
+}
+
+/** The provider id of the gateway rule in a personal provider file (the id AIS writes, and the cluster launcher's `ZCODE_PROVIDER`). */
+export const ZCODE_GATEWAY_PROVIDER_ID = "ais-gateway";
+/** The Z.AI instances that `ais gateway t3-instances sync` makes. Their folder and `ZCODE_HOME` are AIS's own. */
+export const isManagedZaiInstanceId = (id: string): boolean => /^t3-zai-.+-acp$/.test(id);
+
+const originOf = (url: string): string | undefined => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+};
 
 const shUnquote = (s: string): string => s.slice(1, -1).replace(/'\\''/g, "'");
 
@@ -492,7 +591,11 @@ export async function zcodeConfigPathFromCommand(commandPath: string, home: stri
   return undefined;
 }
 
-async function syncZcodeConfigFile(file: string, opts: SyncOptions): Promise<FolderResult[]> {
+/**
+ * `origins` are the gateway origins a rule's base URL may have. Only the rule `ais-gateway` is read: a rule of another id (a vendor
+ * rule that a user added) and a base URL off the gateway origins are never called, because the call carries the rule's key.
+ */
+async function syncZcodeConfigFile(file: string, opts: SyncOptions, origins: ReadonlySet<string>): Promise<FolderResult[]> {
   const dir = dirname(file);
   let text: string;
   try {
@@ -511,6 +614,9 @@ async function syncZcodeConfigFile(file: string, opts: SyncOptions): Promise<Fol
   const results: FolderResult[] = [];
   let changed = false;
   for (const p of zcodeGatewayProviders(config)) {
+    if (p.providerId !== ZCODE_GATEWAY_PROVIDER_ID) continue;
+    const origin = originOf(p.baseUrl);
+    if (origin === undefined || !origins.has(origin)) continue;
     const fileIds = zcodeModelIds(config, p.providerId);
     try {
       const models = await fetchGatewayModels(p.baseUrl, p.apiKey, {}, opts);
@@ -532,7 +638,10 @@ async function syncZcodeConfigFile(file: string, opts: SyncOptions): Promise<Fol
 /**
  * ZCode ACP instances list only the models their personal provider config names. Find each instance's launcher in T3
  * Code's settings.json, read the config path it exports, and sync that file. Settings or a launcher that cannot be read
- * changes nothing. grok-build and glm-acp-agent launchers name no ZCode config, so they are left alone.
+ * changes nothing. The managed Z.AI instances (`t3-zai-<x>-acp`, made by `ais gateway t3-instances sync`) name their file by
+ * their `ZCODE_HOME` variable first. Any other instance (one a user made) is read from its launcher only. In every file only the
+ * rule `ais-gateway` is synced, and only when its base URL is on the gateway origin of the entry (`ZCODE_GATEWAY_URL`) or of
+ * `AIS_GATEWAY_PROXY_URL`: the call carries the rule's key, so a vendor rule is never called and never rewritten.
  */
 async function syncZcodeAcpInstances(opts: SyncOptions): Promise<FolderResult[]> {
   const home = opts.home ?? homedir();
@@ -548,14 +657,26 @@ async function syncZcodeAcpInstances(opts: SyncOptions): Promise<FolderResult[]>
   const instances = isObj(settings.providerInstances) ? settings.providerInstances : {};
   const results: FolderResult[] = [];
   const seen = new Set<string>();
-  for (const inst of Object.values(instances)) {
+  const envGateway = originOf(opts.env?.AIS_GATEWAY_PROXY_URL ?? process.env.AIS_GATEWAY_PROXY_URL ?? "");
+  for (const [id, inst] of Object.entries(instances)) {
     if (!isObj(inst) || inst.driver !== "acpRegistry") continue;
+    const managed = isManagedZaiInstanceId(id);
+    // The gateway origins of this instance: the app URL AIS wrote into its entry, and the gateway root of the host. Without one, nothing is called.
+    const origins = new Set<string>();
+    const own = originOf(environmentValue(inst, "ZCODE_GATEWAY_URL") ?? "");
+    if (own) origins.add(own);
+    if (envGateway) origins.add(envGateway);
+    if (origins.size === 0) continue;
     const commandPath = str(isObj(inst.config) ? inst.config.commandPath : undefined);
-    if (!commandPath) continue;
-    const file = await zcodeConfigPathFromCommand(commandPath, home);
+    // A managed instance names its file by `ZCODE_HOME` (AIS wrote both). Any other instance is the user's: its file comes from its launcher only.
+    const file = managed
+      ? (zcodeConfigPathFromEnvironment(inst) ?? (commandPath ? await zcodeConfigPathFromCommand(commandPath, home) : undefined))
+      : commandPath
+        ? await zcodeConfigPathFromCommand(commandPath, home)
+        : undefined;
     if (!file || seen.has(file)) continue;
     seen.add(file);
-    results.push(...(await syncZcodeConfigFile(file, opts)));
+    results.push(...(await syncZcodeConfigFile(file, opts, origins)));
   }
   return results;
 }

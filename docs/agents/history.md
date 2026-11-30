@@ -173,6 +173,11 @@ whole premise, not a change of requirements.
   Code/OpenCode, never actually verified before being stated. Worth naming
   plainly: it was a real mistake, not a data change, and got caught only
   because the user pushed back on the contradiction.)
+  **Update, 30 Nov 2026:** that finding was about the desktop window only. The desktop app ships a headless CLI (`zcode.cjs`, 3.18.2
+  in the cluster images) and a community ACP server (`zcode-acp-server`) runs it, so T3 Code can start ZCode as a real CLI. The
+  Z.ai T3 instance (`t3-zai-<x>-acp`) now runs it through the gateway instead of the `glm-acp-agent` of the T3 registry (owner
+  order: every T3 provider except Gemini runs its real CLI). The `zai` wrapper (Crush) is unchanged: ZCode has no terminal
+  front end to shadow. See gateway.md, "Z.ai in T3 Code: the ZCode CLI".
 - **`@z_ai/coding-helper` (npm, bin `chelper`/`coding-helper`) is Z.ai's
   actual official terminal integration — CONFIRMED by reading its source
   directly** (`dist/lib/claude-code-manager.js` in the published package,
