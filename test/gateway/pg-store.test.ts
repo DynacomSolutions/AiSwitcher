@@ -433,19 +433,31 @@ if (!url && process.env.CI && !optOut) {
         const failedAt = latestAt - 16_000;
         const first = {
           status: "live" as const, capturedAt: new Date(firstAt).toISOString(),
-          windows: [{ label: "five-hour", utilization: 90.987 }],
+          windows: [{ label: "five-hour", utilization: 90.987 }, { label: "seven-day", utilization: 0.237 }],
+          note: "Synthetic note from the last successful reading",
         };
         const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
         const failure = { status: "unavailable" as const, capturedAt: new Date(failedAt).toISOString(), windows: [], error };
-        await store.save("gemini", "g1", first, 0, firstAt);
-        await store.save("gemini", "g1", failure, 0, failedAt);
-        expect(await store.load("gemini", "g1")).toMatchObject({
-          reading: { ...first, stale: true, error }, observedAtMs: failedAt,
-        });
         const recovery = { ...first, capturedAt: new Date(latestAt).toISOString(), windows: [{ label: "five-hour", utilization: 80.987 }] };
-        await store.save("gemini", "g1", recovery, 0, latestAt);
-        await store.save("gemini", "g1", failure, 0, failedAt);
-        expect(await store.load("gemini", "g1")).toMatchObject({ reading: recovery, observedAtMs: latestAt });
+        await store.save("gemini", "current", first, 0, firstAt);
+        // Reproduce the historical writer using the pinned Bun SQL driver.
+        await sql`INSERT INTO usage_readings (provider, identity, reading, read_at)
+          VALUES ('gemini', 'historical', ${JSON.stringify(first)}::jsonb, to_timestamp(${firstAt / 1000}::float8))`;
+        const stored = (identity: string) => sql`SELECT jsonb_typeof(reading) AS kind, reading->'windows' AS windows
+          FROM usage_readings WHERE provider = 'gemini' AND identity = ${identity}`;
+        expect(await stored("current")).toEqual([{ kind: "object", windows: first.windows }]);
+        expect(await stored("historical")).toEqual([{ kind: "string", windows: null }]);
+        for (const identity of ["current", "historical"]) {
+          expect(await store.load("gemini", identity)).toMatchObject({ reading: first, observedAtMs: firstAt });
+          await store.save("gemini", identity, failure, 0, failedAt);
+          expect(await store.load("gemini", identity)).toMatchObject({
+            reading: { ...first, stale: true, error }, observedAtMs: failedAt,
+          });
+          expect(await stored(identity)).toEqual([{ kind: "object", windows: first.windows }]);
+          await store.save("gemini", identity, recovery, 0, latestAt);
+          await store.save("gemini", identity, failure, 0, failedAt);
+          expect(await store.load("gemini", identity)).toMatchObject({ reading: recovery, observedAtMs: latestAt });
+        }
       } finally {
         await sql.close();
       }

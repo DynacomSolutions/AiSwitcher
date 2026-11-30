@@ -105,22 +105,28 @@ export class PgUsageReadings implements UsageReadings {
     return rows.map((r) => ({ provider: r.provider as GatewayProvider, identity: r.identity, ...sharedReading(r) }));
   }
   async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number): Promise<void> {
-    const json = JSON.stringify(reading);
-    const secs = Math.max(0, ageMs) / 1000;
+    // Bind a Bun SQL object. Binding pre-serialised JSON stores a JSON string.
     if (observedAtMs !== undefined) {
       const keepHistory = keepsGeminiHistory(provider, reading, observedAtMs);
       // Keep the newest successful windows if another replica saved them during this read.
       await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at)
-        VALUES (${provider}, ${identity}, ${json}::jsonb, to_timestamp(${observedAtMs / 1000}::float8))
-        ON CONFLICT (provider, identity) DO UPDATE SET read_at = EXCLUDED.read_at, reading = CASE
-          WHEN ${keepHistory}::boolean AND usage_readings.reading->'windows'->0 IS NOT NULL
-            AND (EXCLUDED.reading->'windows'->0 IS NULL OR usage_readings.reading->>'capturedAt' > EXCLUDED.reading->>'capturedAt')
-          THEN usage_readings.reading || jsonb_build_object('stale', true, 'error', EXCLUDED.reading->>'error')
-          ELSE EXCLUDED.reading END
+        VALUES (${provider}, ${identity}, ${reading}::jsonb, to_timestamp(${observedAtMs / 1000}::float8))
+        ON CONFLICT (provider, identity) DO UPDATE SET read_at = EXCLUDED.read_at,
+          reading = CASE WHEN ${keepHistory}::boolean THEN (
+            SELECT CASE WHEN prior.reading->'windows'->0 IS NOT NULL
+                AND (EXCLUDED.reading->'windows'->0 IS NULL OR prior.reading->>'capturedAt' > EXCLUDED.reading->>'capturedAt')
+              THEN prior.reading || jsonb_build_object('stale', true, 'error', EXCLUDED.reading->>'error')
+              ELSE EXCLUDED.reading END
+            FROM (SELECT CASE
+              WHEN jsonb_typeof(usage_readings.reading) = 'string' AND (usage_readings.reading #>> '{}') IS JSON OBJECT
+              THEN (usage_readings.reading #>> '{}')::jsonb
+              ELSE usage_readings.reading END AS reading) AS prior
+          ) ELSE EXCLUDED.reading END
         WHERE usage_readings.read_at < EXCLUDED.read_at`;
       return;
     }
-    await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at) VALUES (${provider}, ${identity}, ${json}::jsonb, now() - make_interval(secs => ${secs}::float8))
+    const secs = Math.max(0, ageMs) / 1000;
+    await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at) VALUES (${provider}, ${identity}, ${reading}::jsonb, now() - make_interval(secs => ${secs}::float8))
       ON CONFLICT (provider, identity) DO UPDATE SET reading = EXCLUDED.reading, read_at = EXCLUDED.read_at
       WHERE usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()`;
   }
