@@ -14,7 +14,8 @@ import { GATEWAY_TOKEN_PREFIX } from "../identities/claude-gateway-entry.ts";
  *
  * Some clients ask for their limits at a fixed host, never at their configurable base URL, so with a gateway login they
  * get a refusal and show no limits. This proxy:
- * - tunnels every CONNECT to a PUBLIC destination untouched (plain TCP pipe, no TLS termination), except
+ * - tunnels a CONNECT to a PUBLIC destination untouched (plain TCP pipe, no TLS termination) only when a node deny list or
+ *   `none` is set (without one it refuses, fail closed), except
  * - a CONNECT to a destination that is not public is refused with 403 for every client and opens no tunnel: loopback,
  *   private, shared, link-local, reserved and multicast addresses, the node addresses the operator lists, and a name that
  *   resolves to any of them (connect-guard.ts). A name is resolved once and the checked address is dialled, so there is no
@@ -376,6 +377,9 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
         logRefusal(`gateway: connect-proxy refused CONNECT user=${isAgy ? "agy" : user ? "other" : "-"} host=${logHost(host)} port=${port} reason=${reason}`);
         fail(status, status.startsWith("403") ? `${GATEWAY_MESSAGE_PREFIX}CONNECT refused: ${reason}\n` : "");
       };
+      // After one strip, an empty host, a host that still ends in a dot and a host with an empty label are not names: refuse them
+      // for every client before the blocked check, so a second trailing dot cannot dodge the agy blocked list.
+      if (host === "" || host.endsWith(".") || host.includes("..")) return refuse("400 Bad Request", "bad-host");
       // A blocked host gets no tunnel for the Antigravity CLI, before any counting or probing; every other client passes.
       if (isAgy && BLOCKED_CONNECT_HOSTS.has(host)) return refuse("502 Bad Gateway", "agy blocked host");
       // The probe is the kubelet's own check from inside the pod: only a loopback peer may use the exemption.

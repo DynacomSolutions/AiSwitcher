@@ -72,9 +72,11 @@ export const AGY_ENV = {
   fileStorage: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   proxy: "HTTPS_PROXY",
   noProxy: "NO_PROXY",
+  /** The lower case form: Go (agy) and most tools read either spelling, and a host environment may already hold the lower case one, which then wins. Both carry the same value. */
+  noProxyLower: "no_proxy",
 } as const;
 /** The variables of the google form that the gateway form must not hold: an entry with both forms fails the audit. */
-export const AGY_GOOGLE_ENV_VARS: readonly string[] = [AGY_ENV.fileStorage, AGY_ENV.proxy, AGY_ENV.noProxy];
+export const AGY_GOOGLE_ENV_VARS: readonly string[] = [AGY_ENV.fileStorage, AGY_ENV.proxy, AGY_ENV.noProxy, AGY_ENV.noProxyLower];
 /** With the URL and the key set, agy uses its gateway mode (the public Gemini API), also with `AGY_ENDPOINT_FLAG`. A google-form entry holds neither. */
 export const AGY_GATEWAY_VARS: readonly string[] = ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY"];
 
@@ -116,8 +118,58 @@ export function agyProxyUrl(connectProxyUrl: string): string {
   return u.toString().replace(/\/$/, "");
 }
 
-/** The `NO_PROXY` value of an agy instance: the host of the gateway app URL, so the Code Assist calls go direct. */
-export const agyNoProxy = (url: string): string => new URL(url).host;
+/** The Service names of the gateway in a cluster: the app Service and the CONNECT proxy Service. */
+export const GATEWAY_SERVICE_NAMES: readonly string[] = ["ais-gateway", "ais-gateway-connect"];
+/** The default namespace of the gateway Service; `AIS_GATEWAY_NAMESPACE` overrides it. */
+const GATEWAY_NAMESPACE_DEFAULT = "dev";
+/** Suffixes of in-cluster names: a Service short name with its namespace, and the cluster domain. */
+const CLUSTER_SUFFIXES: readonly string[] = [".svc", ".cluster.local"];
+/** The loopback names an agy tool may call. */
+const LOOPBACK_NAMES: readonly string[] = ["localhost", "127.0.0.1", "::1"];
+/** The environment variable with more `NO_PROXY` hosts, comma separated (the gateway public host, set by the chart). Never a literal in this repository. */
+export const AGY_NO_PROXY_EXTRA_ENV = "AIS_GATEWAY_NO_PROXY_HOSTS";
+
+/**
+ * The hosts every agy `NO_PROXY` must name, in order: the gateway app host, the Service names (short forms, which need no
+ * namespace), the in-cluster suffixes and the loopback names. The audit requires exactly these. Every name is built from parts, so
+ * no cluster host is a literal here.
+ */
+export function agyNoProxyRequired(gatewayHost: string): string[] {
+  return [gatewayHost.toLowerCase(), ...GATEWAY_SERVICE_NAMES, ...CLUSTER_SUFFIXES, ...LOOPBACK_NAMES].filter(Boolean);
+}
+
+/** The Service names in full and with a namespace: `<svc>.<ns>.svc.cluster.local`, `<svc>.<ns>.svc`, `<svc>.<ns>` for every Service. */
+function serviceNamesWithNamespace(namespace: string): string[] {
+  return GATEWAY_SERVICE_NAMES.flatMap((svc) => [[svc, namespace, "svc", "cluster", "local"].join("."), [svc, namespace, "svc"].join("."), [svc, namespace].join(".")]);
+}
+
+/**
+ * The `NO_PROXY` value of an agy instance, comma separated. agy's tools inherit the proxy variables, and the gateway CONNECT
+ * proxy answers 403 to every host that is not on the agy allowlist, so any gateway or cluster name must go direct:
+ * the gateway app host (with and without its port), the host of the gateway base URL (the public name), the Service names in
+ * short and full form, `.svc`, `.cluster.local`, the loopback names, and the hosts of `AGY_NO_PROXY_EXTRA_ENV`.
+ */
+export function agyNoProxy(url: string, opts: { gatewayRoot?: string; namespace?: string; extra?: string } = {}): string {
+  const u = new URL(url);
+  const hosts = [u.host, u.hostname];
+  if (opts.gatewayRoot) {
+    try {
+      const root = new URL(opts.gatewayRoot);
+      hosts.push(root.host, root.hostname);
+    } catch {
+      // A gateway base that is no URL adds nothing; the app host stays.
+    }
+  }
+  const namespace = opts.namespace?.trim() || GATEWAY_NAMESPACE_DEFAULT;
+  hosts.push(...GATEWAY_SERVICE_NAMES, ...CLUSTER_SUFFIXES, ...LOOPBACK_NAMES, ...serviceNamesWithNamespace(namespace));
+  for (const h of (opts.extra ?? "").split(",")) if (h.trim()) hosts.push(h.trim());
+  return [...new Set(hosts.map((h) => h.toLowerCase()))].join(",");
+}
+
+/** The names of a `NO_PROXY` value: split at commas, trimmed, lower case, empty parts dropped. */
+export function noProxyNames(value: string): string[] {
+  return value.split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+}
 
 /** The gate of the google form in a pod: with `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync. The cluster chart sets it after the fixed image is live. */
 export const AGY_PASSTHROUGH_GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";

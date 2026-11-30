@@ -845,6 +845,21 @@ describe("usage proxy: review hardening (fail closed, host form, log, probe peer
     expect(targets).toEqual(["maps.googleapis.com:443"]);
   });
 
+  test("a host with a second trailing dot or an empty label is refused as bad-host, never tunnelled", async () => {
+    const targets: string[] = [];
+    const lines: string[] = [];
+    const { p } = await echoingProxy(targets, { agyAllowHosts: ["*.googleapis.com"], denyAddresses: "none", log: (l) => lines.push(l) });
+    const AGY = { "proxy-authorization": basic("agy:") };
+    for (const host of ["www.googleapis.com..:443", "[www.googleapis.com..]:443", "OAUTH2.googleapis.com..:443", "a..googleapis.com:443"]) {
+      expect((await connect(p.port, host, AGY)).status).toBe("HTTP/1.1 400 Bad Request");
+    }
+    expect((await connect(p.port, "www.googleapis.com..:443")).status).toBe("HTTP/1.1 400 Bad Request");
+    expect(targets).toEqual([]);
+    const refusals = lines.filter((l) => l.includes("reason=bad-host"));
+    expect(refusals).toHaveLength(5);
+    expect(refusals.map((l) => /user=(\S+)/.exec(l)?.[1])).toEqual(["agy", "agy", "agy", "agy", "-"]);
+  });
+
   test("the refusal log never holds the proxy user: only agy, other or -", async () => {
     const lines: string[] = [];
     const { p } = await echoingProxy([], { log: (l) => lines.push(l) });
@@ -861,10 +876,10 @@ describe("usage proxy: review hardening (fail closed, host form, log, probe peer
     for (const a of [undefined, "", ip(10, 0, 0, 1), ip(1, 2, 3, 4), "fd00::1", `::ffff:${ip(10, 0, 0, 1)}`, "::"]) expect(isLoopbackAddress(a)).toBe(false);
   });
 
-  test("the probe exemption needs a loopback peer: the same target from a non-loopback address is refused", async () => {
-    // A non-loopback address of this machine, found at run time (none in a bare sandbox: then the unit test above is the proof).
-    const own = Object.values(os.networkInterfaces()).flat().find((i) => i && !i.internal && i.family === "IPv4")?.address;
-    if (!own) return;
+  // A non-loopback address of this machine, found at run time (none in a bare sandbox: the test then shows as skipped and the unit test above is the proof).
+  const ownExternalIpv4 = Object.values(os.networkInterfaces()).flat().find((i) => i && !i.internal && i.family === "IPv4")?.address;
+  test.skipIf(ownExternalIpv4 === undefined)("the probe exemption needs a loopback peer: the same target from a non-loopback address is refused", async () => {
+    const own = ownExternalIpv4!;
     const lines: string[] = [];
     const echo = net.createServer((s) => s.pipe(s));
     await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
