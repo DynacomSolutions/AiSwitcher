@@ -85,7 +85,38 @@ export function instanceIdsForApp(app: GatewayApp): string[] {
   return shape.kinds.map((k) => `${baseId(app.provider, shape, who)}${k.suffix}`);
 }
 
-/** The instances the live app list asks for. Sorted by id. */
+const PROVIDER_RANK = new Map(Object.keys(PROVIDERS).map((p, i) => [p, i]));
+
+/**
+ * True for the instance id of a gateway pool (`claude-pool`, `t3-<provider>-pool`, and the ACP twin `t3-grok-pool-acp`).
+ * A pin has the identity in the same place, and a pin can never be named `pool` (`appWho` refuses it).
+ */
+export function isPoolInstanceId(id: string): boolean {
+  // The native Gemini pool id (`t3-gemini-pool`, no `-acp`) is a pool id too: it leads the list like the other pools.
+  return (isManagedInstanceId(id) || isNativeGeminiId(id)) && parseInstanceId(id)?.who === "pool";
+}
+
+const rankOf = (id: string): number => PROVIDER_RANK.get(parseInstanceId(id)?.provider ?? "") ?? PROVIDER_RANK.size;
+
+/** Pools before pins, then the provider order of `PROVIDERS`, then the id. A total order, so a run never changes it. */
+function compareInstanceIds(a: string, b: string): number {
+  const pa = isPoolInstanceId(a) ? 0 : 1;
+  const pb = isPoolInstanceId(b) ? 0 : 1;
+  return pa - pb || rankOf(a) - rankOf(b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+/**
+ * The order T3 Code shows the provider instances in. T3 lists them in the key order of `providerInstances` in settings.json
+ * (see docs/agents/gateway.md, "Order in T3 Code"). The pool ids this tool owns go first, by provider order and id. Every
+ * other id (pins, the user's own, ZCode, T3's defaults) keeps its place relative to the others, so a user's own choice of
+ * order among them stays. Pure and idempotent.
+ */
+export function orderInstanceIds(ids: readonly string[]): string[] {
+  const pools = ids.filter(isPoolInstanceId).sort(compareInstanceIds);
+  return [...pools, ...ids.filter((id) => !isPoolInstanceId(id))];
+}
+
+/** The instances the live app list asks for. Sorted by id (the order in T3 Code is set by `orderInstanceIds`, not by this list). */
 export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions = {}): PlannedInstance[] {
   const byId = new Map<string, PlannedInstance>();
   for (const app of apps) {

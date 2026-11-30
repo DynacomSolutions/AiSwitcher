@@ -528,7 +528,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   headers, the headers that carry the gateway token (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
-  header it changes. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  header it changes. One rule is the exception: Google refuses some client strings by name (403 `VALIDATION_REQUIRED`) and accepts `antigravity/1.0`
+  for the same account. A 403 `VALIDATION_REQUIRED` (not a suspension) for any other `User-Agent` goes once more to the same target with
+  `antigravity/1.0` and nothing else changed, and the second answer is the client's answer. After a 2xx retry, the gateway remembers the
+  identity and the method (in memory) and sends the next such call first with `antigravity/1.0`; a pinned call that answers anything but 2xx or 429 is final
+  (no second call) and drops its entry. An entry lives 15 minutes, an expired entry counts as absent, and the memory is held in each
+  gateway process (one for each replica) with at most 256 entries (full when reached: it is emptied). `AIS_GATEWAY_GEMINI_USER_AGENT` set: no retry. Reason: #1029 removed the #1006 retry and `retrieveUserQuotaSummary` was refused. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
@@ -553,7 +558,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (`markBlocked` writes the marker; see "Google block") and the next member gets the request. When no member is left, the client
   gets Google's own answer with `x-ais-gateway-error: upstream_suspended`, never the pool's limit answer. A 403 blocks a member
   only on the `ErrorInfo` reason, never on text that holds the word. **403 `VALIDATION_REQUIRED`** passes through unchanged: the
-  member is not held, blocked or retried (report only, reason `upstream_validation_required` in the log). Any other 412 (for example
+  member is not held or blocked (report only, reason `upstream_validation_required` in the log). Pass-through calls get the one
+  `User-Agent` retry (see "Pass-through", "Request"). Any other 412 (for example
   "This model is disabled for your project tier") passes through as an honest error with no block marker. **Every member held:** the
   client gets the gateway's own limit answer in Gemini's shape (`429`, `RESOURCE_EXHAUSTED`, "Resets at ..." with the reset of the
   hold, a short `retry-after` for rate holds) and no upstream call is made. `503 MODEL_CAPACITY_EXHAUSTED` is a backoff for the
@@ -722,7 +728,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
     the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
     link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
-    `upstream_validation_required`; the member is not held, blocked or retried (reporting only).
+    `upstream_validation_required`; the member is not held or blocked (reporting only). The one `antigravity/1.0` retry of pass-through calls comes first (see "Request").
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` or `Third-party` (the two scopes shown now; the
     `Third-party` group is Google's "Claude and GPT models"). `Argon` windows are not read; the scope code stays for model matching. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
@@ -1375,6 +1381,13 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
 Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Order in T3 Code (pools first). T3 Code has no order field and no collapse, hide or group flag for a provider instance. Evidence from the T3 Code 0.1.7 bundle (server `t3`, client `assets/*.js`; cited by file and symbol because the build is minified):
+- `t3` (server), `makeReconcile`: the registry walks `Object.entries(configMap)` and builds its entry map in that key order, and it tracks `orderChanged` against the earlier order. `listInstances` is `Array.from(entries.values())`. The configMap is `providerInstances` of settings.json, so key order is the list order.
+- `t3`, schema `ProviderInstanceConfig`: the fields are `driver`, `displayName`, `accentColor`, `environment`, `enabled`, `config`. There is no order, hidden, collapsed or group field, and the schema drops unknown keys. `enabled: false` hides an instance, but it also disables it, and the sync leaves `enabled` to the user, so AIS does not use it.
+- `client/assets/utils-BL51zcsk.js`, `n5` and `e4e`: the client groups the instances by driver kind (first appearance decides the group order). Inside a group the driver's default instance (`claude`, `codex`) is first, then the others in server order. So the pools lead inside each driver group. The kimi, zai, gemini and opencode-chat instances share the `acpRegistry` group.
+- `client/assets/ProviderModelPicker-mP93BfEm.js`: the provider sidebar is a flat map over `instanceEntries`. The "Show more" control there only folds legacy models of one provider. The Favourites view orders models by the same instance order (`instanceOrder`), so pool favourites lead with no change to `src/t3/favourites/*`.
+`ais gateway t3-instances sync` writes the key order: the managed pool ids first (provider order of `plan.ts`, then id), then every other key in its existing relative order (`orderInstanceIds`, applied in `flushSettingsBatch`). It moves keys only: no value of any instance changes, and unmanaged instances keep their order. A run that only changes the order reports one `instance-order` item (a `--check` run counts it as a difference) and makes one backup. A run on a settled file reports nothing. The order also applies with `--only-missing` (a pod): that mode still adds only missing instances and leaves every existing field as it is, and the reorder moves keys only. The 5-minute daemon run applies it to a host. A pod runs the sync from the cluster chart (`DynacomSolutions/.cluster`, `t3-cluster`), not from this repository, so the pod command and its interval are set there. T3 reloads the file by itself. T3 Code has no way to collapse the pinned instances by default: that needs a T3 Code change (a per-instance flag in `ProviderInstanceConfig`, for example `collapsed`, a user-set value that wins, and a "more" row in the sidebar of `ProviderModelPicker`).
+
 The Grok ACP twin gets two base URLs, one per upstream host: `<app URL>/cli-chat-proxy/v1` for the chat proxy and
 `<app URL>/xai/v1` for the xAI API (see "grok, two upstream hosts" under "Extra routes").
 
