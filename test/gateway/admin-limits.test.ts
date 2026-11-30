@@ -379,3 +379,31 @@ describe("admin reset grants", () => {
     expect((await post(appWith({}), "/limits/claude/m1/resets/g1")).status).toBe(404);
   });
 });
+
+describe("admin GET /limits: raw provider body", () => {
+  const body = { five_hour: null, seven_day: { utilization: 71, resets_at: RESET_WEEK }, limits: [{ kind: "weekly_all", percent: 71, resets_at: RESET_WEEK }] };
+
+  test("a Claude row carries the stored redacted body and its time, for the admin token only", async () => {
+    readings.set("claude/m3", reading({ providerBody: body, providerBodyAt: STAMP }));
+    const app = appWith({ poolMembers: async (provider) => (provider === "claude" ? ["m3"] : []) });
+    const res = await call(app, "/limits?provider=claude&identity=m3");
+    expect(res.status).toBe(200);
+    const row = ((await res.json()) as { limits: Array<{ identity: string; providerBody?: unknown; providerBodyAt?: string }> }).limits[0]!;
+    expect(row.providerBody).toEqual(body);
+    expect(row.providerBodyAt).toBe(STAMP);
+    // No token, a wrong token and an app-style token never reach the body.
+    for (const token of [null, "wrong-SYNTHETIC_FIXTURE", "app-SYNTHETIC_FIXTURE"]) {
+      const denied = await call(app, "/limits?provider=claude&identity=m3", token);
+      expect(denied.status).toBe(401);
+      expect(await denied.text()).not.toContain("seven_day");
+    }
+    readings.delete("claude/m3");
+  });
+
+  test("a row with no stored body has no body fields", async () => {
+    const res = await call(appWith({}), "/limits?provider=claude&identity=m1");
+    const row = ((await res.json()) as { limits: Array<Record<string, unknown>> }).limits[0]!;
+    expect("providerBody" in row).toBe(false);
+    expect("providerBodyAt" in row).toBe(false);
+  });
+});

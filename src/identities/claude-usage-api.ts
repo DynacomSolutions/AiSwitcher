@@ -59,6 +59,10 @@ export interface MemberUsage {
   error?: string;
   retryAfterSeconds?: number;
   capturedAt: string;
+  /** The last raw provider usage body of the member, redacted by `redactUsageBody` (no ids, tokens or emails). Admin and raw views only. */
+  providerBody?: unknown;
+  /** When `providerBody` was read from the provider. */
+  providerBodyAt?: string;
 }
 
 /** The login's plan from GET /api/oauth/profile, e.g. type `claude_max`, tier `default_claude_max_20x`. */
@@ -152,8 +156,12 @@ export function scopedWindowsFromBody(body: unknown): ScopedWindowReading[] {
   return out;
 }
 
-/** Defensive parse of the usage body: unknown/missing windows are skipped. */
-export function parseUsageBody(body: unknown, capturedAt: string = new Date().toISOString()): MemberUsage {
+/**
+ * The windows of a usage body. This is the ONE reading rule for every path (direct read, saved last-good copy, `ais
+ * limits`). The top-level `five_hour` and `seven_day` fields win; `limits[]` fills a window the top level lacks. When
+ * both carry a figure for one window, the top-level figure is the one shown (live rule since #520). Figures clamp to 0..100.
+ */
+export function usageWindowsFromBody(body: unknown): { fiveHour?: UsageWindowReading; sevenDay?: UsageWindowReading; scoped: ScopedWindowReading[] } {
   const rec = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
   const limits = (Array.isArray(rec.limits) ? rec.limits : []).filter((l): l is Record<string, unknown> => typeof l === "object" && l !== null);
   const fromLimits = (kind: string) => {
@@ -162,7 +170,12 @@ export function parseUsageBody(body: unknown, capturedAt: string = new Date().to
   };
   const fiveHour = window(rec.five_hour) ?? fromLimits("session");
   const sevenDay = window(rec.seven_day) ?? fromLimits("weekly_all");
-  const scoped = scopedWindowsFromBody(body);
+  return { ...(fiveHour ? { fiveHour } : {}), ...(sevenDay ? { sevenDay } : {}), scoped: scopedWindowsFromBody(body) };
+}
+
+/** Defensive parse of the usage body: unknown/missing windows are skipped. */
+export function parseUsageBody(body: unknown, capturedAt: string = new Date().toISOString()): MemberUsage {
+  const { fiveHour, sevenDay, scoped } = usageWindowsFromBody(body);
   const values = [fiveHour?.utilization, sevenDay?.utilization].filter((v): v is number => v !== undefined);
   if (values.length === 0) return { status: "unavailable", error: "usage response carried no five_hour/seven_day utilisation", capturedAt };
   const extraUsage = extraUsageFromBody(body);
@@ -219,6 +232,77 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
 }
 
 const clearBackoff = (member: Identity, cacheDir: string) => rm(backoffPath(member, cacheDir), { force: true }).catch(() => {});
+
+// Redaction of a raw provider body before it is stored or shown. Keys that name an account, organisation, grant, user or
+// credential are replaced whatever their value is; any string value shaped like a secret or an identifier is replaced too.
+const REDACTED = "REDACTED";
+const SENSITIVE_KEY = /(^|_)(id|ids|uuid|account|accounts|organi[sz]ation|org|grant|user|email|token|secret|key|bearer|authorization|password|cookie|device)(_|$)|(^|[a-z])(Id|Uuid|Email|Token)$|^(name|full_name|username)$/;
+const SECRET_VALUE: RegExp[] = [
+  /eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*/, // JWT
+  /\bsk-[\w-]{6,}/i, // sk- API keys, including sk-ant-
+  /\bBearer\s+\S+/i,
+  /[^\s@"'<>]+@[^\s@"'<>]+\.[A-Za-z]{2,}/, // email address
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i, // UUID
+  /^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_\-+/=.]{24,}$/, // a long opaque token
+];
+const BODY_MAX_BYTES = 32_768;
+const looksSecret = (v: string): boolean => SECRET_VALUE.some((re) => re.test(v));
+
+function redactValue(value: unknown, depth: number): unknown {
+  if (typeof value === "string") return looksSecret(value) ? REDACTED : value;
+  if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+  if (depth >= 8) return REDACTED;
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => redactValue(v, depth + 1));
+  if (typeof value !== "object") return REDACTED;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    const safeKey = looksSecret(key) ? REDACTED : key;
+    // null stays null so a missing window still reads as missing.
+    out[safeKey] = v !== null && v !== undefined && SENSITIVE_KEY.test(key) && typeof v !== "object" ? REDACTED : redactValue(v, depth + 1);
+  }
+  return out;
+}
+
+/**
+ * A raw provider usage body that is safe to keep: account, organisation, grant and user ids, tokens (JWT, `sk-` keys, long opaque
+ * strings) and email addresses become "REDACTED". Figures, times, kinds and model names stay. Undefined when the body is not an
+ * object or is too large to keep.
+ */
+export function redactUsageBody(body: unknown): unknown {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+  const redacted = redactValue(body, 0);
+  return JSON.stringify(redacted).length > BODY_MAX_BYTES ? undefined : redacted;
+}
+
+function providerBodyPath(member: Identity, cacheDir: string): string {
+  return join(cacheDir, "claude-usage-body", `${encodeURIComponent(member.name)}.json`);
+}
+
+/** Keeps the redacted raw body next to the saved copy (same cache directory), so every read of this member can serve it. */
+async function saveProviderBody(member: Identity, cacheDir: string, body: unknown, at: string): Promise<void> {
+  const redacted = redactUsageBody(body);
+  if (redacted === undefined) return;
+  try {
+    const path = providerBodyPath(member, cacheDir);
+    await mkdir(join(cacheDir, "claude-usage-body"), { recursive: true });
+    const tmp = `${path}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify({ at, body: redacted }));
+    await rename(tmp, path);
+  } catch {
+    // Diagnostics only; never fail a fetch over it.
+  }
+}
+
+/** The stored body, redacted again on the way out so a file written by an older or hand-edited copy cannot leak. */
+async function loadProviderBody(member: Identity, cacheDir: string): Promise<{ body: unknown; at: string } | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(providerBodyPath(member, cacheDir), "utf8")) as { at?: unknown; body?: unknown };
+    const body = redactUsageBody(parsed.body);
+    return body !== undefined && typeof parsed.at === "string" ? { body, at: parsed.at } : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Rebuilds a live MemberUsage from the shared last-good read (session, week and per-model week windows); undefined when it holds neither session nor week. */
 function usageFromLastGood(last: Awaited<ReturnType<typeof loadLastGood>>): MemberUsage | undefined {
@@ -422,6 +506,13 @@ export async function fetchMemberUsage(member: Identity, deps: FetchUsageDeps = 
   // A login the gateway holds: the gateway read is the only source (it polls Anthropic itself; a second poll draws a 429).
   if (claudeReadsViaGateway(member, deps.memberRoot)) return fetchMemberUsageViaGateway(member, deps);
   const cacheDir = deps.cacheDir ?? aisCacheDir();
+  const usage = await fetchMemberUsageRead(member, deps, cacheDir);
+  // Every answer carries the last raw provider body of the member (a saved copy, a 429 and a failed read included).
+  const stored = await loadProviderBody(member, cacheDir);
+  return stored ? { ...usage, providerBody: stored.body, providerBodyAt: stored.at } : usage;
+}
+
+async function fetchMemberUsageRead(member: Identity, deps: FetchUsageDeps, cacheDir: string): Promise<MemberUsage> {
   const read = await readMemberUsage(member, deps, cacheDir);
   const cachedPlan = read.plan ? undefined : await loadPlan(member, cacheDir);
   const usage = cachedPlan ? { ...read, plan: cachedPlan } : read;
@@ -467,6 +558,7 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
   }
   const usage = parseUsageBody(body, capturedAt);
   await clearBackoff(member, cacheDir);
+  await saveProviderBody(member, cacheDir, body, capturedAt);
   if (usage.status === "live") {
     // Keep ais limits' extra fields (overage); replace what this read knows. Anthropic sends cedar_ember only near a limit:
     // without it the last seen grant list stays, marked stale.

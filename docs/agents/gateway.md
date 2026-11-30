@@ -725,6 +725,21 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
+### Claude usage body: one parser and the raw body (row 24.471)
+
+- One reading rule for every path. `usageWindowsFromBody` (`src/identities/claude-usage-api.ts`) turns a provider usage body into the
+  session, week and per-model week windows. The top-level `five_hour` and `seven_day` fields win. `limits[]` (`session`, `weekly_all`)
+  fills a window the top level lacks. When both carry a figure, the top-level figure shows (the live rule since #520). Figures clamp to 0..100.
+  `parseUsageBody` (the direct read) and `windowsFromUsageBody` (`src/cli/limits/claude-limits.ts`: the saved copy, `ais limits` and the
+  console) both use it, so a saved copy gives the same windows as the direct read. Before this, the saved copy read only `limits[]`, and the week
+  flipped between two figures every 60 seconds. Other `limits[]` kinds follow as extra windows on the host list only.
+- The raw body. The direct read keeps the last provider body per member in `<cache>/claude-usage-body/<identity>.json`, next to the saved
+  copy, so every read of the member (a saved copy, a 429) carries it. `redactUsageBody` replaces account, organisation, grant and user ids, tokens
+  (JWT, `sk-` keys, long opaque strings) and email addresses with `"REDACTED"` before the write, and again on read and in the console. No header is kept.
+  A body over 32 KB is dropped. The body rides on the shared reading as `providerBody` and `providerBodyAt`, so every replica returns it.
+- Access. Only the admin `GET /limits` row carries it (admin token). The console returns it on `GET /api/limits?tool=claude&raw=1` only.
+  No web page shows it. `noSessionLimit` marks a member whose body has no 5-hour window (see `docs/API.md`).
+
 ### Extra routes (`src/gateway/routes.ts`)
 
 These sit beside the plain pass-through. They use the same app key, pool, failover,

@@ -2,7 +2,7 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { aisCacheDir } from "../../shared/ais-home.ts";
 import type { Identity } from "../../identities/types.ts";
-import { FRESH_READ_TTL_MS, freshLastGood, fetchUsageBodyWithResets, manualResetFromCedarEmber, carriedManualReset, fetchMemberResets, extraUsageFromBody, claudePlanLabelFor } from "../../identities/claude-usage-api.ts";
+import { FRESH_READ_TTL_MS, freshLastGood, fetchUsageBodyWithResets, manualResetFromCedarEmber, carriedManualReset, fetchMemberResets, extraUsageFromBody, claudePlanLabelFor, usageWindowsFromBody } from "../../identities/claude-usage-api.ts";
 import { claudeReadsViaGateway, fetchClaudeLimitsViaGateway, type ClaudeGatewayUsageDeps } from "../../identities/claude-gateway-usage.ts";
 import { reconcileOnceForFetch } from "../../identities/oauth-refresh.ts";
 import { spawnCapturedBounded } from "../../shared/exec.ts";
@@ -79,32 +79,35 @@ function humanReset(iso: unknown): { resetsAt?: string; resetsAtMs?: number } {
   return { resetsAt, resetsAtMs: ms };
 }
 
-/** Windows from the `GET /api/oauth/usage` body: `limits[]` when present, else five_hour/seven_day. */
+/**
+ * Windows from the `GET /api/oauth/usage` body. The session, week and per-model week windows come from the one shared
+ * reading rule (`usageWindowsFromBody`: top-level `five_hour`/`seven_day` first, `limits[]` as fallback, clamped to
+ * 0..100), so the saved last-good copy always equals the direct read. Other `limits[]` kinds (and scoped entries that
+ * name no model) follow as extra windows.
+ */
 export function windowsFromUsageBody(body: unknown): LimitWindow[] {
   const rec = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
   const make = (rawLabel: string, label: string, pct: unknown, resets: unknown, model?: string): LimitWindow[] =>
     typeof pct === "number" && Number.isFinite(pct)
-      ? [{ label, category: categorizeByLabel(rawLabel), usedPercent: pct, ...humanReset(resets), ...(model ? { model } : {}) }]
+      ? [{ label, category: categorizeByLabel(rawLabel), usedPercent: Math.min(100, Math.max(0, pct)), ...humanReset(resets), ...(model ? { model } : {}) }]
       : [];
-  if (Array.isArray(rec.limits)) {
-    return rec.limits.flatMap((raw: unknown) => {
-      const l = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
-      const kind = str(l.kind) ?? "other";
-      const model = (l.scope as { model?: { display_name?: unknown } } | null)?.model?.display_name;
-      const surface = (l.scope as { surface?: unknown } | null)?.surface;
-      const label =
-        kind === "session" ? "session (5h)"
-        : kind === "weekly_all" ? "week (all)"
-        : kind === "weekly_scoped" ? `week (${str(model) ?? str(surface) ?? "scoped"})`
-        : kind;
-      // Raw label mirrors what the text path passed, so categorisation is identical.
-      const rawLabel = kind === "session" ? "session" : kind.startsWith("weekly") ? "week" : kind;
-      return make(rawLabel, label, l.percent, l.resets_at, kind === "weekly_scoped" ? str(model) : undefined);
-    });
-  }
-  const five = rec.five_hour as Record<string, unknown> | null | undefined;
-  const seven = rec.seven_day as Record<string, unknown> | null | undefined;
-  return [...make("session", "session (5h)", five?.utilization, five?.resets_at), ...make("week", "week (all)", seven?.utilization, seven?.resets_at)];
+  const { fiveHour, sevenDay, scoped } = usageWindowsFromBody(body);
+  const core = [
+    ...(fiveHour ? make("session", "session (5h)", fiveHour.utilization, fiveHour.resetsAt) : []),
+    ...(sevenDay ? make("week", "week (all)", sevenDay.utilization, sevenDay.resetsAt) : []),
+    ...scoped.flatMap((w) => make("week", `week (${w.model})`, w.utilization, w.resetsAt, w.model)),
+  ];
+  const extras = (Array.isArray(rec.limits) ? rec.limits : []).flatMap((raw: unknown) => {
+    const l = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+    const kind = str(l.kind) ?? "other";
+    if (kind === "session" || kind === "weekly_all") return [];
+    const model = (l.scope as { model?: { display_name?: unknown } } | null)?.model?.display_name;
+    if (kind === "weekly_scoped" && str(model)?.trim()) return [];
+    const surface = (l.scope as { surface?: unknown } | null)?.surface;
+    const label = kind === "weekly_scoped" ? `week (${str(surface) ?? "scoped"})` : kind;
+    return make(kind.startsWith("weekly") ? "week" : kind, label, l.percent, l.resets_at);
+  });
+  return [...core, ...extras];
 }
 
 /**

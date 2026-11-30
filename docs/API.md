@@ -566,6 +566,17 @@ with the outer spaces removed) gives no `plan`. No label is ever invented.
 An absent `plan` means that the provider exposes no plan, or that the plan
 could not be read. Clients render nothing then, never a guessed label.
 
+`GET /api/limits?tool=claude&raw=1` (optionally with `identity=`) adds two fields to each Claude gateway row, for diagnosis:
+`providerBody` is the last raw Anthropic usage body that the gateway read for the member, and `providerBodyAt` is the time of that read.
+Ids (account, organisation, grant, user), tokens (JWT, `sk-` keys, long opaque strings) and email addresses in the body are replaced with
+`"REDACTED"` before the gateway stores it and again before the console returns it. Figures, times, kinds and model names stay. `raw=1`
+needs `tool=claude` (otherwise 400), skips the shared 45 second event cache and has the same access as the rest of the console API. The default
+answer never carries `providerBody`, and no web page shows it.
+
+A Claude row has `noSessionLimit: true` when the provider body shows no 5-hour window (`five_hour` is null or missing, and `limits[]` has no
+`session` entry). The Limits page then shows a `session (5h)` row with the text "No session limit on this plan" and no percentage. The row
+adds no entry to `windows[]`. An older gateway sends no body, so the flag is absent.
+
 When the gateway admin API is configured (`AIS_GATEWAY_ADMIN_URL` and
 `AIS_GATEWAY_ADMIN_TOKEN`), the cluster gateway is the source of truth for
 the identities it manages: its `GET /limits` rows replace the host-scan rows
