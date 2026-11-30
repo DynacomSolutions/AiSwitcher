@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnCaptured } from "../../src/shared/exec.ts";
@@ -132,6 +132,31 @@ describe("installZcodeRelease", () => {
     await installZcodeRelease(deps());
     expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
     expect(await readdir(bin)).toEqual(["zcode"]);
+  });
+
+  test("a failure between the two swap steps keeps the working install and leaves nothing behind", async () => {
+    const withContent = (text: string): ZcodeInstallDeps["extract"] => async (archive, members, into) => {
+      const result = await goodExtract(archive, members, into);
+      await writeFile(join(into, "opt", "ZCode", "resources", "glm", "zcode.cjs"), text);
+      return result;
+    };
+    await installZcodeRelease(deps({ extract: withContent("// first\n") }));
+    const bundle = join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs");
+    let calls = 0;
+    const failSecond = async (from: string, to: string): Promise<void> => {
+      calls += 1;
+      if (calls === 2) throw new Error("simulated rename failure");
+      await rename(from, to);
+    };
+    await expect(installZcodeRelease(deps({ extract: withContent("// second\n"), renameFn: failSecond }))).rejects.toThrow(/simulated rename failure/);
+    expect(calls).toBe(2);
+    expect(await readFile(bundle, "utf8")).toBe("// first\n");
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "config", "provider", "zcode-builtin.json"), "utf8")).toBe("{}\n");
+    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
+    // A later run with no failure swaps the new bundle in.
+    await installZcodeRelease(deps({ extract: withContent("// second\n") }));
+    expect(await readFile(bundle, "utf8")).toBe("// second\n");
+    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
   });
 
   test("a checksum mismatch unpacks nothing and installs nothing", async () => {

@@ -106,6 +106,8 @@ export interface ZcodeInstallDeps {
   /** Folder of the versioned bundles. Default: `~/.ais/zcode`. */
   rootDir?: string;
   platformKey?: string;
+  /** The rename used for the two steps of the version swap (a test makes one fail). Default: `fs.rename`. */
+  renameFn?: (from: string, to: string) => Promise<void>;
 }
 
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -148,6 +150,7 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
   const root = deps.rootDir ?? aisZcodeDir();
   const binDir = deps.binDir ?? MANAGED_REAL_BIN_DIR;
   await mkdir(root, { recursive: true });
+  const swap = deps.renameFn ?? rename;
   const work = join(root, `.work-${process.pid}`);
   await rm(work, { recursive: true, force: true });
   await mkdir(work, { recursive: true });
@@ -174,8 +177,24 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
       await rename(join(resources, "glm"), join(staged, "glm"));
       await rename(join(resources, "config"), join(staged, "config"));
       const final = join(root, ZCODE_APP_VERSION);
-      await rm(final, { recursive: true, force: true });
-      await rename(staged, final);
+      // Not atomic by one call, so in three steps: move the old folder aside, move the new one in, delete the old one. A failure
+      // after the first step moves the old folder back, so the version folder is never left missing or half-written.
+      const aside = join(root, `.${ZCODE_APP_VERSION}.${process.pid}.old`);
+      await rm(aside, { recursive: true, force: true });
+      let movedAside = false;
+      try {
+        await swap(final, aside);
+        movedAside = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      try {
+        await swap(staged, final);
+      } catch (err) {
+        if (movedAside) await rename(aside, final);
+        throw err;
+      }
+      if (movedAside) await rm(aside, { recursive: true, force: true });
       await mkdir(binDir, { recursive: true });
       const shim = join(binDir, `.${ZCODE_BINARY}.${process.pid}.tmp`);
       try {
