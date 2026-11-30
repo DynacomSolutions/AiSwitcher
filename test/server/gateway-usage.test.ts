@@ -90,12 +90,66 @@ describe("gateway rows without an account", () => {
     const results = gatewayUsageResults(view(rows));
     expect(results.filter((r) => r.identity.name === "-")).toHaveLength(0);
     const none = results.filter((r) => r.identity.name === GATEWAY_NO_ACCOUNT_NAME);
-    expect(none.map((r) => r.provider)).toEqual(["anthropic", "openai"]);
+    // The codex "-" row holds no tokens and no model: it is no usage, so it builds no row.
+    expect(none.map((r) => r.provider)).toEqual(["anthropic"]);
     const anthropic = none[0]!;
     expect(anthropic.report?.totalMessages).toBe(74840);
     expect(anthropic.report?.totalInput).toBe(2);
     expect(anthropic.report?.totalOutput).toBe(1);
     expect(results.find((r) => r.identity.name === "m1")?.report?.totalInput).toBe(10);
+  });
+});
+
+describe("ledger rows that report no usage", () => {
+  test("a no-account row with no model and no tokens builds no usage row", () => {
+    const rows = [
+      modelRow("kimi", "-", "web", null, { requests: 13 }),
+      modelRow("kimi", "-", "web", "SYNTHETIC_FIXTURE-model", { requests: 3 }),
+      modelRow("claude", "m1", "web", "sonnet", { inputTokens: 10, requests: 1 }),
+    ];
+    const results = gatewayUsageResults(view(rows));
+    expect(results.map((r) => `${r.provider}/${r.identity.name}`)).toEqual(["anthropic/m1"]);
+  });
+
+  test("a probe row with no model and no tokens on a real account is dropped, a named model with no tokens stays", () => {
+    const rows = [
+      modelRow("claude", "m1", "web", null, { requests: 40 }),
+      modelRow("claude", "m1", "web", "sonnet", { requests: 2 }),
+    ];
+    const [r] = gatewayUsageResults(view(rows));
+    expect(r!.report!.entries.map((e) => e.model)).toEqual(["sonnet"]);
+    expect(r!.report!.totalMessages).toBe(2);
+  });
+
+  test("an identity with only probe rows has no row at all", () => {
+    expect(gatewayUsageResults(view([modelRow("claude", "m1", "web", null, { requests: 40 })]))).toEqual([]);
+  });
+
+  test("the per-day rows follow the same rule, so the days still add up to the report", () => {
+    const daily: ModelDailyUsageRow[] = [
+      { day: "2026-11-19", provider: "kimi", identity: "-", model: null, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 9 },
+      { day: "2026-11-19", provider: "claude", identity: "m1", model: null, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 9 },
+      { day: "2026-11-19", provider: "claude", identity: "m1", model: "sonnet", inputTokens: 4, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.2, unpricedRequests: 0, requests: 1 },
+    ];
+    const results = gatewayUsageResults(view([modelRow("claude", "m1", "web", "sonnet", { inputTokens: 4, outputTokens: 1, estCostUsd: 0.2, requests: 1 })], { daily }));
+    expect(results).toHaveLength(1);
+    expect(results[0]!.dailyUsage).toEqual({ "2026-11-19": 5 });
+    expect(results[0]!.dailyTotals).toEqual({ "2026-11-19": [4, 1, 0, 0, 1, 0.2] });
+  });
+});
+
+describe("a removed provider", () => {
+  test("ledger rows of ali build no usage row, other providers stay", () => {
+    const rows = [
+      modelRow("ali", "m1", "web", "SYNTHETIC_FIXTURE-qwen", { inputTokens: 10, outputTokens: 5, estCostUsd: 1, requests: 4 }),
+      modelRow("ali", "-", "web", null, { requests: 13 }),
+      modelRow("claude", "m1", "web", "sonnet", { inputTokens: 1, requests: 1 }),
+    ];
+    const daily: ModelDailyUsageRow[] = [
+      { day: "2026-11-19", provider: "ali", identity: "m1", model: "SYNTHETIC_FIXTURE-qwen", inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 1, unpricedRequests: 0, requests: 4 },
+    ];
+    const results = gatewayUsageResults(view(rows, { daily }));
+    expect(results.map((r) => r.provider)).toEqual(["anthropic"]);
   });
 });
 

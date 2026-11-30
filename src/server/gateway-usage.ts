@@ -1,4 +1,4 @@
-import { canonicalUsageProvider } from "../cli/usage/providers.ts";
+import { canonicalUsageProvider, isRemovedUsageProvider } from "../cli/usage/providers.ts";
 import type { UsageResult } from "../cli/usage/run.ts";
 import type { TokscaleEntry, TokscaleReport } from "../cli/usage/tokscale.ts";
 import { loadAll, type LoadedFile } from "../cli/identities/resolve-tool.ts";
@@ -55,9 +55,21 @@ export function mergeProviderKey(provider: string): string {
 }
 
 /**
+ * True when a ledger row (or per-day row) reports no usage: no tokens and no cost, and either no model or no account.
+ * The gateway writes such rows for refusals, health probes, model lists and account calls (usage, limits, billing).
+ * They count requests, not consumption, so they never become a usage entry or a usage row. A row with a named model
+ * and no tokens on a real account stays: that account did receive the request.
+ */
+function isNoUsageRow(r: { identity: string; model: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; estCostUsd: number }): boolean {
+  if (r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0 || r.estCostUsd > 0) return false;
+  return r.model === null || r.identity === NO_ACCOUNT_LEDGER_IDENTITY;
+}
+
+/**
  * Builds one usage row per provider and identity from the ledger's per-model rows, summing each model
  * across apps. The tool and identity filters apply here, so a filtered read never gains rows outside its
- * filter. A null model becomes an "(unknown)" bucket: its tokens are never dropped. Returns nothing when
+ * filter. A null model becomes an "(unknown)" bucket: its tokens are never dropped. Rows with no usage at all
+ * (isNoUsageRow) and rows of a removed provider (isRemovedUsageProvider) build nothing. Returns nothing when
  * the gateway is unconfigured or errored.
  */
 export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool?: string; identity?: string } = {}): UsageResult[] {
@@ -77,6 +89,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
   for (const row of view.rows) {
     if (filters.tool !== undefined && row.provider !== filters.tool) continue;
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
+    if (isRemovedUsageProvider(row.provider) || isNoUsageRow(row)) continue;
     const g = groupFor(row.provider, row.identity);
     const provider = g.provider;
     const model = row.model ?? "(unknown)";
@@ -100,6 +113,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
   for (const row of view.daily ?? []) {
     if (filters.tool !== undefined && row.provider !== filters.tool) continue;
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
+    if (isRemovedUsageProvider(row.provider) || isNoUsageRow(row)) continue;
     const g = groupFor(row.provider, row.identity);
     g.daily[row.day] = (g.daily[row.day] ?? 0) + row.inputTokens + row.outputTokens;
     addDailyTotals(g.totals, row.day, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.requests, row.estCostUsd);
@@ -508,6 +522,7 @@ export function historyHostRows(view: GatewayUsageHistoryView, filters: { tool?:
   for (const r of view.rows) {
     if (filters.tool !== undefined && r.provider !== filters.tool) continue;
     if (filters.identity !== undefined && r.identity !== filters.identity) continue;
+    if (isRemovedUsageProvider(r.provider)) continue;
     if (r.source === "host-snapshot-models") {
       const g = groupFor(r);
       const model = r.model ?? "(unknown)";

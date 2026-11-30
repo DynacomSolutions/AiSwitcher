@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { TOOL_CONFIGS } from "../../../src/cli/identities/resolve-tool.ts";
-import { canonicalUsageProvider, providerForTool, usageProviderLabel } from "../../../src/cli/usage/providers.ts";
+import { canonicalUsageProvider, isRemovedUsageProvider, providerForTool, usageProviderLabel } from "../../../src/cli/usage/providers.ts";
 
 describe("canonicalUsageProvider", () => {
   test("collapses client-specific aliases into the upstream provider", () => {
@@ -101,5 +101,16 @@ describe("comma-joined provider strings", () => {
 
   test("the underscore spelling of the Go plan aliases onto the hyphenated upstream", () => {
     expect(canonicalUsageProvider("opencode_go")).toBe("opencode-go");
+  });
+});
+
+describe("removed providers", () => {
+  test("ali is removed, live providers and joined labels with a live part are not", () => {
+    expect(isRemovedUsageProvider("ali")).toBe(true);
+    expect(isRemovedUsageProvider("ALI")).toBe(true);
+    expect(isRemovedUsageProvider("ali, ali")).toBe(true);
+    expect(isRemovedUsageProvider("ali, openai")).toBe(false);
+    expect(isRemovedUsageProvider("zai")).toBe(false);
+    expect(isRemovedUsageProvider("")).toBe(false);
   });
 });

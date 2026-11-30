@@ -51,6 +51,18 @@ const PROVIDER_LABELS: Record<string, string> = {
   detecting: "Detecting providers",
 };
 
+/**
+ * Providers of wrapped tools that no longer exist. The gateway ledger and the imported host history keep their rows
+ * (history is never deleted), but the live Usage report must not list them as a provider. "ali" left in v0.5.145.
+ */
+const REMOVED_USAGE_PROVIDERS: ReadonlySet<string> = new Set(["ali"]);
+
+/** True when `provider` (any alias or comma-joined label) names only removed providers. */
+export function isRemovedUsageProvider(provider: string): boolean {
+  const parts = provider.split(",").map((part) => canonicalUsageProvider(part)).filter((part) => part !== "unattributed");
+  return parts.length > 0 && parts.every((part) => REMOVED_USAGE_PROVIDERS.has(part));
+}
+
 /** Collapses provider aliases emitted by different clients into the actual
  * upstream provider. This is intentionally client-agnostic: OpenAI usage is
  * OpenAI whether it came from Codex directly or Pi's openai-codex adapter.
