@@ -80,6 +80,12 @@ export interface RelayOptions {
    * answer mapped back (question-form.ts). On for ZCode and Kimi Code only.
    */
   questionForms?: boolean;
+  /**
+   * The `ais-browser` MCP server (HTTP, with the agent identity's own token) that is added to `mcpServers` of every
+   * `session/new`, `session/load` and `session/resume` request, unless the request already names a server `ais-browser`.
+   * Undefined result: no change. For Kimi Code, ZCode and glm-acp-agent (src/browser/clients.ts).
+   */
+  browserEntry?: (session: { cwd?: string }) => Record<string, unknown> | undefined;
 }
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
@@ -206,8 +212,32 @@ export class AcpRelay {
       }
       this.dropForm(line);
     }
-    this.trackClient(line);
-    return undefined;
+    const injected = this.opts.browserEntry && /"session\/(new|load|resume)"/.test(line) ? this.injectBrowser(line, this.opts.browserEntry) : undefined;
+    this.trackClient(injected ?? line);
+    return injected;
+  }
+
+  /** The setup request with the browser server added to its `mcpServers`, or undefined when nothing changes. */
+  private injectBrowser(line: string, entry: NonNullable<RelayOptions["browserEntry"]>): string | undefined {
+    let msg: Json | undefined;
+    try {
+      msg = obj(JSON.parse(line));
+    } catch {
+      return undefined;
+    }
+    const params = obj(msg?.params);
+    if (!msg || !params || (msg.method !== "session/new" && msg.method !== "session/load" && msg.method !== "session/resume")) return undefined;
+    const servers = params.mcpServers === undefined ? [] : Array.isArray(params.mcpServers) ? params.mcpServers : undefined;
+    if (!servers || servers.some((s) => obj(s)?.name === "ais-browser")) return undefined;
+    let added: Record<string, unknown> | undefined;
+    try {
+      added = entry({ ...(str(params.cwd) !== undefined ? { cwd: str(params.cwd)! } : {}) });
+    } catch {
+      return undefined;
+    }
+    if (!added) return undefined;
+    this.opts.log?.(`acp-relay: ais-browser server added to ${String(msg.method)}`);
+    return JSON.stringify({ ...msg, params: { ...params, mcpServers: [...servers, added] } });
   }
 
   /** A client error answer or a cancel request ends a form: its map is no longer needed. */
