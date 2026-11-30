@@ -533,13 +533,13 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
 - **Routes served.** A pass-through for every Code Assist call of the CLI: `POST /<app>/v1internal:<method>`, sent to
   `daily-cloudcode-pa`. agy runs with `--cloud_code_endpoint=<gateway app URL>`, so the call arrives at the gateway as a plain request.
-  The method is a plain word (`loadCodeAssist`, `onboardUser`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, `fetchUserInfo`,
+  The method is a plain word (`loadCodeAssist`, `onboardUser` (refused since 30 Nov 2026, see "Gemini fixed vendor API surface"), `fetchAvailableModels`, `retrieveUserQuotaSummary`, `fetchUserInfo`,
   `fetchAdminControls`, `listExperiments`, `writeTrajectoryAcls`, `streamGenerateContent`, `generateContent`, ...). The methods
   `streamGenerateContent`, `generateContent` and `countTokens` run a model. Every method goes on the model path, so each gets the
   member pick, the refresh after a 401, the hold and the failover after a limit answer (see "Holds" and "Errors"). A method that
   runs no model has no model allowlist and no daily token cap, and writes a ledger row with the status only (no token counts).
   `GET /<app>/v1beta/models`, `/v1/models` and `/models` are the union list of the pool, a read for the console (unchanged).
-  Every other path and method is denied with 404 and no upstream call, so a member's login never reaches another Google endpoint.
+  Every other path and method is refused with a Google-shaped body and no upstream call (see "Gemini fixed vendor API surface"), so a member's login never reaches another Google endpoint.
   The rollout must prove confinement of the CLI account call (`GET www.googleapis.com/oauth2/v2/userinfo`) at the runtime boundary.
 - **Request.** The body passes byte for byte, except its `project` member (`withMemberProject` in `gemini-wire.ts`): when the body
   starts with `"project":"..."`, the value becomes the project of the serving member. A model method (`streamGenerateContent`,
@@ -773,6 +773,117 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
+### Gemini fixed vendor API surface (30 Nov 2026)
+
+Owner decision (30 Nov 2026): Gemini model API calls use the AIS base URL. Everything else goes direct. The pods hold no proxy
+variable and no Google token. The gateway is the sign-in and the usage meter of the vendor API. It is NOT a generic proxy.
+
+One table decides every path of a Gemini app: `SURFACE` in `src/gateway/gemini-surface.ts`. This section holds the same table
+(a test fails when the two differ; `bun run` the function `surfaceTableMarkdown` prints it). To move a family between PASS and
+REFUSE, change its row and its test. A path that no row matches is denied (default deny).
+
+**Upstream contract.** One origin only: the daily Code Assist host (`GEMINI_DAILY_BASE`, `/v1internal:<method>`). The credential is the
+selected member's OAuth access token (`Authorization: Bearer`). The gateway never uses an API key, never calls
+`generativelanguage.googleapis.com` and never restores the production Code Assist host. A second origin needs a new credential and owner
+approval. Upstream calls use `redirect: "manual"`: any 3xx answer is an upstream error (502, `upstream_redirect`), never followed and never
+relayed, so the member token cannot go to another host. The app token never goes upstream: it is read from `x-goog-api-key`,
+`Authorization: Bearer` or the `key` query parameter (only on a Gemini app) and removed. A public call goes out with its own headers only
+(content type, the Antigravity `User-Agent`, `Authorization`): the client's SDK headers, such as `x-goog-user-project`, stay at the gateway.
+
+| Client family | Upstream method and path | Envelope | Response | Usage |
+| --- | --- | --- | --- | --- |
+| `/{v1\|v1beta}/models/<m>:generateContent` | `POST /v1internal:generateContent` | `{project: member project, requestId, model: <m>, request: <client body>}`; the client body goes only under `request` | `{response: X}` becomes `X` | `usageMetadata` of `X` |
+| `/{v1\|v1beta}/models/<m>:streamGenerateContent` (with or without `alt=sse`) | `POST /v1internal:streamGenerateContent?alt=sse` (always SSE) | same | each SSE event `data: {response: X}` becomes `data: X` (event size bounded). Without `alt=sse` the gateway builds the JSON array `[X, ...]` from the events | last `usageMetadata` |
+| `/{v1\|v1beta}/models/<m>:countTokens` | `POST /v1internal:countTokens` | `{request: {model: "models/<m>", contents}}` | as the upstream answers | none; the model bound still applies |
+| `GET /{v1\|v1beta}/models`, `/models/<m>` (query `pageSize`, `pageToken` ignored) | `POST /v1internal:fetchAvailableModels` | `{project: member project}` | mapped to `{models: [{name: "models/<id>", ...}]}` | none |
+| `/v1internal:<allowed method>` (a client that speaks Code Assist, for example agy) | same method, same host | client envelope; `project` replaced by the member project | no unwrap | as for any model call |
+
+**Body rules.** `wrapGenerate` and `unwrapSseStream` are restored from commit 567308c038 (the native public form). The client body can not
+set an envelope key (`model`, `project`, `requestId`, `userAgent`, `requestType`, `enabledCreditTypes`): those keys are removed. The client
+`labels` field is dropped: client metadata, not proved to be accepted by the Cloud Code `request`. A body that names a stored resource is
+refused (403): `cachedContent` or `cached_content` (family `cachedContents`), `fileSearch`, `fileSearchStoreNames` or `retrieval` (family `corpora`),
+and any `fileData` or `file_data` part of `contents[].parts[]`, `systemInstruction.parts[]` or `functionResponse.parts[]` (family `files`, slug
+`unowned_file_reference`, 403, the URI is never echoed; `inlineData` stays allowed; a tool schema or function argument named `fileData` is not a
+file reference). Every entry is read, with no size limit; a nesting limit refuses (`file_scan_limit`, fail closed). A public body is sent as the parsed
+object, so what is checked is what is sent (a repeated key cannot hide a reference). On `/v1internal` only a `fileUri` that names a stored resource
+(`files/...`, `cachedContents/...`, `gs://`, value trimmed, key escapes decoded) is refused, with the same slug. That check reads the parsed JSON, so an
+escaped key is caught; a body with a repeated key is sent as the parsed object; every other Code Assist body passes as on main. An error event
+inside a 200 public stream is rebuilt like a public error body. The `countTokens` envelope is not proved live; an upstream refusal reaches the client as it is.
+The `streamGenerateContent` SDK framing: the Gemini SDKs (JavaScript, Python, Go) and the Gemini CLI send `alt=sse`; the JSON array form
+is the answer to a plain REST call without it (the public API documents it).
+
+**Model bound.** A PUBLIC model call (`/{v1|v1beta}/models/<m>:<method>`) must name a model in the app's live pool list: the same union list
+that `GET models` answers (`fetchAvailableModels` of the members, kept 30 s; the read has its own time limit; a list that cannot be read again
+is used for 10 minutes at most). There is no static list. An unknown model is 404 in Google error JSON. When no list can be read, the call is
+refused 503 (`model_list_unavailable`), never let through unchecked. A Code Assist call (`/v1internal:<method>`) has NO live model bound: it keeps
+the behaviour of main, because agy uses tab, command, image and other models there that the chat list does not hold, and a Code Assist
+`countTokens` body has no top-level model. Quota, holds, the member pick, the 401 refresh, the failover, suspension and the usage tap are the
+ones of a Code Assist call for both forms.
+
+**Code Assist (`/v1internal:<method>`).** Every method that main passes still passes, unchanged and never answered locally (thin proxy, no made-up
+answer): `writeTrajectoryAcls`, `recordCodeAssistMetrics` and `embedContent` included. Only two account writes are refused, `onboardUser` and
+`setCodeAssistGlobalUserSetting`. The agy path inventory of the fixture owner confirms this list; a method that agy needs and the table refuses is
+a one-row change. The "Request" and "Answer" paragraphs of "Routes served" above describe these calls.
+
+**Public errors.** An upstream error of a public call is rebuilt for the app: code, status name, a cleaned message (no link, email or project id),
+each `ErrorInfo` reason with its `quotaResetDelay`, and each `RetryInfo` delay. Other details and metadata values are dropped, so an app never
+sees member data. The gateway reads the raw upstream error first for the quota, hold and suspension decisions.
+
+**Usage.** An SSE frame is tapped as it streams. A JSON-array frame is tapped from the unwrapped SSE events before they become the array, and a
+JSON frame from a digest of the answer (`usageMetadata`, `modelVersion`, finish reasons, tool names). Tokens count when the client leaves
+mid-stream and for answers over the tap size limit.
+
+**Query key.** `?key=<app token>` works for Gemini SDKs, and the gateway removes it before its own logs and the upstream call. A proxy or
+ingress in front of the gateway may still write the URL to its access log, so clients should send `x-goog-api-key` instead.
+
+**Refusals.** Every refusal is a Google-shaped error with the family, a reason slug, a short reason sentence and the SANITISED path
+(app name and method kept; no query string; resource ids, model ids, file names, project ids, emails and tokens replaced by `{id}`).
+A refused known family is 403; an unknown path is 404 with family `unknown`. The request log line holds the same sanitised path,
+never the query. Reasons: stored resources (`files`, `cachedContents`, `batches`, `tunedModels`, `corpora`, `operations`) have no app owner;
+`account` calls (`onboardUser`, `setCodeAssistGlobalUserSetting`) change the member account; public `embeddings`, `predict` and `live` have no Code
+Assist path with its own quota. Public embeddings: no Code Assist embedding method is proved (the repository has none; the Gemini CLI client
+stubs it), so no PASS entry exists. On `/v1internal` an `embedContent` call passes as on main.
+
+**Surface table** (generated from `SURFACE`):
+
+| Verdict | Family | Method | Route | Upstream method | Enforcement |
+| --- | --- | --- | --- | --- | --- |
+| PASS | generate | POST | `/{v1\|v1beta}/models/{model}:generateContent` | `generateContent` | app token, member pick, live model bound, quota and failover, usage; body wrapped in the Cloud Code envelope with the member project; labels dropped |
+| PASS | stream | POST | `/{v1\|v1beta}/models/{model}:streamGenerateContent` | `streamGenerateContent?alt=sse` | app token, member pick, live model bound, quota and failover, usage; upstream is always SSE, the client gets SSE (alt=sse) or a JSON array |
+| PASS | count | POST | `/{v1\|v1beta}/models/{model}:countTokens` | `countTokens` | app token, member pick, live model bound; no usage tokens counted; no project in the envelope (contract table) |
+| PASS | models | GET | `/{v1\|v1beta}/models and /models (query pageSize, pageToken ignored)` | `fetchAvailableModels` | app token; the live pool list, never a static list |
+| PASS | model | GET | `/{v1\|v1beta}/models/{model} and /models/{model}` | `fetchAvailableModels` | app token; cut from the live pool list |
+| REFUSE | account | any | `/v1internal:onboardUser` | - | 403 `account_change`: This call changes the member account, so an app cannot make it. |
+| REFUSE | account | any | `/v1internal:setCodeAssistGlobalUserSetting` | - | 403 `account_change`: This call changes the member account settings, so an app cannot make it. |
+| PASS | ca-generate | POST | `/v1internal:generateContent` | `generateContent` | app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here) |
+| PASS | ca-stream | POST | `/v1internal:streamGenerateContent` | `streamGenerateContent` | app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here) |
+| PASS | ca-count | POST | `/v1internal:countTokens` | `countTokens` | app token, member pick; member project put in the envelope; no live model bound |
+| PASS | ca-models | POST | `/v1internal:fetchAvailableModels` | `fetchAvailableModels` | app token, member pick; read; no model bound |
+| PASS | ca-load | POST | `/v1internal:loadCodeAssist` | `loadCodeAssist` | app token, member pick; read; no model bound |
+| PASS | ca-quota | POST | `/v1internal:retrieveUserQuota` | `retrieveUserQuota` | app token, member pick; read; no model bound |
+| PASS | ca-quota-summary | POST | `/v1internal:retrieveUserQuotaSummary` | `retrieveUserQuotaSummary` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-admin | POST | `/v1internal:fetchAdminControls` | `fetchAdminControls` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-experiments | POST | `/v1internal:listExperiments` | `listExperiments` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-user-info | POST | `/v1internal:fetchUserInfo` | `fetchUserInfo` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-other | POST | `/v1internal:<any other method>` | `same method` | as on main: forwarded unchanged with the member token and project, member pick and quota; no local answer. Includes writeTrajectoryAcls, recordCodeAssistMetrics and embedContent. The agy path inventory of the fixture owner confirms the list of refused methods |
+| REFUSE | files | any | `/{version}/files/..., /upload/{version}/files` | - | 403 `stored_resource_files`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | cachedContents | any | `/{version}/cachedContents/...` | - | 403 `stored_resource_cached_contents`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | batches | any | `/{version}/batches/..., models/{model}:batchGenerateContent` | - | 403 `stored_resource_batches`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | batches | any | `/{version}/models/{model}:batchGenerateContent` | - | 403 `stored_resource_batches`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | tunedModels | any | `/{version}/tunedModels/...` | - | 403 `stored_resource_tuned_models`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | corpora | any | `/{version}/corpora/..., /{version}/fileSearchStores/...` | - | 403 `stored_resource_corpora`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | corpora | any | `/{version}/fileSearchStores/...` | - | 403 `stored_resource_corpora`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | operations | any | `/{version}/operations/..., /{version}/models/{model}/operations/...` | - | 403 `long_running_operations`: A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it. |
+| REFUSE | operations | any | `/{version}/models/{model}/operations/...` | - | 403 `long_running_operations`: A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it. |
+| REFUSE | operations | any | `/v1internal/operations/...` | - | 403 `long_running_operations`: A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it. |
+| REFUSE | embeddings | any | `/{version}/models/{model}:embedContent, :batchEmbedContents, :asyncBatchEmbedContent` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | embeddings | any | `(same)` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | embeddings | any | `(same)` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | predict | any | `/{version}/models/{model}:predict` | - | 403 `no_quota_path_predict`: Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | predict | any | `/{version}/models/{model}:predictLongRunning` | - | 403 `no_quota_path_predict`: Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | live | any | `/ws/... (Live API, bidirectional WebSocket)` | - | 403 `no_quota_path_live`: The Live API is a WebSocket session that the gateway cannot meter or bound, so it is not served. |
+| REFUSE | unknown | any | any other path or method | - | 404 `unknown_path`: default deny |
+
 ### Claude usage body: one parser and the raw body (row 24.471)
 
 - One reading rule for every path. `usageWindowsFromBody` (`src/identities/claude-usage-api.ts`) turns a provider usage body into the

@@ -387,7 +387,7 @@ describe("usage tap: gemini", () => {
 });
 describe("routes", () => {
   test("every Code Assist call passes through on the model path; lists are served; every other path is denied", () => {
-    for (const p of ["/v1internal:loadCodeAssist", "/v1internal:streamGenerateContent", "/v1internal:generateContent", "/v1internal:fetchAvailableModels", "/v1internal:writeTrajectoryAcls"]) {
+    for (const p of ["/v1internal:loadCodeAssist", "/v1internal:streamGenerateContent", "/v1internal:generateContent", "/v1internal:fetchAvailableModels", "/v1internal:retrieveUserQuota", "/v1internal:countTokens"]) {
       expect(routeFor("gemini", "gemini", "POST", p)).toBeUndefined();
     }
     expect(routeFor("gemini", "gemini", "GET", "/v1beta/models")).toMatchObject({ kind: "upstream", side: true, models: "list" });
@@ -395,11 +395,20 @@ describe("routes", () => {
     expect(routeFor("gemini", "gemini", "GET", "/models")).toMatchObject({ kind: "upstream", models: "list" });
     expect(routeFor("gemini", "gemini", "GET", "/v1/models")).toMatchObject({ kind: "upstream", models: "list" });
     // The userinfo call never reaches the gateway (the connect proxy answers it for agy): the path is denied like any other.
-    for (const [m, p] of [["POST", "/_prod/v1internal:loadCodeAssist"], ["POST", "/_prod/v1internal:x/y"], ["GET", "/oauth2/v2/userinfo"], ["POST", "/v1beta/models/x:streamGenerateContent"], ["POST", "/v1beta/models/x:generateContent"], ["GET", "/v1internal:loadCodeAssist"], ["DELETE", "/v1internal:loadCodeAssist"], ["POST", "/v1internal:load_CodeAssist"], ["POST", "/v1internal:x/y"], ["GET", "/v1beta/files"], ["DELETE", "/v1beta/models/x"], ["GET", "/v1beta/models/x:streamGenerateContent"], ["GET", "/oauth2/v2/userinfo/extra"], ["POST", "/oauth2/v2/userinfo"], ["GET", "/oauth2/v2/token"], ["POST", "/v1beta/tunedModels/x:generateContent"]] as const) {
-      expect(routeFor("gemini", "gemini", m, p)).toEqual({ kind: "deny", status: 404 });
+    for (const [m, p] of [["POST", "/_prod/v1internal:loadCodeAssist"], ["POST", "/_prod/v1internal:x/y"], ["GET", "/oauth2/v2/userinfo"], ["GET", "/v1internal:loadCodeAssist"], ["DELETE", "/v1internal:loadCodeAssist"], ["POST", "/v1internal:load_CodeAssist"], ["POST", "/v1internal:x/y"], ["GET", "/v1beta/files"], ["DELETE", "/v1beta/models/x"], ["GET", "/v1beta/models/x:streamGenerateContent"], ["GET", "/oauth2/v2/userinfo/extra"], ["POST", "/oauth2/v2/userinfo"], ["GET", "/oauth2/v2/token"], ["POST", "/v1beta/tunedModels/x:generateContent"]] as const) {
+      expect(routeFor("gemini", "gemini", m, p)).toMatchObject({ kind: "deny", refusal: expect.objectContaining({ family: expect.any(String) }) });
     }
+    // The public model methods are model-path routes too (the restored native form); a wrong HTTP method is not.
+    for (const m of ["generateContent", "streamGenerateContent", "countTokens"]) expect(routeFor("gemini", "gemini", "POST", `/v1beta/models/x:${m}`)).toBeUndefined();
   });
 });
+/** A state whose live model list holds every model: the model bound is the subject of its own tests only. */
+class OpenModelsState extends GeminiState {
+  override async liveModels(): Promise<Set<string> | undefined> {
+    return { has: () => true } as unknown as Set<string>;
+  }
+}
+
 interface Call {
   url: string;
   method: string;
@@ -424,6 +433,8 @@ interface Rig {
 }
 
 interface RigOptions {
+  /** true: the real model bound (the live pool list is read through `fetch`). Default: every model passes, so a test is about its own subject. */
+  liveModels?: boolean;
   members?: string[];
   app?: Partial<GatewayApp>;
   creds?: GatewayDeps["creds"];
@@ -442,7 +453,7 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
   const blocked = new Set<string>();
   const refreshed: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
-  const state = new GeminiState();
+  const state = over.liveModels ? new GeminiState() : new OpenModelsState();
   const creds: GatewayDeps["creds"] = over.creds ?? ({
     get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) }),
     refreshAfter401: async (_p: string, identity: string) => {
@@ -687,10 +698,11 @@ describe("gateway: Gemini pass-through", () => {
 
   test("a path that is not a Code Assist call is denied with 404, and a wrong gateway token is refused; the upstream hears nothing", async () => {
     const r = await rig(() => sse(wrapped(chunk("ok"))));
-    for (const [method, path] of [["POST", "/gem/v1beta/models/gemini-synthetic-1:streamGenerateContent?alt=sse"], ["POST", "/gem/v1internal:load_CodeAssist"], ["GET", "/gem/v1internal:loadCodeAssist"], ["POST", "/gem/oauth2/v2/token"], ["GET", "/gem/oauth2/v2/userinfo"], ["POST", "/gem/_prod/v1internal:loadCodeAssist"]] as const) {
+    for (const [method, path] of [["POST", "/gem/v1internal:load_CodeAssist"], ["GET", "/gem/v1internal:loadCodeAssist"], ["POST", "/gem/oauth2/v2/token"], ["GET", "/gem/oauth2/v2/userinfo"], ["POST", "/gem/_prod/v1internal:loadCodeAssist"]] as const) {
       const res = await r.call(path, { method, body: "{}" });
       expect(res.status).toBe(404);
-      expect(res.headers.get("x-ais-gateway-error")).toBe("path_denied");
+      expect(res.headers.get("x-ais-gateway-error")).toBe("unknown_path");
+      expect(((await res.json()) as { error: { message: string } }).error.message).toContain("family unknown");
     }
     const wrong = await createGatewayApp(r.deps).request(`http://gw.test${GEN}`, { method: "POST", body: envelope(), headers: { authorization: "Bearer aisg_wrong_SYNTHETIC_FIXTURE" } });
     expect(wrong.status).toBe(401);
