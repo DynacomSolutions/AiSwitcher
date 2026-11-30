@@ -276,6 +276,9 @@ const SHAPE: Record<string, Shape> = {
   seven_day: WINDOW,
   limits: { arr: { obj: { kind: "kind", group: "kind", percent: "num", resets_at: "time", is_active: "bool", scope: { obj: { model: { obj: { display_name: "display" } }, surface: "kind" } } } } },
   extra_usage: { obj: { is_enabled: "bool", monthly_limit: "num", used_credits: "num", utilization: "num", spend_limit_reached: "bool", disabled_reason: "kind", currency: "kind" } },
+  // The weekly breakdown: numbers, times and short labels only. `key` and `display_name` keep their strict label shapes.
+  seven_day_breakdown: { obj: { as_of: "time", window_started_at: "time", rows: { arr: { obj: { key: "kind", display_name: "display", percent: "num", percent_of_limit: "num" } } } } },
+  weekly_scoped_shares: { arr: { obj: { limit_index: "num", used_percent_of_weekly: "num", allowance_percent_of_weekly: "num" } } },
   cedar_ember: { obj: { eligible: "bool", ineligible_reason: "kind", at_limit: "bool", exhausted: { arr: GRANT }, grants: { arr: GRANT }, weekly_resets_at: "time", cooldown_until: "time" } },
 };
 const SCOPED_WINDOW_KEY = /^seven_day_[a-z0-9_]+$/;
@@ -340,7 +343,8 @@ function redactValue(value: unknown, shape: Shape | undefined, depth: number): u
 
 /**
  * A raw provider usage body that is safe to keep. Only the usage schema survives: window figures and reset times, `limits[]`
- * kinds, groups and model display names, extra-usage figures and flags, and reset-grant labels and counts. Every other value
+ * kinds, groups and model display names, the weekly breakdown rows and scoped shares (numbers, times and short labels), extra-usage
+ * figures and flags, and reset-grant labels and counts. Every other value
  * (ids, tokens, emails, links, names, numbers at unknown keys) becomes "REDACTED", and a key that names an identity or credential
  * loses its whole subtree.
  * Undefined when the body is not an object or is larger than 32 KB (bytes).

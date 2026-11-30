@@ -222,6 +222,63 @@ describe("redactUsageBody (allowlist)", () => {
       expect(ok.limits.map((l: any) => l.scope.model.display_name)).toEqual(["Fable", "Opus 4.5"]);
     });
 
+    describe("the weekly breakdown and the scoped shares", () => {
+      const AS_OF = "2026-11-30T05:00:00.123456789Z";
+      const STARTED = "2026-11-24T05:00:00Z";
+      const breakdown = () => ({
+        seven_day_breakdown: {
+          as_of: AS_OF, window_started_at: STARTED,
+          rows: [
+            { key: "weekly_all", display_name: "All models", percent: 100, percent_of_limit: 100 },
+            { key: "seven_day_opus", display_name: "Opus 4.5", percent: 12.5, percent_of_limit: 40.25 },
+          ],
+        },
+        weekly_scoped_shares: [{ limit_index: 0, used_percent_of_weekly: 12.5, allowance_percent_of_weekly: 30 }, { limit_index: 1, used_percent_of_weekly: 0, allowance_percent_of_weekly: 70 }],
+      });
+
+      test("numbers, times and strict labels pass through unchanged", () => {
+        expect(redactUsageBody(breakdown())).toEqual(breakdown());
+      });
+
+      test("a token-shaped, email or id value at the same keys is still redacted", () => {
+        const bad = [EMAIL, SK_KEY, OPAQUE, UUID, JWT, "deadbeefcafe1234", "Basic dXNlcjpwYXNz"];
+        for (const value of bad) {
+          const out = redactUsageBody({
+            seven_day_breakdown: {
+              as_of: value, window_started_at: value,
+              rows: [{ key: value, display_name: value, percent: value, percent_of_limit: value }],
+            },
+            weekly_scoped_shares: [{ limit_index: value, used_percent_of_weekly: value, allowance_percent_of_weekly: value }],
+          }) as Record<string, any>;
+          expect(JSON.stringify(out)).not.toContain(value);
+          expect(out.seven_day_breakdown.as_of).toBe("REDACTED");
+          expect(out.seven_day_breakdown.window_started_at).toBe("REDACTED");
+          expect(out.seven_day_breakdown.rows[0]).toEqual({ key: "REDACTED", display_name: "REDACTED", percent: "REDACTED", percent_of_limit: "REDACTED" });
+          expect(out.weekly_scoped_shares[0]).toEqual({ limit_index: "REDACTED", used_percent_of_weekly: "REDACTED", allowance_percent_of_weekly: "REDACTED" });
+        }
+      });
+
+      test("a time has at most 9 fraction digits, and a non-finite number is redacted", () => {
+        const out = redactUsageBody({
+          seven_day_breakdown: { as_of: "2026-11-30T05:00:00.48291348291348291Z", window_started_at: STARTED, rows: [{ key: "weekly_all", percent: Number.POSITIVE_INFINITY }] },
+          weekly_scoped_shares: [{ limit_index: Number.NaN }],
+        }) as Record<string, any>;
+        expect(out.seven_day_breakdown.as_of).toBe("REDACTED");
+        expect(out.seven_day_breakdown.rows[0].percent).toBe("REDACTED");
+        expect(out.weekly_scoped_shares[0].limit_index).toBe("REDACTED");
+      });
+
+      test("any other key in these structures stays redacted", () => {
+        const out = redactUsageBody({
+          seven_day_breakdown: { as_of: AS_OF, note: 42, rows: [{ key: "weekly_all", percent: 1, member_number: 123456, account_id: 77 }] },
+          weekly_scoped_shares: [{ limit_index: 0, extra_count: 9, user: { id: 5 } }],
+        }) as Record<string, any>;
+        expect(out.seven_day_breakdown.note).toBe("REDACTED");
+        expect(out.seven_day_breakdown.rows[0]).toEqual({ key: "weekly_all", percent: 1, member_number: "REDACTED", account_id: "REDACTED" });
+        expect(out.weekly_scoped_shares[0]).toEqual({ limit_index: 0, extra_count: "REDACTED", user: "REDACTED" });
+      });
+    });
+
     test("key names stay only as short lowercase snake_case; any other key becomes REDACTED", () => {
       const out = redactUsageBody({ deadbeefcafe1234: 1, sk_live_abc123: true, Mixed_Case: null, seven_day_sonnet: { utilization: 5 }, abc12: null, [`${"a".repeat(13)}`]: null, "a@b": null }) as Record<string, unknown>;
       expect(Object.keys(out).sort()).toEqual(["REDACTED", "abc12", "seven_day_sonnet"].sort());
