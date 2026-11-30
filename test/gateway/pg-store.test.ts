@@ -423,6 +423,91 @@ if (!url && process.env.CI && !optOut) {
   });
 
   describe("shared usage readings", () => {
+    test("Gemini refusal writes keep the windows and respect the observation order", async () => {
+      await fresh();
+      const sql = new SQL(url as string);
+      try {
+        const store = new PgUsageReadings(sql);
+        const latestAt = Math.floor(await store.observationTime());
+        const firstAt = latestAt - 32_000;
+        const failedAt = latestAt - 16_000;
+        const first = {
+          status: "live" as const, capturedAt: new Date(firstAt).toISOString(),
+          windows: [{ label: "five-hour", utilization: 90.987 }, { label: "seven-day", utilization: 0.237 }],
+          note: "Synthetic note from the last successful reading",
+        };
+        const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+        const failure = { status: "unavailable" as const, capturedAt: new Date(failedAt).toISOString(), windows: [], error };
+        const recovery = { ...first, capturedAt: new Date(latestAt).toISOString(), windows: [{ label: "five-hour", utilization: 80.987 }] };
+        await store.save("gemini", "current", first, 0, firstAt);
+        // Reproduce the historical writer using the pinned Bun SQL driver.
+        await sql`INSERT INTO usage_readings (provider, identity, reading, read_at)
+          VALUES ('gemini', 'historical', ${JSON.stringify(first)}::jsonb, to_timestamp(${firstAt / 1000}::float8))`;
+        const stored = (identity: string) => sql`SELECT jsonb_typeof(reading) AS kind, reading->'windows' AS windows
+          FROM usage_readings WHERE provider = 'gemini' AND identity = ${identity}`;
+        expect(await stored("current")).toEqual([{ kind: "object", windows: first.windows }]);
+        expect(await stored("historical")).toEqual([{ kind: "string", windows: null }]);
+        for (const identity of ["current", "historical"]) {
+          expect(await store.load("gemini", identity)).toMatchObject({ reading: first, observedAtMs: firstAt });
+          await store.save("gemini", identity, failure, 0, failedAt);
+          expect(await store.load("gemini", identity)).toMatchObject({
+            reading: { ...first, stale: true, error }, observedAtMs: failedAt,
+          });
+          expect(await stored(identity)).toEqual([{ kind: "object", windows: first.windows }]);
+          await store.save("gemini", identity, recovery, 0, latestAt);
+          await store.save("gemini", identity, failure, 0, failedAt);
+          expect(await store.load("gemini", identity)).toMatchObject({ reading: recovery, observedAtMs: latestAt });
+        }
+      } finally {
+        await sql.close();
+      }
+    });
+
+    test("Gemini history uses the database order across skew, ties and future rows", async () => {
+      await fresh();
+      const sql = new SQL(url as string);
+      try {
+        const store = new PgUsageReadings(sql);
+        const now = Math.floor(await store.observationTime());
+        const firstAt = now - 32_000;
+        const failedAt = now - 16_000;
+        const first = {
+          status: "live" as const, capturedAt: new Date(firstAt).toISOString(),
+          windows: [{ label: "five-hour", utilization: 20.123 }],
+        };
+        const error = "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)";
+        const failure = { status: "unavailable" as const, windows: [], error, capturedAt: new Date(failedAt).toISOString() };
+        const olderWindows = {
+          status: "live" as const, stale: true, error, capturedAt: new Date(now + 120_000).toISOString(),
+          windows: [{ label: "five-hour", utilization: 90.987 }],
+        };
+        await store.save("gemini", "skew", first, 0, firstAt);
+        await store.save("gemini", "skew", olderWindows, 0, failedAt);
+        expect(await store.load("gemini", "skew")).toMatchObject({ reading: { ...first, stale: true, error }, observedAtMs: failedAt });
+        const recovery = { ...first, capturedAt: new Date(failedAt).toISOString() };
+        await store.save("gemini", "skew", recovery, 0, failedAt);
+        await store.save("gemini", "skew", failure, 0, failedAt);
+        expect(await store.load("gemini", "skew")).toMatchObject({ reading: recovery, observedAtMs: failedAt });
+
+        await store.save("gemini", "future", first, 0, now + 60_000);
+        expect((await store.load("gemini", "future"))!.ageMs).toBeLessThan(0);
+        await store.save("gemini", "future", failure, 0, failedAt);
+        expect(await store.load("gemini", "future")).toMatchObject({ reading: failure, observedAtMs: failedAt });
+
+        // At the write, the previously future row has become young.
+        const knownFuture = now - 1000;
+        await store.save("gemini", "caught-up", first, 0, knownFuture);
+        await store.save("gemini", "caught-up", failure, 0, failedAt, knownFuture);
+        expect(await store.load("gemini", "caught-up")).toMatchObject({ reading: failure, observedAtMs: failedAt });
+        // A repair of that precise row cannot replace a different later recovery.
+        await store.save("gemini", "caught-up", recovery, 0, now);
+        await store.save("gemini", "caught-up", failure, 0, failedAt, knownFuture);
+        expect(await store.load("gemini", "caught-up")).toMatchObject({ reading: recovery, observedAtMs: now });
+      } finally {
+        await sql.close();
+      }
+    });
+
     test("save keeps the newer reading by the database clock, claims are exclusive", async () => {
       await fresh();
       const sql = new SQL(url as string);

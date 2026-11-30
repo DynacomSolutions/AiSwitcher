@@ -4,14 +4,12 @@ import {
   GEMINI_QUOTA_METHOD,
   googleErrorDetail,
   jsonShape,
-  missingScope,
   parseQuotaSummary,
-  redactedErrorDetails,
+  quotaRefusalDetails,
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
-import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
 import type { ProviderCredential } from "./providers/shared.ts";
 import type { GatewayProvider } from "./types.ts";
 import type { FetchUsage } from "./usage-source.ts";
@@ -19,16 +17,10 @@ import { geminiCreditTypes } from "./gemini-settings.ts";
 import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
 
 /**
- * The quota windows of one Google One AI Ultra login, read from Google. The Gemini web usage page shows exactly two limits: "Current
- * usage" (the 5-hour pool) and "Weekly limit" (owner fact, 29 Nov 2026; there is no monthly limit). So the reading holds at most two
- * windows per group: the 5-hour and the weekly window of the Gemini group and of the third-party group (Claude and GPT models), whichever Google sends. No monthly, Argon or per-model window is shown (owner rule, 30 Nov 2026: the per-model windows of PR 1029 came back by mistake and are removed; the Models page keeps its own per-model quota). The usage fetcher makes the one summary call and nothing else. The one source is
- * `retrieveUserQuotaSummary {"project"}` on the daily host only (an Antigravity method; the production host holds an untouched counter, see `postJsonOnce`): groups of buckets (`gemini-5h`, `gemini-weekly`,
- * `3p-5h`, ...) with `remainingFraction` and `resetTime`. Only its Gemini and third-party 5-hour and weekly buckets are windows. The Gemini CLI's own
- * `retrieveUserQuota` call is NOT made (see `docs/agents/gateway.md`, "Gemini CLI quota call: not used"). The reading is real data
- * from Google, never an estimate. A failed read is an error reading (no windows), never a zero: the usage source then keeps the last
- * good figure as stale and the limits page shows the reason. When Google gives no weekly limit, the reading says so in `note`; a
- * weekly figure is never invented. When Google refuses the call with `VALIDATION_REQUIRED`, the error is the plain fact
- * `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)`: no link, no step for the owner and no Google text.
+ * Read quota for one Google One AI login in one `retrieveUserQuotaSummary` request to the daily host.
+ * Each Gemini or third-party group can have a 5-hour window and a weekly window.
+ * A failed read returns an unavailable reading with the reason. The usage source keeps the last successful reading as stale.
+ * If Google omits a window or its share, the reading describes the gap in `note`.
  */
 
 const READ_TIMEOUT_MS = 10_000;
@@ -96,82 +88,45 @@ function unknownBucketText(b: GeminiQuotaBucket): string {
   return `${name}: unknown${b.resetsAt ? `, resets at ${formatResetIct(b.resetsAt)}` : ""}`;
 }
 
-/** `fallback` is set when the answer came from the read with `antigravity/1.0` after Google refused the client string (see `postJson`). */
-type PostResult = { ok: true; json: unknown; fallback?: true } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: unknown[] };
+type PostResult = { ok: true; json: unknown } | { ok: false; error: string; http?: number; detail?: GoogleErrorDetail; details?: ReturnType<typeof quotaRefusalDetails> };
 
-/**
- * The text for a refused call. With Google's own words (status, reason, message) it reads `HTTP 403 PERMISSION_DENIED: <reason>`; with
- * none it keeps the plain form `<method> answered HTTP <code>`. A token that lacks a scope adds the one step that helps.
- */
-export function describeRefusal(method: string, http: number, detail?: GoogleErrorDetail): string {
-  if (!detail) return `${method} answered HTTP ${http}`;
-  // A VALIDATION_REQUIRED refusal is reported as a plain fact: no link, no step for the owner, no Google text.
-  if (detail.validationRequired) return `Google refused the ${method === GEMINI_QUOTA_METHOD ? "quota read" : "call"} (HTTP ${http} VALIDATION_REQUIRED)`;
-  const tail = [detail.reason, detail.message].filter((p): p is string => Boolean(p));
-  const words = `HTTP ${http}${detail.status ? ` ${detail.status}` : ""}${tail.length > 0 ? `: ${tail[0]}${tail[1] ? ` (${tail[1]})` : ""}` : ""}`;
-  return missingScope(detail) ? `${words}; the login lacks a Google scope, sign in again on the console Auth page` : words;
+function describeRefusal(http: number, detail?: GoogleErrorDetail): string {
+  if (!detail) return `${GEMINI_QUOTA_METHOD} answered HTTP ${http}`;
+  if (detail.validationRequired) return `Google refused the quota read (HTTP ${http} VALIDATION_REQUIRED)`;
+  const words = `HTTP ${http}${detail.status ? ` ${detail.status}` : ""}${detail.reason ? `: ${detail.reason}` : ""}`;
+  return detail.missingScope ? `${words}; the login lacks a Google scope, sign in again on the console Auth page` : words;
 }
 
 /**
  * The headers of an Antigravity CLI call, as the open-source clients send them (cortexkit antigravity-auth `fetchQuotaSummary`, OmniRoute
  * `getAntigravityContentHeaders`): the CLI `User-Agent`, the bearer token, JSON content and gzip. No `Accept` and no other header.
  */
-export function geminiQuotaHeaders(accessToken: string, userAgent: string = geminiUserAgent("summary")): Record<string, string> {
-  return { "user-agent": userAgent, authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
+function geminiQuotaHeaders(accessToken: string): Record<string, string> {
+  return { "user-agent": geminiUserAgent("summary"), authorization: `Bearer ${accessToken}`, "content-type": "application/json", "accept-encoding": "gzip" };
 }
 
-async function postJsonTo(base: string, cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent?: string): Promise<PostResult> {
+/** The daily host serves the quota counters that the Antigravity client uses. Send one request per read. */
+async function postQuotaSummary(cred: ProviderCredential, body: string, doFetch: typeof fetch, signal?: AbortSignal): Promise<PostResult> {
   try {
-    const res = await doFetch(`${base}/v1internal:${method}`, {
+    const res = await doFetch(`${GEMINI_DAILY_BASE}/v1internal:${GEMINI_QUOTA_METHOD}`, {
       method: "POST",
-      headers: geminiQuotaHeaders(cred.accessToken, userAgent),
+      headers: geminiQuotaHeaders(cred.accessToken),
       body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]) : AbortSignal.timeout(READ_TIMEOUT_MS),
       redirect: "manual",
     });
     if (!res.ok) {
-      // Google's refusal names its status and reason; the body is read (capped) only for those and a cleaned message, never copied whole.
+      // Read a bounded refusal body for its reviewed diagnostic fields.
       const text = await readCappedText(res, MAX_ERROR_BODY_BYTES);
-      const detail = text ? googleErrorDetail(text, cred.projectId) : undefined;
-      const details = text ? redactedErrorDetails(text, cred.projectId) : undefined;
-      return { ok: false, error: describeRefusal(method, res.status, detail), http: res.status, ...(detail ? { detail } : {}), ...(details ? { details } : {}) };
+      const detail = text ? googleErrorDetail(text) : undefined;
+      const details = text ? quotaRefusalDetails(text) : undefined;
+      return { ok: false, error: describeRefusal(res.status, detail), http: res.status, ...(detail ? { detail } : {}), ...(details ? { details } : {}) };
     }
     return { ok: true, json: await res.json() };
   } catch (err) {
     // The text of a network error can carry a URL: only its kind is kept.
-    return { ok: false, error: `${method} could not be read (${err instanceof Error && err.name === "TimeoutError" ? "timeout" : "network error"})` };
+    return { ok: false, error: `${GEMINI_QUOTA_METHOD} could not be read (${err instanceof Error && err.name === "TimeoutError" ? "timeout" : "network error"})` };
   }
-}
-
-/**
- * The summary call goes to the DAILY host only: the host that serves the client's own calls (proved live, 30 Nov 2026, same account,
- * same token, client string). The daily host answers the real state: `gemini-5h` 0.9912 and `gemini-weekly` 0.9978 left, each with a
- * FIXED `resetTime` (the same in every read). The production host answers 200 too, but with every bucket at 1 and a `resetTime` equal to
- * the second of the request plus the window: a counter that this client never uses (generation on it answers 429 RESOURCE_EXHAUSTED for
- * the same account). So a 200 from the production host is wrong data, not a fallback, and it is never asked. When the daily host fails
- * (any error), the reading is the daily host's honest error.
- */
-async function postJsonOnce(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent?: string): Promise<PostResult> {
-  return postJsonTo(GEMINI_DAILY_BASE, cred, method, body, doFetch, signal, userAgent);
-}
-
-/** The plain fact in the reading's `note` when the figures came from the fallback read. No link, no step for the owner, no Google text. */
-export const FALLBACK_NOTE = "Google refused the quota read for the client string (HTTP 403 VALIDATION_REQUIRED). These figures come from the fallback read and can lack the Gemini limits.";
-
-/**
- * The gateway's OWN quota read (for the console), not a client call. It sends the Antigravity CLI string first (`geminiUserAgent("summary")`):
- * with it Google answers 200 with both groups, Gemini and third-party (Claude and GPT models), once the Google account is verified. When
- * Google answers 403 VALIDATION_REQUIRED, it refuses the full client identity until the Google account is verified; `antigravity/1.0` is a
- * lesser client identity that still answered 200 in the same proof, but with the third-party group only (30 Nov 2026). So the read goes once more with
- * `antigravity/1.0` and the result is flagged `fallback`: the reading says so in its `note`. Only a 2xx fallback answer is used: when the
- * fallback fails in any way (403, 5xx, timeout, network error), the FIRST result is returned, so the reading reports the client-string
- * refusal. A suspension, another reason, a call for `antigravity/1.0` itself, or the env override set: no fallback. Client calls are never retried (see `app.ts`).
- */
-export async function postJson(cred: ProviderCredential, method: string, body: string, doFetch: typeof fetch, signal?: AbortSignal, userAgent: string = geminiUserAgent("summary")): Promise<PostResult> {
-  const first = await postJsonOnce(cred, method, body, doFetch, signal, userAgent);
-  if (first.ok || first.http !== 403 || !first.detail?.validationRequired || userAgent !== ANTIGRAVITY_CLIENT_USER_AGENT || process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() || signal?.aborted) return first;
-  const second = await postJsonOnce(cred, method, body, doFetch, signal, ANTIGRAVITY_USER_AGENT);
-  return second.ok ? { ...second, fallback: true } : first;
 }
 
 type Window = NonNullable<PoolUsage["windows"]>[number];
@@ -208,7 +163,7 @@ const hasLabel = (windows: Window[], label: string): boolean => windows.some((w)
  */
 const isShown = (b: GeminiQuotaBucket): boolean => SHOWN_WINDOWS.has(b.window) && (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party");
 
-/** One log line with the whole `error.details` of a refused quota call, links cut to their host and ids and tokens removed. */
+/** One log line with the reviewed details of a refused quota call. */
 function logRefusedDetails(log: ((line: string) => void) | undefined, method: string, r: PostResult, identity?: string): void {
   if (r.ok || r.http === undefined) return;
   log?.(JSON.stringify({ event: "gemini-quota-refused-details", ...(identity ? { identity } : {}), method, http: r.http, details: r.details ?? [] }));
@@ -219,7 +174,7 @@ function logRefusedDetails(log: ((line: string) => void) | undefined, method: st
  * The windows are the 5-hour limit and the weekly limit. When Google gives no weekly limit, `note` says so and lists the windows
  * Google did name. `log` gets one line with the key paths (never values) of an
  * answer that held no usable bucket, one line with Google's status and reason when the summary call is refused, and one
- * `gemini-quota-refused-details` line with the redacted `error.details` of every refused call.
+ * `gemini-quota-refused-details` line with the reviewed codes and durations of each refused call.
  */
 export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof fetch = fetch, now: () => number = Date.now, signal?: AbortSignal, log?: (line: string) => void, identity?: string): Promise<PoolUsage> {
   const capturedAt = new Date(now()).toISOString();
@@ -230,7 +185,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   let windows: Window[] = [];
   const unknown: string[] = [];
   let why = "";
-  const summary = await postJson(cred, GEMINI_QUOTA_METHOD, projectBody, doFetch, signal);
+  const summary = await postQuotaSummary(cred, projectBody, doFetch, signal);
   if (summary.ok) {
     const parsed = parseQuotaSummary(summary.json, now());
     for (const b of parsed ?? []) if (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party") offered.add(b.window);
@@ -244,7 +199,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
   } else {
     why = summary.error;
     if (summary.http !== undefined) {
-      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.message ? { message: summary.detail.message } : {}), ...(missingScope(summary.detail) ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true } : {}) }));
+      log?.(JSON.stringify({ event: "gemini-quota-summary-refused", ...(identity ? { identity } : {}), http: summary.http, ...(summary.detail?.status ? { status: summary.detail.status } : {}), ...(summary.detail?.reason ? { reason: summary.detail.reason } : {}), ...(summary.detail?.missingScope ? { action: "sign-in-again" } : {}), ...(summary.detail?.validationRequired ? { validationRequired: true } : {}) }));
     }
     logRefusedDetails(log, GEMINI_QUOTA_METHOD, summary, identity);
   }
@@ -256,9 +211,7 @@ export async function fetchGeminiUsage(cred: ProviderCredential, doFetch: typeof
     notes.push(`Google gave no weekly limit${names ? ` (its answer names: ${names})` : ""}; only the 5-hour limit is shown`);
   }
   if (unknown.length > 0) notes.push(`Share not given by Google, not used for any decision: ${unknown.join("; ")}`);
-  const fellBack = summary.ok && summary.fallback === true;
-  const joined = notes.length > 0 ? notes.join(". ") : undefined;
-  const note = fellBack ? (joined ? `${FALLBACK_NOTE} ${joined}` : FALLBACK_NOTE) : joined;
+  const note = notes.join(". ");
   // No `maxUtilization`: a window limits one family of models only. The reserve and the pick read the windows that apply to the
   // request's model (select.ts `usageForModel`).
   // The status follows the Gemini windows when Google sent them, so a full third-party window does not block Gemini models.

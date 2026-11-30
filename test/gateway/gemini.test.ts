@@ -864,10 +864,9 @@ describe("gateway: Gemini pass-through", () => {
     expect([...r.blocked]).toEqual([]);
     expect(r.state.holdsOf("a", NOW.getTime())).toEqual([]);
     expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
-    // The link of the metadata shows as its host only; its path never reaches a log line.
+    expect(requestLog(r).at(-1)!.google).toEqual({ status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED" });
+    expect(JSON.stringify(requestLog(r))).not.toContain("accounts.google.com");
     expect(JSON.stringify(requestLog(r))).not.toContain("SYNTHETIC_FIXTURE-plt");
-    expect(JSON.stringify(requestLog(r))).not.toContain("signin");
-    expect((requestLog(r).at(-1)!.google as { metadata: Record<string, string> }).metadata.validation_url).toBe("accounts.google.com");
     // Not a hold: the next call reaches Google again.
     await r.call(GEN, { method: "POST", body: envelope(), headers: AG_HEADERS });
     expect(r.calls).toHaveLength(2);
@@ -1313,7 +1312,11 @@ describe("gateway: Gemini pass-through forwards a client call once", () => {
   const PIN = { app: { name: "gem", target: { kind: "pin", identity: "a" } } as Partial<GatewayApp> };
   const post = (r: Rig, path: string, ua: string = CLIENT_UA): Promise<Response> => r.call(path, { method: "POST", body: envelope(), headers: { "content-type": "application/json", "user-agent": ua } });
   const uaOf = (c: Call): string | null => c.headers.get("user-agent");
-  const savedEnv = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  let savedEnv: string | undefined;
+  beforeEach(() => {
+    savedEnv = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  });
   afterEach(() => {
     if (savedEnv === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
     else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = savedEnv;
@@ -1337,6 +1340,28 @@ describe("gateway: Gemini pass-through forwards a client call once", () => {
     const res = await post(r, SUMMARY, "SYNTHETIC_FIXTURE-client/9.9 (other)");
     expect(res.status).toBe(200);
     expect(r.calls.map(uaOf)).toEqual(["SYNTHETIC_FIXTURE-client/9.9 (other)"]);
+  });
+
+  test("a quota summary 429 relays the response and logs only reviewed codes and numeric quota data", async () => {
+    const description = "Synthetic private quota note for account abc73";
+    const body = googleError(429, "RESOURCE_EXHAUSTED", [
+      info("QUOTA_EXHAUSTED", { quotaResetDelay: "3.5s", hint: description }),
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2s" },
+      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ subject: "abc73", description }] },
+    ], description);
+    const r = await rig(() => new Response(body, { status: 429, headers: {
+      "content-type": "application/json", "retry-after": "3",
+    } }), PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("3");
+    expect(await res.text()).toBe(body);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    expect(requestLog(r).at(-1)?.google).toEqual({
+      status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", retryDelaySecs: 2, quotaResetDelaySecs: 3.5,
+    });
+    expect(JSON.stringify(r.logs)).not.toContain(description);
+    expect(JSON.stringify(r.logs)).not.toContain("abc73");
   });
 
   test("two calls in a row both carry the client's own string: nothing is pinned", async () => {

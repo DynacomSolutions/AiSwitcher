@@ -329,7 +329,14 @@ interface Entry {
   value: PoolUsage | undefined;
   at: number;
   publishedAt?: number;
+  /** The local age anchor before refresh jitter. */
+  freshnessAt?: number;
+  /** An observation time from shared storage. Local readings without a store clock have no order in that clock. */
+  observedAtMs?: number;
+  fromStore?: boolean;
 }
+
+type SharedSample = SharedReading & { requestedAt?: number };
 
 /**
  * Usage figures cached per provider and identity. A request never waits on the
@@ -378,15 +385,17 @@ export function createUsageSource(opts: {
   const lastFailure = new Map<string, { error: string; at: string }>();
   /** When the newest upstream read of each member ended (a shared reading is not one). */
   const lastUpstream = new Map<string, number>();
-  /** Logs when a member's usage read starts or stops failing: a stale figure is otherwise silent. The error text goes in the log line only. */
-  const setState = (provider: GatewayProvider, identity: string, state: "ok" | "failed", error?: string): void => {
+  /** Elapsed time alone does not make a rejected future observation valid. */
+  const futureGemini = new Map<string, number>();
+  /** Records the failure reason and logs state changes. */
+  const setState = (provider: GatewayProvider, identity: string, state: "ok" | "failed", error?: string, observedAtMs?: number): void => {
     const key = keyOf(provider, identity);
     // The text is redacted before it is stored or logged: a parse error can repeat part of the input (a token header, for example).
     const stored = error === undefined ? undefined : redactText(error);
     // A link can carry account ids: the stored text goes through redactText, and the log text loses links as well.
     const logged = error === undefined ? undefined : redactText(redactLinks(error));
     // The newest failure text stays for the Limits page, which shows why a card is cached. A good read clears it.
-    if (state === "failed") lastFailure.set(key, { error: stored ?? "no reading", at: new Date(now()).toISOString() });
+    if (state === "failed") lastFailure.set(key, { error: stored ?? "no reading", at: new Date(observedAtMs ?? now()).toISOString() });
     else lastFailure.delete(key);
     const before = lastState.get(key);
     if (before === state || (before === undefined && state === "ok")) return;
@@ -406,7 +415,9 @@ export function createUsageSource(opts: {
   const random = opts.random ?? Math.random;
   /** Extra local life for an entry taken from the shared row, so the replicas do not all expire at the same moment. */
   const jitter = (): number => Math.floor(random() * (ttl / 3));
-  const young = (s: SharedReading | undefined): s is SharedReading => !!s && hasFigure(s.reading) && s.ageMs >= 0 && s.ageMs < ttl;
+  const geminiFailure = (r: PoolUsage): string | undefined => (r.stale || r.status === "unavailable") ? r.error : undefined;
+  const usableShared = (provider: GatewayProvider, r: PoolUsage): boolean =>
+    hasFigure(r) || (provider === "gemini" && geminiFailure(r) !== undefined);
   const capturedMs = (v: PoolUsage | undefined): number => Date.parse(v?.capturedAt ?? "") || 0;
   /** A shared store call never fails a read: it is bounded, logs once per outage and answers `fallback`. */
   const guarded = async <T>(call: (s: UsageReadings) => Promise<T>, fallback: T): Promise<T> => {
@@ -432,7 +443,60 @@ export function createUsageSource(opts: {
       // The reset log never fails a read.
     }
   };
-  const loadShared = (provider: GatewayProvider, identity: string): Promise<SharedReading | undefined> => guarded((s) => s.load(provider, identity), undefined);
+  const loadShared = async (provider: GatewayProvider, identity: string): Promise<SharedSample | undefined> => {
+    const requestedAt = provider === "gemini" ? now() : undefined;
+    const reading = await guarded((s) => s.load(provider, identity), undefined);
+    if (provider === "gemini" && reading?.observedAtMs !== undefined && reading.ageMs < 0) {
+      const key = keyOf(provider, identity);
+      const at = reading.observedAtMs;
+      futureGemini.set(key, at);
+      if (entries.get(key)?.observedAtMs === at) entries.delete(key);
+    }
+    return reading && requestedAt !== undefined ? { ...reading, requestedAt } : reading;
+  };
+  // The store samples age during the query. Use dispatch as the earliest possible sample time.
+  const earliestLocalTime = (s: SharedSample): number => (s.requestedAt ?? now()) - s.ageMs;
+  const validGeminiObservation = (identity: string, s: SharedReading): boolean =>
+    s.ageMs >= 0 && (s.observedAtMs === undefined || s.observedAtMs !== futureGemini.get(keyOf("gemini", identity)));
+  const young = (provider: GatewayProvider, identity: string, s: SharedSample | undefined): s is SharedSample =>
+    !!s && usableShared(provider, s.reading) && s.ageMs >= 0 && s.ageMs < ttl &&
+    (provider !== "gemini" || (validGeminiObservation(identity, s) && now() - earliestLocalTime(s) < ttl));
+  const useGeminiObservation = (identity: string, s: SharedSample, fromStore: boolean, beforeLoad?: Entry, sharedHit = fromStore): void => {
+    if ((fromStore && !validGeminiObservation(identity, s)) || !usableShared("gemini", s.reading)) return;
+    const key = keyOf("gemini", identity);
+    const current = entries.get(key);
+    if (!fromStore && beforeLoad !== current) return;
+    const { observedAtMs } = s;
+    const failure = geminiFailure(s.reading);
+    const freshnessAt = earliestLocalTime(s);
+    let lastGood = current?.value;
+    // Keep the local outage observation until the store can establish the same or a later time.
+    if (fromStore && current?.fromStore === false && current.observedAtMs === undefined
+      && freshnessAt < (current.freshnessAt ?? current.at)) return;
+    if (observedAtMs !== undefined && current?.observedAtMs !== undefined) {
+      const recovery = observedAtMs === current.observedAtMs && !failure && current.value && geminiFailure(current.value);
+      // A repair can move the shared date backwards. A read already in progress cannot replace a newer local observation.
+      const repair = fromStore && beforeLoad === current && current.fromStore;
+      if (observedAtMs < current.observedAtMs) {
+        if (!repair) return;
+        // A repaired future row cannot supply last-good windows.
+        lastGood = undefined;
+      }
+      if (observedAtMs === current.observedAtMs && !recovery) {
+        if (fromStore) current.freshnessAt = Math.min(current.freshnessAt ?? current.at, freshnessAt);
+        return;
+      }
+    }
+    const expired = now() - freshnessAt >= ttl;
+    const value = fromStore && failure && !hasFigure(s.reading) && lastGood && hasFigure(lastGood)
+      ? { ...lastGood, stale: true, error: failure }
+      : expired && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
+    const at = freshnessAt + (sharedHit && !expired ? jitter() : 0);
+    entries.set(key, { value, at, freshnessAt, observedAtMs, fromStore, publishedAt: current?.publishedAt });
+    if (sharedHit) opts.onRead?.("gemini", "shared");
+    setState("gemini", identity, failure ? "failed" : "ok", failure, observedAtMs);
+    notifyReading("gemini", identity, value);
+  };
 
   const refresh = (provider: GatewayProvider, identity: string, fresh = false): Promise<void> => {
     const key = keyOf(provider, identity);
@@ -454,11 +518,12 @@ export function createUsageSource(opts: {
     const run = (async () => {
       // A plain read already in flight may answer from before the quota answer: let it land, then read again.
       if (running) await running;
-      let shared: SharedReading | undefined;
+      let shared: SharedSample | undefined;
       let loaded = false;
       let claimed = false;
-      const useShared = (s: SharedReading): void => {
+      const useShared = (s: SharedSample): void => {
         if (outdated(s.reading)) return;
+        if (provider === "gemini") return useGeminiObservation(identity, s, true);
         opts.onRead?.(provider, "shared");
         if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
         write(s.reading, now() - s.ageMs + jitter());
@@ -480,7 +545,7 @@ export function createUsageSource(opts: {
           loaded = true;
           // A young shared reading answers a plain refresh: the fleet polls each identity about once per ttl.
           if (!fresh) {
-            if (young(shared)) return useShared(shared);
+            if (young(provider, identity, shared)) return useShared(shared);
             // One replica claims the poll. The others wait a little for its reading, then poll themselves.
             const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true); // a store error: poll
             claimed = won && !sharedDown;
@@ -489,13 +554,21 @@ export function createUsageSource(opts: {
               while (Date.now() < end) {
                 await new Promise((r) => setTimeout(r, Math.min(100, claimWaitMs)));
                 shared = await loadShared(provider, identity);
-                if (young(shared)) return useShared(shared);
+                if (young(provider, identity, shared)) return useShared(shared);
               }
             }
           }
         }
         if (newerPublication()) return;
         opts.onRead?.(provider, "upstream");
+        const sharedGemini = provider === "gemini" && opts.shared !== undefined;
+        const futureAtReadMs = sharedGemini && shared && !validGeminiObservation(identity, shared)
+          ? shared.observedAtMs
+          : undefined;
+        const observedAtMs = sharedGemini
+          ? await guarded((s) => s.observationTime?.() ?? Promise.resolve(undefined), undefined)
+          : undefined;
+        const readStartedAt = sharedGemini ? now() : undefined;
         let u: PoolUsage | undefined;
         try {
           u = await opts.fetchUsage(provider, identity, fresh ? { fresh: true } : undefined);
@@ -506,6 +579,32 @@ export function createUsageSource(opts: {
         // A reading with no figure (the usage API answered 429, as Anthropic's does for an account at its limit, or was
         // unavailable) keeps the last figure: answering "no limits" for a full account is wrong (T3 showed "No limits reported").
         const prev = entries.get(key)?.value;
+        if (readStartedAt !== undefined && u) {
+          // Use one timestamp per request, even if writing the observation takes longer.
+          let reading = u;
+          if (!hasFigure(u)) {
+            const error = redactText(redactLinks(u.error ?? u.status));
+            const lastGood = shared && validGeminiObservation(identity, shared) && hasFigure(shared.reading) ? shared.reading : prev;
+            reading = lastGood && hasFigure(lastGood)
+              ? { ...lastGood, stale: true, error }
+              : { ...u, status: "unavailable", windows: [], error };
+          }
+          if (observedAtMs !== undefined) await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs, futureAtReadMs), undefined);
+          // The store can have a later result or more recent last-good windows.
+          const beforeLoad = entries.get(key);
+          const latest = await loadShared(provider, identity);
+          if (newerPublication()) return;
+          const predatesLocalObservation = observedAtMs === undefined && latest
+            && earliestLocalTime(latest) < readStartedAt;
+          if (latest && validGeminiObservation(identity, latest) && usableShared(provider, latest.reading)
+            && !predatesLocalObservation
+            && (observedAtMs === undefined || latest.observedAtMs === undefined || latest.observedAtMs >= observedAtMs)) {
+            useGeminiObservation(identity, latest, true, beforeLoad, false);
+          } else {
+            useGeminiObservation(identity, { reading, ageMs: now() - readStartedAt, observedAtMs }, false, beforeLoad);
+          }
+          return;
+        }
         // For claude, "rate-limited" with a figure is the usage endpoint's 429 backoff repeating the last good read: old
         // figures, so stale (shown, never refused on). Codex says "rate-limited" for a live reading at 100%: that one stands.
         const backoff = provider === "claude" && u?.status === "rate-limited";
@@ -542,8 +641,17 @@ export function createUsageSource(opts: {
 
   return {
     async get(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined> {
-      const e = entries.get(keyOf(provider, identity));
-      if (!e || now() - e.at >= ttl) void refresh(provider, identity);
+      const key = keyOf(provider, identity);
+      if (provider === "gemini" && opts.shared) {
+        // A different replica's refusal can supersede a local reading before its TTL expires.
+        const beforeLoad = entries.get(key);
+        const latest = await loadShared(provider, identity);
+        if (latest) useGeminiObservation(identity, latest, true, beforeLoad);
+      }
+      const e = entries.get(key);
+      const readAt = now();
+      if (!e || readAt - e.at >= ttl) void refresh(provider, identity);
+      if (provider === "gemini" && opts.shared && e && readAt - (e.freshnessAt ?? e.at) >= ttl && hasFigure(e.value)) return staleOf(e.value);
       return e?.value;
     },
     /** Publishes a confirmed direct reading locally and to the shared cache. */
@@ -561,10 +669,16 @@ export function createUsageSource(opts: {
       await guarded((s) => s.save(provider, identity, reading, age), undefined);
     },
     /** Fills the cache from shared readings at start (warm-up). A reading older than the ttl is shown stale and read again. Never overwrites an entry. */
-    seed(rows: Array<{ provider: GatewayProvider; identity: string; reading: PoolUsage; ageMs: number }>): void {
+    seed(rows: Array<SharedReading & { provider: GatewayProvider; identity: string }>): void {
       for (const r of rows) {
         const key = keyOf(r.provider, r.identity);
-        if (entries.has(key) || !hasFigure(r.reading)) continue;
+        if (entries.has(key)) continue;
+        if (r.provider === "gemini") {
+          if (r.ageMs < 0 && r.observedAtMs !== undefined) futureGemini.set(key, r.observedAtMs);
+          else useGeminiObservation(r.identity, r, true);
+          continue;
+        }
+        if (!hasFigure(r.reading)) continue;
         if (r.ageMs >= 0 && r.ageMs < ttl) entries.set(key, { value: r.reading, at: now() - r.ageMs + jitter() });
         else entries.set(key, { value: staleOf(r.reading), at: now() - ttl });
       }

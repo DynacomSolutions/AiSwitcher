@@ -611,8 +611,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let quietRefusals = false;
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
-  /** The upstream summary for the request log line. A Gemini call sends no `message`: Google's text can name the member's project, and `google` holds the reason and the cleaned detail. */
-  const upstreamForLog = (summary: UpstreamErrorSummary): UpstreamErrorSummary => (app.provider === "gemini" ? { type: summary.type, code: summary.code } : summary);
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
     // A replay of a held request, and a request that is about to be held, write no refusal row: the hold writes one row when it ends.
@@ -651,7 +649,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(upstream ? { upstream: upstreamForLog(upstream) } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: url.pathname } : {}), ...(tap ? { tap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
@@ -1500,7 +1499,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (!p.whole) return { quota: false, res: p.res };
     const limit = classifyGeminiError(429, p.bytes, deps.now().getTime());
     // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said.
-    const google = geminiRefusalLog(p.bytes, geminiCall.project);
+    const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
     log(JSON.stringify({ event: "gemini_refusal", app: app.name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(google ? { google } : {}) }));
     const headers = new Headers(p.res.headers);
     if (limit.kind === "quota") {
@@ -2142,7 +2141,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     up = p.res;
     const limit = p.whole ? classifyGeminiError(up.status, p.bytes, deps.now().getTime()) : { kind: "other" as const };
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
-    const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project) : undefined;
+    const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;
     if (limit.kind === "capacity") {
       // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer
@@ -2153,8 +2152,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     } else if (limit.kind === "suspended") geminiReason = "upstream_suspended";
     else if (limit.kind === "quota") geminiReason = "provider_quota";
     else if (limit.kind === "rate") geminiReason = "provider_rate_limit";
-    // Google refused with 403 VALIDATION_REQUIRED. Only reported: the answer passes through as it is, the
-    // member is not held or blocked, and the call is repeated at most once with `antigravity/1.0` (in `send`).
+    // Report the account validation refusal and relay the response unchanged.
     else if (up.status === 403 && p.whole && geminiValidationRequired(p.bytes)) geminiReason = "upstream_validation_required";
   }
   if (adapter.transformResponse && !refused) up = await adapter.transformResponse(up, { log, onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()) });

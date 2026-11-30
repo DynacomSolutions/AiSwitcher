@@ -332,32 +332,52 @@ function errorInfos(bytes: Uint8Array): Json[] {
   }
 }
 
-/** What Google said in a refused call: the status word, the `ErrorInfo` reason and a short, cleaned message. Never a token. */
+const GOOGLE_ERROR_STATUSES = new Set([
+  "ABORTED", "ALREADY_EXISTS", "CANCELLED", "DATA_LOSS", "DEADLINE_EXCEEDED", "FAILED_PRECONDITION", "INTERNAL",
+  "INVALID_ARGUMENT", "NOT_FOUND", "OUT_OF_RANGE", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED",
+  "UNAVAILABLE", "UNIMPLEMENTED", "UNKNOWN",
+]);
+const QUOTA_REFUSAL_REASONS = new Set([
+  "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "MODEL_CAPACITY_EXHAUSTED", "QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED",
+  "SERVICE_DISABLED", "SUBSCRIPTION_REQUIRED", "TOS_VIOLATION", "VALIDATION_REQUIRED",
+]);
+const reviewedCode = (value: unknown, allowed: ReadonlySet<string>): string | undefined =>
+  typeof value === "string" && allowed.has(value) ? value : undefined;
+
+const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALIDATION_REQUIRED";
+
+function parseGoogleErrorBody(text: string): Json | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
+    return isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The fields of a quota refusal that AIS can report. */
 export interface GoogleErrorDetail {
   status?: string;
   reason?: string;
-  message?: string;
-  /** True when the answer carries the `ErrorInfo.reason` `VALIDATION_REQUIRED`. Only reported, never explained to the owner. */
   validationRequired?: true;
+  missingScope?: true;
 }
 
-/** The one rule for a `VALIDATION_REQUIRED` answer: an `ErrorInfo` detail with this reason. Text in the message is never read. */
-const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALIDATION_REQUIRED";
-
-/**
- * A message with every token-shaped, address-shaped or project-shaped part removed, on one line, at most 200 characters. A Cloud Code
- * project id has 6 to 30 characters and a project number has 12 digits, so a length rule alone is not enough: the login's own
- * `projectId` is replaced wherever it appears, and so are the usual project forms (`projects/<x>`, `project=<x>`, the word after
- * `project `) and every run of 6 or more digits.
- */
-export function cleanGoogleMessage(text: string, projectId?: string): string {
-  return scrubGoogleText(text, projectId).slice(0, 200);
+export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
+  const err = parseGoogleErrorBody(text);
+  if (!err) return undefined;
+  const details = Array.isArray(err.details) ? err.details : [];
+  const status = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+  const validationRequired = details.some(isValidationInfo);
+  if (validationRequired) return { ...(status ? { status } : {}), reason: "VALIDATION_REQUIRED", validationRequired: true };
+  const reason = details.flatMap((d) => isObj(d) ? reviewedCode(d.reason, QUOTA_REFUSAL_REASONS) ?? [] : [])[0];
+  const missingScope = reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+    || (typeof err.message === "string" && /insufficient (?:authentication )?scopes?/i.test(err.message));
+  if (!status && !reason && !missingScope) return undefined;
+  return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(missingScope ? { missingScope: true } : {}) };
 }
 
-/**
- * `cleanGoogleMessage` without the length cut: tokens, addresses, project references and long ids removed, on one line. A link in a
- * message can carry an account id or a project id: it never stays.
- */
+/** Remove common identifiers from the non-validation model diagnostics. */
 function scrubGoogleText(text: string, projectId?: string): string {
   let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
@@ -376,35 +396,6 @@ function scrubGoogleText(text: string, projectId?: string): string {
     .replace(/\d{6,}/g, "<number>")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/**
- * The `error.status`, the first `ErrorInfo.reason` and the first 200 characters of `error.message` of a Google error body. Returns
- * undefined when the body is not a Google error with at least one of the three. Status and reason must be plain upper-case words.
- * `projectId` (the login's own) is removed from the message.
- */
-export function googleErrorDetail(text: string, projectId?: string): GoogleErrorDetail | undefined {
-  try {
-    const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
-    const err = isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
-    if (!err) return undefined;
-    const word = (v: unknown): string | undefined => (typeof v === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(v) ? v : undefined);
-    const status = word(err.status);
-    const info = (Array.isArray(err.details) ? err.details : []).find((d): d is Json => isObj(d) && typeof d.reason === "string" && word(d.reason) !== undefined);
-    const reason = info ? word(info.reason) : undefined;
-    const validationRequired = (Array.isArray(err.details) ? err.details : []).some(isValidationInfo);
-    // The text of a VALIDATION_REQUIRED answer asks the owner to verify the account: it is never kept.
-    const message = !validationRequired && typeof err.message === "string" ? cleanGoogleMessage(err.message, projectId) : "";
-    if (!status && !reason && !message) return undefined;
-    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}), ...(validationRequired ? { validationRequired: true as const } : {}) };
-  } catch {
-    return undefined;
-  }
-}
-
-/** True when a refused call says the token lacks a scope: only a new sign-in helps. */
-export function missingScope(d: GoogleErrorDetail | undefined): boolean {
-  return d !== undefined && (d.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || /insufficient (?:authentication )?scopes?/i.test(d.message ?? ""));
 }
 
 /** True when a Google error body is `VALIDATION_REQUIRED`. Not a quota or a ban answer. */
@@ -707,39 +698,6 @@ export function jsonShape(body: unknown): string[] {
   return [...paths].sort().map((p) => p.replace(/[^\w.\[\]{}:()<>-]/g, "?").slice(0, 80));
 }
 
-/** One model's quota window from `fetchAvailableModels`. `remaining` is absent when the share is unknown (display only, never a figure). */
-export interface GeminiModelQuota {
-  model: string;
-  /** The model's display name in the answer, when it differs from the id. */
-  displayName?: string;
-  remaining?: number;
-  resetsAt?: string;
-}
-
-/**
- * The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served.
- * It follows the same zero rule as the summary (`inferRemaining`): a missing figure is 0 only when another model states its figure under
- * `remainingFraction` and this model has a future reset and no other key that could be a figure; else the share is unknown. A model
- * with neither figure nor reset is left out.
- */
-export function parseModelQuota(body: unknown, now: number = Date.now()): GeminiModelQuota[] | undefined {
-  if (!isObj(body) || !isObj(body.models)) return undefined;
-  const entries = Object.entries(body.models).filter((e): e is [string, Json & { quotaInfo: Json }] => isObj(e[1]) && isObj(e[1].quotaInfo));
-  const fieldProved = entries.some(([, v]) => Number.isFinite(statedRemaining(v.quotaInfo)));
-  const out: GeminiModelQuota[] = [];
-  for (const [key, value] of entries) {
-    const q = value.quotaInfo;
-    const resetsAt = instantOf(q.resetTime ?? q.reset_time);
-    const frac = inferRemaining(q, resetsAt, fieldProved, now);
-    const known = Number.isFinite(frac);
-    if (!known && resetsAt === undefined) continue;
-    const model = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
-    const displayName = typeof value.displayName === "string" && value.displayName.trim() !== "" && value.displayName !== model ? value.displayName.trim().slice(0, 80) : undefined;
-    out.push({ model, ...(displayName ? { displayName } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) });
-  }
-  return out;
-}
-
 /** The upstream request of the quota summary. */
 export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";
 
@@ -749,38 +707,30 @@ const SAFE_DETAIL_KEY = /^@?[A-Za-z_][A-Za-z0-9_]{0,40}$/;
 /** A link in text as its host only: the path, the query and the fragment (which may carry a token or an id) are dropped. */
 const linksToHost = (text: string): string => text.replace(/\bhttps?:\/\/([^\s/?#"'<>)\]\\]+)[^\s"'<>)\]\\]*/gi, "$1");
 
-/**
- * The full `error.details` array of a Google error body, cleaned for one log line: every link is cut to its host, tokens, addresses,
- * project references and long ids are removed (`scrubGoogleText`), a key that is not a plain identifier shows as `<key>`, a number of 6 or more digits
- * shows as `<number>`. At most depth 6, 30 keys for each object, 20 entries for each list, 300 characters for each text and 4 KiB in all.
- * Undefined when the body is not a Google error with a details list.
- */
-export function redactedErrorDetails(text: string, projectId?: string): unknown[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.slice(0, 64 * 1024));
-  } catch {
-    return undefined;
-  }
-  if (!isObj(parsed) || !isObj(parsed.error) || !Array.isArray(parsed.error.details)) return undefined;
-  const clean = (v: unknown, depth: number): unknown => {
-    if (typeof v === "string") return scrubGoogleText(linksToHost(v), projectId).slice(0, 300);
-    if (typeof v === "number") return Math.abs(v) >= 100000 ? "<number>" : v;
-    if (typeof v === "boolean" || v === null) return v;
-    if (depth >= 6) return "<deep>";
-    if (Array.isArray(v)) return v.slice(0, 20).map((n) => clean(n, depth + 1));
-    if (isObj(v)) return Object.fromEntries(Object.entries(v).slice(0, 30).map(([k, n]) => [SAFE_DETAIL_KEY.test(k) ? k : "<key>", clean(n, depth + 1)]));
-    return "<value>";
-  };
-  const out: unknown[] = [];
-  for (const d of parsed.error.details.slice(0, 20)) {
-    out.push(clean(d, 1));
-    if (JSON.stringify(out).length > 4096) {
-      out.pop();
-      break;
-    }
-  }
-  return out;
+interface QuotaRefusalDetail {
+  reason?: string;
+  quotaResetDelaySecs?: number;
+  retryDelaySecs?: number;
+}
+
+/** Keep reviewed reason codes and numeric durations from named quota fields. */
+export function quotaRefusalDetails(text: string): QuotaRefusalDetail[] {
+  return reviewedQuotaDetails(parseGoogleErrorBody(text)?.details);
+}
+
+function reviewedQuotaDetails(details: unknown): QuotaRefusalDetail[] {
+  if (!Array.isArray(details)) return [];
+  return details.slice(0, 20).filter(isObj).flatMap((d) => {
+    const reason = reviewedCode(d.reason, QUOTA_REFUSAL_REASONS);
+    const quotaResetDelaySecs = isObj(d.metadata) ? parseGoogleDuration(d.metadata.quotaResetDelay) : undefined;
+    const retryDelaySecs = parseGoogleDuration(d.retryDelay);
+    if (!reason && quotaResetDelaySecs === undefined && retryDelaySecs === undefined) return [];
+    return [{
+      ...(reason ? { reason } : {}),
+      ...(quotaResetDelaySecs !== undefined ? { quotaResetDelaySecs } : {}),
+      ...(retryDelaySecs !== undefined ? { retryDelaySecs } : {}),
+    }];
+  });
 }
 
 /** A plain duration (`3.5s`) or an ISO instant: the only metadata values of a refusal that keep their digits in the log. */
@@ -798,6 +748,7 @@ export interface GeminiRefusalLog {
   /** `ErrorInfo.metadata` entries whose key is not private, each value cleaned (timings such as `quotaResetDelay` keep their digits). */
   metadata?: Record<string, string>;
   retryDelaySecs?: number;
+  quotaResetDelaySecs?: number;
   violations?: Array<{ subject?: string; description?: string; quotaMetric?: string; quotaId?: string }>;
 }
 
@@ -808,18 +759,29 @@ const cleanLogText = (v: unknown, projectId: string | undefined, max: number): s
  * `RetryInfo.retryDelay` and the `QuotaFailure` violations (the subject is cut to its kind when it names a project or an account).
  * `projectId` (the login's own) is removed from every text. Undefined when the body is not a Google error with any of these.
  */
-export function geminiRefusalLog(bytes: Uint8Array, projectId?: string): GeminiRefusalLog | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
-  } catch {
-    return undefined;
+export function geminiRefusalLog(bytes: Uint8Array, projectId?: string, method?: string): GeminiRefusalLog | undefined {
+  const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
+  const err = parseGoogleErrorBody(text);
+  if (!err) return undefined;
+  const validationRequired = Array.isArray(err.details) && err.details.some(isValidationInfo);
+  if (method === GEMINI_QUOTA_METHOD || validationRequired) {
+    const status = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+    const details = reviewedQuotaDetails(err.details);
+    const reason = validationRequired ? "VALIDATION_REQUIRED" : details.find((d) => d.reason !== undefined)?.reason;
+    const retryDelaySecs = details.find((d) => d.retryDelaySecs !== undefined)?.retryDelaySecs;
+    const quotaResetDelaySecs = details.find((d) => d.quotaResetDelaySecs !== undefined)?.quotaResetDelaySecs;
+    if (!status && !reason && retryDelaySecs === undefined && quotaResetDelaySecs === undefined) return undefined;
+    return {
+      ...(status ? { status } : {}),
+      ...(reason ? { reason } : {}),
+      ...(retryDelaySecs !== undefined ? { retryDelaySecs } : {}),
+      ...(quotaResetDelaySecs !== undefined ? { quotaResetDelaySecs } : {}),
+    };
   }
-  if (!isObj(parsed) || !isObj(parsed.error)) return undefined;
   const out: GeminiRefusalLog = {};
-  const status = parsed.error.status;
+  const status = err.status;
   if (typeof status === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(status)) out.status = status;
-  const details = Array.isArray(parsed.error.details) ? parsed.error.details.filter(isObj).slice(0, 20) : [];
+  const details = Array.isArray(err.details) ? err.details.filter(isObj).slice(0, 20) : [];
   for (const d of details) {
     if (typeof d.reason === "string" && out.reason === undefined && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
       out.reason = d.reason;
