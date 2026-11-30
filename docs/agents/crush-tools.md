@@ -567,6 +567,7 @@ request path, not only from the app's style (`effectiveStyle` in `src/gateway/ro
 family. Other paths keep the app's style. Reason: the T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI
 chat client) uses the Anthropic-style pool app `agents-zai`. Its chat request reached `.../api/anthropic/chat/completions`
 and the turn failed with `Incomplete model stream: no supported terminal reason`. No gateway app was changed for the fix.
+(Since 30 Nov 2026 that instance runs the ZCode CLI, which uses the Anthropic family, `/v1/messages`; the rule stays for other clients.)
 Tests: `test/gateway/zai-path-family.test.ts`.
 
 ### ali removed (30 Nov 2026)
