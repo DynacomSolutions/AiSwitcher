@@ -18,3 +18,15 @@ export function localMonthStartDay(now: Date): string {
 export function localNextDay(now: Date): string {
   return localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
 }
+
+/**
+ * The exclusive end day of a Cost Explorer window that runs through today: the later of the local day after `now` and the UTC day after
+ * `now`, as `YYYY-MM-DD`. Cost Explorer buckets are UTC days. West of UTC, between UTC midnight and local midnight, the UTC day is already
+ * the next one, and its bucket must stay in. East of UTC the local day is the later one, and the end never equals a start on the 1st
+ * (Cost Explorer refuses an empty window).
+ */
+export function costExplorerEndDay(now: Date): string {
+  const local = localNextDay(now);
+  const utc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString().slice(0, 10);
+  return local > utc ? local : utc;
+}

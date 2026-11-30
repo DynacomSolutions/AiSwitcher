@@ -9,7 +9,7 @@ import { periodStartForTimeUnit, chooseBudget, budgetSnapshotsFromWires, compute
 import { isRetired } from "../identities/retired.ts";
 import { resolveGuardAccounts, type GuardAccount } from "./accounts.ts";
 import { estimateIdentityLocalSpend } from "../shared/local-spend.ts";
-import { localDay, localNextDay } from "../shared/local-day.ts";
+import { costExplorerEndDay, localDay } from "../shared/local-day.ts";
 
 /**
  * One full spend-guard cycle: per AWS account, fetch THIS cycle's real
@@ -86,9 +86,9 @@ export async function runSpendGuardCycle(deps: SpendCycleDeps = {}): Promise<Spe
       if (budgetFetch.error === undefined) {
         try {
           const api = deps.costExplorer ?? defaultCostExplorerApi(account.profile);
-          // Local calendar days, as the period start is a local date: an ISO (UTC) day is a day off east of UTC.
+          // The start is a local date (an ISO slice is a day off east of UTC). The end is exclusive and covers today's UTC bucket too.
           const start = localDay(periodStart);
-          const end = localNextDay(now);
+          const end = costExplorerEndDay(now);
           const wire = await api.getCostAndUsage("DAILY", start, end);
           realReportedUsd = sumCostExplorerBuckets(wire);
         } catch (err) {

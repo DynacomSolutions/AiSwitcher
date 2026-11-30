@@ -164,8 +164,12 @@ describe("runSpendGuardCycle", () => {
     ["Asia/Bangkok", [2026, 11, 31, 23, 30], "2026-12-01", "2027-01-01"],
     ["Asia/Bangkok", [2026, 0, 1, 0, 15], "2026-01-01", "2026-01-02"],
     ["America/New_York", [2026, 8, 10, 12, 0], "2026-09-01", "2026-09-11"],
-    ["America/New_York", [2026, 8, 30, 23, 30], "2026-09-01", "2026-10-01"],
-    ["America/New_York", [2026, 11, 31, 23, 30], "2026-12-01", "2027-01-01"],
+    // West of UTC, late in the local day, the UTC day is already the next one: its bucket stays in the window.
+    ["America/New_York", [2026, 8, 30, 23, 30], "2026-09-01", "2026-10-02"],
+    ["America/New_York", [2026, 11, 31, 23, 30], "2026-12-01", "2027-01-02"],
+    ["America/New_York", [2026, 8, 10, 21, 0], "2026-09-01", "2026-09-12"],
+    ["Asia/Bangkok", [2026, 8, 1, 0, 1], "2026-09-01", "2026-09-02"],
+    ["Asia/Bangkok", [2026, 0, 1, 0, 1], "2026-01-01", "2026-01-02"],
     ["America/New_York", [2026, 0, 1, 0, 15], "2026-01-01", "2026-01-02"],
   ] as const)("%s, local %j: the Cost Explorer window is the local month start to the local day after today (end exclusive)", async (tz, parts, start, end) => {
     const seen: Array<[string, string]> = [];
@@ -185,6 +189,30 @@ describe("runSpendGuardCycle", () => {
       );
     });
     expect(seen).toEqual([[start, end]]);
+  });
+});
+
+describe("Cost Explorer window end", () => {
+  test.each([
+    ["Asia/Bangkok", [2026, 8, 1, 0, 1]], // 17:01Z on 31 Aug: the UTC day after is the 1st, the same as the start
+    ["Asia/Bangkok", [2026, 0, 1, 0, 1]],
+    ["Pacific/Kiritimati", [2026, 8, 1, 0, 1]],
+    ["America/New_York", [2026, 8, 1, 0, 1]],
+    ["America/New_York", [2026, 8, 30, 23, 30]],
+    ["UTC", [2026, 8, 1, 0, 0]],
+  ] as const)("%s, local %j: the start is before the end, and the end is not before the UTC day after now", async (tz, parts) => {
+    const seen: Array<[string, string]> = [];
+    let utcNext = "";
+    await withTzAsync(tz, async () => {
+      const [y, mo, d, h, mi] = parts;
+      const now = new Date(y, mo, d, h, mi, 0);
+      utcNext = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)).toISOString().slice(0, 10);
+      await runSpendGuardCycle(cycleDeps({ now: () => now, costExplorer: { getCostAndUsage: async (_g, s, e) => (seen.push([s, e]), { ResultsByTime: [] }) } }));
+    });
+    expect(seen).toHaveLength(1);
+    const [s, e] = seen[0]!;
+    expect(s < e).toBe(true);
+    expect(e >= utcNext).toBe(true);
   });
 });
 
