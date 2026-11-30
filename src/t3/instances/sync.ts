@@ -272,7 +272,9 @@ async function cleanRetainedGemini(c: Ctx, id: string, disable: boolean): Promis
     const gatewayMode = entry.driver === "acpRegistry" && JSON.stringify(config?.commandArgs) === JSON.stringify(AGY_GATEWAY_COMMAND_ARGS);
     const environment = keepAgyEnvironment(entry, (name) => !isAgyOverrideVariable(name) || (gatewayMode && name === AGY_GATEWAY_ENV.url && !disable));
     const { apiKey: _apiKey, ...configWithoutKey } = config ?? {};
-    return { ...entry, ...(disable ? { enabled: false } : {}), ...(config ? { config: configWithoutKey } : {}), ...(Array.isArray(entry.environment) ? { environment } : {}) };
+    // An ACP entry that is not in gateway mode (an earlier Google form) must not stay enabled without its proxy. Native and gateway-form entries keep their state.
+    const googleForm = entry.driver === "acpRegistry" && !gatewayMode;
+    return { ...entry, ...(disable || googleForm ? { enabled: false } : {}), ...(config ? { config: configWithoutKey } : {}), ...(Array.isArray(entry.environment) ? { environment } : {}) };
   });
 }
 
@@ -617,6 +619,8 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     if (p.provider === "gemini" && entry && item && (item.status === "current" || item.status === "updated" || item.status === "created") && !agyInstanceEnabled(entry)) {
       item.status = "skipped";
       item.detail = AGY_DISABLED_DETAIL;
+      // A disabled entry is never launched: it gets no token file.
+      readyApps.delete(p.app);
     }
   }
   // T3 Code lists the instances in key order. Reorder pools first in all modes.

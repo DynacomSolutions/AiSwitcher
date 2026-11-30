@@ -269,6 +269,8 @@ describe("native gemini sync", () => {
     const items = await run([POOL], { env: nativeEnv });
     expect(items.find((item) => item.id === POOL_ID)).toMatchObject({ status: "failed", detail: expect.stringContaining("Google login file") });
     expect((await entryOf(POOL_ID)).environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: "agents-gemini", sensitive: false }]);
+    // A native entry keeps its state on a failed path.
+    expect((await entryOf(POOL_ID)).enabled).toBe(true);
     expect(await readFile(login, "utf8")).toBe("{}");
   });
 

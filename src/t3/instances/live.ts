@@ -141,6 +141,8 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
     if ((!row.id.startsWith("t3-gemini-") && row.id !== AGY_NATIVE_BIN_ENV) || row.verdict === "pass") continue;
     const index = items.findIndex((i) => i.id === row.id);
     const item = items[index];
+    // The sync already checked a disabled entry with every rule but the token mount. It gets no token file, so the audit finds no mount for it.
+    if (item?.status === "skipped" && item.detail === AGY_DISABLED_DETAIL) continue;
     if (row.reason === AGY_DISABLED_REASON) {
       // A disabled Gemini entry is the user's choice: skipped, never failed (a failure count feeds an alert).
       if (index === -1) items.push({ id: row.id, status: "skipped", detail: AGY_DISABLED_DETAIL });

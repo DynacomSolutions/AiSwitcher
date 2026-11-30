@@ -43,6 +43,12 @@ const resetSettings = async (): Promise<void> => {
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
   await writeFile(settingsPath, "{}\n", { mode: 0o600 });
 };
+/** A failed run disables an entry that still has the Google form. An operator (or a later healthy run of a new entry) enables it again. */
+const reenable = async (id: string): Promise<void> => {
+  const state = await settings();
+  state.providerInstances[id].enabled = true;
+  await writeFile(settingsPath, JSON.stringify(state));
+};
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
 const settingsFileOf = (id: string) => join(folderOf(id), "antigravity-acp", "settings.json");
 const loginFileOf = (id: string) => join(folderOf(id), "antigravity-cli", "antigravity-oauth-token");
@@ -187,7 +193,9 @@ describe("gemini sync, Google form", () => {
     expect((await run([POOL], { ...noToken, check: true }))[0]).toMatchObject({ status: "failed", detail: "no gateway token for app agents-gemini" });
     expect(await readFile(settingsPath, "utf8")).toBe(before);
     expect((await run([POOL], noToken))[0]).toMatchObject({ status: "failed" });
-    expect(await entryOf(POOL_ID)).toEqual({ ...old, environment: old.environment.slice(0, -1) });
+    // A Google-form entry that fails stays without its proxy variables and is disabled.
+    expect(await entryOf(POOL_ID)).toEqual({ ...old, enabled: false, environment: old.environment.slice(0, -1) });
+    await reenable(POOL_ID);
     expect((await run([POOL]))[0]?.status).toBe("current");
   });
 
@@ -266,9 +274,11 @@ describe("gemini sync, Google form", () => {
     await writeFile(history, "synthetic history");
     await mkdir(path);
     expect((await run([PIN], gateway))[0]?.status).toBe("failed");
-    expect(await entryOf(PIN_ID)).toEqual(before);
+    // The entry of the earlier Google form is disabled, and nothing else of it changes.
+    expect(await entryOf(PIN_ID)).toEqual({ ...before, enabled: false });
     expect(await readFile(history, "utf8")).toBe("synthetic history");
     await rm(path, { recursive: true });
+    await reenable(PIN_ID);
     expect((await run([PIN], gateway))[0]?.status).toBe("updated");
     expect((await run([PIN], gateway))[0]?.status).toBe("current");
   });
@@ -350,6 +360,7 @@ describe("gemini sync, Google form", () => {
     } finally {
       await chmod(parent, 0o700);
     }
+    await reenable(POOL_ID);
     expect((await run([POOL]))[0]?.status).toBe("current");
   });
 
@@ -358,16 +369,16 @@ describe("gemini sync, Google form", () => {
     const dir = join(loginFileOf(POOL_ID), "..");
     await mkdir(join(dir, ".."), { recursive: true });
     await writeFile(dir, "synthetic obstruction");
-    const before = await readFile(settingsPath, "utf8");
     for (const flags of [{}, { check: true }, { onlyMissing: true }]) {
       const item = (await run([POOL], flags))[0]!;
       expect(item.status).toBe("failed");
       expect(item.detail).toBe("Gemini profile directory antigravity-cli is not usable");
     }
-    expect((await audit([POOL]))[0]).toMatchObject({ verdict: "fail", reason: "Gemini profile directory antigravity-cli is not usable" });
-    expect(await readFile(settingsPath, "utf8")).toBe(before);
+    expect((await audit([POOL]))[0]).toMatchObject({ verdict: "fail", reason: expect.stringContaining("Gemini profile directory antigravity-cli is not usable") });
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
     expect(await readFile(dir, "utf8")).toBe("synthetic obstruction");
     await rm(dir);
+    await reenable(POOL_ID);
     expect((await run([POOL]))[0]?.status).toBe("current");
     expect((await audit([POOL]))[0]?.verdict).toBe("pass");
   });
@@ -502,6 +513,40 @@ describe("failed Gemini entries keep no proxy variable (review of PR 1086)", () 
     const before = await readFile(settingsPath, "utf8");
     expect((await run([archive], { check: true, tokenFor: async () => APP_KEY })).find((item) => item.id === PIN_ID)?.status).toBe("failed");
     expect(await readFile(settingsPath, "utf8")).toBe(before);
+  });
+
+  test("a Google-form entry of an earlier run is disabled and loses its proxy variables when its run fails", async () => {
+    // Missing token.
+    await run([POOL]);
+    await poison(POOL_ID);
+    expect((await entryOf(POOL_ID)).config.commandArgs).toEqual(argsOf("agents-gemini", folderOf(POOL_ID)));
+    const missing = (await run([POOL], { tokenFor: async () => undefined })).find((item) => item.id === POOL_ID);
+    expect(missing).toMatchObject({ status: "failed", detail: "no gateway token for app agents-gemini" });
+    expect((await entryOf(POOL_ID)).enabled).toBe(false);
+    await noProxy(POOL_ID);
+    // Wrong app family.
+    await run([PIN]);
+    await poison(PIN_ID);
+    const archive = app("t3-gemini-archive", { kind: "pin", identity: "org" });
+    expect((await run([archive], { tokenFor: async () => APP_KEY })).find((item) => item.id === PIN_ID)?.status).toBe("failed");
+    expect((await entryOf(PIN_ID)).enabled).toBe(false);
+    await noProxy(PIN_ID);
+  });
+
+  test("a gateway-form entry on a failed path keeps its state: still enabled, no proxy variable, URL kept", async () => {
+    const gateway = { env: { [GATE]: "0" } };
+    await run([PIN], gateway);
+    await poison(PIN_ID);
+    expect((await entryOf(PIN_ID)).config.commandArgs).toEqual(["acp"]);
+    const archive = app("t3-gemini-archive", { kind: "pin", identity: "org" });
+    for (const [apps, extra] of [[[PIN], { tokenFor: async () => undefined }], [[archive], { tokenFor: async () => APP_KEY }]] as const) {
+      await poison(PIN_ID);
+      expect((await run([...apps], { ...gateway, ...extra })).find((item) => item.id === PIN_ID)?.status).toBe("failed");
+      const entry = await entryOf(PIN_ID);
+      expect(entry.enabled).toBe(true);
+      await noProxy(PIN_ID);
+      expect(envOf(entry).AGY_LLM_GATEWAY_URL?.value).toBe(`${ROOT}/t3-gemini-org`);
+    }
   });
 
   test("an unknown login file fails the run and still removes every proxy variable", async () => {

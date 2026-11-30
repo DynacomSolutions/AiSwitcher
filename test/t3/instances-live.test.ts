@@ -240,15 +240,25 @@ test("a Gemini entry that the user disabled is skipped in a live run, not failed
   const run = (extra: Partial<Parameters<typeof syncT3InstancesLive>[1]> = {}) => syncT3InstancesLive({ ...deps(), fetch }, { ...options, ...extra });
   expect((await run()).find((i) => i.id === "t3-gemini-pool-acp")?.status).toBe("created");
   const settingsPath = join(home, ".t3", "userdata", "settings.json");
+  const mount = join(tokenDir, app.name);
+  expect(await readFile(mount, "utf8")).toBe(`${token}\n`);
+  await rm(mount);
   const state = JSON.parse(await readFile(settingsPath, "utf8"));
   state.providerInstances["t3-gemini-pool-acp"].enabled = false;
   state.providerInstances["t3-gemini-pool-acp"].environment.push({ name: "HTTPS_PROXY", value: "http://proxy.example", sensitive: false });
   await writeFile(settingsPath, JSON.stringify(state));
-  for (const extra of [{}, {}, { check: true }]) {
+  for (const extra of [{}, {}]) {
     const items = await run(extra);
     expect(items.find((i) => i.id === "t3-gemini-pool-acp")).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
     expect(items.some((i) => i.status === "failed")).toBe(false);
+    // A disabled entry is never launched: its token file is not staged.
+    await expect(stat(mount)).rejects.toThrow();
   }
+  // A dry run reads the mount, so it needs the file that an earlier run left.
+  await writeFile(mount, `${token}\n`, { mode: 0o600 });
+  const dry = await run({ check: true });
+  expect(dry.find((i) => i.id === "t3-gemini-pool-acp")).toMatchObject({ status: "skipped", detail: expect.stringContaining("disabled in T3") });
+  expect(dry.some((i) => i.status === "failed")).toBe(false);
   const entry = JSON.parse(await readFile(settingsPath, "utf8")).providerInstances["t3-gemini-pool-acp"];
   expect(entry.enabled).toBe(false);
   expect(JSON.stringify(entry)).not.toContain("PROXY");

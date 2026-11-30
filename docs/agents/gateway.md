@@ -392,7 +392,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   writes a proxy variable, so the sync never writes a Google-form entry (owner rule, 30 Nov 2026). `AIS_GATEWAY_AGY_PASSTHROUGH` no longer selects a form.
   In a pod with the value `1`, the sync ignores it, writes the gateway form and prints one warning line that names the variable (item id
   `AIS_GATEWAY_AGY_PASSTHROUGH`, status `skipped`, no token and no URL). Remove the variable from the deployment.
-  A Google-form entry that an earlier run wrote moves to the gateway form and loses its proxy variables.
+  A Google-form entry that an earlier run wrote moves to the gateway form and loses its proxy variables when the run succeeds. When the run fails for that id,
+  the run removes its proxy variables and sets `enabled: false` (the entry keeps its Google-form arguments but cannot start). A later successful run
+  rewrites it in the gateway form and keeps `enabled: false`, because the sync cannot tell its own disable from the user's: enable it again in T3.
+  A gateway-form or native entry on a failed path keeps its enabled state.
   On a host, direct ACP fails with the prerequisite text below and the sync writes no Google-form entry there either. Only unit tests reach the Google-form
   code, through the test-only option `googleForm` (no variable, flag or CLI path sets it).
   The text below describes the argument list of that retired form.
@@ -512,7 +515,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   every 300 s and a failure count feeds an alert. The run still removes proxy variables and credentials from it and never enables it. The standalone
   `--audit` still lists it as `fail` with the reason `Gemini instance is disabled in T3`.
   The T3 settings guard of Gemini sync ("T3 settings changed during Gemini sync") covers the Gemini entries only. A T3 edit to another provider's entry
-  during a run does not fail the run. Token files are staged for every planned app, as before, except a Gemini app whose entry failed or was skipped.
+  during a run does not fail the run. Token files are staged for every planned app, as before, except a Gemini app whose entry failed or was skipped (a user-disabled entry gets no token file, and the live audit does not fail it for that).
   `--check` writes nothing and validates the live Gemini token mount. `--only-missing` applies Gemini launch repairs and preserves unrelated settings.
   A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
