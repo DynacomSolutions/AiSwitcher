@@ -2,7 +2,7 @@
 // A new app of a known provider gives its instances with no code change. Pattern (the one `src/t3/favourites/mapping.ts` reads):
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
-//   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
+//   grok:          `t3-grok-<x>` on T3's native `grok` driver only (the earlier ACP twin `t3-grok-<x>-acp` is removed by the sync)
 //   kimi, zai, gemini: ACP only, `t3-<provider>-<x>-acp`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
@@ -19,7 +19,7 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
 
 export interface PlannedInstance {
   id: string;
@@ -41,7 +41,7 @@ const PROVIDERS: Record<string, ProviderShape> = {
   claude: { kinds: [{ kind: "claude", suffix: "" }], barePool: true },
   codex: { kinds: [{ kind: "codex", suffix: "" }], barePool: true },
   opencode: { kinds: [{ kind: "opencode", suffix: "" }] },
-  grok: { kinds: [{ kind: "grok", suffix: "" }, { kind: "acp-grok", suffix: "-acp" }] },
+  grok: { kinds: [{ kind: "grok", suffix: "" }] },
   kimi: { kinds: [{ kind: "acp-kimi", suffix: "-acp" }] },
   zai: { kinds: [{ kind: "acp-zai", suffix: "-acp" }] },
   gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
@@ -100,6 +100,12 @@ export function isManagedInstanceId(id: string): boolean {
   return true;
 }
 
+/** The id of the ACP twin that an earlier release made for a Grok instance (`t3-grok-<x>-acp`), or undefined for any other id. */
+export function grokTwinNative(id: string): string | undefined {
+  const m = /^(t3-grok-[A-Za-z0-9][A-Za-z0-9._-]*)-acp$/.exec(id);
+  return m?.[1];
+}
+
 /** The instance ids for a provider and a pool (`who` = "pool") or identity, best first. Empty for an unknown provider. */
 export function instanceIdsFor(provider: string, who: string): string[] {
   const shape = PROVIDERS[provider];
@@ -115,8 +121,11 @@ export function parseInstanceId(id: string): { provider: string; who: string } |
   // Lenient on the identity part (T3 and the favourites accept `+`, `:` and `@`): only the sync's removal rule is strict (`isManagedInstanceId`).
   const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai|gemini)-/.test(id) && !id.endsWith("-acp"));
   if (!known || /^t3-claude-(?:kimi|zai)(?:-|$)/.test(id)) return undefined;
+  // The removed Grok ACP twin still maps to the Grok instance it twinned (a favourite of it follows the native instance).
+  const twin = grokTwinNative(id);
+  if (twin) return { provider: "grok", who: twin.slice("t3-grok-".length) };
   for (const [provider, shape] of Object.entries(PROVIDERS)) {
-    // Longest suffix first, so `t3-grok-x-acp` is the ACP twin of `t3-grok-x`.
+    // Longest suffix first.
     for (const k of [...shape.kinds].sort((a, b) => b.suffix.length - a.suffix.length)) {
       const prefix = shape.barePool && id === `${provider}-pool${k.suffix}` ? `${provider}-` : `t3-${provider}-`;
       if (!id.startsWith(prefix) || !id.endsWith(k.suffix) || id.length <= prefix.length + k.suffix.length) continue;

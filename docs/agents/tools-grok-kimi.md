@@ -198,16 +198,21 @@ Proved facts (API-key mode):
   and other `x-grok-*` headers.
 - Errors on `POST /chat/completions`: a 429 gets one retry after about 2.3 s, then grok
   exits 1. A 401, a 403 and a 404 get no retry. A 404 on `chat/completions` is the live
-  fault of row 25.457: T3 set both variables to the bare app URL, so the gateway sent the
+  fault of row 25.457: T3 set the xAI variable to the bare app URL, so the gateway sent the
   xAI paths to the chat proxy host, where nginx answered 404.
 - Risk: when `GET <xai>/models` fails, grok falls back to its embedded `grok-4.6` and sends
   the chat turn through `/responses` on the chat proxy. The xAI model list must work.
 
 Design (the gateway fix):
 
-- T3 sets two values (`src/t3/instances/sync.ts`, the `acp-grok` branch of `applyAcp`):
-  `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` and
-  `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`.
+- The native `grok` instance (`src/identities/t3-instance.ts`, grok branch; the sync calls it) holds
+  `GROK_XAI_API_BASE_URL=<app URL>/xai/v1` and never `GROK_CLI_CHAT_PROXY_BASE_URL`. The host launcher derives
+  `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` from it for the grok process only. In a pod agent-run sets it, and the
+  entry names the agent-run `grok` shim directly (no launcher, no token file, no key).
+- Why the chat-proxy variable stays out of the entry: T3 reads Grok limits only when the instance environment holds none of the names
+  of `GROK_BLOCKING_ENV` (`src/identities/t3-usage-credentials.ts`). T3 keeps its Grok limit panel (owner order). `test/t3/instances-sync-grok.test.ts`
+  fails if a blocking name enters a native grok entry. There is no ACP twin: the sync removes a leftover
+  `t3-grok-<x>-acp` and enables the native instance when the twin was enabled (`src/t3/instances/sync.ts`).
 - The gateway routes by app path prefix (`grokHostOf` and `grokHostRoute` in
   `src/gateway/routes.ts`). `/xai/<rest>` goes to `https://api.x.ai/v1/<rest>` and
   `/cli-chat-proxy/<rest>` to `https://cli-chat-proxy.grok.com/v1/<rest>`. The two bases are
@@ -218,8 +223,8 @@ Design (the gateway fix):
   side daily limit); a POST of `/responses` or `/chat/completions` is a model call (model
   from the body, ledger, caps, pool pick and failover).
 - The bare form (an instance whose two variables are the bare app URL) keeps its behaviour:
-  every path goes to the chat proxy, and no path selects the xAI API. The built-in grok
-  driver (`t3-grok-<identity>`) keeps the bare app URL.
+  every path goes to the chat proxy, and no path selects the xAI API. No T3 instance uses it
+  now; older entries move to the two prefixes at the next sync.
 - Tests: `test/gateway/grok-two-hosts.test.ts` and `test/t3/instances-sync-grok.test.ts`.
 
 Not proved:

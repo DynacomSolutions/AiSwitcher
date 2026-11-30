@@ -11,7 +11,7 @@ import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type In
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { grokTwinNative, isManagedInstanceId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
 import { AGY_BINARY, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxyEntries, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -65,7 +65,6 @@ export interface SyncItem {
 
 const ACP_AGENT: Record<string, { agentId: string; label: string; binary: string }> = {
   "acp-kimi": { agentId: "kimi-code", label: "Kimi", binary: "kimi" },
-  "acp-grok": { agentId: "grok-build", label: "Grok", binary: "grok" },
   "acp-zai": { agentId: "glm-acp-agent", label: "Z.AI", binary: "zai" },
   // Gemini runs the Antigravity CLI (`agy acp`) as a local ACP command, not a registry agent (see ./agy.ts). Its entry is built apart.
   "acp-gemini": { agentId: "agy", label: "Gemini", binary: AGY_BINARY },
@@ -186,7 +185,8 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
     case "claude":
       return viaWriter("claude", { source: await claudeSource(c, p.id) });
     case "grok":
-      return viaWriter("grok");
+      // A pod runs the real grok in the agent pod through the agent-run shim: the entry names the shim, no launcher and no token.
+      return viaWriter("grok", c.flavour === "pod" ? { agentPod: true } : {});
     case "opencode":
       if (c.flavour === "host") return viaWriter("opencode");
       return applyOpencodePod(c, p);
@@ -314,11 +314,6 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
       }
       else details.push("no connect proxy URL known: set AIS_GATEWAY_CONNECT_PROXY_URL, or agy's call to Google is not blocked");
     }
-  } else if (p.kind === "acp-grok") {
-    // Grok keeps each base URL as it is and appends one path segment, so each value ends in /v1. The two path prefixes tell
-    // the gateway which upstream host a request is for (gateway routes.ts, grokHostOf).
-    environment.push(env("GROK_HOME", folder), env("GROK_CLI_CHAT_PROXY_BASE_URL", `${url}/cli-chat-proxy/v1`), env("GROK_XAI_API_BASE_URL", `${url}/xai/v1`));
-    if (host) environment.push(env("XAI_API_KEY", token, true));
   } else {
     environment.push(env("ACP_GLM_BASE_URL", url));
     if (host) environment.push(env("Z_AI_API_KEY", token, true));
@@ -423,16 +418,31 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   const managed = (id: string): boolean => isManagedInstanceId(id) || (flavour === "pod" && /^t3-opencode-.+-usage$/.test(id));
   const managedIds = Object.keys(instancesOf(c)).filter(managed);
   const stale = managedIds.filter((id) => !keep.has(id));
+  // The Grok ACP twin of an earlier release (`t3-grok-<x>-acp`) is removed once its native instance is in place (made, updated or
+  // current; a skipped or failed one keeps the twin). It is exempt from the size guard below: the native instance proves that the
+  // app list is complete for that app.
+  const nativeReady = (id: string): boolean => out.some((i) => i.id === id && (i.status === "created" || i.status === "updated" || i.status === "current"));
+  const twins = new Set(stale.filter((id) => {
+    const native = grokTwinNative(id);
+    return native !== undefined && keep.has(native) && nativeReady(native);
+  }));
+  const rest = stale.filter((id) => !twins.has(id));
   // A short or wrong app list must not wipe the instances: no removal when the plan holds no T3 app, or when it would remove more than half.
-  const refuse = stale.length > 0 && (plan.length === 0 || (stale.length >= 2 && stale.length > managedIds.length / 2));
+  const refuse = rest.length > 0 && (plan.length === 0 || (rest.length >= 2 && rest.length > (managedIds.length - twins.size) / 2));
   for (const id of stale) {
-    if (refuse) {
+    if (refuse && !twins.has(id)) {
       out.push({ id, status: "skipped", detail: plan.length === 0 ? "removal refused: the app list holds no T3 app" : "removal refused: it would remove more than half of the gateway instances" });
       continue;
     }
     try {
+      // A user who ran Grok through the twin keeps running it: the native instance then becomes enabled. A twin that was disabled changes nothing.
+      const twinEnabled = twins.has(id) && obj(instancesOf(c)[id])?.enabled === true;
       const r = await applyT3Instance({ id, driver: "claude", app: "", gatewayUrl: "", home, ...(o.env ? { env: o.env } : {}), check: c.check, remove: true, now: c.now, batch: c.batch });
       out.push({ id, status: r.status === "removed" ? "removed" : "current" });
+      if (twinEnabled && r.status === "removed" && !c.check) {
+        const native = grokTwinNative(id)!;
+        await putEntry(c, native, (existing) => (existing ? { ...existing, enabled: true } : {}));
+      }
     } catch (e) {
       out.push({ id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
@@ -442,7 +452,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now());
     // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
     try {
-      const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}) });
+      const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}) });
       for (const r of usage) {
         const item = out.find((i) => i.id === r.id);
         if (item && r.status === "updated" && item.status === "current") item.status = "updated";

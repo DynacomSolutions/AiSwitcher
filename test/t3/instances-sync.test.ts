@@ -44,7 +44,7 @@ describe("syncT3Instances", () => {
     const items = await run(APPS);
     expect(items.filter((i) => i.status === "failed")).toEqual([]);
     const s = await settings();
-    expect(Object.keys(s.providerInstances).sort()).toEqual([POOL_CLAUDE, "codex-pool", "my-own", "t3-grok-pool", "t3-grok-pool-acp", "t3-kimi-pool-acp", "t3-opencode-pool", "t3-zai-pool-acp", "t3-zcode-org-acp"]);
+    expect(Object.keys(s.providerInstances).sort()).toEqual([POOL_CLAUDE, "codex-pool", "my-own", "t3-grok-pool", "t3-kimi-pool-acp", "t3-opencode-pool", "t3-zai-pool-acp", "t3-zcode-org-acp"]);
     expect(s.theme).toBe("dark");
     expect(s.providerInstances[POOL_CLAUDE].driver).toBe("claudeAgent");
     expect(s.providerInstances["codex-pool"].driver).toBe("codex");
@@ -84,7 +84,8 @@ describe("syncT3Instances", () => {
     expect(items.find((i) => i.id === "t3-grok-org")?.status).toBe("created");
     expect(items.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("removed");
     const ids = Object.keys((await settings()).providerInstances);
-    expect(ids).toContain("t3-grok-org-acp");
+    expect(ids).toContain("t3-grok-org");
+    expect(ids.filter((i) => i.startsWith("t3-grok-") && i.endsWith("-acp"))).toEqual([]);
     expect(ids).not.toContain("t3-zai-pool-acp");
     expect(ids).toContain("my-own");
     expect(ids).toContain("t3-zcode-org-acp");

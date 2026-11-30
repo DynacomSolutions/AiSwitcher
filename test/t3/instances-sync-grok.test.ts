@@ -1,16 +1,20 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GatewayApp } from "../../src/t3/instances/plan.ts";
+import { GROK_BLOCKING_ENV, syncT3UsageCredentials } from "../../src/identities/t3-usage-credentials.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
-// Grok 1.0.79 talks to two upstream hosts. The ACP twin gets one base URL per host. Each value ends in /v1, because grok
-// never adds the version itself (docs/agents/tools-grok-kimi.md).
+// Grok 1.0.79 talks to two upstream hosts. The native entry holds the xAI base URL (ending in /v1, because grok never adds the
+// version itself). The chat-proxy base URL must stay OUT of the entry: with it, or any name of GROK_BLOCKING_ENV, T3 shows no Grok
+// limits. The launcher derives it (host), agent-run sets it (pod). See docs/agents/tools-grok-kimi.md. T3 runs Grok on its native driver only: an ACP twin of an
+// earlier release is removed by the sync.
 const TOKEN = ["aisg", "SYNTHETIC_FIXTURE", "token1"].join("_");
 const ROOT = "https://gw.example/gateway";
 const PROXY = "GROK_CLI_CHAT_PROXY_BASE_URL";
 const XAI = "GROK_XAI_API_BASE_URL";
+const GROK_KEY = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828";
 
 let home: string;
 let secrets: string;
@@ -18,10 +22,10 @@ let settingsPath: string;
 const app = (name: string, provider: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider, target, state: "active" });
 const pool = { kind: "pool" } as const;
 const APPS: GatewayApp[] = [app("t3-grok-pool", "grok", pool), app("t3-grok-org", "grok", { kind: "pin", identity: "org" })];
-/** Every ACP twin with the app its URL names. */
-const TWINS: Array<[string, string]> = [["t3-grok-pool-acp", "t3-grok-pool"], ["t3-grok-org-acp", "t3-grok-org"]];
+/** Every native instance with the app its URL names. */
+const NATIVE: Array<[string, string]> = [["t3-grok-pool", "t3-grok-pool"], ["t3-grok-org", "t3-grok-org"]];
 type Env = { name: string; value: string; sensitive: boolean };
-type Settings = { providerInstances: Record<string, { driver: string; environment?: Env[] }> };
+type Settings = { providerInstances: Record<string, { driver: string; enabled?: boolean; environment?: Env[] }> };
 
 const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => syncT3Instances({ apps: APPS, home, env: {}, secretsPath: secrets, gatewayRoot: ROOT, now: () => 1_700_000_000_000, ...extra });
 const settings = async (): Promise<Settings> => JSON.parse(await readFile(settingsPath, "utf8"));
@@ -37,54 +41,147 @@ beforeEach(async () => {
 });
 afterEach(() => rm(home, { recursive: true, force: true }));
 
-test("each ACP twin gets one base URL per upstream host, and the two values differ in path", async () => {
+const names = (s: Settings, id: string): string[] | undefined => s.providerInstances[id]?.environment?.map((e) => e.name);
+
+test("each native instance holds the xAI base URL and never the chat-proxy URL", async () => {
   const items = await run();
   expect(items.filter((i) => i.status === "failed")).toEqual([]);
   const s = await settings();
-  for (const [id, name] of TWINS) {
-    expect(s.providerInstances[id]).toMatchObject({ driver: "acpRegistry", enabled: true, config: { agentId: "grok-build" } });
-    const proxy = envOf(s, id, PROXY);
-    const xai = envOf(s, id, XAI);
-    expect(proxy).toEqual({ name: PROXY, value: `${ROOT}/${name}/cli-chat-proxy/v1`, sensitive: false });
-    expect(xai).toEqual({ name: XAI, value: `${ROOT}/${name}/xai/v1`, sensitive: false });
-    // The host flavour adds the app key as a sensitive value. The two base URLs are plain values.
-    expect(s.providerInstances[id]!.environment?.map((e) => [e.name, e.sensitive])).toEqual([["GROK_HOME", false], [PROXY, false], [XAI, false], ["XAI_API_KEY", true]]);
+  for (const [id, name] of NATIVE) {
+    expect(s.providerInstances[id]).toMatchObject({ driver: "grok", enabled: true });
+    expect(envOf(s, id, XAI)).toEqual({ name: XAI, value: `${ROOT}/${name}/xai/v1`, sensitive: false });
+    // No vendor token and no key: the launcher reads the gateway token from the folder.
+    expect(names(s, id)).toEqual(["GROK_HOME", "GROK_AUTH_PATH", XAI]);
+  }
+  // No ACP twin is made.
+  expect(Object.keys(s.providerInstances).filter((id) => id.endsWith("-acp"))).toEqual([]);
+});
+
+test("no name of GROK_BLOCKING_ENV is ever in a native grok instance (T3 would show no Grok limits)", async () => {
+  expect(GROK_BLOCKING_ENV).toContain("GROK_CLI_CHAT_PROXY_BASE_URL");
+  expect(GROK_BLOCKING_ENV).toContain("XAI_API_KEY");
+  for (const flavour of ["host", "pod"] as const) {
+    await writeFile(settingsPath, JSON.stringify({ providerInstances: {} }) + "\n", { mode: 0o600 });
+    await run({ flavour, binaryDir: "/opt/agents", gatewayDir: join(home, `gw-${flavour}`) });
+    const s = await settings();
+    for (const [id] of NATIVE) for (const name of names(s, id) ?? []) expect(GROK_BLOCKING_ENV, `${flavour} ${id} ${name}`).not.toContain(name);
+    // The usage reader finds no problem in them either.
+    const usage = await syncT3UsageCredentials({ home, env: {}, secretsPath: secrets, ...(flavour === "pod" ? { agentPod: true } : {}) });
+    expect(usage.filter((u) => u.status === "problem" || u.status === "failed")).toEqual([]);
   }
 });
 
-test("the pod flavour writes the same two values", async () => {
-  await run({ flavour: "pod", binaryDir: "/opt/agents" });
+test("the pod flavour names the agent-run shim, writes no launcher or token, and has no secret in the entry", async () => {
+  await run({ flavour: "pod", binaryDir: "/opt/agents", gatewayDir: join(home, "gw") });
   const s = await settings();
-  for (const [id, name] of TWINS) {
-    expect([envOf(s, id, PROXY)?.value, envOf(s, id, XAI)?.value]).toEqual([`${ROOT}/${name}/cli-chat-proxy/v1`, `${ROOT}/${name}/xai/v1`]);
-    // No key is in the environment of a pod instance.
-    expect(s.providerInstances[id]?.environment?.map((e) => e.name)).toEqual(["GROK_HOME", PROXY, XAI]);
+  for (const [id, name] of NATIVE) {
+    expect(envOf(s, id, XAI)?.value).toBe(`${ROOT}/${name}/xai/v1`);
+    expect(names(s, id)).toEqual(["GROK_HOME", XAI]);
+    expect(s.providerInstances[id]).toMatchObject({ driver: "grok", config: { binaryPath: "/opt/agents/grok" } });
+    expect(s.providerInstances[id]!.environment!.every((e) => e.sensitive === false)).toBe(true);
+    // No AiSwitcher launcher and no token file: agent-run sets the gateway login in the agent pod.
+    await expect(stat(join(home, ".ais", "t3", "grok", id))).rejects.toThrow();
+    await expect(stat(join(home, "gw", id, "token"))).rejects.toThrow();
   }
+  expect(JSON.stringify(s)).not.toContain(TOKEN);
 });
 
-test("the built-in grok instances keep the bare app URL", async () => {
+test("the pod flavour writes the usage login from its own token source (tokenFor or tokenDir), not the secrets file", async () => {
+  const POD_TOKEN = ["aisg", "SYNTHETIC_FIXTURE", "pod"].join("_");
+  const auth = async (gw: string, id: string) => JSON.parse(await readFile(join(home, gw, id, "auth.json"), "utf8"));
+  // No secrets file at all: the pod has none.
+  const none = join(home, "none");
+  await run({ flavour: "pod", binaryDir: "/opt/agents", gatewayDir: join(home, "gw1"), secretsPath: none, tokenFor: async (app) => `${POD_TOKEN}_live_${app}` });
+  expect((await auth("gw1", "t3-grok-pool"))[GROK_KEY]).toMatchObject({ key: `${POD_TOKEN}_live_t3-grok-pool`, auth_mode: "oidc" });
+  expect((await auth("gw1", "t3-grok-org"))[GROK_KEY]).toMatchObject({ key: `${POD_TOKEN}_live_t3-grok-org` });
+  // Token files, as a pod has them.
+  await writeFile(settingsPath, JSON.stringify({ providerInstances: {} }) + "\n", { mode: 0o600 });
+  const tokenDir = join(home, "tokens");
+  await mkdir(tokenDir, { recursive: true });
+  for (const [, name] of NATIVE) await writeFile(join(tokenDir, name), `${POD_TOKEN}_dir_${name}\n`);
+  await run({ flavour: "pod", binaryDir: "/opt/agents", gatewayDir: join(home, "gw2"), secretsPath: none, tokenDir });
+  expect((await auth("gw2", "t3-grok-pool"))[GROK_KEY]).toMatchObject({ key: `${POD_TOKEN}_dir_t3-grok-pool` });
+});
+
+test("a config.toml in GROK_HOME that sets auth, grok_com_config or endpoints is reported as a problem", async () => {
+  await run();
+  await writeFile(join(home, ".t3", "gateway", "t3-grok-pool", "config.toml"), 'model = "x"\n[endpoints]\nfoo = "bar"\n');
+  const usage = await syncT3UsageCredentials({ home, env: {}, secretsPath: secrets });
+  const bad = usage.filter((u) => u.status === "problem");
+  expect(bad.map((u) => u.id)).toEqual(["t3-grok-pool"]);
+  expect(bad[0]!.detail).toContain("endpoints");
+});
+
+test("the host flavour names the launcher and keeps the token file", async () => {
   await run();
   const s = await settings();
-  for (const id of ["t3-grok-pool", "t3-grok-org"]) {
-    expect(s.providerInstances[id]?.driver).toBe("grok");
-    expect(envOf(s, id, XAI)?.value).toBe(`${ROOT}/${id}`);
-    expect(envOf(s, id, PROXY)).toBeUndefined();
+  for (const [id] of NATIVE) {
+    expect(s.providerInstances[id]).toMatchObject({ config: { binaryPath: join(home, ".ais", "t3", "grok", id) } });
+    expect((await readFile(join(home, ".t3", "gateway", id, "token"), "utf8")).trim()).toBe(TOKEN);
+    expect(await readFile(join(home, ".t3", "gateway", id, "auth.json"), "utf8")).toContain(TOKEN);
   }
 });
 
 test("an instance with the bare values is updated, then a second run changes nothing", async () => {
   await run();
   const s = await settings();
-  s.providerInstances["t3-grok-pool-acp"]!.environment = s.providerInstances["t3-grok-pool-acp"]!.environment!.map((e) => (e.name === PROXY || e.name === XAI ? { ...e, value: `${ROOT}/t3-grok-pool` } : e));
+  // An entry of an earlier release: bare xAI URL, and the chat-proxy URL that hides T3's Grok limits.
+  s.providerInstances["t3-grok-pool"]!.environment = s.providerInstances["t3-grok-pool"]!.environment!.map((e) => (e.name === XAI ? { ...e, value: `${ROOT}/t3-grok-pool` } : e)).concat([{ name: PROXY, value: `${ROOT}/t3-grok-pool/cli-chat-proxy/v1`, sensitive: false }]);
   await writeFile(settingsPath, JSON.stringify(s));
   const items = await run();
-  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "updated" });
-  expect(envOf(await settings(), "t3-grok-pool-acp", XAI)?.value).toBe(`${ROOT}/t3-grok-pool/xai/v1`);
+  expect(items.find((i) => i.id === "t3-grok-pool")).toMatchObject({ status: "updated" });
+  expect(envOf(await settings(), "t3-grok-pool", XAI)?.value).toBe(`${ROOT}/t3-grok-pool/xai/v1`);
+  expect(envOf(await settings(), "t3-grok-pool", PROXY)).toBeUndefined();
   expect((await run()).every((i) => i.status === "current")).toBe(true);
 });
 
 test("check reports the difference and writes nothing", async () => {
   const items = await run({ check: true });
-  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "created" });
+  expect(items.find((i) => i.id === "t3-grok-pool")).toMatchObject({ status: "created" });
   expect(await readFile(settingsPath, "utf8")).toContain('"providerInstances":{}');
+});
+
+/** A settings.json of an earlier release: disabled native entries with the bare URL, and the ACP twins. */
+async function seedOld(enabled: Record<string, boolean>): Promise<void> {
+  const providerInstances: Record<string, unknown> = {};
+  for (const [id, name] of NATIVE) {
+    providerInstances[id] = { driver: "grok", enabled: false, environment: [{ name: "GROK_XAI_API_BASE_URL", value: `${ROOT}/${name}`, sensitive: false }] };
+    providerInstances[`${id}-acp`] = { driver: "acpRegistry", enabled: enabled[id] ?? false, config: { source: "registry", agentId: "grok-build" } };
+  }
+  providerInstances["t3-user-own"] = { driver: "claudeAgent", enabled: true };
+  await writeFile(settingsPath, JSON.stringify({ providerInstances }) + "\n", { mode: 0o600 });
+}
+
+test("an ACP twin is removed, and its native instance becomes enabled when the twin was enabled", async () => {
+  await seedOld({ "t3-grok-pool": true, "t3-grok-org": false });
+  const items = await run();
+  expect(items.filter((i) => i.status === "removed").map((i) => i.id).sort()).toEqual(["t3-grok-org-acp", "t3-grok-pool-acp"]);
+  const s = await settings();
+  expect(Object.keys(s.providerInstances).sort()).toEqual(["t3-grok-org", "t3-grok-pool", "t3-user-own"]);
+  // The twin was enabled: the native instance is enabled. The other twin was disabled: its native instance keeps its flag.
+  expect(s.providerInstances["t3-grok-pool"]!.enabled).toBe(true);
+  expect(s.providerInstances["t3-grok-org"]!.enabled).toBe(false);
+  expect(envOf(s, "t3-grok-pool", PROXY)).toBeUndefined();
+  // A second run changes nothing, and the user's flag now stays.
+  s.providerInstances["t3-grok-pool"]!.enabled = false;
+  await writeFile(settingsPath, JSON.stringify(s));
+  expect((await run()).every((i) => i.status === "current")).toBe(true);
+  expect((await settings()).providerInstances["t3-grok-pool"]!.enabled).toBe(false);
+});
+
+test("check reports the twin as removed and writes nothing", async () => {
+  await seedOld({ "t3-grok-pool": true });
+  const before = await readFile(settingsPath, "utf8");
+  const items = await run({ check: true });
+  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "removed" });
+  expect(await readFile(settingsPath, "utf8")).toBe(before);
+});
+
+test("a twin whose native instance is not planned stays (the app list may be short)", async () => {
+  await seedOld({ "t3-grok-pool": true });
+  // Only the org app is live: the pool twin has no native instance in the plan, so the size guard decides, not the twin rule.
+  const items = await run({ apps: [APPS[1]!] });
+  expect(items.find((i) => i.id === "t3-grok-pool-acp")).toMatchObject({ status: "skipped" });
+  expect(items.find((i) => i.id === "t3-grok-org-acp")).toMatchObject({ status: "removed" });
+  expect(Object.keys((await settings()).providerInstances)).toContain("t3-grok-pool-acp");
 });

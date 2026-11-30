@@ -66,8 +66,8 @@ describe("favourites", () => {
     expect(keyToFav(key("m"), ctx())).toEqual({ provider: "t3-claude-work", model: "m" });
     expect(keyToFav(poolKey("m"), ctx())).toEqual({ provider: CLAUDE_POOL, model: "m" });
     expect(keyToFav(key("m", "work", "grok"), ctx())).toEqual({ provider: "t3-grok-work", model: "m" });
-    // Without the driver instance the ACP twin holds it.
-    expect(keyToFav(key("m", "work", "grok"), ctx(["t3-grok-work-acp"]))).toEqual({ provider: "t3-grok-work-acp", model: "m" });
+    // Grok has no ACP twin any more: a leftover twin id is not a target.
+    expect(keyToFav(key("m", "work", "grok"), ctx(["t3-grok-work-acp"]))).toBeUndefined();
     expect(keyToFav(key("m", "work", "kimi"), ctx())).toEqual({ provider: "t3-kimi-work-acp", model: "m" });
     expect(keyToFav(key("m", "work", "zai"), ctx())).toEqual({ provider: "t3-zai-work-acp", model: "m" });
     expect(keyToFav(key("m", "work", "opencode"), ctx())).toEqual({ provider: "t3-opencode-work", model: "m" });
@@ -99,7 +99,7 @@ describe("every instance form of all six providers", () => {
       case "codex": return [`t3-codex-${who}`];
       case "kimi": return [`t3-kimi-${who}-acp`];
       case "zai": return [`t3-zai-${who}-acp`];
-      case "grok": return [`t3-grok-${who}`, `t3-grok-${who}-acp`];
+      case "grok": return [`t3-grok-${who}`];
       case "opencode": return [`t3-opencode-${who}`];
     }
   };
@@ -124,7 +124,7 @@ describe("every instance form of all six providers", () => {
     expect(favToKey({ provider: ["t3", "codex", "pool"].join("-"), model: "m" })).toEqual(poolKey("m", "codex"));
   });
 
-  test("a grok pool favourite on both of its instances is one key", () => {
+  test("a grok pool favourite on the native instance and on a leftover ACP twin is one key", () => {
     expect(mappedKeys([{ provider: "t3-grok-pool", model: "g" }, { provider: "t3-grok-pool-acp", model: "g" }])).toEqual([poolKey("g", "grok")]);
   });
 });
