@@ -23,6 +23,8 @@ let mintedIdentity: string | undefined;
 /** True: the mock is a gateway from before providers: one shared token, no provider in the answer. */
 let oldGateway = false;
 let nextOld = 0;
+/** True: the mock gateway fails every mint with a 500. */
+let failMint = false;
 
 const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise<Local>) => {
   const { positionals, flags } = parseArgs(line.split(" ").filter(Boolean));
@@ -46,6 +48,7 @@ beforeEach(() => {
   mintedIdentity = undefined;
   oldGateway = false;
   nextOld = 0;
+  failMint = false;
   app = new Hono();
   app.all("*", async (c) => {
     const body = c.req.method === "POST" || c.req.method === "PUT" ? await c.req.json().catch(() => undefined) : undefined;
@@ -53,6 +56,7 @@ beforeEach(() => {
     const p = new URL(c.req.url).pathname;
     if (p.endsWith("/approve")) return c.json({ binding: { name: "my-chrome", target: (body as { target: unknown }).target, profileLabel: "P", state: "active" } });
     if (p === "/browser/bindings") return c.json({ bindings: [{ name: "my-chrome", target: { kind: "pool", pool: "p1" }, profileLabel: "P", state: "active" }, { name: "old-one", target: { kind: "identity", identity: "a" }, profileLabel: "Q", state: "active" }] });
+    if (p.endsWith("/tokens") && c.req.method === "POST" && failMint) return c.json({ error: { message: "down" } }, 500);
     if (p.endsWith("/tokens") && c.req.method === "POST") {
       const provider = (body as { provider?: string } | undefined)?.provider ?? "claude";
       return c.json({ token: oldGateway ? `${TOKEN}_old${nextOld++}` : tokenFor(provider), ...(oldGateway ? {} : { provider }), ...(mintedIdentity ? { identity: mintedIdentity } : {}) });
@@ -308,6 +312,14 @@ describe("~/.secrets key names", () => {
     expect(seen.some((x) => x.path.endsWith("/tokens/unscoped"))).toBe(false);
     expect(secretsText()).toContain(`${legacyAgentTokenKey("work")}=old-shared-value`);
     expect(out.join("\n")).toContain("not revoked. After a full mint, run: ais browser agent-token work --revoke-old");
+  });
+  test("a failed POST in a full mint prints the revoke-old command; a mint with --tool does not", async () => {
+    failMint = true;
+    await expect(run("browser agent-token work")).rejects.toThrow();
+    expect(out.join("\n")).toContain("not revoked. After a full mint, run: ais browser agent-token work --revoke-old");
+    out.length = 0;
+    await expect(run("browser agent-token work --tool=codex")).rejects.toThrow();
+    expect(out.join("\n")).not.toContain("--revoke-old");
   });
   test("a mint where the gateway names no identity keeps the old token and prints the revoke command", async () => {
     writeFileSync(secrets, `${secretsText()}${legacyAgentTokenKey("w")}=old-shared-value\n`, { mode: 0o600 });

@@ -211,7 +211,14 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
       const namedAll = new Set<string>();
       let oldGatewayMint = false;
       for (const provider of providers) {
-        const { json } = await admin.call("POST", `/browser/agents/${encodeURIComponent(given)}/tokens`, { provider });
+        let json: Record<string, unknown>;
+        try {
+          ({ json } = await admin.call("POST", `/browser/agents/${encodeURIComponent(given)}/tokens`, { provider }));
+        } catch (e) {
+          // A failed mint leaves the old token from before providers valid, and earlier providers of this run may hold new tokens already.
+          if (tool === undefined) deps.out(`The mint for ${provider} failed. The old token from before providers was not revoked. After a full mint, run: ${revokeOld}`);
+          throw e;
+        }
         const token = json.token;
         if (typeof token !== "string" || !token) throw new Error("gateway admin returned no token");
         const named = namedIdentity(json, local, given);
