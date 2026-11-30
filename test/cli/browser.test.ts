@@ -11,7 +11,8 @@ const TOKEN = "aisbr_SECRETTOKEN0123456789";
 /** The token the mock gateway mints for a provider: one per (provider, identity). */
 const tokenFor = (provider: string): string => `${TOKEN}_${provider}`;
 type Match = { provider: string; dir: string; name: string; retired?: boolean };
-type Local = { name: string; matches: Match[]; gatewayOnly?: boolean };
+type Local = { name: string; matches: Match[]; gatewayOnly?: boolean; canonicalNames?: string[] };
+let errs: string[];
 let dir: string;
 let secrets: string;
 let out: string[];
@@ -32,6 +33,7 @@ const run = (line: string, identityDirs?: (id: string, tool?: string) => Promise
     secretsPath: secrets,
     fetch: ((url: string, init: RequestInit) => app.request(url, init)) as unknown as typeof fetch,
     out: (s) => out.push(s),
+    err: (s) => errs.push(s),
     // The default registry: `work` in the claude and codex registries. Like the real lookup, `tool` limits it to one provider.
     identityDirs: identityDirs ?? (async (_id, tool) => ({ name: "work", matches: ([{ provider: "claude", dir: dirs[0]!, name: "work" }, { provider: "codex", dir: dirs[1]!, name: "work" }] as Match[]).filter((m) => tool === undefined || m.provider === tool) })),
   });
@@ -44,6 +46,7 @@ beforeEach(() => {
   writeFileSync(secrets, "AIS_GATEWAY_ADMIN_URL=http://admin.test\nAIS_GATEWAY_ADMIN_TOKEN=adm-1\nOTHER=keep\n", { mode: 0o600 });
   dirs = [join(dir, "claude-work"), join(dir, "codex-work")];
   out = [];
+  errs = [];
   seen = [];
   mintedIdentity = undefined;
   oldGateway = false;
@@ -202,6 +205,18 @@ describe("agent-token", () => {
     // The key of the canonical identity is another key and stays.
     expect(secretsText()).toContain(`${agentTokenKey("kimi", "wolf")}=keep`);
     expect(out.join("\n")).toContain("no folder was cleared");
+  });
+  test("a revoke by alias on a gateway that names no identity keeps the keys that another identity's canonical name shares", async () => {
+    // "foo-bar" is an alias of "wolf"; "foo_bar" is the canonical name of another identity and builds the same key.
+    const matches: Match[] = [{ provider: "kimi", dir: join(dir, "kimi-wolf"), name: "wolf" }];
+    mintedIdentity = undefined;
+    writeFileSync(secrets, `${secretsText()}${agentTokenKey("kimi", "foo_bar")}=keep-1\n${legacyAgentTokenKey("foo_bar")}=keep-2\n`, { mode: 0o600 });
+    await run("browser agent-token foo-bar --revoke", async () => ({ name: "wolf", matches, canonicalNames: ["wolf", "foo_bar"] }));
+    expect(secretsText()).toContain(`${agentTokenKey("kimi", "foo_bar")}=keep-1`);
+    expect(secretsText()).toContain(`${legacyAgentTokenKey("foo_bar")}=keep-2`);
+    expect(errs.join("\n")).toContain('also the key of the identity "foo_bar"');
+    expect(errs.join("\n")).not.toContain("keep-");
+    expect(seen.some((r) => r.method === "DELETE")).toBe(true);
   });
   test("an alias that matches another identity in another registry is not written; retired matches are skipped", async () => {
     const mine = join(dir, "claude-work");

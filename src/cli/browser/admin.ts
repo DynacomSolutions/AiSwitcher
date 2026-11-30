@@ -28,6 +28,8 @@ export interface LocalIdentity {
   matches: IdentityMatch[];
   /** The identity is a login of a provider with no registry folder (gemini): it has no folder to write. */
   gatewayOnly?: boolean;
+  /** The canonical name of every identity in every registry, not only the matches of the typed name. Used to spot a key that two names share. */
+  canonicalNames?: string[];
 }
 
 export interface BrowserCliDeps extends GatewayCliDeps {
@@ -36,13 +38,17 @@ export interface BrowserCliDeps extends GatewayCliDeps {
    * `gatewayOnly`: the identity is a login of a provider with no registry folder (gemini). Defaults to the local registries.
    */
   identityDirs?(identity: string, tool?: string): Promise<LocalIdentity>;
+  /** Writes a warning line to stderr. Defaults to `console.error`. */
+  err?(line: string): void;
 }
 
 async function localIdentityDirs(identity: string, tool?: string): Promise<LocalIdentity> {
   const matches: IdentityMatch[] = [];
+  const canonicalNames = new Set<string>();
   for (const [provider, cfg] of Object.entries(BROWSER_REGISTRIES)) {
-    if (tool !== undefined && tool !== provider) continue;
     const file = await loadIdentitiesFile(cfg.identitiesJsonPath).catch(() => undefined);
+    for (const i of file?.identities ?? []) canonicalNames.add(i.name);
+    if (tool !== undefined && tool !== provider) continue;
     const found = file ? findIdentityByNameOrAlias(file.identities, identity) : undefined;
     if (!found) continue;
     matches.push({ provider, dir: found.configDir, name: found.name, ...(isRetired(found) ? { retired: true } : {}) });
@@ -50,10 +56,10 @@ async function localIdentityDirs(identity: string, tool?: string): Promise<Local
   if (matches.length === 0 && (tool === undefined || tool === "gemini")) {
     const { loadRegistryFor } = await import("../../gateway/credentials.ts");
     const found = findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, identity);
-    if (found) return { name: found.name, matches: [], gatewayOnly: true };
+    if (found) return { name: found.name, matches: [], gatewayOnly: true, canonicalNames: [...canonicalNames] };
   }
   const live = matches.filter((m) => !m.retired);
-  return { name: (live[0] ?? matches[0])?.name ?? identity, matches };
+  return { name: (live[0] ?? matches[0])?.name ?? identity, matches, canonicalNames: [...canonicalNames] };
 }
 
 /**
@@ -185,6 +191,14 @@ export async function runBrowserAdmin(sub: string | undefined, rest: string[], f
         const named = namedIdentity(json, local, given);
         if (named === undefined) {
           // A mint that the gateway did not name wrote its keys under the name typed, so those keys go. No folder is cleared: an alias can match another identity.
+          // The key is built by `upper`, which ignores case and treats `-`, `.` and `_` alike. When another identity's canonical name builds the
+          // same key, the key may hold that identity's token, which stays valid: nothing is removed, and the user is told.
+          const clash = local.canonicalNames?.find((n) => n !== given && upper(n) === upper(given));
+          if (clash !== undefined) {
+            (deps.err ?? console.error)(`warning: the ~/.secrets key for "${given}" is also the key of the identity "${clash}", so no ~/.secrets entry was removed. Run it again with the canonical name.`);
+            deps.out(`revoked on the gateway: agent token for "${given}". The gateway did not name the identity and "${given}" is no canonical name, so no folder was cleared and no ~/.secrets entry was removed.`);
+            return;
+          }
           for (const provider of tool ? [tool] : GATEWAY_PROVIDERS) await removeSecretsKey(agentTokenKey(provider, given), secretsPath);
           if (tool === undefined) await removeSecretsKey(legacyAgentTokenKey(given), secretsPath);
           deps.out(`revoked on the gateway: agent token for "${given}". The gateway did not name the identity and "${given}" is no canonical name, so no folder was cleared. The ~/.secrets entries under "${given}" were removed. Run it again with the canonical name to clear the folders.`);
