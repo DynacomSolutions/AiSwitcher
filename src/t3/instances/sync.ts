@@ -7,6 +7,8 @@ import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
+import { acpRelayPaths, isGeneratedZcode } from "../../identities/t3-acp-relay.ts";
+import { fetchGatewayModels, zcodeLauncherOriginal, type GatewayModel } from "../../identities/t3-gateway-models.ts";
 import { applyT3Instance, flushSettingsBatch, keyOrderMoves, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
@@ -14,6 +16,7 @@ import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../s
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
 import { AGY_APP_ENV, AGY_BINARY, AGY_ENV, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, agyNativeBin, agyNativeBinProblem, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxyEntries, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
+import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
  * Makes T3 Code's provider instances match the live gateway app list (`GET /apps`). The caller reads the list each time: nothing here
@@ -51,6 +54,8 @@ export interface SyncT3InstancesOptions {
   tokenFor?: (app: string) => Promise<string | undefined>;
   /** The gateway CONNECT proxy URL for agy (`HTTPS_PROXY` of a gemini instance). Default: the environment variable AIS_GATEWAY_CONNECT_PROXY_URL, else the gateway base on port 47132. */
   connectProxyUrl?: string;
+  /** Reads the gateway model list (`GET <app>/models`) into the ZCode provider file of a Z.AI instance. Without it the file keeps the lists it has (a new file has none) and `ais gateway t3-models` fills them. */
+  fetch?: typeof fetch;
   /** Leave an instance that already exists exactly as it is (a pod: the chart seeds its own entries). Only missing ones are made. The pools-first key order still applies (it moves keys only). */
   onlyMissing?: boolean;
   check?: boolean;
@@ -65,7 +70,6 @@ export interface SyncItem {
 
 const ACP_AGENT: Record<string, { agentId: string; label: string; binary: string }> = {
   "acp-kimi": { agentId: "kimi-code", label: "Kimi", binary: "kimi" },
-  "acp-zai": { agentId: "glm-acp-agent", label: "Z.AI", binary: "zai" },
   // Gemini runs the Antigravity CLI (`agy acp`) as a local ACP command, not a registry agent (see ./agy.ts). Its entry is built apart.
   "acp-gemini": { agentId: "agy", label: "Gemini", binary: AGY_BINARY },
 };
@@ -174,7 +178,8 @@ async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 }
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  if (c.o.onlyMissing && (await hasInstance(c, p.id))) return { id: p.id, status: "current" };
+  // An entry of the earlier Z.AI form (the glm-acp-agent registry agent) is migrated also in this mode: it holds no ZCode folder.
+  if (c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
   const url = `${c.o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
   const token = c.o.tokenFor ? (await c.o.tokenFor(p.app))?.trim() : c.o.tokenDir ? (await fileText(join(c.o.tokenDir, p.app)))?.trim() : await readSecretsKey(appTokenKey(p.app), c.o.secretsPath);
   if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) return { id: p.id, status: "skipped", detail: `no gateway token for app ${p.app}` };
@@ -196,6 +201,8 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
       return applyCodex(c, p, url, token);
     case "antigravity":
       return applyAntigravity(c, p);
+    case "acp-zai":
+      return applyZcode(c, p, url, token);
     default:
       return applyAcp(c, p, url, token);
   }
@@ -318,10 +325,6 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
       }
       else details.push("no connect proxy URL known: set AIS_GATEWAY_CONNECT_PROXY_URL, or agy's call to Google is not blocked");
     }
-  } else {
-    environment.push(env("ACP_GLM_BASE_URL", url));
-    if (host) environment.push(env("Z_AI_API_KEY", token, true));
-    environment.push(env("ACP_GLM_SESSION_DIR", join(folder, "sessions")));
   }
   const commandPath = p.kind === "acp-gemini" ? (host ? join(aisNpmDir(c.home), "bin", agent.binary) : c.bin(agent.binary)) : host ? join(c.home, ".ais", "t3", "acp", agent.agentId) : c.bin(agent.binary);
   // T3 redacts a sensitive env value after it reads it (`value: ""`, `valueRedacted: true`). A redacted entry of the same name counts
@@ -353,6 +356,55 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
   // The google form: a host knows the app token and writes the placeholder login file. A pod writes none: the cluster pod shim
   // writes it into the folder.
   if (p.kind === "acp-gemini" && agy !== undefined) changed = (await applyGeminiFolder(c, folder, agy, host ? token : undefined)) || changed;
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(details.length > 0 ? { detail: details.join("; ") } : {}) };
+}
+
+/** True for a Z.AI entry of the earlier form: the `glm-acp-agent` registry agent. */
+const isGlmEntry = (entry: unknown): boolean => obj(obj(entry)?.config)?.agentId === "glm-acp-agent";
+
+/**
+ * The Z.AI entry: the real ZCode CLI behind the ZCode ACP server, with the gateway app as its only provider (`./zcode.ts`).
+ * - Folder: `<folder>/.zcode/v2/provider_config.json` (mode 0600) holds the app URL, the app token and the models. The models are the
+ *   gateway's `GET <app>/models` when `fetch` is given and answers; otherwise the lists of the file stay (a new file has none).
+ *   `v2/config.json` is never written.
+ * - Host: `commandPath` is the launcher `<folder>/zcode-launch`. After `ais gateway t3-acp` has put the relay in front of it,
+ *   `commandPath` is the relay's launcher for it, and that stays.
+ * - Pod: `commandPath` is the binary `zcode` of the agent shim directory. The cluster adapter starts the agent pod, which holds the
+ *   token; the folder file is for the T3 pod's own model list.
+ * - The entry is the same instance id as before (`t3-zai-<x>-acp`): the registry agent and its environment (`ACP_GLM_*`,
+ *   `Z_AI_API_KEY`) are replaced, the `sessions` folder of the old agent is left on disk.
+ */
+async function applyZcode(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
+  const folder = folderOf(c, p.id);
+  const host = c.flavour === "host";
+  const details: string[] = [];
+  let models: GatewayModel[] | undefined;
+  if (c.o.fetch) {
+    try {
+      models = await fetchGatewayModels(url, token, {}, { fetch: c.o.fetch, timeoutMs: 8000 });
+    } catch (e) {
+      details.push(`model list not read, the file keeps its own: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  const file = zcodeProviderFileOf(folder);
+  let changed = await putFile(file, zcodeProviderFileText(await fileText(file), url, token, models), 0o600, c.check);
+  let commandPath = c.bin("zcode");
+  if (host) {
+    const launcher = zcodeLauncherOf(folder);
+    changed = (await putFile(launcher, zcodeLauncherText(folder), 0o755, c.check)) || changed;
+    commandPath = launcher;
+    const have = obj(obj(instancesOf(c)[p.id])?.config)?.commandPath;
+    if (typeof have === "string" && isGeneratedZcode(have, acpRelayPaths({ home: c.home, ...(c.o.env ? { env: c.o.env } : {}) }).launchers)) {
+      const text = await fileText(have);
+      if (text !== undefined && zcodeLauncherOriginal(text) === launcher) commandPath = have;
+    }
+  }
+  let existed = false;
+  changed = (await putEntry(c, p.id, (existing) => {
+    existed = existing !== undefined;
+    const { agentId: _agentId, ...rest } = obj(existing?.config) ?? {};
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...rest, source: "local", commandPath, commandArgs: [] }, environment: zcodeEnvironment(folder, url) };
+  })) || changed;
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(details.length > 0 ? { detail: details.join("; ") } : {}) };
 }
 
