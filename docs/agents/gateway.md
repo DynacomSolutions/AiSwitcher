@@ -670,7 +670,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     never a substring; a display name (`Fable`) still matches by containment.
     A failed read keeps the last successful windows, their full precision and their original capture time.
     Each replica reads the latest Gemini observation from shared storage. The store uses its own clock to order the start of each read.
-    Reads made during an outage use a local clock for their age. An older shared success leaves a newer local refusal in place.
+    Reads made during an outage use a local clock for their age.
+    The replica subtracts the age reported by the store from its local query start time.
+    The replica keeps the refusal until a shared observation can be placed at or after it.
     A success clears the failure if its observation time is the same or later.
     When a read fails, the store keeps the latest successful windows in shared storage.
     Shared refusals without windows preserve any successful windows the replica already has.

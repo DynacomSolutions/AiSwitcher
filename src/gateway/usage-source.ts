@@ -336,6 +336,8 @@ interface Entry {
   fromStore?: boolean;
 }
 
+type SharedSample = SharedReading & { requestedAt?: number };
+
 /**
  * Usage figures cached per provider and identity. A request never waits on the
  * usage API: a cold miss answers "no figure" and fills in the background, a
@@ -441,7 +443,8 @@ export function createUsageSource(opts: {
       // The reset log never fails a read.
     }
   };
-  const loadShared = async (provider: GatewayProvider, identity: string): Promise<SharedReading | undefined> => {
+  const loadShared = async (provider: GatewayProvider, identity: string): Promise<SharedSample | undefined> => {
+    const requestedAt = provider === "gemini" ? now() : undefined;
     const reading = await guarded((s) => s.load(provider, identity), undefined);
     if (provider === "gemini" && reading?.observedAtMs !== undefined && reading.ageMs < 0) {
       const key = keyOf(provider, identity);
@@ -449,24 +452,26 @@ export function createUsageSource(opts: {
       futureGemini.set(key, at);
       if (entries.get(key)?.observedAtMs === at) entries.delete(key);
     }
-    return reading;
+    return reading && requestedAt !== undefined ? { ...reading, requestedAt } : reading;
   };
+  // The store samples age during the query. Use dispatch as the earliest possible sample time.
+  const earliestLocalTime = (s: SharedSample): number => (s.requestedAt ?? now()) - s.ageMs;
   const validGeminiObservation = (identity: string, s: SharedReading): boolean =>
     s.ageMs >= 0 && (s.observedAtMs === undefined || s.observedAtMs !== futureGemini.get(keyOf("gemini", identity)));
-  const young = (provider: GatewayProvider, identity: string, s: SharedReading | undefined): s is SharedReading =>
+  const young = (provider: GatewayProvider, identity: string, s: SharedSample | undefined): s is SharedSample =>
     !!s && usableShared(provider, s.reading) && s.ageMs >= 0 && s.ageMs < ttl &&
-    (provider !== "gemini" || validGeminiObservation(identity, s));
-  const useGeminiObservation = (identity: string, s: SharedReading, fromStore: boolean, beforeLoad?: Entry, sharedHit = fromStore): void => {
+    (provider !== "gemini" || (validGeminiObservation(identity, s) && now() - earliestLocalTime(s) < ttl));
+  const useGeminiObservation = (identity: string, s: SharedSample, fromStore: boolean, beforeLoad?: Entry, sharedHit = fromStore): void => {
     if ((fromStore && !validGeminiObservation(identity, s)) || !usableShared("gemini", s.reading)) return;
     const key = keyOf("gemini", identity);
     const current = entries.get(key);
     if (!fromStore && beforeLoad !== current) return;
     const { observedAtMs } = s;
     const failure = geminiFailure(s.reading);
-    const freshnessAt = now() - s.ageMs;
+    const freshnessAt = earliestLocalTime(s);
     let lastGood = current?.value;
-    // For an outage refusal, compare elapsed ages. Its host timestamp has no order in the store clock.
-    if (fromStore && !failure && current?.fromStore === false && current.observedAtMs === undefined
+    // Keep an outage refusal until a store observation can be placed at or after it.
+    if (fromStore && current?.fromStore === false && current.observedAtMs === undefined
       && current.value && geminiFailure(current.value) && freshnessAt < (current.freshnessAt ?? current.at)) return;
     if (observedAtMs !== undefined && current?.observedAtMs !== undefined) {
       const recovery = observedAtMs === current.observedAtMs && !failure && current.value && geminiFailure(current.value);
@@ -482,10 +487,11 @@ export function createUsageSource(opts: {
         return;
       }
     }
+    const expired = now() - freshnessAt >= ttl;
     const value = fromStore && failure && !hasFigure(s.reading) && lastGood && hasFigure(lastGood)
       ? { ...lastGood, stale: true, error: failure }
-      : s.ageMs >= ttl && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
-    const at = freshnessAt + (sharedHit && s.ageMs < ttl ? jitter() : 0);
+      : expired && hasFigure(s.reading) ? staleOf(s.reading) : s.reading;
+    const at = freshnessAt + (sharedHit && !expired ? jitter() : 0);
     entries.set(key, { value, at, freshnessAt, observedAtMs, fromStore, publishedAt: current?.publishedAt });
     if (sharedHit) opts.onRead?.("gemini", "shared");
     setState("gemini", identity, failure ? "failed" : "ok", failure, observedAtMs);
@@ -512,10 +518,10 @@ export function createUsageSource(opts: {
     const run = (async () => {
       // A plain read already in flight may answer from before the quota answer: let it land, then read again.
       if (running) await running;
-      let shared: SharedReading | undefined;
+      let shared: SharedSample | undefined;
       let loaded = false;
       let claimed = false;
-      const useShared = (s: SharedReading): void => {
+      const useShared = (s: SharedSample): void => {
         if (outdated(s.reading)) return;
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
         opts.onRead?.(provider, "shared");
@@ -589,7 +595,7 @@ export function createUsageSource(opts: {
           const latest = await loadShared(provider, identity);
           if (newerPublication()) return;
           const predatesLocalRefusal = observedAtMs === undefined && geminiFailure(reading) && latest
-            && !geminiFailure(latest.reading) && latest.ageMs > now() - readStartedAt;
+            && earliestLocalTime(latest) < readStartedAt;
           if (latest && validGeminiObservation(identity, latest) && usableShared(provider, latest.reading)
             && !predatesLocalRefusal
             && (observedAtMs === undefined || latest.observedAtMs === undefined || latest.observedAtMs >= observedAtMs)) {
