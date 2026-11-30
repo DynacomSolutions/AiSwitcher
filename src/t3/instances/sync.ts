@@ -8,7 +8,7 @@ import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeA
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { acpRelayPaths, isGeneratedZcode } from "../../identities/t3-acp-relay.ts";
-import { fetchGatewayModels, zcodeLauncherOriginal, zcodeModelIds, ZCODE_GATEWAY_PROVIDER_ID, type GatewayModel } from "../../identities/t3-gateway-models.ts";
+import { fetchGatewayModels, zcodeLauncherOriginal, zcodeHasModelRules, ZCODE_GATEWAY_PROVIDER_ID, type GatewayModel } from "../../identities/t3-gateway-models.ts";
 import { applyT3Instance, flushSettingsBatch, keyOrderMoves, loadSettingsBatch, stable, type InstanceDriver, type SettingsBatch, type T3InstanceOptions } from "../../identities/t3-instance.ts";
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
@@ -354,9 +354,9 @@ const isGlmEntry = (entry: unknown): boolean => obj(obj(entry)?.config)?.agentId
 /**
  * The Z.AI entry: the real ZCode CLI behind the ZCode ACP server, with the gateway app as its only provider (`./zcode.ts`).
  * - Folder: `<folder>/.zcode/v2/provider_config.json` (mode 0600) holds the app URL, the app token and the models. The models are the
- *   gateway's `GET <app>/models` when `fetch` is given and answers. Without a list from the gateway, the file must already list models:
- *   otherwise nothing is made or moved (`skipped`, the old entry stays), because the bridge falls back to a vendor default model
- *   for a provider with no model. `v2/config.json` is never written.
+ *   gateway's `GET <app>/models` when `fetch` is given and answers. Without a list from the gateway, the file must already have a `providerModelRules` entry of the gateway provider:
+ *   otherwise nothing is made or moved (`skipped`, the old entry stays), because the bridge lists a provider's models from its `providerModelRules` and falls back to a vendor
+ *   default model when it finds none. `v2/config.json` is never written.
  * - Host: needs `zcode-acp` at an absolute path (the managed npm folder, then `PATH`), else `skipped`. `commandPath` is the launcher `<folder>/zcode-launch`. After `ais gateway t3-acp` has put the relay in front of it,
  *   `commandPath` is the relay's launcher for it, and that stays.
  * - Pod: `commandPath` is the binary `zcode` of the agent shim directory. The cluster adapter starts the agent pod, which holds the
@@ -385,7 +385,7 @@ async function applyZcode(c: Ctx, p: PlannedInstance, url: string, token: string
     const known = (() => {
       try {
         const parsed: unknown = fileBefore === undefined ? undefined : JSON.parse(fileBefore);
-        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? zcodeModelIds(parsed as Json, ZCODE_GATEWAY_PROVIDER_ID).length > 0 : false;
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? zcodeHasModelRules(parsed as Json, ZCODE_GATEWAY_PROVIDER_ID) : false;
       } catch {
         return true; // not valid JSON: the writer below fails with its own message and leaves the file as it is
       }

@@ -155,7 +155,7 @@ const KEYS = {
 /**
  * What the ZCode CLI 3.18.2 would reject in a personal provider file, as far as its schemas can be read (`decodeProviderConfigFile`:
  * the file schema, `PersonalProviderConfigRules`, `PersonalModelConfigRules`; every object is `.strict()`, so an unknown key fails).
- * Not covered: the inner keys of `inputFormat`, `outputFormat`, `reasoningLevel` and `maxOutputTokens`. An empty array is a good result.
+ * A manual rule is checked for its required keys (schema `u8`). Not covered: the inner keys of `outputFormat`, `reasoningLevel` and `maxOutputTokens`, and the key order. An empty array is a good result.
  */
 export function zcodeProviderFileIssues(file: unknown): string[] {
   const issues: string[] = [];
@@ -234,6 +234,25 @@ export function zcodeProviderFileIssues(file: unknown): string[] {
         }
         const specs = obj(mc.optionSpecs);
         if (specs) strictKeys(specs, KEYS.optionSpecs, `${at}.config.optionSpecs`);
+        // A manual rule must be complete (the CLI schema `u8`): `enabled`, five properties and the two option specs. A provider rule may be sparse.
+        if (list === "manualProviderModelRules") {
+          if (typeof mc.enabled !== "boolean") issues.push(`${at}.config.enabled is required (a boolean)`);
+          if (!props) issues.push(`${at}.config.properties is required`);
+          else {
+            if (!Number.isInteger(props.contextWindow) || (props.contextWindow as number) <= 0) issues.push(`${at}.config.properties.contextWindow is required (a positive integer)`);
+            for (const k of ["supportsJsonSchemaOutput", "supportsNativeWebSearch", "supportsMidConversationSystem"]) if (typeof props[k] !== "boolean") issues.push(`${at}.config.properties.${k} is required (a boolean)`);
+            const input = obj(props.inputFormat);
+            if (!input) issues.push(`${at}.config.properties.inputFormat is required`);
+            else for (const k of ["supportsImage", "supportsVideo", "supportsPdf"]) if (typeof input[k] !== "boolean") issues.push(`${at}.config.properties.inputFormat.${k} is required (a boolean)`);
+          }
+          if (!specs) issues.push(`${at}.config.optionSpecs is required`);
+          else {
+            const level = obj(specs.reasoningLevel);
+            if (!level || !Array.isArray(level.values) || level.values.length === 0 || level.values.some((v) => typeof v !== "string" || v.trim() === "") || typeof level.map !== "string") issues.push(`${at}.config.optionSpecs.reasoningLevel is required (non-empty values and a map)`);
+            const max = obj(specs.maxOutputTokens);
+            if (!max || !Number.isInteger(max.max) || (max.max as number) <= 0) issues.push(`${at}.config.optionSpecs.maxOutputTokens.max is required (a positive integer)`);
+          }
+        }
       });
     }
     if (Array.isArray(mrc.providerModelRules) && Array.isArray(mrc.manualProviderModelRules)) {
