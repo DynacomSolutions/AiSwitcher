@@ -470,9 +470,9 @@ export function createUsageSource(opts: {
     const failure = geminiFailure(s.reading);
     const freshnessAt = earliestLocalTime(s);
     let lastGood = current?.value;
-    // Keep an outage refusal until a store observation can be placed at or after it.
+    // Keep the local outage observation until the store can establish the same or a later time.
     if (fromStore && current?.fromStore === false && current.observedAtMs === undefined
-      && current.value && geminiFailure(current.value) && freshnessAt < (current.freshnessAt ?? current.at)) return;
+      && freshnessAt < (current.freshnessAt ?? current.at)) return;
     if (observedAtMs !== undefined && current?.observedAtMs !== undefined) {
       const recovery = observedAtMs === current.observedAtMs && !failure && current.value && geminiFailure(current.value);
       // A repair can move the shared date backwards. A read already in progress cannot replace a newer local observation.
@@ -594,10 +594,10 @@ export function createUsageSource(opts: {
           const beforeLoad = entries.get(key);
           const latest = await loadShared(provider, identity);
           if (newerPublication()) return;
-          const predatesLocalRefusal = observedAtMs === undefined && geminiFailure(reading) && latest
+          const predatesLocalObservation = observedAtMs === undefined && latest
             && earliestLocalTime(latest) < readStartedAt;
           if (latest && validGeminiObservation(identity, latest) && usableShared(provider, latest.reading)
-            && !predatesLocalRefusal
+            && !predatesLocalObservation
             && (observedAtMs === undefined || latest.observedAtMs === undefined || latest.observedAtMs >= observedAtMs)) {
             useGeminiObservation(identity, latest, true, beforeLoad, false);
           } else {
