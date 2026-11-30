@@ -133,6 +133,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   difference. It is read-only and spends nothing: it calls model list endpoints only. The gateway runs it, because only the
   gateway holds the logins and the app registry. The console asks the gateway admin API (`GET /models-check`) and never
   holds a provider login. The gateway side runs `poolModels` (the code of the real route) over the same member reads.
+  The check lists only providers in `GATEWAY_PROVIDERS` that are not in `src/shared/removed-providers.ts` (shared with
+  Usage). Stored apps of a removed provider (for example `ali`) make no entry; they stay in the apps admin list as history.
   Each (URL, login) pair is read once per run, behind a global gate of 6 reads and a gate of 1 per login, each with an 8 s
   timeout; the gateway keeps the answer for 30 s and shares one run between callers. An error is a row with its stage
   (login found, provider request, models parsed, pool union, app route), status and error class, never an empty list. The

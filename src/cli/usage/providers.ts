@@ -1,4 +1,5 @@
 import type { ToolConfig } from "../../identities/types.ts";
+import { isRemovedProvider } from "../../shared/removed-providers.ts";
 
 const PROVIDER_ALIASES: Record<string, string> = {
   anthropic: "anthropic",
@@ -52,15 +53,14 @@ const PROVIDER_LABELS: Record<string, string> = {
 };
 
 /**
- * Providers of wrapped tools that no longer exist. The gateway ledger and the imported host history keep their rows
- * (history is never deleted), but the live Usage report must not list them as a provider. "ali" left in v0.5.145.
+ * Providers of wrapped tools that no longer exist (list in src/shared/removed-providers.ts). The gateway ledger and the
+ * imported host history keep their rows (history is never deleted), but the live Usage report must not list them.
  */
-const REMOVED_USAGE_PROVIDERS: ReadonlySet<string> = new Set(["ali"]);
 
 /** True when `provider` (any alias or comma-joined label) names only removed providers. */
 export function isRemovedUsageProvider(provider: string): boolean {
   const parts = provider.split(",").map((part) => canonicalUsageProvider(part)).filter((part) => part !== "unattributed");
-  return parts.length > 0 && parts.every((part) => REMOVED_USAGE_PROVIDERS.has(part));
+  return parts.length > 0 && parts.every((part) => isRemovedProvider(part));
 }
 
 /** Collapses provider aliases emitted by different clients into the actual
