@@ -16,10 +16,8 @@ import { scanModel } from "./model-scan.ts";
  * `sessionId`). Each answer is `{ response, traceId, remainingCredits? }`.
  */
 
-/** The daily Code Assist host: every client call of the pass-through and the gateway's own list read go here. */
+/** The daily Code Assist host: every client call of the pass-through and the gateway's own list and quota summary reads go here. */
 export const GEMINI_DAILY_BASE = "https://daily-cloudcode-pa.googleapis.com";
-/** The production Code Assist host: only the gateway's own quota summary read uses it (the one host that sends `resetTime`). */
-export const GEMINI_PROD_BASE = "https://cloudcode-pa.googleapis.com";
 
 /** Hostname of the upstream, for the models-check memo and tests. */
 export const GEMINI_LIST_METHOD = "fetchAvailableModels";
