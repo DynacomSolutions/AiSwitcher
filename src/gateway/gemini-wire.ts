@@ -759,18 +759,21 @@ const cleanLogText = (v: unknown, projectId: string | undefined, max: number): s
  * `RetryInfo.retryDelay` and the `QuotaFailure` violations (the subject is cut to its kind when it names a project or an account).
  * `projectId` (the login's own) is removed from every text. Undefined when the body is not a Google error with any of these.
  */
-export function geminiRefusalLog(bytes: Uint8Array, projectId?: string): GeminiRefusalLog | undefined {
+export function geminiRefusalLog(bytes: Uint8Array, projectId?: string, method?: string): GeminiRefusalLog | undefined {
   const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
   const err = parseGoogleErrorBody(text);
   if (!err) return undefined;
-  if (Array.isArray(err.details) && err.details.some(isValidationInfo)) {
+  const validationRequired = Array.isArray(err.details) && err.details.some(isValidationInfo);
+  if (method === GEMINI_QUOTA_METHOD || validationRequired) {
     const status = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
     const details = reviewedQuotaDetails(err.details);
+    const reason = validationRequired ? "VALIDATION_REQUIRED" : details.find((d) => d.reason !== undefined)?.reason;
     const retryDelaySecs = details.find((d) => d.retryDelaySecs !== undefined)?.retryDelaySecs;
     const quotaResetDelaySecs = details.find((d) => d.quotaResetDelaySecs !== undefined)?.quotaResetDelaySecs;
+    if (!status && !reason && retryDelaySecs === undefined && quotaResetDelaySecs === undefined) return undefined;
     return {
       ...(status ? { status } : {}),
-      reason: "VALIDATION_REQUIRED",
+      ...(reason ? { reason } : {}),
       ...(retryDelaySecs !== undefined ? { retryDelaySecs } : {}),
       ...(quotaResetDelaySecs !== undefined ? { quotaResetDelaySecs } : {}),
     };

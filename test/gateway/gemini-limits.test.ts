@@ -692,28 +692,34 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
     expect(unavailable).toMatchObject({ status: "unavailable", error, loginRevoked: true, windows: [] });
   });
 
-  test("the Gemini pool display and router prefer live 20% to stale 5%", async () => {
-    const reading = (utilization: number, stale: boolean): PoolUsage => ({
-      status: "live", capturedAt: usageRow.capturedAt, stale,
-      windows: [{ label: "five-hour", utilization, model: "Gemini" }],
-    });
-    const usages = { a: reading(5, true), b: reading(20, false) };
-    const rows = Object.entries(usages).map(([identity, usage]) =>
-      mapGatewayLimitRow({ provider: "gemini", identity, poolMember: true, ...usage })!);
-    const pool = geminiPoolRow(rows, undefined, T0);
-    const app: GatewayApp = {
-      name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini",
-      target: { kind: "pool" }, state: "active", createdAt: usageRow.capturedAt,
-    };
-    const picked = await pickIdentity(app, {
-      usageFor: async (_provider, identity) => usages[identity as keyof typeof usages],
-      poolMembers: async () => ["a", "b"],
-    }, undefined, "gemini-example");
-    expect(picked).toEqual({ identity: "b" });
-    expect(rows[0]).toMatchObject({ status: "cached", windows: [{ usedPercent: 5 }] });
-    expect(pool?.identity.swapPool).toEqual({ accounts: ["a", "b"], active: "b" });
-    expect(geminiPoolRow(rows.slice(0, 1), undefined, T0)?.identity.swapPool).toEqual({ accounts: ["a"] });
-  });
+  test.each([
+    ["live 20% and the default reserve", 20, undefined, "b"],
+    ["live 100% and the default reserve", 100, undefined, "a"],
+    ["live 20% at the configured reserve", 20, 20, "a"],
+  ] as const)(
+    "the Gemini pool display and router agree with stale 5% and %s",
+    async (_scenario, utilization, reservePercent, active) => {
+      const reading = (utilization: number, stale: boolean): PoolUsage => ({
+        status: "live", capturedAt: usageRow.capturedAt, stale,
+        windows: [{ label: "five-hour", utilization, model: "Gemini" }],
+      });
+      const usages = { a: reading(5, true), b: reading(utilization, false) };
+      const rows = Object.entries(usages).map(([identity, usage]) =>
+        mapGatewayLimitRow({ provider: "gemini", identity, poolMember: true, ...usage })!);
+      const pool = geminiPoolRow(rows, undefined, T0, reservePercent);
+      const app: GatewayApp = {
+        name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini",
+        target: { kind: "pool" }, state: "active", createdAt: usageRow.capturedAt, reservePercent,
+      };
+      const picked = await pickIdentity(app, {
+        usageFor: async (_provider, identity) => usages[identity as keyof typeof usages],
+        poolMembers: async () => ["a", "b"],
+      }, undefined, "gemini-example");
+      expect(picked).toEqual({ identity: active });
+      expect(rows[0]).toMatchObject({ status: "cached", windows: [{ usedPercent: 5 }] });
+      expect(pool?.identity.swapPool).toEqual({ accounts: ["a", "b"], active });
+    },
+  );
 
   test("the console maps a gateway row: windows with their scope, holds and credits, and a gateway-only row is added to the host scan", async () => {
     const mapped = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usageRow, holds: [{ kind: "quota", until: "2026-11-29T09:00:00.000Z", reason: "QUOTA_EXHAUSTED" }, { kind: "bad" }] })!;

@@ -565,8 +565,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   model, not a hold (see "Holds").
   **Refusal details (30 Nov 2026).** The Gemini `request` log line holds `method` (the Code Assist method), `model`, `ua` (the kind
   of the client's `User-Agent`: `client-1.5.20`, `antigravity-1.0` or `other`), `host` (`daily`) and, for a non-2xx answer,
-  `google`: `status`, `reason`, filtered metadata and quota violations. For validation refusals, `google` contains only reviewed codes
-  and numeric quota durations. The `upstream` summary contains the HTTP status as its code. A 429 that a pool answers with the next
+  `google`: `status`, `reason`, filtered metadata and quota violations. Quota summary refusals and validation refusals log only reviewed
+  codes and numeric quota durations. The `upstream` summary contains the HTTP status as its code. A 429 that a pool answers with the next
   member writes a `gemini_refusal` line.
   It also writes a ledger row with the status only for the refused call (`upstream_error`, no tokens, no metric). The request writes
   its own row when it ends. The project id and the token never reach a log. A request the gateway refuses before the call is logged as
@@ -670,11 +670,13 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     never a substring; a display name (`Fable`) still matches by containment.
     A failed read keeps the last successful windows, their full precision and their original capture time.
     Each replica reads the latest Gemini observation from shared storage. The store uses its own clock to order the start of each read.
+    Reads made during an outage use a local clock for their age. Shared observations take precedence when the store returns.
     A success clears the failure if its observation time is the same or later.
     When a read fails, the store keeps the latest successful windows in shared storage.
     The store repairs rows dated in its future and excludes their windows from the failed reading.
-    Cached windows are stale and do not affect pool selection or reserves.
-    The pool display also uses current windows to show which member has the most headroom.
+    A reading becomes stale at its TTL. Refresh jitter changes when the replica polls again.
+    Stale windows do not affect pool selection or reserves.
+    The pool display uses the default reserve, available credits and the same fallback order as the router.
     With no successful reading, the row is unavailable and shows the failure reason.
     A dead login keeps `loginRevoked: true` with or without cached windows.
     The quota poll can refresh an expiring token through `ensureFreshGeminiGrant`.

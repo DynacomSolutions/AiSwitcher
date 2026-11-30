@@ -1499,7 +1499,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (!p.whole) return { quota: false, res: p.res };
     const limit = classifyGeminiError(429, p.bytes, deps.now().getTime());
     // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said.
-    const google = geminiRefusalLog(p.bytes, geminiCall.project);
+    const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
     log(JSON.stringify({ event: "gemini_refusal", app: app.name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(google ? { google } : {}) }));
     const headers = new Headers(p.res.headers);
     if (limit.kind === "quota") {
@@ -2141,7 +2141,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     up = p.res;
     const limit = p.whole ? classifyGeminiError(up.status, p.bytes, deps.now().getTime()) : { kind: "other" as const };
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
-    const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project) : undefined;
+    const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;
     if (limit.kind === "capacity") {
       // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer

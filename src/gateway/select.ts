@@ -1,11 +1,11 @@
-import { chooseBest } from "../identities/pool/ops.ts";
+import { chooseGatewayPoolMember, DEFAULT_RESERVE_PERCENT } from "../identities/pool/ops.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import type { GatewayDeps } from "./app.ts";
 import type { GatewayApp } from "./types.ts";
 import { GEMINI_SCOPES, geminiScopeApplies } from "./gemini-wire.ts";
 import { geminiCreditTypes } from "./gemini-settings.ts";
 
-export const DEFAULT_RESERVE_PERCENT = 100;
+export { DEFAULT_RESERVE_PERCENT };
 
 async function usageOf(deps: Pick<GatewayDeps, "usageFor">, app: GatewayApp, identity: string): Promise<PoolUsage | undefined> {
   try {
@@ -148,16 +148,8 @@ export async function pickIdentity(
       return { name, usage: util === undefined ? undefined : ({ status: "live", maxUtilization: util, capturedAt: "", ...(usage?.extraUsage ? { extraUsage: usage.extraUsage } : {}) } as PoolUsage) };
     }),
   );
-  // A window at 100% is full whatever the reserve says (reserve 100 must not let a full account through).
-  const known = chooseBest(rows, { belowPercent: Math.min(reserve, 99.999), requireKnown: true });
-  if (known) return { identity: known };
-  if (allowFull) {
-    const full = chooseBest(rows.filter((r) => (r.usage?.maxUtilization ?? -1) >= 100), { belowPercent: 100.001, requireKnown: true });
-    if (full) return { identity: full };
-  }
-  // Gemini with the credits setting on: a full member with a credit balance is let through, so Google can draw the credits (the limits row says they are available).
-  const paid = chooseBest(rows.filter((r) => (r.usage?.maxUtilization ?? -1) >= 100 && creditsCoverFullWindow(app, r.usage)), { belowPercent: 100.001, requireKnown: true });
-  if (paid) return { identity: paid };
-  const unknown = rows.find((r) => r.usage === undefined);
-  return unknown ? { identity: unknown.name } : { reject: "no-headroom" };
+  const identity = chooseGatewayPoolMember(rows, {
+    reservePercent: reserve, allowFull, canUseCredits: (usage) => creditsCoverFullWindow(app, usage),
+  });
+  return identity ? { identity } : { reject: "no-headroom" };
 }

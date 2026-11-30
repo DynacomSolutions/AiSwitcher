@@ -1342,6 +1342,28 @@ describe("gateway: Gemini pass-through forwards a client call once", () => {
     expect(r.calls.map(uaOf)).toEqual(["SYNTHETIC_FIXTURE-client/9.9 (other)"]);
   });
 
+  test("a quota summary 429 relays the response and logs only reviewed codes and numeric quota data", async () => {
+    const description = "Synthetic private quota note for account abc73";
+    const body = googleError(429, "RESOURCE_EXHAUSTED", [
+      info("QUOTA_EXHAUSTED", { quotaResetDelay: "3.5s", hint: description }),
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2s" },
+      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ subject: "abc73", description }] },
+    ], description);
+    const r = await rig(() => new Response(body, { status: 429, headers: {
+      "content-type": "application/json", "retry-after": "3",
+    } }), PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("3");
+    expect(await res.text()).toBe(body);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    expect(requestLog(r).at(-1)?.google).toEqual({
+      status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", retryDelaySecs: 2, quotaResetDelaySecs: 3.5,
+    });
+    expect(JSON.stringify(r.logs)).not.toContain(description);
+    expect(JSON.stringify(r.logs)).not.toContain("abc73");
+  });
+
   test("two calls in a row both carry the client's own string: nothing is pinned", async () => {
     const r = await rig(refuse, PIN);
     await post(r, SUMMARY);

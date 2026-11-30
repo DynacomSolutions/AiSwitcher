@@ -596,8 +596,10 @@ After a failed read, the row shows the last successful windows as cached and rep
 If no successful reading exists, the row has `status: "unavailable"` and the reason in `error`.
 The same rule applies when the quota read finds a blocked or dead login.
 A dead login carries `loginRevoked: true` on both cached and unavailable rows.
-The derived pool `agent-pool` is one more `gemini` row (`identity.swapPool.accounts` lists the pool members only, `active` is the member with the
-most headroom, which the gateway tries first; a member with a dead login or a hold on the whole member is never named).
+The derived `agent-pool` row lists its members in `identity.swapPool.accounts`.
+The display sets `active` using current windows, the default reserve and available credits.
+An eligible member with unknown or stale usage is a fallback.
+The display excludes dead logins and members with a hold that covers the whole member.
 The gateway `GET /limits` row carries `poolMember` (true for a pool member, false for an identity that only a pinned app lists); an older gateway
 omits it, and then the members come from the member store of the host, or the row lists none and says so. It carries no window of its own (`status: "unavailable"`, a reason in `error`): the figures are the members' rows.
 It is added when the read has at least one member row and no identity filter, or `identity=agent-pool`. `GET /api/pools/usage` lists it as the pool `agent-pool` of tool `gemini`.
