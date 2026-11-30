@@ -3,6 +3,7 @@ import type { ModelsCheckEntry, ModelsCheckReport } from "../gateway/models-chec
 import { isEntryId } from "../gateway/models-check.ts";
 import { gatewayAdminConfig } from "./gateway-apps.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
+import { isRemovedProvider } from "../shared/removed-providers.ts";
 import { HttpError } from "./types.ts";
 
 export interface GatewayModelsDeps {
@@ -84,7 +85,8 @@ export function registerGatewayModels(app: Hono, deps: GatewayModelsDeps = {}): 
       throw new HttpError(status, typeof body?.error === "string" ? body.error.slice(0, 300) : `gateway admin answered ${response.status}`);
     }
     if (!body || !Array.isArray(body.entries) || typeof body.generatedAt !== "string") throw new HttpError(502, "the gateway model check answer was invalid");
-    return { generatedAt: body.generatedAt, entries: body.entries };
+    // An older gateway can still list a removed provider: the console drops it, so the page and the detail route agree.
+    return { generatedAt: body.generatedAt, entries: body.entries.filter((e) => typeof e?.provider === "string" && !isRemovedProvider(e.provider) && PROVIDERS.includes(e.provider)) };
   };
   const headers = { "cache-control": "no-store" };
 

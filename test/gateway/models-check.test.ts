@@ -520,6 +520,33 @@ describe("codex rows of the model list check", () => {
     expect(indexRow(entryOf(entries, "codex.synth-one"))).toMatchObject({ upstreamOk: false, upstreamFailedStage: "upstream", upstreamFailedStatus: 400, upstreamFailedDetail: "client_version is required" });
   });
 
+  test("a removed provider with an active pool app makes no pool or identity entry", async () => {
+    const { deps } = codexDeps(() => new Response(JSON.stringify(ids("m-1")), { status: 200 }));
+    const removed = app("synth-ali-pool", "ali" as GatewayProvider, { kind: "pool" });
+    const removedPin = app("synth-ali-pin", "ali" as GatewayProvider, { kind: "pin", identity: "synth-one" });
+    const { entries } = await runModelsCheck({
+      deps,
+      apps: [removed, removedPin, app("agents-codex", "codex", { kind: "pool" })],
+      identities: [{ provider: "ali" as GatewayProvider, identity: "synth-one" }, { provider: "codex", identity: "synth-one" }],
+    });
+    expect(entries.map((e) => e.id)).toEqual(["pool.codex", "codex.synth-one"]);
+    expect(entries.some((e) => e.provider === ("ali" as string))).toBe(false);
+  });
+
+  test("the console drops a removed provider that an older gateway still reports", async () => {
+    const entry = (id: string, provider: string) => ({ id, provider, kind: "pool", name: "pool", members: [], upstream: { ok: true, models: [], stages: [] }, apps: [], mismatches: 0 });
+    const consoleApp = createApp({
+      port: 47129, startedAt: Date.now(), token: CONSOLE,
+      gatewayModels: {
+        adminConfig: async () => ({ url: "http://admin.test", token: ADMIN }),
+        fetch: (async () => new Response(JSON.stringify({ generatedAt: NOW.toISOString(), entries: [entry("pool.ali", "ali"), entry("pool.codex", "codex")] }), { status: 200 })) as unknown as typeof fetch,
+      },
+    });
+    const headers = { Host: "localhost", authorization: `Bearer ${CONSOLE}` };
+    const index = (await (await consoleApp.request("/api/models", { headers })).json()) as { rows: Array<{ id: string }> };
+    expect(index.rows.map((r) => r.id)).toEqual(["pool.codex"]);
+  });
+
   test("a pool with no member says so instead of 'no member answered'", async () => {
     const { deps } = codexDeps(() => new Response("{}", { status: 500 }), []);
     const pool = app("agents-codex", "codex", { kind: "pool" });

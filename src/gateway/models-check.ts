@@ -9,7 +9,8 @@ import { adapterFor } from "./providers/index.ts";
 import { bounded } from "./refresh-guard.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
-import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
+import { isRemovedProvider } from "../shared/removed-providers.ts";
+import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayApp, type GatewayProvider } from "./types.ts";
 import { redactLinks, redactText, summariseUpstreamError } from "./upstream-error.ts";
 
 /**
@@ -264,6 +265,14 @@ interface MemberRead {
   fingerprint?: string;
 }
 
+/**
+ * True for a provider the check may list: it is in GATEWAY_PROVIDERS and was not removed. Stored apps of a removed provider
+ * (for example "ali", gone since v0.5.145) stay in the apps admin list as history, but make no identity or pool entry.
+ */
+export function isListedProvider(provider: string): provider is GatewayProvider {
+  return !isRemovedProvider(provider) && (GATEWAY_PROVIDERS as readonly string[]).includes(provider);
+}
+
 const failStage = (stage: ModelsStageId, detail: string, extra: Partial<ModelsStage> = {}): ModelsStage => ({ stage, ok: false, detail, ...extra });
 
 export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsCheckReport> {
@@ -412,10 +421,11 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
 
   const seenIdentity = new Map<string, { provider: GatewayProvider; identity: string }>();
   for (const i of input.identities) {
+    if (!isListedProvider(i.provider)) continue;
     const name = await canon(i.provider, i.identity);
     seenIdentity.set(identityEntryId(i.provider, name), { provider: i.provider, identity: name });
   }
-  const providersWithPool = new Set<GatewayProvider>(apps.filter((a) => a.target.kind === "pool" && a.state === "active").map((a) => a.provider));
+  const providersWithPool = new Set<GatewayProvider>(apps.filter((a) => a.target.kind === "pool" && a.state === "active" && isListedProvider(a.provider)).map((a) => a.provider));
 
   const wanted = (id: string, provider: GatewayProvider): boolean => (filter?.provider === undefined || filter.provider === provider) && (filter?.id === undefined || filter.id === id);
 
