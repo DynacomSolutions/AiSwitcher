@@ -137,6 +137,7 @@ src/
                           relay.ts holds the rules (a failed turn answered `end_turn` becomes a
                           JSON-RPC error with its reason, a generic error message gets the detail
                           from `data`, an empty turn gets a notice; every other line unchanged),
+                          browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
                           question-form.ts rewrites a ZCode or Kimi Code `elicitation/create`
                           question form so T3 0.1.7's card shows `enum` buttons (it ignores `oneOf`,
@@ -280,11 +281,11 @@ src/
     browser/                  `ais browser ...`: admin.ts (approve/list/revoke/agent-token), extension.ts
                              (`extension path|update [--from=<zip>]`: atomic install of the release asset
                              ais-browser-extension.zip into ~/.ais/browser-extension), dispatch.ts,
-                             headers.ts + src/browser/headers.ts (`headers`; the session label order, agent folder and session id lookup are in src/browser/session-label.ts, see browser.md: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), codex-config.ts (`codex-config`: managed `[mcp_servers.ais-browser]` block in Codex config.toml), upload.ts (`upload`: files from
+                             headers.ts + src/browser/headers.ts (`headers`, one registry per tool, no cross-provider read; the session label order, agent folder and session id lookup are in src/browser/session-label.ts, see browser.md: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), mcp-config.ts (`mcp-config --tool=<provider>|all`: the `ais-browser` entry in the config file of each client, shapes in src/browser/clients.ts) and codex-config.ts (`codex-config`, the old name: calls mcp-config with `--tool=codex`), upload.ts (`upload`: files from
                              the agent's machine, posted to /browser/call). The shared MCP server is
                              the gateway: src/gateway/browser/mcp.ts (`POST|DELETE /browser/mcp`),
                              call path in gateway/browser/routing.ts; shared parts in
-                             src/browser/mcp-core.ts, header builder in src/browser/mcp-launch.ts. No launcher wiring: the server entry comes from the .ais plugin.
+                             src/browser/mcp-core.ts, header builder in src/browser/mcp-launch.ts. Client registry in src/browser/clients.ts (one list per provider, renderers per client config file, `BROWSER_REGISTRIES`), file edits in src/browser/entry-file.ts. No launcher wiring: the Claude entry comes from the .ais plugin, the others from `mcp-config` or the relay (src/acp/browser-entry.ts).
                              Side-panel chat: src/gateway/chat/ (broker.ts turns and leases, store.ts and
                              pg-chat-store.ts, bus.ts, pod-transport.ts and kube-http.ts for the AgentSession
                              pods, acp.ts, frames.ts extension frames, catalog.ts picker list, token.ts per-chat
