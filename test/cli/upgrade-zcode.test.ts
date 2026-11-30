@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnCaptured } from "../../src/shared/exec.ts";
 import { t3Paths } from "../../src/identities/t3-anthropic-proxy.ts";
 import { hasZaiT3Instance } from "../../src/t3/instances/present.ts";
 import {
+  cleanStaleZcodeEntries,
+  compareZcodeVersions,
   defaultZcodeInstallDeps,
   extractArMember,
   installZcodeRelease,
@@ -126,12 +128,47 @@ describe("installZcodeRelease", () => {
     expect(shim).toContain("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE");
   });
 
-  test("a second run gives the same result (idempotent) and prunes an older bundle", async () => {
+  test("a second run gives the same result (idempotent) and keeps the previous bundle", async () => {
     await mkdir(join(root, "1.0.0"), { recursive: true });
     await installZcodeRelease(deps());
     await installZcodeRelease(deps());
-    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
+    expect((await readdir(root)).sort()).toEqual(["1.0.0", ZCODE_APP_VERSION]);
     expect(await readdir(bin)).toEqual(["zcode"]);
+  });
+
+  test("prune keeps the current and the previous version and deletes older ones", async () => {
+    const [major] = ZCODE_APP_VERSION.split(".").map(Number) as [number];
+    const previous = `${major - 1}.20.0`;
+    const newer = `${major + 1}.0.0`;
+    for (const v of ["0.1.0", `${major - 1}.3.0`, previous, newer]) await mkdir(join(root, v), { recursive: true });
+    await installZcodeRelease(deps());
+    // The previous version is the highest one below the current (compared by number, not text); a newer folder is left alone.
+    expect((await readdir(root)).sort(compareZcodeVersions)).toEqual([previous, ZCODE_APP_VERSION, newer]);
+  });
+
+  test("a failure between the two swap steps keeps the working install and leaves nothing behind", async () => {
+    const withContent = (text: string): ZcodeInstallDeps["extract"] => async (archive, members, into) => {
+      const result = await goodExtract(archive, members, into);
+      await writeFile(join(into, "opt", "ZCode", "resources", "glm", "zcode.cjs"), text);
+      return result;
+    };
+    await installZcodeRelease(deps({ extract: withContent("// first\n") }));
+    const bundle = join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs");
+    let calls = 0;
+    const failSecond = async (from: string, to: string): Promise<void> => {
+      calls += 1;
+      if (calls === 2) throw new Error("simulated rename failure");
+      await rename(from, to);
+    };
+    await expect(installZcodeRelease(deps({ extract: withContent("// second\n"), renameFn: failSecond }))).rejects.toThrow(/simulated rename failure/);
+    expect(calls).toBe(2);
+    expect(await readFile(bundle, "utf8")).toBe("// first\n");
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "config", "provider", "zcode-builtin.json"), "utf8")).toBe("{}\n");
+    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
+    // A later run with no failure swaps the new bundle in.
+    await installZcodeRelease(deps({ extract: withContent("// second\n") }));
+    expect(await readFile(bundle, "utf8")).toBe("// second\n");
+    expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
   });
 
   test("a checksum mismatch unpacks nothing and installs nothing", async () => {
@@ -181,6 +218,56 @@ describe("installZcodeRelease", () => {
   test("a download error passes through and leaves nothing", async () => {
     await expect(installZcodeRelease(deps({ download: async () => Promise.reject(new Error("zcode download failed: HTTP 404")) }))).rejects.toThrow(/HTTP 404/);
     expect(await readdir(root)).toEqual([]);
+  });
+});
+
+describe("stale entries of a crashed run", () => {
+  const deadPid = async (): Promise<number> => {
+    const child = Bun.spawn(["true"]);
+    await child.exited;
+    return child.pid;
+  };
+
+  test("a run deletes .work-<pid> folders and .*.tmp entries of a dead pid, and keeps those of a live pid and every other entry", async () => {
+    const dead = await deadPid();
+    const live = process.ppid;
+    await mkdir(join(root, `.work-${dead}`, "out"), { recursive: true });
+    await mkdir(join(root, `.work-${live}`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${dead}.tmp`), { recursive: true });
+    await mkdir(join(root, `.${ZCODE_APP_VERSION}.${live}.tmp`), { recursive: true });
+    await writeFile(join(root, ".partial.tmp"), "x");
+    await writeFile(join(root, "notes.txt"), "keep");
+    await mkdir(join(root, "1.0.0"), { recursive: true });
+    await installZcodeRelease(deps());
+    expect((await readdir(root)).sort()).toEqual([`.${ZCODE_APP_VERSION}.${live}.tmp`, `.work-${live}`, "1.0.0", ZCODE_APP_VERSION, "notes.txt"].sort());
+  });
+
+  test("the cleanup touches only the zcode folder: a sibling with the same kind of name stays", async () => {
+    const dead = await deadPid();
+    const sibling = join(work, `.work-${dead}`);
+    await mkdir(sibling, { recursive: true });
+    await mkdir(join(root, `.work-${dead}`), { recursive: true });
+    await cleanStaleZcodeEntries(root);
+    expect(await readdir(root)).toEqual([]);
+    expect((await stat(sibling)).isDirectory()).toBe(true);
+  });
+
+  test("a missing folder is not an error", async () => {
+    await cleanStaleZcodeEntries(join(work, "absent"));
+  });
+
+  test("an install moved aside by a crashed swap comes back when its version is missing, and is deleted when the version exists", async () => {
+    const dead = await deadPid();
+    const aside = join(root, `.${ZCODE_APP_VERSION}.${dead}.old`);
+    await mkdir(join(aside, "glm"), { recursive: true });
+    await writeFile(join(aside, "glm", "zcode.cjs"), "// kept\n");
+    await cleanStaleZcodeEntries(root);
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs"), "utf8")).toBe("// kept\n");
+    expect(await readdir(root)).toEqual([ZCODE_APP_VERSION]);
+    await mkdir(aside, { recursive: true });
+    await cleanStaleZcodeEntries(root);
+    expect(await readdir(root)).toEqual([ZCODE_APP_VERSION]);
+    expect(await readFile(join(root, ZCODE_APP_VERSION, "glm", "zcode.cjs"), "utf8")).toBe("// kept\n");
   });
 });
 

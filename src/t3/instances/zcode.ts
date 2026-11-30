@@ -55,19 +55,22 @@ const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
  * The host launcher. T3 Code starts it with the entry's environment (`ZCODE_HOME`). `acpPath` is the absolute path of `zcode-acp`
  * that the sync found (a bare name would fail when T3 starts it with another `PATH`). It names the personal provider file, which is
  * what `ais gateway t3-acp` reads to put the relay in front of it, and starts the ZCode ACP server in its stdio mode. The server
- * finds the ZCode CLI itself (`ZCODE_BIN`, `zcode` on `PATH`, or the desktop bundle). Three safe parts follow the pod launcher
- * (`zcode-acp-launch` of the cluster images):
+ * finds the ZCode CLI through `ZCODE_BIN`, then `zcode` on `PATH`, then the desktop bundle. T3 Code starts the launcher with its own
+ * `PATH`, which does not hold the managed folder of AIS. So `zcodePath` (the absolute path of `zcode` that the sync found) is written
+ * as `ZCODE_BIN`. Without it, the server looks on `PATH` only. Three safe parts follow the pod launcher (`zcode-acp-launch` of the
+ * cluster images):
  * - `ZCODE_PROVIDER` pins the gateway provider;
  * - proxy variables are unset, so the call to the gateway app is direct;
  * - `TMPDIR` is short: the ZCode backend makes the socket `$TMPDIR/znr-<uuid>.sock` (45 characters after `TMPDIR`) and dies when the path
  *   is over 61 characters, as a macOS or CI `TMPDIR` often is. A long `TMPDIR` becomes `XDG_RUNTIME_DIR` (when short) or `/tmp`.
  */
-export function zcodeLauncherText(folder: string, acpPath: string): string {
+export function zcodeLauncherText(folder: string, acpPath: string, zcodePath?: string): string {
   return [
     "#!/bin/sh",
     "# Written by `ais gateway t3-instances sync`; do not edit. Starts the ZCode ACP server for one gateway instance.",
     `export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=${shQuote(zcodeProviderFileOf(folder))}`,
     `export ZCODE_PROVIDER=${ZCODE_PROVIDER_ID}`,
+    ...(zcodePath === undefined ? [] : [`export ZCODE_BIN=${shQuote(zcodePath)}`]),
     "unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy",
     'if [ "${#TMPDIR}" -gt 15 ]; then',
     '  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ "${#XDG_RUNTIME_DIR}" -le 15 ] && [ -d "$XDG_RUNTIME_DIR" ]; then TMPDIR=$XDG_RUNTIME_DIR; else TMPDIR=/tmp; fi',

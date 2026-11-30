@@ -394,6 +394,31 @@ describe("host launcher", () => {
     expect(await out({ TMPDIR: "/tmp" })).toBe("/tmp|ais-gateway|none|server");
   });
 
+  test("the managed zcode is named as ZCODE_BIN, so the ACP server finds it with the PATH that T3 gives", async () => {
+    const zcode = join(home, ".ais", "npm", "bin", "zcode");
+    await writeFile(zcode, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await run({ env: { PATH: "/usr/bin:/bin" } });
+    const text = await readFile(join(folder(), "zcode-launch"), "utf8");
+    expect(text).toContain(`export ZCODE_BIN='${zcode}'`);
+    expect(text.indexOf("export ZCODE_BIN")).toBeLessThan(text.indexOf("exec "));
+    // Run it with a stub server: the server sees the variable.
+    await writeFile(ACP, '#!/bin/sh\necho "$ZCODE_BIN"\n', { mode: 0o755 });
+    const p = Bun.spawn(["/bin/sh", join(folder(), "zcode-launch")], { env: { PATH: "/usr/bin:/bin" }, stdout: "pipe", stderr: "pipe" });
+    expect((await new Response(p.stdout).text()).trim()).toBe(zcode);
+  });
+
+  test("the ZCODE_BIN path is quoted safely for the shell", async () => {
+    const { zcodeLauncherText } = await import("../../src/t3/instances/zcode.ts");
+    const text = zcodeLauncherText("/f", "/a/zcode-acp", "/odd dir/it's/zcode");
+    expect(text).toContain(`export ZCODE_BIN='/odd dir/it'\\''s/zcode'`);
+    expect(zcodeLauncherText("/f", "/a/zcode-acp")).not.toContain("ZCODE_BIN");
+  });
+
+  test("no zcode is found: the launcher has no ZCODE_BIN and the server keeps its own lookup", async () => {
+    await run({ env: { PATH: "/usr/bin:/bin" } });
+    expect(await readFile(join(folder(), "zcode-launch"), "utf8")).not.toContain("ZCODE_BIN");
+  });
+
   test("zcode-acp is not installed: the migration is skipped with a reason, and a working entry stays", async () => {
     await rm(ACP);
     // PATH holds a folder with no zcode-acp.
@@ -449,11 +474,14 @@ describe("host launcher", () => {
 
 describe("pod", () => {
   test("commandPath is the agent shim `zcode`, no launcher file, no secret in the entry", async () => {
+    await writeFile(join(home, ".ais", "npm", "bin", "zcode"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     await run({ flavour: "pod", binaryDir: "/opt/agents" });
     const entry = (await settings()).providerInstances[ID];
     expect(entry.config).toMatchObject({ source: "local", commandPath: "/opt/agents/zcode", commandArgs: [] });
     await expect(stat(join(folder(), "zcode-launch"))).rejects.toThrow();
     expect(JSON.stringify(entry)).not.toContain(TOKEN);
+    // The pod keeps the `zcode` of its image: even with a managed zcode on the disk, no ZCODE_BIN and no other commandPath is written.
+    expect(JSON.stringify(entry)).not.toContain("ZCODE_BIN");
     expect(rule(await readProvider()).config.api.type).toBe("anthropic-messages");
   });
 

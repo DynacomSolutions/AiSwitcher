@@ -106,6 +106,62 @@ export interface ZcodeInstallDeps {
   /** Folder of the versioned bundles. Default: `~/.ais/zcode`. */
   rootDir?: string;
   platformKey?: string;
+  /** The rename used for the two steps of the version swap (a test makes one fail). Default: `fs.rename`. */
+  renameFn?: (from: string, to: string) => Promise<void>;
+}
+
+const VERSION_DIR = /^\d+\.\d+\.\d+$/;
+const versionParts = (v: string): number[] => v.split(".").map((n) => Number.parseInt(n, 10));
+/** Orders two `x.y.z` folder names, oldest first. */
+export function compareZcodeVersions(a: string, b: string): number {
+  const x = versionParts(a);
+  const y = versionParts(b);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return (x[i] ?? 0) - (y[i] ?? 0);
+  return 0;
+}
+
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/**
+ * Removes what a crashed run left in the zcode folder `root` (only direct entries of it, matched by exact name patterns, never a glob
+ * outside it): `.work-<pid>` folders and `.<version>.<pid>.tmp` staging entries whose pid is gone, `.*.tmp` entries with no readable
+ * pid, and `.<version>.<pid>.old` folders (the install that a swap moved aside) of a dead pid. A `.old` folder comes back as its
+ * version when that version is missing, because a crash between the two swap renames then left no install.
+ */
+export async function cleanStaleZcodeEntries(root: string, ownPid: number = process.pid): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(root);
+  } catch {
+    return;
+  }
+  const dead = (pid: number): boolean => pid !== ownPid && !pidAlive(pid);
+  for (const entry of entries) {
+    const path = join(root, entry);
+    const work = /^\.work-(\d+)$/.exec(entry);
+    if (work) {
+      if (dead(Number(work[1]))) await rm(path, { recursive: true, force: true });
+      continue;
+    }
+    const aside = /^\.(\d+\.\d+\.\d+)\.(\d+)\.old$/.exec(entry);
+    if (aside) {
+      if (!dead(Number(aside[2]))) continue;
+      if (entries.includes(aside[1]!)) await rm(path, { recursive: true, force: true });
+      else await rename(path, join(root, aside[1]!)).catch(() => undefined);
+      continue;
+    }
+    if (/^\..*\.tmp$/.test(entry)) {
+      const pid = /\.(\d+)\.tmp$/.exec(entry);
+      if (pid === null || dead(Number(pid[1]))) await rm(path, { recursive: true, force: true });
+    }
+  }
 }
 
 const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -148,6 +204,8 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
   const root = deps.rootDir ?? aisZcodeDir();
   const binDir = deps.binDir ?? MANAGED_REAL_BIN_DIR;
   await mkdir(root, { recursive: true });
+  await cleanStaleZcodeEntries(root);
+  const swap = deps.renameFn ?? rename;
   const work = join(root, `.work-${process.pid}`);
   await rm(work, { recursive: true, force: true });
   await mkdir(work, { recursive: true });
@@ -174,8 +232,24 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
       await rename(join(resources, "glm"), join(staged, "glm"));
       await rename(join(resources, "config"), join(staged, "config"));
       const final = join(root, ZCODE_APP_VERSION);
-      await rm(final, { recursive: true, force: true });
-      await rename(staged, final);
+      // Not atomic by one call, so in three steps: move the old folder aside, move the new one in, delete the old one. A failure
+      // after the first step moves the old folder back, so the version folder is never left missing or half-written.
+      const aside = join(root, `.${ZCODE_APP_VERSION}.${process.pid}.old`);
+      await rm(aside, { recursive: true, force: true });
+      let movedAside = false;
+      try {
+        await swap(final, aside);
+        movedAside = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      try {
+        await swap(staged, final);
+      } catch (err) {
+        if (movedAside) await rename(aside, final);
+        throw err;
+      }
+      if (movedAside) await rm(aside, { recursive: true, force: true });
       await mkdir(binDir, { recursive: true });
       const shim = join(binDir, `.${ZCODE_BINARY}.${process.pid}.tmp`);
       try {
@@ -186,10 +260,9 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
         await rm(shim, { force: true });
         throw err;
       }
-      // Older bundles are no longer used: keep the current version only.
-      for (const entry of await readdir(root)) {
-        if (/^\d+\.\d+\.\d+$/.test(entry) && entry !== ZCODE_APP_VERSION) await rm(join(root, entry), { recursive: true, force: true });
-      }
+      // A running session may still use the previous bundle: keep the current and the previous version, and delete older ones only.
+      const older = (await readdir(root)).filter((e) => VERSION_DIR.test(e) && compareZcodeVersions(e, ZCODE_APP_VERSION) < 0).sort(compareZcodeVersions);
+      for (const entry of older.slice(0, -1)) await rm(join(root, entry), { recursive: true, force: true });
     } catch (err) {
       await rm(staged, { recursive: true, force: true });
       throw err;
