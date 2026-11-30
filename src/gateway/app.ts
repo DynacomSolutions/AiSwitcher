@@ -30,6 +30,7 @@ import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type Re
 import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
+import { ANTIGRAVITY_USER_AGENT } from "../identities/gemini-oauth.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
@@ -270,6 +271,14 @@ export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredenti
   headers.set("accept-encoding", "identity");
   for (const [k, v] of Object.entries(adapter.authHeaders(cred, incoming))) headers.set(k, v);
   return headers;
+}
+
+/** Gemini pass-through: (identity|method) keys whose retry with `antigravity/1.0` answered 2xx. A later call goes first with that string. */
+const geminiUaMemo = new Set<string>();
+const GEMINI_UA_MEMO_MAX = 256;
+/** Empties the memo (tests). */
+export function resetGeminiUaMemo(): void {
+  geminiUaMemo.clear();
 }
 
 /** Reads at most `cap` bytes of a response body; the response is re-created unchanged. */
@@ -1425,12 +1434,43 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       target = prepared.url;
       init.body = prepared.body;
     }
+    // A Code Assist call with a replayable body may be sent once more with `antigravity/1.0` (see `uaMemoKey`).
+    const uaMemoKey = app.provider === "gemini" && codeAssist && body.kind !== "stream" && !process.env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim() ? `${cred.identity}|${codeAssist.method}` : undefined;
+    const pinnedUa = uaMemoKey !== undefined && headers.get("user-agent") !== ANTIGRAVITY_USER_AGENT && geminiUaMemo.has(uaMemoKey);
+    if (pinnedUa) headers.set("user-agent", ANTIGRAVITY_USER_AGENT);
     if (app.provider === "gemini") {
       geminiCall.project = cred.projectId;
       geminiCall.ua = geminiUaKind(headers.get("user-agent"));
       geminiCall.host = "daily";
     }
-    return deps.fetch(target, init).then((res) => {
+    const first = deps.fetch(target, init);
+    // Google refuses some client strings by name (403 VALIDATION_REQUIRED) and accepts `antigravity/1.0` for the same account. The same
+    // request goes once more with `antigravity/1.0`, nothing else changed. No byte of the first answer reaches the client. A suspension,
+    // another reason, or a refusal for `antigravity/1.0` itself is about the account: it passes unchanged and is never retried.
+    const answered = uaMemoKey === undefined ? first : first.then(async (res) => {
+      if (res.status !== 403) return res;
+      const sent = headers.get("user-agent");
+      const seen = await peek(res, 64 * 1024, signal);
+      const refused = geminiValidationRequired(seen.bytes) && !isGeminiSuspension(403, seen.bytes);
+      if (sent === ANTIGRAVITY_USER_AGENT) {
+        // A pinned call that is refused: the memo was wrong. The answer is final.
+        if (pinnedUa && refused) geminiUaMemo.delete(uaMemoKey);
+        return seen.res;
+      }
+      if (!refused) return seen.res;
+      await discard(seen.res);
+      log(JSON.stringify({ event: "gemini-ua-retry", path: rest, status: 403 }));
+      const retryHeaders = new Headers(headers);
+      retryHeaders.set("user-agent", ANTIGRAVITY_USER_AGENT);
+      geminiCall.ua = geminiUaKind(ANTIGRAVITY_USER_AGENT);
+      const second = await deps.fetch(target, { ...init, headers: retryHeaders });
+      if (second.ok) {
+        if (geminiUaMemo.size >= GEMINI_UA_MEMO_MAX) geminiUaMemo.clear();
+        geminiUaMemo.add(uaMemoKey);
+      }
+      return second;
+    });
+    return answered.then((res) => {
       if (autoReset && res.status === 429) {
         const receivedAt = performance.now();
         const provider429At = deps.now().getTime();

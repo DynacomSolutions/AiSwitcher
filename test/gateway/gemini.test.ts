@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createGatewayApp, upstreamHeaders, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, resetGeminiUaMemo, upstreamHeaders, type GatewayDeps } from "../../src/gateway/app.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
 import {
@@ -507,6 +507,8 @@ const json = (text: string, status = 200): Response => new Response(text, { stat
 const GEN = "/gem/v1internal:streamGenerateContent?alt=sse";
 /** The headers the CLI sends: its own User-Agent, content type and client headers. */
 const CLIENT_HEADERS = { "content-type": "application/json", accept: "text/event-stream", "user-agent": CLIENT_UA, "x-goog-api-client": "gl-go/1.0.0", "x-client-trace-id": "SYNTHETIC_FIXTURE-trace-0003", "x-goog-fieldmask": "candidates", "x-custom-header": "kept" };
+/** The CLI headers with the string that Google accepts: a refusal for it is never retried. */
+const AG_HEADERS = { ...CLIENT_HEADERS, "user-agent": ANTIGRAVITY_USER_AGENT };
 const projectOf = (member: string): string => `SYNTHETIC_FIXTURE-project-${member}`;
 const DAILY = "https://daily-cloudcode-pa.googleapis.com";
 
@@ -525,6 +527,7 @@ const info = (reason: string, metadata?: Record<string, string>): Record<string,
 const googleError = (code: number, status: string, details: unknown[], message = "m"): string => JSON.stringify({ error: { code, message, status, details } });
 const QUOTA = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })], "Quota exhausted");
 const TOS = googleError(403, "PERMISSION_DENIED", [info("TOS_VIOLATION")], "raw words of Google");
+beforeEach(() => resetGeminiUaMemo());
 const STREAM_B = wrapped({ ...chunk("from b", { finishReason: "STOP" }), usageMetadata: usage });
 
 describe("gateway: Gemini pass-through", () => {
@@ -854,7 +857,7 @@ describe("gateway: Gemini pass-through", () => {
   test("403 VALIDATION_REQUIRED passes through unchanged: the member is not held or blocked, and the log names the reason", async () => {
     const verify = googleError(403, "PERMISSION_DENIED", [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { validation_url: "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt" } }], "Verify your account to continue.");
     const r = await rig(() => json(verify, 403), { members: ["a", "b"] });
-    const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    const res = await r.call(GEN, { method: "POST", body: envelope(), headers: AG_HEADERS });
     expect(res.status).toBe(403);
     expect(res.headers.get("x-ais-gateway-error")).toBeNull();
     expect(await res.text()).toBe(verify);
@@ -867,7 +870,7 @@ describe("gateway: Gemini pass-through", () => {
     expect(JSON.stringify(requestLog(r))).not.toContain("signin");
     expect((requestLog(r).at(-1)!.google as { metadata: Record<string, string> }).metadata.validation_url).toBe("accounts.google.com");
     // Not a hold: the next call reaches Google again.
-    await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    await r.call(GEN, { method: "POST", body: envelope(), headers: AG_HEADERS });
     expect(r.calls).toHaveLength(2);
   });
 
@@ -1302,5 +1305,128 @@ describe("gateway: Gemini 429 details", () => {
     expect(await list.text()).not.toContain("aisQuota");
     const one = await r.call(`/gem/v1beta/models/${MODEL}`);
     expect(await one.text()).not.toContain("aisQuota");
+  });
+});
+
+describe("gateway: Gemini pass-through User-Agent retry", () => {
+  const VERIFY = googleError(403, "PERMISSION_DENIED", [info("VALIDATION_REQUIRED")], "Verify your account to continue.");
+  const OTHER = googleError(403, "PERMISSION_DENIED", [info("SOMETHING_ELSE")], "Denied.");
+  const SUMMARY = "/gem/v1internal:retrieveUserQuotaSummary";
+  const OK = JSON.stringify({ response: { summary: "SYNTHETIC_FIXTURE-ok" } });
+  const PIN = { app: { name: "gem", target: { kind: "pin", identity: "a" } } as Partial<GatewayApp> };
+  const post = (r: Rig, path: string, ua: string = CLIENT_UA): Promise<Response> => r.call(path, { method: "POST", body: envelope(), headers: { "content-type": "application/json", "user-agent": ua } });
+  const uaOf = (c: Call): string | null => c.headers.get("user-agent");
+  const retryLines = (r: Rig): Array<Record<string, unknown>> => r.logs.filter((l) => l.event === "gemini-ua-retry");
+  // The client string is refused, `antigravity/1.0` answers.
+  const picky = (c: Call): Response => (uaOf(c) === ANTIGRAVITY_USER_AGENT ? json(OK) : json(VERIFY, 403));
+  const savedEnv = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = savedEnv;
+  });
+
+  test("a refused summary call is sent once more with antigravity/1.0: same URL, body and Authorization", async () => {
+    const r = await rig(picky, PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(OK);
+    expect(r.calls).toHaveLength(2);
+    expect(uaOf(r.calls[0]!)).toBe(CLIENT_UA);
+    expect(uaOf(r.calls[1]!)).toBe(ANTIGRAVITY_USER_AGENT);
+    expect(r.calls[1]!.url).toBe(r.calls[0]!.url);
+    expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
+    expect(r.calls[1]!.headers.get("authorization")).toBe(r.calls[0]!.headers.get("authorization"));
+    expect(retryLines(r)).toEqual([{ event: "gemini-ua-retry", path: "/v1internal:retrieveUserQuotaSummary", status: 403 }]);
+    expect(requestLog(r).at(-1)).toMatchObject({ ua: "antigravity-1.0", http: 200 });
+  });
+
+  test("any client string other than antigravity/1.0 gets the retry (neither constant)", async () => {
+    const r = await rig(picky, PIN);
+    const res = await post(r, SUMMARY, "SYNTHETIC_FIXTURE-client/9.9 (other)");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(OK);
+    expect(r.calls.map(uaOf)).toEqual(["SYNTHETIC_FIXTURE-client/9.9 (other)", ANTIGRAVITY_USER_AGENT]);
+    expect(retryLines(r)).toHaveLength(1);
+  });
+
+  test("a later call of the same identity and method goes first with antigravity/1.0: one upstream call", async () => {
+    const r = await rig(picky, PIN);
+    await post(r, SUMMARY);
+    r.calls.length = 0;
+    const res = await post(r, SUMMARY);
+    expect(await res.text()).toBe(OK);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
+    // Another method still starts with the client string.
+    r.calls.length = 0;
+    await post(r, "/gem/v1internal:fetchAvailableModels");
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("a pinned call that is refused passes through, drops the memo and the next call starts with the client string", async () => {
+    let refuseAll = false;
+    const r = await rig((c) => (refuseAll ? json(VERIFY, 403) : picky(c)), PIN);
+    await post(r, SUMMARY);
+    r.calls.length = 0;
+    refuseAll = true;
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(VERIFY);
+    expect(r.calls.map(uaOf)).toEqual([ANTIGRAVITY_USER_AGENT]);
+    r.calls.length = 0;
+    refuseAll = false;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("a generation call (streamGenerateContent) gets the same retry", async () => {
+    const stream = wrapped({ ...chunk("hi", { finishReason: "STOP" }), usageMetadata: usage });
+    const r = await rig((c) => (uaOf(c) === ANTIGRAVITY_USER_AGENT ? sse(stream) : json(VERIFY, 403)), PIN);
+    const res = await post(r, GEN);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(stream);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+    expect(retryLines(r)).toHaveLength(1);
+  });
+
+  test("a refusal for antigravity/1.0 itself passes through after one call", async () => {
+    const r = await rig(() => json(VERIFY, 403), PIN);
+    const res = await post(r, SUMMARY, ANTIGRAVITY_USER_AGENT);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(VERIFY);
+    expect(r.calls).toHaveLength(1);
+    expect(retryLines(r)).toEqual([]);
+  });
+
+  test("a suspension and a 403 with another reason pass through after one call", async () => {
+    for (const body of [TOS, OTHER]) {
+      const r = await rig(() => json(body, 403), PIN);
+      const res = await post(r, SUMMARY);
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe(body);
+      expect(r.calls).toHaveLength(1);
+      expect(retryLines(r)).toEqual([]);
+    }
+  });
+
+  test("a retry that is refused too gives the client the second answer and sets no memo", async () => {
+    const second = googleError(403, "PERMISSION_DENIED", [info("VALIDATION_REQUIRED")], "Second answer.");
+    const r = await rig((c) => json(uaOf(c) === ANTIGRAVITY_USER_AGENT ? second : VERIFY, 403), PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(second);
+    expect(r.calls).toHaveLength(2);
+    r.calls.length = 0;
+    await post(r, SUMMARY);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, ANTIGRAVITY_USER_AGENT]);
+  });
+
+  test("AIS_GATEWAY_GEMINI_USER_AGENT set: no retry", async () => {
+    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = "SYNTHETIC_FIXTURE-ua/1";
+    const r = await rig(picky, PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(VERIFY);
+    expect(r.calls).toHaveLength(1);
+    expect(retryLines(r)).toEqual([]);
   });
 });

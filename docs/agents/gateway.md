@@ -483,7 +483,11 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   headers, the headers that carry the gateway token (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
-  header it changes. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  header it changes. One rule is the exception: Google refuses some client strings by name (403 `VALIDATION_REQUIRED`) and accepts `antigravity/1.0`
+  for the same account. A 403 `VALIDATION_REQUIRED` (not a suspension) for any other `User-Agent` goes once more to the same target with
+  `antigravity/1.0` and nothing else changed, and the second answer is the client's answer. After a 2xx retry, the gateway remembers the
+  identity and the method (in memory) and sends the next such call first with `antigravity/1.0`; a refusal of that pinned call is final and
+  drops the memory. `AIS_GATEWAY_GEMINI_USER_AGENT` set: no retry. Reason: #1029 removed the #1006 retry and `retrieveUserQuotaSummary` was refused. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or

@@ -1207,7 +1207,8 @@ describe("gemini limits: errors reach the client and the console, never silently
       expect(line).not.toContain("accounts.google.com");
       // Not a hold: the next call reaches Google again.
       await r.call();
-      expect(r.calls).toHaveLength(2);
+      // Each call goes twice: the client string, then the one retry with `antigravity/1.0`.
+      expect(r.calls).toHaveLength(4);
     });
   });
   test("a suspension passes through as Google sent it: the request log says why, and every member that answered so is blocked", async () => {
