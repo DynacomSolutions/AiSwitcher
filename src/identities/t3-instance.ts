@@ -55,6 +55,11 @@ export interface T3InstanceOptions {
   keepExisting?: boolean;
   /** Changes go into this in-memory copy of settings.json; the caller writes it once with `flushSettingsBatch`. */
   batch?: SettingsBatch;
+  /**
+   * grok only: the T3 server is in a cluster pod and `binary` is the agent-run shim for the real grok. The entry then names that
+   * shim directly: no launcher, no token file, no key. agent-run sets the gateway login in the agent pod.
+   */
+  agentPod?: boolean;
 }
 
 /** An in-memory copy of settings.json shared by many instance writes, so one run makes one write and one backup. */
@@ -203,10 +208,23 @@ export function grokLauncherSource(opts: { binary?: string; t3Home: string; fall
     "fi",
     "# Use XAI_API_KEY, not GROK_CODE_XAI_API_KEY: with the second one `grok models` says \"You are not authenticated\"",
     "# and T3 shows the instance as not logged in. This is safe for usage: T3's usage reader checks only the",
-    "# instance environment in settings.json, and that never holds XAI_API_KEY.",
+    "# instance environment in settings.json, and that never holds XAI_API_KEY or GROK_CLI_CHAT_PROXY_BASE_URL.",
     `XAI_API_KEY=$(tr -d '\\r\\n' < "$GROK_HOME/token")`,
     "export XAI_API_KEY",
     "unset GROK_CODE_XAI_API_KEY",
+    "# The chat proxy base follows the xAI base of the instance (`<app URL>/xai/v1` gives `<app URL>/cli-chat-proxy/v1`). It is set here,",
+    "# for the grok process only: with it in the instance environment T3 shows no Grok limits. Without a gateway xAI URL grok would use",
+    "# its vendor hosts and send the gateway token there, so the launcher stops.",
+    'case "${GROK_XAI_API_BASE_URL:-}" in',
+    '  */xai/v1)',
+    '    GROK_CLI_CHAT_PROXY_BASE_URL="${GROK_XAI_API_BASE_URL%/xai/v1}/cli-chat-proxy/v1"',
+    "    export GROK_CLI_CHAT_PROXY_BASE_URL",
+    "    ;;",
+    "  *)",
+    '    echo "grok launcher: GROK_XAI_API_BASE_URL is not a gateway .../xai/v1 URL" >&2',
+    "    exit 1",
+    "    ;;",
+    "esac",
     ...resolve,
     "# T3 reads `models` output with /you are logged in/i. With XAI_API_KEY grok prints \"You are using XAI_API_KEY.\",",
     "# which T3 treats as unknown, so rewrite that line. Other subcommands (stdio ACP) stay a direct exec.",
@@ -447,7 +465,9 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     plans.push({ path: join(folder, "opencode.json"), content: `${JSON.stringify(own, null, 2)}\n`, mode: 0o600, label: "opencode.json" });
   } else {
     const launcher = grokLauncherPath(opts.id, { home, ...(opts.env ? { env: opts.env } : {}) });
-    const config: Json = { ...obj(existing?.config), binaryPath: launcher };
+    const pod = opts.agentPod === true;
+    if (pod && !opts.binary) throw new Error("agentPod needs the agent-run shim as the binary");
+    const config: Json = { ...obj(existing?.config), binaryPath: pod ? opts.binary! : launcher };
     if (models.length > 0) config.customModels = models;
     else delete config.customModels;
     entry = {
@@ -457,12 +477,18 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
       enabled,
       environment: [
         { name: "GROK_HOME", value: folder, sensitive: false },
-        { name: "GROK_AUTH_PATH", value: join(folder, "cli-auth.json"), sensitive: false },
-        { name: "GROK_XAI_API_BASE_URL", value: opts.gatewayUrl, sensitive: false },
+        ...(pod ? [] : [{ name: "GROK_AUTH_PATH", value: join(folder, "cli-auth.json"), sensitive: false }]),
+        // Grok keeps each base URL as it is and appends one path segment, so the value ends in /v1. The `/xai` prefix tells the
+        // gateway which upstream host a request is for (gateway routes.ts, grokHostOf). GROK_CLI_CHAT_PROXY_BASE_URL must NOT be
+        // here: with it (or XAI_API_KEY, or any name of GROK_BLOCKING_ENV in t3-usage-credentials.ts) T3 shows no Grok limits. The
+        // launcher derives it for the grok process; in a pod agent-run sets it.
+        { name: "GROK_XAI_API_BASE_URL", value: `${opts.gatewayUrl.replace(/\/+$/, "")}/xai/v1`, sensitive: false },
       ],
       config,
     };
-    plans.push({ path: launcher, content: grokLauncherSource({ ...(opts.binary ? { binary: opts.binary } : {}), t3Home, fallback: join(home, ".local", "bin", "grok"), ais: join(home, ".local", "bin", "ais") }), mode: 0o755, label: "launcher" });
+    // A pod entry holds no secret and needs no launcher: the folder token and the launcher are not written.
+    if (pod) plans.length = 0;
+    else plans.push({ path: launcher, content: grokLauncherSource({ ...(opts.binary ? { binary: opts.binary } : {}), t3Home, fallback: join(home, ".local", "bin", "grok"), ais: join(home, ".local", "bin", "ais") }), mode: 0o755, label: "launcher" });
   }
 
   const warnings: string[] = [];

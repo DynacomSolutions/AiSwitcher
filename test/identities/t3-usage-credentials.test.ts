@@ -161,6 +161,17 @@ test("grok reports blocking env and a missing or T3-facing GROK_AUTH_PATH as pro
   expect(problems[2]!.detail).toContain("equals");
 });
 
+test("grok in a pod: no GROK_AUTH_PATH is no problem, and tokenFor gives the token when there is no secrets file", async () => {
+  const s = await scratch({});
+  const g = grokInstance(s.home, [], false);
+  await writeFile(join(s.home, ".t3", "userdata", "settings.json"), JSON.stringify({ providerInstances: { g: g.instance } }));
+  const pod = { home: s.home, env: {}, secretsPath: join(s.home, "none"), agentPod: true, tokenFor: async (app: string) => (app === "myapp" ? "aisg_SYNTHETIC_FIXTURE_podtoken" : undefined) };
+  expect(statuses(await syncT3UsageCredentials(pod))).toEqual(["g:updated"]);
+  expect(JSON.parse(await readFile(join(g.dir, "auth.json"), "utf8"))[GROK_KEY].key).toBe("aisg_SYNTHETIC_FIXTURE_podtoken");
+  // On a host the same entry is a problem: the grok binary would read the T3-facing file.
+  expect(statuses(await syncT3UsageCredentials({ ...pod, agentPod: false }))).toEqual(["g:problem", "g:current"]);
+});
+
 test("--check writes nothing and fails; the second normal run reports current; T3CODE_HOME is honoured", async () => {
   const s = await scratch({}, secretsFor(TOKEN));
   const g = grokInstance(s.home);

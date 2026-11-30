@@ -801,8 +801,9 @@ speech call is not a model call); the daily token cap does.
 - **grok, two upstream hosts** (`grokHostOf` and `grokHostRoute` in `src/gateway/routes.ts`).
   Grok 1.0.79 keeps each of its two base URL variables as it is and appends one path segment:
   `GROK_CLI_CHAT_PROXY_BASE_URL` is the chat proxy and `GROK_XAI_API_BASE_URL` the xAI API.
-  `ais gateway t3-instances sync` gives the ACP twin the values `<app URL>/cli-chat-proxy/v1`
-  and `<app URL>/xai/v1` (`src/t3/instances/sync.ts`). The app path prefix names the host:
+  `ais gateway t3-instances sync` gives the native `grok` instance only `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`
+  (`src/identities/t3-instance.ts`, grok branch). The launcher derives `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1`
+  for the grok process; in a pod agent-run sets it. It must never be in the T3 entry (see "Grok twin removal"). The app path prefix names the host:
   `/xai/<rest>` goes to `https://api.x.ai/v1/<rest>` and `/cli-chat-proxy/<rest>` to
   `https://cli-chat-proxy.grok.com/v1/<rest>`. A `v1` segment of the client after the prefix is
   dropped, because each base holds its version. Under either prefix, `GET /models` (and
@@ -1012,7 +1013,7 @@ the profile-sync daemon runs the check every 10 minutes and logs drift (`src/sha
 
 ### T3 Code ACP agents: a failed turn shows its error (`src/acp/`)
 
-T3 Code runs Kimi, Grok and Z.ai through ACP agents from its registry (`kimi-code`, `grok-build`, `glm-acp-agent`). It
+T3 Code runs Kimi and Z.ai through ACP agents from its registry (`kimi-code`, `glm-acp-agent`). Grok runs on T3's native `grok` driver (an earlier release also made an ACP twin on `grok-build`; the sync removes it). It
 shows a turn as failed, with a message, only when the agent answers `session/prompt` with a JSON-RPC error. Measured on
 18 Nov 2026 with each real agent against a stub provider:
 
@@ -1379,12 +1380,12 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `<claude or codex>-pool` | claude, codex | `@pool` |
 | `t3-<claude, codex>-<identity>` | claude, codex | `<identity>` |
 | `t3-<kimi, zai>-<identity>-acp` | kimi, zai | `<identity>` |
-| `t3-grok-<identity>`, `t3-grok-<identity>-acp` | grok | `<identity>` |
+| `t3-grok-<identity>` (an old `-acp` twin still maps until the sync removes it) | grok | `<identity>` |
 | `t3-opencode-<identity>` | opencode | `<identity>` |
-| `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-grok-pool-acp`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
+| `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
-Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the native `grok` driver only. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
 Order in T3 Code (pools first). T3 Code has no order field and no collapse, hide or group flag for a provider instance. Evidence from the T3 Code 0.1.7 bundle (server `t3`, client `assets/*.js`; cited by file and symbol because the build is minified):
 - `t3` (server), `makeReconcile`: the registry walks `Object.entries(configMap)` and builds its entry map in that key order, and it tracks `orderChanged` against the earlier order. `listInstances` is `Array.from(entries.values())`. The configMap is `providerInstances` of settings.json, so key order is the list order.
 - `t3`, schema `ProviderInstanceConfig`: the fields are `driver`, `displayName`, `accentColor`, `environment`, `enabled`, `config`. There is no order, hidden, collapsed or group field, and the schema drops unknown keys. `enabled: false` hides an instance, but it also disables it, and the sync leaves `enabled` to the user, so AIS does not use it.
@@ -1392,8 +1393,35 @@ Order in T3 Code (pools first). T3 Code has no order field and no collapse, hide
 - `client/assets/ProviderModelPicker-mP93BfEm.js`: the provider sidebar is a flat map over `instanceEntries`. The "Show more" control there only folds legacy models of one provider. The Favourites view orders models by the same instance order (`instanceOrder`), so pool favourites lead with no change to `src/t3/favourites/*`.
 `ais gateway t3-instances sync` writes the key order: the managed pool ids first (provider order of `plan.ts`, then id), then every other key in its existing relative order (`orderInstanceIds`, applied in `flushSettingsBatch`). It moves keys only: no value of any instance changes, and unmanaged instances keep their order. A run that only changes the order reports one `instance-order` item (a `--check` run counts it as a difference) and makes one backup. A run on a settled file reports nothing. The order also applies with `--only-missing` (a pod): that mode still adds only missing instances and leaves every existing field as it is, and the reorder moves keys only. The 5-minute daemon run applies it to a host. A pod runs the sync from the cluster chart (`DynacomSolutions/.cluster`, `t3-cluster`), not from this repository, so the pod command and its interval are set there. T3 reloads the file by itself. T3 Code has no way to collapse the pinned instances by default: that needs a T3 Code change (a per-instance flag in `ProviderInstanceConfig`, for example `collapsed`, a user-set value that wins, and a "more" row in the sidebar of `ProviderModelPicker`).
 
-The Grok ACP twin gets two base URLs, one per upstream host: `<app URL>/cli-chat-proxy/v1` for the chat proxy and
-`<app URL>/xai/v1` for the xAI API (see "grok, two upstream hosts" under "Extra routes").
+The native Grok instance holds `GROK_HOME`, `GROK_AUTH_PATH` (host only) and `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`. Its launcher
+reads the gateway app token from `$GROK_HOME/token`, exports it as `XAI_API_KEY`, and derives
+`GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` from the xAI URL for the grok process only (see "grok, two upstream hosts"
+under "Extra routes"). No vendor token is stored.
+
+T3 keeps its Grok limit panel (owner order, 30 Nov 2026: "not negotiable"). T3 0.1.7 `readGrokCredential` reads `$GROK_HOME/auth.json`
+and calls `cli-chat-proxy.grok.com/v1/billing`, which the T3 server preload sends to the gateway (`src/gateway/usage-proxy.ts`). It returns early,
+and the panel stays empty, when the instance environment holds any name of `GROK_BLOCKING_ENV` (`XAI_API_KEY`,
+`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`, `GROK_AUTH`, `GROK_OIDC_*`, `GROK_OAUTH2_*`, and others), or when `$GROK_HOME/config.toml` sets
+`auth`, `grok_com_config` or `endpoints`. So none of those names may be in a native grok entry (a test pins it), and `ais gateway t3-usage`
+reports a `config.toml` with those keys as a problem. `src/identities/t3-usage-credentials.ts` writes `auth.json` with the gateway
+token. It runs in the sync for both flavours: a pod gives the token through `tokenFor` or `tokenDir` and needs no secrets file. In a pod the
+live token source comes first, and an old folder `token` of an earlier sync (a persistent mount) is removed, because it is stale after the token
+window and T3's billing call would get a 401 (a dry run reports it as out of date).
+Owners also see Grok limits with `ais limits --tool=grok` and in the AIS console (`src/cli/limits/grok-limits.ts`, `src/server/gateway-usage.ts`).
+
+Grok twin removal (owner order, 30 Nov 2026). T3 runs Grok on its native `grok` driver only. The sync removes a leftover
+`t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
+"more than half" guard, because the native instance proves the app list holds that app. If the twin was enabled, the native instance
+becomes enabled in the same run, because the user ran Grok through the twin. After that run the native `enabled` flag is the
+user's. A check run reports the carry-over. A twin is an entry with driver `acpRegistry` and agent `grok-build` (an entry named `*-acp` with another
+driver is the user's own and is never removed). A twin stays, and the run reports "kept", when its native instance is skipped, failed,
+not planned, or left as it was by `--only-missing` (that mode repairs nothing, so it is no replacement). The same `--only-missing` rule
+holds for the Gemini twins. The twin removal uses the same `twinOf` and `twinOk` mechanism as the Gemini twins, outside the size guard.
+
+Grok in a pod (`flavour: "pod"`). The entry names the agent-run `grok` shim in the binary directory (default `/opt/t3-agents/default/grok`)
+directly. No launcher, no folder token file and no `XAI_API_KEY`: agent-run sets the gateway URL and login in the agent pod, and the
+pod's own values win, including `GROK_CLI_CHAT_PROXY_BASE_URL`. The entry environment holds `GROK_HOME` and `GROK_XAI_API_BASE_URL` only,
+with no sensitive value.
 
 Instances token. A pod must not hold the admin token and needs no sealed token per app. The gateway accepts a derived `t3-instances` bearer token on two routes only: `GET /apps` (a reduced view: name, namespace, provider, style, state, target; never owner, models, limits or token data) and `POST /apps/<app>/instance-token`. Every other route answers 401 to it. The token is `HMAC-SHA256(adminToken, "ais-t3-instances-v1")` as hex (`src/gateway/instances-token.ts`); `ais gateway instances-token` prints it. The second route returns the token that the instance uses for that app. The gateway stores hashes only, so the token is derived from the admin token, the app and a 7 day window: the first call in a window adds its hash with an expiry of the window end plus 1 day, later calls in the window return the same token, and the next window gets a new one (every sync run asks again, so a token never runs out). Minted tokens have a prefix that starts with `z`, which the gateway never gives to other tokens. Rotating the app (`POST /apps/<app>/tokens`) caps every minted token at the rotation overlap and changes the next mint (the derivation holds the number of the app's own tokens), so after a leak rotate the app. Rotating the admin token also stops every derived token. A mint deletes the expired minted records of the app. Other tokens of the app are not touched. The route refuses an app outside `AIS_GATEWAY_INSTANCES_NAMESPACES` (default `dev`, empty turns the scope off), or an app that no T3 instance maps to, with 403, and the scope's `GET /apps` lists only those namespaces, answers 404 for a revoked or unknown app, and logs one JSON line per read (event `instance-token`, app, outcome, prefix; never the token). With `AIS_GATEWAY_INSTANCES_TOKEN` set, `ais gateway t3-instances sync` reads the list and every app token from the gateway at each run and writes them to `--token-dir` (mode 0600). The Kimi folder `config.toml` follows a changed token: only `base_url` and `api_key` of `[providers.gateway]` change, the model lines stay.
 

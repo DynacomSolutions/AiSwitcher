@@ -154,7 +154,6 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     TOKEN_FILE,
   ],
   grok: [TOKEN_FILE],
-  "acp-grok": [TOKEN_FILE],
   "acp-zai": [TOKEN_FILE],
   "acp-kimi": [
     { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "providers", "gateway", "base_url")); secret(ev, at(j, "providers", "gateway", "api_key")); } },
