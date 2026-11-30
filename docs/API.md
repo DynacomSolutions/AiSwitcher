@@ -888,6 +888,16 @@ Explorer or Budgets), so a retired Bedrock identity reports local tokens and
 the estimated cost with no `realCost` and never errors because its AWS
 profile or account is gone. Breakdown results for them carry `retired: true`.
 
+`/api/usage` takes no `days` parameter (an unknown query key is ignored). With a
+gateway admin configured, a read returns the imported host history (all time)
+plus the gateway ledger of the last 90 days. The page narrows the window itself
+from the per-day figures. Two kinds of ledger or history row never build a usage
+row: a row of a removed provider (`ali`, removed in v0.5.145) and a row with no
+tokens and no cost that has either no model or no account (a refusal, health
+probe, model list, account call, search call or speech call). Only the retired `ali` tool name is hidden: `alibaba`
+usage through a live tool stays. The stored rows stay in the gateway store;
+only this answer leaves them out.
+
 `/api/usage` and `/api/usage/breakdown` are stale-while-revalidate. Once a scan
 has succeeded, a request older than the server TTL returns the last-good
 payload immediately with `stale: true` and starts one background refresh. A

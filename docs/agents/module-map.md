@@ -142,7 +142,7 @@ src/
                           `ais gateway t3-acp` (identities/t3-acp-relay.ts: launchers in
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
                           See gateway.md, "T3 Code ACP agents"
-  t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids and
+  t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids, pools-first key order and
                           kinds, claude, codex, opencode, grok, kimi, zai, gemini), sync.ts (writes
                           settings.json and instance folders; removes the old grok ACP twin
                           `t3-grok-<x>-acp` and enables the native instance when the twin was enabled), live.ts (reads the apps), audit.ts

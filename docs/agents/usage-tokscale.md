@@ -364,3 +364,20 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   reads (no git subprocess) and memoised per collection run. The
   projection cache and snapshot schema versions were bumped to 2 for this.
 
+- **Gateway-backed usage rows leave out non-usage (row 24.471, 30 Nov 2026).**
+  Cause of the wrong rows on the live console: `GET /api/usage` has no `days`
+  parameter, so it always showed all-time imported host history plus 90 days of
+  ledger. That history held `ali` rows (client `host`, from before the tool left
+  in v0.5.145). The ledger also held rows with no model and no tokens (refusals,
+  probes, model lists, account calls), and `Gateway (no account)` turned them
+  into `(unknown)` entries with request counts and zero tokens. Rules now, in
+  `src/server/gateway-usage.ts`: (1) a provider in `REMOVED_USAGE_PROVIDERS`
+  (`src/cli/usage/providers.ts`) builds no row from the ledger or the history.
+  The stored rows stay in the gateway store, so a later decision can show them
+  again as retired history. (2) A ledger or per-day row with no tokens and no
+  cost builds nothing when it has no model or belongs to the no-account
+  identity. The test runs on the sum of a provider, identity and model bucket
+  over all apps and days, so a ledger row and its per-day rows fall together.
+  Only the retired `ali` name is hidden; `alibaba` through a live tool stays. A named model with no tokens on a real account stays. (3) A group
+  with no entries makes no row. Request counts of refusals belong on the agents
+  and sessions views (board row 463), never in the usage table.
