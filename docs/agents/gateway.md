@@ -404,8 +404,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `gateway`; no login file is written. The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
   The environment of the google form is `GEMINI_HOME=<instance folder>` (the cluster adapter names the folder with it),
   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (agy reads the login file also where a D-Bus session bus exists; agy does not read
-  `AGY_CLI_FORCE_FILE_STORAGE` or `AGY_ACP_FORCE_FILE_STORAGE`), `HTTPS_PROXY=http://agy@<connect proxy>` and `NO_PROXY=<host of the
-  gateway URL>`. The proxy URL is the sync option `connectProxyUrl`, else the environment variable `AIS_GATEWAY_CONNECT_PROXY_URL`
+  `AGY_CLI_FORCE_FILE_STORAGE` or `AGY_ACP_FORCE_FILE_STORAGE`), `HTTPS_PROXY=http://agy@<connect proxy>` and `NO_PROXY` and `no_proxy` (the same value: the gateway app host, the host of the gateway base URL, the Service names `ais-gateway` and `ais-gateway-connect` in short and full form (`<ns>` from `AIS_GATEWAY_NAMESPACE`, default `dev`), `.svc`, `.cluster.local`, `localhost`, `127.0.0.1`, `::1`, and the hosts of `AIS_GATEWAY_NO_PROXY_HOSTS`). The tools agy starts inherit these variables, and the CONNECT proxy answers 403 to a host that is not on the agy allowlist, so every gateway or cluster name must go direct. The proxy URL is the sync option `connectProxyUrl`, else the environment variable `AIS_GATEWAY_CONNECT_PROXY_URL`
   (a pod chart sets it), else the gateway base on port 47132 (`deriveT3ConnectProxyUrl`). With no proxy URL known, the entry has
   no `HTTPS_PROXY`. The sync item says why, and the audit fails the entry: agy would send the app token to Google. The entry holds
   no `AGY_LLM_GATEWAY_URL` and no `AGY_LLM_GATEWAY_API_KEY`: with them
@@ -437,7 +436,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   The audit judges the form that `commandArgs` names; a mix of the two forms fails on the arguments. A gemini instance in the
   google form also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set;
   the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is not set or has no user `agy` (agy then sends
-  the app token to Google); `NO_PROXY` is not set; a file that looks
+  the app token to Google); `NO_PROXY` or `no_proxy` is not set or lacks one of the required names (the gateway host, the short Service names, `.svc`, `.cluster.local`, the loopback names); a file that looks
   like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
   `antigravity-acp/` or the legacy `.gemini/` folder of the instance; the placeholder holds a Google token (an access token that
   starts with `ya29.`, a refresh token that starts with `1//`) or is not the gateway placeholder (an access token with the `aisg_`
@@ -454,7 +453,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Gemini privacy.** `--disable-telemetry` stops the `play.googleapis.com/log` call of agy. One `GET www.googleapis.com/oauth2/v2/userinfo`
   call per session stays, and it carries the bearer (the app token). `HTTPS_PROXY=http://agy@<connect proxy>` sends it to the gateway
   CONNECT proxy, which answers 502 for `www.googleapis.com`, `play.googleapis.com` and `oauth2.googleapis.com` for the proxy user
-  `agy` (a block rule, no certificate), and agy continues. `NO_PROXY` keeps the calls to the gateway app direct. The instance holds
+  `agy` (a block rule, no certificate), and agy continues. `NO_PROXY` keeps the calls to the gateway and cluster names direct. The instance holds
   no Google token: the audit passes only the placeholder login file with the gateway app token and fails every other login file.
 - **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
@@ -816,6 +815,34 @@ speech call is not a model call); the daily token cap does.
   to `www.googleapis.com/oauth2/v2/userinfo` once per session, and agy tolerates the 502 and continues. Every other client of the
   proxy (no such header, or another user) gets the plain tunnel to those hosts, exactly as before. The proxy-authorization value
   is never logged.
+  **Destination guard** (`src/gateway/connect-guard.ts`, owner priority 30 Nov 2026, board row 24.464): the proxy must never be an
+  open forward proxy to the cluster network. For EVERY client a CONNECT that is not to an intercepted host (port 443 and covered by
+  the certificate) or to the pod-local probe is checked. The host is first put in one normal form (lower case, one trailing dot
+  removed) and every later check, the log line included, uses that form. The host is read as an address or a name; a literal in any
+  form (decimal, octal, hex, short such as `127.1`) is normalised as `inet_aton` reads it and a numeric-looking host that does not
+  parse is refused; a name is resolved ONCE and EVERY answer is checked (one refused answer refuses the name); the checked address is
+  dialled itself, so there is no second lookup (no DNS rebinding). The lookup and the dials share ONE deadline of 15 s, and at most
+  the first 4 resolved addresses are dialled. Refused: this-network, loopback, private, shared (CGNAT),
+  link-local, documentation, benchmarking, protocol, multicast and reserved IPv4; IPv6 unique-local, link-local, multicast,
+  documentation, Teredo and everything outside global unicast; the forms that carry IPv4 (mapped, compatible, NAT64
+  `64:ff9b::/96`, 6to4) judged by the embedded address; plus the addresses of the proxy's own interfaces and the operator list
+  `AIS_GATEWAY_CONNECT_DENY_ADDRESSES` (comma separated addresses or ranges: set it to the node public addresses; no address sits in
+  the repository). A bad entry stops `ais gateway serve`.
+  **Fail closed:** when `AIS_GATEWAY_CONNECT_DENY_ADDRESSES` is unset or empty, the proxy refuses EVERY tunnel except the loopback
+  probe and the intercepted hosts: `403 Forbidden`, reason `node deny list not set`, one log line. The single value `none` is the
+  explicit opt-out: only the private ranges and the own interfaces are refused (`none` cannot be mixed with addresses). The start
+  log names the active mode (`node deny list set (N entries)`, `opted out (none)` or `not set`). A deployment must set the node
+  public addresses or `none` on purpose. A refusal is `403 Forbidden` with a short reason (`502` for a name that
+  does not resolve) and one log line `connect-proxy refused CONNECT user=<agy|other|-> host=<host> port=<port> reason=<reason>`
+  (the proxy user is NEVER logged, only whether it is `agy`, another user or none; host cut to 80 printable characters, at most 20
+  lines a second, no header value). The probe (`isProbeTarget`) is exempt by exact match only (loopback literal or `localhost`, and
+  the gateway port) AND only when the client peer address is itself loopback; it dials the loopback literal. Any other loopback
+  target, or the probe target from a non-loopback peer, is refused.
+  **agy allowlist** (default deny): the proxy user `agy` may tunnel only to `AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS` (exact names or
+  `*.suffix`, never an address; default EMPTY); any other host is `403`, and the three blocked hosts stay `502` even when listed (also in upper case or with one trailing dot; a host that is empty, still ends with a dot or holds `..` gets `400` `bad-host` for every client).
+  Proof of the empty default (a probe run of agy 1.5.20 against a logging proxy that refuses every tunnel: its only tunnel request is
+  `www.googleapis.com:443`, and it continues) is described in the board row 24.464 notes and the PR. A host agy proves to need is added
+  by this variable, not by code.
 - **Side routes** (lists, search, fetch, speech) pass the provider's 401/402/403/429 straight to the app: no login
   refresh, no pool hold, no failover. Side and served calls have no gateway limit by default; only when
   `AIS_GATEWAY_SIDE_DAILY_LIMIT` is set are they counted per app and day and answered 429 over it. No token rows are

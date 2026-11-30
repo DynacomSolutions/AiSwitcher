@@ -7,7 +7,7 @@ import { syncT3GatewayModels } from "../../src/identities/t3-gateway-models.ts";
 import { isRelayAgent } from "../../src/identities/t3-acp-relay.ts";
 import { AGY_PROXY_USER as GATEWAY_AGY_PROXY_USER } from "../../src/gateway/usage-proxy.ts";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyPlaceholderLoginText } from "../../src/t3/instances/agy.ts";
+import { AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, agyNoProxy, agyNoProxyRequired, agyPlaceholderLoginText, noProxyNames } from "../../src/t3/instances/agy.ts";
 import { hasGeminiT3Instance } from "../../src/t3/instances/present.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
@@ -17,7 +17,11 @@ const ROTATED_KEY = "aisg_SYNTHETIC_FIXTURE_rotated";
 const ROOT = "https://gw.example/gateway";
 const PROXY = "http://gw.example:47132";
 const PROXY_VALUE = "http://agy@gw.example:47132";
-const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME", "HTTPS_PROXY", "NO_PROXY"];
+/** The cluster names of the gateway Services, built from parts (no host literal): `<service>.<ns>.svc.cluster.local`, `<service>.<ns>.svc`, `<service>.<ns>`. */
+const serviceNames = (ns: string): string[] => ["ais-gateway", "ais-gateway-connect"].flatMap((svc) => [[svc, ns, "svc", "cluster", "local"].join("."), [svc, ns, "svc"].join("."), [svc, ns].join(".")]);
+/** The `NO_PROXY` list of the app host `gw.example` with the default namespace. */
+const NO_PROXY_VALUE = ["gw.example", "ais-gateway", "ais-gateway-connect", ".svc", ".cluster.local", "localhost", "127.0.0.1", "::1", ...serviceNames("dev")].join(",");
+const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME", "HTTPS_PROXY", "NO_PROXY", "no_proxy"];
 const GATEWAY_ENV_NAMES = ["AGY_ACP_FORCE_FILE_STORAGE", "AGY_LLM_GATEWAY_URL", "GEMINI_HOME"];
 const GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
 const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
@@ -118,6 +122,25 @@ describe("agy proxy user", () => {
   });
 });
 
+describe("agy NO_PROXY builder", () => {
+  test("names the app host, the Service names in full and short form, the cluster suffixes and the loopback names, once each", () => {
+    const names = noProxyNames(agyNoProxy("https://gw.example/gateway/agents-gemini"));
+    expect(names).toEqual(["gw.example", "ais-gateway", "ais-gateway-connect", ".svc", ".cluster.local", "localhost", "127.0.0.1", "::1", ...serviceNames("dev")]);
+    expect(new Set(names).size).toBe(names.length);
+    for (const h of agyNoProxyRequired("gw.example")) expect(names).toContain(h);
+  });
+
+  test("the public host of the gateway base, a namespace and extra hosts come from options, never from a literal; the port stays with its host", () => {
+    const value = agyNoProxy("http://app.example:8080/x", { gatewayRoot: "https://public.example/gateway", namespace: "stage", extra: " one.example, ,TWO.example " });
+    const names = noProxyNames(value);
+    expect(names.slice(0, 4)).toEqual(["app.example:8080", "app.example", "public.example", "ais-gateway"]);
+    for (const h of [...serviceNames("stage"), "one.example", "two.example"]) expect(names).toContain(h);
+    expect(names).not.toContain(serviceNames("dev")[0]!);
+    // A gateway base that is no URL adds nothing and does not throw.
+    expect(noProxyNames(agyNoProxy("http://app.example/x", { gatewayRoot: "not a url" }))[0]).toBe("app.example");
+  });
+});
+
 describe("gemini sync, google form (a host, or a pod behind the gate)", () => {
   test("a host writes a local agy command with four arguments, four environment variables and the placeholder login file", async () => {
     // The host has no gate: the variable changes nothing there.
@@ -132,7 +155,8 @@ describe("gemini sync, google form (a host, or a pod behind the gate)", () => {
     expect(env.GEMINI_HOME).toEqual({ name: "GEMINI_HOME", value: folder, sensitive: false });
     expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toEqual({ name: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", value: "1", sensitive: false });
     expect(env.HTTPS_PROXY).toEqual({ name: "HTTPS_PROXY", value: PROXY_VALUE, sensitive: false });
-    expect(env.NO_PROXY).toEqual({ name: "NO_PROXY", value: "gw.example", sensitive: false });
+    expect(env.NO_PROXY).toEqual({ name: "NO_PROXY", value: NO_PROXY_VALUE, sensitive: false });
+    expect(env.no_proxy).toEqual({ name: "no_proxy", value: NO_PROXY_VALUE, sensitive: false });
     // No gateway variable of agy (agy then uses its gateway mode), no Gemini CLI variable, no vendor key.
     expect(Object.keys(env).sort()).toEqual(ENV_NAMES);
     expect(await readFile(loginFileOf(POOL_ID), "utf8")).toBe(agyPlaceholderLoginText(APP_KEY));
@@ -176,7 +200,8 @@ describe("gemini sync, google form (a host, or a pod behind the gate)", () => {
       await syncT3Instances({ apps: [POOL], home, env: {}, secretsPath: store, gatewayRoot: ROOT });
       const derived = envOf(await entryOf(POOL_ID));
       expect(derived.HTTPS_PROXY!.value).toBe(PROXY_VALUE);
-      expect(derived.NO_PROXY!.value).toBe("gw.example");
+      expect(derived.NO_PROXY!.value).toBe(NO_PROXY_VALUE);
+      expect(derived.no_proxy!.value).toBe(NO_PROXY_VALUE);
       await resetSettings();
       // A gateway base that is no URL gives no proxy URL: no HTTPS_PROXY, and the item says why.
       const [item] = await syncT3Instances({ apps: [POOL], home, env: {}, secretsPath: store, gatewayRoot: "not a url" });
@@ -188,6 +213,14 @@ describe("gemini sync, google form (a host, or a pod behind the gate)", () => {
       if (saved === undefined) delete process.env.AIS_GATEWAY_CONNECT_PROXY_URL;
       else process.env.AIS_GATEWAY_CONNECT_PROXY_URL = saved;
     }
+  });
+
+  test("NO_PROXY and no_proxy carry the public host of the gateway base, the namespace variable and the extra hosts of the sync environment", async () => {
+    await syncT3Instances({ apps: [POOL], home, env: { AIS_GATEWAY_NAMESPACE: "stage", AIS_GATEWAY_NO_PROXY_HOSTS: "extra.example" }, secretsPath: store, gatewayRoot: "https://public.example/gateway" });
+    const env = envOf(await entryOf(POOL_ID));
+    expect(env.NO_PROXY!.value).toBe(env.no_proxy!.value);
+    const names = noProxyNames(env.NO_PROXY!.value);
+    for (const h of ["public.example", "extra.example", ...serviceNames("stage")]) expect(names).toContain(h);
   });
 
   test("a pod behind the gate uses the pod binary, the same argument list and environment names, and writes no login file and no key", async () => {
@@ -484,6 +517,26 @@ describe("T3 instance audit, gemini", () => {
     row = await withEntry(without("NO_PROXY"));
     expect(row.verdict).toBe("fail");
     expect(row.reason).toContain("NO_PROXY is not set");
+    row = await withEntry(without("no_proxy"));
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("no_proxy is not set");
+  });
+
+  test("fails when NO_PROXY or no_proxy lacks a required name: the gateway host, a Service name, a cluster suffix or a loopback name", async () => {
+    await run([POOL]);
+    const setValue = (name: string, value: string) => (entry: Entry): void => {
+      entry.environment = entry.environment.map((e) => (e.name === name ? { ...e, value } : e));
+    };
+    // The earlier value: the gateway app host only.
+    let row = await withEntry(setValue("NO_PROXY", "gw.example"));
+    expect(row.verdict).toBe("fail");
+    expect(row.reason).toContain("NO_PROXY lacks ais-gateway, ais-gateway-connect, .svc, .cluster.local, localhost, 127.0.0.1, ::1");
+    expect(row.reason).not.toContain("no_proxy lacks");
+    row = await withEntry(setValue("no_proxy", NO_PROXY_VALUE.replace("localhost,", "").replace("gw.example,", "")));
+    expect(row.reason).toContain("no_proxy lacks gw.example, localhost");
+    // Case and spaces do not matter; an extra name does not fail.
+    row = await withEntry(setValue("NO_PROXY", ` ${NO_PROXY_VALUE.toUpperCase()}, extra.example `));
+    expect(row.verdict).toBe("pass");
   });
 
   test("fails for a direct instance: another host in the endpoint argument and a vendor key in the login file", async () => {

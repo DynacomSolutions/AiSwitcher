@@ -6,7 +6,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath } from "./agy.ts";
+import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_VARS, AGY_GOOGLE_ENV_VARS, AGY_PLACEHOLDER_REFRESH, AGY_PROXY_USER, LOGIN_FILE, agyCommandArgs, agyLoginDirs, agyLoginFilePath, agyNoProxyRequired, noProxyNames } from "./agy.ts";
 import { planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 
@@ -71,6 +71,9 @@ export interface Evidence {
   geminiEnvNames?: string[];
   /** Gemini only: the `HTTPS_PROXY` value of the entry. */
   geminiProxy?: string;
+  /** Gemini only: the `NO_PROXY` and `no_proxy` values of the entry. */
+  geminiNoProxy?: string;
+  geminiNoProxyLower?: string;
   /** Gemini only: the tokens of the login file at the placeholder path. Never printed. */
   geminiLogin?: { access?: string; refresh?: string };
   /** Gemini only: a login file other than the placeholder exists in an agy folder. */
@@ -208,6 +211,8 @@ export async function gatherEvidence(kind: InstanceKind, entry: Json | undefined
     if (typeof o.value === "string") {
       addKeyValue(ev, o.name, o.value);
       if (kind === "acp-gemini" && o.name === AGY_ENV.proxy) ev.geminiProxy = o.value.trim();
+      if (kind === "acp-gemini" && o.name === AGY_ENV.noProxy) ev.geminiNoProxy = o.value;
+      if (kind === "acp-gemini" && o.name === AGY_ENV.noProxyLower) ev.geminiNoProxyLower = o.value;
     }
   }
   const config = obj(entry?.config);
@@ -249,7 +254,7 @@ const proxyUser = (proxy: string): string | undefined => {
 };
 
 /** The fail reasons of a gemini instance. The form is the one the arguments name: a mix is judged as the google form and fails on the arguments. */
-function geminiReasons(ev: Evidence): string[] {
+function geminiReasons(ev: Evidence, gatewayHost: string): string[] {
   const out: string[] = [];
   const names = ev.geminiEnvNames ?? [];
   if (ev.geminiGatewayArgs) {
@@ -267,7 +272,15 @@ function geminiReasons(ev: Evidence): string[] {
   // Without the proxy, agy sends the app token to Google with its own calls. NO_PROXY keeps the calls to the gateway app direct.
   if (ev.geminiProxy === undefined) out.push("HTTPS_PROXY is not set (agy then sends the app token to Google)");
   else if (proxyUser(ev.geminiProxy) !== AGY_PROXY_USER) out.push(`HTTPS_PROXY has no user ${AGY_PROXY_USER}`);
-  if (!names.includes(AGY_ENV.noProxy)) out.push(`${AGY_ENV.noProxy} is not set`);
+  // The tools agy starts inherit the proxy; the CONNECT proxy answers 403 to every host that is not on the agy allowlist. Both spellings must name the gateway, Service and loopback hosts.
+  for (const [name, value] of [[AGY_ENV.noProxy, ev.geminiNoProxy], [AGY_ENV.noProxyLower, ev.geminiNoProxyLower]] as const) {
+    if (!names.includes(name)) out.push(`${name} is not set`);
+    else if (value !== undefined) {
+      const have = new Set(noProxyNames(value));
+      const missing = agyNoProxyRequired(gatewayHost).filter((h) => !have.has(h));
+      if (missing.length > 0) out.push(`${name} lacks ${missing.join(", ")} (a proxy 403 for those hosts)`);
+    }
+  }
   if (ev.geminiOtherLogin) out.push("another Google login file (oauth or credentials) exists");
   const login = ev.geminiLogin;
   if (login) {
@@ -294,7 +307,7 @@ export function judge(p: PlannedInstance, driver: string, ev: Evidence, gatewayH
   const unverified = !hasToken && ev.redacted > 0 && ev.redactedProof !== "stale";
   if (ev.redacted > 0 && ev.redactedProof === "stale") reasons.push("a redacted key does not match the current gateway token");
   if (!hasToken && !unverified && !reasons.some((r) => r.startsWith("a redacted key"))) reasons.push("no gateway token");
-  if (p.kind === "acp-gemini") reasons.push(...geminiReasons(ev));
+  if (p.kind === "acp-gemini") reasons.push(...geminiReasons(ev, gatewayHost));
   // A URL that does not end with the planned app name uses another app's token.
   const wrongApp = ev.urls.filter((u) => hostOf(u) === gatewayHost && !new URL(u).pathname.split("/").filter(Boolean).includes(p.app));
   if (wrongApp.length > 0) reasons.push(`base URL does not name app ${p.app}`);
