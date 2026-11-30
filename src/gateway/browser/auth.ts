@@ -1,4 +1,4 @@
-import type { BrowserBinding } from "../../browser/types.ts";
+import type { BrowserAgent, BrowserBinding } from "../../browser/types.ts";
 import type { GatewayStore } from "../store.ts";
 import { parseToken, sameHash } from "../tokens.ts";
 
@@ -12,11 +12,11 @@ export async function authBrowserToken(store: GatewayStore, token: string): Prom
   return binding && binding.state === "active" ? binding : undefined;
 }
 
-/** The identity an agent token was issued for, or undefined (unknown, wrong secret, revoked). */
-export async function authAgentToken(store: GatewayStore, token: string): Promise<{ identity: string } | undefined> {
+/** The (provider, identity) an agent token was issued for, or undefined (unknown, wrong secret, revoked). */
+export async function authAgentToken(store: GatewayStore, token: string): Promise<BrowserAgent | undefined> {
   const parsed = parseToken(token);
   if (!parsed) return undefined;
   const rec = await store.agentTokenByPrefix(parsed.prefix);
   if (!rec || !sameHash(rec.hash, parsed.secret)) return undefined;
-  return { identity: rec.identity };
+  return { provider: rec.provider, identity: rec.identity };
 }

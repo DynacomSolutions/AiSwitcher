@@ -172,7 +172,7 @@ if (!url && process.env.CI && !optOut) {
       await store.addBrowserToken("ha-mac", browserToken.prefix, browserToken.hash);
       const agentToken = generateToken();
       await store.revokeAgentTokens("acct1");
-      await store.addAgentToken({ identity: "acct1", prefix: agentToken.prefix, hash: agentToken.hash, createdAt: new Date().toISOString() });
+      await store.addAgentToken({ provider: "claude", identity: "acct1", prefix: agentToken.prefix, hash: agentToken.hash, createdAt: new Date().toISOString() });
       await store.close?.();
 
       // Two replicas, each on an empty scratch HOME: no host files at all.

@@ -170,10 +170,10 @@ describe("browser pairing", () => {
   test("agent token rotation invalidates the old one; delete revokes", async () => {
     const mint = async () => ((await (await adm("/browser/agents/id1/tokens", { method: "POST" })).json()) as { token: string }).token;
     const first = await mint();
-    expect(await authAgentToken(store, first)).toEqual({ identity: "id1" });
+    expect(await authAgentToken(store, first)).toEqual({ provider: "claude", identity: "id1" });
     const second = await mint();
     expect(await authAgentToken(store, first)).toBeUndefined();
-    expect(await authAgentToken(store, second)).toEqual({ identity: "id1" });
+    expect(await authAgentToken(store, second)).toEqual({ provider: "claude", identity: "id1" });
     expect((await adm("/browser/agents/id1/tokens", { method: "DELETE" })).status).toBe(200);
     expect(await authAgentToken(store, second)).toBeUndefined();
     expect((await adm("/browser/agents/ghost/tokens", { method: "POST" })).status).toBe(404);
@@ -213,10 +213,10 @@ describe("browser pairing", () => {
   test("alias and canonical identity share one agent token slot; binding stores canonical", async () => {
     const mint = async (id: string) => ((await (await adm(`/browser/agents/${id}/tokens`, { method: "POST" })).json()) as { token: string }).token;
     const viaAlias = await mint("alias1");
-    expect(await authAgentToken(store, viaAlias)).toEqual({ identity: "id1" });
+    expect(await authAgentToken(store, viaAlias)).toEqual({ provider: "claude", identity: "id1" });
     const viaCanonical = await mint("id1");
     expect(await authAgentToken(store, viaAlias)).toBeUndefined();
-    expect(await authAgentToken(store, viaCanonical)).toEqual({ identity: "id1" });
+    expect(await authAgentToken(store, viaCanonical)).toEqual({ provider: "claude", identity: "id1" });
     expect((await adm("/browser/agents/alias1/tokens", { method: "DELETE" })).status).toBe(200);
     expect(await authAgentToken(store, viaCanonical)).toBeUndefined();
 

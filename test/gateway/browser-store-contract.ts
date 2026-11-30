@@ -91,12 +91,29 @@ export function browserStoreContract(make: () => Promise<GatewayStore>): void {
 
   test("agent token lookup by prefix, gone after revoke", async () => {
     const s = await make();
-    const rec: AgentTokenRecord = { identity: "id1", prefix: "agp1", hash: "h", createdAt: "2026-11-04T00:00:00.000Z" };
+    const rec: AgentTokenRecord = { provider: "claude", identity: "id1", prefix: "agp1", hash: "h", createdAt: "2026-11-04T00:00:00.000Z" };
     await s.addAgentToken(rec);
     await s.addAgentToken({ ...rec, identity: "id2", prefix: "agp2" });
     expect(await s.agentTokenByPrefix("agp1")).toEqual(rec);
     await s.revokeAgentTokens("id1");
     expect(await s.agentTokenByPrefix("agp1")).toBeUndefined();
     expect((await s.agentTokenByPrefix("agp2"))?.identity).toBe("id2");
+  });
+
+  test("agent tokens are per (provider, identity): the same name under two providers stays apart", async () => {
+    const s = await make();
+    const base = { identity: "dyn", hash: "h", createdAt: "2026-11-04T00:00:00.000Z" };
+    await s.addAgentToken({ ...base, provider: "codex", prefix: "agc1" });
+    await s.addAgentToken({ ...base, provider: "kimi", prefix: "agk1" });
+    expect((await s.agentTokenByPrefix("agc1"))?.provider).toBe("codex");
+    expect((await s.agentTokenByPrefix("agk1"))?.provider).toBe("kimi");
+    await s.revokeAgentTokens("dyn", "codex");
+    expect(await s.agentTokenByPrefix("agc1")).toBeUndefined();
+    expect((await s.agentTokenByPrefix("agk1"))?.identity).toBe("dyn");
+    // No provider: every provider's token of the identity goes.
+    await s.addAgentToken({ ...base, provider: "codex", prefix: "agc2" });
+    await s.revokeAgentTokens("dyn");
+    expect(await s.agentTokenByPrefix("agc2")).toBeUndefined();
+    expect(await s.agentTokenByPrefix("agk1")).toBeUndefined();
   });
 }

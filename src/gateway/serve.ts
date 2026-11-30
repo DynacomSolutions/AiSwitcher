@@ -454,12 +454,21 @@ export function browserPoolMemberNames(file: IdentitiesFile, pool: string): stri
   });
 }
 
-/** Members of the named swap pool across all tool registries (Claude and Codex may define the same pool name), or undefined when no tool has such a pool. */
-async function defaultBrowserPoolMembers(pool: string): Promise<string[] | undefined> {
+/**
+ * Members of the named swap pool. With a provider: that provider's registry only (undefined when it has no such pool; Gemini has no pools).
+ * Without: across all tool registries (Claude and Codex may define the same pool name), or undefined when no tool has such a pool.
+ */
+async function defaultBrowserPoolMembers(pool: string, provider?: string): Promise<string[] | undefined> {
+  if (provider !== undefined) {
+    if (!isToolProvider(provider)) return undefined;
+    return browserPoolMembersAcross([await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath)], pool);
+  }
   const files: IdentitiesFile[] = [];
   for (const cfg of Object.values(TOOL_CONFIGS)) files.push(await loadIdentitiesFile(cfg.identitiesJsonPath));
   return browserPoolMembersAcross(files, pool);
 }
+
+const isToolProvider = (p: string): p is keyof typeof TOOL_CONFIGS => Object.hasOwn(TOOL_CONFIGS, p);
 
 /** Union (deduped, first-seen order) of the pool's members across all registries; undefined when none has the pool. */
 export function browserPoolMembersAcross(files: IdentitiesFile[], pool: string): string[] | undefined {
@@ -471,15 +480,20 @@ export function browserPoolMembersAcross(files: IdentitiesFile[], pool: string):
   return all;
 }
 
-async function defaultBrowserIdentityExists(name: string): Promise<string | undefined> {
-  for (const cfg of Object.values(TOOL_CONFIGS)) {
-    const found = findIdentityByNameOrAlias((await loadIdentitiesFile(cfg.identitiesJsonPath)).identities, name);
-    if (found && !isRetired(found) && !isSwapPool(found)) return found.name;
+/** The canonical name of a live identity. With a provider: that provider's registry only. Without: the first registry that has it. */
+async function defaultBrowserIdentityExists(name: string, provider?: string): Promise<string | undefined> {
+  const live = (found: Identity | undefined): string | undefined => (found && !isRetired(found) && !isSwapPool(found) ? found.name : undefined);
+  if (provider !== undefined) {
+    if (isToolProvider(provider)) return live(findIdentityByNameOrAlias((await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath)).identities, name));
+    if (provider !== "gemini") return undefined;
+    // Gemini has no tool config: its logins sit in the gateway member store only.
+    return live(findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, name));
   }
-  // Gemini has no tool config: its logins sit in the gateway member store only.
-  const gemini = findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, name);
-  if (gemini && !isRetired(gemini) && !isSwapPool(gemini)) return gemini.name;
-  return undefined;
+  for (const cfg of Object.values(TOOL_CONFIGS)) {
+    const found = live(findIdentityByNameOrAlias((await loadIdentitiesFile(cfg.identitiesJsonPath)).identities, name));
+    if (found) return found;
+  }
+  return live(findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, name));
 }
 
 async function defaultIdentityState(provider: GatewayProvider, name: string): Promise<IdentityState> {

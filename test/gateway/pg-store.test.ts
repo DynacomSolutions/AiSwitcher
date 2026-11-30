@@ -75,6 +75,30 @@ if (!url && process.env.CI && !optOut) {
     }
   }
 
+  test("migration 0027 labels a browser agent token from before providers as claude", async () => {
+    await fresh();
+    const sql = new SQL(url);
+    try {
+      // The table as it was before 0027: no provider column, and the migration not yet recorded.
+      await sql`ALTER TABLE browser_agent_tokens DROP COLUMN provider`;
+      await sql`DELETE FROM schema_migrations WHERE version = '0027_browser_agent_provider'`;
+      await sql`INSERT INTO browser_agent_tokens (identity, prefix, hash, created_at) VALUES ('old-id', 'oldp0027', 'h', now())`;
+    } finally {
+      await sql.close();
+    }
+    await migrate(url);
+    await migrate(url);
+    const s = new PgGatewayStore(url);
+    stores.push(s);
+    expect(await s.agentTokenByPrefix("oldp0027")).toMatchObject({ provider: "claude", identity: "old-id" });
+    // A new token keeps its own provider, and revoking it leaves the old token alone.
+    await s.addAgentToken({ provider: "codex", identity: "old-id", prefix: "newp0027", hash: "h", createdAt: new Date().toISOString() });
+    expect((await s.agentTokenByPrefix("newp0027"))?.provider).toBe("codex");
+    await s.revokeAgentTokens("old-id", "codex");
+    expect(await s.agentTokenByPrefix("newp0027")).toBeUndefined();
+    expect((await s.agentTokenByPrefix("oldp0027"))?.provider).toBe("claude");
+  });
+
   test("pool reset journal blocks duplicate attempts and verifies a later usage reading once", async () => {
     await migrate(url);
     const sql = new SQL(url);

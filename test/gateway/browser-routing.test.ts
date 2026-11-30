@@ -18,19 +18,42 @@ describe("allowedBindings", () => {
   });
   test("identity pin matches only that identity", async () => {
     const list = [b("w", { kind: "identity", identity: "id1" })];
-    expect(await allowedBindings("id1", list, pools)).toHaveLength(1);
-    expect(await allowedBindings("id2", list, pools)).toHaveLength(0);
+    expect(await allowedBindings({ provider: "claude", identity: "id1" }, list, pools)).toHaveLength(1);
+    expect(await allowedBindings({ provider: "claude", identity: "id2" }, list, pools)).toHaveLength(0);
   });
   test("pool binding matches members", async () => {
     const list = [b("w", { kind: "pool", pool: "main" })];
-    expect(await allowedBindings("id2", list, pools)).toHaveLength(1);
-    expect(await allowedBindings("zzz", list, pools)).toHaveLength(0);
+    expect(await allowedBindings({ provider: "claude", identity: "id2" }, list, pools)).toHaveLength(1);
+    expect(await allowedBindings({ provider: "claude", identity: "zzz" }, list, pools)).toHaveLength(0);
+  });
+  test("a binding with a provider serves that provider's tokens only; one without serves all (as before)", async () => {
+    const agent = (provider: string) => ({ provider, identity: "id1" });
+    const list = [
+      b("c", { kind: "identity", identity: "id1", provider: "codex" }),
+      b("k", { kind: "identity", identity: "id1", provider: "kimi" }),
+      b("any", { kind: "identity", identity: "id1" }),
+    ];
+    const names = async (provider: string) => (await allowedBindings(agent(provider), list, pools)).map((x) => x.name);
+    expect(await names("codex")).toEqual(["c", "any"]);
+    expect(await names("kimi")).toEqual(["k", "any"]);
+    expect(await names("claude")).toEqual(["any"]);
+  });
+  test("a pool binding with a provider reads the members of that provider; one without reads all", async () => {
+    const seen: Array<string | undefined> = [];
+    const byProvider = async (pool: string, provider?: string) => (seen.push(provider), provider === "codex" ? ["only-codex"] : members[pool] ?? []);
+    const list = [b("p", { kind: "pool", pool: "main", provider: "codex" }), b("u", { kind: "pool", pool: "main" })];
+    expect((await allowedBindings({ provider: "codex", identity: "id1" }, list, byProvider)).map((x) => x.name)).toEqual(["u"]);
+    expect((await allowedBindings({ provider: "codex", identity: "only-codex" }, list, byProvider)).map((x) => x.name)).toEqual(["p"]);
+    // A claude token never reaches the codex pool binding, so that binding does not even look up members.
+    seen.length = 0;
+    expect((await allowedBindings({ provider: "claude", identity: "id1" }, list, byProvider)).map((x) => x.name)).toEqual(["u"]);
+    expect(seen).toEqual([undefined]);
   });
   test("identity removed from the pool loses access on the next call", async () => {
     const list = [b("w", { kind: "pool", pool: "main" })];
-    expect(await allowedBindings("id2", list, pools)).toHaveLength(1);
+    expect(await allowedBindings({ provider: "claude", identity: "id2" }, list, pools)).toHaveLength(1);
     members.main = ["id1"];
-    expect(await allowedBindings("id2", list, pools)).toHaveLength(0);
+    expect(await allowedBindings({ provider: "claude", identity: "id2" }, list, pools)).toHaveLength(0);
   });
 });
 
@@ -76,7 +99,7 @@ describe("POST /browser/call", () => {
     const t = generateToken();
     const parsed = parseToken(t.token);
     expect(parsed && hashSecret(parsed.secret)).toBe(t.hash);
-    await store.addAgentToken({ identity: "id1", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
+    await store.addAgentToken({ provider: "claude", identity: "id1", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
     agent = t.token;
   });
 
@@ -221,7 +244,7 @@ describe("POST /browser/call", () => {
 
   async function tokenFor(identity: string): Promise<string> {
     const t = generateToken();
-    await store.addAgentToken({ identity, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
+    await store.addAgentToken({ provider: "claude", identity, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
     return t.token;
   }
   /** Identity and label the extension is sent for the next call. */
@@ -301,8 +324,8 @@ describe("chat scope", () => {
 
   test("two chat principals may both hold the same tab", async () => {
     seen.length = 0;
-    const a = await caller("id1", body("chat:a", "read_page", { tabId: 7 }), undefined, { binding: "w", color: "red", linked: new Set([7]) });
-    const c = await caller("id1", body("chat:c", "read_page", { tabId: 7 }), undefined, { binding: "w", color: "blue", linked: new Set([7, 8]) });
+    const a = await caller({ provider: "claude", identity: "id1" }, body("chat:a", "read_page", { tabId: 7 }), undefined, { binding: "w", color: "red", linked: new Set([7]) });
+    const c = await caller({ provider: "claude", identity: "id1" }, body("chat:c", "read_page", { tabId: 7 }), undefined, { binding: "w", color: "blue", linked: new Set([7, 8]) });
     expect(a.body).toMatchObject({ ok: true });
     expect(c.body).toMatchObject({ ok: true });
     expect(seen.map((s) => s.session.color)).toEqual(["red", "blue"]);
@@ -310,24 +333,24 @@ describe("chat scope", () => {
 
   test("a scope on a binding that is not connected is no_browser, and a bad tabId is forbidden_tab", async () => {
     seen.length = 0;
-    expect((await caller("id1", body("chat:a", "tabs_context", {}), undefined, { binding: "gone", color: "red", linked: new Set() })).body).toMatchObject({ ok: false, error: "no_browser" });
+    expect((await caller({ provider: "claude", identity: "id1" }, body("chat:a", "tabs_context", {}), undefined, { binding: "gone", color: "red", linked: new Set() })).body).toMatchObject({ ok: false, error: "no_browser" });
     for (const tabId of [9, "7", null, 7.5]) {
-      expect((await caller("id1", body("chat:a", "read_page", { tabId }), undefined, { binding: "w", color: "red", linked: new Set([7]) })).body).toMatchObject({ ok: false, error: "forbidden_tab" });
+      expect((await caller({ provider: "claude", identity: "id1" }, body("chat:a", "read_page", { tabId }), undefined, { binding: "w", color: "red", linked: new Set([7]) })).body).toMatchObject({ ok: false, error: "forbidden_tab" });
     }
-    expect((await caller("id1", body("chat:a", "tabs_create", { groupId: 3 }), undefined, { binding: "w", color: "red", linked: new Set([7]) })).body).toMatchObject({ ok: false, error: "forbidden_tab" });
+    expect((await caller({ provider: "claude", identity: "id1" }, body("chat:a", "tabs_create", { groupId: 3 }), undefined, { binding: "w", color: "red", linked: new Set([7]) })).body).toMatchObject({ ok: false, error: "forbidden_tab" });
     expect(seen).toHaveLength(0);
   });
 
   test("list_browsers under a scope shows only the scoped binding", async () => {
-    const out = await caller("id1", body("chat:a", "list_browsers", {}), undefined, { binding: "w", color: "red", linked: new Set() });
+    const out = await caller({ provider: "claude", identity: "id1" }, body("chat:a", "list_browsers", {}), undefined, { binding: "w", color: "red", linked: new Set() });
     expect(JSON.stringify(out.body)).toContain('\\"name\\":\\"w\\"');
   });
 
   test("an external exclusive group is unaffected: no colour, no chat flag, the identity as before", async () => {
     seen.length = 0;
-    const out = await caller("id1", body("s1", "read_page", { tabId: 9 }));
+    const out = await caller({ provider: "claude", identity: "id1" }, body("s1", "read_page", { tabId: 9 }));
     expect(out.body).toMatchObject({ ok: true });
     expect(seen[0]?.session).toEqual({ id: "s1", identity: "id1", label: "L" });
-    expect((await caller("id1", body("chat:s1", "read_page", { tabId: 9 }))).status).toBe(400);
+    expect((await caller({ provider: "claude", identity: "id1" }, body("chat:s1", "read_page", { tabId: 9 }))).status).toBe(400);
   });
 });

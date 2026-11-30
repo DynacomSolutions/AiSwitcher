@@ -63,8 +63,8 @@ export interface AdminDeps {
   overlapMs?: number;
   /** Looks an identity up in the AIS registry. When absent, identities are not checked. */
   identityState?(provider: GatewayProvider, identity: string): Promise<IdentityState>;
-  browserPoolMembers?(pool: string): Promise<string[] | undefined>;
-  browserIdentityExists?(identity: string): Promise<string | undefined>;
+  browserPoolMembers?(pool: string, provider?: string): Promise<string[] | undefined>;
+  browserIdentityExists?(identity: string, provider?: string): Promise<string | undefined>;
   browserHub?: { revoke(binding: string): void };
   /** Closes the chats of a revoked binding (side-panel chat). Absent when chat is off. */
   onBindingRevoked?(binding: string, before?: number): Promise<void>;

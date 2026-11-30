@@ -392,7 +392,7 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.agentTokenByPrefix(prefix);
   }
 
-  revokeAgentTokens(identity: string): Promise<void> {
-    return this.inner.revokeAgentTokens(identity);
+  revokeAgentTokens(identity: string, provider?: string): Promise<void> {
+    return this.inner.revokeAgentTokens(identity, provider);
   }
 }

@@ -6,7 +6,7 @@ import { mcpTools } from "../../browser/tool-schemas.ts";
 import { sessionIdForChat } from "../../browser/chat-protocol.ts";
 import { CHAT_TOKEN_HEAD } from "../chat/token.ts";
 import type { ChatPrincipal } from "./chat-auth.ts";
-import { agentFromRequest, createBrowserCaller, usesReservedSessionId, type CallDeps, type CallScope } from "./routing.ts";
+import { agentFromRequest, createBrowserCaller, usesReservedSessionId, type CallDeps, type CallerRef, type CallScope } from "./routing.ts";
 
 /**
  * The shared AIS Browser MCP server: MCP Streamable HTTP with JSON replies, served by the gateway at `/browser/mcp`.
@@ -87,13 +87,13 @@ const UNAUTHORISED = "unauthorised: the agent token is unknown, revoked or repla
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 
-/** Key of an in-flight call. A hash, so it can travel between replicas without naming the identity or session. The identity is part of it: a cancel from another identity never matches. */
-export function cancelKey(identity: string, sessionId: string, requestId: string | number): string {
-  return createHash("sha256").update(JSON.stringify([identity, sessionId, requestId])).digest("hex");
+/** Key of an in-flight call. A hash, so it can travel between replicas without naming the identity or session. The provider and identity are part of it: a cancel from another (provider, identity) never matches. */
+export function cancelKey(agent: CallerRef, sessionId: string, requestId: string | number): string {
+  return createHash("sha256").update(JSON.stringify([agent.provider ?? "", agent.identity, sessionId, requestId])).digest("hex");
 }
 
 /** Who is calling: an agent token, or a chat token with its principal. Undefined when the token is not valid. */
-type Caller = { identity: string; chat?: ChatPrincipal };
+type Caller = CallerRef & { chat?: ChatPrincipal };
 /** The chat service threw: the caller may retry. */
 const UNAVAILABLE = "unavailable" as const;
 const UNAVAILABLE_TEXT = "The chat service is unavailable. Try again.";
@@ -131,31 +131,31 @@ export function createMcpRoutes(deps: CallDeps): Hono {
     return agentFromRequest(deps, req);
   }
 
-  /** The pool named in `X-AIS-Pool` must list the token's identity as a live member, as for `/browser/call` bindings. */
-  async function poolAllows(pool: string | undefined, identity: string): Promise<boolean> {
+  /** The pool named in `X-AIS-Pool` must list the token's identity as a live member of the token's own provider, as for `/browser/call` bindings. */
+  async function poolAllows(pool: string | undefined, agent: CallerRef): Promise<boolean> {
     if (!pool) return true;
-    return ((await deps.browserPoolMembers?.(pool)) ?? []).includes(identity);
+    return ((await deps.browserPoolMembers?.(pool, agent.provider)) ?? []).includes(agent.identity);
   }
 
-  async function toolCall(identity: string, h: McpHeaders, sessionId: string | undefined, p: Record<string, unknown>, signal: AbortSignal, scope?: CallScope): Promise<{ isError?: true; content: McpContent[] }> {
+  async function toolCall(agent: CallerRef, h: McpHeaders, sessionId: string | undefined, p: Record<string, unknown>, signal: AbortSignal, scope?: CallScope): Promise<{ isError?: true; content: McpContent[] }> {
     const name = String(p.name ?? "");
     if (!(BROWSER_TOOLS as readonly string[]).includes(name)) return errorResult(`bad_args: unknown tool ${name}`);
     if (!sessionId) return errorResult("bad_args: no session id. Send the X-AIS-Session-Id header or the Mcp-Session-Id header.");
-    if (!(await poolAllows(h.pool, identity))) return errorResult(`forbidden: this token is not a member of pool ${h.pool}. The launch uses the token it started with: if the member was removed, retired or got a new token, restart the session to pick up the new token.`);
+    if (!(await poolAllows(h.pool, agent))) return errorResult(`forbidden: this token is not a member of pool ${h.pool}. The launch uses the token it started with: if the member was removed, retired or got a new token, restart the session to pick up the new token.`);
     const { browser, ...args } = (typeof p.arguments === "object" && p.arguments !== null && !Array.isArray(p.arguments) ? p.arguments : {}) as Record<string, unknown>;
     if (name === "upload_file" && args.paths !== undefined) return errorResult(uploadPathsError(sessionId, { ...args, ...(typeof browser === "string" ? { browser } : {}) }, h.label));
-    const out = await caller(identity, { ...(typeof browser === "string" ? { browser } : {}), session: { id: sessionId, identity, label: h.label, ...(h.chatId ? { chatId: h.chatId } : {}) }, tool: name, args }, signal, scope);
+    const out = await caller(agent, { ...(typeof browser === "string" ? { browser } : {}), session: { id: sessionId, identity: agent.identity, label: h.label, ...(h.chatId ? { chatId: h.chatId } : {}) }, tool: name, args }, signal, scope);
     if ("error" in out.body && !("ok" in out.body)) return errorResult(`${out.status === 400 ? "bad_args" : out.status === 403 ? "forbidden" : "internal"}: ${out.body.error}`);
     return mapCallResult(out.body as Parameters<typeof mapCallResult>[0]);
   }
 
   /** Handles one JSON-RPC message; undefined for notifications. `outcome` is set for the metric. */
-  async function rpc(msg: RpcMessage, identity: string, h: McpHeaders, sessionId: string | undefined, signal: AbortSignal, scope?: CallScope): Promise<{ reply?: object; outcome: string }> {
+  async function rpc(msg: RpcMessage, agent: CallerRef, h: McpHeaders, sessionId: string | undefined, signal: AbortSignal, scope?: CallScope): Promise<{ reply?: object; outcome: string }> {
     const reply = (result: unknown): object => ({ jsonrpc: "2.0", id: msg.id ?? null, result });
     if (msg.method === "notifications/cancelled") {
       const rid = msg.params?.requestId;
       if (sessionId && (typeof rid === "string" || typeof rid === "number")) {
-        const key = cancelKey(identity, sessionId, rid);
+        const key = cancelKey(agent, sessionId, rid);
         inflight.get(key)?.abort();
         // The call may run on another replica.
         deps.hub.broadcastCancel?.(key);
@@ -171,12 +171,12 @@ export function createMcpRoutes(deps: CallDeps): Hono {
       case "tools/list":
         return { outcome: "ok", reply: reply({ tools: mcpTools() }) };
       case "tools/call": {
-        // A client cancels with a separate `notifications/cancelled`, so the call is registered under (identity, session, request id).
+        // A client cancels with a separate `notifications/cancelled`, so the call is registered under (provider, identity, session, request id).
         const ac = new AbortController();
-        const key = sessionId ? cancelKey(identity, sessionId, msg.id) : undefined;
+        const key = sessionId ? cancelKey(agent, sessionId, msg.id) : undefined;
         if (key) inflight.set(key, ac);
         try {
-          const result = await toolCall(identity, h, sessionId, msg.params ?? {}, AbortSignal.any([signal, ac.signal]), scope);
+          const result = await toolCall(agent, h, sessionId, msg.params ?? {}, AbortSignal.any([signal, ac.signal]), scope);
           return { outcome: result.isError ? "tool_error" : "ok", reply: reply(result) };
         } finally {
           if (key && inflight.get(key) === ac) inflight.delete(key);
@@ -241,7 +241,7 @@ export function createMcpRoutes(deps: CallDeps): Hono {
     const sessionId = h.sessionId ?? issued;
     const replies: object[] = [];
     await Promise.all((messages as RpcMessage[]).map(async (msg) => {
-      const out = await rpc(msg, a.identity, h, sessionId, req.signal, scope).catch((e: unknown) => ({ outcome: "error", reply: { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } } }));
+      const out = await rpc(msg, a, h, sessionId, req.signal, scope).catch((e: unknown) => ({ outcome: "error", reply: { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } } }));
       count(methodLabel(msg), out.outcome);
       if (out.reply) replies.push(out.reply);
     }));
@@ -277,12 +277,12 @@ export function createMcpRoutes(deps: CallDeps): Hono {
       count("delete", "bad_request");
       return json(400, { error: RESERVED });
     }
-    if (!(await poolAllows(h.pool, a.identity))) {
+    if (!(await poolAllows(h.pool, a))) {
       count("delete", "forbidden");
       return json(403, { error: "not a member of that pool. Restart the session to pick up the new token." });
     }
     // The extension closes the tabs this session created. The notice is best-effort, as the stdio shim's end notice was.
-    await caller(a.identity, { session: { id: h.sessionId, identity: a.identity, label: h.label, ...(h.chatId ? { chatId: h.chatId } : {}) }, tool: SESSION_END_TOOL, args: {} }, req.signal).catch(() => undefined);
+    await caller(a, { session: { id: h.sessionId, identity: a.identity, label: h.label, ...(h.chatId ? { chatId: h.chatId } : {}) }, tool: SESSION_END_TOOL, args: {} }, req.signal).catch(() => undefined);
     count("delete", "ok");
     return new Response(null, { status: 204 });
   });
