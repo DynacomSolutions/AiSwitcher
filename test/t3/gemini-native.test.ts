@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { AGY_PROXY_FREE_GATE, agyNativeBin } from "../../src/t3/instances/agy.ts";
+import { agyNativeBin } from "../../src/t3/instances/agy.ts";
 import { instanceIdsFor, isManagedInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
@@ -28,7 +28,7 @@ const settings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
 const entryOf = async (id: string) => (await settings()).providerInstances[id];
 let nativeEnv: Record<string, string> = {};
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ apps, home, secretsPath: join(home, "keys"), gatewayRoot: ROOT, ...extra, env: { [AGY_PROXY_FREE_GATE]: "1", ...extra.env } });
+  syncT3Instances({ flavour: "pod", apps, home, secretsPath: join(home, "keys"), gatewayRoot: ROOT, ...extra, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0", ...extra.env } });
 const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps, gatewayRoot: ROOT, home, env: nativeEnv, ...extra });
 const profileDir = (id: string) => join(home, ".t3", "userdata", "providers", "antigravity", createHash("sha256").update(id).digest("hex"), "antigravity-acp");
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
@@ -146,7 +146,7 @@ describe("native gemini sync", () => {
     await run([POOL]);
     await writeFile(join(home, "keys"), "");
     const items = await run([POOL], { env: nativeEnv });
-    expect(items.find((i) => i.id === POOL_ID)?.status).toBe("skipped");
+    expect(items.find((i) => i.id === POOL_ID)?.status).toBe("failed");
     expect(Object.keys((await settings()).providerInstances)).toEqual([OLD_POOL]);
   });
 
@@ -169,19 +169,23 @@ describe("native gemini sync", () => {
     await run([POOL]);
     const s = await settings();
     s.providerInstances[OLD_POOL].environment.push({ name: "ais_agy_proxy", sensitive: true, valueRedacted: true });
+    s.providerInstances[OLD_POOL].environment.push({ name: "google_application_credentials", value: "synthetic", sensitive: false });
     await writeFile(settingsPath, JSON.stringify(s));
-    await run([POOL], { env: nativeEnv, tokenFor: async () => undefined });
     const rows = await audit([POOL]);
-    expect(rows.find((row) => row.id === OLD_POOL)).toMatchObject({
-      verdict: "fail", reason: "the entry holds prohibited proxy variables (ais_agy_proxy)",
-    });
+    const retained = rows.find((row) => row.id === OLD_POOL);
+    expect(retained?.verdict).toBe("fail");
+    expect(retained?.reason).toContain("prohibited proxy variables (ais_agy_proxy)");
+    expect(retained?.reason).toContain("google_application_credentials");
+    const items = await run([POOL], { env: nativeEnv, tokenFor: async () => undefined });
+    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+    expect(JSON.stringify((await entryOf(OLD_POOL)).environment)).not.toMatch(/ais_agy_proxy|google_application_credentials/);
   });
 
   test("keeps a native entry if its ACP fallback has no proxy-free runtime", async () => {
     await run([POOL], { env: nativeEnv });
     const before = await entryOf(POOL_ID);
-    const items = await run([POOL], { env: { [AGY_PROXY_FREE_GATE]: "0" } });
-    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("skipped");
+    const items = await run([POOL], { flavour: "host" });
+    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
     expect(await entryOf(POOL_ID)).toEqual(before);
     expect(await entryOf(OLD_POOL)).toBeUndefined();
   });
@@ -316,7 +320,7 @@ describe("native gemini adapter check", () => {
     await chmod(join(home, "adapter", "localharness_external"), 0o644);
     const row = (await audit([POOL]))[0]!;
     expect(row.verdict).toBe("fail");
-    expect(row.reason).toMatch(/does not pass T3's check.*localharness_external/);
+    expect(row.reason).toMatch(/localharness_external/);
   });
 });
 
@@ -392,7 +396,7 @@ describe("native gemini ownership and rollback", () => {
     await run([POOL], { env: nativeEnv });
     await writeFile(join(home, "keys"), "");
     const items = await run([POOL], { env: {} });
-    expect(items.find((i) => i.id === OLD_POOL)?.status).toBe("skipped");
+    expect(items.find((i) => i.id === OLD_POOL)?.status).toBe("failed");
     expect(Object.keys((await settings()).providerInstances)).toEqual([POOL_ID]);
   });
 

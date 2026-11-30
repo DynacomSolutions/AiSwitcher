@@ -387,16 +387,13 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
   (pin app `t3-gemini-<identity>`). With `AIS_GATEWAY_AGY_NATIVE_BIN` set it gives the native instance of T3's own `antigravity`
   driver instead, with the same ids and no `-acp` suffix (see "Gemini on T3's `antigravity` driver" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
-  The Gemini CLI is deprecated (Google stopped serving consumer requests on 18 June 2026), so the instance runs the Antigravity
-  CLI as an ACP server: `agy` (version 1.5.20, closed source Go binary). It is a local command, not a registry agent
-  (`config: {source: "local", commandPath, commandArgs}`, as for ZCode), so the relay never wraps it. On a host the command path
-  is `~/.ais/npm/bin/agy`; in a pod it is the binary `agy` of the toolset. An entry has one of two forms (`AgyForm` in
-  `src/t3/instances/agy.ts`). **Google form** uses agy's Google sign-in mode. Hosts select this form.
-  Pods select it with `AIS_GATEWAY_AGY_PASSTHROUGH=1`. Sync writes it only when `AIS_GATEWAY_AGY_PROXY_FREE=1`
-  confirms the local runtime is ready. The argument order is:
+  An ACP entry starts the configured cluster adapter at `<binary-dir>/agy`. The adapter starts the Antigravity CLI in an agent pod.
+  **Google form** uses agy's Google sign-in mode. The cluster selects it with `AIS_GATEWAY_AGY_PASSTHROUGH=1`.
+  This variable selects the command form. Sync needs no separate proxy-free opt-in.
+  The Google-form argument order is
   `["acp", "--disable-telemetry", "--cloud_code_endpoint=<proxy>/<app>", "--gemini-dir=<instance folder>"]` (`agyCommandArgs`).
   The endpoint argument is `<gateway root>/<app>` with no trailing slash. The gateway root is the gateway proxy URL of the sync: its
-  in-cluster `http://` form in a T3 pod, its public `https://` form on a host. `--cloud_code_endpoint` points the Code Assist calls
+  in-cluster `http://` form in a T3 pod. `--cloud_code_endpoint` points the Code Assist calls
   of agy (`POST /v1internal:<method>`) at the gateway app, which forwards them (see "Pass-through"). `--gemini-dir` moves the login
   file and the settings of agy to `<instance folder>/antigravity-cli/`. agy ignores `GEMINI_HOME` for them. Without the flag it
   reads `<HOME>/.gemini/antigravity-cli/`, where a personal Google login can be. The sync never writes there.
@@ -408,46 +405,38 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Normal sync removes proxy variable names in any case, including `AIS_AGY_PROXY` and the retired bypass settings.
   It keeps unrelated ACP environment entries. The Google form omits `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`
   because agy uses gateway mode when those variables are present.
-  A host writes the placeholder login file `<instance folder>/antigravity-cli/antigravity-oauth-token` (mode 0600, written again
-  only when its text differs). Its `token.access_token` is the gateway app token: agy sends it as `Authorization: Bearer` and the
-  gateway swaps it. `refresh_token` is the fixed marker `ais-gateway-placeholder` and `expiry` is `2099-12-31T23:59:59Z`, so agy
-  makes no refresh call. agy needs `auth_method` and an RFC 3339 `expiry` with a zone (`agyPlaceholderLoginText`). A pod writes no
-  login file and holds no key: the command path is the `t3-agent-adapter` of `.cluster`, which relays the session to an agent pod
-  like grok, kimi and zai. The adapter reads the gateway app from the last path segment of `--cloud_code_endpoint` and the folder
-  from `GEMINI_HOME`. The pod shim writes the placeholder login file into that folder with the mounted app token. The pod process
-  holds no `AGY_LLM_GATEWAY_*` variable. **The cluster image must ship `agy` and the pod shim must write the placeholder before the
-  chart sets the gate for a node.**
-  The Google form clears the old gateway auth selection and keeps other settings in `antigravity-acp/settings.json`. Both forms remove a stale `.gemini/.env` of the Gemini CLI era (a plaintext token). agy has no documented
-  default-model setting, so AIS writes no model and the model sync (`syncT3GatewayModels`) does not touch Gemini folders.
+  The adapter reads the app from `--cloud_code_endpoint` and the folder from `GEMINI_HOME`. The pod shim writes the placeholder
+  with the mounted app token. The long expiry prevents refresh. The gateway holds the Google credentials.
+  The Google form clears only the old gateway auth selection. Both ACP forms keep unrelated settings in the instance profile.
+  The legacy `.gemini/.env` migration removes known AIS assignments. It preserves comments, user assignments and ambiguous content.
+  Sync completes profile writes before it publishes the new entry. A failed write reports a failure and keeps the previous entry.
+  AIS writes no models. The catalogue comes from agy.
+  **Direct host ACP requires a verified launcher.** The pinned vendor binary does not provide userinfo confinement on its own.
+  Host sync reports the prerequisite and does not create a direct entry. It disables any retained managed direct ACP entry.
+  This does not change a running session or remove its history. A host with a supported native adapter can use the native driver.
   `agy` is in `UPGRADE_SPECS` (installer `agy-tarball`, `src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and
   SHA-256 in the source; only `linux-x64` has a pin, any other platform fails with a clear row). The tarball holds one executable named
   `antigravity`; it is saved as `agy` in the managed bin folder by a temporary name and an atomic rename. A checksum mismatch unpacks
   nothing. The run re-probes `agy --version` and fails the row unless it reports the pinned version (an exit code alone is no proof).
   `ais upgrade` installs it only when a Gemini T3 instance exists. The installer writes the executable. T3 and the runtime control
   the launch environment. A new agy release needs a new pin in a pull request.
-- **Rollout for 24.453 and 130.1118.** Release the cluster runtime first. Prove native startup, userinfo confinement and proxy-free
-  child environments with the exact launcher, adapter, runtime shim and default agent toolset pins.
-  Keep `AIS_GATEWAY_AGY_NATIVE_BIN` and the existing app bindings. The native entry contract works with the old AIS sync.
-  Deploy those runtime pins and prove the path on each node. Then update `AIS_VERSION` and `AIS_SHA256` in the T3 image build.
-  The cluster T3 image pins these in `t3-cluster/Dockerfile`. Keep that pin for the runtime proof.
-  Keep offline nodes on the old stack. Apply the same runtime-first order when they return.
-  Enable `AIS_GATEWAY_AGY_PROXY_FREE=1` only where the **Google-form ACP** path also passes those checks.
-  The native proof does not qualify direct ACP. Keep the ACP readiness gate off on hosts until their own runtime is verified.
-  With the gate off, sync skips the Google-form ACP write, including rollback to that form, and keeps existing entries.
-  Keep the CONNECT deny rules for older workloads until their sessions drain. The new sync does not change a running process.
-  If rollback requires the old runtime, restore its AIS sync pin and configuration before it launches from a legacy ACP entry.
-  Older ACP adapters require a proxy value that the new sync removes. To restore affected entries, run normal sync with the old pin.
+- **Rollout for 24.453 and 130.1118.** Release the cluster runtime first. Keep the previous AIS pin and the native app bindings
+  for the native canary. Prove startup, userinfo confinement, and proxy-free child environments with the deployed launcher,
+  adapter, runtime shim and toolset. Prove the pod ACP fallback with the new AIS candidate before enabling that path.
+  Once a node passes, update `AIS_VERSION` and `AIS_SHA256` in the T3 image build. The cluster pins these in `t3-cluster/Dockerfile`.
+  Keep offline or incompatible nodes on their matched runtime and AIS pins until they can follow the same order.
+  Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
+  To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
+  Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
 - **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
   with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
-  **Not set or empty:** a node that never had the switch gets the `-acp` entries as before. A node that had it on gets the rollback:
-  the run plans the `-acp` entries and removes its native entries once each `-acp` twin is ready in the same run.
-  A twin that was skipped or failed keeps the native entry, so a node never ends with no Gemini entry. After a run in which the twin failed
-  or was skipped, both forms can stay until the next good run.
+  **Not set or empty:** pod sync selects ACP. It removes a native entry only after its ACP twin is ready.
+  If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
+  On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
   **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
-  including the host profile-sync daemon tick (`src/sync/t3-instances-ticker.ts`). A runner without the switch rolls the native entries back
-  to `-acp` on its next run, and threads bound to the removed id lose their instance. A pod has one runner, with the container environment.
+  including the host profile-sync daemon tick (`src/sync/t3-instances-ticker.ts`). Pods use the container environment.
   The rollback leaves `enableProviderUpdateChecks` as it is: the earlier value is not known, so AIS does not restore it.
   **Adapter check.** Before any write, the sync makes the check that T3 0.1.7 makes: the path resolves (`realpath`), the real file
   is a file with an execute bit, and an executable file `localharness_external` is in the folder of the REAL path. When one check
@@ -481,7 +470,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY` or any proxy variable, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
   exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
-  no token evidence: `host` and `token` read `none`. The audit of the `-acp` forms is unchanged.
+  no token evidence in the entry: `host` and `token` read `none`. When a token directory is supplied, the app token must be present.
   The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
   `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes
   `ais upgrade` install `agy`) treat both forms alike. The plan, the sync and the removal rule still choose one form by the switch.
@@ -492,18 +481,13 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
   `[providers.gateway]`, gemini the login file `antigravity-cli/antigravity-oauth-token` of the instance folder (the base URL of a gemini
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
-  The audit judges the form that `commandArgs` names; a mix of the two forms fails on the arguments. A gemini instance in the
-  google form also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set;
-  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; or a file that looks
-  like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
-  `antigravity-acp/` or the legacy `.gemini/` folder of the instance; the placeholder holds a Google token (an access token that
-  starts with `ya29.`, a refresh token that starts with `1//`) or is not the gateway placeholder (an access token with the `aisg_`
-  prefix, a refresh token equal to the marker); or the `antigravity-acp/settings.json` of the gateway form selects the `gateway`
-  auth type. The access token of the placeholder is the token evidence of a host instance (fingerprint only). A pod holds no
-  placeholder in the instance folder: its token evidence is the token folder. A gemini instance in the gateway form
-  (`commandArgs` `["acp"]`) fails when its `AGY_LLM_GATEWAY_URL` is not the gateway host and the planned app, when
-  `antigravity-acp/settings.json` does not select the `gateway` auth type, when any login file sits in an agy folder, or when the
-  entry holds a variable of the google form. A pod OpenCode chat instance has no
+  Gemini ACP audit checks the saved driver, local command path, arguments, environment, and exact app URL against the selected form.
+  Use the same `--flavour`, `--binary-dir`, and `--token-dir` for standalone audit as for sync.
+  The Google form takes its URL from `--cloud_code_endpoint`. The gateway form takes it from `AGY_LLM_GATEWAY_URL`.
+  Both forms reject credential selectors and login files outside the expected placeholder rules.
+  Gemini sync and the host ticker report audit failures. Missing app tokens fail the run for Gemini and do not suppress proxy cleanup.
+  `--check` writes nothing. `--only-missing` applies Gemini launch repairs and preserves unrelated settings.
+  A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
   redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
   file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero
@@ -1469,7 +1453,7 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
-Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`); Grok gets the native `grok` driver only. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi and Z.ai use ACP. Gemini supports native and ACP modes as described above. Grok uses the native `grok` driver. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
 Order in T3 Code (pools first). T3 Code has no order field and no collapse, hide or group flag for a provider instance. Evidence from the T3 Code 0.1.7 bundle (server `t3`, client `assets/*.js`; cited by file and symbol because the build is minified):
 - `t3` (server), `makeReconcile`: the registry walks `Object.entries(configMap)` and builds its entry map in that key order, and it tracks `orderChanged` against the earlier order. `listInstances` is `Array.from(entries.values())`. The configMap is `providerInstances` of settings.json, so key order is the list order.
 - `t3`, schema `ProviderInstanceConfig`: the fields are `driver`, `displayName`, `accentColor`, `environment`, `enabled`, `config`. There is no order, hidden, collapsed or group field, and the schema drops unknown keys. `enabled: false` hides an instance, but it also disables it, and the sync leaves `enabled` to the user, so AIS does not use it.
@@ -1500,9 +1484,7 @@ becomes enabled in the same run, because the user ran Grok through the twin. Aft
 user's. A check run reports the carry-over. A twin is an entry with driver `acpRegistry` and agent `grok-build` (an entry named `*-acp` with another
 driver is the user's own and is never removed). A twin stays, and the run reports "kept", when its native instance is planned but
 skipped or failed, or left "current" by `--only-missing` (that mode repairs nothing, so it is no replacement). When the native instance
-is not planned, `twinOf` is undefined and the twin is an ordinary stale id under the "more than half" size guard. The same
-`--only-missing` rule holds for the Gemini twins. Only a sync that someone starts by hand with `--only-missing` behaves so (no pod path passes that flag). With it, when both forms (the native instance and its `-acp` twin,
-for Grok and for Gemini) exist before the run, both stay until a run without `--only-missing`. T3 then shows a double entry, not a broken one. The twin removal uses the same `twinOf` and `twinOk` mechanism as the Gemini twins, outside the size guard.
+is not planned, `twinOf` is undefined and the twin is an ordinary stale id under the "more than half" size guard. For Gemini, `--only-missing` still repairs the chosen entry and removes prohibited values from any retained twin. A full sync retires the twin after the replacement is ready.
 
 Grok in a pod (`flavour: "pod"`). The entry names the agent-run `grok` shim in the binary directory (default `/opt/t3-agents/default/grok`)
 directly. No launcher, no folder token file and no `XAI_API_KEY`: agent-run sets the gateway URL and login in the agent pod, and the

@@ -1,4 +1,4 @@
-import { access, chmod, constants as fsConstants, mkdir, readFile, rm, stat } from "node:fs/promises";
+import { access, chmod, constants as fsConstants, lstat, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
@@ -13,7 +13,7 @@ import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
-import { AGY_APP_ENV, AGY_BINARY, AGY_ENV, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, agyNativeBin, agyNativeBinProblem, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, AGY_PROXY_FREE_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, agyPlaceholderLoginText, agySettingsPath, agySettingsText, isAgyProxyVariable, legacyGeminiEnvPath } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyNativeBin, agyNativeBinProblem, agySettingsPath, agySettingsText, cleanLegacyAgyEnv, isAgyOverrideVariable, isAgyProxyVariable, legacyGeminiEnvPath, type AgyForm } from "./agy.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -52,7 +52,7 @@ export interface SyncT3InstancesOptions {
   tokenFor?: (app: string) => Promise<string | undefined>;
   /** Reads the gateway model list (`GET <app>/models`) into the ZCode provider file of a Z.AI instance. Without it (or when it fails) an entry is made or moved only if the file already lists models; otherwise the item is `skipped` and the entry stays as it is. */
   fetch?: typeof fetch;
-  /** Leave an instance that already exists exactly as it is. Only missing ones are made, and a Z.AI entry of the earlier `glm-acp-agent` form is still moved to ZCode. The pools-first key order still applies (it moves keys only). The pod run of the cluster does not set it. */
+  /** Keep existing instances, except for managed Gemini launch repairs and the earlier Z.AI migration. */
   onlyMissing?: boolean;
   check?: boolean;
   now?: () => number;
@@ -63,12 +63,6 @@ export interface SyncItem {
   status: "created" | "updated" | "current" | "removed" | "skipped" | "failed";
   detail?: string;
 }
-
-const ACP_AGENT: Record<string, { agentId: string; label: string; binary: string }> = {
-  "acp-kimi": { agentId: "kimi-code", label: "Kimi", binary: "kimi" },
-  // Gemini runs the Antigravity CLI (`agy acp`) as a local ACP command, not a registry agent (see ./agy.ts). Its entry is built apart.
-  "acp-gemini": { agentId: "agy", label: "Gemini", binary: AGY_BINARY },
-};
 
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
 const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go", gemini: "Gemini" };
@@ -174,11 +168,18 @@ async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 }
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  // An entry of the earlier Z.AI form (the glm-acp-agent registry agent) is migrated also in this mode: it holds no ZCode folder.
-  if (c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
+  const gemini = p.kind === "acp-gemini" || p.kind === "antigravity";
+  if (!gemini && c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
   const url = `${c.o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
+  if (p.kind === "acp-gemini" && c.flavour === "host") {
+    await cleanRetainedGemini(c, p.id, true);
+    return { id: p.id, status: "failed", detail: AGY_HOST_ACP_PROBLEM };
+  }
   const token = c.o.tokenFor ? (await c.o.tokenFor(p.app))?.trim() : c.o.tokenDir ? (await fileText(join(c.o.tokenDir, p.app)))?.trim() : await readSecretsKey(appTokenKey(p.app), c.o.secretsPath);
-  if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) return { id: p.id, status: "skipped", detail: `no gateway token for app ${p.app}` };
+  if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) {
+    if (gemini) await cleanRetainedGemini(c, p.id, false);
+    return { id: p.id, status: gemini ? "failed" : "skipped", detail: `no gateway token for app ${p.app}` };
+  }
   const base = { token, home: c.home, ...(c.o.gatewayDir ? { gatewayDir: c.o.gatewayDir } : {}), ...(c.o.env ? { env: c.o.env } : {}), ...(c.o.secretsPath ? { secretsPath: c.o.secretsPath } : {}), check: c.check, now: c.now };
   const viaWriter = async (driver: InstanceDriver, extra: Partial<T3InstanceOptions> = {}): Promise<SyncItem> => {
     const r = await applyT3Instance({ id: p.id, driver, app: p.app, gatewayUrl: url, name: displayName(p), binary: c.bin(driver === "claude" ? "claude" : driver), keepExisting: true, batch: c.batch, ...base, ...extra });
@@ -199,8 +200,10 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
       return applyAntigravity(c, p);
     case "acp-zai":
       return applyZcode(c, p, url, token);
-    default:
-      return applyAcp(c, p, url, token);
+    case "acp-gemini":
+      return applyGeminiAcp(c, p, url);
+    case "acp-kimi":
+      return applyKimiAcp(c, p, url, token);
   }
 }
 
@@ -260,85 +263,64 @@ export function setGatewayKeys(text: string, baseUrl: string, token: string): st
   return lines.join("\n");
 }
 
-/** The config of an agy entry: a local command with the arguments of its form (`agyCommandArgs` for the google form). A registry `agentId` of an earlier (Gemini CLI) entry is dropped. */
-function agyConfig(existing: Json | undefined, commandPath: string, url: string, folder: string, form: AgyForm): Json {
-  const { agentId: _agentId, ...rest } = obj(existing?.config) ?? {};
-  return { ...rest, source: "local", commandPath, commandArgs: form === "google" ? agyCommandArgs(url, folder) : [...AGY_GATEWAY_COMMAND_ARGS] };
-}
-
-/**
- * The form of a gemini entry. A host always gets the google form. A pod gets it only with `AGY_PASSTHROUGH_GATE=1` in the
- * environment of the sync: the cluster chart sets it after the image with the guards for the google form is live. Without the
- * gate a pod gets the gateway form of v0.5.144.
- */
-function agyForm(c: Ctx): AgyForm {
-  if (c.flavour === "host") return "google";
-  return (c.o.env?.[AGY_PASSTHROUGH_GATE] ?? process.env[AGY_PASSTHROUGH_GATE]) === "1" ? "google" : "gateway";
-}
-
-const AGY_MANAGED_ENV = new Set<string>([
-  ...Object.values(AGY_ENV), ...Object.values(AGY_GATEWAY_ENV),
-  "AGY_LLM_GATEWAY_API_KEY", "AGY_CLI_FORCE_FILE_STORAGE",
-  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS",
-  "GEMINI_CLI_HOME", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
-]);
-
-function keepAgyAcpEnv(entry: Json | undefined): Json[] {
-  return (Array.isArray(entry?.environment) ? entry.environment : []).filter((item): item is Json => {
+function keepAgyEnvironment(entry: Json | undefined, keep: (name: string) => boolean): unknown[] {
+  return (Array.isArray(entry?.environment) ? entry.environment : []).filter((item) => {
     const name = obj(item)?.name;
-    return typeof name === "string" && !isAgyProxyVariable(name) && !AGY_MANAGED_ENV.has(name.toUpperCase());
+    return typeof name === "string" && !isAgyProxyVariable(name) && keep(name);
   });
 }
 
-async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
-  const agent = ACP_AGENT[p.kind]!;
-  const folder = folderOf(c, p.id);
-  const host = c.flavour === "host";
-  const env = (name: string, value: string) => ({ name, value, sensitive: false });
-  const environment: Json[] = [];
-  const details: string[] = [];
-  let agy: AgyForm | undefined;
-  if (p.kind === "acp-kimi") environment.push(env("KIMI_CODE_HOME", folder));
-  else if (p.kind === "acp-gemini") {
-    agy = agyForm(c);
-    const proxyFree = (c.o.env?.[AGY_PROXY_FREE_GATE] ?? process.env[AGY_PROXY_FREE_GATE]) === "1";
-    if (agy === "google" && !proxyFree) {
-      return { id: p.id, status: "skipped", detail: `Google-form ACP requires a verified runtime (${AGY_PROXY_FREE_GATE}=1)` };
-    }
-    details.push(agy === "google" ? "agy form: google" : `agy form: gateway (${AGY_PASSTHROUGH_GATE} is not set)`);
-    if (agy === "gateway") {
-      // The gateway form of v0.5.144: agy in its gateway mode, the public Gemini API through the gateway app. A pod gets no key
-      // here: the adapter reads the app from the URL variable and puts the mounted token in the process environment as
-      // AGY_LLM_GATEWAY_API_KEY.
-      environment.push(env(AGY_GATEWAY_ENV.home, folder), env(AGY_GATEWAY_ENV.url, url), env(AGY_GATEWAY_ENV.fileStorage, "1"));
-    } else {
-      // agy ignores GEMINI_HOME for its login file: `--gemini-dir` names the folder (see ./agy.ts). GEMINI_HOME stays for the cluster
-      // adapter, which writes the placeholder login file of a pod there. The entry holds no AGY_LLM_GATEWAY_* variable: with them agy
-      // uses its gateway mode (the public Gemini API), also with the endpoint flag.
-      environment.push(env(AGY_ENV.home, folder), env(AGY_ENV.fileStorage, "1"));
-    }
-  }
-  const commandPath = p.kind === "acp-gemini" ? (host ? join(aisNpmDir(c.home), "bin", agent.binary) : c.bin(agent.binary)) : host ? join(c.home, ".ais", "t3", "acp", agent.agentId) : c.bin(agent.binary);
-  // No ACP entry holds a secret: the token is only in a folder file (kimi `config.toml`, the Gemini login), so T3 has nothing to redact.
-  let existed = false;
-  let changed = await putEntry(c, p.id, (existing) => {
-    existed = existing !== undefined;
-    // The Gemini entry is a local command: it has no registry agent id, and T3 starts `agy acp` itself.
-    const config = p.kind === "acp-gemini" ? agyConfig(existing, commandPath, url, folder, agy ?? "google") : { ...obj(existing?.config), source: "registry", agentId: agent.agentId, commandPath };
-    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config, environment: agy === undefined ? environment : [...environment, ...keepAgyAcpEnv(existing)] };
+async function cleanRetainedGemini(c: Ctx, id: string, disable: boolean): Promise<void> {
+  const entry = obj(instancesOf(c)[id]);
+  if (!entry) return;
+  await putEntry(c, id, () => {
+    const config = obj(entry.config);
+    const gatewayMode = entry.driver === "acpRegistry" && JSON.stringify(config?.commandArgs) === JSON.stringify(AGY_GATEWAY_COMMAND_ARGS);
+    const environment = keepAgyEnvironment(entry, (name) => !isAgyOverrideVariable(name) || (gatewayMode && name === AGY_GATEWAY_ENV.url && !disable));
+    const { apiKey: _apiKey, ...configWithoutKey } = config ?? {};
+    return { ...entry, ...(disable ? { enabled: false } : {}), ...(config ? { config: configWithoutKey } : {}), ...(Array.isArray(entry.environment) ? { environment } : {}) };
   });
-  if (p.kind === "acp-kimi") {
-    // The folder config.toml names the gateway provider and holds the app token. Only base_url and api_key of [providers.gateway] follow
-    // the gateway; every other line (the model lists of `ais gateway t3-models`) stays.
-    const cfgPath = join(folder, "config.toml");
-    const fresh = `[providers.gateway]\ntype = "kimi"\nbase_url = ${JSON.stringify(`${url}/v1`)}\napi_key = ${JSON.stringify(token)}\n`;
-    const have = await fileText(cfgPath);
-    changed = (await putFile(cfgPath, have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token), 0o600, c.check)) || changed;
-  }
-  // The google form: a host knows the app token and writes the placeholder login file. A pod writes none: the cluster pod shim
-  // writes it into the folder.
-  if (p.kind === "acp-gemini" && agy !== undefined) changed = (await applyGeminiFolder(c, folder, agy, host ? token : undefined)) || changed;
-  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(details.length > 0 ? { detail: details.join("; ") } : {}) };
+}
+
+const agyEnv = (name: string, value: string): Json => ({ name, value, sensitive: false });
+
+async function applyGeminiAcp(c: Ctx, p: PlannedInstance, url: string): Promise<SyncItem> {
+  const folder = folderOf(c, p.id);
+  const launch = agyAcpLaunch(c.o, url, folder);
+  const form = launch.form === "google" ? AGY_ENV : AGY_GATEWAY_ENV;
+  const environment = [agyEnv(form.home, folder), agyEnv(form.fileStorage, "1")];
+  if (launch.form === "gateway") environment.push(agyEnv(AGY_GATEWAY_ENV.url, url));
+  const managed = new Set<string>([...Object.values(AGY_ENV), ...Object.values(AGY_GATEWAY_ENV), "AGY_CLI_FORCE_FILE_STORAGE"]);
+
+  // Complete required profile writes before staging the entry for publication.
+  const profileChanged = await applyGeminiFolder(c, folder, launch.form, url);
+  const existed = await hasInstance(c, p.id);
+  const entryChanged = await putEntry(c, p.id, (existing) => {
+    const { agentId: _agentId, command: _command, apiKey: _apiKey, ...config } = obj(existing?.config) ?? {};
+    const kept = keepAgyEnvironment(existing, (name) => !managed.has(name.toUpperCase()) && !isAgyOverrideVariable(name));
+    return {
+      ...existing, driver: "acpRegistry", ...lead(existing, p),
+      config: { ...config, source: "local", commandPath: launch.commandPath, commandArgs: launch.commandArgs },
+      environment: [...environment, ...kept],
+    };
+  });
+  return { id: p.id, status: entryChanged || profileChanged ? (existed ? "updated" : "created") : "current", detail: `agy form: ${launch.form}` };
+}
+
+async function applyKimiAcp(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
+  const folder = folderOf(c, p.id);
+  const commandPath = c.flavour === "host" ? join(c.home, ".ais", "t3", "acp", "kimi-code") : c.bin("kimi");
+  const existed = await hasInstance(c, p.id);
+  const changed = await putEntry(c, p.id, (existing) => ({
+    ...existing, driver: "acpRegistry", ...lead(existing, p),
+    config: { ...obj(existing?.config), source: "registry", agentId: "kimi-code", commandPath },
+    environment: [{ name: "KIMI_CODE_HOME", value: folder, sensitive: false }],
+  }));
+  const cfgPath = join(folder, "config.toml");
+  const have = await fileText(cfgPath);
+  const fresh = `[providers.gateway]\ntype = "kimi"\nbase_url = ${JSON.stringify(`${url}/v1`)}\napi_key = ${JSON.stringify(token)}\n`;
+  const profileChanged = await putFile(cfgPath, have === undefined ? fresh : setGatewayKeys(have, `${url}/v1`, token), 0o600, c.check);
+  return { id: p.id, status: changed || profileChanged ? (existed ? "updated" : "created") : "current" };
 }
 
 /** True for a Z.AI entry of the earlier form: the `glm-acp-agent` registry agent. */
@@ -426,33 +408,43 @@ async function findZcodeAcp(c: Ctx): Promise<string | undefined> {
   return undefined;
 }
 
-/**
- * The folder of a Gemini instance. Gateway form: `antigravity-acp/settings.json` selects the `gateway` auth type (every other key
- * stays) and no login file is written. Google form: a host writes the placeholder login file (`agyPlaceholderLoginText`, mode
- * 0600) with the app token, a pod writes none. Clear gateway auth and preserve other settings. Both forms remove the
- * `.gemini/.env` of the Gemini CLI era (a plaintext token). Nothing under the home folder of the
- * user is read or written.
- */
-async function applyGeminiFolder(c: Ctx, folder: string, form: AgyForm, token: string | undefined): Promise<boolean> {
-  let changed = await removeFile(legacyGeminiEnvPath(folder), c.check);
-  const settings = agySettingsPath(folder);
-  if (form === "gateway") return (await putFile(settings, agySettingsText(await fileText(settings)), 0o600, c.check)) || changed;
-  const current = parseJson((await fileText(settings)) ?? "");
-  const auth = obj(current?.auth);
-  if (current && auth?.type === AGY_GATEWAY_AUTH_TYPE) {
-    delete auth.type;
-    if (Object.keys(auth).length === 0) delete current.auth;
-    const updated = Object.keys(current).length > 0
-      ? await putFile(settings, `${JSON.stringify(current, null, 2)}\n`, 0o600, c.check)
-      : await removeFile(settings, c.check);
-    changed = changed || updated;
-  }
-  if (token === undefined) return changed;
-  return (await putFile(agyLoginFilePath(folder), agyPlaceholderLoginText(token), 0o600, c.check)) || changed;
+/** Clean only assignments that match the writer of the old Gemini CLI profile. */
+async function cleanGeminiFolderEnv(c: Ctx, folder: string, url: string): Promise<boolean> {
+  const file = legacyGeminiEnvPath(folder);
+  const info = await lstat(file).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") return undefined;
+    throw e;
+  });
+  if (!info || info.isSymbolicLink()) return false;
+  if (!info.isFile()) throw new Error("Gemini legacy environment must be a regular file");
+  const before = await fileText(file);
+  if (before === undefined) return false;
+  const after = cleanLegacyAgyEnv(before, url);
+  if (after === before) return false;
+  return after === "" ? removeFile(file, c.check) : putFile(file, after, 0o600, c.check);
 }
 
-/** The keys of an old ACP entry (and of an `antigravity` config that holds a login or a model list) that a native entry must not keep. */
-const NATIVE_DROP_CONFIG = ["apiKey", "gcpProject", "gcpLocation", "customModels", "command", "commandPath", "commandArgs", "source", "agentId", "authMethodId", "distribution"] as const;
+/** The pod shim writes the login. Sync only prepares the older gateway-mode settings and clears managed legacy data. */
+async function applyGeminiFolder(c: Ctx, folder: string, form: AgyForm, url: string): Promise<boolean> {
+  const settings = agySettingsPath(folder);
+  const text = await fileText(settings);
+  const current = parseJson(text ?? "");
+  const auth = obj(current?.auth);
+  let changed = false;
+  if (form === "gateway") {
+    if (text !== undefined && (!current || (current.auth !== undefined && !auth))) {
+      throw new Error("Gemini profile settings must contain a JSON object with an auth object");
+    }
+    changed = await putFile(settings, agySettingsText(text), 0o600, c.check);
+  } else if (current && auth?.type === AGY_GATEWAY_AUTH_TYPE) {
+    delete auth.type;
+    if (Object.keys(auth).length === 0) delete current.auth;
+    changed = Object.keys(current).length > 0
+      ? await putFile(settings, `${JSON.stringify(current, null, 2)}\n`, 0o600, c.check)
+      : await removeFile(settings, c.check);
+  }
+  return (await cleanGeminiFolderEnv(c, folder, url)) || changed;
+}
 
 /**
  * The native Gemini entry: T3's own `antigravity` driver (`<binaryPath> --uid=`). The adapter at `binaryPath` starts agy in an agent
@@ -466,8 +458,9 @@ async function applyAntigravity(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
     existed = existing !== undefined;
     const { command: _c, commandPath: _p, commandArgs: _a, source: _s, agentId: _i, ...top } = existing ?? {};
     const config = { ...obj(existing?.config) };
-    for (const key of NATIVE_DROP_CONFIG) delete config[key];
-    return { ...top, driver: "antigravity", ...lead(existing, p), config: { ...config, authMethod: AGY_NATIVE_AUTH_METHOD, binaryPath }, environment: [{ name: AGY_APP_ENV, value: p.app, sensitive: false }] };
+    for (const key of AGY_NATIVE_DROP_CONFIG) delete config[key];
+    const kept = c.o.onlyMissing ? keepAgyEnvironment(existing, (name) => name.toUpperCase() !== AGY_APP_ENV && !isAgyOverrideVariable(name)) : [];
+    return { ...top, driver: "antigravity", ...lead(existing, p), config: { ...config, authMethod: AGY_NATIVE_AUTH_METHOD, binaryPath }, environment: [agyEnv(AGY_APP_ENV, p.app), ...kept] };
   });
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", detail: "gemini form: native antigravity driver" };
 }
@@ -542,7 +535,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     }
     return isNativeGeminiId(id) && !keep.has(id) && keep.has(`${id}-acp`) ? `${id}-acp` : undefined;
   };
-  // With `onlyMissing` an existing entry is left as it is ("current" without a repair), so it is not a replacement: only an entry made in this run is.
+  // With onlyMissing, retain both existing IDs even when Gemini repairs the selected entry.
   const twinOk = (twin: string): boolean => {
     const item = out.find((i) => i.id === twin);
     return item !== undefined && item.status !== "skipped" && item.status !== "failed" && (!c.o.onlyMissing || missingBefore.has(twin));
@@ -556,6 +549,12 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   for (const id of Object.keys(instancesOf(c))) {
     if (grokNativeOf(id) !== undefined && twinOf(id) !== undefined && !replaced.includes(id)) out.push({ id, status: "skipped", detail: `kept: the native instance ${twinOf(id)} is not ready` });
   }
+  for (const id of Object.keys(instancesOf(c))) {
+    if (!id.startsWith("t3-gemini-") || !managed(id) || keep.has(id) || replaced.includes(id) || (!refuse && stale.includes(id))) continue;
+    const disable = c.flavour === "host" && id.endsWith("-acp");
+    await cleanRetainedGemini(c, id, disable);
+    out.push({ id, status: "failed", detail: disable ? AGY_HOST_ACP_PROBLEM : "retained Gemini entry is outside the active plan" });
+  }
   for (const id of [...replaced, ...stale]) {
     if (refuse && !replaced.includes(id)) {
       out.push({ id, status: "skipped", detail: plan.length === 0 ? "removal refused: the app list holds no T3 app" : "removal refused: it would remove more than half of the gateway instances" });
@@ -565,6 +564,10 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
       // A user who ran Grok through the twin keeps running it: the native instance then becomes enabled. A twin that was disabled changes nothing.
       const grokNative = replaced.includes(id) ? grokNativeOf(id) : undefined;
       const twinEnabled = grokNative !== undefined && obj(instancesOf(c)[id])?.enabled === true;
+      if (id.startsWith("t3-gemini-") && id.endsWith("-acp") && replaced.includes(id)) {
+        const target = plan.find((p) => p.id === twinOf(id));
+        if (target) await cleanGeminiFolderEnv(c, folderOf(c, id), `${o.gatewayRoot.replace(/\/+$/, "")}/${target.app}`);
+      }
       const r = await applyT3Instance({ id, driver: "claude", app: "", gatewayUrl: "", home, ...(o.env ? { env: o.env } : {}), check: c.check, remove: true, now: c.now, batch: c.batch });
       const item: SyncItem = { id, status: r.status === "removed" ? "removed" : "current" };
       if (twinEnabled && r.status === "removed" && (c.check || obj(instancesOf(c)[grokNative!]) !== undefined)) {
@@ -582,8 +585,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     if (!have && !c.check) c.batch.topLevel = { ...c.batch.topLevel, enableProviderUpdateChecks: false };
     out.push({ id: "enableProviderUpdateChecks", status: have ? "current" : "updated" });
   }
-  // T3 Code lists the instances in key order: the pools go first. This moves keys only, so it also runs with `onlyMissing`
-  // (a hand-started run; pods run without it): that mode adds no instance and changes no field, and the order is the one part its owner needs to see.
+  // T3 Code lists the instances in key order. Reorder pools first in all modes.
   const keys = Object.keys(instancesOf(c));
   // An extra item shows only when the order changes, so a run on a settled file reports what it did before.
   if (keyOrderMoves(keys, orderInstanceIds)) out.push({ id: "instance-order", status: "updated", detail: "pools first" });

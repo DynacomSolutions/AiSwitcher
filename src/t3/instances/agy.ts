@@ -73,8 +73,16 @@ export const AGY_ENV = {
   /** Makes agy read the login file, also where a D-Bus session bus exists. */
   fileStorage: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
 } as const;
-/** With the URL and the key set, agy uses its gateway mode (the public Gemini API), also with `AGY_ENDPOINT_FLAG`. */
-export const AGY_GATEWAY_VARS: readonly string[] = ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY"];
+/** Credentials and routing overrides that the Gemini runtime must get from the gateway. */
+const AGY_OVERRIDE_ENV = new Set([
+  "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN",
+  "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_ACCESS_TOKEN", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+  "GEMINI_CLI_HOME", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+]);
+
+export function isAgyOverrideVariable(name: string): boolean {
+  return AGY_OVERRIDE_ENV.has(name.toUpperCase());
+}
 
 /** Match the keys themselves, including blank values and values that T3 redacts. */
 export function isAgyProxyVariable(name: string): boolean {
@@ -85,7 +93,7 @@ export function isAgyProxyVariable(name: string): boolean {
 /** The data folder of agy (`--gemini-dir`): agy keeps its login file and its settings there. */
 export const agyDataDir = (folder: string): string => join(folder, "antigravity-cli");
 export const agyLoginFilePath = (folder: string): string => join(agyDataDir(folder), "antigravity-oauth-token");
-/** The Gemini CLI home of earlier syncs. Only its stale `.env` (plaintext token) is removed; a login file there still fails the audit. */
+/** The Gemini CLI home of earlier syncs. */
 export const legacyGeminiDir = (folder: string): string => join(folder, ".gemini");
 export const legacyGeminiEnvPath = (folder: string): string => join(legacyGeminiDir(folder), ".env");
 /** Folders where agy (or the legacy Gemini CLI) can keep a login file. The audit fails when one holds a login file other than the placeholder. */
@@ -109,11 +117,47 @@ export function agyPlaceholderLoginText(token: string): string {
   return `${JSON.stringify(login, null, 2)}\n`;
 }
 
-/** Set after the local Google-form ACP runtime can start without proxy variables and confine userinfo. */
-export const AGY_PROXY_FREE_GATE = "AIS_GATEWAY_AGY_PROXY_FREE";
-
 /** The gate of the google form in a pod: with `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync. The cluster chart sets it after the fixed image is live. */
 export const AGY_PASSTHROUGH_GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
+
+export interface AgyLaunchOptions {
+  flavour?: "host" | "pod";
+  binaryDir?: string;
+  env?: Record<string, string | undefined>;
+}
+
+/** Only the cluster adapter is supported for Google-form ACP. A direct host executable cannot confine userinfo. */
+export const AGY_HOST_ACP_PROBLEM = "direct host agy requires a launcher verified to confine userinfo and remove inherited proxy variables";
+
+export function agyAcpLaunch(o: AgyLaunchOptions, url: string, folder: string) {
+  const pod = o.flavour === "pod";
+  const passThrough = (o.env?.[AGY_PASSTHROUGH_GATE] ?? process.env[AGY_PASSTHROUGH_GATE]) === "1";
+  const form: AgyForm = !pod || passThrough ? "google" : "gateway";
+  return {
+    form,
+    commandPath: join(o.binaryDir ?? "/opt/t3-agents/default", AGY_BINARY),
+    commandArgs: form === "google" ? agyCommandArgs(url, folder) : [...AGY_GATEWAY_COMMAND_ARGS],
+    problem: pod ? undefined : AGY_HOST_ACP_PROBLEM,
+  };
+}
+
+/** Remove the exact unquoted assignments that earlier AIS releases wrote. Preserve line endings and other contents. */
+export function cleanLegacyAgyEnv(text: string, url: string): string {
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const plain = lines.map((line) => line.replace(/\r?\n$/, ""));
+  // A continuation or an open quoted value can contain a line that looks like an AIS assignment.
+  const singleLine = /^\s*(?:export\s+)?[a-z_][a-z0-9_]*\s*=\s*(?:"[^"\\]*"|'[^']*'|[^"'\\]*)(?:\s*#.*)?$/i;
+  if (plain.some((line) => !/^\s*(?:#.*)?$/.test(line) && !singleLine.test(line))) return text;
+  const ownedToken = /^GEMINI_API_KEY=aisg_[A-Za-z0-9_-]+$/;
+  const base = `GOOGLE_GEMINI_BASE_URL=${url}`;
+  return lines.filter((_, index) => {
+    const line = plain[index]!;
+    if (ownedToken.test(line)) return false;
+    if (line === base && ownedToken.test(plain[index + 1] ?? "") && plain[index + 2] === "GOOGLE_GENAI_USE_VERTEXAI=false") return false;
+    return line !== "GOOGLE_GENAI_USE_VERTEXAI=false" || plain[index - 2] !== base || !ownedToken.test(plain[index - 1] ?? "");
+  }).join("");
+}
+
 
 /**
  * The switch of the native form (T3's own `antigravity` driver), read from the environment of the sync and of the audit. Its value is
@@ -124,6 +168,7 @@ export const AGY_NATIVE_BIN_ENV = "AIS_GATEWAY_AGY_NATIVE_BIN";
 export const AGY_APP_ENV = "AIS_GATEWAY_AGY_APP";
 /** The only `config.authMethod` of a native entry: agy answers it from the placeholder login of its own pod. */
 export const AGY_NATIVE_AUTH_METHOD = "oauth-personal";
+export const AGY_NATIVE_DROP_CONFIG = ["apiKey", "gcpProject", "gcpLocation", "customModels", "command", "commandPath", "commandArgs", "source", "agentId", "authMethodId", "distribution"] as const;
 /** The login file T3's usage probe reads. With it, the T3 server calls Google with the token in it. */
 export const AGY_T3_LOGIN_FILE = "acp_token.json";
 

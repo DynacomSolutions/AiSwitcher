@@ -101,7 +101,21 @@ export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyn
     extra = failed;
   }
   const items = await syncT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
-  if (onAudit) onAudit(await auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) }));
+  const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
+  if (!onAudit && auditApps.length === 0) return [...items, ...extra];
+  const rows = await auditT3Instances({ ...syncOpts, apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  onAudit?.(rows);
+
+  // The ticker consumes sync items, so a Gemini audit failure must replace any healthy status for that entry.
+  for (const row of rows) {
+    if ((!row.id.startsWith("t3-gemini-") && row.id !== AGY_NATIVE_BIN_ENV) || row.verdict === "pass") continue;
+    const index = items.findIndex((i) => i.id === row.id);
+    const item = items[index];
+    if (item?.status === "failed" || (opts.check && item && item.status !== "current" && item.status !== "skipped")) continue;
+    const failure: SyncItem = { id: row.id, status: "failed", detail: row.reason ?? "Gemini audit failed" };
+    if (index === -1) items.push(failure);
+    else items[index] = failure;
+  }
   return [...items, ...extra];
 }
 
@@ -115,5 +129,5 @@ export async function auditT3InstancesLive(cliDeps: GatewayCliDeps, opts: Omit<L
   if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
   const apps = await fetchGatewayApps(admin);
   const secretsPath = deps.secretsPath;
-  return auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) });
+  return auditT3Instances({ ...opts, apps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
 }
