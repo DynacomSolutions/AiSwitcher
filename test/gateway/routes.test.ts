@@ -109,7 +109,9 @@ describe("model lists", () => {
     ["kimi", "openai", "/v1/models", "/coding/v1/models", "api.kimi.com"],
     ["kimi", "anthropic", "/v1/models", "/coding/v1/models", "api.kimi.com"],
     ["zai", "openai", "/v1/models", "/api/coding/paas/v4/models", "api.z.ai"],
-    ["zai", "anthropic", "/v1/models", "/api/anthropic/v1/models", "api.z.ai"],
+    // An Anthropic-style zai app lists the models at the same vendor path as an OpenAI-style one.
+    ["zai", "anthropic", "/v1/models", "/api/coding/paas/v4/models", "api.z.ai"],
+    ["zai", "anthropic", "/models", "/api/coding/paas/v4/models", "api.z.ai"],
     ["grok", "openai", "/v1/models", "/v1/models", "cli-chat-proxy.grok.com"],
     ["opencode", "openai", "/models", "/zen/go/v1/models", "opencode.ai"],
   ];
