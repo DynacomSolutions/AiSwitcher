@@ -6,6 +6,7 @@ import type { Identity, ToolConfig } from "../../identities/types.ts";
 import { aisCacheDir } from "../../shared/ais-home.ts";
 import { resolveAwsProfileForIdentity, type AwsProfileDeps } from "../../identities/aws-profile.ts";
 import { fetchAccountBudgetWires, isSsoAuthError, withAwsTransientRetry, type BudgetsApi } from "../limits/aws-bedrock-limits.ts";
+import { localMonthStartDay } from "../../shared/local-day.ts";
 import { readIdentityLocalSpendAsync, type AsyncLocalEstimateDeps, type LocalSpendRead } from "../../shared/local-spend.ts";
 import { budgetSnapshotsFromWires, chooseBudget } from "../../spend/state.ts";
 import type { TokscaleEntry, TokscaleReport } from "./tokscale.ts";
@@ -179,10 +180,7 @@ export interface AwsBedrockUsageResult {
 
 const WINDOW_MONTHS = 3;
 
-/** The first day of the local calendar month of `now`, as `YYYY-MM-DD`. Not `isoDay`: local midnight is the previous UTC day east of UTC. */
-export function localMonthStartDay(now: Date): string {
-  return `${String(now.getFullYear()).padStart(4, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
-}
+export { localMonthStartDay };
 
 function isoDay(date: Date): string {
   return date.toISOString().slice(0, 10);

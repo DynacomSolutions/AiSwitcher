@@ -9,6 +9,7 @@ import { periodStartForTimeUnit, chooseBudget, budgetSnapshotsFromWires, compute
 import { isRetired } from "../identities/retired.ts";
 import { resolveGuardAccounts, type GuardAccount } from "./accounts.ts";
 import { estimateIdentityLocalSpend } from "../shared/local-spend.ts";
+import { costExplorerEndDay, localDay } from "../shared/local-day.ts";
 
 /**
  * One full spend-guard cycle: per AWS account, fetch THIS cycle's real
@@ -45,10 +46,6 @@ export interface SpendCycleDeps {
 // (state.ts) so the usage fetcher's real-cost context can reuse it without
 // importing this module (which would cycle back into usage/aws-bedrock-usage.ts).
 export { budgetSnapshotsFromWires };
-
-function isoDay(date: Date): string {
-  return date.toISOString().slice(0, 10);
-}
 
 export async function runSpendGuardCycle(deps: SpendCycleDeps = {}): Promise<SpendGuardCycleResult> {
   const now = deps.now?.() ?? new Date();
@@ -89,8 +86,9 @@ export async function runSpendGuardCycle(deps: SpendCycleDeps = {}): Promise<Spe
       if (budgetFetch.error === undefined) {
         try {
           const api = deps.costExplorer ?? defaultCostExplorerApi(account.profile);
-          const start = isoDay(periodStart);
-          const end = isoDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
+          // The start is a local date (an ISO slice is a day off east of UTC). The end is exclusive and covers today's UTC bucket too.
+          const start = localDay(periodStart);
+          const end = costExplorerEndDay(now);
           const wire = await api.getCostAndUsage("DAILY", start, end);
           realReportedUsd = sumCostExplorerBuckets(wire);
         } catch (err) {
