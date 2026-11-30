@@ -376,6 +376,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   The stored rows stay in the gateway store, so a later decision can show them
   again as retired history. (2) A ledger or per-day row with no tokens and no
   cost builds nothing when it has no model or belongs to the no-account
-  identity. A named model with no tokens on a real account stays. (3) A group
+  identity. The test runs on the sum of a provider, identity and model bucket
+  over all apps and days, so a ledger row and its per-day rows fall together.
+  Only the retired `ali` name is hidden; `alibaba` through a live tool stays. A named model with no tokens on a real account stays. (3) A group
   with no entries makes no row. Request counts of refusals belong on the agents
   and sessions views (board row 463), never in the usage table.

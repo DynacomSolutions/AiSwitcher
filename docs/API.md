@@ -894,7 +894,8 @@ plus the gateway ledger of the last 90 days. The page narrows the window itself
 from the per-day figures. Two kinds of ledger or history row never build a usage
 row: a row of a removed provider (`ali`, removed in v0.5.145) and a row with no
 tokens and no cost that has either no model or no account (a refusal, health
-probe, model list or account call). The stored rows stay in the gateway store;
+probe, model list, account call, search call or speech call). Only the retired `ali` tool name is hidden: `alibaba`
+usage through a live tool stays. The stored rows stay in the gateway store;
 only this answer leaves them out.
 
 `/api/usage` and `/api/usage/breakdown` are stale-while-revalidate. Once a scan

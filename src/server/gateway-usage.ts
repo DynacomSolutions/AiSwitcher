@@ -54,13 +54,39 @@ export function mergeProviderKey(provider: string): string {
   return parts.length === 1 ? parts[0]! : canonicalUsageProvider(provider);
 }
 
+type UsageFigures = { identity: string; model: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; estCostUsd: number };
+
+/** One bucket: a provider, identity and model over the whole window, across apps and days. */
+const bucketKey = (r: { provider: string; identity: string; model: string | null }): string => `${r.provider}\u0000${r.identity}\u0000${r.model ?? "\u0001"}`;
+
 /**
- * True when a ledger row (or per-day row) reports no usage: no tokens and no cost, and either no model or no account.
+ * The buckets (see bucketKey) that report no usage. Rows are summed per bucket first, across apps and days, and
+ * isNoUsageRow runs on the sum. A ledger row and a per-day row of one bucket then always fall together, so the report
+ * total and the per-day sum stay equal. A bucket that only the per-day rows hold is judged on their sum.
+ */
+function noUsageBuckets(rows: Array<UsageFigures & { provider: string }>, daily: Array<UsageFigures & { provider: string }>): Set<string> {
+  const sum = (list: Array<UsageFigures & { provider: string }>): Map<string, UsageFigures> => {
+    const out = new Map<string, UsageFigures>();
+    for (const r of list) {
+      const key = bucketKey(r);
+      const t = out.get(key) ?? { identity: r.identity, model: r.model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0 };
+      t.inputTokens += r.inputTokens; t.outputTokens += r.outputTokens; t.cacheReadTokens += r.cacheReadTokens; t.cacheWriteTokens += r.cacheWriteTokens; t.estCostUsd += r.estCostUsd;
+      out.set(key, t);
+    }
+    return out;
+  };
+  const buckets = sum(rows);
+  for (const [key, t] of sum(daily)) if (!buckets.has(key)) buckets.set(key, t);
+  return new Set([...buckets].filter(([, t]) => isNoUsageRow(t)).map(([key]) => key));
+}
+
+/**
+ * True when a bucket reports no usage: no tokens and no cost, and either no model or no account.
  * The gateway writes such rows for refusals, health probes, model lists and account calls (usage, limits, billing).
- * They count requests, not consumption, so they never become a usage entry or a usage row. A row with a named model
+ * They count requests, not consumption, so they never become a usage entry or a usage row. A bucket with a named model
  * and no tokens on a real account stays: that account did receive the request.
  */
-function isNoUsageRow(r: { identity: string; model: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; estCostUsd: number }): boolean {
+function isNoUsageRow(r: UsageFigures): boolean {
   if (r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0 || r.estCostUsd > 0) return false;
   return r.model === null || r.identity === NO_ACCOUNT_LEDGER_IDENTITY;
 }
@@ -74,6 +100,7 @@ function isNoUsageRow(r: { identity: string; model: string | null; inputTokens: 
  */
 export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool?: string; identity?: string } = {}): UsageResult[] {
   if (!view.configured || view.error) return [];
+  const noUsage = noUsageBuckets(view.rows, view.daily ?? []);
   const groups = new Map<string, { provider: string; identity: string; models: Map<string, TokscaleEntry>; firstMs?: number; lastMs?: number; daily: Record<string, number>; totals: DailyTotals }>();
   const groupFor = (rawProvider: string, ledgerIdentity: string) => {
     const identity = ledgerIdentity === NO_ACCOUNT_LEDGER_IDENTITY ? GATEWAY_NO_ACCOUNT_NAME : ledgerIdentity;
@@ -89,7 +116,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
   for (const row of view.rows) {
     if (filters.tool !== undefined && row.provider !== filters.tool) continue;
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
-    if (isRemovedUsageProvider(row.provider) || isNoUsageRow(row)) continue;
+    if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
     const g = groupFor(row.provider, row.identity);
     const provider = g.provider;
     const model = row.model ?? "(unknown)";
@@ -113,13 +140,14 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
   for (const row of view.daily ?? []) {
     if (filters.tool !== undefined && row.provider !== filters.tool) continue;
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
-    if (isRemovedUsageProvider(row.provider) || isNoUsageRow(row)) continue;
+    if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
     const g = groupFor(row.provider, row.identity);
     g.daily[row.day] = (g.daily[row.day] ?? 0) + row.inputTokens + row.outputTokens;
     addDailyTotals(g.totals, row.day, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.requests, row.estCostUsd);
   }
   const results: UsageResult[] = [];
   for (const g of groups.values()) {
+    if (g.models.size === 0) continue;
     const entries = [...g.models.values()].sort((a, b) => b.cost - a.cost || a.model.localeCompare(b.model));
     const report: TokscaleReport = {
       entries,

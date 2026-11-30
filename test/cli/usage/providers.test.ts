@@ -111,6 +111,7 @@ describe("removed providers", () => {
     expect(isRemovedUsageProvider("ali, ali")).toBe(true);
     expect(isRemovedUsageProvider("ali, openai")).toBe(false);
     expect(isRemovedUsageProvider("zai")).toBe(false);
+    expect(isRemovedUsageProvider("alibaba")).toBe(false);
     expect(isRemovedUsageProvider("")).toBe(false);
   });
 });
