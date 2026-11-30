@@ -139,9 +139,10 @@ src/
                           from `data`, an empty turn gets a notice; every other line unchanged),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
                           question-form.ts rewrites a ZCode or Kimi Code `elicitation/create`
-                          question form so T3's card shows `enum` buttons (it ignores `oneOf`),
-                          and maps the answer back (Kimi keeps only a declared label, so typed
-                          text is matched to an option; no match passes unchanged),
+                          question form so T3 0.1.7's card shows `enum` buttons (it ignores `oneOf`),
+                          and maps the answer back (Kimi keeps only a declared label; typed text
+                          is matched by exact label, an option number or a yes word for the one
+                          "(Recommended)" option, never by prefix; no match passes unchanged),
                           relay-process.ts runs the agent and passes both streams. Installed by
                           `ais gateway t3-acp` (identities/t3-acp-relay.ts: launchers in
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
