@@ -1,4 +1,4 @@
-import type { AccountInfo, ExtraUsageInfo, GatewayPeriod, LimitWindow, PoolRef, PoolsUsageResponse, ToolLimitResult, UsageResult } from "../types/api";
+import type { AccountInfo, ExtraUsageInfo, GatewayPeriod, LimitCategory, LimitWindow, PoolRef, PoolsUsageResponse, ToolLimitResult, UsageResult } from "../types/api";
 
 /** The usage provider each pool tool's native figures are filed under. */
 const USAGE_PROVIDER: Record<string, string> = { claude: "anthropic", codex: "openai", kimi: "kimi" };
@@ -40,6 +40,8 @@ export interface MemberUsage {
   /** Codex credits of the member, when its reading carries them. */
   extraUsage?: ExtraUsageInfo;
   limitMissing?: string;
+  /** The provider says this member has no 5-hour session limit on its plan. */
+  noSessionLimit?: true;
 }
 
 export interface PeriodTotal {
@@ -59,6 +61,7 @@ export interface PeriodTotal {
 
 export interface PoolWindow {
   label: string;
+  category: LimitCategory;
   worstPercent: number;
   meanPercent: number;
   reporting: number;
@@ -74,6 +77,8 @@ export interface PoolSummary {
   today: PeriodTotal;
   week: PeriodTotal;
   windows: PoolWindow[];
+  /** Members whose plan has no session limit. */
+  noSessionLimit: number;
 }
 
 const isMissing = (v: object): v is { missing: string } => "missing" in v;
@@ -154,6 +159,7 @@ export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: T
     const usageProvider = USAGE_PROVIDER[pool.tool] ?? pool.tool;
     const gwProvider = GATEWAY_PROVIDER[pool.tool] ?? pool.tool;
     const perWindow = new Map<string, number[]>();
+    const categories = new Map<string, LimitCategory>();
     const members: MemberUsage[] = pool.members.map((m) => {
       const result = usage.find((u) => u.provider === usageProvider && u.identity.name === m.name);
       const period = (name: PeriodName): MemberPeriod => ({
@@ -162,11 +168,13 @@ export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: T
       });
       const out: MemberUsage = { name: m.name, allowed: m.allowed, ...(m.account ? { account: m.account } : {}), today: period("today"), week: period("week") };
       const lim = limitsFor(pool.tool, m.name, limits);
+      if (hasNoSessionLimit(limits.find((l) => l.toolName === pool.tool && l.identity.name === m.name))) out.noSessionLimit = true;
       if ("missing" in lim) out.limitMissing = lim.missing;
       else {
         let worst = lim.windows[0]!;
         for (const w of lim.windows) {
           if (w.usedPercent > worst.usedPercent) worst = w;
+          if (!categories.has(w.label)) categories.set(w.label, w.category);
           perWindow.set(w.label, [...(perWindow.get(w.label) ?? []), w.usedPercent]);
         }
         out.worstPercent = worst.usedPercent;
@@ -178,6 +186,7 @@ export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: T
     });
     const windows: PoolWindow[] = [...perWindow.entries()].map(([label, values]) => ({
       label,
+      category: categories.get(label) ?? "other",
       worstPercent: Math.max(...values),
       meanPercent: values.reduce((a, b) => a + b, 0) / values.length,
       reporting: values.length,
@@ -192,8 +201,25 @@ export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: T
       today: total(members, "today"),
       week: total(members, "week"),
       windows,
+      noSessionLimit: members.filter((m) => m.noSessionLimit).length,
     };
   });
+}
+
+/** True for a member whose gateway row flags no session limit and carries no session window to contradict it. */
+function hasNoSessionLimit(r: ToolLimitResult | undefined): boolean {
+  return r?.noSessionLimit === true && !r.windows.some((w) => w.category === "session");
+}
+
+/** The session line of a pool card, or undefined when every member has a session limit.
+ * `standalone` is true when the pool has no session window, so the sentence needs its own row. */
+export function sessionLimitNote(pool: Pick<PoolSummary, "windows" | "members" | "noSessionLimit">): { text: string; standalone: boolean } | undefined {
+  const without = pool.noSessionLimit;
+  if (without === 0) return undefined;
+  const total = pool.members.length;
+  const session = pool.windows.find((w) => w.category === "session");
+  if (!session) return { text: `No session limit on this plan (${without} of ${total} ${total === 1 ? "member" : "members"})`, standalone: true };
+  return { text: `${session.reporting} of ${total} ${session.reporting === 1 ? "has" : "have"} a session limit; ${without} ${without === 1 ? "has" : "have"} no session limit on this plan`, standalone: false };
 }
 
 /** "partial (n of m members)" text for an incomplete total, or undefined when every member is covered. */

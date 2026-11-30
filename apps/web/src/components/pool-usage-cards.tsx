@@ -14,7 +14,7 @@ import { useLimitsQuery, usePoolsUsageQuery, useUsageQuery } from "@/hooks/queri
 import { creditsNote } from "@/lib/credits-note";
 import { clampPercent, formatMoney, formatTokens } from "@/lib/format";
 import { formatResetTimes } from "@/lib/reset-time";
-import { partialLabel, summarisePools, type MemberPeriod, type PeriodTotal, type PoolSummary } from "@/lib/pool-usage";
+import { partialLabel, sessionLimitNote, summarisePools, type MemberPeriod, type PeriodTotal, type PoolSummary } from "@/lib/pool-usage";
 import type { AutoResetPoolStatus, AutoResetProvider, AutoResetProviderView, ToolName } from "@/types/api";
 
 function tone(percent: number): string | undefined {
@@ -67,6 +67,7 @@ function PoolAutoReset({ name, view }: { name: string; view?: AutoResetProviderV
 }
 
 function PoolCard({ pool, autoReset }: { pool: PoolSummary; autoReset?: AutoResetProviderView }) {
+  const sessionNote = sessionLimitNote(pool);
   return (
     <Card className="gap-4">
       <CardHeader className="space-y-0">
@@ -85,9 +86,15 @@ function PoolCard({ pool, autoReset }: { pool: PoolSummary; autoReset?: AutoRese
           <TotalBlock title="Today" total={pool.today} />
           <TotalBlock title="Last 7 days" total={pool.week} />
         </div>
-        {pool.windows.length > 0 ? (
+        {pool.windows.length > 0 || sessionNote ? (
           <div className="space-y-2">
             <div className="text-xs uppercase tracking-wide text-muted-foreground">Pool limit windows (average, worst)</div>
+            {sessionNote?.standalone ? (
+              <div data-slot="pool-no-session-limit" className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                <span className="truncate">session (5h)</span>
+                <span className="text-xs text-muted-foreground">{sessionNote.text}</span>
+              </div>
+            ) : null}
             {pool.windows.map((w) => (
               <div key={w.label} className="space-y-1">
                 <div className="flex justify-between gap-3 text-sm">
@@ -98,6 +105,9 @@ function PoolCard({ pool, autoReset }: { pool: PoolSummary; autoReset?: AutoRese
                   </span>
                 </div>
                 <Progress value={clampPercent(w.meanPercent)} indicatorClassName={tone(w.meanPercent)} />
+                {w.category === "session" && sessionNote && !sessionNote.standalone ? (
+                  <div data-slot="pool-no-session-limit" className="text-xs text-muted-foreground">{sessionNote.text}</div>
+                ) : null}
               </div>
             ))}
           </div>
@@ -122,6 +132,9 @@ function PoolCard({ pool, autoReset }: { pool: PoolSummary; autoReset?: AutoRese
               <span className="tabular-nums" title={m.worstLabel ?? m.limitMissing}>
                 {m.worstPercent !== undefined ? `${clampPercent(m.worstPercent).toFixed(0)}%` : `n/a: ${m.limitMissing}`}
               </span>
+              {m.noSessionLimit ? (
+                <div data-slot="member-no-session-limit" className="col-span-3 text-xs text-muted-foreground">No session limit on this plan</div>
+              ) : null}
               {m.worstResetsAtMs !== undefined || m.extraUsage ? (
                 <div className="col-span-3 space-y-0.5 text-xs text-muted-foreground">
                   {m.worstResetsAtMs !== undefined ? (

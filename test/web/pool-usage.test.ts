@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { partialLabel, summarisePools } from "../../apps/web/src/lib/pool-usage.ts";
+import { partialLabel, sessionLimitNote, summarisePools } from "../../apps/web/src/lib/pool-usage.ts";
 import { creditsNote } from "../../apps/web/src/lib/credits-note.ts";
 import type { GatewayIdentityUsage, GatewayPeriod, PoolRef, ToolLimitResult, UsageResult } from "../../apps/web/src/types/api.ts";
 
@@ -105,7 +105,46 @@ describe("summarisePools", () => {
     expect(s!.members[1]).toMatchObject({ worstPercent: 100 });
     expect(s!.members[2]).toMatchObject({ limitMissing: "limits unavailable" });
     expect(s!.members[2]!.worstPercent).toBeUndefined();
-    expect(s!.windows.find((w) => w.label === "week")).toEqual({ label: "week", worstPercent: 100, meanPercent: 70, reporting: 2, total: 3 });
+    expect(s!.windows.find((w) => w.label === "week")).toEqual({ label: "week", category: "week", worstPercent: 100, meanPercent: 70, reporting: 2, total: 3 });
+  });
+});
+
+describe("pool members with no session limit", () => {
+  const sessionLim = (name: string, usedPercent: number): ToolLimitResult => ({
+    toolName: "claude", provider: "anthropic", identity: id(name), status: "live",
+    windows: [{ label: "session (5h)", category: "session", usedPercent }, { label: "week (all)", category: "week", usedPercent: 20 }],
+  });
+  const noSession = (name: string): ToolLimitResult => ({ ...lim(name, [["week (all)", 30]]), noSessionLimit: true });
+  const run = (limits: ToolLimitResult[]) => summarisePools([pool], [], limits, resp(ok([]), ok([])))[0]!;
+
+  test("a flagged member is marked and counted", () => {
+    const s = run([sessionLim("m1", 47), noSession("m2"), noSession("m3")]);
+    expect(s.members.map((m) => m.noSessionLimit === true)).toEqual([false, true, true]);
+    expect(s.noSessionLimit).toBe(2);
+  });
+
+  test("the session line says how many members have a session limit and how many have none", () => {
+    const s = run([sessionLim("m1", 47), noSession("m2"), noSession("m3")]);
+    expect(sessionLimitNote(s)).toEqual({ text: "1 of 3 has a session limit; 2 have no session limit on this plan", standalone: false });
+    expect(sessionLimitNote(run([sessionLim("m1", 1), sessionLim("m2", 2), noSession("m3")]))!.text).toBe("2 of 3 have a session limit; 1 has no session limit on this plan");
+  });
+
+  test("a pool where no member has a session window gets its own standalone line", () => {
+    const s = run([noSession("m1"), noSession("m2"), noSession("m3")]);
+    expect(s.windows.some((w) => w.category === "session")).toBe(false);
+    expect(sessionLimitNote(s)).toEqual({ text: "No session limit on this plan (3 of 3 members)", standalone: true });
+  });
+
+  test("no note when every member has a session limit, the flag is absent, or a session window contradicts the flag", () => {
+    expect(sessionLimitNote(run([sessionLim("m1", 1), sessionLim("m2", 2), sessionLim("m3", 3)]))).toBeUndefined();
+    expect(sessionLimitNote(run([lim("m1", [["week (all)", 30]])]))).toBeUndefined();
+    const contradicted = { ...sessionLim("m1", 5), noSessionLimit: true as const };
+    expect(run([contradicted]).members[0]!.noSessionLimit).toBeUndefined();
+  });
+
+  test("a flagged member with no window at all is still marked", () => {
+    const s = run([{ ...lim("m1", [], "unavailable"), noSessionLimit: true }]);
+    expect(s.members[0]).toMatchObject({ noSessionLimit: true, limitMissing: "limits unavailable" });
   });
 });
 
