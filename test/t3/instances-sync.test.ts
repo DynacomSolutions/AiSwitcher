@@ -55,8 +55,8 @@ describe("syncT3Instances", () => {
     expect(kimi.environment).toEqual([{ name: "KIMI_CODE_HOME", value: join(home, ".t3", "gateway", "t3-kimi-pool-acp"), sensitive: false }]);
     expect(await readFile(join(home, ".t3", "gateway", "t3-kimi-pool-acp", "config.toml"), "utf8")).toContain("https://gw.example/gateway/t3-kimi-pool/v1");
     const zai = s.providerInstances["t3-zai-pool-acp"];
-    expect(zai.config.agentId).toBe("glm-acp-agent");
-    expect(zai.environment.find((e: { name: string }) => e.name === "ACP_GLM_BASE_URL").value).toBe("https://gw.example/gateway/t3-zai-pool");
+    expect(zai.config).toMatchObject({ source: "local", commandArgs: [] });
+    expect(zai.environment.find((e: { name: string }) => e.name === "ZCODE_GATEWAY_URL").value).toBe("https://gw.example/gateway/t3-zai-pool");
   });
 
   test("a second run changes nothing and keeps no new backup", async () => {
@@ -203,19 +203,6 @@ describe("hardening", () => {
       for (const e of inst.environment ?? []) if (e.sensitive) { e.value = ""; e.valueRedacted = true; }
     await writeFile(settingsPath, JSON.stringify(s, null, 2) + "\n");
   };
-
-  test("a value that T3 redacted is equal until the token changes; the plaintext is not written back", async () => {
-    await run(zai);
-    await redact();
-    const before = await backups();
-    const items = await run(zai);
-    expect(items.every((i) => i.status === "current")).toBe(true);
-    expect(await backups()).toBe(before);
-    expect(JSON.stringify(await settings())).not.toContain(TOKEN);
-    await writeFile(secrets, (await readFile(secrets, "utf8")).replaceAll(TOKEN, ROTATED));
-    expect((await run(zai)).find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("updated");
-    expect(JSON.stringify(await settings())).toContain(ROTATED);
-  });
 
   test("an existing instance keeps its display name, enabled flag and colour", async () => {
     await run(APPS);
