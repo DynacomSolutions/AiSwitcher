@@ -433,14 +433,18 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
   **Not set or empty:** a node that never had the switch gets the `-acp` entries as before. A node that had it on gets the rollback:
   the run plans the `-acp` entries and removes its native entries, but only when the `-acp` twin was made or is current in the same run.
-  A twin that was skipped or failed keeps the native entry, so a node never ends with no Gemini entry and never keeps both forms.
+  A twin that was skipped or failed keeps the native entry, so a node never ends with no Gemini entry. After a run in which the twin failed
+  or was skipped, both forms can stay until the next good run.
+  **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
+  including the host profile-sync daemon tick (`src/sync/t3-instances-ticker.ts`). A runner without the switch rolls the native entries back
+  to `-acp` on its next run, and threads bound to the removed id lose their instance. A pod has one runner, with the container environment.
   The rollback leaves `enableProviderUpdateChecks` as it is: the earlier value is not known, so AIS does not restore it.
   **Adapter check.** Before any write, the sync makes the check that T3 0.1.7 makes: the path resolves (`realpath`), the real file
   is a file with an execute bit, and an executable file `localharness_external` is in the folder of the REAL path. When one check
   fails, the run goes on as if the switch were not set (the `-acp` entries are planned and kept, nothing native is written, no
   top-level key is set) and reports one `failed` item named `AIS_GATEWAY_AGY_NATIVE_BIN` that gives the path and the failed check. It never
   throws. The audit makes the same check and fails every native entry while it fails.
-  **Ownership.** With the switch on, an id `t3-gemini-<x>` without `-acp` is owned only when this run plans it, or when its entry has
+  **Ownership.** With the switch on or off (the rollback needs it), an id `t3-gemini-<x>` without `-acp` is owned only when this run plans it, or when its entry has
   `driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP` (`isNativeGeminiEntry`). A hand-made entry such as
   `t3-gemini-mine` with another driver is never removed or changed.
   With the switch set, the plan for `gemini` holds one kind, `antigravity` (`src/t3/instances/plan.ts`, `geminiNative`), with ids

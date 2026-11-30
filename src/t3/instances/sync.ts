@@ -442,7 +442,7 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   };
   const plan = planT3Instances(o.apps, { geminiNative: nativeBin !== undefined });
   const out: SyncItem[] = [];
-  if (binProblem !== undefined) out.push({ id: AGY_NATIVE_BIN_ENV, status: "failed", detail: `${binProblem}; the switch is ignored in this run and the -acp Gemini entries stay` });
+  if (binProblem !== undefined) out.push({ id: AGY_NATIVE_BIN_ENV, status: "failed", detail: `${binProblem}; the switch is ignored in this run: the -acp Gemini entries stay, and an existing native entry is rolled back to -acp in this run when its -acp twin is made or current` });
   for (const p of plan) {
     try {
       out.push(await applyOne(c, p));
