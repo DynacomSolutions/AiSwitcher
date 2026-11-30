@@ -41,8 +41,7 @@ import { GATEWAY_TOKEN_PREFIX } from "../identities/claude-gateway-entry.ts";
  *   compressed answer passes as it is.
  *   A request for a host that is not intercepted is answered 421.
  * - CONNECT to a host in BLOCKED_CONNECT_HOSTS is answered `502 Bad Gateway` at once and opens no tunnel (no TLS, no
- *   certificate), but only for the Antigravity CLI: the AIS sync gives agy the proxy URL `http://agy@<host:port>`, so
- *   its CONNECT carries `Proxy-Authorization: Basic` with the user `agy` (`AGY_PROXY_USER`). agy calls
+ *   certificate). Older Antigravity workloads send `Proxy-Authorization: Basic` with the user `agy` (`AGY_PROXY_USER`). agy calls
  *   `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its bearer with it, which is the gateway app
  *   token in a pod; agy tolerates the 502 and continues. Every other client of the proxy (no such header, or another
  *   user) gets the plain tunnel to those hosts, exactly as before: the T3 server pods use this proxy for Anthropic too.

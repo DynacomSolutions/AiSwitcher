@@ -391,9 +391,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   CLI as an ACP server: `agy` (version 1.5.20, closed source Go binary). It is a local command, not a registry agent
   (`config: {source: "local", commandPath, commandArgs}`, as for ZCode), so the relay never wraps it. On a host the command path
   is `~/.ais/npm/bin/agy`; in a pod it is the binary `agy` of the toolset. An entry has one of two forms (`AgyForm` in
-  `src/t3/instances/agy.ts`). **Google form** (agy in its own Google sign-in mode): a host always gets it. A pod gets it only with
-  `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync, which the cluster chart sets after the fixed cluster image is live
-  on that node. Both flavours then write the same argument list, in this order:
+  `src/t3/instances/agy.ts`). **Google form** uses agy's Google sign-in mode. Hosts select this form.
+  Pods select it with `AIS_GATEWAY_AGY_PASSTHROUGH=1`. Sync writes it only when `AIS_GATEWAY_AGY_PROXY_FREE=1`
+  confirms the local runtime is ready. The argument order is:
   `["acp", "--disable-telemetry", "--cloud_code_endpoint=<proxy>/<app>", "--gemini-dir=<instance folder>"]` (`agyCommandArgs`).
   The endpoint argument is `<gateway root>/<app>` with no trailing slash. The gateway root is the gateway proxy URL of the sync: its
   in-cluster `http://` form in a T3 pod, its public `https://` form on a host. `--cloud_code_endpoint` points the Code Assist calls
@@ -404,13 +404,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   keeps it unchanged. `commandArgs` is `["acp"]`; the environment is `GEMINI_HOME=<instance folder>`, `AGY_LLM_GATEWAY_URL=<proxy>/<app>`
   and `AGY_ACP_FORCE_FILE_STORAGE=1`, with no key in the entry; the settings file `antigravity-acp/settings.json` selects auth type
   `gateway`; no login file is written. The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
-  The environment of the google form is `GEMINI_HOME=<instance folder>` (the cluster adapter names the folder with it),
-  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (agy reads the login file also where a D-Bus session bus exists; agy does not read
-  `AGY_CLI_FORCE_FILE_STORAGE` or `AGY_ACP_FORCE_FILE_STORAGE`), `HTTPS_PROXY=http://agy@<connect proxy>` and `NO_PROXY` and `no_proxy` (the same value: the gateway app host, the host of the gateway base URL, the Service names `ais-gateway` and `ais-gateway-connect` in short form and as `<svc>.<ns>.svc` and `<svc>.<ns>.svc.cluster.local` (`<ns>` from `AIS_GATEWAY_NAMESPACE`, a DNS label, default `dev`; no two-label `<svc>.<ns>`, because its last label can be a public TLD), `.svc`, `.cluster.local`, `localhost`, `127.0.0.1`, `::1`, and the hosts of `AIS_GATEWAY_NO_PROXY_HOSTS`). Only strict entries stay: a DNS name, a `.suffix` or an IP literal, each with an optional `:port`. `*`, wildcards, CIDRs, spaces and an entry that Go matches to a blocked Google host are dropped, and the sync detail names each one (`NO_PROXY dropped: ...`). A list that holds an `@` in any form (also fullwidth U+FF20 and `%40`) shows no entry text: the detail and the audit give only the position of each refused entry (`entry 3 (not shown: the list holds "@")`), never a hash. Else each shown entry is cut at the first `/`, `?`, `#` or `\` and after any `:` that digits alone do not follow, and ends in `...`. So a pasted URL, token or password never reaches the detail or the audit reason. The audit also fails an entry that names `HTTPS_PROXY` or `https_proxy` more than once, and says "not a string" (not "redacted") for a `NO_PROXY` value that is no string. The tools agy starts inherit these variables, and the CONNECT proxy answers 403 to a host that is not on the agy allowlist, so every gateway or cluster name must go direct. The proxy URL is the sync option `connectProxyUrl`, else the environment variable `AIS_GATEWAY_CONNECT_PROXY_URL`
-  (a pod chart sets it), else the gateway base on port 47132 (`deriveT3ConnectProxyUrl`). With no proxy URL known, the entry has
-  no `HTTPS_PROXY`. The sync item says why, and the audit fails the entry: agy would send the app token to Google. The entry holds
-  no `AGY_LLM_GATEWAY_URL` and no `AGY_LLM_GATEWAY_API_KEY`: with them
-  agy uses its gateway mode (the public Gemini API), also with the flag (proved with agy 1.5.20, run R13).
+  The Google form sets `GEMINI_HOME` for the cluster adapter and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for agy.
+  Normal sync removes proxy variable names in any case, including `AIS_AGY_PROXY` and the retired bypass settings.
+  It keeps unrelated ACP environment entries. The Google form omits `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`
+  because agy uses gateway mode when those variables are present.
   A host writes the placeholder login file `<instance folder>/antigravity-cli/antigravity-oauth-token` (mode 0600, written again
   only when its text differs). Its `token.access_token` is the gateway app token: agy sends it as `Authorization: Bearer` and the
   gateway swaps it. `refresh_token` is the fixed marker `ais-gateway-placeholder` and `expiry` is `2099-12-31T23:59:59Z`, so agy
@@ -420,20 +417,32 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   from `GEMINI_HOME`. The pod shim writes the placeholder login file into that folder with the mounted app token. The pod process
   holds no `AGY_LLM_GATEWAY_*` variable. **The cluster image must ship `agy` and the pod shim must write the placeholder before the
   chart sets the gate for a node.**
-  The google form writes no settings file (agy reads none in that form). It removes the `antigravity-acp/settings.json` of the
-  gateway form. Both forms remove a stale `.gemini/.env` of the Gemini CLI era (a plaintext token). agy has no documented
+  The Google form clears the old gateway auth selection and keeps other settings in `antigravity-acp/settings.json`. Both forms remove a stale `.gemini/.env` of the Gemini CLI era (a plaintext token). agy has no documented
   default-model setting, so AIS writes no model and the model sync (`syncT3GatewayModels`) does not touch Gemini folders.
   `agy` is in `UPGRADE_SPECS` (installer `agy-tarball`, `src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and
   SHA-256 in the source; only `linux-x64` has a pin, any other platform fails with a clear row). The tarball holds one executable named
   `antigravity`; it is saved as `agy` in the managed bin folder by a temporary name and an atomic rename. A checksum mismatch unpacks
   nothing. The run re-probes `agy --version` and fails the row unless it reports the pinned version (an exit code alone is no proof).
-  `ais upgrade` installs it only when a gemini T3 instance exists. A new agy release needs a new pin in a pull request.
+  `ais upgrade` installs it only when a Gemini T3 instance exists. The installer writes the executable. T3 and the runtime control
+  the launch environment. A new agy release needs a new pin in a pull request.
+- **Rollout for 24.453 and 130.1118.** Release the cluster runtime first. Prove native startup, userinfo confinement and proxy-free
+  child environments with the exact launcher, adapter, runtime shim and default agent toolset pins.
+  Keep `AIS_GATEWAY_AGY_NATIVE_BIN` and the existing app bindings. The native entry contract works with the old AIS sync.
+  Deploy those runtime pins and prove the path on each node. Then update `AIS_VERSION` and `AIS_SHA256` in the T3 image build.
+  The cluster T3 image pins these in `t3-cluster/Dockerfile`. Keep that pin for the runtime proof.
+  Keep offline nodes on the old stack. Apply the same runtime-first order when they return.
+  Enable `AIS_GATEWAY_AGY_PROXY_FREE=1` only where the **Google-form ACP** path also passes those checks.
+  The native proof does not qualify direct ACP. Keep the ACP readiness gate off on hosts until their own runtime is verified.
+  With the gate off, sync skips the Google-form ACP write, including rollback to that form, and keeps existing entries.
+  Keep the CONNECT deny rules for older workloads until their sessions drain. The new sync does not change a running process.
+  If rollback requires the old runtime, restore its AIS sync pin and configuration before it launches from a legacy ACP entry.
+  Older ACP adapters require a proxy value that the new sync removes. To restore affected entries, run normal sync with the old pin.
 - **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
   always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
   with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
   **Not set or empty:** a node that never had the switch gets the `-acp` entries as before. A node that had it on gets the rollback:
-  the run plans the `-acp` entries and removes its native entries, but only when the `-acp` twin was made or is current in the same run.
+  the run plans the `-acp` entries and removes its native entries once each `-acp` twin is ready in the same run.
   A twin that was skipped or failed keeps the native entry, so a node never ends with no Gemini entry. After a run in which the twin failed
   or was skipped, both forms can stay until the next good run.
   **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
@@ -470,7 +479,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   The audit judges a native entry by its shape (`judgeNative` in `audit.ts`): driver `antigravity`, `authMethod` `oauth-personal`, an
   absolute `binaryPath` equal to the switch, and exactly one `AIS_GATEWAY_AGY_APP` that is non-empty and names the planned app, with
   no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
-  `GOOGLE_API_KEY`, `HTTPS_PROXY` or `https_proxy`, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
+  `GOOGLE_API_KEY` or any proxy variable, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
   exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
   no token evidence: `host` and `token` read `none`. The audit of the `-acp` forms is unchanged.
   The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
@@ -485,8 +494,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
   The audit judges the form that `commandArgs` names; a mix of the two forms fails on the arguments. A gemini instance in the
   google form also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set;
-  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is not set or has no user `agy` (agy then sends
-  the app token to Google); `NO_PROXY` or `no_proxy` is not set or lacks one of the required names (the gateway host, the short Service names, `.svc`, `.cluster.local`, the loopback names); `NO_PROXY` or `no_proxy` holds `*` or an entry that matches `www.googleapis.com`, `play.googleapis.com` or `oauth2.googleapis.com` under Go rules (the host itself or a suffix on a label boundary, the port ignored); `NO_PROXY` or `no_proxy` holds any entry that is not strict (`strictNoProxyEntry` in `agy.ts`: a DNS name, a `.suffix` or an IP literal, each with an optional valid `:port`), for example `host:`, `[host]:443`, a fullwidth name or `\u0085*`, because Go may read such an entry in a way that the audit does not model; `NO_PROXY` or `no_proxy` is redacted (the audit cannot check it) or is set more than once; a file that looks
+  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; or a file that looks
   like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
   `antigravity-acp/` or the legacy `.gemini/` folder of the instance; the placeholder holds a Google token (an access token that
   starts with `ya29.`, a refresh token that starts with `1//`) or is not the gateway placeholder (an access token with the `aisg_`
@@ -500,11 +508,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
   file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero
   on anything but a pass.
-- **Gemini privacy.** `--disable-telemetry` stops the `play.googleapis.com/log` call of agy. One `GET www.googleapis.com/oauth2/v2/userinfo`
-  call per session stays, and it carries the bearer (the app token). `HTTPS_PROXY=http://agy@<connect proxy>` sends it to the gateway
-  CONNECT proxy, which answers 502 for `www.googleapis.com`, `play.googleapis.com` and `oauth2.googleapis.com` for the proxy user
-  `agy` (a block rule, no certificate), and agy continues. `NO_PROXY` keeps the calls to the gateway and cluster names direct. The instance holds
-  no Google token: the audit passes only the placeholder login file with the gateway app token and fails every other login file.
+- **Gemini privacy.** The audit fails any managed Gemini entry that contains a proxy variable, including empty and redacted entries.
+  It prints the variable names only. It also checks managed entries that remain outside the current plan.
+  This audit covers saved settings. Release also requires proof that the runtime confines the userinfo request and removes inherited proxy
+  variables from agy and its child commands. `--disable-telemetry` remains set. The gateway holds the Google credentials.
 - **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
 - **Routes served.** A pass-through for every Code Assist call of the CLI: `POST /<app>/v1internal:<method>`, sent to
@@ -516,8 +523,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   runs no model has no model allowlist and no daily token cap, and writes a ledger row with the status only (no token counts).
   `GET /<app>/v1beta/models`, `/v1/models` and `/models` are the union list of the pool, a read for the console (unchanged).
   Every other path and method is denied with 404 and no upstream call, so a member's login never reaches another Google endpoint.
-  The account call of the CLI (`GET www.googleapis.com/oauth2/v2/userinfo`) never reaches the gateway: the CONNECT proxy answers
-  it for agy (see "CONNECT proxy").
+  The rollout must prove confinement of the CLI account call (`GET www.googleapis.com/oauth2/v2/userinfo`) at the runtime boundary.
 - **Request.** The body passes byte for byte, except its `project` member (`withMemberProject` in `gemini-wire.ts`): when the body
   starts with `"project":"..."`, the value becomes the project of the serving member. A model method (`streamGenerateContent`,
   `generateContent`, `countTokens`) always carries the serving member's project as its first member: agy sends a generate envelope
@@ -884,7 +890,7 @@ speech call is not a model call); the daily token cap does.
   an `aisg_` token the gateway does not accept is 401 and never sent on. Other bearers are forwarded unchanged.
   No Google host is intercepted: the Antigravity CLI runs with `--cloud_code_endpoint=<gateway app URL>`, so every Code Assist
   call arrives at the gateway as a plain request. One block rule, no TLS and no certificate (`BLOCKED_CONNECT_HOSTS`, `AGY_PROXY_USER`
-  in `src/gateway/usage-proxy.ts`): the AIS sync gives agy the proxy URL `http://agy@<host:port>`, so its CONNECT carries
+  in `src/gateway/usage-proxy.ts`): an older workload that still uses the proxy sends
   `Proxy-Authorization: Basic` with the user `agy`. A CONNECT of that client to `www.googleapis.com`, `play.googleapis.com` or
   `oauth2.googleapis.com` is answered `502 Bad Gateway` and opens no tunnel: agy sends its bearer (the gateway app token in a pod)
   to `www.googleapis.com/oauth2/v2/userinfo` once per session, and agy tolerates the 502 and continues. Every other client of the

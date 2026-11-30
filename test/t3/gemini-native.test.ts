@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditLine, auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { agyNativeBin } from "../../src/t3/instances/agy.ts";
+import { AGY_PROXY_FREE_GATE, agyNativeBin } from "../../src/t3/instances/agy.ts";
 import { instanceIdsFor, isManagedInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
@@ -28,7 +28,7 @@ const settings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
 const entryOf = async (id: string) => (await settings()).providerInstances[id];
 let nativeEnv: Record<string, string> = {};
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ apps, home, env: {}, secretsPath: join(home, "keys"), gatewayRoot: ROOT, connectProxyUrl: "http://gw.example:47132", ...extra });
+  syncT3Instances({ apps, home, secretsPath: join(home, "keys"), gatewayRoot: ROOT, ...extra, env: { [AGY_PROXY_FREE_GATE]: "1", ...extra.env } });
 const audit = (apps: GatewayApp[], extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps, gatewayRoot: ROOT, home, env: nativeEnv, ...extra });
 const profileDir = (id: string) => join(home, ".t3", "userdata", "providers", "antigravity", createHash("sha256").update(id).digest("hex"), "antigravity-acp");
 const folderOf = (id: string) => join(home, ".t3", "gateway", id);
@@ -165,6 +165,27 @@ describe("native gemini sync", () => {
     expect(again.find((i) => i.id === OLD_POOL)?.status).toBe("removed");
   });
 
+  test("reports proxy variables on a retained ACP twin during a staged rollout", async () => {
+    await run([POOL]);
+    const s = await settings();
+    s.providerInstances[OLD_POOL].environment.push({ name: "ais_agy_proxy", sensitive: true, valueRedacted: true });
+    await writeFile(settingsPath, JSON.stringify(s));
+    await run([POOL], { env: nativeEnv, tokenFor: async () => undefined });
+    const rows = await audit([POOL]);
+    expect(rows.find((row) => row.id === OLD_POOL)).toMatchObject({
+      verdict: "fail", reason: "the entry holds prohibited proxy variables (ais_agy_proxy)",
+    });
+  });
+
+  test("keeps a native entry if its ACP fallback has no proxy-free runtime", async () => {
+    await run([POOL], { env: nativeEnv });
+    const before = await entryOf(POOL_ID);
+    const items = await run([POOL], { env: { [AGY_PROXY_FREE_GATE]: "0" } });
+    expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("skipped");
+    expect(await entryOf(POOL_ID)).toEqual(before);
+    expect(await entryOf(OLD_POOL)).toBeUndefined();
+  });
+
   test("an existing native entry keeps the user's keys and loses the login and model keys", async () => {
     await run([POOL], { env: nativeEnv });
     const s = await settings();
@@ -174,7 +195,8 @@ describe("native gemini sync", () => {
       accentColor: "#123456",
       commandPath: "/x",
       config: { authMethod: "gemini-api-key", binaryPath: "/old", apiKey: "SYNTHETIC_FIXTURE_k", gcpProject: "p", gcpLocation: "l", customModels: ["m"], source: "local", commandArgs: ["acp"], agentId: "agy", authMethodId: "oauth", distribution: "npx", keep: 1 },
-      environment: [{ name: "HTTPS_PROXY", value: "http://p", sensitive: false }],
+      environment: ["HTTPS_PROXY", "http_proxy", "All_Proxy", "no_proxy", "AIS_AGY_PROXY", "AIS_GATEWAY_NO_PROXY_HOSTS"]
+        .map((name) => ({ name, value: "http://p", sensitive: false })),
     };
     await writeFile(settingsPath, JSON.stringify(s));
     await run([POOL], { env: nativeEnv });
@@ -456,7 +478,7 @@ describe("native gemini audit", () => {
     await change((e) => { e.config.binaryPath = "/opt/other/agy"; });
     expect((await one()).reason).toContain(SWITCH);
   });
-  for (const name of ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HTTPS_PROXY", "https_proxy"]) {
+  for (const name of ["AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "HTTPS_PROXY", "https_proxy", "http_proxy", "All_Proxy", "no_proxy", "AIS_AGY_PROXY", "AIS_GATEWAY_NO_PROXY_HOSTS"]) {
     test(`${name} in the entry fails`, async () => {
       await change((e) => { e.environment.push({ name, value: "SYNTHETIC_FIXTURE_v", sensitive: false }); });
       const row = await one();

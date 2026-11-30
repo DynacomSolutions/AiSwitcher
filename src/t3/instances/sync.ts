@@ -2,7 +2,6 @@ import { access, chmod, constants as fsConstants, mkdir, readFile, rm, stat } fr
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
-import { deriveT3ConnectProxyUrl } from "../../cli/gateway/t3-proxy.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
@@ -14,7 +13,7 @@ import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, orderInstanceIds, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
-import { AGY_APP_ENV, AGY_BINARY, AGY_ENV, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, agyNativeBin, agyNativeBinProblem, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, AGY_NO_PROXY_EXTRA_ENV, agyNoProxyEntries, agyPlaceholderLoginText, agyProxyUrl, agySettingsPath, agySettingsText, legacyGeminiEnvPath } from "./agy.ts";
+import { AGY_APP_ENV, AGY_BINARY, AGY_ENV, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, agyNativeBin, agyNativeBinProblem, AGY_GATEWAY_AUTH_TYPE, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_PASSTHROUGH_GATE, AGY_PROXY_FREE_GATE, type AgyForm, agyCommandArgs, agyLoginFilePath, agyPlaceholderLoginText, agySettingsPath, agySettingsText, isAgyProxyVariable, legacyGeminiEnvPath } from "./agy.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -51,8 +50,6 @@ export interface SyncT3InstancesOptions {
   tokenDir?: string;
   /** Gives the token of one app, read live from the gateway by the caller. Wins over `tokenDir` and the secrets file. Undefined: skip the app. */
   tokenFor?: (app: string) => Promise<string | undefined>;
-  /** The gateway CONNECT proxy URL for agy (`HTTPS_PROXY` of a gemini instance). Default: the environment variable AIS_GATEWAY_CONNECT_PROXY_URL, else the gateway base on port 47132. */
-  connectProxyUrl?: string;
   /** Reads the gateway model list (`GET <app>/models`) into the ZCode provider file of a Z.AI instance. Without it (or when it fails) an entry is made or moved only if the file already lists models; otherwise the item is `skipped` and the entry stays as it is. */
   fetch?: typeof fetch;
   /** Leave an instance that already exists exactly as it is. Only missing ones are made, and a Z.AI entry of the earlier `glm-acp-agent` form is still moved to ZCode. The pools-first key order still applies (it moves keys only). The pod run of the cluster does not set it. */
@@ -279,16 +276,18 @@ function agyForm(c: Ctx): AgyForm {
   return (c.o.env?.[AGY_PASSTHROUGH_GATE] ?? process.env[AGY_PASSTHROUGH_GATE]) === "1" ? "google" : "gateway";
 }
 
-/** The gateway CONNECT proxy URL for agy: the option, then the environment, then the gateway base (same host, port 47132). Undefined when none is known. */
-function connectProxy(c: Ctx): string | undefined {
-  if (c.o.connectProxyUrl) return c.o.connectProxyUrl;
-  const known = c.o.env?.AIS_GATEWAY_CONNECT_PROXY_URL ?? process.env.AIS_GATEWAY_CONNECT_PROXY_URL;
-  if (known?.trim()) return known.trim();
-  try {
-    return deriveT3ConnectProxyUrl(c.o.gatewayRoot);
-  } catch {
-    return undefined;
-  }
+const AGY_MANAGED_ENV = new Set<string>([
+  ...Object.values(AGY_ENV), ...Object.values(AGY_GATEWAY_ENV),
+  "AGY_LLM_GATEWAY_API_KEY", "AGY_CLI_FORCE_FILE_STORAGE",
+  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS",
+  "GEMINI_CLI_HOME", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+]);
+
+function keepAgyAcpEnv(entry: Json | undefined): Json[] {
+  return (Array.isArray(entry?.environment) ? entry.environment : []).filter((item): item is Json => {
+    const name = obj(item)?.name;
+    return typeof name === "string" && !isAgyProxyVariable(name) && !AGY_MANAGED_ENV.has(name.toUpperCase());
+  });
 }
 
 async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
@@ -302,6 +301,10 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
   if (p.kind === "acp-kimi") environment.push(env("KIMI_CODE_HOME", folder));
   else if (p.kind === "acp-gemini") {
     agy = agyForm(c);
+    const proxyFree = (c.o.env?.[AGY_PROXY_FREE_GATE] ?? process.env[AGY_PROXY_FREE_GATE]) === "1";
+    if (agy === "google" && !proxyFree) {
+      return { id: p.id, status: "skipped", detail: `Google-form ACP requires a verified runtime (${AGY_PROXY_FREE_GATE}=1)` };
+    }
     details.push(agy === "google" ? "agy form: google" : `agy form: gateway (${AGY_PASSTHROUGH_GATE} is not set)`);
     if (agy === "gateway") {
       // The gateway form of v0.5.144: agy in its gateway mode, the public Gemini API through the gateway app. A pod gets no key
@@ -311,18 +314,8 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     } else {
       // agy ignores GEMINI_HOME for its login file: `--gemini-dir` names the folder (see ./agy.ts). GEMINI_HOME stays for the cluster
       // adapter, which writes the placeholder login file of a pod there. The entry holds no AGY_LLM_GATEWAY_* variable: with them agy
-      // uses its gateway mode (the public Gemini API), also with the endpoint flag. agy's own Google call (userinfo, with the bearer)
-      // goes to the gateway CONNECT proxy as the user `agy`, which answers 502; NO_PROXY keeps the gateway app itself direct.
+      // uses its gateway mode (the public Gemini API), also with the endpoint flag.
       environment.push(env(AGY_ENV.home, folder), env(AGY_ENV.fileStorage, "1"));
-      const proxy = connectProxy(c);
-      if (proxy) {
-        // The tools agy starts inherit these variables, and the CONNECT proxy refuses every host off the agy allowlist (403): the
-        // gateway and cluster names go direct. Both spellings carry the same value.
-        const { value: noProxy, dropped } = agyNoProxyEntries(url, { gatewayRoot: c.o.gatewayRoot, namespace: c.o.env?.AIS_GATEWAY_NAMESPACE ?? process.env.AIS_GATEWAY_NAMESPACE, extra: c.o.env?.[AGY_NO_PROXY_EXTRA_ENV] ?? process.env[AGY_NO_PROXY_EXTRA_ENV] });
-        if (dropped.length > 0) details.push(`NO_PROXY dropped: ${dropped.join(", ")}`);
-        environment.push(env(AGY_ENV.proxy, agyProxyUrl(proxy)), env(AGY_ENV.noProxy, noProxy), env(AGY_ENV.noProxyLower, noProxy));
-      }
-      else details.push("no connect proxy URL known: set AIS_GATEWAY_CONNECT_PROXY_URL, or agy's call to Google is not blocked");
     }
   }
   const commandPath = p.kind === "acp-gemini" ? (host ? join(aisNpmDir(c.home), "bin", agent.binary) : c.bin(agent.binary)) : host ? join(c.home, ".ais", "t3", "acp", agent.agentId) : c.bin(agent.binary);
@@ -332,7 +325,7 @@ async function applyAcp(c: Ctx, p: PlannedInstance, url: string, token: string):
     existed = existing !== undefined;
     // The Gemini entry is a local command: it has no registry agent id, and T3 starts `agy acp` itself.
     const config = p.kind === "acp-gemini" ? agyConfig(existing, commandPath, url, folder, agy ?? "google") : { ...obj(existing?.config), source: "registry", agentId: agent.agentId, commandPath };
-    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config, environment };
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config, environment: agy === undefined ? environment : [...environment, ...keepAgyAcpEnv(existing)] };
   });
   if (p.kind === "acp-kimi") {
     // The folder config.toml names the gateway provider and holds the app token. Only base_url and api_key of [providers.gateway] follow
@@ -436,16 +429,24 @@ async function findZcodeAcp(c: Ctx): Promise<string | undefined> {
 /**
  * The folder of a Gemini instance. Gateway form: `antigravity-acp/settings.json` selects the `gateway` auth type (every other key
  * stays) and no login file is written. Google form: a host writes the placeholder login file (`agyPlaceholderLoginText`, mode
- * 0600) with the app token, a pod writes none. agy reads no settings file in that form, so the file of the gateway form is
- * removed. Both forms remove the `.gemini/.env` of the Gemini CLI era (a plaintext token). Nothing under the home folder of the
+ * 0600) with the app token, a pod writes none. Clear gateway auth and preserve other settings. Both forms remove the
+ * `.gemini/.env` of the Gemini CLI era (a plaintext token). Nothing under the home folder of the
  * user is read or written.
  */
 async function applyGeminiFolder(c: Ctx, folder: string, form: AgyForm, token: string | undefined): Promise<boolean> {
   let changed = await removeFile(legacyGeminiEnvPath(folder), c.check);
   const settings = agySettingsPath(folder);
   if (form === "gateway") return (await putFile(settings, agySettingsText(await fileText(settings)), 0o600, c.check)) || changed;
-  const text = await fileText(settings);
-  if (text !== undefined && obj(parseJson(text)?.auth)?.type === AGY_GATEWAY_AUTH_TYPE) changed = (await removeFile(settings, c.check)) || changed;
+  const current = parseJson((await fileText(settings)) ?? "");
+  const auth = obj(current?.auth);
+  if (current && auth?.type === AGY_GATEWAY_AUTH_TYPE) {
+    delete auth.type;
+    if (Object.keys(auth).length === 0) delete current.auth;
+    const updated = Object.keys(current).length > 0
+      ? await putFile(settings, `${JSON.stringify(current, null, 2)}\n`, 0o600, c.check)
+      : await removeFile(settings, c.check);
+    changed = changed || updated;
+  }
   if (token === undefined) return changed;
   return (await putFile(agyLoginFilePath(folder), agyPlaceholderLoginText(token), 0o600, c.check)) || changed;
 }
