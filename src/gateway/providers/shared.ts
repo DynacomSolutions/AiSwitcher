@@ -21,6 +21,8 @@ export interface PreparedRequest {
    * `accept-encoding: identity`. Absent: the client's own headers pass (minus the gateway's credential headers).
    */
   ownHeaders?: Record<string, string>;
+  /** Set on top of the client's headers (the client's other headers still pass). Ignored when `ownHeaders` is set. */
+  setHeaders?: Record<string, string>;
 }
 
 /** A request the provider's rewrite cannot make (a body that is not a JSON object, a grant without a project). */
@@ -50,7 +52,7 @@ export interface ProviderAdapter {
    * Adapts a client call before it goes out (Gemini: the URL of the host the client named, and the serving member's project in the
    * body). Undefined: the path is not one the provider serves. Only called for a buffered body.
    */
-  prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; publicModel?: string }): PreparedRequest | RequestRefusal | undefined;
+  prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; publicModel?: string; /** The client's request headers. */ headers?: Headers }): PreparedRequest | RequestRefusal | undefined;
   /**
    * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
    * are never changed. Runs after the quota and failover decisions.

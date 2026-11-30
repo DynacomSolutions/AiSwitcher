@@ -187,7 +187,7 @@ export const geminiAdapter: ProviderAdapter = {
    * The client's call as it goes out: the daily host, the method, the client's own query string, and its body bytes with the serving
    * member's project. A member with no project, and a body that cannot take the project safely, get a refusal and make no call.
    */
-  prepare: ({ cred, method, rest, search, body, publicModel }) => {
+  prepare: ({ cred, method, rest, search, body, publicModel, headers }) => {
     const pub = parsePublicCall(rest);
     if (pub) {
       if (method.toUpperCase() !== "POST") return undefined;
@@ -207,6 +207,9 @@ export const geminiAdapter: ProviderAdapter = {
     }
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
+    // The gateway reads the body as JSON text and never decodes it: an encoded body (gzip, br, ...) could not be checked, so it is refused.
+    const encoding = headers?.get("content-encoding")?.trim().toLowerCase();
+    if (encoding && encoding !== "identity") return { refuse: { status: 415, message: "the request body must not use a content encoding", slug: "unsupported_content_encoding" } };
     // On Code Assist only a file reference to a stored resource (`files/...`, `cachedContents/...`, `gs://`) is refused; every other body passes as on main.
     // A body that is read for it is sent as the parsed object (what is checked is what is sent).
     const files = body ? checkCodeAssistFileRefs(body) : ({ kind: "unchanged" } as const);
@@ -217,9 +220,11 @@ export const geminiAdapter: ProviderAdapter = {
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
     // A model method always carries the serving member's project: replaced when agy sent one, inserted first when it sent none.
     const result = withMemberProject(checked ?? new Uint8Array(0), cred.projectId, call.model);
+    if (result.kind === "invalid") return { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
     if (result.kind === "duplicate") return { refuse: { status: 400, message: "the request body names the key project more than once", slug: "duplicate_project" } };
     if (result.kind === "refuse") return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
-    return { url: codeAssistUrl(call, search), body: result.body };
+    // The body that goes out is checked as JSON, so it goes out as JSON: the client's own content type (any value, or none) is replaced.
+    return { url: codeAssistUrl(call, search), body: result.body, setHeaders: { "content-type": "application/json" } };
   },
   transformResponse: async (res, ctx) => {
     if (ctx?.frame) return transformPublic(res, ctx as PublicCtx);

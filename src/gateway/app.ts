@@ -1466,7 +1466,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     let target = upstreamUrl;
     if (adapter.prepare && route === undefined) {
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
-      const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined, ...(publicModel ? { publicModel } : {}) });
+      const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined, headers: req.headers, ...(publicModel ? { publicModel } : {}) });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) {
@@ -1484,6 +1484,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         headers.set("accept-encoding", "identity");
         for (const [k, v] of Object.entries(adapter.authHeaders(cred, new Headers()))) headers.set(k, v);
         init.headers = headers;
+      } else if (prepared.setHeaders) {
+        for (const [k, v] of Object.entries(prepared.setHeaders)) headers.set(k, v);
       }
     }
     if (app.provider === "gemini") {
