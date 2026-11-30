@@ -624,21 +624,14 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Limits and resets (row 24.424).** Route is the owner's choice against Google's terms (29 Nov). All of it is real data from Google,
   never an estimate (`model-pricing.ts` has no Gemini entry on purpose: the Ultra plan is flat and Google publishes no per-token
   price for this route, so a token cost would be invented).
-  - *Windows shown (owner fact, 29 Nov 2026).* A one-time read of the real Gemini web usage page for the PsychoZone Ultra account
-    shows exactly two limits: "Current usage" (the 5-hour pool, resets in hours) and "Weekly limit" (resets on 6 Dec). There is NO monthly
-    limit. So the reading holds at most two windows: the 5-hour window (`gemini-5h`, label `five-hour`) and the weekly window
-    (`gemini-weekly`, label `seven-day`), of the Gemini group (`gemini-*`) and of the third-party group (`3p-*`, "Claude and GPT models"), whichever Google sends
-    (`SHOWN_WINDOWS` and `isShown` in `gemini-quota.ts`). The real summary of one account (29 Nov 2026) is ONE group, "Claude and GPT
-    models", with the buckets `3p-5h` and `3p-weekly` and no `gemini-5h` or `gemini-weekly`. When both groups come, both show their 5-hour
-    and weekly windows. The console shows "Current usage (5 hours)" and "Weekly limit" for the Gemini group and the same with
-    ", Claude and GPT models" for the third-party group (`windowDisplay` in `gateway-limits-reader.ts`); no label is invented. The reading
-    status follows the Gemini windows when they exist, so a full third-party window does not mark Gemini models as limited. Monthly, Argon and per-model windows
-    are NOT windows (the per-model `fetchAvailableModels` quota is not read for the reading, and the limits reader drops any Gemini window that is not `five-hour` or `seven-day`). Facts behind it (row 24.444): the web
-    usage view (`gemini.google.com/usage`) is a cookie-authenticated GraphQL `UsagePageQuery`; its `getUsageInfo.pools` carry
-    `GXU_FIVE_HOURLY` and `GXU_WEEKLY` only (CodexBar `gemini-web.ts` lines 86 to 87 and `docs/gemini.md`). No call AIS can make with an
-    OAuth grant is needed for more. When Google sends no weekly figure the reading carries the note `Google gave no weekly limit (its
-    answer names: 5-hour); only the 5-hour limit is shown`. A weekly figure is never invented. With no 5-hour figure (Gemini or third-party) the reading is
-    an `unavailable` row with the reasons, not a per-model fallback.
+  - *Quota windows.* The Gemini web usage page shows two windows, "Current usage" (5 hours) and "Weekly limit".
+    Its `UsagePageQuery` returns `GXU_FIVE_HOURLY` and `GXU_WEEKLY` (row 24.444).
+    The gateway summary retains both windows for each group that Google sends.
+    The Gemini group uses bucket IDs `gemini-5h` and `gemini-weekly`. The third-party group uses `3p-5h` and `3p-weekly`.
+    The gateway keeps the upstream precision when it converts each fraction to a percentage.
+    If one window is missing, the reading keeps the other window and gives a note.
+    If the summary gives no trusted figure for either group, the reading is unavailable.
+    The summary excludes monthly, Argon and per-model windows.
   - *Gemini CLI quota call: not used (row 24.444).* The open-source `@google/gemini-cli` v0.67.0 reads quota with `retrieveUserQuota
     {"project"}` on the production host (`cloudcode-pa.googleapis.com`, method `v1internal:retrieveUserQuota`). It is the call behind
     `/stats`: `refreshUserQuota` in
@@ -740,8 +733,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Limits page has a "google" tab with the same rows. Rows show the windows (`Current usage (5 hours)` and `Weekly limit`),
-    the credit balance and the holds. A failed read, a blocked login or a dead login is an honest error row.
+    The console Limits page shows two Gemini quota rows per identity in the "google" tab.
+    Each available row shows a whole percent and a popover with two decimal places.
+    An absent Gemini window shows "Unavailable". Third-party windows stay in the API and CLI.
+    The page also shows the credit balance, holds and errors that the gateway reports.
   - *Credits (the reset analogue).* Purchased GOOGLE_ONE_AI credits are drawn by Google only when the request envelope carries
     `enabledCreditTypes: ["GOOGLE_ONE_AI"]`. Since the pass-through (30 Nov 2026) the gateway sends nothing in the body, so the owner
     setting no longer reaches the envelope: the client's envelope goes out as it came, and Google draws credits only when the client
