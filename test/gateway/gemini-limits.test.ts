@@ -460,22 +460,36 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(JSON.parse(lines[0]!)).toMatchObject({ action: "sign-in-again" });
   });
 
-  test("each model that has a quotaInfo with a share below 1 or a reset is one window, labelled by its display name; the status stays on the account windows", async () => {
-    const summaryOk = { quotaSummary: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5, resetTime: "2026-11-29T10:00:00Z" }] } };
-    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } }, "model-full": { displayName: "Model Full", quotaInfo: { remainingFraction: 1 } }, "model-none": { displayName: "No Quota" } } };
-    const fake = (async (input: string | URL | Request) => (String(input).endsWith(":fetchAvailableModels") ? json(list) : json(summaryOk))) as unknown as typeof fetch;
+  test("the usage fetcher gives only the 5-hour and weekly windows and never calls fetchAvailableModels, also when the model list has a quotaInfo", async () => {
+    const summaryOk = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.5, "2026-11-29T10:00:00Z"), bucket("gemini-weekly", "weekly", 0.25, "2026-12-03T00:00:00Z")] }] };
+    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } } } };
+    const urls: string[] = [];
+    const fake = (async (input: string | URL | Request) => {
+      urls.push(String(input));
+      return String(input).endsWith(":fetchAvailableModels") ? json(list) : json(summaryOk);
+    }) as unknown as typeof fetch;
     const fetcher = withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, fake, () => T0, () => undefined);
     const usage = (await fetcher("gemini", "a"))!;
     expect(usage.status).toBe("live");
-    expect(usage.windows?.filter((w) => w.model?.startsWith("model-"))).toEqual([
-      { label: "Model Zero", utilization: 100, resetsAt: "2026-11-30T03:00:00.000Z", model: "model-zero" },
-      { label: "Model Half", utilization: 50, model: "model-half" },
-    ]);
-    expect(usage.windows?.find((w) => w.label === "five-hour")).toBeDefined();
-    // A refused model list leaves the reading as it was.
-    const refused = (async (input: string | URL | Request) => (String(input).endsWith(":fetchAvailableModels") ? new Response("{}", { status: 403 }) : json(summaryOk))) as unknown as typeof fetch;
-    const plain = (await withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, refused, () => T0, () => undefined)("gemini", "a"))!;
-    expect(plain.windows?.some((w) => w.model?.startsWith("model-"))).toBe(false);
+    expect(usage.windows?.map((w) => w.label)).toEqual(["five-hour", "seven-day"]);
+    expect(urls.some((u) => u.endsWith(":fetchAvailableModels"))).toBe(false);
+    expect(urls).toEqual(["https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
+  });
+
+  test("the limits reader shows only the 5-hour and weekly rows for gemini, also when a stored reading carries per-model windows", () => {
+    const row = mapGatewayLimitRow({
+      provider: "gemini",
+      identity: "a",
+      status: "live",
+      windows: [
+        { label: "five-hour", utilization: 50, resetsAt: "2026-11-29T10:00:00Z", model: "Gemini" },
+        { label: "seven-day", utilization: 25, resetsAt: "2026-12-03T00:00:00Z", model: "Gemini" },
+        { label: "Model Zero", utilization: 100, resetsAt: "2026-11-30T03:00:00Z", model: "model-zero" },
+        { label: "Model Half", utilization: 50, model: "model-half" },
+        { label: "monthly", utilization: 10 },
+      ],
+    })!;
+    expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
   });
 
   test("the usage fetcher logs a repeated refusal once for each identity, however many polls", async () => {

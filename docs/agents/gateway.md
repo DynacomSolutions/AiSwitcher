@@ -527,9 +527,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota). It maps to
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota`
   (`remainingFraction`, `resetTime`) inside the gateway only. `withoutAisQuota` removes it before any client answer. The console reads
-  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini adds one
-  window for each model with a share below 1 or a reset. The label of the window is the model's display name and `model` is the id.
-  The account status ignores them. The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
+  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini does NOT
+  carry per-model windows: it shows only the 5-hour and the weekly limit ("Windows shown" below). The usage fetcher makes no
+  `fetchAvailableModels` call, and `mapGatewayLimitRow` drops any other Gemini window label (owner defect, 30 Nov 2026: PR 1029 had
+  added per-model windows, the same defect that PRs 977 and 987 fixed). The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
   has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the same way. Its fetch allows this one POST and memoises it
   by URL, login and body.
 - **Grant.** There is one grant store and one refresh path, both owned by the console sign-in (`provider-first.md`, "Google One AI
@@ -582,7 +583,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     and weekly windows. The console shows "Current usage (5 hours)" and "Weekly limit" for the Gemini group and the same with
     ", Claude and GPT models" for the third-party group (`windowDisplay` in `gateway-limits-reader.ts`); no label is invented. The reading
     status follows the Gemini windows when they exist, so a full third-party window does not mark Gemini models as limited. Monthly, Argon and per-model windows
-    are NOT windows (the per-model `fetchAvailableModels` quota is not read for the reading). Facts behind it (row 24.444): the web
+    are NOT windows (the per-model `fetchAvailableModels` quota is not read for the reading, and the limits reader drops any Gemini window that is not `five-hour` or `seven-day`). Facts behind it (row 24.444): the web
     usage view (`gemini.google.com/usage`) is a cookie-authenticated GraphQL `UsagePageQuery`; its `getUsageInfo.pools` carry
     `GXU_FIVE_HOURLY` and `GXU_WEEKLY` only (CodexBar `gemini-web.ts` lines 86 to 87 and `docs/gemini.md`). No call AIS can make with an
     OAuth grant is needed for more. When Google sends no weekly figure the reading carries the note `Google gave no weekly limit (its

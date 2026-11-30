@@ -6,11 +6,8 @@ import {
   googleErrorDetail,
   jsonShape,
   missingScope,
-  parseModelQuota,
   parseQuotaSummary,
   redactedErrorDetails,
-  GEMINI_LIST_METHOD,
-  type GeminiModelQuota,
   type GeminiQuotaBucket,
   type GoogleErrorDetail,
 } from "./gemini-wire.ts";
@@ -25,7 +22,7 @@ import { creditExtraUsage, type GeminiState } from "./gemini-state.ts";
 /**
  * The quota windows of one Google One AI Ultra login, read from Google. The Gemini web usage page shows exactly two limits: "Current
  * usage" (the 5-hour pool) and "Weekly limit" (owner fact, 29 Nov 2026; there is no monthly limit). So the reading holds at most two
- * windows per group: the 5-hour and the weekly window of the Gemini group and of the third-party group (Claude and GPT models), whichever Google sends. No monthly or Argon window is shown. The usage fetcher (`withGeminiUsage`) adds one window for each model that `fetchAvailableModels` gives a quota with a share below 1 or a reset (30 Nov 2026); `fetchGeminiUsage` itself still makes the one summary call. The one source is
+ * windows per group: the 5-hour and the weekly window of the Gemini group and of the third-party group (Claude and GPT models), whichever Google sends. No monthly, Argon or per-model window is shown (owner rule, 30 Nov 2026: the per-model windows of PR 1029 came back by mistake and are removed; the Models page keeps its own per-model quota). The usage fetcher makes the one summary call and nothing else. The one source is
  * `retrieveUserQuotaSummary {"project"}` on the production host, with the daily host as fallback (an Antigravity method): groups of buckets (`gemini-5h`, `gemini-weekly`,
  * `3p-5h`, ...) with `remainingFraction` and `resetTime`. Only its Gemini and third-party 5-hour and weekly buckets are windows. The Gemini CLI's own
  * `retrieveUserQuota` call is NOT made (see `docs/agents/gateway.md`, "Gemini CLI quota call: not used"). The reading is real data
@@ -204,31 +201,6 @@ const hasLabel = (windows: Window[], label: string): boolean => windows.some((w)
  */
 const isShown = (b: GeminiQuotaBucket): boolean => SHOWN_WINDOWS.has(b.window) && (b.scope === undefined || b.scope === "Gemini" || b.scope === "Third-party");
 
-/** The most per-model windows one reading carries. */
-const MAX_MODEL_WINDOWS = 40;
-
-/**
- * One window for each model that `fetchAvailableModels` gives a `quotaInfo` with a known share below 1 or a reset time. The label is the
- * model's display name in the answer (the id when it has none): no model name is fixed in the code. `model` is the id, so the pick
- * counts the window for requests to that model only. A model whose share is unknown (a reset and no figure) is no window.
- * Best effort: a failed or unreadable list gives no window and never fails the reading.
- */
-export async function readModelQuota(cred: ProviderCredential, doFetch: typeof fetch, now: number, signal?: AbortSignal): Promise<GeminiModelQuota[]> {
-  if (!cred.projectId) return [];
-  const read = await postJsonTo(GEMINI_DAILY_BASE, cred, GEMINI_LIST_METHOD, JSON.stringify({ project: cred.projectId }), doFetch, signal, geminiUserAgent("list"));
-  return read.ok ? (parseModelQuota(read.json, now) ?? []) : [];
-}
-
-async function readModelWindows(cred: ProviderCredential, doFetch: typeof fetch, now: number, signal?: AbortSignal): Promise<Window[]> {
-  const out: Window[] = [];
-  for (const q of await readModelQuota(cred, doFetch, now, signal)) {
-    if (q.remaining === undefined || (q.remaining >= 1 && q.resetsAt === undefined)) continue;
-    out.push({ label: q.displayName ?? q.model, utilization: pct(q.remaining), ...(q.resetsAt ? { resetsAt: q.resetsAt } : {}), model: q.model });
-    if (out.length >= MAX_MODEL_WINDOWS) break;
-  }
-  return out;
-}
-
 /** One log line with the whole `error.details` of a refused quota call, links cut to their host and ids and tokens removed. */
 function logRefusedDetails(log: ((line: string) => void) | undefined, method: string, r: PostResult, identity?: string): void {
   if (r.ok || r.http === undefined) return;
@@ -323,9 +295,7 @@ export function withGeminiUsage(
       const code = (err as { code?: unknown } | null)?.code;
       return { status: "unavailable", windows: [], error: code === "login-blocked" ? "Google blocked this login (terms of service): sign in again after checking the Google account" : code === "login-dead" ? "the Google login is dead: sign in again on the console Auth page" : "the Gemini credential is not available", capturedAt: new Date(now()).toISOString() };
     }
-    const [usage, perModel] = await Promise.all([fetchGeminiUsage(cred, doFetch, now, undefined, logOnce(identity), identity), readModelWindows(cred, doFetch, now(), undefined).catch((): Window[] => [])]);
-    // The per-model windows join after the status is set: one full model never marks the whole login rate-limited.
-    if (usage.status !== "unavailable" && perModel.length > 0) usage.windows = [...(usage.windows ?? []), ...perModel];
+    const usage = await fetchGeminiUsage(cred, doFetch, now, undefined, logOnce(identity), identity);
     // A read where the one quota call was answered ends the trouble of this login: if it breaks again, the line is logged again. A
     // refused call keeps the once-only log. The summary call is the only call, so a reading that is not `unavailable` has no refusal.
     if (usage.status !== "unavailable") logged.delete(identity);
