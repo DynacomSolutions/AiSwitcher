@@ -114,6 +114,12 @@ The recipe:
    (`ais usage`, plus whichever subcommands you wired) — the audit proves
    wiring exists, only execution proves it works.
 
+9. **A provider is not added until its CLI is.** A new `GatewayProvider` (`src/gateway/types.ts`) also needs an entry in
+   `PROVIDER_CLIS` (`src/cli/provider-clis.ts`): the real binary, its `UPGRADE_SPECS` installer (`src/cli/upgrade.ts`), its pin
+   policy (`latest`, or an exact `source` pin with a checksum and a row in `src/cli/cli-pins.json`), the cluster ARG names
+   (`podArgs`) and every binary that a T3 kind of the provider starts (`T3_KIND_BINARIES`). The `cli` capability of
+   `test/provider-contract.test.ts` fails otherwise (owner rule, 29 Nov 2026). Details: `docs/agents/upgrade.md`.
+
 Note: `src/open.ts` does NOT follow this recipe — it isn't a `ToolConfig`
 proxy for another AI CLI, it's a narrower always-transparent-by-default
 system-utility shim (see "Chrome-profile-per-identity" design decision above).

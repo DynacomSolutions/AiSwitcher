@@ -1171,7 +1171,7 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
   a `TMPDIR` of more than 15 characters (the ZCode backend socket path must stay under 62 characters) and runs `zcode-acp server` by
   the absolute path the sync found (the managed npm folder, then `PATH`; without it the sync skips the instance and keeps the old entry). `ais gateway t3-acp` then puts the relay in front of it (the
   generic ZCode path); the sync keeps the relay's launcher as `commandPath` while it records this launcher as its original. A host
-  needs `zcode-acp` (the npm package `zcode-acp-server`) and the ZCode CLI installed: AIS does not install them yet. A pod gets the
+  needs `zcode-acp` (the npm package `zcode-acp-server`) and the ZCode CLI: `ais upgrade` installs both at pinned versions when a Z.AI T3 instance exists (docs/agents/upgrade.md). A pod gets the
   agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.
 - **Provider file.** `<folder>/.zcode/v2/provider_config.json` (mode 0600): provider `ais-gateway`, `access.type: "api-key"`
   with the app token, `api.type: "anthropic-messages"` and `api.baseUrl: <proxy>/<app>`. ZCode then calls
