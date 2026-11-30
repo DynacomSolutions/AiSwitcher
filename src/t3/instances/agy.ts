@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
-import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 
 
 /**
@@ -110,13 +109,16 @@ export interface AgyTokenOptions {
   secretsPath?: string;
 }
 
-/** Use the same app token source for live sync and standalone audit. */
+/** The stage-2 runtime checks this exact app token format before authenticating. */
+export const isAgyAppToken = (token: string): boolean => /^aisg_[A-Za-z0-9._-]+$/.test(token) && !/\s/.test(token);
+
+/** Use the same app token source and format as the runtime. */
 export async function agyAppToken(o: AgyTokenOptions, app: string): Promise<string | undefined> {
   try {
     const token = o.tokenFor ? await o.tokenFor(app) : o.tokenDir ? await readFile(join(o.tokenDir, app), "utf8")
       : await readSecretsKey(appTokenKey(app), o.secretsPath);
     const trimmed = token?.trim();
-    return trimmed?.startsWith(GATEWAY_TOKEN_PREFIX) ? trimmed : undefined;
+    return trimmed && isAgyAppToken(trimmed) ? trimmed : undefined;
   } catch {
     return undefined;
   }
@@ -153,7 +155,7 @@ export function cleanLegacyAgyEnv(text: string, url: string): { text: string; in
   const bom = plain[0]?.startsWith("\uFEFF") === true;
   if (bom) plain[0] = plain[0]!.slice(1);
   const base = `GOOGLE_GEMINI_BASE_URL=${url}`;
-  const tokenLine = /^GEMINI_API_KEY=aisg_[A-Za-z0-9_-]+$/;
+  const tokenLine = /^GEMINI_API_KEY=aisg_[A-Za-z0-9._-]+$/;
   const possibleToken = /^\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*['"`]?aisg_/i;
   const kept: string[] = [];
   let quote = "";
@@ -171,14 +173,14 @@ export function cleanLegacyAgyEnv(text: string, url: string): { text: string; in
     kept.push(lines[i]!);
     if (!quote && !continuation) {
       if (possibleToken.test(line)) incomplete = true;
-      const value = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.*)$/.exec(line)?.[1];
+      const value = /^\s*(?:export\s+)?[\w.-]+\s*=\s*(.*)$/.exec(line)?.[1];
       if (value === undefined) continue;
       const delimiter = value[0] ?? "";
       if (delimiter === "'" || delimiter === '"' || delimiter === "`") {
         quote = delimiter;
         if (quoteCloses(value.slice(1), quote)) quote = "";
       } else {
-        continuation = hasLineContinuation(value.split(/\s+#/, 1)[0] ?? "");
+        continuation = hasLineContinuation(value.split("#", 1)[0] ?? "");
       }
       continue;
     }
@@ -209,7 +211,7 @@ function hasLineContinuation(value: string): boolean {
 export const AGY_NATIVE_BIN_ENV = "AIS_GATEWAY_AGY_NATIVE_BIN";
 /** The variable of a native entry that names its gateway app. The adapter reads it. */
 export const AGY_APP_ENV = "AIS_GATEWAY_AGY_APP";
-/** The only `config.authMethod` of a native entry: agy answers it from the placeholder login of its own pod. */
+/** T3 0.1.7 requires this native setting. The stage-2 runtime acknowledges its eager request after private gateway auth. */
 export const AGY_NATIVE_AUTH_METHOD = "oauth-personal";
 export const AGY_NATIVE_DROP_CONFIG = ["apiKey", "gcpProject", "gcpLocation", "customModels", "command", "commandPath", "commandArgs", "source", "agentId", "authMethodId", "distribution"] as const;
 /** The login file T3's usage probe reads. With it, the T3 server calls Google with the token in it. */

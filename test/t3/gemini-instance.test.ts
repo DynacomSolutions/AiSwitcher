@@ -316,6 +316,38 @@ describe("gemini sync, Google form", () => {
     await expect(readFile(loginFile, "utf8")).rejects.toThrow();
   });
 
+  test("preserves a literal AIS block in dotted multiline USER.NOTES and ignores an inline comment backslash", async () => {
+    await run([POOL]);
+    const path = join(folderOf(POOL_ID), ".gemini", ".env");
+    await mkdir(join(path, ".."), { recursive: true });
+    const block = `GOOGLE_GEMINI_BASE_URL=${ROOT}/agents-gemini\r\nGEMINI_API_KEY=${APP_KEY}\r\nGOOGLE_GENAI_USE_VERTEXAI=false\r\n`;
+    const user = `USER.NOTES="example\r\n${block}end"\r\nKEEP=yes # comment ${String.fromCharCode(92)}\r\n`;
+    await writeFile(path, user + block);
+    expect((await audit([POOL]))[0]?.verdict).toBe("fail");
+    expect((await run([POOL], { onlyMissing: true }))[0]?.status).toBe("updated");
+    expect(await readFile(path, "utf8")).toBe(user);
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+  });
+
+  test("a missing login directory below an unwritable parent fails sync, check and audit", async () => {
+    if (process.getuid?.() === 0) return;
+    await run([POOL]);
+    const parent = join(folderOf(POOL_ID), "..");
+    await mkdir(parent, { recursive: true });
+    await chmod(parent, 0o500);
+    try {
+      for (const check of [true, false]) {
+        const item = (await run([POOL], { check }))[0]!;
+        expect(item.status).toBe("failed");
+        expect(item.detail).toContain("antigravity-cli cannot be created in its parent");
+      }
+      expect((await audit([POOL]))[0]?.reason).toContain("antigravity-cli cannot be created in its parent");
+    } finally {
+      await chmod(parent, 0o700);
+    }
+    expect((await run([POOL]))[0]?.status).toBe("current");
+  });
+
   test("an obstructed Google-form login directory fails sync, check and audit", async () => {
     await run([POOL]);
     const dir = join(loginFileOf(POOL_ID), "..");

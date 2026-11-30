@@ -182,6 +182,104 @@ describe("native gemini sync", () => {
     await expect(readFile(placeholder, "utf8")).rejects.toThrow();
   });
 
+  test("a disabled ACP candidate cannot replace an enabled native twin", async () => {
+    await run([POOL]);
+    const original = await entryOf(OLD_POOL);
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[OLD_POOL] = { ...original, enabled: false };
+    await writeFile(settingsPath, JSON.stringify(state));
+    const unchanged = await readFile(settingsPath, "utf8");
+    expect((await run([POOL], { check: true })).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
+    expect(await readFile(settingsPath, "utf8")).toBe(unchanged);
+    expect((await run([POOL])).find((item) => item.id === POOL_ID)?.detail).toContain("replacement is disabled");
+    expect((await entryOf(POOL_ID)).enabled).toBe(true);
+    expect((await entryOf(OLD_POOL)).enabled).toBe(false);
+    const enabled = await settings();
+    enabled.providerInstances[OLD_POOL].enabled = true;
+    await writeFile(settingsPath, JSON.stringify(enabled));
+    expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
+  });
+
+  test("concurrent deletion of an audited replacement leaves the native and other edits intact", async () => {
+    await run([POOL]);
+    const acp = await entryOf(OLD_POOL);
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    state.providerInstances[OLD_POOL] = acp;
+    await writeFile(settingsPath, JSON.stringify(state));
+    let concurrent = "";
+    let poolAudited = false;
+    await expect(run([POOL, KIMI], {
+      tokenFor: async (name) => {
+        if (name === POOL.name) poolAudited = true;
+        if (name === KIMI.name) {
+          expect(poolAudited).toBe(true);
+          const edited = await settings();
+          delete edited.providerInstances[OLD_POOL];
+          edited.providerInstances[POOL_ID].displayName = "Concurrent Gemini label";
+          edited.providerInstances.manual = { driver: "codex", enabled: false };
+          edited.theme = "dark";
+          concurrent = JSON.stringify(edited);
+          await writeFile(settingsPath, concurrent);
+        }
+        return APP_KEY;
+      },
+    })).rejects.toThrow("T3 settings changed during Gemini sync");
+    expect(await readFile(settingsPath, "utf8")).toBe(concurrent);
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+    const retried = await run([POOL, KIMI]);
+    expect(retried.find((item) => item.id === OLD_POOL)?.status).toBe("created");
+    expect(retried.find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    expect((await settings()).providerInstances.manual).toEqual({ driver: "codex", enabled: false });
+    expect((await settings()).theme).toBe("dark");
+  });
+
+  test("an unrelated concurrent save merges with a Gemini migration", async () => {
+    await run([POOL], { env: nativeEnv });
+    const result = await run([POOL], {
+      tokenFor: async () => {
+        const edited = await settings();
+        edited.theme = "dark";
+        edited.providerInstances.manual = { driver: "codex", enabled: false };
+        await writeFile(settingsPath, JSON.stringify(edited));
+        return APP_KEY;
+      },
+    });
+    expect(result.find((item) => item.id === POOL_ID)?.status).toBe("removed");
+    expect((await settings()).theme).toBe("dark");
+    expect((await settings()).providerInstances.manual).toEqual({ driver: "codex", enabled: false });
+  });
+
+  test("only-missing removes a native proxy while preserving LANG", async () => {
+    await run([POOL], { env: nativeEnv });
+    const state = await settings();
+    const locale = { name: "LANG", value: "C.UTF-8", sensitive: false };
+    state.providerInstances[POOL_ID].environment.push(locale, { name: "hTtPs_PrOxY", value: "", sensitive: false });
+    await writeFile(settingsPath, JSON.stringify(state));
+    expect((await run([POOL], { env: nativeEnv, check: true, onlyMissing: true }))[0]?.status).toBe("updated");
+    expect(await entryOf(POOL_ID)).toEqual(state.providerInstances[POOL_ID]);
+    expect((await run([POOL], { env: nativeEnv, onlyMissing: true }))[0]?.status).toBe("updated");
+    expect((await entryOf(POOL_ID)).environment).toEqual([{ name: "AIS_GATEWAY_AGY_APP", value: POOL.name, sensitive: false }, locale]);
+    expect((await audit([POOL]))[0]?.verdict).toBe("pass");
+  });
+
+  test("a token with internal whitespace cannot authorise fallback", async () => {
+    await run([POOL], { env: nativeEnv });
+    const before = await readFile(settingsPath, "utf8");
+    const invalid = "aisg_SYNTHETIC_FIXTURE_invalid suffix";
+    await writeFile(join(home, "keys"), `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${invalid}\n`);
+    for (const check of [true, false]) {
+      const items = await run([POOL], { check });
+      expect(items.find((item) => item.id === OLD_POOL)?.status).toBe("failed");
+      expect(JSON.stringify(items)).not.toContain(invalid);
+      expect(await readFile(settingsPath, "utf8")).toBe(before);
+    }
+    expect((await audit([POOL]))[0]?.verdict).toBe("fail");
+    await writeFile(join(home, "keys"), `AIS_GATEWAY_APP_AGENTS_GEMINI_TOKEN=${APP_KEY}.valid-suffix_1\n`);
+    expect((await run([POOL])).find((item) => item.id === POOL_ID)?.status).toBe("removed");
+  });
+
   test("host direct ACP is disabled even when retired-profile cleanup fails", async () => {
     await run([POOL], { env: { [AGY_PASSTHROUGH_GATE]: "1" } });
     const legacy = join(folderOf(OLD_POOL), ".gemini", ".env");

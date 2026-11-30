@@ -289,7 +289,7 @@ async function applyGeminiAcp(c: Ctx, p: PlannedInstance, url: string, token: st
     environment: [...environment, ...kept],
   };
 
-  const { profile, edits } = planAgyProfile(await readAgyProfile(folder, url), launch.form);
+  const { profile, edits } = planAgyProfile(await readAgyProfile(folder, url, launch.form), launch.form);
   const context = { folder, t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, token };
   const before = await auditGeminiEntry(p, candidate, { ...context, profile });
   if (before.verdict !== "pass") return { id: p.id, status: "failed", detail: before.reason ?? "Gemini profile validation failed" };
@@ -512,7 +512,12 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   const stale = managedIds.filter((id) => !keep.has(id));
   // A short or wrong app list must not wipe the instances: no removal when the plan holds no T3 app, or when it would remove more than half.
   const refuse = stale.length > 0 && (plan.length === 0 || (stale.length >= 2 && stale.length > managedIds.length / 2));
-  const replaced = Object.keys(instancesOf(c)).filter((id) => managed(id) && twinOf(id) !== undefined && twinOk(twinOf(id)!));
+  const disabledReplacement = (id: string, twin: string): boolean => id.startsWith("t3-gemini-")
+    && obj(instancesOf(c)[id])?.enabled === true && obj(instancesOf(c)[twin])?.enabled === false;
+  const replaced = Object.keys(instancesOf(c)).filter((id) => {
+    const twin = twinOf(id);
+    return managed(id) && twin !== undefined && twinOk(twin) && !disabledReplacement(id, twin);
+  });
   // A twin whose native instance is planned but not ready (skipped, failed, or left as it was by `onlyMissing`) stays, and the run says so.
   for (const id of Object.keys(instancesOf(c))) {
     if (grokNativeOf(id) !== undefined && twinOf(id) !== undefined && !replaced.includes(id)) out.push({ id, status: "skipped", detail: `kept: the native instance ${twinOf(id)} is not ready` });
@@ -521,7 +526,11 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
     if (!id.startsWith("t3-gemini-") || !managed(id) || keep.has(id) || replaced.includes(id) || (!refuse && stale.includes(id))) continue;
     const disable = c.flavour === "host" && id.endsWith("-acp");
     await cleanRetainedGemini(c, id, disable);
-    out.push({ id, status: "failed", detail: disable ? AGY_HOST_ACP_PROBLEM : "retained Gemini entry is outside the active plan" });
+    const twin = twinOf(id);
+    const detail = disable ? AGY_HOST_ACP_PROBLEM
+      : twin && disabledReplacement(id, twin) ? "kept enabled Gemini instance because its replacement is disabled"
+      : "retained Gemini entry is outside the active plan";
+    out.push({ id, status: "failed", detail });
   }
   for (const id of [...replaced, ...stale]) {
     if (refuse && !replaced.includes(id)) {
@@ -565,7 +574,10 @@ export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncIt
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
     try {
-      await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds);
+      const geminiIds = plan.filter((p) => p.provider === "gemini").flatMap((p) =>
+        [p.id, p.kind === "antigravity" ? `${p.id}-acp` : p.id.slice(0, -"-acp".length)]);
+      await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(), orderInstanceIds,
+        geminiIds.length > 0 ? geminiIds : undefined);
     } catch (error) {
       const rolledBack = await Promise.allSettled(c.agyProfiles.map((profile) => profile.rollback()));
       if (rolledBack.some((result) => result.status === "rejected")) throw new Error("Gemini profile rollback needs attention after a T3 settings write failure");

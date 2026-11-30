@@ -425,6 +425,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Rollout for 24.453 and 130.1118.** Release the agent runtime first. Its in-band authentication path keeps compatibility with older T3.
   Deploy the compatible T3 image with the previous AIS pin. It selects gateway-form ACP with `AIS_GATEWAY_AGY_PASSTHROUGH=0`.
   The ACP entry uses `/opt/t3-agents/default/agy` and `["acp"]`. The relay authenticates privately over ACP before initialisation.
+  T3 0.1.7 only accepts its native sign-in methods in settings. Keep `config.authMethod: "oauth-personal"` for native T3.
+  The stage-2 relay must acknowledge the native client's eager request after private gateway authentication.
+  The native eager request must never reach agy as a Google login.
   Keep the native launcher path and app bindings. Prove startup, userinfo confinement, and proxy-free child environments on the deployed stack.
   Once a node passes, update `AIS_VERSION` and `AIS_SHA256` in the T3 image build. The cluster pins these in `t3-cluster/Dockerfile`.
   Keep offline or incompatible nodes on their matched runtime and AIS pins until they can follow the same order.
@@ -436,6 +439,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
   with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
   **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
+  A disabled replacement cannot displace an enabled twin. Pod Gemini sync requires the token directory that the launcher reads.
+  If a managed setting changes during sync, the write stops and the profile rolls back. A retry starts from the current settings.
   If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
   On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
   **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,

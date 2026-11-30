@@ -1,10 +1,9 @@
-import { access, chmod, constants, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, constants, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import {
   AGY_GATEWAY_AUTH_TYPE, AGY_PLACEHOLDER_EMAIL, AGY_PLACEHOLDER_REFRESH, LOGIN_FILE,
-  agyLoginDirs, agyLoginFilePath, agySettingsPath, cleanLegacyAgyEnv, legacyGeminiDir, legacyGeminiEnvPath, type AgyForm,
+  agyLoginDirs, agyLoginFilePath, agySettingsPath, cleanLegacyAgyEnv, isAgyAppToken, legacyGeminiDir, legacyGeminiEnvPath, type AgyForm,
 } from "./agy.ts";
 
 type Json = Record<string, unknown>;
@@ -89,7 +88,29 @@ export async function readAgyLegacyEnv(folder: string, url: string): Promise<Pro
   return cleaned.text === "" ? { file } : { file, text: cleaned.text, mode: file.stat!.mode & 0o777 };
 }
 
-export async function readAgyProfile(folder: string, url: string): Promise<AgyProfile> {
+async function requireCreatableDirectory(path: string): Promise<void> {
+  let parent = dirname(path);
+  try {
+    for (;;) {
+      const found = await stat(parent).catch((error: unknown) => {
+        if (missing(error)) return undefined;
+        throw error;
+      });
+      if (found) {
+        if (!found.isDirectory()) throw new Error();
+        await access(parent, constants.W_OK | constants.X_OK);
+        return;
+      }
+      const next = dirname(parent);
+      if (next === parent) throw new Error();
+      parent = next;
+    }
+  } catch {
+    throw new Error(`Gemini profile directory ${basename(path)} cannot be created in its parent`);
+  }
+}
+
+export async function readAgyProfile(folder: string, url: string, form: AgyForm): Promise<AgyProfile> {
   let otherLogin = false;
   const placeholderPath = agyLoginFilePath(folder);
   if (await directoryExists(folder)) {
@@ -99,12 +120,14 @@ export async function readAgyProfile(folder: string, url: string): Promise<AgyPr
       otherLogin ||= names.some((name) => LOGIN_FILE.test(name) && join(dir, name) !== placeholderPath);
     }
   }
+  const requiredDir = form === "google" ? dirname(placeholderPath) : dirname(agySettingsPath(folder));
+  if (!await directoryExists(requiredDir)) await requireCreatableDirectory(requiredDir);
   const placeholder = await readProfileFile(placeholderPath);
   const data = json(placeholder.text);
   const token = object(data?.token);
   const accessToken = typeof token?.access_token === "string" ? token.access_token : "";
   const refreshToken = typeof token?.refresh_token === "string" ? token.refresh_token : "";
-  const isPlaceholder = accessToken.startsWith(GATEWAY_TOKEN_PREFIX) && refreshToken === AGY_PLACEHOLDER_REFRESH;
+  const isPlaceholder = isAgyAppToken(accessToken) && refreshToken === AGY_PLACEHOLDER_REFRESH;
   const expectedFields = ["auth_method", "id_token_email", "token"];
   const tokenFields = ["access_token", "expiry", "expires_in", "refresh_token", "token_type"];
   const ownedPlaceholder = isPlaceholder

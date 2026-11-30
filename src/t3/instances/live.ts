@@ -1,7 +1,7 @@
 import { chmod, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
-import { readSecretsKey } from "../../cli/gateway/secrets-file.ts";
+import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { AGY_NATIVE_BIN_ENV, agyNativeBin } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
@@ -100,10 +100,18 @@ export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyn
     }
     extra = failed;
   }
+  if (opts.flavour === "pod" && !opts.tokenDir) {
+    const geminiApps = new Set(apps.filter((app) => app.provider === "gemini").map((app) => app.name));
+    if (geminiApps.size) {
+      // The pod adapter reads the mounted token. A fetched token alone cannot make a Gemini replacement launchable.
+      const lookup = out.tokenFor ?? ((name: string) => readSecretsKey(appTokenKey(name), secretsPath));
+      out.tokenFor = async (name) => geminiApps.has(name) ? undefined : lookup(name);
+    }
+  }
   const items = await syncT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
   if (!onAudit && auditApps.length === 0) return [...items, ...extra];
-  const rows = await auditT3Instances({ ...syncOpts, ...(out.tokenFor && opts.check ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  const rows = await auditT3Instances({ ...syncOpts, ...(out.tokenFor && (opts.check || !opts.tokenDir) ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   onAudit?.(rows);
 
   // The ticker consumes sync items, so a Gemini audit failure must replace any healthy status for that entry.
@@ -129,5 +137,8 @@ export async function auditT3InstancesLive(cliDeps: GatewayCliDeps, opts: Omit<L
   if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
   const apps = await fetchGatewayApps(admin);
   const secretsPath = deps.secretsPath;
-  return auditT3Instances({ ...opts, apps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  return auditT3Instances({
+    ...opts, apps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}),
+    ...(opts.flavour === "pod" && !opts.tokenDir ? { tokenFor: async () => undefined } : {}),
+  });
 }

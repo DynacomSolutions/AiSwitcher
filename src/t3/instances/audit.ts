@@ -257,7 +257,7 @@ export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string |
   if (mine.length !== 1) reasons.push(`${AGY_APP_ENV} must be set exactly once (found ${mine.length})`);
   else if (typeof mine[0]!.value !== "string" || mine[0]!.value.trim() === "") reasons.push(`${AGY_APP_ENV} has no value`);
   else if (mine[0]!.name !== AGY_APP_ENV || mine[0]!.sensitive === true || mine[0]!.valueRedacted === true || mine[0]!.value !== p.app) reasons.push(`${AGY_APP_ENV} is not the planned app ${p.app}`);
-  const other = names.filter((n) => n !== AGY_APP_ENV && !isAgyProxyVariable(n) && !isAgyOverrideVariable(n));
+  const other = names.filter((n) => n !== AGY_APP_ENV && n !== "LANG" && !isAgyProxyVariable(n) && !isAgyOverrideVariable(n));
   if (other.length > 0) reasons.push(`the entry holds other variables (${[...new Set(other)].join(", ")})`);
   if (loginFiles.length > 0) reasons.push(`a Google login file exists in the T3 profile folder (T3 would call Google with it): ${loginFiles.join(", ")}`);
   return { id: p.id, driver, host: "none", tokenSource: "none", fingerprint: "", verdict: reasons.length > 0 ? "fail" : "pass", ...(reasons.length > 0 ? { reason: reasons.join("; ") } : {}) };
@@ -280,7 +280,7 @@ export async function auditGeminiEntry(p: PlannedInstance, entry: Json, context:
   const launch = agyAcpLaunch(options, endpoint, folder);
   const reasons = geminiAcpReasons(entry, launch, endpoint, folder);
   try {
-    reasons.push(...agyProfileReasons(context.profile ?? await readAgyProfile(folder, endpoint), launch.form));
+    reasons.push(...agyProfileReasons(context.profile ?? await readAgyProfile(folder, endpoint, launch.form), launch.form));
   } catch (error) {
     reasons.push(error instanceof Error ? error.message : "cannot read Gemini profile");
   }
