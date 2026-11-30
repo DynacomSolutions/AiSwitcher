@@ -75,7 +75,7 @@ if (!url && process.env.CI && !optOut) {
     }
   }
 
-  test("migration 0027 labels a browser agent token from before providers as claude", async () => {
+  test("migration 0027 keeps a browser agent token from before providers without a provider", async () => {
     await fresh();
     const sql = new SQL(url);
     try {
@@ -90,13 +90,15 @@ if (!url && process.env.CI && !optOut) {
     await migrate(url);
     const s = new PgGatewayStore(url);
     stores.push(s);
-    expect(await s.agentTokenByPrefix("oldp0027")).toMatchObject({ provider: "claude", identity: "old-id" });
+    const old = await s.agentTokenByPrefix("oldp0027");
+    expect(old).toMatchObject({ identity: "old-id" });
+    expect(old).not.toHaveProperty("provider");
     // A new token keeps its own provider, and revoking it leaves the old token alone.
     await s.addAgentToken({ provider: "codex", identity: "old-id", prefix: "newp0027", hash: "h", createdAt: new Date().toISOString() });
     expect((await s.agentTokenByPrefix("newp0027"))?.provider).toBe("codex");
     await s.revokeAgentTokens("old-id", "codex");
     expect(await s.agentTokenByPrefix("newp0027")).toBeUndefined();
-    expect((await s.agentTokenByPrefix("oldp0027"))?.provider).toBe("claude");
+    expect(await s.agentTokenByPrefix("oldp0027")).toBeDefined();
   });
 
   test("pool reset journal blocks duplicate attempts and verifies a later usage reading once", async () => {

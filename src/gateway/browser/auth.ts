@@ -18,5 +18,5 @@ export async function authAgentToken(store: GatewayStore, token: string): Promis
   if (!parsed) return undefined;
   const rec = await store.agentTokenByPrefix(parsed.prefix);
   if (!rec || !sameHash(rec.hash, parsed.secret)) return undefined;
-  return { provider: rec.provider, identity: rec.identity };
+  return { ...(rec.provider !== undefined ? { provider: rec.provider } : {}), identity: rec.identity };
 }

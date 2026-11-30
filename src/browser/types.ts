@@ -6,12 +6,16 @@
  */
 export type BrowserTarget = { kind: "identity"; identity: string; provider?: string } | { kind: "pool"; pool: string; provider?: string };
 
-/** The provider of an agent token stored before tokens were per provider. Claude was the only provider with its own token then. */
-export const LEGACY_BROWSER_PROVIDER = "claude";
+/** The provider of a token minted by a caller that names none (an older CLI). */
+export const DEFAULT_BROWSER_PROVIDER = "claude";
 
-/** Who a browser agent token stands for: one identity of one provider. */
+/**
+ * Who a browser agent token stands for: one identity of one provider. A token stored before tokens were per provider has NO
+ * provider. It was one token for the identity, written into the folders of every provider, so no single provider is right for
+ * it. It keeps its old reach and no more: it serves only bindings with no provider, and a pool check reads all registries.
+ */
 export interface BrowserAgent {
-  provider: string;
+  provider?: string;
   identity: string;
 }
 
@@ -37,8 +41,8 @@ export interface BrowserPairing {
 }
 
 export interface AgentTokenRecord {
-  /** The provider the token was minted for. A row stored before this field existed reads as `claude`. */
-  provider: string;
+  /** The provider the token was minted for. Absent on a token stored before this field existed. */
+  provider?: string;
   identity: string;
   prefix: string;
   hash: string;

@@ -100,6 +100,18 @@ export function browserStoreContract(make: () => Promise<GatewayStore>): void {
     expect((await s.agentTokenByPrefix("agp2"))?.identity).toBe("id2");
   });
 
+  test("a token with no provider comes back with none, and only a revoke with no provider removes it", async () => {
+    const s = await make();
+    await s.addAgentToken({ identity: "dyn", prefix: "agn1", hash: "h", createdAt: "2026-11-04T00:00:00.000Z" });
+    const back = await s.agentTokenByPrefix("agn1");
+    expect(back).toEqual({ identity: "dyn", prefix: "agn1", hash: "h", createdAt: "2026-11-04T00:00:00.000Z" });
+    expect(back).not.toHaveProperty("provider");
+    await s.revokeAgentTokens("dyn", "claude");
+    expect(await s.agentTokenByPrefix("agn1")).toBeDefined();
+    await s.revokeAgentTokens("dyn");
+    expect(await s.agentTokenByPrefix("agn1")).toBeUndefined();
+  });
+
   test("agent tokens are per (provider, identity): the same name under two providers stays apart", async () => {
     const s = await make();
     const base = { identity: "dyn", hash: "h", createdAt: "2026-11-04T00:00:00.000Z" };

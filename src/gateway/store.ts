@@ -96,9 +96,9 @@ export interface GatewayStore {
   /** Atomically deletes the pairing and returns it; undefined if it was already gone (so only one caller wins). */
   claimPairing(code: string): Promise<BrowserPairing | undefined>;
   addAgentToken(r: AgentTokenRecord): Promise<void>;
-  /** Returns undefined once the token is revoked. A record stored with no provider reads as `claude`. */
+  /** Returns undefined once the token is revoked. A token stored with no provider comes back with none. */
   agentTokenByPrefix(prefix: string): Promise<AgentTokenRecord | undefined>;
-  /** Revokes the agent tokens of one (provider, identity). Without `provider`: those of the identity under every provider. */
+  /** Revokes the agent tokens of one (provider, identity). Without `provider`: those of the identity under every provider, and those with no provider. */
   revokeAgentTokens(identity: string, provider?: string): Promise<void>;
 }
 

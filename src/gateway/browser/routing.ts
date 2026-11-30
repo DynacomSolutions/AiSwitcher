@@ -10,16 +10,16 @@ import type { BrowserHub } from "./hub.ts";
 import type { BrowserDeps } from "./deps.ts";
 
 /**
- * The caller of a browser call: the (provider, identity) of an agent token. A chat principal has no provider: a chat scope
- * replaces the binding rules, so it never reaches `allowedBindings`.
+ * The caller of a browser call: the (provider, identity) of an agent token. The provider is absent for a token from before
+ * providers (see `BrowserAgent`) and for a chat principal (a chat scope replaces the binding rules).
  */
-export type CallerRef = Omit<BrowserAgent, "provider"> & { provider?: string };
+export type CallerRef = BrowserAgent;
 
 /**
  * Connected bindings an agent may use: pinned to its (provider, identity), or bound to a pool it currently belongs to. A binding
  * with a provider serves the tokens of that provider only. A binding stored without one serves every provider's token of the
  * name, as before providers were part of the key. Pool members are read from the binding's provider registry, or from all of
- * them for a binding with none.
+ * them for a binding with none. A caller with no provider (a token from before providers) matches no provider binding.
  */
 export async function allowedBindings(agent: BrowserAgent, connected: BrowserBinding[], poolMembers: (pool: string, provider?: string) => Promise<string[]>): Promise<BrowserBinding[]> {
   const out: BrowserBinding[] = [];
@@ -115,8 +115,7 @@ export function createBrowserCaller(deps: CallDeps): (agent: CallerRef, body: un
 
     const connected = deps.hub.connected();
     // A chat scope replaces the identity rules: the one binding that made the chat, and only if it is connected.
-    // A caller with no provider is only a chat principal, and a chat always has a scope.
-    const allowed = scope ? connected.filter((b) => b.name === scope.binding) : await allowedBindings({ provider: agent.provider ?? "", identity }, connected, poolMembers);
+    const allowed = scope ? connected.filter((b) => b.name === scope.binding) : await allowedBindings(agent, connected, poolMembers);
     if (scope && tool !== "list_browsers" && tool !== SESSION_END_TOOL) {
       // `tabs_create` stays allowed: the extension links the created tab to the chat and sends `chat.link` before the result.
       if (tool === "tabs_create" && args.groupId !== undefined) return fail(id, tool, "forbidden_tab", "A chat cannot open a tab in a granted group.");

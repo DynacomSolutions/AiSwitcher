@@ -176,36 +176,73 @@ describe("bindings per (provider, identity)", () => {
 });
 
 describe("tokens and bindings from before providers", () => {
-  /** A token stored before the provider column: the migration default labels it claude. */
+  /** A token stored before the provider column: the old CLI wrote it into the folders of every provider, so it has no provider. */
   async function storedOldToken(identity: string): Promise<string> {
     const t = generateToken();
-    await store.addAgentToken({ provider: "claude", identity, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
+    await store.addAgentToken({ identity, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-04T00:00:00.000Z" });
     return t.token;
   }
+  const listed = async (t: string): Promise<string[]> => {
+    const res = await proxy.request("http://gw.test/browser/call", { method: "POST", headers: { authorization: `Bearer ${t}`, "content-type": "application/json" }, body: JSON.stringify({ session: { id: "s" }, tool: "list_browsers" }) });
+    const body = (await res.json()) as { content: Array<{ text: string }> };
+    return (JSON.parse(body.content[0]!.text) as Array<{ name: string }>).map((b) => b.name).sort();
+  };
 
-  test("an old token is a claude token: it keeps its old bindings and reaches no other provider's binding", async () => {
+  test("an old token has no provider: it serves bindings with no provider and is refused by every provider-scoped binding", async () => {
     const old = await storedOldToken("dyn");
-    expect(await authAgentToken(store, old)).toEqual({ provider: "claude", identity: "dyn" });
-    // A binding with no provider serves it, as before.
+    expect(await authAgentToken(store, old)).toEqual({ identity: "dyn" });
     const legacy = await bind("chrome-legacy", { kind: "identity", identity: "dyn" });
     const claudeOnly = await bind("chrome-claude", { kind: "identity", identity: "dyn", provider: "claude" });
     const codexOnly = await bind("chrome-codex", { kind: "identity", identity: "dyn", provider: "codex" });
     const stops = [answerAll(legacy.ws), answerAll(claudeOnly.ws), answerAll(codexOnly.ws)];
-    const res = await proxy.request("http://gw.test/browser/call", { method: "POST", headers: { authorization: `Bearer ${old}`, "content-type": "application/json" }, body: JSON.stringify({ session: { id: "s" }, tool: "list_browsers" }) });
-    const names = (JSON.parse(((await res.json()) as { content: Array<{ text: string }> }).content[0]!.text) as Array<{ name: string }>).map((b) => b.name).sort();
-    // Never the codex-only browser.
-    expect(names).toEqual(["chrome-claude", "chrome-legacy"]);
+    // Only the binding with no provider: never the claude-scoped one, and never the codex-scoped one.
+    expect(await listed(old)).toEqual(["chrome-legacy"]);
+    expect(await tabs(old)).toBe("ok: done");
     for (const s of stops) s();
   });
 
-  test("a binding with no provider still serves the new tokens of its identity, as before; a mint of the old kind revokes the old token", async () => {
-    const old = await storedOldToken("old");
-    const legacy = await bind("chrome-legacy", { kind: "identity", identity: "old" });
-    const stop = answerAll(legacy.ws);
-    expect(await tabs(old)).toBe("ok: done");
-    const again = (await mint("old")).body.token!;
-    expect(await authAgentToken(store, old)).toBeUndefined();
-    expect(await tabs(again)).toBe("ok: done");
+  test("a provider-scoped binding refuses an old token; a new codex token fails a claude-scoped binding", async () => {
+    const old = await storedOldToken("dyn");
+    const claudeOnly = await bind("chrome-claude", { kind: "identity", identity: "dyn", provider: "claude" });
+    const stop = answerAll(claudeOnly.ws);
+    expect(await tabs(old)).toStartWith("error: no_browser");
+    const codex = (await mint("dyn", "codex")).body.token!;
+    expect(await tabs(codex)).toStartWith("error: no_browser");
+    // The claude token of the same name reaches it.
+    const claude = (await mint("dyn", "claude")).body.token!;
+    expect(await tabs(claude)).toBe("ok: done");
     stop();
+  });
+
+  test("an old token passes the pool check with the union of all registries (a Codex pool launch before the rollout)", async () => {
+    // `other` is a member of the codex pool `team` only. A launch of that pool sends X-AIS-Pool with the old token.
+    const old = await storedOldToken("other");
+    const browser = await bind("chrome-team", { kind: "pool", pool: "team" });
+    const stop = answerAll(browser.ws);
+    const withPool = async (t: string) => {
+      const res = await proxy.request("http://gw.test/browser/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${t}`, "x-ais-session-id": "s1", "x-ais-pool": "team" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tabs_context", arguments: {} } }),
+      });
+      const body = (await res.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      return `${body.result.isError ? "error" : "ok"}: ${body.result.content[0]!.text}`;
+    };
+    expect(await withPool(old)).toBe("ok: done");
+    // A token with a provider reads only the pool of its own registry: the codex token of `dyn` is not in the codex pool `team`.
+    expect(await withPool((await mint("dyn", "codex")).body.token!)).toContain("forbidden");
+    expect(await withPool((await mint("dyn", "claude")).body.token!)).toBe("ok: done");
+    stop();
+  });
+
+  test("a mint never touches an old token; only a revoke with no provider does", async () => {
+    const old = await storedOldToken("dyn");
+    const codex = (await mint("dyn", "codex")).body.token!;
+    expect(await authAgentToken(store, old)).toEqual({ identity: "dyn" });
+    await revoke("dyn", "codex");
+    expect(await authAgentToken(store, old)).toEqual({ identity: "dyn" });
+    await revoke("dyn");
+    expect(await authAgentToken(store, old)).toBeUndefined();
+    expect(await authAgentToken(store, codex)).toBeUndefined();
   });
 });

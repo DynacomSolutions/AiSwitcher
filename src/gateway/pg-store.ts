@@ -1,5 +1,5 @@
 import { SQL, type TransactionSQL } from "bun";
-import { LEGACY_BROWSER_PROVIDER, type AgentTokenRecord, type BrowserBinding, type BrowserPairing } from "../browser/types.ts";
+import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
@@ -983,7 +983,7 @@ export class PgGatewayStore implements GatewayStore {
   async addAgentToken(r: AgentTokenRecord): Promise<void> {
     await this.sql`
       INSERT INTO browser_agent_tokens (provider, identity, prefix, hash, created_at, revoked_at)
-      VALUES (${r.provider}, ${r.identity}, ${r.prefix}, ${r.hash}, ${r.createdAt}::timestamptz, ${r.revokedAt ?? null}::timestamptz)`;
+      VALUES (${r.provider ?? null}, ${r.identity}, ${r.prefix}, ${r.hash}, ${r.createdAt}::timestamptz, ${r.revokedAt ?? null}::timestamptz)`;
   }
 
   async agentTokenByPrefix(prefix: string): Promise<AgentTokenRecord | undefined> {
@@ -991,7 +991,7 @@ export class PgGatewayStore implements GatewayStore {
       SELECT * FROM browser_agent_tokens WHERE prefix = ${prefix} AND revoked_at IS NULL ORDER BY id LIMIT 1`;
     const r = rows[0];
     if (!r) return undefined;
-    return { provider: r.provider ?? LEGACY_BROWSER_PROVIDER, identity: r.identity, prefix: r.prefix, hash: r.hash, createdAt: iso(r.created_at) };
+    return { ...(r.provider !== null && r.provider !== undefined ? { provider: r.provider as string } : {}), identity: r.identity, prefix: r.prefix, hash: r.hash, createdAt: iso(r.created_at) };
   }
 
   async revokeAgentTokens(identity: string, provider?: string): Promise<void> {

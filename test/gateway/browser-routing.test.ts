@@ -37,6 +37,8 @@ describe("allowedBindings", () => {
     expect(await names("codex")).toEqual(["c", "any"]);
     expect(await names("kimi")).toEqual(["k", "any"]);
     expect(await names("claude")).toEqual(["any"]);
+    // A token from before providers has none: it serves the binding with no provider only.
+    expect((await allowedBindings({ identity: "id1" }, list, pools)).map((x) => x.name)).toEqual(["any"]);
   });
   test("a pool binding with a provider reads the members of that provider; one without reads all", async () => {
     const seen: Array<string | undefined> = [];
