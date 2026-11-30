@@ -563,7 +563,7 @@ ETA: 2026-12-03 18:00 ICT
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
 | 343 | ZCode question cards keep their options | done | claude | | | | Merged #844 (30b4d3ed), released v0.5.125 (#845).<br>Live 26 Nov 18:51 ICT: a restarted ZCode session showed option buttons plus skip.<br>The owner's picks reached the agent. |
-| 483 | Kimi ACP question cards lose options and typed answers | in_progress | AIS coordinator thread mcp:launch:0042121b | kimi-acp-question-options | 22.343 | 2026-11-30 21:00 ICT | Owner fault 30 Nov 16:24 ICT, sent by the cluster coordinator 17:27 ICT.<br>A: options dropped between the Kimi question call and the T3 card (hq0 thread mcp:launch:8c02106e, pos 2303 to 2304).<br>B: a free-text answer reaches the agent as empty answers and "dismissed".<br>Next: find the layer with a deterministic test; fix in our adapter or shim, not T3. |
+| 483 | Kimi ACP question cards lose options and typed answers | in_progress | AIS coordinator thread mcp:launch:0042121b | kimi-acp-question-options | 22.343 | 2026-11-30 21:00 ICT | Owner fault 30 Nov 16:24 ICT, sent by the cluster coordinator 17:27 ICT.<br>Layer: our ACP relay rewrote forms for ZCode only. Kimi sends oneOf; T3 0.1.7 shows enum only.<br>Fix #1085 merged (e8c17f48) after 3 Opus reviews: enum rewrite, typed label or yes maps to one option. Text naming no option stays dismissed (Kimi tool).<br>Next: rides v0.5.158; eu3 gate by the Gemini thread (button and typed answers reach Kimi). |
 
 ## 23. Agent traffic observability at the AIS gateway
 ETA: 2026-12-12 18:00 ICT
