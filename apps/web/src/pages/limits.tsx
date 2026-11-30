@@ -103,6 +103,18 @@ function WindowRow({ window }: { window: LimitWindow }) {
   );
 }
 
+/** The session row of a member whose plan has no 5-hour limit: the label and a plain sentence, no percentage and no bar. */
+export function NoSessionLimitRow() {
+  return (
+    <div data-slot="no-session-limit" className="space-y-1.5">
+      <div className="flex items-baseline justify-between gap-3 text-sm">
+        <span className="min-w-0 truncate">session (5h)</span>
+        <span className="shrink-0 text-xs text-muted-foreground">No session limit on this plan</span>
+      </div>
+    </div>
+  );
+}
+
 function OverageBlock({ overage }: { overage: OverageInfo }) {
   const amounts =
     overage.spentUsd !== undefined
@@ -485,6 +497,7 @@ function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result
       <CardContent className="space-y-4">
         {!unavailable && result.windows.length > 0 ? (
           <div className="space-y-4">
+            {result.noSessionLimit && !result.windows.some((w) => w.category === "session") ? <NoSessionLimitRow /> : null}
             {result.windows.map((w) => (
               <WindowRow key={w.label} window={w} />
             ))}

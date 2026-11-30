@@ -470,6 +470,8 @@ export interface ToolLimitResult {
   /** Short account plan label from real wire data, e.g. "Max 20x", "Plus", "Go".
    * Absent when the provider exposes no plan or it could not be read: render nothing then. */
   plan?: string;
+  /** Claude gateway rows: the provider says this member has no 5-hour session limit. The page shows a session row with no percentage. */
+  noSessionLimit?: true;
   /** Local query state. A Codex reset rechecks this account until this deadline. */
   resetPendingUntil?: number;
 }

@@ -780,6 +780,27 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
+### Claude usage body: one parser and the raw body (row 24.471)
+
+- One reading rule for every path. `usageWindowsFromBody` (`src/identities/claude-usage-api.ts`) turns a provider usage body into the
+  session, week and per-model week windows. The top-level `five_hour` and `seven_day` fields win. `limits[]` (`session`, `weekly_all`)
+  fills a window the top level lacks. When both carry a figure, the top-level figure shows (the live rule since #520). Figures clamp to 0..100.
+  `parseUsageBody` (the direct read) and `windowsFromUsageBody` (`src/cli/limits/claude-limits.ts`: the saved copy, `ais limits` and the
+  console) both use it, so a saved copy gives the same windows as the direct read. Before this, the saved copy read only `limits[]`, and the week
+  flipped between two figures every 60 seconds. Other `limits[]` kinds follow as extra windows on the host list only.
+- The raw body. The direct read keeps the last provider body per member in `<cache>/claude-usage-body/<identity>.json` (mode 0600, random
+  temp name), next to the saved copy. `redactUsageBody` is an ALLOWLIST with a strict shape per key: numbers, flags, ISO times (at time keys only, at most 9 fraction digits) and
+  short labels (`kind`, `group`, `surface`, `currency` and the reason keys: lowercase snake_case; grant `label`: lowercase words joined by `-`;
+  model `display_name`: plain words). A label with a token-shaped word (long mixed letters and digits, long hex, capitals inside a word)
+  is replaced. An unknown key keeps only null, and its value becomes `"REDACTED"`. A key that names an identity or a credential (any case or camelCase) loses its
+  whole subtree. A key name stays only as short lowercase snake_case, otherwise it becomes `"REDACTED"`. No header is kept. A body over 32 KB (bytes) is dropped. The redaction runs before the write, again on read, again in the
+  admin route and again in the console.
+- Who gets the body. Only the gateway usage reading asks for it (`withProviderBody` in `fetchPoolUsage`), so it rides on the shared reading as
+  `providerBody` and `providerBodyAt` and every replica returns it. Every other caller of `fetchMemberUsage` gets none, and `poolStatus` strips
+  it, so `GET /api/claude-swap` and `ais swap status --json` never print it.
+- Access. The admin `GET /limits` row carries the body only with `?body=1` (admin token). The row always carries `noSessionLimit` when the
+  stored body shows no 5-hour window. The console asks for `?body=1` only on `GET /api/limits?tool=claude&raw=1`. No web page shows the body.
+
 ### Extra routes (`src/gateway/routes.ts`)
 
 These sit beside the plain pass-through. They use the same app key, pool, failover,
