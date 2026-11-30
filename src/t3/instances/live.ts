@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
 import { readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
+import { AGY_NATIVE_BIN_ENV, agyNativeBin } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { planT3Instances, type GatewayApp } from "./plan.ts";
 import { syncT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
@@ -53,6 +54,8 @@ async function setting(deps: GatewayCliDeps, key: string): Promise<string | unde
  * file per app (mode 0600). Without it the admin token reads the list and the app tokens come from the token folder or ~/.secrets.
  */
 export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyncOptions = {}): Promise<SyncItem[]> {
+  // Read and check the native Gemini switch first: a relative value fails here, before any token file is written.
+  agyNativeBin(opts.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
   const deps = withSecrets(cliDeps, opts);
   // The scoped credential is for a pod, which has no admin token. A host that has the admin token uses it (and its own app tokens).
   const scoped = (await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN")) ? undefined : await setting(deps, INSTANCES_TOKEN_KEY);

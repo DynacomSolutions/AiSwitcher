@@ -63,6 +63,8 @@ export interface SettingsBatch {
   settings: Json;
   /** Instance ids this run set or removed. Only these are merged into the file when it is flushed. */
   dirty: Set<string>;
+  /** Top-level settings keys this run sets (for example `enableProviderUpdateChecks`). They are merged into the file when it is flushed. */
+  topLevel?: Record<string, unknown>;
 }
 
 export async function loadSettingsBatch(settingsPath: string): Promise<SettingsBatch> {
@@ -85,7 +87,8 @@ export function keyOrderMoves(keys: readonly string[], order: (ids: string[]) =>
 }
 
 export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, order?: (ids: string[]) => string[]): Promise<string | undefined> {
-  if (batch.dirty.size === 0 && !order) return undefined;
+  const top = batch.topLevel ?? {};
+  if (batch.dirty.size === 0 && !order && Object.keys(top).length === 0) return undefined;
   const text = await readText(settingsPath);
   const readAt = text === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
@@ -100,11 +103,14 @@ export async function flushSettingsBatch(settingsPath: string, batch: SettingsBa
   if (order) instances = Object.fromEntries(order(Object.keys(instances)).map((id) => [id, instances[id]]));
   const moved = Object.keys(instances).some((id, i) => id !== before[i]);
   const same = stable(instances) === stable(obj(fresh.providerInstances) ?? {});
-  if (!moved && same) return undefined;
+  // Top-level keys this run sets (for example `enableProviderUpdateChecks`): they count as a change only when the value differs.
+  const topSame = Object.entries(top).every(([k, v]) => stable(fresh[k]) === stable(v));
+  if (!moved && same && topSame) return undefined;
   // An order-only write changes no value, so it is not worth a lost edit: when T3 saved the file since the read, skip it (the next run sees the new file).
-  if (same && readAt !== undefined && (await stat(settingsPath).catch(() => undefined))?.mtimeMs !== readAt) return undefined;
-  fresh.providerInstances = instances;
-  return writeSettings(settingsPath, text, fresh, backupsDir, now);
+  if (same && topSame && readAt !== undefined && (await stat(settingsPath).catch(() => undefined))?.mtimeMs !== readAt) return undefined;
+  const next: Json = { ...fresh, ...top };
+  if (moved || !same) next.providerInstances = instances;
+  return writeSettings(settingsPath, text, next, backupsDir, now);
 }
 
 export interface T3InstanceResult {

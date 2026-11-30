@@ -84,3 +84,10 @@ test("one secrets file serves the sync and the audit: opts.secretsPath wins over
   expect(items.find((i) => i.id === "t3-kimi-pool-acp")?.status).toBe("created");
   expect(rows.find((r) => r.id === "t3-kimi-pool-acp")?.tokenSource).toBe("gateway app t3-kimi-pool");
 });
+
+test("a relative native switch fails before any token file is written", async () => {
+  const tokenDir = join(home, "run");
+  await expect(syncT3InstancesLive(deps(), { home, env: { AIS_GATEWAY_AGY_NATIVE_BIN: "adapter/agy" }, tokenDir })).rejects.toThrow(/absolute path/);
+  expect(calls).toEqual([]);
+  await expect(stat(tokenDir)).rejects.toThrow();
+});

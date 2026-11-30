@@ -3,7 +3,8 @@
 //   claude, codex: pool `<provider>-pool`, pin `t3-<provider>-<identity>`
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
 //   grok:          `t3-grok-<x>` and the ACP twin `t3-grok-<x>-acp`
-//   kimi, zai, gemini: ACP only, `t3-<provider>-<x>-acp`
+//   kimi, zai:     ACP only, `t3-<provider>-<x>-acp`
+//   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
@@ -19,7 +20,12 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity";
+
+/** What changes the plan. `geminiNative`: Gemini is one T3 `antigravity` driver entry (no `-acp` twin). Off: nothing changes. */
+export interface PlanOptions {
+  geminiNative?: boolean;
+}
 
 export interface PlannedInstance {
   id: string;
@@ -47,11 +53,21 @@ const PROVIDERS: Record<string, ProviderShape> = {
   gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
 };
 
+const NATIVE_GEMINI: ProviderShape = { kinds: [{ kind: "antigravity", suffix: "" }] };
+const shapeOf = (provider: string, opts: PlanOptions): ProviderShape | undefined => (provider === "gemini" && opts.geminiNative ? NATIVE_GEMINI : PROVIDERS[provider]);
+
+/**
+ * The kinds a LOOKUP accepts (id to provider, provider to ids). Gemini holds two id forms: the `-acp` twin and the native one
+ * (no suffix). Nodes switch to the native form one at a time, so both must resolve. The plan never uses this list.
+ */
+const LOOKUP_KINDS: Record<string, ProviderShape["kinds"]> = { gemini: [...PROVIDERS.gemini!.kinds, ...NATIVE_GEMINI.kinds] };
+const lookupKinds = (provider: string, shape: ProviderShape): ProviderShape["kinds"] => LOOKUP_KINDS[provider] ?? shape.kinds;
+
 const baseId = (provider: string, shape: ProviderShape, who: string): string => (who === "pool" && shape.barePool ? `${provider}-pool` : `t3-${provider}-${who}`);
 
 /** Who the app serves, or undefined when it is not a T3 app of a known provider. */
-function appWho(app: GatewayApp): string | undefined {
-  const shape = PROVIDERS[app.provider];
+function appWho(app: GatewayApp, opts: PlanOptions = {}): string | undefined {
+  const shape = shapeOf(app.provider, opts);
   if (!shape || app.state !== "active") return undefined;
   const who = app.target.kind === "pool" ? "pool" : app.target.identity;
   if (!who || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(who)) return undefined;
@@ -76,7 +92,8 @@ const PROVIDER_RANK = new Map(Object.keys(PROVIDERS).map((p, i) => [p, i]));
  * A pin has the identity in the same place, and a pin can never be named `pool` (`appWho` refuses it).
  */
 export function isPoolInstanceId(id: string): boolean {
-  return isManagedInstanceId(id) && parseInstanceId(id)?.who === "pool";
+  // The native Gemini pool id (`t3-gemini-pool`, no `-acp`) is a pool id too: it leads the list like the other pools.
+  return (isManagedInstanceId(id) || isNativeGeminiId(id)) && parseInstanceId(id)?.who === "pool";
 }
 
 const rankOf = (id: string): number => PROVIDER_RANK.get(parseInstanceId(id)?.provider ?? "") ?? PROVIDER_RANK.size;
@@ -100,11 +117,11 @@ export function orderInstanceIds(ids: readonly string[]): string[] {
 }
 
 /** The instances the live app list asks for. Sorted by id (the order in T3 Code is set by `orderInstanceIds`, not by this list). */
-export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] {
+export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions = {}): PlannedInstance[] {
   const byId = new Map<string, PlannedInstance>();
   for (const app of apps) {
-    const who = appWho(app);
-    const shape = PROVIDERS[app.provider];
+    const who = appWho(app, opts);
+    const shape = shapeOf(app.provider, opts);
     if (!who || !shape) continue;
     for (const k of shape.kinds) {
       const id = `${baseId(app.provider, shape, who)}${k.suffix}`;
@@ -120,34 +137,50 @@ export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] 
 
 const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
+/** True for a Gemini id without `-acp` (the native form). A hand-made `t3-gemini-*` entry has such an id too, see `isNativeGeminiEntry`. */
+export const isNativeGeminiId = (id: string): boolean => /^t3-gemini-.+/.test(id) && !id.endsWith("-acp") && !id.endsWith("-usage");
+
+/** True for an entry that this sync made in the native form: driver `antigravity` and an environment item named `AIS_GATEWAY_AGY_APP`. */
+export function isNativeGeminiEntry(entry: unknown): boolean {
+  const o = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : undefined;
+  if (o?.driver !== "antigravity" || !Array.isArray(o.environment)) return false;
+  return o.environment.some((e) => typeof e === "object" && e !== null && (e as Record<string, unknown>).name === "AIS_GATEWAY_AGY_APP");
+}
+
 /**
  * True for an instance id this tool owns: a pool id or `t3-<provider>-...` of a known provider. Usage-only (`-usage`) and
  * ZCode (`t3-zcode-*`) instances are never owned. A kimi, zai or gemini id must end in `-acp` (the sync only makes those).
+ * A Gemini id without `-acp` (the native form) is owned only when this run plans it (`planned`) or its existing `entry` has the
+ * native shape (`isNativeGeminiEntry`). A hand-made `t3-gemini-mine` entry with another driver is never owned.
  */
-export function isManagedInstanceId(id: string): boolean {
+export function isManagedInstanceId(id: string, opts: { planned?: boolean; entry?: unknown } = {}): boolean {
   if (!MANAGED.test(id) || id.endsWith("-usage")) return false;
+  if (isNativeGeminiId(id)) return opts.planned === true || isNativeGeminiEntry(opts.entry);
   if (/^t3-(?:kimi|zai|gemini)-/.test(id)) return id.endsWith("-acp");
   return true;
 }
 
-/** The instance ids for a provider and a pool (`who` = "pool") or identity, best first. Empty for an unknown provider. */
+/**
+ * The instance ids for a provider and a pool (`who` = "pool") or identity, best first. Empty for an unknown provider. Gemini lists
+ * the `-acp` id and the native id (no suffix): a node holds one of them.
+ */
 export function instanceIdsFor(provider: string, who: string): string[] {
   const shape = PROVIDERS[provider];
-  return shape ? shape.kinds.map((k) => `${baseId(provider, shape, who)}${k.suffix}`) : [];
+  return shape ? lookupKinds(provider, shape).map((k) => `${baseId(provider, shape, who)}${k.suffix}`) : [];
 }
 
 /**
  * The provider and the pool or identity an instance id stands for, or undefined for an id that is not a gateway instance.
- * Inverse of `instanceIdsFor`. The Claude homes that route to Kimi or Z.ai models (`t3-claude-kimi-*`, `t3-claude-zai-*`)
+ * Inverse of `instanceIdsFor`; a gemini id parses with or without `-acp`. The Claude homes that route to Kimi or Z.ai models (`t3-claude-kimi-*`, `t3-claude-zai-*`)
  * are retired and map to nothing.
  */
 export function parseInstanceId(id: string): { provider: string; who: string } | undefined {
   // Lenient on the identity part (T3 and the favourites accept `+`, `:` and `@`): only the sync's removal rule is strict (`isManagedInstanceId`).
-  const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai|gemini)-/.test(id) && !id.endsWith("-acp"));
+  const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai)-/.test(id) && !id.endsWith("-acp"));
   if (!known || /^t3-claude-(?:kimi|zai)(?:-|$)/.test(id)) return undefined;
   for (const [provider, shape] of Object.entries(PROVIDERS)) {
     // Longest suffix first, so `t3-grok-x-acp` is the ACP twin of `t3-grok-x`.
-    for (const k of [...shape.kinds].sort((a, b) => b.suffix.length - a.suffix.length)) {
+    for (const k of [...lookupKinds(provider, shape)].sort((a, b) => b.suffix.length - a.suffix.length)) {
       const prefix = shape.barePool && id === `${provider}-pool${k.suffix}` ? `${provider}-` : `t3-${provider}-`;
       if (!id.startsWith(prefix) || !id.endsWith(k.suffix) || id.length <= prefix.length + k.suffix.length) continue;
       return { provider, who: id.slice(prefix.length, id.length - k.suffix.length) };
