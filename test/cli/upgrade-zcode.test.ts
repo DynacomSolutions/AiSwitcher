@@ -173,6 +173,17 @@ describe("installZcodeRelease", () => {
     expect((await readdir(root)).sort()).toEqual([ZCODE_APP_VERSION]);
   });
 
+  test("a prune that fails after a good install is a warning, and the install stands", async () => {
+    for (const v of ["1.0.0", "1.1.0", "1.2.0"]) await mkdir(join(root, v), { recursive: true });
+    const warnings: string[] = [];
+    const result = await installZcodeRelease(deps({ warn: (m) => warnings.push(m), removeFn: async () => Promise.reject(new Error("simulated EBUSY")) }));
+    expect(result.exitCode).toBe(0);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("could not be removed: simulated EBUSY");
+    expect((await readdir(root)).sort()).toEqual(["1.0.0", "1.1.0", "1.2.0", ZCODE_APP_VERSION]);
+    expect((await readdir(bin)).sort()).toEqual(["zcode"]);
+  });
+
   test("a checksum mismatch unpacks nothing and installs nothing", async () => {
     let extracted = false;
     await expect(

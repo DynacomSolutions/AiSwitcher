@@ -459,7 +459,7 @@ function defaultDeps(log: (message: string) => void = console.log): UpgradeDeps 
     },
     installGrok: defaultInstallGrok,
     installAgy: async () => await installAgyRelease(defaultAgyInstallDeps()),
-    installZcode: async () => await installZcodeRelease(defaultZcodeInstallDeps()),
+    installZcode: async () => await installZcodeRelease({ ...defaultZcodeInstallDeps(), warn: (message) => log(`warning: ${message}`) }),
     latestNpmVersion: async (npm, packageName) =>
       await resolvePublicNpmLatestVersion(npm, packageName, {
         capture: async (command, args) => await spawnCapturedBounded(command, args, {}, 10_000),

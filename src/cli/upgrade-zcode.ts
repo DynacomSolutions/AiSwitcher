@@ -107,6 +107,10 @@ export interface ZcodeInstallDeps {
   /** Folder of the versioned bundles. Default: `~/.ais/zcode`. */
   rootDir?: string;
   platformKey?: string;
+  /** Shows a warning. Default: `console.warn`. */
+  warn?: (message: string) => void;
+  /** The remove used to prune old version folders (a test makes it fail). Default: `fs.rm`. */
+  removeFn?: (path: string, options: { recursive: boolean; force: boolean }) => Promise<void>;
   /** The host part of the temporary names. Default: the host name. A test sets another host to see that its entries stay. */
   hostTag?: string;
   /** The rename used for the two steps of the version swap (a test makes one fail). Default: `fs.rename`. */
@@ -299,7 +303,14 @@ export async function installZcodeRelease(deps: ZcodeInstallDeps): Promise<Captu
       }
       // A running session may still use the previous bundle: keep the current and the previous version, and delete older ones only.
       const older = (await readdir(root)).filter((e) => VERSION_DIR.test(e) && compareZcodeVersions(e, ZCODE_APP_VERSION) < 0).sort(compareZcodeVersions);
-      for (const entry of older.slice(0, -1)) await rm(join(root, entry), { recursive: true, force: true });
+      // The install is good by now: a prune that fails (a folder in use, a permission error) is a warning, never a failed upgrade.
+      for (const entry of older.slice(0, -1)) {
+        try {
+          await (deps.removeFn ?? rm)(join(root, entry), { recursive: true, force: true });
+        } catch (err) {
+          (deps.warn ?? console.warn)(`zcode ${ZCODE_APP_VERSION} is installed, but the old version folder ${entry} could not be removed: ${(err as Error).message}`);
+        }
+      }
     } catch (err) {
       await rm(staged, { recursive: true, force: true });
       throw err;
