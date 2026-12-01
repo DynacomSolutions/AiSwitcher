@@ -59,6 +59,7 @@ The server caches expensive reads.
 | `/api/gateway/usage`, `/api/gateway/apps` | 60s |
 | `/api/logs/resets` | 60s, first page only (a page opened with "Load more" stops the poll) |
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
+| `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
 
 ## Endpoints
@@ -1627,3 +1628,57 @@ still rejected; `~name` is treated as a literal file name. Paths without
 | `GET /api/files/file?root=&path=` | `{ path, content, size, mtime, binary }` |
 | `PUT /api/files/file` | `{ root, path, content }` atomic write; previous bytes kept at `~/.ais/web/file-backups/<ts>-<name>` |
 | `POST /api/files/backup` | runs the git-managed config backup now; returns commit summary |
+
+### Pricing
+
+`GET /api/pricing`
+
+Returns the resolved token pricing reference table for every known provider and model. This route is read-only and never blocks on upstream provider calls.
+
+It combines:
+- the live LiteLLM price cache (`src/identities/model-price-source.ts`, `source: "litellm"`),
+- built-in fallback tables (`CHAT_MODEL_PRICES`, `ZAI_MODEL_PRICES`, `OPENCODE_GO_MODEL_PRICES`, `AWS_BEDROCK_MODEL_PRICES`, `source: "fallback"`),
+- built-in and normalised model aliases (`CHAT_MODEL_ALIASES`, `OPENCODE_GO_MODEL_ALIASES`, and live ids resolved through `normaliseChatModelId`, `source: "alias"` with `resolvedTo`),
+- any models seen in recent live gateway usage or the last observed models catalogue that have no price (`source: "unpriced"`, with `null` rates).
+
+```jsonc
+{
+  "fetchedAt": "2026-11-15T12:00:00.000Z", // ISO 8601 string, or null when not fetched
+  "litellmUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+  "litellmCount": 120,
+  "fallbackCount": 60,
+  "aliasCount": 8,
+  "unpricedCount": 1,
+  "providers": ["anthropic", "openai", "gemini", "grok", "kimi", "zai", "opencode", "bedrock"],
+  "models": [
+    {
+      "model": "claude-opus-5",
+      "provider": "anthropic",
+      "inputPer1M": 5,
+      "outputPer1M": 25,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 6.25,
+      "source": "litellm"
+    },
+    {
+      "model": "gemini-pro-orchestrator-neon",
+      "provider": "gemini",
+      "inputPer1M": 3,
+      "outputPer1M": 15,
+      "cacheReadPer1M": 0.15,
+      "cacheWritePer1M": 3,
+      "source": "alias",
+      "resolvedTo": "gemini-4-neon"
+    },
+    {
+      "model": "kimi-k9-unpriced",
+      "provider": "kimi",
+      "inputPer1M": null,
+      "outputPer1M": null,
+      "cacheReadPer1M": null,
+      "cacheWritePer1M": null,
+      "source": "unpriced"
+    }
+  ]
+}
+```

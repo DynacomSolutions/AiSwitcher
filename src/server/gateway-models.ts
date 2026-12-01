@@ -9,6 +9,8 @@ import { HttpError } from "./types.ts";
 export interface GatewayModelsDeps {
   adminConfig?: typeof gatewayAdminConfig;
   fetch?: typeof fetch;
+  /** Called with each valid models-check report so other read-only views (such as /api/pricing) can observe catalogue models without triggering a new scan. */
+  onReport?: (report: ModelsCheckReport) => void;
 }
 
 /** One row of the index: counts only. */
@@ -86,7 +88,12 @@ export function registerGatewayModels(app: Hono, deps: GatewayModelsDeps = {}): 
     }
     if (!body || !Array.isArray(body.entries) || typeof body.generatedAt !== "string") throw new HttpError(502, "the gateway model check answer was invalid");
     // An older gateway can still list a removed provider: the console drops it, so the page and the detail route agree.
-    return { generatedAt: body.generatedAt, entries: body.entries.filter((e) => typeof e?.provider === "string" && !isRemovedProvider(e.provider) && PROVIDERS.includes(e.provider)) };
+    const report: ModelsCheckReport = {
+      generatedAt: body.generatedAt,
+      entries: body.entries.filter((e) => typeof e?.provider === "string" && !isRemovedProvider(e.provider) && PROVIDERS.includes(e.provider)),
+    };
+    deps.onReport?.(report);
+    return report;
   };
   const headers = { "cache-control": "no-store" };
 

@@ -1,0 +1,477 @@
+import type { Hono } from "hono";
+import {
+  AWS_BEDROCK_MODEL_PRICES,
+  CHAT_MODEL_ALIASES,
+  CHAT_MODEL_PRICES,
+  OPENCODE_GO_MODEL_ALIASES,
+  OPENCODE_GO_MODEL_PRICES,
+  ZAI_MODEL_PRICES,
+  normaliseChatModelId,
+  normaliseOpencodeGoModelId,
+  type ListModelPrice,
+} from "../identities/model-pricing.ts";
+import { MODEL_PRICES_URL, modelPriceSource, type ModelPriceSource } from "../identities/model-price-source.ts";
+import type { ModelsCheckReport } from "../gateway/models-check.ts";
+import type { GatewayModelUsageView } from "../gateway/usage-view.ts";
+
+export type PricingSource = "litellm" | "fallback" | "alias" | "unpriced";
+
+export interface PricingModelRow {
+  model: string;
+  provider: string;
+  inputPer1M: number | null;
+  outputPer1M: number | null;
+  cacheReadPer1M: number | null;
+  cacheWritePer1M: number | null;
+  source: PricingSource;
+  resolvedTo?: string;
+}
+
+export interface PricingResponse {
+  fetchedAt: string | null;
+  litellmUrl: string;
+  litellmCount: number;
+  fallbackCount: number;
+  aliasCount: number;
+  unpricedCount: number;
+  providers: string[];
+  models: PricingModelRow[];
+}
+
+export interface ObservedModel {
+  provider: string;
+  model: string;
+}
+
+export interface PricingRouteDeps {
+  /** Override for tests; defaults to the process-wide LiteLLM price source. */
+  priceSource?: Pick<ModelPriceSource, "snapshot">;
+  /** Recent live usage models (provider + model); errors are caught so pricing always responds. */
+  liveUsageModels?: () => Promise<readonly ObservedModel[]>;
+  /** Models seen in the gateway models catalogue; errors are caught so pricing always responds. */
+  liveCatalogueModels?: () => Promise<readonly ObservedModel[]>;
+}
+
+const CORE_PROVIDERS: readonly string[] = [
+  "anthropic",
+  "openai",
+  "gemini",
+  "grok",
+  "kimi",
+  "zai",
+  "opencode",
+  "bedrock",
+];
+
+const PROVIDER_ALIASES: Record<string, string> = {
+  claude: "anthropic",
+  codex: "openai",
+  xai: "grok",
+  moonshot: "kimi",
+  "opencode-go": "opencode",
+  google: "gemini",
+  "aws-bedrock": "bedrock",
+};
+
+function stripModelPrefix(model: string): string {
+  const slash = model.indexOf("/");
+  return (slash === -1 ? model : model.slice(slash + 1)).trim().toLowerCase();
+}
+
+/** Infer the canonical pricing provider name from a model identifier. */
+export function inferPricingProvider(model: string): string {
+  const trimmed = model.trim().toLowerCase();
+  const slash = trimmed.indexOf("/");
+  if (slash !== -1) {
+    const prefix = trimmed.slice(0, slash);
+    if (prefix in PROVIDER_ALIASES) return PROVIDER_ALIASES[prefix]!;
+    if (CORE_PROVIDERS.includes(prefix)) return prefix;
+  }
+  const id = slash === -1 ? trimmed : trimmed.slice(slash + 1);
+  if (id.startsWith("claude-")) return "anthropic";
+  if (
+    id.startsWith("gpt-") ||
+    id.startsWith("chatgpt-") ||
+    id.startsWith("codex-") ||
+    /^o[134]($|[-_.])/.test(id) ||
+    id.startsWith("text-embedding-") ||
+    id.startsWith("davinci") ||
+    id.startsWith("babbage") ||
+    id.startsWith("whisper") ||
+    id.startsWith("tts-") ||
+    id.startsWith("dall-e")
+  ) {
+    return "openai";
+  }
+  if (
+    id.startsWith("gemini-") ||
+    id.startsWith("gemma-") ||
+    id.startsWith("learnlm-") ||
+    id.startsWith("imagen-") ||
+    id.startsWith("veo-")
+  ) {
+    return "gemini";
+  }
+  if (id.startsWith("grok-")) return "grok";
+  if (id.startsWith("kimi-") || id.startsWith("moonshot-")) return "kimi";
+  if (id.startsWith("glm-")) return "zai";
+  if (id.startsWith("deepseek-")) return "deepseek";
+  if (id.startsWith("qwen")) return "qwen";
+  if (
+    id.startsWith("mistral") ||
+    id.startsWith("mixtral") ||
+    id.startsWith("codestral") ||
+    id.startsWith("pixtral") ||
+    id.startsWith("ministral") ||
+    id.startsWith("magistral")
+  ) {
+    return "mistral";
+  }
+  if (id.startsWith("minimax")) return "minimax";
+  if (id.startsWith("llama") || id.startsWith("meta-llama")) return "meta";
+  if (id.startsWith("command") || id.startsWith("c4ai-")) return "cohere";
+  if (id.startsWith("sonar") || id.startsWith("pplx-")) return "perplexity";
+  return "other";
+}
+
+/** Normalise a gateway or tool provider string to its canonical pricing provider name. */
+export function normalisePricingProvider(rawProvider: string, model: string): string {
+  const cleaned = rawProvider.trim().toLowerCase();
+  if (!cleaned) return inferPricingProvider(model);
+  return PROVIDER_ALIASES[cleaned] ?? cleaned;
+}
+
+function providerRank(provider: string): number {
+  const idx = CORE_PROVIDERS.indexOf(provider);
+  if (idx !== -1) return idx;
+  if (provider === "other") return CORE_PROVIDERS.length + 1;
+  return CORE_PROVIDERS.length;
+}
+
+function compareProviders(a: string, b: string): number {
+  const diff = providerRank(a) - providerRank(b);
+  return diff !== 0 ? diff : a.localeCompare(b);
+}
+
+/** Extract distinct (provider, model) pairs from a gateway model usage view. */
+export function extractUsageObservedModels(view: GatewayModelUsageView | undefined): ObservedModel[] {
+  if (!view || !view.configured || view.error) return [];
+  const seen = new Set<string>();
+  const out: ObservedModel[] = [];
+  for (const row of view.rows) {
+    if (!row.model || !row.model.trim()) continue;
+    const model = row.model.trim();
+    const key = `${row.provider}\0${model.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ provider: row.provider, model });
+  }
+  return out;
+}
+
+/** Extract distinct (provider, model) pairs from a gateway models-check report. */
+export function extractCatalogueObservedModels(report: ModelsCheckReport | undefined): ObservedModel[] {
+  if (!report) return [];
+  const seen = new Set<string>();
+  const out: ObservedModel[] = [];
+  const push = (provider: string, model: string) => {
+    const trimmed = model.trim();
+    if (!trimmed) return;
+    const key = `${provider}\0${trimmed.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ provider, model: trimmed });
+  };
+  for (const entry of report.entries) {
+    for (const model of entry.upstream.models) push(entry.provider, model);
+    for (const app of entry.apps) {
+      for (const model of app.list.models) push(entry.provider, model);
+    }
+  }
+  return out;
+}
+
+function lookupChatPrice(
+  id: string,
+  litellmPrices: Readonly<Record<string, readonly [number, number, number, number]>>,
+): { price: ListModelPrice; source: "litellm" | "fallback" } | undefined {
+  const fetched = litellmPrices[id];
+  if (fetched) {
+    return {
+      price: {
+        usdPer1mInput: fetched[0],
+        usdPer1mOutput: fetched[1],
+        usdPer1mCacheRead: fetched[2],
+        usdPer1mCacheWrite: fetched[3],
+      },
+      source: "litellm",
+    };
+  }
+  const fallback = CHAT_MODEL_PRICES[id];
+  if (fallback) return { price: fallback, source: "fallback" };
+  return undefined;
+}
+
+function resolveChatModelTarget(
+  rawModel: string,
+  litellmPrices: Readonly<Record<string, readonly [number, number, number, number]>>,
+): string {
+  const normalised = normaliseChatModelId(rawModel);
+  if (lookupChatPrice(normalised, litellmPrices)) return normalised;
+  if (normalised.startsWith("gemini-")) {
+    const unsuffixed = normalised.replace(/-(low|medium|high)$/, "");
+    if (unsuffixed !== normalised) {
+      const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
+      if (lookupChatPrice(target, litellmPrices)) return target;
+    }
+  }
+  return normalised;
+}
+
+/** Build the resolved pricing table from LiteLLM cache, built-in fallbacks, aliases, and live observed models. */
+export function buildPricingResponse(
+  snapshot: { fetchedAt: number; prices: Readonly<Record<string, readonly [number, number, number, number]>> },
+  observedModels: readonly ObservedModel[] = [],
+): PricingResponse {
+  const rows = new Map<string, PricingModelRow>();
+  const setRow = (row: PricingModelRow) => {
+    rows.set(`${row.provider}\0${row.model.toLowerCase()}`, row);
+  };
+
+  // 1. Live LiteLLM prices (primary chat lookup).
+  for (const [model, tuple] of Object.entries(snapshot.prices)) {
+    const provider = inferPricingProvider(model);
+    setRow({
+      model,
+      provider,
+      inputPer1M: tuple[0],
+      outputPer1M: tuple[1],
+      cacheReadPer1M: tuple[2],
+      cacheWritePer1M: tuple[3],
+      source: "litellm",
+    });
+  }
+
+  // 2. Built-in chat fallback table (kept when LiteLLM has no entry).
+  for (const [model, price] of Object.entries(CHAT_MODEL_PRICES)) {
+    const provider = inferPricingProvider(model);
+    const key = `${provider}\0${model.toLowerCase()}`;
+    if (rows.has(key)) continue;
+    setRow({
+      model,
+      provider,
+      inputPer1M: price.usdPer1mInput,
+      outputPer1M: price.usdPer1mOutput,
+      cacheReadPer1M: price.usdPer1mCacheRead,
+      cacheWritePer1M: price.usdPer1mCacheWrite,
+      source: "fallback",
+    });
+  }
+
+  // 3. Built-in chat model aliases.
+  for (const [alias, target] of Object.entries(CHAT_MODEL_ALIASES)) {
+    const provider = inferPricingProvider(alias);
+    const resolved = lookupChatPrice(target, snapshot.prices);
+    setRow({
+      model: alias,
+      provider,
+      inputPer1M: resolved ? resolved.price.usdPer1mInput : null,
+      outputPer1M: resolved ? resolved.price.usdPer1mOutput : null,
+      cacheReadPer1M: resolved ? resolved.price.usdPer1mCacheRead : null,
+      cacheWritePer1M: resolved ? resolved.price.usdPer1mCacheWrite : null,
+      source: resolved ? "alias" : "unpriced",
+      resolvedTo: target,
+    });
+  }
+
+  // 4. Z.AI authoritative table (gateway estimateCost uses ZAI_MODEL_PRICES directly for zai).
+  for (const [model, price] of Object.entries(ZAI_MODEL_PRICES)) {
+    setRow({
+      model,
+      provider: "zai",
+      inputPer1M: price.cost_per_1m_in,
+      outputPer1M: price.cost_per_1m_out,
+      cacheReadPer1M: price.cost_per_1m_in_cached,
+      cacheWritePer1M: price.cost_per_1m_in,
+      source: "fallback",
+    });
+  }
+
+  // 5. OpenCode Go table and aliases.
+  for (const [model, price] of Object.entries(OPENCODE_GO_MODEL_PRICES)) {
+    setRow({
+      model,
+      provider: "opencode",
+      inputPer1M: price.cost_per_1m_in,
+      outputPer1M: price.cost_per_1m_out,
+      cacheReadPer1M: price.cost_per_1m_in_cached,
+      cacheWritePer1M: price.cost_per_1m_out_cached > 0 ? price.cost_per_1m_out_cached : price.cost_per_1m_in,
+      source: "fallback",
+    });
+  }
+  for (const [alias, target] of Object.entries(OPENCODE_GO_MODEL_ALIASES)) {
+    const price = OPENCODE_GO_MODEL_PRICES[target];
+    setRow({
+      model: alias,
+      provider: "opencode",
+      inputPer1M: price ? price.cost_per_1m_in : null,
+      outputPer1M: price ? price.cost_per_1m_out : null,
+      cacheReadPer1M: price ? price.cost_per_1m_in_cached : null,
+      cacheWritePer1M: price ? (price.cost_per_1m_out_cached > 0 ? price.cost_per_1m_out_cached : price.cost_per_1m_in) : null,
+      source: price ? "alias" : "unpriced",
+      resolvedTo: target,
+    });
+  }
+
+  // 6. AWS Bedrock on-demand table.
+  for (const [model, price] of Object.entries(AWS_BEDROCK_MODEL_PRICES)) {
+    setRow({
+      model,
+      provider: "bedrock",
+      inputPer1M: price.usdPer1mInput,
+      outputPer1M: price.usdPer1mOutput,
+      cacheReadPer1M: price.usdPer1mCacheRead,
+      cacheWritePer1M: price.usdPer1mCacheWrite,
+      source: "fallback",
+    });
+  }
+
+  // 7. Models seen in recent live usage or the gateway models catalogue.
+  for (const observed of observedModels) {
+    const model = observed.model.trim();
+    if (!model) continue;
+    const provider = normalisePricingProvider(observed.provider, model);
+    const key = `${provider}\0${model.toLowerCase()}`;
+    if (rows.has(key)) continue;
+
+    if (provider === "zai") {
+      const norm = stripModelPrefix(model);
+      const zaiPrice = ZAI_MODEL_PRICES[norm];
+      if (zaiPrice) {
+        if (norm !== model.toLowerCase()) {
+          setRow({
+            model,
+            provider,
+            inputPer1M: zaiPrice.cost_per_1m_in,
+            outputPer1M: zaiPrice.cost_per_1m_out,
+            cacheReadPer1M: zaiPrice.cost_per_1m_in_cached,
+            cacheWritePer1M: zaiPrice.cost_per_1m_in,
+            source: "alias",
+            resolvedTo: norm,
+          });
+        }
+        continue;
+      }
+      setRow({
+        model,
+        provider,
+        inputPer1M: null,
+        outputPer1M: null,
+        cacheReadPer1M: null,
+        cacheWritePer1M: null,
+        source: "unpriced",
+      });
+      continue;
+    }
+
+    if (provider === "opencode") {
+      const norm = normaliseOpencodeGoModelId(model);
+      const goPrice = OPENCODE_GO_MODEL_PRICES[norm];
+      if (goPrice) {
+        if (norm !== model.toLowerCase()) {
+          setRow({
+            model,
+            provider,
+            inputPer1M: goPrice.cost_per_1m_in,
+            outputPer1M: goPrice.cost_per_1m_out,
+            cacheReadPer1M: goPrice.cost_per_1m_in_cached,
+            cacheWritePer1M: goPrice.cost_per_1m_out_cached > 0 ? goPrice.cost_per_1m_out_cached : goPrice.cost_per_1m_in,
+            source: "alias",
+            resolvedTo: norm,
+          });
+        }
+        continue;
+      }
+    }
+
+    const target = resolveChatModelTarget(model, snapshot.prices);
+    const resolved = lookupChatPrice(target, snapshot.prices);
+    if (resolved) {
+      const isAliased = target !== model.toLowerCase();
+      setRow({
+        model,
+        provider,
+        inputPer1M: resolved.price.usdPer1mInput,
+        outputPer1M: resolved.price.usdPer1mOutput,
+        cacheReadPer1M: resolved.price.usdPer1mCacheRead,
+        cacheWritePer1M: resolved.price.usdPer1mCacheWrite,
+        source: isAliased ? "alias" : resolved.source,
+        ...(isAliased ? { resolvedTo: target } : {}),
+      });
+    } else {
+      setRow({
+        model,
+        provider,
+        inputPer1M: null,
+        outputPer1M: null,
+        cacheReadPer1M: null,
+        cacheWritePer1M: null,
+        source: "unpriced",
+      });
+    }
+  }
+
+  const models = [...rows.values()].sort(
+    (a, b) => compareProviders(a.provider, b.provider) || a.model.localeCompare(b.model),
+  );
+  const providers = [...new Set(models.map((m) => m.provider))].sort(compareProviders);
+
+  let litellmCount = 0;
+  let fallbackCount = 0;
+  let aliasCount = 0;
+  let unpricedCount = 0;
+  for (const m of models) {
+    if (m.source === "litellm") litellmCount++;
+    else if (m.source === "fallback") fallbackCount++;
+    else if (m.source === "alias") aliasCount++;
+    else unpricedCount++;
+  }
+
+  return {
+    fetchedAt: snapshot.fetchedAt > 0 ? new Date(snapshot.fetchedAt).toISOString() : null,
+    litellmUrl: MODEL_PRICES_URL,
+    litellmCount,
+    fallbackCount,
+    aliasCount,
+    unpricedCount,
+    providers,
+    models,
+  };
+}
+
+const LIVE_MODELS_CACHE_MS = 60_000;
+
+/** Register read-only GET /api/pricing on the console Hono app. */
+export function registerPricingRoutes(app: Hono, deps: PricingRouteDeps = {}): void {
+  let cachedUsage: { at: number; models: readonly ObservedModel[] } | undefined;
+
+  const readLiveUsage = async (): Promise<readonly ObservedModel[]> => {
+    if (!deps.liveUsageModels) return [];
+    const now = Date.now();
+    if (cachedUsage && now - cachedUsage.at < LIVE_MODELS_CACHE_MS) return cachedUsage.models;
+    const models = await deps.liveUsageModels().catch(() => []);
+    cachedUsage = { at: now, models };
+    return models;
+  };
+
+  app.get("/api/pricing", async (c) => {
+    const source = deps.priceSource ?? modelPriceSource;
+    const snapshot = source ? source.snapshot() : { fetchedAt: 0, prices: {} };
+    const [usageModels, catalogueModels] = await Promise.all([
+      readLiveUsage(),
+      deps.liveCatalogueModels ? deps.liveCatalogueModels().catch(() => []) : Promise.resolve([]),
+    ]);
+    const payload = buildPricingResponse(snapshot, [...usageModels, ...catalogueModels]);
+    return c.json(payload, 200, { "cache-control": "no-store" });
+  });
+}

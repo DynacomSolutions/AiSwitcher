@@ -20,6 +20,7 @@ import { runScanIsolated, stopScanWorkers, stopUsageSnapshotSampler, warmUsageCa
 import type { ResetExpiryNotifier } from "./reset-expiry-push.ts";
 import { isAisLive, isLiveImageUser, noteLiveFeatureDisabled } from "../shared/live-mode.ts";
 import { warmLimitsThenReady } from "./limits-warm.ts";
+import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { ServerLifecycle, stopServerAfterDrain, trackResponseBody } from "./lifecycle.ts";
 
 export interface ServeOptions {
@@ -300,6 +301,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   });
 
   if (options.managed !== false) {
+    startModelPriceRefresh();
     warmUsageCaches();
     gatewayEnsure.start();
     const actualPort = server.port ?? port;

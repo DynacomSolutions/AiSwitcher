@@ -81,7 +81,7 @@ export const OPENCODE_GO_MODEL_PRICES: Record<string, ModelTokenPrice> = {
  * an alias: pricing it at models.dev's placeholder $0 valued the user's
  * entire Go-plan history at $1.44 while the plan itself billed ~$30 for
  * the same window (observed + corrected 2026-09-03). */
-const OPENCODE_GO_MODEL_ALIASES: Record<string, string> = {
+export const OPENCODE_GO_MODEL_ALIASES: Record<string, string> = {
   "ox-alpha": "glm-5.3-flash",
   "ox-alpha-free": "glm-5.3-flash",
   "x-preview-f": "glm-5.3-flash",
@@ -91,7 +91,7 @@ const OPENCODE_GO_MODEL_ALIASES: Record<string, string> = {
 /** Resolve an opencode-go model id to its priced entry: alias the stealth
  * codenames, then strip the "-free"/":free"/":global" suffixes opencode's
  * own normalizer strips (same rule, same source). */
-function normaliseOpencodeGoModelId(model: string): string {
+export function normaliseOpencodeGoModelId(model: string): string {
   const base = normaliseModelId(model).replace(/(-free|:free|:global)+$/, "");
   return OPENCODE_GO_MODEL_ALIASES[base] ?? base;
 }
@@ -245,7 +245,7 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   "gemini-3.8-flash": listPrice(0.75, 3.75, 0.075),
 };
 
-const CHAT_MODEL_ALIASES: Record<string, string> = {
+export const CHAT_MODEL_ALIASES: Record<string, string> = {
   "gemini-4-hydrogen-sonar": "gemini-4-hydrogen",
   "gemini-pro-orchestrator-neon": "gemini-4-neon",
 };
