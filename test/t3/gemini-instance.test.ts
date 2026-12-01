@@ -25,7 +25,7 @@ const ENV_NAMES = ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GEMINI_HOME"];
 const GATEWAY_ENV_NAMES = ["AGY_LLM_GATEWAY_URL", "GEMINI_HOME"];
 const GATE = "AIS_GATEWAY_AGY_PASSTHROUGH";
 const POD = { flavour: "pod" as const, binaryDir: "/opt/synthetic" };
-const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
+const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", style: "anthropic", target, state: "active" });
 // The 14 forms of the delta review of PR 1038. Each one holds a synthetic password or token in a pasted list. The text of no refused entry reaches the output.
 const POOL = app("agents-gemini", { kind: "pool" });
 const PIN = app("t3-gemini-org", { kind: "pin", identity: "org" });

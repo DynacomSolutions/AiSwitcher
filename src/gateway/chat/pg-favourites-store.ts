@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { CHAT_PROVIDERS, favId, MAX_FAVOURITES, type ChatProvider, type FavChange, type FavKey, type FavRefusal } from "../../browser/chat-protocol.ts";
+import { isFavProvider, favId, MAX_FAVOURITES, type FavChange, type FavKey, type FavProvider, type FavRefusal } from "../../browser/chat-protocol.ts";
 import { effectiveAt, type FavouriteApplied, type FavouriteList, type FavouriteStore } from "./favourites-store.ts";
 
 type Row = Record<string, unknown>;
@@ -68,8 +68,8 @@ export class PgFavouriteStore implements FavouriteStore {
     const seq = Number(head?.seq ?? 0);
     const rows = await this.sql.unsafe("SELECT provider, identity, model, at_ms FROM gateway_favourites WHERE present ORDER BY at_ms, seq");
     const items = rows
-      .filter((r: Row) => (CHAT_PROVIDERS as readonly unknown[]).includes(r.provider))
-      .map((r: Row) => ({ provider: r.provider as ChatProvider, identity: String(r.identity), model: String(r.model), at: Number(r.at_ms) }));
+      .filter((r: Row): r is Row & { provider: FavProvider } => isFavProvider(r.provider))
+      .map((r: Row & { provider: FavProvider }) => ({ provider: r.provider, identity: String(r.identity), model: String(r.model), at: Number(r.at_ms) }));
     return { epoch: String(head?.epoch ?? ""), seq, items };
   }
 }

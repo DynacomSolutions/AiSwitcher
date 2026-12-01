@@ -13,7 +13,7 @@ const ROOT = "https://gw.example/gateway";
 const TOKEN = "aisg_SYNTHETIC_FIXTURE_zcode";
 const ROTATED = "aisg_SYNTHETIC_FIXTURE_zcode_rotated";
 const ID = "t3-zai-pool-acp";
-const ZAI: GatewayApp = { name: "t3-zai-pool", provider: "zai", target: { kind: "pool" }, state: "active" };
+const ZAI: GatewayApp = { name: "t3-zai-pool", provider: "zai", style: "anthropic", target: { kind: "pool" }, state: "active" };
 const URL = `${ROOT}/t3-zai-pool`;
 let home: string;
 let ACP: string;

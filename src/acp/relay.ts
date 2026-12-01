@@ -86,6 +86,13 @@ export interface RelayOptions {
    * Undefined result: no change. For Kimi Code, ZCode and glm-acp-agent (src/browser/clients.ts).
    */
   browserEntry?: (session: { cwd?: string }) => Record<string, unknown> | undefined;
+  /**
+   * The agent shows a usage limit as a chat message and ends the turn with `end_turn` (agy, measured 1 Dec 2026, 1.5.20:
+   * `agent_message_chunk` "⚠ You've hit your usage limit (...). Resets at <ISO>Z." then `{"stopReason":"end_turn"}`).
+   * When the final message of a turn is such a text, the turn becomes a JSON-RPC error (so T3 never records it as
+   * completed) and the thread is snoozed and woken at the reset (limit-snooze.ts). On for agy only.
+   */
+  limitInMessage?: boolean;
 }
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
@@ -102,6 +109,48 @@ export function inTurnLimitNotice(resetIso: string): string {
 /** A permission answer quicker than this came from the client's mode, not from a person. */
 export const AUTO_ANSWER_MS = 250;
 const MESSAGE_MAX = 500;
+const MESSAGE_TAIL_MAX = 2000;
+/** The last line of a turn's message text: an optional warning sign, the gateway's limit sentence and its reset. */
+const LIMIT_LINE = /(?:^|\n)[ \t]*(?:⚠\uFE0F?[ \t]*)?(You['’]ve hit your [^\n]*\bResets at \d{4}-\d{2}-\d{2}T[\d:.]+Z\.)[ \t]*$/u;
+
+/** The usage-limit sentence that ends `tail` (the message text of one turn), or undefined. */
+export function limitTextAtEnd(tail: string | undefined): string | undefined {
+  if (tail === undefined) return undefined;
+  const m = LIMIT_LINE.exec(tail.trimEnd());
+  const text = m?.[1];
+  return text !== undefined && isLimitFailure({ text }) ? text : undefined;
+}
+
+const LIMIT_PREFIX = "You've hit your ";
+/** Longest text held back while it may still be the limit sentence (the real sentence is shorter). */
+const HOLD_MAX = 1000;
+
+/** Whether `rest` (the text after the prefix) can still become a limit kind: `usage`, `rate`, `weekly`, `<n>-hour`. */
+function couldBeLimitKind(rest: string): boolean {
+  if (["usage limit", "rate limit", "weekly limit"].some((k) => k.startsWith(rest))) return true;
+  const n = /^(\d+(?:\.\d+)?)([\s\S]*)$/.exec(rest);
+  return n !== null && ["-hour limit", " hour limit"].some((k) => k.startsWith(n[2] as string));
+}
+
+/**
+ * Whether the text of one agent message, seen so far, may still be the gateway limit sentence (an optional warning sign, then
+ * `You've hit your <kind> limit ... Resets at <ISO>Z.` on one line). True means the chunks are held back: either the text is a
+ * prefix of the sentence, or it is the complete sentence (only white space may follow). Any other text is released at once.
+ */
+export function mayBeLimitMessage(text: string): boolean {
+  if (text.length > HOLD_MAX) return false;
+  const norm = text.replace(/^\s*(?:⚠\uFE0F?\s*)?/u, "").replace(/\u2019/g, "'");
+  if (norm === "") return text.length <= 64;
+  if (LIMIT_PREFIX.startsWith(norm)) return true;
+  if (!norm.startsWith(LIMIT_PREFIX)) return false;
+  const rest = norm.slice(LIMIT_PREFIX.length);
+  const kind = /^(?:\d+(?:\.\d+)?[- ]hour|weekly|usage|rate) limit/.exec(rest);
+  if (!kind) return couldBeLimitKind(rest);
+  const body = rest.slice(kind[0].length);
+  if (/\bResets at \d{4}-\d{2}-\d{2}T[\d:.]+Z\.\s*$/.test(body)) return true;
+  if (/\bResets at \d{4}-\d{2}-\d{2}T[\d:.]+Z\.\s*\S/.test(body)) return false;
+  return !body.includes("\n");
+}
 
 /** Session updates that are output of the turn (text, thinking, tools, a plan). */
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
@@ -184,6 +233,14 @@ export class AcpRelay {
   /** The T3 MCP endpoint of a `session/new` request, until its answer gives the session id. */
   /** The latest `Resets at <ISO>Z` text seen in a session's message chunks (Grok shows its limit text there). */
   private readonly lastResetText = new Map<string, string>();
+  /** The tail of the message text of each session's open prompt (`limitInMessage` only). */
+  private readonly messageTail = new Map<string, string>();
+  /** The chunks of a message that may be the limit sentence, held back until it is clear (`limitInMessage` only). */
+  private readonly held = new Map<string, { lines: string[]; text: string }>();
+  /** Sessions in the middle of an agent message that was already let through. */
+  private readonly inMessage = new Set<string>();
+  /** Set by `answerPrompt` when it answered with the usage-limit error (the held chunks are then dropped). */
+  private limitAnswered = false;
   private readonly newSessions = new Map<string, McpEndpoint>();
   /** Question forms rewritten for the client, by request id, until the client answers. */
   private readonly forms = new Map<string, FormMap>();
@@ -295,6 +352,7 @@ export class AcpRelay {
     } catch {
       mark = undefined;
     }
+    this.messageTail.delete(sessionId);
     this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
   }
 
@@ -402,6 +460,10 @@ export class AcpRelay {
       const params = obj(msg.params);
       const kind = obj(params?.update)?.sessionUpdate;
       const sessionId = str(params?.sessionId);
+      if (this.opts.limitInMessage && sessionId !== undefined && kind === "agent_message_chunk" && this.promptOpen(sessionId)) {
+        const chunk = obj(obj(params?.update)?.content)?.text;
+        if (typeof chunk === "string") this.messageTail.set(sessionId, ((this.messageTail.get(sessionId) ?? "") + chunk).slice(-MESSAGE_TAIL_MAX));
+      }
       if (this.opts.limit && sessionId !== undefined && kind === "agent_message_chunk") {
         const text = str(obj(obj(params?.update)?.content)?.text);
         const found = text !== undefined ? /Resets at \d{4}-\d{2}-\d{2}T[\d:.]+Z/.exec(text)?.[0] : undefined;
@@ -414,7 +476,7 @@ export class AcpRelay {
           this.opts.log?.("acp-relay: the agent sent output with no prompt open (a turn it started itself)");
         }
       }
-      return [line];
+      return this.holdLimitChunks(sessionId, kind, params, line);
     }
     if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit) this.xaiPromptComplete(msg);
     if (msg.method === "session/request_permission") return this.permissionRequest(msg, line);
@@ -438,6 +500,55 @@ export class AcpRelay {
     const prompt = key !== undefined ? this.prompts.get(key) : undefined;
     if (key === undefined || !prompt) return [line];
     this.prompts.delete(key);
+    const held = this.held.get(prompt.sessionId);
+    this.held.delete(prompt.sessionId);
+    this.inMessage.delete(prompt.sessionId);
+    this.limitAnswered = false;
+    const answer = await this.answerPrompt(msg, prompt, line);
+    // Held chunks are the limit sentence only when the turn is answered with the usage-limit error: then T3 gets the error and no chat text.
+    return held && !this.limitAnswered ? [...held.lines, ...answer] : answer;
+  }
+
+  /**
+   * `limitInMessage`: the chunks that start an agent message are held back while the text may still be the gateway limit sentence,
+   * so that a limit never reaches the client as chat text. Other text is released at once, with the chunks held so far.
+   */
+  private holdLimitChunks(sessionId: string | undefined, kind: unknown, params: Json | undefined, line: string): string[] {
+    if (!this.opts.limitInMessage || sessionId === undefined || !this.promptOpen(sessionId)) return [line];
+    const held = this.held.get(sessionId);
+    if (kind !== "agent_message_chunk") {
+      // Any other update ends the message: what was held is not the final line.
+      this.held.delete(sessionId);
+      this.inMessage.delete(sessionId);
+      return held ? [...held.lines, line] : [line];
+    }
+    const chunk = obj(obj(params?.update)?.content)?.text;
+    if (typeof chunk !== "string") return held ? [...held.lines, line] : [line];
+    if (held) {
+      held.lines.push(line);
+      held.text += chunk;
+      if (mayBeLimitMessage(held.text)) return [];
+      this.held.delete(sessionId);
+      this.inMessage.add(sessionId);
+      return held.lines;
+    }
+    if (this.inMessage.has(sessionId)) return [line];
+    if (mayBeLimitMessage(chunk)) {
+      this.held.set(sessionId, { lines: [line], text: chunk });
+      return [];
+    }
+    this.inMessage.add(sessionId);
+    return [line];
+  }
+
+  /** The lines held back for every session: the process writes them when the agent ends, before it answers the open prompts. */
+  takeHeldLines(): string[] {
+    const out = [...this.held.values()].flatMap((h) => h.lines);
+    this.held.clear();
+    return out;
+  }
+
+  private async answerPrompt(msg: Json, prompt: Prompt, line: string): Promise<string[]> {
     const hadOutput = (this.output.get(prompt.sessionId) ?? 0) > prompt.outputAtStart;
     if (!this.promptOpen(prompt.sessionId)) this.output.delete(prompt.sessionId);
     if (hadOutput) this.busyAlone.delete(prompt.sessionId);
@@ -451,7 +562,19 @@ export class AcpRelay {
       this.opts.log?.(`acp-relay: prompt error given its reason (code ${String(described.code)})`);
       return [JSON.stringify({ ...msg, error: described })];
     }
+    const tail = this.messageTail.get(prompt.sessionId);
+    if (!this.promptOpen(prompt.sessionId)) this.messageTail.delete(prompt.sessionId);
     if (obj(msg.result)?.stopReason !== "end_turn") return [line];
+
+    const limitText = this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
+    if (limitText !== undefined) {
+      this.limitFailure(prompt.sessionId, limitText, 429);
+      this.limitAnswered = true;
+      this.opts.log?.("acp-relay: a usage limit shown as the final message, the turn is reported as an error");
+      const resetAt = resetFromText(limitText, this.now())?.toISOString();
+      const data = { source: ERROR_SOURCE, code: "usage_limit", status: 429, retryable: true, ...(resetAt !== undefined ? { resetAt } : {}) };
+      return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: redactText(limitText, MESSAGE_MAX), data } })];
+    }
 
     let outcome: TurnOutcome;
     try {

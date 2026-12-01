@@ -95,7 +95,7 @@ export function browserCell(p: string, clients: BrowserClient[] | undefined, has
 
 /** The T3 kinds a provider's instances can have (the plan of a pool app, in both Gemini forms). */
 const t3KindsOf = (provider: string): InstanceKind[] => {
-  const app = { name: `t3-${provider}-pool`, provider, target: { kind: "pool" as const }, state: "active" };
+  const app = { name: `t3-${provider}-pool`, provider, style: "anthropic", target: { kind: "pool" as const }, state: "active" };
   const kinds = [false, true].flatMap((geminiNative) => planT3Instances([app], { geminiNative }).map((i) => i.kind));
   return [...new Set(kinds)];
 };

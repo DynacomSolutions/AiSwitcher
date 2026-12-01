@@ -133,11 +133,12 @@ export class GeminiState {
 
   /** Ends the member-wide hold and the hold of one family (the family a served request belonged to). */
   clearHold(identity: string, family?: string): void {
-    this.clearScopedHold(identity);
-    if (family !== undefined) this.clearScopedHold(identity, family);
+    this.dropHold(identity);
+    if (family !== undefined) this.dropHold(identity, family);
   }
 
-  clearScopedHold(identity: string, family?: string): void {
+  /** Ends exactly one hold: the member-wide one, or the one of `family`. */
+  dropHold(identity: string, family?: string): void {
     this.holds.delete(GeminiState.key(identity, family));
   }
 

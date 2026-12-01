@@ -936,6 +936,16 @@ function geminiQuotaReset(bytes: Uint8Array, nowMs: number): { resetAtSec: numbe
   return relative !== undefined ? { resetAtSec: relative, resetSource: "quota_delay" } : undefined;
 }
 
+/** The model a `QUOTA_EXHAUSTED` ErrorInfo names in its metadata (the refusal is that model's own quota), or undefined. */
+export function geminiQuotaModel(bytes: Uint8Array): string | undefined {
+  for (const d of errorInfos(bytes)) {
+    if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
+    const m = d.metadata.model;
+    if (typeof m === "string" && m.trim() !== "") return m.trim();
+  }
+  return undefined;
+}
+
 export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | undefined {
   return geminiQuotaReset(bytes, nowMs)?.resetAtSec;
 }

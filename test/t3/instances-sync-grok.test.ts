@@ -19,7 +19,7 @@ const GROK_KEY = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828";
 let home: string;
 let secrets: string;
 let settingsPath: string;
-const app = (name: string, provider: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider, target, state: "active" });
+const app = (name: string, provider: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider, style: "anthropic", target, state: "active" });
 const pool = { kind: "pool" } as const;
 const APPS: GatewayApp[] = [app("t3-grok-pool", "grok", pool), app("t3-grok-org", "grok", { kind: "pin", identity: "org" })];
 /** Every native instance with the app its URL names. */

@@ -334,17 +334,19 @@ back; meeting it is the app's job.
   (`GROK_CHAT_PROXY_BASE`, the base of every bare app path) and the xAI API
   `https://api.x.ai/v1` (`GROK_XAI_BASE`). The app path prefix selects the host. See
   "grok, two upstream hosts" under "Extra routes".
-- **zai** (anthropic or openai): choose the style that matches your SDK. Z.ai serves both protocols
-  with one key, so the gateway routes a POST by its path family (`effectiveStyle` in `src/gateway/routes.ts`),
-  whatever the app's style is. `POST /chat/completions` and `/v1/chat/completions` go to
-  `https://api.z.ai/api/coding/paas/v4/chat/completions` (OpenAI error shape, `openai-chat` usage tap).
-  `POST /v1/messages` and `/v1/messages/count_tokens` go to `https://api.z.ai/api/anthropic` (Anthropic
-  error shape, `anthropic` tap). Any other path keeps the app's style, except the model list: `GET /models` and `GET /v1/models` of every zai app, either style, go to the OpenAI-compatible list (see "Z.ai in T3 Code"). This lets the
-  T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI chat client) use the Anthropic-style pool app
-  `agents-zai` without a style change on the app. Before this rule the request went to
-  `.../api/anthropic/chat/completions`, no usage tap read the SSE, and glm-acp-agent stopped with
-  `Incomplete model stream: no supported terminal reason`. Kimi has no such rule: its apps keep one style. (30 Nov 2026: the
-  Z.ai T3 instance now runs the ZCode CLI, which sends `/v1/messages`, the Anthropic family; see "Z.ai in T3 Code: the ZCode CLI".)
+- **zai** (anthropic or openai): choose the style that matches your client. The gateway forwards inference by app, never
+  by request path (owner rule: it is a proxy to the original APIs, not a custom harness). An Anthropic-style app sends
+  inference requests to `https://api.z.ai/api/anthropic`. An OpenAI-style app sends inference requests to
+  `https://api.z.ai/api/coding/paas/v4`. The app style also picks the usage tap and the error shape. Model listing is
+  the one exception: `GET /models` and `GET /v1/models` of every zai app, either style, go to the OpenAI-compatible list
+  (`https://api.z.ai/api/coding/paas/v4/models`, see "Z.ai in T3 Code"). The T3 ACP instance `t3-zai-<x>-acp` runs the
+  ZCode CLI (`anthropic-messages`, calling `/v1/messages`, see "Z.ai in T3 Code: the ZCode CLI") and uses an
+  Anthropic-style app, as do Claude Code sessions that use Z.AI in Anthropic style (`/v1/messages`, the Claude usage
+  routes and the `/api/monitor/*` account calls). Until 30 Nov 2026 the gateway picked the upstream from the request
+  path, so the Anthropic-style pool app `agents-zai` served the earlier `glm-acp-agent` instance. That rule
+  (`effectiveStyle`, `zaiPathFamily`) is removed: a chat completions POST on an Anthropic-style app now goes to the
+  Anthropic base, and Z.AI answers what it answers. Kimi has no such rule: its apps keep one style. Tests:
+  `test/gateway/zai-by-app.test.ts`.
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
@@ -778,14 +780,36 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
     with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
     Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
-    A quota hold belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
+    **Per-model quota (1 Dec 2026).** A `QUOTA_EXHAUSTED` whose ErrorInfo names its model (`metadata.model`) limits that model alone: the hold key is
+    the model id (the hold row's `family` shows it), other models still go to the member, and the false-429 downgrade does not apply (the aggregate
+    summary cannot overrule Google's own reset). Its reset is Google's `quotaResetTimeStamp`, else `quotaResetDelay`.
+    When no member can serve the model, the answer's "Resets at" is the earliest reset at which a member can serve THAT model: a member under its
+    reserve is held only by its own holds (Google's per-model reset, or a short rate hold), never by the 5-hour window; a member over its reserve is
+    held by its window. An answer decided by a per-model quota hold says `You've hit your rate limit (AIS gateway: Google limits model <m> on every pool member for
+    now; ...)`, so the ACP relay snoozes the thread only until that short reset (it reads `rate` like `usage`).
+    A quota hold without a model name belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
     family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
     check reads only the windows of that family; a full window of another family does not hide room.
-    Holds, the backoff and the credit balances are in memory per replica, as the Claude and Codex holds are, and are NOT in the shared store.
-    `GET /limits` answers from one replica, so it shows only the holds and credit line that replica saw. To make that visible, every hold row
-    and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
-    only". Sharing holds across replicas is not built. Hold rows include `providerObservedAt`, `providerReset` and
-    `providerRetry` when available. `until` is the gateway's hold deadline. Each provider time includes its source.
+    Gemini holds are shared by the replicas (1 Dec 2026; `hold-share.ts`, `hold-sync.ts`, table `provider_holds`, migration 0028). A replica that gets a
+    refusal writes the hold (the opaque key of its own hold map, the kind `quota` or `rate`, the reason, the family and the remaining time by the
+    database clock; no token, body or message text). Each replica starts a read of the table at most every 2 s, on a good or a failed read. Only its first read after start-up can make a
+    request wait (1.5 s at most). Later reads run in the background, so a request never waits for the table. A replica takes every hold that is
+    longer than its own at its next read, so another replica can still send one call that Google refuses in the up to 2 s before the hold arrives.
+    After that, no replica sends that call to Google until the reset. A shared hold of quota also counts as proven quota, and a local credential hold is never replaced by one.
+    Writes of one key run in order, and a row keeps the later end: only a `false_429` write may shorten it. A hold that another replica shortens (the "false 429" path) is shortened here too. A member that
+    serves again removes the row, and the other replicas drop their copy at their next read. Fail-open: a failed or slow table leaves the local holds as
+    they are (`ais_gateway_hold_share_errors_total{op}` counts it). Each replica still probes a long quota hold once per 5 min, from the time it took the hold.
+    The backoff after a `503 MODEL_CAPACITY_EXHAUSTED` and the credit balances stay in memory per replica. `GET /limits` answers from one replica; the hold rows
+    it shows (also the ones taken from the table) carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X only".
+    Hold rows include `providerObservedAt`, `providerReset` and `providerRetry` when available. `until` is the gateway's hold deadline. Each provider time includes its source.
+    Metric `ais_gateway_gemini_refusals_total{app,model,kind}` counts every Gemini 429 from Google by app and model (kind `quota` or `rate`). `model` is a model of the app's live pool list, else `other`.
+  - *Where the flash-lite calls come from (1 Dec 2026, proved on `agy` 1.5.20 with a local stand-in gateway, no real account).* `agy acp` names a
+    conversation with a small call to a flash-lite model: no tools, a system prompt of about 660 characters ("conversation title generator"), the
+    first user message as its only content, one call for each new conversation (a loaded conversation does not repeat it). It goes out as
+    `/v1beta/models/<flash-lite id>:streamGenerateContent`, so on a pool app it counts against the flash-lite quota and not against the main model.
+    The env var `AGY_LLM_GATEWAY_TIER_FLASH_LITE=<model id>` moves that tier to another model (proved: the title call then goes to the named model;
+    `AGY_LLM_GATEWAY_TIER_FLASH` and `AGY_LLM_GATEWAY_TIER_PRO` exist for the other tiers). agy has no setting that turns the title call off. The T3 pod
+    launch env (`.cluster`, `agent-runtime`) is where the variable belongs; whether to set it, and to which model, is an owner choice.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
     `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
@@ -1038,6 +1062,11 @@ speech call is not a model call); the daily token cap does.
   lines a second, no header value). The probe (`isProbeTarget`) is exempt by exact match only (loopback literal or `localhost`, and
   the gateway port) AND only when the client peer address is itself loopback; it dials the loopback literal. Any other loopback
   target, or the probe target from a non-loopback peer, is refused.
+  `::1` is refused with the label `loopback` (also when the proxy's own interface list holds it); the other refused addresses keep their labels.
+  **Refusal counter** (row 23.466): every refused CONNECT adds 1 to `ais_gateway_connect_refused_total{reason}` (also when its log line is
+  suppressed). The reasons are a fixed set (`CONNECT_REFUSAL_LABELS`): `private` (every refused address class), `node` (operator list and own
+  interfaces), `bad-host`, `agy-allowlist`, `agy-blocked`, `no-deny-list`, `unresolved` (the 502) and `other`. Every reason is present at 0 on a
+  replica that runs a CONNECT proxy, so an alert can use `increase()`; the series is absent when no CONNECT proxy is configured.
   **agy allowlist** (default deny): the proxy user `agy` may tunnel only to `AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS` (exact names or
   `*.suffix`, never an address; default EMPTY); any other host is `403`, and the three blocked hosts stay `502` even when listed (also in upper case or with one trailing dot; a host that is empty, still ends with a dot or holds `..` gets `400` `bad-host` for every client).
   Proof of the empty default (a probe run of agy 1.5.20 against a logging proxy that refuses every tunnel: its only tunnel request is
@@ -1182,8 +1211,7 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
   agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.
 - **Provider file.** `<folder>/.zcode/v2/provider_config.json` (mode 0600): provider `ais-gateway`, `access.type: "api-key"`
   with the app token, `api.type: "anthropic-messages"` and `api.baseUrl: <proxy>/<app>`. ZCode then calls
-  `POST <proxy>/<app>/v1/messages` with the token, which every zai app serves whatever its style (`zaiPathFamily`), so no new
-  gateway app is needed. The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
+  `POST <proxy>/<app>/v1/messages` with the token, which requires an `anthropic`-style `zai` app (the gateway forwards by app style only, never by request path). The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
   output limits): the sync reads them when it is given `fetch` (the live sync is), and `ais gateway t3-models` and the profile-sync
   daemon keep them equal later. When the gateway does not answer, the lists of a file that has models stay. A file with none makes no
   entry and moves no old one (`skipped`): there is no built-in list, and the bridge would use a vendor default model. Other rules and keys
@@ -1304,6 +1332,46 @@ directory (`~/.ais/t3/acp-<hash>`). T3 Code itself is not changed.
 - `ais gateway t3-acp --remove` takes the override out (a ZCode instance gets its original launcher back) and deletes the
   launchers.
 
+### Gemini (agy) usage limit: snooze and wake (row 24.507)
+
+Fault, 1 Dec 2026: a T3 Gemini thread (native `antigravity` driver, a `delegate_task` child) ended its run as "completed". Its final
+message was the gateway limit text. Nothing snoozed the thread or woke it at the reset, and the parent got the limit text as the result.
+
+Where the text comes from (measured with the real `agy` 1.5.20 against a stub gateway, 1 Dec 2026):
+
+- The gateway makes it: `limitMessage` in `src/gateway/native-limit.ts` (`You've hit your usage limit (AIS gateway: ...; resets ...). Resets at <ISO>Z.`),
+  sent as a Gemini-shaped `429 RESOURCE_EXHAUSTED` with a `RetryInfo` entry.
+- agy turns that answer into a chat message and ends the turn normally. The ACP stream holds
+  `agent_message_chunk` `"\n⚠ You've hit your usage limit (...). Resets at <ISO>Z.\n"` and then `{"stopReason":"end_turn"}`. There is no ACP error.
+- A Google-shaped `QUOTA_EXHAUSTED` answer does not help: agy then shows `You have exhausted your quota on this model.` with no reset time,
+  and still ends with `end_turn`. So the gateway answer shape cannot fix this.
+- T3's own native driver finds a failed agy turn only by reading agy's local session log (`<profile>/antigravity-acp/conversations/<session>.db`).
+  agy runs in an agent pod, and the T3 pod cannot read that file. T3 then sees `end_turn` and records a completed run. The log text
+  (`RESOURCE_EXHAUSTED (code 429): ...`) has no `quotaResetTimeStamp` or `retryDelay`, so T3 would have no reset time even with the file.
+
+The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for `ais __acp_relay agy ...`):
+
+- It keeps the tail of the message text of each open prompt. When the prompt ends with `end_turn` and the last line is the gateway
+  limit sentence (an optional `⚠`, `You've hit your <5-hour|weekly|usage|rate> limit ... Resets at <ISO>Z.`), the answer becomes a JSON-RPC error
+  (`-32603`, message is the limit sentence, `data.code` `usage_limit`, `data.resetAt`). T3 records a failed run, never a completed one.
+  A limit sentence in the middle of an answer, or without the reset, is never read.
+- **No chat text (1 Dec 2026).** The gateway already answers this case with an HTTP `429` Gemini error (`RESOURCE_EXHAUSTED` plus `RetryInfo` of
+  the reset), not a 200 stream, and agy 1.5.20 still turns it into chat text. So the relay holds back the chunks that start an agent message
+  while the text may still be the limit sentence (`mayBeLimitMessage`: a prefix of `You've hit your <kind> limit ... Resets at <ISO>Z.`, or the
+  whole sentence). Other text is released at once, with the chunks held so far, in order. When the turn then ends with the sentence as its last
+  line, the held chunks are dropped and T3 gets only the JSON-RPC error. Held chunks of any other turn end, a tool call or an agent exit are
+  written before the next line, so no text is lost.
+- The same call runs the snooze of row 5.246 (`src/acp/limit-snooze.ts`): `t3_thread_organize` snooze until the reset, and a `schedule_task`
+  resume at the reset plus 30 s, bound to the thread. A reset in the past, or more than 8 days away, snoozes and resumes nothing.
+- A child that a coordinator or person started (`relationshipToParent` `subagent` with `delegatedFrom` set, or a creation source other than `provider`)
+  keeps its resume: the resume goes to the child itself, and the parent gets the child's real result when the child finishes. Only a
+  provider-native subagent (made by the agent itself, creation source `provider`) loses the resume, because that resume would wake the parent.
+
+Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
+(`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
+the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
+That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
+
 ### Codex usage limits on a folder
 
 `ais gateway codex-home <dir>...` sets up Codex folders (CODEX_HOME, for example T3 Code's) that run through the gateway
@@ -1315,8 +1383,12 @@ so Codex and `codex app-server` show real limits. It reads the app from the fold
   non-empty signature segment: codex 0.145 rejects an empty one);
 - sets top-level `chatgpt_base_url = "<base>/<app>/backend-api"` in config.toml and `requires_openai_auth = true` on the
   provider, and removes `[model_providers.ais-gateway.auth]` (codex refuses provider auth combined with
-  `requires_openai_auth`); every other key survives; reruns change nothing;
+  `requires_openai_auth`);
+- sets `features.apps = false` for the gateway home. The placeholder login grants model and limit access through AIS.
+  The built-in ChatGPT Apps server needs a ChatGPT session. Direct Codex logins can still use their own Apps;
 - registers the folder in `~/.ais/gateway-codex-homes.json`.
+
+Run the command again for existing gateway homes. A full `ais gateway t3-instances sync` updates T3's managed Codex homes.
 
 `app add` and `app rotate` then rewrite `auth.json` in every registered folder of that app and report the count (never the
 token); a failure there is reported and never hides the minted-token message. `--check` writes nothing and reports each
@@ -1572,6 +1644,8 @@ Gateway. One list for the gateway owner, in `gateway_favourites` (migration `001
 
 Extension. The service worker owns the stars (`ChatHub`): the panel sends `ais-chat-favourite`, the worker sends the change to the gateway, saves the list in `chrome.storage.local` (`chatFavourites`, with `chatFavouritesSynced` for the last gateway list) and follows `chat.fav.list` live. After each connect the first list is merged once with the local one: a local star the gateway never reported goes up, and a star taken away offline is removed at the gateway. Offline the star stays local and goes up on the next connect.
 
+Gemini stars sync between native and ACP T3 instances through the gateway. AIS sends `scope=all` on daemon API requests and checks for `"scope": "all"` in the reply. The gateway shows only chat providers to Chrome clients and to daemon clients that omit this query parameter. A sync against an older gateway keeps Gemini stars and pending changes locally until the gateway supports them.
+
 Host: `ais t3 favourites sync [--once] [--t3-home=<dir>]`. It reads the gateway list, sends the stars made in T3 since the last run, and makes T3's mapped favourites equal to the gateway list. It changes only the `favorites` key, writes next to the file and renames (mode and owner kept, the indent and the final newline kept), and does nothing when the file is already right, so the file event of its own write ends the loop. When T3 writes the file during a round, the round starts again: the write checks the text, then the size, inode and modification time, just before the rename (a rename cannot be made conditional, so a write inside the last microseconds can still be lost, and the next round sends the star again). A `settings.json` that is a symlink is written through: the temp file goes next to the link target and the link stays. The file goes through `JSON.parse` and `JSON.stringify`, which normalises CRLF, escapes, the key order of integer-like keys and number forms; T3 files carry none of these. The folder watch sees only writes in the `userdata` folder, so a target in another folder is picked up by the 60 s poll. A favourite whose instance AIS does not map stays where it is and is never sent. A removal in T3 is found by comparing with the last sync, kept in `~/.ais/state/t3-favourites/<home hash>.json`. The long-running mode watches the settings folder, holds a long poll at the gateway and polls every 60 s as a backup. The profile-sync daemon runs it for the T3 home of this host (`T3CODE_HOME`, else `~/.t3`) when `AIS_GATEWAY_ADMIN_URL` and `AIS_GATEWAY_ADMIN_TOKEN` are set (environment or `~/.secrets`). Cluster T3 pods run `ais t3 favourites sync` as a sidecar, as described in "Sidecar in a cluster T3 pod" below.
 
 Pool key migration. A pool star is `{provider, "@pool", model}` everywhere. The side panel marks a pool row from the catalogue (`kind: "pool"`, set by the gateway from its identity registry) and stars it under `@pool`; a pick on that row still names the real pool. An older release kept pool stars under the real pool name. The gateway moves them: when the favourites service starts it reads the pool names from the catalogue (`ChatCatalog.pools()`), and for each present star of a pool it adds the `@pool` star with the time of the old one and removes the old star, in one store call (one lock, one list version step), so no star is lost. It retries every 60 s until the catalogue is readable, and a second replica that runs it changes nothing. While it runs, a change that names a pool by its real name (an older host or panel) is stored under `@pool`. The host sync and the extension cache need no step of their own: the host sees the old key leave the gateway list and the new key arrive, and its own key for the pool instance is already the new one, so it sends no removal and no add back; the extension drops the cached old key when the gateway list lacks it (it is in the last synced list, so it is not sent up again). A host that still runs an older release reads the new key as unknown and drops that pool star from its T3 file until it is updated; the gateway list keeps it.
@@ -1584,11 +1658,13 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `t3-<claude, codex>-<identity>` | claude, codex | `<identity>` |
 | `t3-<kimi, zai>-<identity>-acp` | kimi, zai | `<identity>` |
 | `t3-grok-<identity>` (an old `-acp` twin still maps until the sync removes it) | grok | `<identity>` |
+| `t3-gemini-<identity>` with or without `-acp` | gemini | `<identity>` |
 | `t3-opencode-<identity>` | opencode | `<identity>` |
 | `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
+| `t3-gemini-pool` with or without `-acp` | gemini | `@pool` |
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
-Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi and Z.ai use ACP. Gemini supports native and ACP modes as described above. Grok uses the native `grok` driver. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi and Z.ai use ACP. A Z.ai ACP instance runs the ZCode CLI (`anthropic-messages`) and uses the anthropic-style app of its pool or identity, because the gateway forwards inference by app style. When the list holds both styles for one pool or identity, the anthropic-style app wins the instance. When it holds only an OpenAI-style zai app, the plan still names the instance, so nothing removes it, and the sync reports it as skipped with the reason and changes nothing. Gemini supports native and ACP modes as described above. Grok uses the native `grok` driver. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
 Order in T3 Code (pools first). T3 Code 0.1.7 has no order field and no collapse, hide or group flag for a provider instance. It sorts the provider list by display name. The key order of `providerInstances` in settings.json has no effect. Evidence from the T3 Code source (tag `v0.1.7`; every image of the cluster pins that version):
 - `apps/server/src/provider/providerStatusCache.ts`, `orderProviderSnapshots`: sorts by the driver rank (`BUILT_IN_DRIVER_ORDER`: codex, claudeAgent, cursor, grok, opencode, antigravity, fx, kiro, then other drivers by name), then `displayName.localeCompare`, then the instance id. `ProviderRegistry.ts` calls it on all three paths that publish the list. The registry builds its entries in key order, but this sort discards that order.
 - `apps/web/src/providerInstances.ts`: the client groups the instances by driver and puts the default instance (`claude`, `codex`, `grok`) first. It keeps the server order for the rest. A disabled default instance is hidden, so a pool is then the first visible entry. The kimi, zai, gemini and opencode-chat instances share the `acpRegistry` group.

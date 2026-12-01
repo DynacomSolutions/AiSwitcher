@@ -1,5 +1,5 @@
 // Starred models: the service between the store, the panels and the host daemons.
-import { POOL_IDENTITY, type ChatProvider, type ChatToExt, type FavChange, type FavRefusal } from "../../browser/chat-protocol.ts";
+import { isChatProvider, POOL_IDENTITY, type ChatProvider, type ChatToExt, type FavChange, type FavRefusal } from "../../browser/chat-protocol.ts";
 import type { BrowserHub } from "../browser/hub.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { ChatBus } from "./bus.ts";
@@ -118,9 +118,13 @@ export class FavouritesService {
 
   /** The frame a panel gets. The time of each star stays inside the gateway. */
   frame(l: FavouriteList, refused: FavRefusal[] = []): Extract<ChatToExt, { t: "chat.fav.list" }> {
+    const chatRefusals = refused.flatMap(({ provider, identity, model, reason }) =>
+      isChatProvider(provider) ? [{ provider, identity, model, reason }] : [],
+    );
     return {
-      t: "chat.fav.list", seq: l.seq, ...(l.epoch ? { epoch: l.epoch } : {}), items: l.items.map(({ provider, identity, model }) => ({ provider, identity, model })),
-      ...(refused.length > 0 ? { refused: refused.map(({ provider, identity, model, reason }) => ({ provider, identity, model, reason })) } : {}),
+      t: "chat.fav.list", seq: l.seq, ...(l.epoch ? { epoch: l.epoch } : {}),
+      items: l.items.flatMap(({ provider, identity, model }) => isChatProvider(provider) ? [{ provider, identity, model }] : []),
+      ...(chatRefusals.length > 0 ? { refused: chatRefusals } : {}),
     };
   }
 

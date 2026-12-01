@@ -97,6 +97,8 @@ export interface GeminiBlocker {
   kind: "quota" | "rate";
   /** Epoch milliseconds. An unknown quota reset has no time. */
   at?: number;
+  /** True when the blocker is a per-model quota hold (`modelScopedKey`). */
+  perModel?: boolean;
 }
 
 /** A member becomes available after all its applicable holds and reserve windows clear. */
@@ -115,7 +117,8 @@ export function geminiMemberAvailability(holds: GeminiBlocker[], usage: PoolUsag
   return blockers.reduce<GeminiBlocker | undefined>((latest, blocker) => {
     if (!latest || blocker.at === undefined) return blocker;
     if (latest.at === undefined || latest.at > blocker.at) return latest;
-    return latest.at === blocker.at && latest.kind === "quota" ? latest : blocker;
+    if (latest.at === blocker.at && latest.kind === "quota" && (!latest.perModel || blocker.perModel || blocker.kind !== "quota")) return latest;
+    return blocker;
   }, undefined);
 }
 

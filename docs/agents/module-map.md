@@ -139,6 +139,7 @@ src/
                           from `data`, an empty turn gets a notice; every other line unchanged),
                           browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
+                          limit-snooze.ts snoozes and resumes a limited thread through T3's MCP tools; relay.ts option `limitInMessage` (agy only) reads a limit shown as the final chat message (gateway.md, "Gemini (agy) usage limit"),
                           question-form.ts rewrites a ZCode or Kimi Code `elicitation/create`
                           question form so T3 0.1.7's card shows `enum` buttons (it ignores `oneOf`,
                           and effect-acp strips `enum` from an array field, so a Kimi multi-select
@@ -152,7 +153,8 @@ src/
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
                           See gateway.md, "T3 Code ACP agents"
   t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids and
-                          kinds, claude, codex, opencode, grok, kimi, zai, gemini), zcode.ts (the Z.ai
+                          kinds, claude, codex, opencode, grok, kimi, zai, gemini; a zai ACP
+                          instance takes the anthropic-style app of its pool or identity), zcode.ts (the Z.ai
                           entry: the ZCode CLI behind its ACP server; the provider file text, the
                           environment and the host launcher; see gateway.md, "Z.ai in T3 Code"), sync.ts (writes
                           settings.json and instance folders; removes the old grok ACP twin
@@ -307,7 +309,7 @@ src/
                              gemini-wire.ts (Code Assist path logic, the one body change, read-only answer
                              readers, list mapping, 429/503 classification, quota summary and credit parsing);
                              gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the User-Agent of the gateway's own list and summary reads), gemini-state.ts (holds, model
-                             backoff, credit balances), gemini-settings.ts (owner setting `enabledCreditTypes`);
+                             backoff, credit balances), hold-share.ts and hold-sync.ts (Gemini holds shared by the replicas, table `provider_holds`), gemini-settings.ts (owner setting `enabledCreditTypes`);
                              the CONNECT proxy of the Gemini CLI (blocked Google hosts for the agy proxy user) is src/gateway/usage-proxy.ts (destination guard: src/gateway/connect-guard.ts);
                              model-scan.ts reads the top-level `model` of a JSON body for app.ts and for the Gemini
                              adapter (no import of its own, so the adapter causes no cycle through the app);

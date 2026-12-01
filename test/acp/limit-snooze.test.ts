@@ -8,7 +8,7 @@ const EP: McpEndpoint = { url: "http://127.0.0.1:1/mcp", authorization: ["Bear",
 const stdioServer = { name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: [{ name: "T3_ACP_MCP_ENDPOINT", value: EP.url }, { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization }] };
 const httpServer = { type: "http", name: "t3-code", url: EP.url, headers: [{ name: "Authorization", value: EP.authorization }] };
 
-function setup(opts: { fail?: boolean; subagent?: boolean; now?: () => number } = {}) {
+function setup(opts: { fail?: boolean; subagent?: boolean; delegated?: boolean; now?: () => number } = {}) {
   const calls: Array<[McpEndpoint, string, Record<string, unknown>]> = [];
   const logs: string[] = [];
   const caller: McpCaller = {
@@ -16,7 +16,11 @@ function setup(opts: { fail?: boolean; subagent?: boolean; now?: () => number } 
       calls.push([e, tool, args]);
       if (opts.fail) throw new Error("MCP endpoint answered HTTP 500");
       if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
-      if (tool === "t3_thread_read") return { thread: { relationshipToParent: opts.subagent ? "subagent" : null } };
+      if (tool === "t3_thread_read") {
+        // A native subagent: made by the provider. A delegated child: made through MCP and named by `delegatedFrom`.
+        if (opts.delegated) return { thread: { relationshipToParent: "subagent", creationSource: "mcp", delegatedFrom: { threadId: "parent-1" } } };
+        return { thread: { relationshipToParent: opts.subagent ? "subagent" : null, creationSource: opts.subagent ? "provider" : "web" } };
+      }
       return {};
     },
   };
@@ -146,12 +150,20 @@ describe("resume task lifecycle", () => {
     await tick();
     expect(calls.some((c) => c[1] === "delete_scheduled_task")).toBe(false);
   });
-  test("a subagent thread keeps the snooze and loses the resume task", async () => {
+  test("a provider-native subagent thread keeps the snooze and loses the resume task", async () => {
     const { limit, calls, logs } = setup({ subagent: true });
     await run(relayWith(limit, limited), 5);
     await tick();
     expect(calls.map((c) => c[1])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read", "delete_scheduled_task"]);
     expect(logs[0]).toContain("subagent");
+  });
+  test("a delegated child (relationship subagent, delegatedFrom) keeps both the snooze and its own resume", async () => {
+    const { limit, calls, logs } = setup({ delegated: true });
+    await run(relayWith(limit, limited), 5);
+    await tick();
+    expect(calls.map((c) => c[1])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+    expect(calls[1]![2]).toMatchObject({ bindToCurrentThread: true, schedule: { type: "once", runAt: "2026-11-20T15:00:30.000Z" } });
+    expect(logs[0]).toContain("resume scheduled");
   });
   test("a reset more than 8 days away is ignored", () => {
     expect(resetFromText("Resets at 2026-11-28T12:00:01Z.", NOW)).toBeUndefined();
@@ -175,7 +187,7 @@ describe("in-turn limit snooze", () => {
     await tick();
     expect(calls.some((c) => c[1] === "delete_scheduled_task")).toBe(false);
   });
-  test("a subagent thread keeps the snooze and loses the resume", async () => {
+  test("a provider-native subagent thread keeps the snooze and loses the resume", async () => {
     const { limit, calls, logs } = setup({ subagent: true });
     limit.setEndpoint("s1", EP);
     expect(limit.onInTurnLimit("s1", failure)).toBe(true);

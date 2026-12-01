@@ -73,6 +73,7 @@ import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
 import type { GatewayStore } from "./store.ts";
+import { MemoryHoldShare, PgHoldShare, type HoldShare } from "./hold-share.ts";
 import { MemoryUsageReadings, PgUsageReadings, type UsageReadings } from "./usage-readings.ts";
 import { createResetLogger, MemoryResetLog, PgResetLog, type ResetLogStore } from "./reset-log.ts";
 import { createCodexResetSource, createUsageSource, fetchCodexResetCredits, fetchGatewayCodexUsage, fetchPoolUsage, withOpencodeUsage, USAGE_READER_PROVIDERS, type FetchUsage } from "./usage-source.ts";
@@ -206,6 +207,8 @@ export interface GatewayHooks {
   usageReadings?: UsageReadings;
   /** The reset log (reset-log.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
   resetLogStore?: ResetLogStore;
+  /** Provider holds shared by the replicas (hold-share.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
+  holdShare?: HoldShare;
   pingMs?: number;
   /** How often every replica re-reads its logins for the expiry, lifetime and revoked gauges (default 60 s). */
   gaugeMs?: number;
@@ -1341,6 +1344,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     now,
     metrics: recoverOnSuccess(metrics, alerter),
     geminiState,
+    holdShare: hooks.holdShare ?? (readingsSql ? new PgHoldShare(readingsSql) : new MemoryHoldShare()),
   };
   const proxy = createGatewayApp(appDeps);
   /** The active app of one of the given providers that a gateway token belongs to, for the CONNECT proxy. */
@@ -2176,6 +2180,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           ...(connect.publishCaTo ? { publishCaTo: connect.publishCaTo } : {}),
           ...(connect.denyAddresses ? { denyAddresses: connect.denyAddresses } : {}),
           ...(connect.agyAllowHosts ? { agyAllowHosts: connect.agyAllowHosts } : {}),
+          onRefusal: (label) => metrics.connectRefusal(label),
           appForToken,
           // The kubelet's readiness and liveness probes tunnel to the proxy port on loopback: they are not client traffic.
           isProbeTarget: (host: string, port: number) => port === (server.port as number) && (host === "127.0.0.1" || host === "localhost" || host === "::1"),

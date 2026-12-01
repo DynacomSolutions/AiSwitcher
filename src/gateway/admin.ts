@@ -659,7 +659,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
       return Response.json({ error: "the app is outside the namespaces of this credential" }, { status: 403 });
     }
     // Only an app that one of the T3 instance shapes uses gets a token: an app that no instance maps to has no use for one.
-    if (instanceIdsForApp({ name: app.name, provider: app.provider, state: app.state, target: app.target }).length === 0) {
+    if (instanceIdsForApp({ name: app.name, provider: app.provider, style: app.style, state: app.state, target: app.target }).length === 0) {
       log("refused", { reason: "no instance uses this app" });
       return Response.json({ error: "no T3 instance uses this app" }, { status: 403 });
     }

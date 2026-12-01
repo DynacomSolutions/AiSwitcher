@@ -1,6 +1,12 @@
 name: Release
 
+# A push to main that changes package.json starts a release by itself when the
+# version is a new stable version (see the plan job and scripts/ci/release-plan.ts).
+# Manual dispatch stays as it was.
 on:
+  push:
+    branches: [main]
+    paths: [package.json]
   workflow_dispatch:
     inputs:
       tag:
@@ -16,10 +22,46 @@ on:
         default: false
 
 jobs:
+  # Decides whether this event releases. A manual run always does. A push to main
+  # releases only for a new stable version with no tag and no release, on main.
+  # Every other job needs it and skips when it says no.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      draft: ${{ steps.plan.outputs.draft }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Decide whether to release
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun scripts/ci/release-plan.ts
+
   # The full suite runs here, once per release, before any binary is built.
   # Pushes and pull requests run only the tests their changes select (ci.yml).
   # Split round-robin into four shards, with the gateway store Postgres service.
   test:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -133,6 +175,8 @@ jobs:
             ais-${{ matrix.target.name }}
 
   build-tui:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     # aistui (apps/tui) is a Rust crate, so it cannot ride the bun build
     # matrix above. Same four release platforms, same <tool>-<platform>
     # asset convention the installer downloads by (`aistui-darwin-arm64`,
@@ -184,6 +228,8 @@ jobs:
           retention-days: 1
 
   build-extension:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     # AIS Browser Chrome extension (apps/chrome-extension): one platform-independent
     # zip with manifest.json at the zip root, fetched by `ais browser extension update`.
     runs-on: ubuntu-latest
@@ -218,7 +264,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: [build, build-tui, build-extension]
+    needs: [plan, build, build-tui, build-extension]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -247,9 +293,9 @@ jobs:
       - name: Create release
         uses: actions/github-script@v7
         env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          RELEASE_DRAFT: ${{ inputs.draft }}
-          RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_DRAFT: ${{ needs.plan.outputs.draft }}
+          RELEASE_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |

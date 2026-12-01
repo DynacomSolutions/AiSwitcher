@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import net from "node:net";
-import { bytesToText, checkDestination, CONNECT_MAX_ADDRESSES, dialChecked, hostMatchesPatterns, normaliseConnectHost, parseDenyAddresses, logHost, parseConnectHost, parseCidr, parseCidrList, parseHostPatterns, parseLooseIpv4, refusalReason } from "../../src/gateway/connect-guard.ts";
+import { bytesToText, checkDestination, CONNECT_REFUSAL_LABELS, connectRefusalLabel, CONNECT_MAX_ADDRESSES, dialChecked, hostMatchesPatterns, normaliseConnectHost, parseDenyAddresses, logHost, parseConnectHost, parseCidr, parseCidrList, parseHostPatterns, parseLooseIpv4, refusalReason } from "../../src/gateway/connect-guard.ts";
 
 /** An IPv4 text built from numbers, so the source holds no address literal (the identifier guard). */
 const ip = (...parts: number[]): string => parts.join(".");
@@ -234,5 +234,62 @@ describe("connect guard: dialling and patterns", () => {
   test("logHost keeps printable text only and cuts a long host", () => {
     expect(logHost("a\r\nb c")).toBe("a??b?c");
     expect(logHost("x".repeat(200)).length).toBe(83);
+  });
+});
+
+describe("connect guard: loopback label for ::1 (board row 23.468)", () => {
+  test("::1 says loopback, also when the proxy's own interface list holds it", async () => {
+    expect(await refused("::1")).toBe("403 address loopback");
+    expect(await refused("::1", ["::1"])).toBe("403 address loopback");
+    expect(await refused("::1", ["::1/128"])).toBe("403 address loopback");
+    expect(await refused(colons("0", "0", "0", "0", "0", "0", "0", "1"))).toBe("403 address loopback");
+  });
+
+  test("the neighbours keep their labels and the operator list still wins elsewhere in the block", async () => {
+    expect(await refused("::")).toBe("403 address unspecified-or-loopback");
+    expect(await refused("::2")).toBe("403 address unspecified-or-loopback");
+    expect(await refused("::1:0")).toBe("403 address unspecified-or-loopback");
+    expect(await refused("::2", ["::2"])).toBe("403 address denied-address");
+    expect(await refused(`::ffff:${ip(127, 0, 0, 1)}`)).toBe("403 address ipv4-mapped loopback");
+    expect(await refused(ip(127, 0, 0, 1), [ip(127, 0, 0, 1)])).toBe("403 address loopback");
+  });
+});
+
+describe("connect guard: refusal metric labels (board row 23.466)", () => {
+  const node = ip(5, 6, 7, 8);
+  const label = async (host: string, deny: string[] = []): Promise<string> => {
+    const v = await checkDestination(host, { deny: deny.map(parseCidr), resolve: async () => [PUBLIC] });
+    return v.ok ? "OK" : connectRefusalLabel(v.reason);
+  };
+
+  test("every refusal the guard produces maps to a fixed label", async () => {
+    expect(await label(ip(10, 0, 0, 1))).toBe("private");
+    expect(await label("::1")).toBe("private");
+    expect(await label(`::ffff:${ip(10, 0, 0, 1)}`)).toBe("private");
+    expect(await label(node, [node])).toBe("node");
+    expect(await label(`::ffff:${node}`, [node])).toBe("node");
+    expect(await label("bad..name")).toBe("bad-host");
+    expect(await label(dots("1", "2", "3", "256"))).toBe("bad-host");
+    expect(await label("a b")).toBe("bad-host");
+    const named = (answers: string[], deny: string[] = []) => checkDestination("a.test", { deny: deny.map(parseCidr), resolve: async () => answers });
+    const reasonOf = async (v: ReturnType<typeof named>): Promise<string> => {
+      const r = await v;
+      return r.ok ? "OK" : connectRefusalLabel(r.reason);
+    };
+    expect(await reasonOf(named([ip(10, 0, 0, 1)]))).toBe("private");
+    expect(await reasonOf(named([node], [node]))).toBe("node");
+    expect(await reasonOf(named([]))).toBe("unresolved");
+    expect(await reasonOf(named(["not an address"]))).toBe("other");
+  });
+
+  test("the reasons of the proxy itself map, an unknown text is other, and every label is in the fixed set", () => {
+    expect(connectRefusalLabel("node deny list not set")).toBe("no-deny-list");
+    expect(connectRefusalLabel("agy host not allowed")).toBe("agy-allowlist");
+    expect(connectRefusalLabel("agy blocked host")).toBe("agy-blocked");
+    expect(connectRefusalLabel("bad-host")).toBe("bad-host");
+    expect(connectRefusalLabel("something new")).toBe("other");
+    for (const r of ["node deny list not set", "agy host not allowed", "agy blocked host", "bad-host", "bad-ip-literal", "name did not resolve", "address private", "address denied-address", "x"]) {
+      expect(CONNECT_REFUSAL_LABELS as readonly string[]).toContain(connectRefusalLabel(r));
+    }
   });
 });

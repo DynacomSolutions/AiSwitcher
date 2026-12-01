@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { watch, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
-import { CHAT_PROVIDERS, favId, MAX_FAVOURITES, parseChatToExt, type ChatProvider, type FavKey } from "../../browser/chat-protocol.ts";
+import { FAV_PROVIDERS, favId, isChatProvider, MAX_FAVOURITES, parseFavKey, parseFavSnapshot, type FavKey, type FavProvider } from "../../browser/chat-protocol.ts";
 import type { FavouritesApi } from "./client.ts";
 import { applyGateway, localChanges, sameFavs } from "./merge.ts";
 import { mappedKeys, type MapContext, type T3Fav } from "./mapping.ts";
@@ -61,16 +61,16 @@ function cleanPending(raw: unknown): Record<string, PendingChange> {
 export async function readState(d: Pick<FavSyncDeps, "t3Home" | "stateDir" | "label">): Promise<SyncState | undefined> {
   try {
     const v = JSON.parse(await readFile(statePath(d), "utf8")) as { version?: unknown; seq?: unknown; epoch?: unknown; synced?: unknown; pending?: unknown };
-    const seq = parseChatToExt({ t: "chat.fav.list", seq: v.seq, epoch: v.epoch, items: [] });
-    if (v.version !== 1 || seq?.t !== "chat.fav.list" || !Array.isArray(v.synced)) return undefined;
+    const snapshot = parseFavSnapshot({ seq: v.seq, epoch: v.epoch, items: [] }, FAV_PROVIDERS);
+    if (v.version !== 1 || !snapshot || !Array.isArray(v.synced)) return undefined;
     // One bad entry is skipped: it must not make the whole list unreadable.
     const synced: FavKey[] = [];
     for (const item of v.synced) {
-      const one = parseChatToExt({ t: "chat.fav.list", seq: 0, items: [item] });
-      if (one?.t === "chat.fav.list" && one.items[0]) synced.push(one.items[0]);
+      const key = parseFavKey(item, FAV_PROVIDERS);
+      if (key) synced.push(key);
     }
     const pending = cleanPending(v.pending);
-    return { version: 1, seq: seq.seq, ...(seq.epoch !== undefined ? { epoch: seq.epoch } : {}), synced, ...(Object.keys(pending).length > 0 ? { pending } : {}) };
+    return { version: 1, seq: snapshot.seq, ...(snapshot.epoch !== undefined ? { epoch: snapshot.epoch } : {}), synced, ...(Object.keys(pending).length > 0 ? { pending } : {}) };
   } catch {
     return undefined;
   }
@@ -128,11 +128,14 @@ export async function syncOnce(d: FavSyncDeps): Promise<RoundResult> {
   if (!samePending(pending, state?.pending ?? {})) await writeState(d, { version: 1, seq: state?.seq ?? 0, ...(state?.epoch !== undefined ? { epoch: state.epoch } : {}), synced: state?.synced ?? [], ...(Object.keys(pending).length > 0 ? { pending } : {}) });
   let gateway = await d.client.get();
   m && (m.s.pulls += 1);
+  const allProviders = gateway.allProviders !== false;
+  const supports = (provider: FavProvider): boolean => allProviders || isChatProvider(provider);
+  const scopedCtx: MapContext = { ...ctx, supports };
   // A new epoch, or a list version below the remembered one, means the gateway lost its data. Every star of T3 goes up again, and nothing is removed.
   // The version alone is not enough: a rebuilt store may already be past the old version when the host reads it.
   const reset = state !== undefined && (gateway.seq < state.seq || (gateway.epoch !== undefined && state.epoch !== undefined && gateway.epoch !== state.epoch));
   const last = state && !reset ? state.synced : undefined;
-  const changes = localChanges(settings.favorites, ctx, last, gateway.items, settings.mtimeMs).map((c) => {
+  const changes = localChanges(settings.favorites, scopedCtx, last, gateway.items, settings.mtimeMs).map((c) => {
     const p = pending[favId(c)];
     return p && p.op === c.op ? { ...c, at: p.at } : c;
   });
@@ -141,9 +144,17 @@ export async function syncOnce(d: FavSyncDeps): Promise<RoundResult> {
   const keep = new Set<string>();
   // The gateway confirms a change when it lists it with that op, and a `stale` refusal ends it. Only a `cap` add stays pending, with its first time.
   const waiting: Record<string, PendingChange> = {};
+  // Keep the baseline and timestamps for providers an older gateway cannot see.
+  const unreported = (last ?? []).filter(({ provider }) => !supports(provider));
+  for (const key of [...unreported, ...mappedKeys(settings.favorites, ctx)]) {
+    if (supports(key.provider)) continue;
+    const id = favId(key);
+    if (pending[id]) waiting[id] = pending[id];
+  }
   if (changes.length > 0) {
     const posted = await d.client.post(d.origin ?? `t3:${homeKey(d.t3Home, d.label)}`, changes);
     m && (m.s.pushes += 1);
+    if (allProviders !== (posted.allProviders !== false)) return { status: "retry" };
     const adds = new Set(changes.filter((c) => c.op === "add").map(favId));
     for (const k of posted.refused ?? []) {
       m && (m.s.refused += 1);
@@ -155,7 +166,7 @@ export async function syncOnce(d: FavSyncDeps): Promise<RoundResult> {
     }
     gateway = posted;
   }
-  const applied = applyGateway(settings.favorites, ctx, gateway.items, keep);
+  const applied = applyGateway(settings.favorites, scopedCtx, gateway.items, keep);
   let wrote = false;
   if (!sameFavs(applied.next, settings.favorites)) {
     const r = await writeT3Favourites(settings, applied.next);
@@ -166,7 +177,7 @@ export async function syncOnce(d: FavSyncDeps): Promise<RoundResult> {
       m.s.lastWrite = Math.floor(Date.now() / 1000);
     }
   }
-  await writeState(d, { version: 1, seq: gateway.seq, ...(gateway.epoch !== undefined ? { epoch: gateway.epoch } : {}), synced: applied.synced.slice(0, MAX_FAVOURITES), ...(Object.keys(waiting).length > 0 ? { pending: waiting } : {}) });
+  await writeState(d, { version: 1, seq: gateway.seq, ...(gateway.epoch !== undefined ? { epoch: gateway.epoch } : {}), synced: [...applied.synced, ...unreported].slice(0, MAX_FAVOURITES), ...(Object.keys(waiting).length > 0 ? { pending: waiting } : {}) });
   if (m) m.s.lastSuccess = Math.floor(Date.now() / 1000);
   return { status: "ok", seq: gateway.seq, pushed: changes.length, wrote };
 }
@@ -296,8 +307,8 @@ export async function runFavouritesSync(d: FavSyncDeps, o: RunOptions = {}): Pro
 export async function hostNames(): Promise<HostNames> {
   const { TOOL_CONFIGS } = await import("../../cli/identities/resolve-tool.ts");
   const { loadIdentitiesFile } = await import("../../identities/store.ts");
-  const canon = new Map<ChatProvider, Array<{ name: string; aliases: string[] }>>();
-  for (const p of CHAT_PROVIDERS) {
+  const canon = new Map<FavProvider, Array<{ name: string; aliases: string[] }>>();
+  for (const p of FAV_PROVIDERS) {
     const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[p];
     if (!cfg) continue;
     try {

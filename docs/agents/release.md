@@ -182,6 +182,28 @@ follow). The pin must be a real `sha256:` digest of 64 hex digits. The gateway D
 rolls with `maxSurge: 0` and `maxUnavailable: 1`, so an invalid pin leaves a node without a
 gateway (`InvalidImageName`). A policy check in that repository rejects any other value.
 
+### Automatic CLI release start
+
+A release PR ("chore(release): vX.Y.Z") only bumps `package.json` `version`.
+`release.yml` starts by itself on a push to `main` that changes `package.json`.
+Manual dispatch (input `tag`, optional `draft` and `prerelease`) stays as it was.
+
+The first job, `plan` (`scripts/ci/release-plan.ts`), decides. Every other job
+needs it and skips when it says no, so a stopped run is green with no release.
+An automatic release starts only when all of these hold:
+
+- The version is stable `X.Y.Z` (no prerelease or build suffix).
+- It is higher than the version in the commit before the push.
+- Tag `vX.Y.Z` and release `vX.Y.Z` do not exist.
+- The commit is an ancestor of `origin/main`.
+
+The release is never a draft and never a prerelease. It uses the same jobs and the
+same app token as a manual run, so `release: published` still starts
+`ais-console-image.yml` and the cluster follows the `release` tag as before.
+A failed run does not retry itself, and a re-run stops at the plan once the tag
+exists. Start it again by hand with `gh workflow run release.yml -f tag=vX.Y.Z`;
+delete a partial release first.
+
 ## CLI release history
 
 ### Live image releases

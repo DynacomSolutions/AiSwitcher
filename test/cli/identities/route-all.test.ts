@@ -499,7 +499,7 @@ describe("route-all-via-gateway: routing", () => {
     await writeFile(join(pool, "config.toml"), 'model_provider = "ais-gateway"\n\n[model_providers.ais-gateway]\nbase_url = "http://127.0.0.1:47140/codex"\nwire_api = "responses"\n');
     await writeFile(join(pool, "auth.json"), `${JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: CODEX_KEY })}\n`);
     const { configureCodexGatewayHome, codexGatewayHomeProblem } = await import("../../../src/identities/codex-gateway-home.ts");
-    expect(await configureCodexGatewayHome(pool, CODEX_KEY)).toEqual({ app: "agents-codex" });
+    expect(await configureCodexGatewayHome(pool, CODEX_KEY)).toEqual({ app: "agents-codex", configChanged: true });
     expect(await codexGatewayHomeProblem(pool)).toBeUndefined();
     const auth = await readFile(join(pool, "auth.json"), "utf8");
     const config = await readFile(join(pool, "config.toml"), "utf8");

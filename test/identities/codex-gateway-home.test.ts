@@ -71,10 +71,22 @@ describe("config.toml transform", () => {
     expect(out.match(/requires_openai_auth/g)).toHaveLength(1);
   });
   test("keeps other content", () => {
+    expect(parsed.features.apps).toBe(false);
     expect(parsed.model).toBe("gpt-5");
     expect(parsed.model_providers["ais-gateway"].wire_api).toBe("responses");
     expect(parsed.projects["/work/demo"].trust_level).toBe("trusted");
     expect(out).toContain("# keep this comment");
+  });
+  test.each([
+    'features = { apps = true, hooks = true }\n',
+    'features.apps = true\nfeatures.hooks = true\n',
+    "[features]\n'apps' = true # keep this note\nhooks = true\n",
+  ])("turns off Apps in %s and keeps other features", (features) => {
+    const config = features.startsWith("[") ? `${CONFIG}\n${features}` : `${features}${CONFIG}`;
+    const transformed = transformCodexGatewayConfig(config, BASE, "t3-demo");
+    expect(parseToml(transformed).features).toEqual({ apps: false, hooks: true });
+    expect(transformCodexGatewayConfig(transformed, BASE, "t3-demo")).toBe(transformed);
+    if (features.includes("# keep this note")) expect(transformed).toContain("# keep this note");
   });
   test("idempotent, and fixes requires_openai_auth = false", () => {
     expect(transformCodexGatewayConfig(out, BASE, "t3-demo")).toBe(out);
@@ -91,12 +103,12 @@ describe("configureCodexGatewayHome", () => {
   test("writes 0600 auth.json, rewrites config, check passes", async () => {
     writeFileSync(join(dir, "config.toml"), CONFIG, { mode: 0o640 });
     expect(await codexGatewayHomeProblem(dir)).toMatch(/auth|needs/);
-    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "t3-demo" });
+    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "t3-demo", configChanged: true });
     expect(statSync(join(dir, "auth.json")).mode & 0o777).toBe(0o600);
     expect(statSync(join(dir, "config.toml")).mode & 0o777).toBe(0o640);
     expect(await codexGatewayHomeProblem(dir)).toBeUndefined();
     const before = readFileSync(join(dir, "config.toml"), "utf8");
-    await configureCodexGatewayHome(dir, TOKEN);
+    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "t3-demo", configChanged: false });
     expect(readFileSync(join(dir, "config.toml"), "utf8")).toBe(before);
   });
 });
@@ -137,7 +149,7 @@ describe("local gateway route", () => {
   });
   test("configure and --check on a local-route folder use the agents-codex placeholder", async () => {
     writeFileSync(join(dir, "config.toml"), localConfig("http://127.0.0.1:47140/codex"));
-    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "agents-codex" });
+    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "agents-codex", configChanged: true });
     expect(JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")).tokens.account_id).toBe("ais-agents-codex");
     expect(readFileSync(join(dir, "config.toml"), "utf8")).toContain('chatgpt_base_url = "https://localhost:47141/codex/backend-api"');
     expect(await codexGatewayHomeProblem(dir)).toBeUndefined();

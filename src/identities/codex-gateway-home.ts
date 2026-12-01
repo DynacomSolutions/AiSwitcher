@@ -1,6 +1,7 @@
 import { chmod, mkdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { parse as parseToml } from "smol-toml";
+import { isDeepStrictEqual } from "node:util";
+import { parse as parseToml, stringify as stringifyToml, type TomlTable } from "smol-toml";
 import { applyCodexTelemetryOff, codexTelemetryProblems } from "./codex-telemetry.ts";
 import { aisHome } from "../shared/ais-home.ts";
 import { LOCAL_GATEWAY_ROUTES } from "../gateway/local-routes.ts";
@@ -72,10 +73,39 @@ export function buildCodexGatewayAuth(app: string, token: string): string {
 const HEADER = /^\s*\[\[?\s*([^\]]*?)\s*\]\]?\s*(?:#.*)?$/;
 const tableName = (line: string): string | undefined => {
   const m = HEADER.exec(line);
-  return m ? m[1]!.replace(/\s*\.\s*/g, ".").replace(/"/g, "") : undefined;
+  return m ? m[1]!.replace(/\s*\.\s*/g, ".").replace(/["']/g, "") : undefined;
 };
 
-/** Edits config.toml text line by line (comments and every other key survive). Idempotent. */
+/** The placeholder login grants gateway access. It has no ChatGPT Apps session. */
+function disableGatewayApps(text: string): string {
+  const options = { integersAsBigInt: true } as const;
+  const config = parseToml(text, options);
+  const features = config.features as TomlTable | undefined;
+  if (features?.apps === false) return text;
+  if (features === undefined) return `${text.trimEnd()}\n\n[features]\napps = false\n`;
+  const expected = { ...config, features: { ...features, apps: false } };
+
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => tableName(line) === "features");
+  if (start >= 0) {
+    const end = lines.findIndex((line, index) => index > start && tableName(line) !== undefined);
+    const key = lines.slice(start + 1, end < 0 ? undefined : end)
+      .findIndex((line) => /^\s*(?:apps|"apps"|'apps')\s*=\s*(?:true|false)\b/.test(line));
+    if (key >= 0) lines[start + 1 + key] = lines[start + 1 + key]!.replace(/=\s*(?:true|false)\b/, "= false");
+    else lines.splice(start + 1, 0, "apps = false");
+    const candidate = lines.join("\n");
+    try {
+      if (isDeepStrictEqual(parseToml(candidate, options), expected)) return candidate;
+    } catch {
+      // Use the parsed table if the text edit conflicts with another definition.
+    }
+  }
+
+  // Inline and dotted forms already define the table. Serialise it without adding a second definition.
+  return stringifyToml(expected, { numbersAsFloat: true });
+}
+
+/** Updates gateway settings in config.toml. Preserves standard table formatting and unrelated settings. Idempotent. */
 export function transformCodexGatewayConfig(configText: string, base: string, app: string, route: string = app): string {
   const out: string[] = [];
   let section: string | undefined; // undefined = top level
@@ -101,7 +131,7 @@ export function transformCodexGatewayConfig(configText: string, base: string, ap
   }
   if (!sawRequires && providerHeaderAt >= 0) out.splice(providerHeaderAt + 1, 0, "requires_openai_auth = true");
   const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
-  return `chatgpt_base_url = ${JSON.stringify(`${base}/${route}/backend-api`)}\n${text}`;
+  return disableGatewayApps(`chatgpt_base_url = ${JSON.stringify(`${base}/${route}/backend-api`)}\n${text}`);
 }
 
 const defaultHttpPort = (): number => Number(process.env.AIS_GATEWAY_LOCAL_PORT) || LOCAL_GATEWAY_HTTP_PORT;
@@ -218,7 +248,7 @@ export async function codexGatewayHomeProblem(dir: string): Promise<string | und
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
-  if (transformCodexGatewayConfig(text, target.base, target.app, target.route) !== text) return "config.toml needs chatgpt_base_url / requires_openai_auth";
+  if (transformCodexGatewayConfig(text, target.base, target.app, target.route) !== text) return "config.toml needs gateway settings (chatgpt_base_url, requires_openai_auth, features.apps)";
   const telemetry = codexTelemetryProblems(text);
   if (telemetry.length > 0) return `config.toml does not turn telemetry off (${telemetry.join(", ")})`;
   try {
@@ -238,15 +268,13 @@ export async function readCodexGatewayHomeApp(dir: string): Promise<{ base: stri
 }
 
 /** Writes auth.json (0600) and rewrites config.toml (mode kept). Returns the app. Never logs the token. */
-export async function configureCodexGatewayHome(dir: string, token: string): Promise<{ app: string }> {
+export async function configureCodexGatewayHome(dir: string, token: string): Promise<{ app: string; configChanged: boolean }> {
   const read = await readCodexGatewayHomeApp(dir);
   const { app } = read;
   const text = read.text;
   // A local plain-HTTP target is written as the HTTPS listener; the placeholder-login shape stays the same.
   const localText = rewriteLocalGatewayUrls(text);
   const { base, route } = localText === text ? read : parseGatewayProvider(localText);
-  await mkdir(dir, { recursive: true });
-  await writeFileAtomic(join(dir, "auth.json"), buildCodexGatewayAuth(app, token));
   const transformed = transformCodexGatewayConfig(localText, base, app, route);
   let next = transformed;
   try {
@@ -254,13 +282,15 @@ export async function configureCodexGatewayHome(dir: string, token: string): Pro
   } catch (e) {
     console.error(`ais: warning: telemetry not turned off in ${join(dir, "config.toml")}: ${e instanceof Error ? e.message : String(e)}`);
   }
+  await mkdir(dir, { recursive: true });
+  await writeFileAtomic(join(dir, "auth.json"), buildCodexGatewayAuth(app, token));
   if (next !== text) {
     const path = join(dir, "config.toml");
     const mode = (await stat(path)).mode & 0o777;
     await writeFileAtomic(path, next);
     await chmod(path, mode);
   }
-  return { app };
+  return { app, configChanged: next !== text };
 }
 
 /** Rewrites only auth.json (used on token rotation). */
