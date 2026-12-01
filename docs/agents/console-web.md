@@ -122,7 +122,15 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   group. Ledger agents with no pod (host agents) stay. A failed pod read (no RBAC, no group, a cut pod list) and a cut session list
   never fail the count; they add a note to `gateway.notes` and to the panel summary. A console outside a cluster adds no note.
   The console service account needs `list` on `pods` in namespace `agents` (a Role in the `.cluster` agent-runtime chart).
-  The same summary note appears when the gateway app list cannot be read (every pool unknown). Padding rows for a cut session list stop at 200.
+  The same summary note appears when the gateway app list cannot be read (every pool unknown).
+  Pool name (owner decision, 1 Dec 2026: "pools are grouped by their name; agents-pool for codex is the same as agents-pool for claude"):
+  the `pool` of a row is the name of the AIS pool, never the gateway APP name (`agents-claude`, `agents-codex`, `agents-gemini`). The app
+  stays in `app`. Why not from `/apps`: the app target is `{kind:"pool"}` with no pool name, because a pool app follows the live pool of
+  its provider (`appPoolMemberNames`). So `createGatewayAgentsSource` takes `poolNames` (provider to pool name, `poolNamesByProvider` over
+  `loadPoolRefs` in `src/server/pools-usage.ts`) and `withAppPoolNames` adds the name of each pool app by the provider of its app. Several
+  pools of one provider give their names joined with `, `. A pool app with no known name keeps `route: "pool"` and `pool: null`, and an
+  unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
+  (`src/gateway/account.ts`), where the row names the app on purpose. Padding rows for a cut session list stop at 200.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
   /api/sessions/gateway` (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger.

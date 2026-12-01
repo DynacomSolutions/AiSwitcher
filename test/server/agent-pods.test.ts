@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { agentPodSelector, createAgentPodsReader, podsFromMetadataList } from "../../src/server/agent-pods.ts";
-import { AGENT_ACTIVE_RULE, AGENT_POD_RULE_SUFFIX, APPS_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
+import { AGENT_ACTIVE_RULE, AGENT_POD_RULE_SUFFIX, APPS_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
 import type { AgentPodsView } from "../../src/server/agent-pods.ts";
 import type { GatewayAppRoutesView, GatewayRecentUsageView, GatewaySessionsView } from "../../src/gateway/usage-view.ts";
 import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
@@ -103,12 +103,14 @@ const sessionRow = (key: string, app: string, provider: string, identity: string
 } as unknown as SessionUsage);
 const sessionsView = (sessions: SessionUsage[], over: Partial<GatewaySessionsView> = {}): GatewaySessionsView => ({ configured: true, sessions, ...over });
 const NO_REQUESTS: GatewayRecentUsageView = { configured: true, rows: [] };
-const APPS: GatewayAppRoutesView = {
+const BASE_APPS: GatewayAppRoutesView = {
   configured: true,
   routes: new Map([["agents-claude", "pool"], ["agents-codex", "pool"], ["agents-gemini", "pool"], ["t3-claude-solo", "pin"], ["t3-zai-synthetic", "pin"], ["t3-claude-kimi-synthetic", "pin"]]),
   // The provider of each app is the provider of its ledger rows. It can differ from the provider label of a pod.
   providers: new Map([["agents-claude", "claude"], ["agents-codex", "codex"], ["agents-gemini", "gemini"], ["t3-claude-solo", "claude"], ["t3-zai-synthetic", "zai"], ["t3-claude-kimi-synthetic", "kimi"]]),
 };
+// The pool name is the AIS pool of the provider, never the app name: every provider here serves the one pool "agent-pool".
+const APPS: GatewayAppRoutesView = withAppPoolNames(BASE_APPS, new Map([["claude", "agent-pool"], ["codex", "agent-pool"], ["gemini", "agent-pool"]]));
 const podsOf = (...p: Array<[string, string, string, string]>): AgentPodsView => ({ configured: true, cut: false, pods: p.map(([provider, app, identity, startedAt]) => ({ provider, app, identity, startedAt })) });
 
 describe("mergeAgentPods: every running pod is an agent", () => {
@@ -135,9 +137,9 @@ describe("mergeAgentPods: every running pod is an agent", () => {
     expect(merged.sessions).toHaveLength(3);
     // The pods are read oldest first, so the newest pod of a key is the idle one.
     expect(merged.idle).toEqual([
-      { app: "agents-claude", provider: "claude", identity: "swap", route: "pool", pool: "agents-claude", startedAt: ago(100) },
-      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agents-gemini", startedAt: ago(50) },
-      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agents-gemini", startedAt: ago(40) },
+      { app: "agents-claude", provider: "claude", identity: "swap", route: "pool", pool: "agent-pool", startedAt: ago(100) },
+      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agent-pool", startedAt: ago(50) },
+      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agent-pool", startedAt: ago(40) },
     ]);
     expect(merged.rule).toBe(AGENT_ACTIVE_RULE + AGENT_POD_RULE_SUFFIX);
     // The groups add up to the total. An idle pod adds no identity and no last-seen time to its group.
@@ -255,8 +257,8 @@ describe("the agents panel with pods", () => {
     const model = await panelOf(dto);
     expect(model.summary).toBe(`2 agents running (${AGENT_ACTIVE_RULE}${AGENT_POD_RULE_SUFFIX})`);
     expect(model.rows).toHaveLength(2);
-    expect(model.rows[0]).toMatchObject({ pool: "agents-claude", identity: "alice", identitySource: "gateway-session" });
-    expect(model.rows[1]).toMatchObject({ tool: "claude", pool: "agents-claude", identity: null, activeIdentity: null, sessionIdentity: "swap", identitySource: "pod-idle", app: "agents-claude", provider: "claude", route: "pool", value: "8m", lastRequest: "-", detail: "agents-claude / swap (idle)" });
+    expect(model.rows[0]).toMatchObject({ pool: "agent-pool", identity: "alice", identitySource: "gateway-session" });
+    expect(model.rows[1]).toMatchObject({ tool: "claude", pool: "agent-pool", identity: null, activeIdentity: null, sessionIdentity: "swap", identitySource: "pod-idle", app: "agents-claude", provider: "claude", route: "pool", value: "8m", lastRequest: "-", detail: "agent-pool / swap (idle)" });
     expect(model.tables![0]!.rows).toHaveLength(2);
     expect(model.stats).toEqual([{ label: "claude", value: "2", status: "ok" }]);
   });
@@ -265,7 +267,7 @@ describe("the agents panel with pods", () => {
     const dto = mergeAgentPods(summariseGatewayAgents(sessionsView([]), NOW, NO_REQUESTS, APPS), podsOf(["claude", "t3-claude-solo", "solo", ago(8)], ["gemini", "agents-gemini", "pool", ago(7)]), APPS);
     const model = await panelOf(dto);
     expect(model.rows.find((r) => r.app === "t3-claude-solo")).toMatchObject({ pool: null, identity: "solo", activeIdentity: null, sessionIdentity: null, route: "pin", detail: "solo (idle)" });
-    expect(model.rows.find((r) => r.app === "agents-gemini")).toMatchObject({ pool: "agents-gemini", identity: null, activeIdentity: null, sessionIdentity: "pool" });
+    expect(model.rows.find((r) => r.app === "agents-gemini")).toMatchObject({ pool: "agent-pool", identity: null, activeIdentity: null, sessionIdentity: "pool" });
   });
 
   test("notes follow the summary: a failed pod list and an unreadable app list", async () => {

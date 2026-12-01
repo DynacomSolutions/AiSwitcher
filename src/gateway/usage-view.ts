@@ -210,6 +210,12 @@ export interface GatewayAppRoutesView {
   routes: Map<string, "pool" | "pin">;
   /** App name to the provider of the app, which is the provider that the ledger rows of the app carry. Absent when not read. */
   providers?: Map<string, string>;
+  /**
+   * App name to the name of the AIS pool that the app serves, for the apps whose route is "pool". The admin `GET /apps` target holds
+   * no pool name (`{ kind: "pool" }`: the app follows the live pool of its provider), so the console adds the names from the pool
+   * registry (`withAppPoolNames`). Absent, or an app left out: the pool name is unknown.
+   */
+  poolNames?: Map<string, string>;
   error?: string;
 }
 
@@ -239,7 +245,7 @@ export function mapGatewayAppRoutes(json: unknown): Map<string, "pool" | "pin"> 
   return out;
 }
 
-/** How each gateway app routes (admin `GET /apps`): the pool of an agent is its app name when the app serves a pool. Never throws. */
+/** How each gateway app routes (admin `GET /apps`): the app list says if an agent runs through a pool. The pool name is not in it (see `poolNames`). Never throws. */
 export async function loadGatewayAppRoutes(deps: LoadGatewayUsageDeps = {}): Promise<GatewayAppRoutesView> {
   const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
   const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;

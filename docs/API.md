@@ -144,8 +144,10 @@ session, and it can hold a user name or id, which the console shows as it is.
   `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`
   and `requests` (for an agent with no session id: the requests no session explains), plus `route` and `pool` (see below) and
   `accounts` (each account of the session with `turns`, token counts and `firstSeen`/`lastSeen`; empty for an agent with no session id).
-  It is the list behind `total` and `groups`. `route` is `pool` when the gateway app serves a pool (then `pool` is the app name, the same rule
-  as the gateway account view: `pinned ? null : app.name`), `pin` when the app is pinned to one login (`pool` is null: a direct agent), and
+  It is the list behind `total` and `groups`. `route` is `pool` when the gateway app serves a pool (then `pool` is the NAME OF THE AIS POOL, never the app name: the app is
+  the separate `app` field, and a Claude app and a Codex app that serve pools of one name give one `pool` value; the app target holds no pool
+  name, so the console reads it from the pool registry of the provider, and several pools of one provider give their names joined with `, `;
+  `pool` is `null` while `route` is `pool` when that name is unknown), `pin` when the app is pinned to one login (`pool` is null: a direct agent), and
   `unknown` when the app list (admin `GET /apps`) cannot be read or does not hold the app. An unknown route is never shown as direct.
   A failed app read does not fail the count.
 - `gateway.truncated`: true when the admin cut its session list (at 1000 sessions).
@@ -175,7 +177,8 @@ session, and it can hold a user name or id, which the console shows as it is.
 - `gateway.notes`: short facts that limit the count. Empty when nothing limits it. `agent pods not read: <reason>` (inside a
   cluster only: `no pod label group configured`, `access denied by the cluster`, `timeout`, `unreachable`, `HTTP <code>`): the count is the ledgers only. A console outside a cluster adds no note. `agent pods not
   matched: the gateway cut its session list`: a cut list cannot be matched against pods. `agent pod list cut: some pods are not
-  counted`. `gateway app list unreadable, pools unknown`: every route is `unknown`. A failed pod or app read never fails the count.
+  counted`. `gateway app list unreadable, pools unknown`: every route is `unknown`. `pool names unreadable, pool agents have no pool name`: the pool
+  registry could not be read, so a pool agent has `pool: null`. A failed pod, app or pool read never fails the count.
 
 **`processes` and `scannedAt` stay as before** and describe the console node only. The
 console pod shares the process table of its node (`hostPID`), so the rows are the agent

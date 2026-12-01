@@ -47,6 +47,29 @@ export async function loadGatewayOnlyPoolRefs(members: () => Promise<string[]> =
   return names.length > 0 ? [{ tool: "gemini", name: GEMINI_POOL_NAME, members: names.map((name) => ({ name, allowed: true })) }] : [];
 }
 
+/**
+ * The name of the pool that a pool app of each provider serves. A gateway app target holds no pool name (`{ kind: "pool" }`): the
+ * app follows the live pool of its provider (`appPoolMemberNames`). So the name comes from the pool refs. The result maps a provider
+ * (the tool name) to the sorted names of its pools that have an allowed member, joined with ", " (one name in the normal case). A
+ * provider whose pools have no allowed member uses all its pool names. A provider with no pool ref is left out.
+ */
+export function poolNamesByProvider(refs: readonly PoolRef[]): Map<string, string> {
+  const byTool = new Map<string, PoolRef[]>();
+  for (const ref of refs) byTool.set(ref.tool, [...(byTool.get(ref.tool) ?? []), ref]);
+  const out = new Map<string, string>();
+  for (const [tool, list] of byTool) {
+    const live = list.filter((p) => p.members.some((m) => m.allowed));
+    const names = [...new Set((live.length > 0 ? live : list).map((p) => p.name))].sort((a, b) => a.localeCompare(b));
+    out.set(tool, names.join(", "));
+  }
+  return out;
+}
+
+/** `poolNamesByProvider` over the registries of this host and the derived Gemini pool. */
+export async function loadPoolNamesByProvider(): Promise<Map<string, string>> {
+  return poolNamesByProvider(await loadPoolRefs());
+}
+
 export async function loadPoolRefs(): Promise<PoolRef[]> {
   const files = await loadAll(Object.values(TOOL_CONFIGS));
   const out: PoolRef[] = [];

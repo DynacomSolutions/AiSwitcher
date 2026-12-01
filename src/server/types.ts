@@ -132,12 +132,13 @@ export interface GatewayAgentSessionDto {
   lastRequestAt: string;
   requests: number;
   /**
-   * How the gateway routed this agent. "pool": the app serves a pool, so `pool` is the app name (the rule of the gateway account
-   * view: `pinned ? null : app.name`). "pin": the app is pinned to one login, so `pool` is null and the agent is direct.
+   * How the gateway routed this agent. "pool": the app serves an AIS pool, so `pool` is the name of that pool (not the app name:
+   * apps of two providers that serve one pool name give one `pool` value). "pin": the app is pinned to one login, so `pool` is null
+   * and the agent is direct.
    * "unknown": the app list was not readable or does not hold the app. Never shown as direct.
    */
   route: "pool" | "pin" | "unknown";
-  /** The pool of the agent: the app name when `route` is "pool", else null. */
+  /** The name of the pool of the agent when `route` is "pool" (null when that name is unknown), else null. */
   pool: string | null;
   /** Every account the session used with its turns and tokens, newest first. Empty for an agent with no session id. */
   accounts: GatewayAgentAccountDto[];
