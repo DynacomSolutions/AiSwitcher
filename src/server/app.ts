@@ -63,6 +63,7 @@ import {
 } from "./registries.ts";
 import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
+import { createAgentPodsReader } from "./agent-pods.ts";
 import { createGatewaySessionsSource, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
@@ -178,7 +179,7 @@ async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): 
 /** Agent scan with pool and login attribution. One scanner keeps its short gateway-ledger cache across requests. */
 const scanAgents = createAgentScanner();
 /** The running agents from the gateway session ledger: the one count behind `/api/processes` and the widget panel "agents". */
-const defaultGatewayAgents = createGatewayAgentsSource();
+const defaultGatewayAgents = createGatewayAgentsSource({ pods: createAgentPodsReader() });
 /** Active and historical agent sessions from the gateway ledger, all nodes. */
 const defaultGatewaySessions = createGatewaySessionsSource();
 

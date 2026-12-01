@@ -512,7 +512,7 @@ describe("console API and widget give one number", () => {
   const scanAgents = async () => ({ processes: locals, scannedAt: NOW.toISOString() });
 
   async function both(ledger: GatewaySessionsView, requests: GatewayRecentUsageView = NO_REQUESTS): Promise<{ api: { processes: unknown[]; gateway: GatewayAgentsDto }; panel: PanelModel }> {
-    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests });
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests, apps: async () => ({ configured: true, routes: new Map() }) });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),

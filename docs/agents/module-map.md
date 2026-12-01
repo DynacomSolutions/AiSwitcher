@@ -226,6 +226,8 @@ src/
     gateway-agents.ts      the count of running agents: gateway sessions with a request in the last
                             10 min (AGENT_ACTIVE_WINDOW_MS); one source for /api/processes `gateway`
                             and the widget panel "agents"; the pod's /proc rows are never counted
+    agent-pods.ts          running agent pods of namespace `agents` read as metadata only (in-cluster);
+                            merged into the count by mergeAgentPods (every running pod is an agent)
     gateway-sessions.ts    agent sessions (active and historical) from the gateway ledger for
                             GET /api/sessions/gateway, with the fixed transcript cell text per row
     agent-identity.ts      agent records: pool, real login, session id and the per-account
