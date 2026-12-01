@@ -110,7 +110,7 @@ const BASE_APPS: GatewayAppRoutesView = {
   providers: new Map([["agents-claude", "claude"], ["agents-codex", "codex"], ["agents-gemini", "gemini"], ["t3-claude-solo", "claude"], ["t3-zai-synthetic", "zai"], ["t3-claude-kimi-synthetic", "kimi"]]),
 };
 // The pool name is the AIS pool of the provider, never the app name: every provider here serves the one pool "agent-pool".
-const APPS: GatewayAppRoutesView = withAppPoolNames(BASE_APPS, new Map([["claude", "agent-pool"], ["codex", "agent-pool"], ["gemini", "agent-pool"]]));
+const APPS: GatewayAppRoutesView = withAppPoolNames(BASE_APPS, new Map([["claude", [{ name: "agent-pool", members: ["alice", "swap"] }]], ["codex", [{ name: "agent-pool", members: [] }]], ["gemini", [{ name: "agent-pool", members: [] }]]]));
 const podsOf = (...p: Array<[string, string, string, string]>): AgentPodsView => ({ configured: true, cut: false, pods: p.map(([provider, app, identity, startedAt]) => ({ provider, app, identity, startedAt })) });
 
 describe("mergeAgentPods: every running pod is an agent", () => {

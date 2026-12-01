@@ -42,7 +42,7 @@ import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult
 import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
-import { loadPoolNamesByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
+import { loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
 import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favourites/metrics.ts";
@@ -179,7 +179,7 @@ async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): 
 /** Agent scan with pool and login attribution. One scanner keeps its short gateway-ledger cache across requests. */
 const scanAgents = createAgentScanner();
 /** The running agents from the gateway session ledger: the one count behind `/api/processes` and the widget panel "agents". */
-const defaultGatewayAgents = createGatewayAgentsSource({ pods: createAgentPodsReader(), poolNames: loadPoolNamesByProvider });
+const defaultGatewayAgents = createGatewayAgentsSource({ pods: createAgentPodsReader(), poolNames: loadPoolsByProvider });
 /** Active and historical agent sessions from the gateway ledger, all nodes. */
 const defaultGatewaySessions = createGatewaySessionsSource();
 

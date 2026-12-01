@@ -127,8 +127,9 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   the `pool` of a row is the name of the AIS pool, never the gateway APP name (`agents-claude`, `agents-codex`, `agents-gemini`). The app
   stays in `app`. Why not from `/apps`: the app target is `{kind:"pool"}` with no pool name, because a pool app follows the live pool of
   its provider (`appPoolMemberNames`). So `createGatewayAgentsSource` takes `poolNames` (provider to pool name, `poolNamesByProvider` over
-  `loadPoolRefs` in `src/server/pools-usage.ts`) and `withAppPoolNames` adds the name of each pool app by the provider of its app. Several
-  pools of one provider give their names joined with `, `. A pool app with no known name keeps `route: "pool"` and `pool: null`, and an
+  `loadPoolRefs` in `src/server/pools-usage.ts`) and `withAppPoolNames` adds the name of each pool app by the provider of its app. The provider can have several live pools (an allowed, not retired member). A row then takes the one pool that holds the account that served it
+  (`agentRoute`); the names joined with `, ` are the fallback for an idle pod row or an account in none or several of them. A pool app
+  with no known name keeps `route: "pool"` and `pool: null` and adds the note `pool name unknown for <app>`; an
   unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
   (`src/gateway/account.ts`), where the row names the app on purpose. Padding rows for a cut session list stop at 200.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
