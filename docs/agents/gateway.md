@@ -1332,6 +1332,12 @@ The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for
   limit sentence (an optional `⚠`, `You've hit your <5-hour|weekly|usage|rate> limit ... Resets at <ISO>Z.`), the answer becomes a JSON-RPC error
   (`-32603`, message is the limit sentence, `data.code` `usage_limit`, `data.resetAt`). T3 records a failed run, never a completed one.
   A limit sentence in the middle of an answer, or without the reset, is never read.
+- **No chat text (1 Dec 2026).** The gateway already answers this case with an HTTP `429` Gemini error (`RESOURCE_EXHAUSTED` plus `RetryInfo` of
+  the reset), not a 200 stream, and agy 1.5.20 still turns it into chat text. So the relay holds back the chunks that start an agent message
+  while the text may still be the limit sentence (`mayBeLimitMessage`: a prefix of `You've hit your <kind> limit ... Resets at <ISO>Z.`, or the
+  whole sentence). Other text is released at once, with the chunks held so far, in order. When the turn then ends with the sentence as its last
+  line, the held chunks are dropped and T3 gets only the JSON-RPC error. Held chunks of any other turn end, a tool call or an agent exit are
+  written before the next line, so no text is lost.
 - The same call runs the snooze of row 5.246 (`src/acp/limit-snooze.ts`): `t3_thread_organize` snooze until the reset, and a `schedule_task`
   resume at the reset plus 30 s, bound to the thread. A reset in the past, or more than 8 days away, snoozes and resumes nothing.
 - A child that a coordinator or person started (`relationshipToParent` `subagent` with `delegatedFrom` set, or a creation source other than `provider`)
