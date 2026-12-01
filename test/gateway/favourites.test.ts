@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
 import type { FavKey } from "../../src/browser/chat-protocol.ts";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { favouritesToken } from "../../src/gateway/favourites-token.ts";
@@ -11,6 +12,9 @@ import { ChatFrames } from "../../src/gateway/chat/frames.ts";
 import { MemoryChatStore } from "../../src/gateway/chat/store.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { createFavouritesClient } from "../../src/t3/favourites/client.ts";
+import { syncOnce } from "../../src/t3/favourites/sync.ts";
+import { makeHome, scratch } from "../t3/favourites-fixtures.ts";
 
 class FakeWs implements HubSocket {
   sent: Array<Record<string, any>> = [];
@@ -156,9 +160,72 @@ async function http(over: { present?: boolean; maxWaiters?: number } = {}) {
     const { token = ADMIN, ...rest } = init;
     return await app.request(`http://admin.test${path}`, { ...rest, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "content-type": "application/json" } });
   };
-  return { ...r, call, metrics, shared };
+  return { ...r, app, call, metrics, shared };
 }
 const post = (h: Awaited<ReturnType<typeof http>>, body: unknown) => h.call("/favourites", { method: "POST", body: JSON.stringify(body) });
+
+test("Gemini stars sync between native and ACP T3 homes through the gateway", async () => {
+  const h = await http();
+  const client = (legacyGateway = false) => createFavouritesClient({
+    url: "http://admin.test",
+    token: favouritesToken(ADMIN),
+    fetch: Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (legacyGateway) url.searchParams.delete("scope");
+      return h.app.request(url, init);
+    }, { preconnect: fetch.preconnect }),
+  });
+  const nativePool = ["t3", "gemini", "pool"].join("-");
+  const acpPool = `${nativePool}-acp`;
+  const native = makeHome({ instances: [nativePool, "t3-claude-work"] });
+  const acp = makeHome({ instances: [acpPool, "t3-claude-work"] });
+  const stateDir = scratch();
+  cleanups.push(() => {
+    for (const dir of [native.home, acp.home, stateDir]) rmSync(dir, { recursive: true, force: true });
+  });
+  const settings = { ...native.read() };
+  delete settings.favorites;
+  writeFileSync(native.settings, JSON.stringify(settings));
+  const round = (t3Home: string, legacyGateway = false) =>
+    syncOnce({ t3Home, client: client(legacyGateway), stateDir, names: async () => ({}) });
+  expect(await round(native.home)).toMatchObject({ status: "ok", pushed: 0, wrote: false });
+  expect(native.read().favorites).toBeUndefined();
+
+  const nativeStar = { provider: nativePool, model: "gemini-4-neon" };
+  const legacyStar = { provider: "t3-claude-work", model: "legacy" };
+  // T3's first settings write combines the migrated browser stars and the new star.
+  writeFileSync(native.settings, JSON.stringify({ ...settings, favorites: [legacyStar, nativeStar] }));
+  expect(await round(native.home, true)).toMatchObject({ status: "ok", pushed: 1, wrote: false });
+  expect(native.read().favorites).toEqual([legacyStar, nativeStar]);
+  expect(await round(native.home)).toMatchObject({ status: "ok", pushed: 1, wrote: false });
+  const gemini: FavKey = { provider: "gemini", identity: "@pool", model: nativeStar.model };
+  expect((await client().get()).items).toEqual([
+    { provider: "claude", identity: "work", model: legacyStar.model },
+    gemini,
+  ]);
+  expect(await round(acp.home)).toMatchObject({ status: "ok", pushed: 0, wrote: true });
+  expect(acp.read().favorites).toEqual([legacyStar, { ...nativeStar, provider: acpPool }]);
+
+  const acpStar = { provider: acpPool, model: "another-model" };
+  writeFileSync(acp.settings, JSON.stringify({ ...acp.read(), favorites: [legacyStar, acpStar] }));
+  expect(await round(acp.home)).toMatchObject({ status: "ok", pushed: 2, wrote: false });
+  expect(await round(native.home, true)).toMatchObject({ status: "ok", pushed: 0, wrote: false });
+  expect(native.read().favorites).toEqual([legacyStar, nativeStar]);
+  expect(await round(native.home)).toMatchObject({ status: "ok", pushed: 0, wrote: true });
+  expect(native.read().favorites).toEqual([legacyStar, { ...acpStar, provider: nativePool }]);
+
+  const legacyItems = [{ provider: "claude", identity: "work", model: legacyStar.model }];
+  expect(await (await h.call("/favourites")).json()).toMatchObject({ items: legacyItems });
+  const ws = await h.connect("a");
+  expect(ws.of("chat.fav.list").at(-1)).toMatchObject({ items: legacyItems });
+
+  const switched = acp.read();
+  switched.providerInstances[nativePool] = switched.providerInstances[acpPool];
+  delete switched.providerInstances[acpPool];
+  writeFileSync(acp.settings, JSON.stringify(switched));
+  expect(await round(acp.home)).toMatchObject({ status: "ok", pushed: 0, wrote: true });
+  expect(acp.read().favorites).toEqual([legacyStar, { ...acpStar, provider: nativePool }]);
+});
 
 test("GET and POST /favourites need the admin token", async () => {
   const h = await http();

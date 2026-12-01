@@ -11,7 +11,7 @@ export const FAVOURITES_FULL = `You have ${MAX_FAVOURITES} favourites. Remove on
 export interface ChatItem { seq: number; ts: number; body: ChatBody }
 export interface ChatView { summary: ChatSummary; items: ChatItem[]; pending?: { permission?: string } }
 /** `favourites` are the starred models: the gateway list, with the changes the user made that the gateway has not confirmed yet. */
-export interface ChatPanelState { windowId: number; connected: boolean; chats: ChatView[]; catalog?: ChatCatalogProvider[]; favourites?: FavKey[]; favouritesNotice?: string; cap: number; error?: string }
+export interface ChatPanelState { windowId: number; connected: boolean; chats: ChatView[]; catalog?: ChatCatalogProvider[]; favourites?: FavKey<ChatProvider>[]; favouritesNotice?: string; cap: number; error?: string }
 
 export type ChatPanelCommand =
   | { type: "ais-chat-create"; windowId: number; selection: ChatSelection; text?: string; tabIds: number[] }
@@ -20,7 +20,7 @@ export type ChatPanelCommand =
   | { type: "ais-chat-link"; chatId: string; tabIds: number[] } | { type: "ais-chat-config"; chatId: string; model?: string; effort?: string }
   | { type: "ais-chat-rename"; chatId: string; name: string } | { type: "ais-chat-close"; chatId: string } | { type: "ais-chat-catalog"; provider?: ChatProvider }
   /** Stars a model (`add`) or takes the star away (`remove`). */
-  | ({ type: "ais-chat-favourite"; op: "add" | "remove" } & FavKey);
+  | ({ type: "ais-chat-favourite"; op: "add" | "remove" } & FavKey<ChatProvider>);
 
 export type ChatCommandResult = { ok: true } | { ok: false; error: string };
 

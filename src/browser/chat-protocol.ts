@@ -2,6 +2,10 @@
 
 export const CHAT_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode"] as const;
 export type ChatProvider = (typeof CHAT_PROVIDERS)[number];
+export const FAV_PROVIDERS = [...CHAT_PROVIDERS, "gemini"] as const;
+export type FavProvider = (typeof FAV_PROVIDERS)[number];
+export const isChatProvider = (value: unknown): value is ChatProvider => (CHAT_PROVIDERS as readonly unknown[]).includes(value);
+export const isFavProvider = (value: unknown): value is FavProvider => (FAV_PROVIDERS as readonly unknown[]).includes(value);
 export const CHAT_STATES = ["starting", "idle", "thinking", "waiting", "failed", "closed"] as const;
 export type ChatState = (typeof CHAT_STATES)[number];
 export const CHAT_ERROR_CODES = ["pod_start", "attach", "agent_exit", "acp", "timeout", "limit", "busy", "window_cap", "bad_request", "unavailable", "resume_failed", "expired"] as const;
@@ -14,12 +18,12 @@ export const MAX_CHAT_NAME = 80;
 export const MAX_FAVOURITES = 200;
 
 /** A starred model: the same three names a pick uses. */
-export interface FavKey { provider: ChatProvider; identity: string; model: string }
+export interface FavKey<P extends FavProvider = FavProvider> { provider: P; identity: string; model: string }
 /** One star change. `at` is the time (epoch ms) the user made it, when the sender knows it: the gateway keeps the newest change of a model. */
-export interface FavChange extends FavKey { op: "add" | "remove"; at?: number }
+export interface FavChange<P extends FavProvider = FavProvider> extends FavKey<P> { op: "add" | "remove"; at?: number }
 /** Why a store refused a change. `stale`: a newer change of the same model won, so the change is dead. `cap`: the list holds the most stars, so the add may be tried again after a removal. */
 export type FavRefusalReason = "stale" | "cap";
-export interface FavRefusal extends FavKey { reason: FavRefusalReason }
+export interface FavRefusal<P extends FavProvider = FavProvider> extends FavKey<P> { reason: FavRefusalReason }
 /**
  * The identity of a favourite of "the pool of this provider". It is the same on the host sync, the gateway and the side panel, so no side needs the pool's name.
  * `@` is not valid in an identity or instance name, so it never equals a real identity. It passes `selectable`.
@@ -48,14 +52,21 @@ export type ChatFromExt =
   | { t: "chat.resume"; chatId: string; afterSeq: number } | { t: "chat.list"; windowId?: number }
   | { t: "chat.catalog"; reqId: string; provider?: ChatProvider }
   /** Asks for the starred models. The gateway answers with `chat.fav.list`. */
-  | { t: "chat.fav.list" } | { t: "chat.fav.set"; changes: FavChange[] };
+  | { t: "chat.fav.list" } | { t: "chat.fav.set"; changes: FavChange<ChatProvider>[] };
 export interface ChatCatalogProvider { provider: ChatProvider; identities: Array<{ name: string; kind: "identity" | "pool"; models: Array<{ id: string; name: string }>; modelsError?: string }>; efforts: string[] }
 export type ChatToExt =
   | { t: "chat.event"; chatId: string; seq: number; ts: number; body: ChatBody } | { t: "chat.state"; chatId: string; state: ChatState; summary: ChatSummary }
   | { t: "chat.list"; chats: ChatSummary[] } | { t: "chat.reject"; chatId?: string; reqId?: string; code: ChatErrorCode; message: string }
   | { t: "chat.catalog"; reqId: string; providers: ChatCatalogProvider[] }
   /** The starred models, oldest first. `seq` grows with each change. `epoch` names the store: it changes when the gateway data was reset, so a client that sees a new epoch treats its last list as unknown. The gateway sends it after an attach, after a `chat.fav.list` and after every change. */
-  | { t: "chat.fav.list"; seq: number; items: FavKey[]; epoch?: string; refused?: FavRefusal[] };
+  | ({ t: "chat.fav.list" } & FavSnapshot<ChatProvider>);
+
+interface FavSnapshot<P extends FavProvider> {
+  seq: number;
+  items: FavKey<P>[];
+  epoch?: string;
+  refused?: FavRefusal<P>[];
+}
 
 export const sessionIdForChat = (chatId: string): string => `chat:${chatId}`;
 
@@ -112,24 +123,33 @@ const models = (v: unknown): Array<{ id: string; name: string }> | undefined =>
     return mid === undefined || mname === undefined ? undefined : { id: mid, name: mname };
   });
 
-function favKey(v: unknown): FavKey | undefined {
+export function parseFavKey<P extends FavProvider>(v: unknown, providers: readonly P[]): FavKey<P> | undefined {
   if (!isRec(v)) return undefined;
-  const provider = oneOf(CHAT_PROVIDERS, v.provider), identity = sel(v.identity), model = sel(v.model);
+  const provider = oneOf(providers, v.provider), identity = sel(v.identity), model = sel(v.model);
   return provider && identity && model ? { provider, identity, model } : undefined;
 }
 
-export function favRefusal(v: unknown): FavRefusal | undefined {
-  const k = favKey(v);
+function favRefusal<P extends FavProvider>(v: unknown, providers: readonly P[]): FavRefusal<P> | undefined {
+  const k = parseFavKey(v, providers);
   if (!k || !isRec(v)) return undefined;
   const reason = oneOf(["stale", "cap"] as const, v.reason);
   return reason ? { ...k, reason } : undefined;
 }
 
-function favChange(v: unknown): FavChange | undefined {
-  const k = favKey(v);
+function favChange(v: unknown): FavChange<ChatProvider> | undefined {
+  const k = parseFavKey(v, CHAT_PROVIDERS);
   if (!k || !isRec(v)) return undefined;
   const op = oneOf(["add", "remove"] as const, v.op), at = opt(v.at, int);
-  return op && at.ok ? withOpt({ ...k, op } as FavChange, { at: at.v }) : undefined;
+  return op && at.ok ? withOpt({ ...k, op } as FavChange<ChatProvider>, { at: at.v }) : undefined;
+}
+
+export function parseFavSnapshot<P extends FavProvider>(v: Record<string, unknown>, providers: readonly P[]): FavSnapshot<P> | undefined {
+  const seq = int(v.seq), items = list(v.items, MAX_FAVOURITES, (item) => parseFavKey(item, providers));
+  const epoch = typeof v.epoch === "string" && EPOCH_RE.test(v.epoch) ? v.epoch : undefined;
+  const refused = Array.isArray(v.refused)
+    ? v.refused.slice(0, MAX_FAVOURITES).map((value) => favRefusal(value, providers)).filter((r) => r !== undefined)
+    : undefined;
+  return seq !== undefined && items ? { seq, items, ...(epoch !== undefined ? { epoch } : {}), ...(refused?.length ? { refused } : {}) } : undefined;
 }
 
 function selection(v: unknown): ChatSelection | undefined {
@@ -290,12 +310,8 @@ export function parseChatToExt(v: unknown): ChatToExt | undefined {
       return reqId && providers ? { t: "chat.catalog", reqId, providers } : undefined;
     }
     case "chat.fav.list": {
-      const seq = int(v.seq), items = list(v.items, MAX_FAVOURITES, favKey);
-      // A bad epoch is dropped, not fatal: the list is still good.
-      const epoch = typeof v.epoch === "string" && EPOCH_RE.test(v.epoch) ? v.epoch : undefined;
-      // A bad refusal entry is skipped: it must not hide the list.
-      const refused = Array.isArray(v.refused) ? v.refused.slice(0, MAX_FAVOURITES).map(favRefusal).filter((r): r is FavRefusal => r !== undefined) : undefined;
-      return seq !== undefined && items ? { t: "chat.fav.list", seq, items, ...(epoch !== undefined ? { epoch } : {}), ...(refused !== undefined && refused.length > 0 ? { refused } : {}) } : undefined;
+      const snapshot = parseFavSnapshot(v, CHAT_PROVIDERS);
+      return snapshot ? { t: "chat.fav.list", ...snapshot } : undefined;
     }
     default: return undefined;
   }
