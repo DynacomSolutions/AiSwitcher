@@ -47,7 +47,7 @@ export interface GatewayMetrics {
   failover(app: string, reason: string): void;
   /** A safety check could not run and the request was let through (for example the daily cap while the database is down). */
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void;
-  /** A Gemini 429 from the provider. `kind` is `quota` or `rate`; `model` is the requested model, "unknown" when the call names none. */
+  /** A Gemini 429 from the provider. `kind` is `quota` or `rate`; `model` is a model of the pool list, else "other". */
   geminiRefusal?(app: string, model: string, kind: "quota" | "rate"): void;
   /** A call to the shared hold table failed and the replica kept its own holds. `op` is `put`, `remove` or `list`. */
   holdShareError?(op: "put" | "remove" | "list"): void;

@@ -543,10 +543,14 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     share: deps.holdShare,
     now: () => deps.now().getTime(),
     exhausted,
+    keep: (key) => holds.get(key)?.kind === "cred", // a local credential hold is about this replica's own login: never replaced or dropped
     apply: (h, until) => {
       exhausted.set(h.key, until);
-      if (h.kind === "rate") holds.set(h.key, { kind: "burst", long: false });
-      else {
+      if (h.kind === "rate") {
+        provenQuota.delete(h.key);
+        holds.set(h.key, { kind: "burst", long: false });
+      } else {
+        provenQuota.set(h.key, until); // the quick proven-quota answer of holdOrCap works on every replica
         holds.delete(h.key);
         probes.set(h.key, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS); // another replica probes; this one waits its turn
       }
@@ -1607,7 +1611,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said.
     const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
     log(JSON.stringify({ event: "gemini_refusal", app: app.name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(google ? { google } : {}) }));
-    deps.metrics.geminiRefusal?.(app.name, model !== undefined && /^[A-Za-z0-9._-]{1,64}$/.test(model) ? model : "unknown", limit.kind === "quota" ? "quota" : "rate");
+    // The label comes from the client, so only a model of the app's live pool list is a label; any other is "other".
+    const listed = model === undefined ? undefined : await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id)))).catch(() => undefined);
+    deps.metrics.geminiRefusal?.(app.name, model !== undefined && listed?.has(model) ? model : "other", limit.kind === "quota" ? "quota" : "rate");
     const headers = new Headers(p.res.headers);
     if (limit.kind === "quota") {
       headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");

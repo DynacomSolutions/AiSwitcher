@@ -777,14 +777,16 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     check reads only the windows of that family; a full window of another family does not hide room.
     Gemini holds are shared by the replicas (1 Dec 2026; `hold-share.ts`, `hold-sync.ts`, table `provider_holds`, migration 0028). A replica that gets a
     refusal writes the hold (the opaque key of its own hold map, the kind `quota` or `rate`, the reason, the family and the remaining time by the
-    database clock; no token, body or message text). Before each pick a replica reads the table (at most every 2 s; a replica with no list yet waits
-    at most 1.5 s, else the read runs in the background) and takes every hold that is longer than its own, so once Google refuses a member and scope,
-    no replica sends that call to Google until the reset. A hold that another replica shortens (the "false 429" path) is shortened here too. A member that
+    database clock; no token, body or message text). Each replica starts a read of the table at most every 2 s, on a good or a failed read. Only its first read after start-up can make a
+    request wait (1.5 s at most). Later reads run in the background, so a request never waits for the table. A replica takes every hold that is
+    longer than its own at its next read, so another replica can still send one call that Google refuses in the up to 2 s before the hold arrives.
+    After that, no replica sends that call to Google until the reset. A shared hold of quota also counts as proven quota, and a local credential hold is never replaced by one.
+    Writes of one key run in order, and a row keeps the later end: only a `false_429` write may shorten it. A hold that another replica shortens (the "false 429" path) is shortened here too. A member that
     serves again removes the row, and the other replicas drop their copy at their next read. Fail-open: a failed or slow table leaves the local holds as
     they are (`ais_gateway_hold_share_errors_total{op}` counts it). Each replica still probes a long quota hold once per 5 min, from the time it took the hold.
     The backoff after a `503 MODEL_CAPACITY_EXHAUSTED` and the credit balances stay in memory per replica. `GET /limits` answers from one replica; the hold rows
     it shows (also the ones taken from the table) carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X only".
-    Metric `ais_gateway_gemini_refusals_total{app,model,kind}` counts every Gemini 429 from Google by app and requested model (kind `quota` or `rate`).
+    Metric `ais_gateway_gemini_refusals_total{app,model,kind}` counts every Gemini 429 from Google by app and model (kind `quota` or `rate`). `model` is a model of the app's live pool list, else `other`.
   - *Where the flash-lite calls come from (1 Dec 2026, proved on `agy` 1.5.20 with a local stand-in gateway, no real account).* `agy acp` names a
     conversation with a small call to a flash-lite model: no tools, a system prompt of about 660 characters ("conversation title generator"), the
     first user message as its only content, one call for each new conversation (a loaded conversation does not repeat it). It goes out as

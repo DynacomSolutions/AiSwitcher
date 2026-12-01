@@ -24,7 +24,10 @@ export interface SharedHold {
 }
 
 export interface HoldShare {
-  /** Publishes or replaces the hold at `key` for `ttlMs` from now. */
+  /**
+   * Publishes the hold at `key` for `ttlMs` from now. A hold never shortens another replica's hold: the row keeps the later end,
+   * except that a `false_429` write (the refusal was wrong, the quota has room) replaces it.
+   */
   put(provider: GatewayProvider, hold: Omit<SharedHold, "remainingMs">, ttlMs: number): Promise<void>;
   /** Ends the hold at `key` for every replica. */
   remove(provider: GatewayProvider, key: string): Promise<void>;
@@ -38,7 +41,12 @@ export class MemoryHoldShare implements HoldShare {
   constructor(private readonly clock: () => number = Date.now) {}
   private k = (p: string, key: string): string => `${p}\u0001${key}`;
   async put(provider: GatewayProvider, hold: Omit<SharedHold, "remainingMs">, ttlMs: number): Promise<void> {
-    this.rows.set(this.k(provider, hold.key), { hold, until: this.clock() + ttlMs });
+    const key = this.k(provider, hold.key);
+    const now = this.clock();
+    const until = now + ttlMs;
+    const cur = this.rows.get(key);
+    if (cur && cur.until > now && until < cur.until && hold.reason !== "false_429") return;
+    this.rows.set(key, { hold, until });
   }
   async remove(provider: GatewayProvider, key: string): Promise<void> {
     this.rows.delete(this.k(provider, key));
@@ -69,7 +77,8 @@ export class PgHoldShare implements HoldShare {
     const secs = Math.max(0, ttlMs) / 1000;
     await this.sql`INSERT INTO provider_holds (provider, key, kind, reason, family, until_at)
       VALUES (${provider}, ${hold.key}, ${hold.kind}, ${hold.reason}, ${hold.family ?? null}, now() + make_interval(secs => ${secs}::float8))
-      ON CONFLICT (provider, key) DO UPDATE SET kind = EXCLUDED.kind, reason = EXCLUDED.reason, family = EXCLUDED.family, until_at = EXCLUDED.until_at`;
+      ON CONFLICT (provider, key) DO UPDATE SET kind = EXCLUDED.kind, reason = EXCLUDED.reason, family = EXCLUDED.family, until_at = EXCLUDED.until_at
+      WHERE EXCLUDED.reason = 'false_429' OR EXCLUDED.until_at >= provider_holds.until_at OR provider_holds.until_at <= now()`;
     // Ended holds are of no use to anyone: the writer of a new hold clears them, so the table stays small without a timer.
     await this.sql`DELETE FROM provider_holds WHERE provider = ${provider} AND until_at < now() - interval '1 hour'`;
   }

@@ -471,6 +471,15 @@ if (!url && process.env.CI && !optOut) {
         expect(replaced[0]!.remainingMs).toBeLessThanOrEqual(60_000);
         await share.remove("gemini", key);
         expect(await share.list("gemini")).toEqual([]);
+        // A shorter rate hold never shortens a longer quota hold at the same key; a false 429 does; a longer one extends it.
+        await share.put("gemini", { key, kind: "quota", reason: "QUOTA_EXHAUSTED", family: "Gemini" }, 3_600_000);
+        await share.put("gemini", { key, kind: "rate", reason: "RESOURCE_EXHAUSTED", family: "Gemini" }, 30_000);
+        const kept = await share.list("gemini");
+        expect(kept[0]).toMatchObject({ kind: "quota", reason: "QUOTA_EXHAUSTED" });
+        expect(kept[0]!.remainingMs).toBeGreaterThan(3_500_000);
+        await share.put("gemini", { key, kind: "rate", reason: "false_429", family: "Gemini" }, 60_000);
+        expect((await share.list("gemini"))[0]).toMatchObject({ kind: "rate", reason: "false_429" });
+        await share.remove("gemini", key);
         // An ended hold is not listed.
         await share.put("gemini", { key, kind: "rate", reason: "RESOURCE_EXHAUSTED" }, 0);
         expect(await share.list("gemini")).toEqual([]);

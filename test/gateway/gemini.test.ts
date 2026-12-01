@@ -496,6 +496,8 @@ interface RigOptions {
   /** Another rig whose store, app and token this rig reuses: a second replica of the same gateway. */
   replicaOf?: Rig;
   metrics?: GatewayDeps["metrics"];
+  /** The state of the replica (its live model list, holds and credits). Default: a state that lists every model. */
+  state?: GeminiState;
 }
 
 /** A pool app `gem` with the given members; each member has its own token and its own project. The gateway token goes out as a Bearer, as the CLI sends it. */
@@ -513,7 +515,7 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
   const blocked = new Set<string>();
   const refreshed: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
-  const state = over.liveModels ? new GeminiState() : new OpenModelsState();
+  const state = over.state ?? (over.liveModels ? new GeminiState() : new OpenModelsState());
   const creds: GatewayDeps["creds"] = over.creds ?? ({
     get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) }),
     refreshAfter401: async (_p: string, identity: string) => {
@@ -984,6 +986,18 @@ describe("gateway: Gemini pass-through", () => {
       expect(two.calls).toHaveLength(0); // Google hears nothing from the second replica
       expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
       expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"]]);
+    });
+
+    test("the refusal metric names a model of the pool list only; a model the client invented counts as other", async () => {
+      refusals.length = 0;
+      class ListedState extends GeminiState {
+        override async liveModels(): Promise<Set<string> | undefined> { return new Set(["gemini-synthetic-1"]); }
+      }
+      const r = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
+      await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      const other = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
+      await other.call(GEN, { method: "POST", body: envelope({ model: "models/SYNTHETIC_FIXTURE-invented-by-client" }), headers: CLIENT_HEADERS });
+      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"], ["gem", "other", "quota"]]);
     });
 
     test("without sharing the second replica asks Google again (the control of the test above)", async () => {
