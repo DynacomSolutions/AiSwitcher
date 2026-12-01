@@ -331,6 +331,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       ending = true;
       agentClosed = true; // before the wait: a line the agent writes now must not follow the answer
       await chain;
+      const heldLines = relay.takeHeldLines();
+      if (heldLines.length > 0) await write(Buffer.from(heldLines.map((l) => `${l}\n`).join(""), "utf8"));
       const ids = relay.openPromptIds();
       if (ids.length > 0) {
         const message = agentEndMessage(why);
