@@ -886,7 +886,7 @@ class Rig {
   }
 }
 
-async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void> } = {}): Promise<Rig> {
+async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void>; drainSignal?: AbortSignal } = {}): Promise<Rig> {
   const r = new Rig();
   const store = new CapturingStore();
   r.store = store;
@@ -925,6 +925,7 @@ async function rig(answer: (call: Call, who: string) => Response | Promise<Respo
     metrics: over.rejections ? { ...noopMetrics, rejection: (_app: string, reason: string) => { over.rejections!.push(reason); } } : noopMetrics,
     log: (line) => { try { r.logs.push(JSON.parse(line) as Record<string, unknown>); } catch { /* not a JSON line */ } },
     sleep: (ms, signal) => over.sleep?.(r, ms, signal) ?? Promise.resolve(),
+    drainSignal: over.drainSignal,
     geminiState: r.state,
   };
   r.gw = createGatewayApp(deps);
@@ -1151,11 +1152,13 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
   });
 
-  test("Flash and Neon requests share the pending family check and send one probe at the end of the hold", async () => {
+  test.each([false, true])("Flash and Neon share one probe when Neon finishes before Flash wakes = %s", async (neonFirst) => {
     const readingStarted = Promise.withResolvers<void>();
     const reading = Promise.withResolvers<PoolUsage>();
     const bothSleeping = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    const resumeFlash = Promise.withResolvers<void>();
+    const resumeNeon = Promise.withResolvers<void>();
+    const flashSleeping = Promise.withResolvers<void>();
     const probing = Promise.withResolvers<void>();
     const answerProbe = Promise.withResolvers<Response>();
     let attempts = 0;
@@ -1173,27 +1176,64 @@ describe("gemini limits: usage limits act like the other providers", () => {
       readingFor: () => { readingStarted.resolve(); return reading.promise; },
       sleep: async (_r, ms) => {
         sleeps.push(ms);
+        if (sleeps.length === 1 && neonFirst) {
+          flashSleeping.resolve();
+          await resumeFlash.promise;
+          return;
+        }
         if (sleeps.length === 2) bothSleeping.resolve();
-        await resume.promise;
+        await resumeNeon.promise;
       },
     });
     const flash = r.call("gemini-flash-lite");
     await readingStarted.promise;
     r.clock += 3000;
-    const neon = r.call("gemini-4-neon");
+    const neonWhileReading = neonFirst ? undefined : r.call("gemini-4-neon");
     reading.resolve({ status: "live", capturedAt: new Date(r.clock).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] });
+    if (neonFirst) await flashSleeping.promise;
+    const neon = neonWhileReading ?? r.call("gemini-4-neon");
     await bothSleeping.promise;
     expect(r.refreshed).toEqual(["a"]);
     expect(r.who()).toEqual(["a"]);
     expect(sleeps).toEqual([60_000, 60_000]);
     r.clock += 60_000;
-    resume.resolve();
+    resumeNeon.resolve();
     await probing.promise;
     await Bun.sleep(0);
     expect(r.who()).toEqual(["a", "a"]);
     answerProbe.resolve(ok("probe"));
+    if (neonFirst) {
+      expect((await neon).status).toBe(200);
+      resumeFlash.resolve();
+    }
     expect((await Promise.all([flash, neon])).map((res) => res.status)).toEqual([200, 200]);
     expect(r.who()).toEqual(["a", "a", "a"]);
+  });
+
+  test("an ordinary RetryInfo burst retries without a quota reading", async () => {
+    let attempts = 0;
+    const waits: number[] = [];
+    const r = await rig(() => (++attempts === 1 ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("5s")]) : ok("recovered")), {
+      members: ["a"],
+      sleep: async (r, ms) => { waits.push(ms); r.clock += ms; },
+    });
+    expect((await r.call()).status).toBe(200);
+    expect(waits).toEqual([5000]);
+    expect(r.refreshed).toEqual([]);
+    expect(r.who()).toEqual(["a", "a"]);
+  });
+
+  test("replica drain during a Gemini cooldown stops the retry", async () => {
+    const drain = new AbortController();
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {
+      members: ["a"],
+      drainSignal: drain.signal,
+      readingFor: () => ({ status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] }),
+      sleep: async (r, ms) => { drain.abort(); r.clock += ms; },
+    });
+    const res = await r.call("gemini-4-neon");
+    expect(res.status).toBe(503);
+    expect(r.who()).toEqual(["a"]);
   });
 
   test.each(["full", "stale", "old", "other family"] as const)("a quota reading marked %s keeps the provider reset and sends no retry", async (kind) => {

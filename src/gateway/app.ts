@@ -699,6 +699,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** The listed level id of a public Gemini call, when it differs from the path model. */
   let publicModel: string | undefined;
   const ctrl = new AbortController();
+  const shortWaitDrained = new Error("gateway drained during a short hold");
+  let shortWaitUsed = false;
+  const checkShortWaitDrain = (): void => {
+    if (shortWaitUsed && deps.drainSignal?.aborted) throw shortWaitDrained;
+  };
   const onAbort = (): void => ctrl.abort();
   req.signal.addEventListener("abort", onAbort, { once: true });
   if (req.signal.aborted) ctrl.abort(); // already gone: the listener will never fire
@@ -729,12 +734,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   try {
     return await run();
-  } catch {
+  } catch (err) {
     // Anything unexpected after auth: one ledger row and the app's own error shape, never the cause.
     req.signal.removeEventListener("abort", onAbort);
     if (req.signal.aborted || ctrl.signal.aborted) {
       record(identity, "client_aborted", 499, undefined, false, undefined, model);
       return new Response(null, { status: 499 });
+    }
+    if (err === shortWaitDrained) {
+      record(identity, "rejected", 503, undefined, false, undefined, model, "hold_drained");
+      return providerError(style, 503, "gateway is draining", "hold_drained");
     }
     record(identity, "error", 500, undefined, false, undefined, model);
     return providerError(style, 500, "internal error while handling the request", "internal_error");
@@ -929,6 +938,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** The hold key of `name` for this request's scope, or undefined when the request has no scope. */
   const scopedKey = (name: string): string | undefined => (holdScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${holdScope}` : undefined);
   let ownGeminiTrial: Promise<void> | undefined;
+  const geminiSoftRefusals = new Map<string, FalseGeminiRefusal>();
   /** Pool members still marked exhausted (their reset has not passed). */
   const exhaustedNames = async (): Promise<Set<string>> => {
     const out = new Set<string>();
@@ -1059,7 +1069,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           // the refusal was real, so the member rests for a short time and then serves again.
           const shortUntil = deps.now().getTime() + GEMINI_FALSE_429_HOLD_MS;
           exhausted.set(key, shortUntil);
-          holds.set(key, { kind: "burst", long: false, false429: { refusedAt, confirmedAt: reading.capturedAt } });
+          const soft = { refusedAt, confirmedAt: reading.capturedAt };
+          holds.set(key, { kind: "burst", long: false, false429: soft });
+          geminiSoftRefusals.set(name, soft);
           geminiState.setHold(name, { kind: "rate", until: shortUntil, reason: "false_429", ...(holdScope !== undefined && key !== exKey(name) ? { family: holdScope } : {}) });
         }
       }
@@ -1122,7 +1134,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (app.target.kind !== "pool" || waits >= SHORT_HOLD_MAX_WAITS) return false;
     const left = remainingWait();
     if (left <= 0) return false;
-    const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(left)]);
+    shortWaitUsed = true;
+    checkShortWaitDrain();
+    const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(left), ...(deps.drainSignal ? [deps.drainSignal] : [])]);
     try {
       return await untilStopped(signal, async () => {
         const held = await exhaustedNames();
@@ -1149,10 +1163,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             const h = holds.get(k)?.false429;
             return h ? [{ key: k, hold: h }] : [];
           });
-          if (eligible) {
+          if (soft.length) {
             let reading = await deps.usageFor(app.provider, name).catch(() => undefined);
             // The cache TTL can expire during the cooldown. Keep the confirmed sample if the cache only aged it.
-            if (soft.length && reading?.stale && !reading.error && soft.every(({ hold }) => reading?.capturedAt === hold.confirmedAt)) {
+            if (reading?.stale && !reading.error && soft.every(({ hold }) => reading?.capturedAt === hold.confirmedAt)) {
               reading = { ...reading, stale: false };
             }
             const util = geminiQuotaUsed(reading, Math.max(...soft.map(({ hold }) => hold.refusedAt)));
@@ -1180,6 +1194,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               for (const { key, hold } of soft) {
                 if (holds.get(key)?.false429 !== hold) continue;
                 if (accepted) {
+                  hold.accepted = true;
                   exhausted.delete(key);
                   holds.delete(key);
                 } else delete hold.trial;
@@ -1200,6 +1215,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       });
     } catch (err) {
       ctrl.signal.throwIfAborted();
+      checkShortWaitDrain();
       if (signal.aborted) return false;
       throw err;
     }
@@ -1572,6 +1588,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const send = (cred: ProviderCredential, signal = ctrl.signal): Promise<Response> => {
     // A client that is already gone gets no upstream call.
     if (req.signal.aborted || signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
+    checkShortWaitDrain();
     let headers = upstreamHeaders(adapter, cred, req.headers);
     const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, signal, redirect: "manual" };
     if (body.kind === "buffered" && body.bytes.length > 0) init.body = body.bytes;
@@ -2114,11 +2131,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
-            if (quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal && (await waitForShortHold(app.provider === "gemini" ? overloaded : undefined))) {
-              if (app.provider !== "gemini") tried.clear();
-              else if (retryMember !== undefined) tried.delete(retryMember);
-              name = "";
-              continue;
+            if (quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
+              const waited = await waitForShortHold(app.provider === "gemini" ? overloaded : undefined);
+              let acceptedElsewhere = false;
+              if (remainingWait() > 0) {
+                for (const member of tried) {
+                  if (!geminiSoftRefusals.get(member)?.accepted) continue;
+                  geminiSoftRefusals.delete(member);
+                  tried.delete(member);
+                  acceptedElsewhere = true;
+                }
+              }
+              if (waited || acceptedElsewhere) {
+                if (app.provider !== "gemini") tried.clear();
+                else if (retryMember !== undefined) tried.delete(retryMember);
+                name = "";
+                continue;
+              }
             }
             break;
           }
@@ -2130,6 +2159,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           try {
             second = await whileRecovering(() => attempt(next.identity, recoverySignal));
           } catch (err) {
+            if (err === shortWaitDrained) throw err;
             if (req.signal.aborted || ctrl.signal.aborted) {
               if (cur) void discard(cur);
               throw new DOMException("aborted", "AbortError");
@@ -2271,6 +2301,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       clearFullPoolProbe(); // The provider accepted the request: the pool has room, so no wait.
     }
   } catch (err) {
+    if (err === shortWaitDrained) throw err;
     req.signal.removeEventListener("abort", onAbort);
     if (ctrl.signal.aborted) {
       record(identity, "client_aborted", 499, undefined, false, undefined, model);
@@ -2439,6 +2470,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 /** The form T3 Code reads a reset time from: `Resets at <ISO UTC>Z.` at the end of the message. */
 const LIMIT_RESET_TEXT = /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/;
 
+interface FalseGeminiRefusal {
+  refusedAt: number;
+  confirmedAt: string;
+  waiting?: boolean;
+  trial?: Promise<void>;
+  accepted?: boolean;
+}
+
 interface Hold {
   kind: "burst" | "cred";
   /** Held for the long credential period and released early when the credential signature changes. */
@@ -2446,7 +2485,7 @@ interface Hold {
   sig?: string | undefined;
   /** Client message for a credential hold. */
   message?: string;
-  false429?: { refusedAt: number; confirmedAt: string; waiting?: boolean; trial?: Promise<void> };
+  false429?: FalseGeminiRefusal;
 }
 
 const CREDENTIAL_HOLD_MS = 10 * 60_000;

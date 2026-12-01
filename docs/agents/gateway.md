@@ -768,7 +768,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so the gateway's hold and switch on `loadCodeAssist` stops the burst.
     A quota refusal starts one fresh quota check for the member (`bridgeUntilReading`). If the check confirms room for the model,
     the gateway replaces the quota hold with a 60 s cooldown (`false_429`). Requests with no eligible member share the pending check.
-    The wait has a 90 s total budget and stops if the client disconnects. After the cooldown, one waiting request probes the member
+    The wait has a 90 s total budget and stops on client disconnect or replica drain. After the cooldown, one waiting request probes the member
     on each replica. The gateway retries a buffered request only before it sends a response to the client.
     `503 MODEL_CAPACITY_EXHAUSTED` gives the model a short backoff:
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
