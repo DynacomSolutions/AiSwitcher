@@ -1284,6 +1284,113 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.who()).toEqual(["a", "a", "a"]);
   });
 
+  test("a rate-limited family trial retries after RetryInfo and releases its follower", async () => {
+    const started = Promise.withResolvers<void>();
+    const refused = Promise.withResolvers<Response>();
+    const bothSleeping = Promise.withResolvers<void>();
+    const retryStarted = Promise.withResolvers<void>();
+    const retryAnswer = Promise.withResolvers<Response>();
+    const timers: Array<{ delay: number; wake: () => void }> = [];
+    const attempts: number[] = [];
+    const client = new AbortController();
+    const r = await rig((call) => {
+      attempts.push(r.clock);
+      const { model } = JSON.parse(call.body) as { model: string };
+      switch (attempts.length) {
+        case 1: return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+        case 2:
+          started.resolve();
+          return refused.promise;
+        case 3:
+          retryStarted.resolve();
+          return retryAnswer.promise;
+        case 4: return ok(model);
+        default: throw new Error("unexpected upstream attempt");
+      }
+    }, {
+      members: ["a"],
+      sleep: async (_r, delay) => {
+        const timer = Promise.withResolvers<void>();
+        timers.push({ delay, wake: timer.resolve });
+        if (timers.length === 2) bothSleeping.resolve();
+        await timer.promise;
+      },
+    });
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
+    const generation = r.state.quotaGeneration("a", "Gemini")!;
+    r.clock = T0 + 61_000;
+    r.readings.set("a", {
+      status: "live", capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    const owner = r.call("gemini-4-neon", undefined, undefined, client.signal);
+    await started.promise;
+    const follower = r.call("gemini-flash-lite", undefined, undefined, client.signal);
+    const deadline = AbortSignal.timeout(1_000);
+    const timeout = new Promise<never>((_, reject) => {
+      deadline.addEventListener("abort", () => reject(new Error("recovery trial did not progress")), { once: true });
+    });
+    try {
+      await Bun.sleep(0);
+      expect(attempts).toEqual([T0, T0 + 61_000]);
+      expect(timers).toHaveLength(0);
+      refused.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("1s")]));
+      await Promise.race([bothSleeping.promise, timeout]);
+      expect(timers.map(({ delay }) => delay)).toEqual([1000, 1000]);
+      expect(attempts).toEqual([T0, T0 + 61_000]);
+      expect(r.state.holdRowsOf("a", r.clock)).toContainEqual(expect.objectContaining({
+        kind: "rate", reason: "RESOURCE_EXHAUSTED", providerRetry: { at: new Date(T0 + 62_000).toISOString(), source: "retry_info" },
+      }));
+      expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(false);
+
+      r.clock = T0 + 62_000;
+      for (const timer of timers) timer.wake();
+      await Promise.race([retryStarted.promise, timeout]);
+      await Bun.sleep(0);
+      expect(attempts).toEqual([T0, T0 + 61_000, T0 + 62_000]);
+      const { model } = JSON.parse(r.calls[2]!.body) as { model: string };
+      retryAnswer.resolve(ok(model));
+
+      const responses = await Promise.race([Promise.all([owner, follower]), timeout]);
+      expect(await Promise.all(responses.map(answerBody))).toEqual(["models/gemini-4-neon", "models/gemini-flash-lite"]);
+      expect(attempts).toEqual([T0, T0 + 61_000, T0 + 62_000, T0 + 62_000]);
+      expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(true);
+      expect(r.state.holdsOf("a", r.clock)).toEqual([]);
+      expect(r.refreshed).toEqual(["a"]);
+    } finally {
+      client.abort();
+      refused.resolve(ok("cleanup"));
+      retryAnswer.resolve(ok("cleanup"));
+      for (const timer of timers) timer.wake();
+      await Promise.all([owner, follower]);
+    }
+  });
+
+  test("repeated rate-limited family trials stop within the retry budget", async () => {
+    const attempts: number[] = [];
+    const waits: number[] = [];
+    const r = await rig(() => {
+      attempts.push(r.clock);
+      return attempts.length === 1
+        ? limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })])
+        : limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("1s")]);
+    }, {
+      members: ["a"],
+      sleep: async (r, delay) => { waits.push(delay); r.clock += delay; },
+    });
+    expect((await r.call()).status).toBe(429);
+    const generation = r.state.quotaGeneration("a", "Gemini")!;
+    r.clock = T0 + 61_000;
+    r.readings.set("a", {
+      status: "live", capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    expect((await r.call()).status).toBe(429);
+    expect(waits).toEqual([1000, 1000, 1000]);
+    expect(attempts).toEqual([T0, T0 + 61_000, T0 + 62_000, T0 + 63_000, T0 + 64_000]);
+    expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(false);
+  });
+
   test("429 QUOTA_EXHAUSTED holds the member until Google's reset; the pool rotates in the meantime", async () => {
     const quota = () => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
     const r = await rig((_c, who) => (who === "a" ? quota() : ok("from b")));

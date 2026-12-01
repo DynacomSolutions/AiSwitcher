@@ -1025,9 +1025,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // replica, past the shared reading) got its usage endpoint answering 429, so its reading went stale. The regular
       // shared poll keeps the figure current.
       const key = exKey(name);
-      if (app.provider === "gemini" && (provenQuota.get(key) ?? 0) > nowMs) return;
-      exhausted.set(key, burstHoldUntil(res.headers, nowMs));
+      const rateLimitedTrial = ownGeminiTrial?.name === name;
+      if (app.provider === "gemini" && (provenQuota.get(key) ?? 0) > nowMs) {
+        if (rateLimitedTrial) releaseGeminiTrial?.();
+        return;
+      }
+      const burstUntil = burstHoldUntil(res.headers, nowMs);
+      const trialRetryAt = rateLimitedTrial ? geminiRefusalTimes.get(res)?.retry?.at : undefined;
+      exhausted.set(key, Math.max(burstUntil, trialRetryAt ?? 0));
       holds.set(key, { kind: "burst", long: false });
+      if (app.provider === "gemini") noteGeminiHold(name, res);
+      // Publish the rate hold before waking followers. The family hold still admits one trial after the delay.
+      if (rateLimitedTrial) releaseGeminiTrial?.();
+      return;
     }
     if (app.provider === "gemini") noteGeminiHold(name, res);
   };
@@ -1237,6 +1247,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             await Promise.race(flights);
             if (holdKeysFor(name).length === 0) retryMember = name;
           } else if (delay <= 0 && soft.length) {
+            waits++;
             releaseGeminiTrial?.();
             const trial = Promise.withResolvers<void>();
             ownGeminiTrial = { name, promise: trial.promise, holds: soft };
