@@ -111,6 +111,28 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   request every 10 minutes). The gateway also writes a ledger row for each account call, model list and served pool answer. Such a row has no model
   and no tokens (`isModelRequestRow` in `src/server/gateway-agents.ts` skips it). A refusal that names no model looks the same and is not counted.
   The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
+  Running pods (1 Dec 2026, trigger: Headlamp showed 9 agents while 13 to 14 agent-run pods ran): the ledgers list only agents with a
+  request in the window, but a waiting agent still runs. When the console runs in the cluster and `AIS_AGENT_PODS_GROUP` names the
+  label group of the agent runtime (config, never a literal host name in the repo), `src/server/agent-pods.ts` lists the pods of
+  namespace `agents` (`app.kubernetes.io/name=agent`, `managed-by=agent-runtime`, provider not `exec`, `status.phase=Running`) as
+  METADATA only (`PartialObjectMetadataList`: no spec, env or status), and `mergeAgentPods` makes each pod one agent. The match with
+  the ledger is by COUNT per gateway APP, never by name and never by provider (a zcode or pi pod has another provider label than the
+  ledger rows of its app). Extra pods are idle rows (`identitySource` `pod-idle`, pool by the rule of `agentRoute`, provider of the
+  app; `activeIdentity` always null, a pool agent's pod identity in `sessionIdentity`); they add no identity or last-seen to their
+  group. Ledger agents with no pod (host agents) stay. A failed pod read (no RBAC, no group, a cut pod list) and a cut session list
+  never fail the count; they add a note to `gateway.notes` and to the panel summary. A console outside a cluster adds no note.
+  The console service account needs `list` on `pods` in namespace `agents` (a Role in the `.cluster` agent-runtime chart).
+  The same summary note appears when the gateway app list cannot be read (every pool unknown).
+  Pool name (owner decision, 1 Dec 2026: "pools are grouped by their name; agents-pool for codex is the same as agents-pool for claude"):
+  the `pool` of a row is the name of the AIS pool, never the gateway APP name (`agents-claude`, `agents-codex`, `agents-gemini`). The app
+  stays in `app`. Why not from `/apps`: the app target is `{kind:"pool"}` with no pool name, because a pool app follows the live pool of
+  its provider (`appPoolMemberNames`). So `createGatewayAgentsSource` takes `poolNames` (provider to its live pools, `poolsByProvider` over
+  `loadPoolsByProvider` in `src/server/pools-usage.ts`) and `withAppPoolNames` adds the name of each pool app by the provider of its app. The provider can have several live pools (an allowed member that is in the registry and not retired). A row then takes the one pool that holds the account that served it
+  (`agentRoute`); the names joined with `, ` are the fallback for an idle pod row or an account in none or several of them. A pool app
+  with no known name keeps `route: "pool"` and `pool: null` and adds the note `pool name unknown for <app>`; an
+  unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
+  (`src/gateway/account.ts`), where the row names the app on purpose. Padding rows for a cut session list stop at 200.
+- Usage chart (owner fault 1 Dec): the stacked chart and its tooltip list every real provider by name. `buildBuckets` in `apps/web/src/lib/usage-period.ts` has no top-N cut and no `other` key, and bucket totals equal the sum of the providers. Every provider keeps its own colour (palette, then generated hues). The by-project table keeps its 25-row view with a "Show all" button: it is a table, not a provider bucket.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
   /api/sessions/gateway` (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger.
@@ -133,6 +155,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   difference. It is read-only and spends nothing: it calls model list endpoints only. The gateway runs it, because only the
   gateway holds the logins and the app registry. The console asks the gateway admin API (`GET /models-check`) and never
   holds a provider login. The gateway side runs `poolModels` (the code of the real route) over the same member reads.
+  The check lists only providers in `GATEWAY_PROVIDERS` that are not in `src/shared/removed-providers.ts` (shared with
+  Usage). Stored apps of a removed provider (for example `ali`) make no entry; they stay in the apps admin list as history.
   Each (URL, login) pair is read once per run, behind a global gate of 6 reads and a gate of 1 per login, each with an 8 s
   timeout; the gateway keeps the answer for 30 s and shares one run between callers. An error is a row with its stage
   (login found, provider request, models parsed, pool union, app route), status and error class, never an empty list. The

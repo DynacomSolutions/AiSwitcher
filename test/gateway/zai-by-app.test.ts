@@ -107,11 +107,33 @@ describe("zai routes by app style", () => {
     }
   });
 
-  test("model lists follow the app style", () => {
-    expect(routeFor("zai", "anthropic", "GET", "/v1/models")).toMatchObject({ kind: "upstream", url: `${ANTHROPIC_BASE}/v1/models`, models: "list" });
-    expect(routeFor("zai", "anthropic", "GET", "/models")).toMatchObject({ kind: "upstream", url: `${ANTHROPIC_BASE}/v1/models`, models: "list" });
-    expect(routeFor("zai", "openai", "GET", "/models")).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models`, models: "list" });
-    expect(routeFor("zai", "openai", "GET", "/v1/models/glm-fixture")).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models/glm-fixture`, models: "one" });
+  test("both styles list the models at the one vendor path (the OpenAI-compatible base)", () => {
+    for (const style of ["anthropic", "openai"] as const) {
+      for (const path of ["/models", "/v1/models"]) expect(routeFor("zai", style, "GET", path)).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models`, models: "list" });
+      expect(routeFor("zai", style, "GET", "/models/glm-fixture")).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models/glm-fixture`, models: "one" });
+      expect(routeFor("zai", style, "GET", "/v1/models/glm-fixture")).toMatchObject({ kind: "upstream", url: `${OPENAI_BASE}/models/glm-fixture`, models: "one" });
+    }
+  });
+
+  test("an Anthropic-style zai app: GET /models and /v1/models reach the vendor model list with the app's own upstream key, and the list is the vendor's", async () => {
+    await addApp(app("zai-anthropic", "anthropic"));
+    const sent: { url: string; authorization: string | null }[] = [];
+    deps = {
+      ...deps,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        sent.push({ url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, authorization: new Headers(init?.headers).get("authorization") });
+        return Response.json({ object: "list", data: [{ id: "glm-fixture-a" }, { id: "glm-fixture-b" }] });
+      }) as typeof fetch,
+    };
+    for (const path of ["/models", "/v1/models"]) {
+      const res = await createGatewayApp(deps).request(`http://gw.test/zai-anthropic${path}`, { headers: { authorization: `Bearer ${tokens["zai-anthropic"]}`, "anthropic-version": "2023-06-01" } });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { data: { id: string }[] }).data.map((m) => m.id)).toEqual(["glm-fixture-a", "glm-fixture-b"]);
+    }
+    expect(sent.map((s) => s.url)).toEqual([`${OPENAI_BASE}/models`, `${OPENAI_BASE}/models`]);
+    expect(sent.every((s) => s.authorization === "Bearer SYNTHETIC_FIXTURE-zai-key-0001")).toBe(true);
+    // The gateway token of the app never goes upstream.
+    expect(sent.some((s) => s.authorization?.includes(tokens["zai-anthropic"]!))).toBe(false);
   });
 
   test("the Anthropic-style app keeps its Claude routes; both styles keep the monitor account calls", () => {

@@ -3,7 +3,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { queryCarriesToken } from "./app.ts";
-import { BLOCKED_CONNECT_HOSTS, CONNECT_TOTAL_DEADLINE_MS, checkDestination, dialChecked, hostMatchesPatterns, isLoopbackAddress, logHost, localInterfaceRanges, normaliseConnectHost, type Cidr, type Verdict } from "./connect-guard.ts";
+import { BLOCKED_CONNECT_HOSTS, CONNECT_TOTAL_DEADLINE_MS, checkDestination, connectRefusalLabel, type ConnectRefusalLabel, dialChecked, hostMatchesPatterns, isLoopbackAddress, logHost, localInterfaceRanges, normaliseConnectHost, type Cidr, type Verdict } from "./connect-guard.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX } from "./errors.ts";
 import { collapseSlashes } from "./routes.ts";
 import type { ApiStyle, GatewayProvider } from "./types.ts";
@@ -41,8 +41,7 @@ import { GATEWAY_TOKEN_PREFIX } from "../identities/claude-gateway-entry.ts";
  *   compressed answer passes as it is.
  *   A request for a host that is not intercepted is answered 421.
  * - CONNECT to a host in BLOCKED_CONNECT_HOSTS is answered `502 Bad Gateway` at once and opens no tunnel (no TLS, no
- *   certificate), but only for the Antigravity CLI: the AIS sync gives agy the proxy URL `http://agy@<host:port>`, so
- *   its CONNECT carries `Proxy-Authorization: Basic` with the user `agy` (`AGY_PROXY_USER`). agy calls
+ *   certificate). Older Antigravity workloads send `Proxy-Authorization: Basic` with the user `agy` (`AGY_PROXY_USER`). agy calls
  *   `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its bearer with it, which is the gateway app
  *   token in a pod; agy tolerates the 502 and continues. Every other client of the proxy (no such header, or another
  *   user) gets the plain tunnel to those hosts, exactly as before: the T3 server pods use this proxy for Anthropic too.
@@ -149,6 +148,8 @@ export interface UsageProxyOptions {
   /** Tests: how long a silent tunnel counts as busy (default TUNNEL_BUSY_MS). */
   tunnelBusyMs?: number;
   log?(line: string): void;
+  /** Called once for every refused CONNECT (also when its log line is suppressed), with the bounded reason label. Never throws into the proxy. */
+  onRefusal?(label: ConnectRefusalLabel): void;
   tlsRecheckMs?: number;
   /**
    * Called once when the listener is gone without a call to `stop`: a server error or an unexpected close. The caller
@@ -368,6 +369,11 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       const isAgy = user === AGY_PROXY_USER;
       /** One refusal: the status line, one log line (client user, host, port, reason; never a header value) and no tunnel. */
       const refuse = (status: string, reason: string): void => {
+        try {
+          opts.onRefusal?.(connectRefusalLabel(reason));
+        } catch {
+          // A failing counter never changes the answer.
+        }
         logRefusal(`gateway: connect-proxy refused CONNECT user=${isAgy ? "agy" : user ? "other" : "-"} host=${logHost(host)} port=${port} reason=${reason}`);
         fail(status, status.startsWith("403") ? `${GATEWAY_MESSAGE_PREFIX}CONNECT refused: ${reason}\n` : "");
       };

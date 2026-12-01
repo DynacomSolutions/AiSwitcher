@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { browserHeaders, isOtherProviderName, maskHeaders, readTrimmed } from "../../src/browser/headers.ts";
+import { browserHeaders, maskHeaders, readTrimmed } from "../../src/browser/headers.ts";
 
 const TOKEN = "aisg_SYNTHETIC_FIXTURE_tok_abc";
 const id = (name: string, extra: object = {}) => ({ name, label: name, configDir: `/ids/${name}`, ...extra });
@@ -50,36 +50,17 @@ test("codex: --tool and --config-dir, no session id header", async () => {
   expect(h["X-AIS-Session-Id"]).toBeUndefined();
 });
 
-test("prints nothing for no identity, retired identity, no token, pool error, other providers, no folder", async () => {
+test("prints nothing for no identity, retired identity, no token, pool error, no folder", async () => {
   expect(await browserHeaders({ ...base, env: { CLAUDE_CONFIG_DIR: "/elsewhere" } })).toEqual({});
   expect(await browserHeaders({ ...base, env: { CLAUDE_CONFIG_DIR: "/ids/beta" } })).toEqual({});
   expect(await browserHeaders({ ...base, readToken: async () => undefined, env: { CLAUDE_CONFIG_DIR: "/ids/alpha" } })).toEqual({});
   expect(await browserHeaders({ ...base, poolAuth: async () => ({ error: "no token" }), env: { CLAUDE_CONFIG_DIR: "/ids/pool" } })).toEqual({});
-  expect(await browserHeaders({ ...base, env: { CLAUDE_CONFIG_DIR: "/t3/gateway/t3-claude-kimi-alpha" } })).toEqual({});
-  expect(await browserHeaders({ ...base, env: { CLAUDE_CONFIG_DIR: "/t3/gateway/t3-claude-zai-pool" } })).toEqual({});
   expect(await browserHeaders({ ...base, env: {} })).toEqual({});
   expect(await browserHeaders({ ...base, loadFile: async () => { throw new Error("x"); }, env: { CLAUDE_CONFIG_DIR: "/ids/alpha" } })).toEqual({});
 });
 
-test("a provider folder named like an identity is still refused", async () => {
-  const f: any = { version: 1, identities: [id("t3-claude-kimi-alpha", { configDir: "/t3/gateway/t3-claude-kimi-alpha" })] };
-  expect(await browserHeaders({ ...base, loadFile: async () => f, env: { CLAUDE_CONFIG_DIR: "/t3/gateway/t3-claude-kimi-alpha" } })).toEqual({});
-});
-
-test("provider name check", () => {
-  for (const n of ["t3-claude-kimi-alpha", "t3-claude-zai-pool", "kimi", "zai-x"]) expect(isOtherProviderName(n)).toBe(true);
-  for (const n of ["t3-claude-alpha", "pool", "team"]) expect(isOtherProviderName(n)).toBe(false);
-});
-
 test("--tool=claude never reads CODEX_HOME", async () => {
   expect(await browserHeaders({ ...base, tool: "claude", env: { CODEX_HOME: "/ids/alpha" } })).toEqual({});
-});
-
-test("a Kimi or Z.ai folder is refused with trailing slash, dot or dot-dot segments", async () => {
-  for (const d of ["/t3/gateway/t3-claude-kimi-pool/.", "/t3/gateway/t3-claude-kimi-pool/", "/t3/gateway/t3-claude-zai-pool//", "/t3/gateway/x/../t3-claude-kimi-pool/."]) {
-    const f: any = { version: 1, identities: [id("p", { configDir: d })] };
-    expect(await browserHeaders({ ...base, loadFile: async () => f, env: { CLAUDE_CONFIG_DIR: d } })).toEqual({});
-  }
 });
 
 test("agent pod: no registry match, token from AIS_BROWSER_AGENT_TOKEN_FILE, no pool header", async () => {
@@ -96,7 +77,7 @@ test("agent pod: no registry match, token from AIS_BROWSER_AGENT_TOKEN_FILE, no 
   expect(await browserHeaders({ ...base, readTokenPath: async () => undefined, env })).toEqual({});
 });
 
-test("pod token file never overrides the registry or the Kimi and Z.ai refusal", async () => {
+test("pod token file never overrides the registry", async () => {
   const readTokenPath = async () => "aisg_SYNTHETIC_FIXTURE_other";
   const file = "/run/ais-browser/token";
   // A registered identity without a token stays without headers.
@@ -104,10 +85,6 @@ test("pod token file never overrides the registry or the Kimi and Z.ai refusal",
   // A registered identity with a token uses its own token.
   const own = await browserHeaders({ ...base, readTokenPath, env: { CLAUDE_CONFIG_DIR: "/ids/alpha", AIS_BROWSER_AGENT_TOKEN_FILE: file } });
   expect(own.Authorization).toBe(`Bearer ${TOKEN}`);
-  // Other-provider folders get nothing.
-  for (const d of ["/home/user/.claude/identities/kimi-main", "/home/user/.claude/identities/zai-main"]) {
-    expect(await browserHeaders({ ...base, readTokenPath, env: { CLAUDE_CONFIG_DIR: d, AIS_BROWSER_AGENT_TOKEN_FILE: file } })).toEqual({});
-  }
 });
 
 test("a registry error other than a missing file never falls back to the pod token file", async () => {
@@ -188,6 +165,108 @@ test("ais browser headers: plain masks, --tool and --reveal print the token", as
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k]!;
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Every provider: the helper reads the registry of its own tool and nothing else.
+const PROVIDER_ENV: Array<[tool: any, envVar: string]> = [["claude", "CLAUDE_CONFIG_DIR"], ["codex", "CODEX_HOME"], ["kimi", "KIMI_CODE_HOME"], ["grok", "GROK_HOME"], ["opencode", "OPENCODE_CONFIG_DIR"], ["zai", "CRUSH_GLOBAL_CONFIG"]];
+
+for (const [tool, envVar] of PROVIDER_ENV) {
+  test(`${tool}: a registered identity with a token gives a Bearer, without one gives {}`, async () => {
+    const loaded: string[] = [];
+    const loadFile = async (t: string) => (loaded.push(t), file);
+    const h = await browserHeaders({ ...base, loadFile, env: { [envVar]: "/ids/alpha" } });
+    expect(h.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(loaded).toEqual([tool]);
+    expect(await browserHeaders({ ...base, loadFile, readToken: async () => undefined, env: { [envVar]: "/ids/alpha" } })).toEqual({});
+  });
+}
+
+test("a Kimi folder never reads a Claude token", async () => {
+  const claudeFile: any = { version: 1, identities: [id("alpha")] };
+  const kimiFile: any = { version: 1, identities: [id("alpha", { configDir: "/kimi/alpha" })] };
+  const loaded: string[] = [];
+  const loadFile = async (t: string) => (loaded.push(t), t === "claude" ? claudeFile : kimiFile);
+  // The Kimi helper loads only the Kimi registry, and reads the token of the Kimi identity folder.
+  const reads: string[] = [];
+  const readToken = async (dir: string) => (reads.push(dir), dir === "/ids/alpha" ? TOKEN : undefined);
+  expect(await browserHeaders({ ...base, loadFile, readToken, tool: "kimi", env: { KIMI_CODE_HOME: "/ids/alpha" } })).toEqual({});
+  expect(loaded).toEqual(["kimi"]);
+  const own = await browserHeaders({ ...base, loadFile, readToken: async (d) => (d === "/kimi/alpha" ? "aisg_SYNTHETIC_FIXTURE_kimi" : undefined), tool: "kimi", env: { KIMI_CODE_HOME: "/kimi/alpha" } });
+  expect(own.Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_kimi");
+  expect(loaded.every((t) => t === "kimi")).toBe(true);
+  // A T3 Kimi folder asked as a Claude helper is refused before any registry or pod file is read.
+  const loadedClaude: string[] = [];
+  expect(await browserHeaders({ ...base, loadFile: async (t) => (loadedClaude.push(t), claudeFile), tool: "claude", env: { AIS_BROWSER_AGENT_TOKEN_FILE: "/run/t" }, configDir: "/t3/gateway/t3-kimi-alpha-acp", readTokenPath: async () => TOKEN })).toEqual({});
+  expect(loadedClaude).toEqual([]);
+});
+
+test("a T3 folder maps by its provider: t3-<provider>-<x>[-acp]", async () => {
+  const f: any = { version: 1, identities: [id("alpha", { configDir: "/kimi/alpha" })] };
+  const tokenOf = async (d: string) => (d === "/kimi/alpha" ? "aisg_SYNTHETIC_FIXTURE_kimi" : undefined);
+  const h = await browserHeaders({ ...base, loadFile: async () => f, readToken: tokenOf, tool: "kimi", configDir: "/t3/gateway/t3-kimi-alpha-acp", env: {} });
+  expect(h.Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_kimi");
+  const z = await browserHeaders({ ...base, loadFile: async () => f, readToken: tokenOf, tool: "zai", configDir: "/t3/gateway/t3-zai-alpha-acp", env: {} });
+  expect(z.Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_kimi");
+  // A grok-twin or codex folder asked as Kimi is refused.
+  for (const d of ["/t3/gateway/t3-codex-alpha", "/t3/gateway/t3-grok-alpha", "/t3/gateway/t3-zai-alpha-acp"]) {
+    expect(await browserHeaders({ ...base, loadFile: async () => f, readToken: tokenOf, tool: "kimi", configDir: d, env: {} })).toEqual({});
+  }
+});
+
+test("gemini has no registry: the pod token file gives the header, nothing else does", async () => {
+  const readTokenPath = async (p: string) => (p === "/run/ais-browser/token" ? TOKEN : undefined);
+  const env = { AIS_BROWSER_AGENT_TOKEN_FILE: "/run/ais-browser/token" };
+  const loaded: string[] = [];
+  const h = await browserHeaders({ ...base, loadFile: undefined, readTokenPath, tool: "gemini", configDir: "/t3/gateway/t3-gemini-alpha-acp", env });
+  expect(h.Authorization).toBe(`Bearer ${TOKEN}`);
+  expect(loaded).toEqual([]);
+  expect(await browserHeaders({ ...base, loadFile: undefined, readTokenPath, tool: "gemini", configDir: "/t3/gateway/t3-gemini-alpha-acp", env: {} })).toEqual({});
+});
+
+test("a pod Kimi session uses the pod token file of its own identity, with a Kimi label", async () => {
+  const readTokenPath = async () => "aisg_SYNTHETIC_FIXTURE_kimi";
+  const h = await browserHeaders({ ...base, label: undefined, loadFile: async () => { throw Object.assign(new Error("none"), { code: "ENOENT" }); }, readTokenPath, tool: "kimi", cwd: "/w/proj", env: { KIMI_CODE_HOME: "/ids/kimi-x", AIS_BROWSER_AGENT_TOKEN_FILE: "/run/t" } });
+  expect(h.Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_kimi");
+  expect(decodeURIComponent(h["X-AIS-Session-Label"]!)).toStartWith("Kimi in proj");
+});
+
+test("pod: a missing AIS_BROWSER_AGENT_TOKEN_FILE falls back to the per-provider pod file, the existing file wins", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ais-pod-files-"));
+  try {
+    const noRegistry = { ...base, loadFile: async () => ({ version: 1, identities: [] }) as any };
+    const POD = "aisg_SYNTHETIC_FIXTURE_pod_file";
+    const env = (f: string, cfg = "/home/user/.claude/identities/swap") => ({ CLAUDE_CONFIG_DIR: cfg, AIS_BROWSER_AGENT_TOKEN_FILE: f });
+    const notes: string[] = [];
+    const note = (l: string) => notes.push(l);
+    // Neither file present: the existing result.
+    expect(await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) })).toEqual({});
+    expect(notes).toEqual([]);
+    // The variable's file is missing and the per-provider file exists: Authorization, one note with the path only.
+    writeFileSync(join(dir, "claude-swap"), `${POD}\n`);
+    const h = await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) });
+    expect(h.Authorization).toBe(`Bearer ${POD}`);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain(join(dir, "claude-swap"));
+    expect(notes[0]).not.toContain(POD);
+    // A T3 gateway folder maps to the identity inside its name.
+    writeFileSync(join(dir, "claude-alpha"), "aisg_SYNTHETIC_FIXTURE_alpha");
+    expect((await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token"), "/t3/gateway/t3-claude-alpha") })).Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_alpha");
+    // The provider is the tool's own: a Codex helper never reads the Claude file.
+    expect(await browserHeaders({ ...noRegistry, note, tool: "codex", configDir: "/home/user/.codex/identities/swap", env: { AIS_BROWSER_AGENT_TOKEN_FILE: join(dir, "token") } })).toEqual({});
+    // The variable's file exists: it wins, with no note.
+    writeFileSync(join(dir, "token"), "aisg_SYNTHETIC_FIXTURE_env_file");
+    notes.length = 0;
+    expect((await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) })).Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_env_file");
+    expect(notes).toEqual([]);
+    // The variable's file exists but is empty: no fallback, the existing result.
+    writeFileSync(join(dir, "token"), "");
+    expect(await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) })).toEqual({});
+    // The variable names a directory (EISDIR, not ENOENT): no fallback.
+    mkdirSync(join(dir, "folder"));
+    expect(await browserHeaders({ ...noRegistry, note, env: env(join(dir, "folder")) })).toEqual({});
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

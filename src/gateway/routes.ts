@@ -7,7 +7,8 @@ import { GROK_CHAT_PROXY_BASE, GROK_XAI_BASE } from "./providers/grok.ts";
 import { KIMI_ANTHROPIC_BASE } from "./providers/kimi.ts";
 import { allowedMembers, memberUsages, utilisationOf } from "./select.ts";
 import type { ApiStyle, GatewayApp, GatewayProvider } from "./types.ts";
-import { GEMINI_DAILY_BASE, GEMINI_LIST_METHOD, parseCodeAssistPath, parseGeminiListPath } from "./gemini-wire.ts";
+import { GEMINI_DAILY_BASE, GEMINI_LIST_METHOD, parseGeminiListPath } from "./gemini-wire.ts";
+import { classifySurface, type SurfaceRefusal } from "./gemini-surface.ts";
 import { codexGatewayAccountId } from "../identities/codex-gateway-home.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 
@@ -50,7 +51,7 @@ export type Route =
   | { kind: "upstream"; url: string; side: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }
   | { kind: "serve"; name: ServedName }
   | { kind: "account"; op: AccountOp; url: string; /** false: not counted against the daily side limit (telemetry and the like). */ count?: false }
-  | { kind: "deny"; status: 403 | 404 };
+  | { kind: "deny"; status: 403 | 404; /** A Gemini refusal: the family, slug and reason that the answer body names. */ refusal?: SurfaceRefusal };
 
 /**
  * `account`: an account-feature request (usage, limits, reset credits, profile, plugins and the like). The gateway forwards it
@@ -146,6 +147,8 @@ export function orgSegmentIndex(nsegs: string[]): number {
 }
 
 const CODEX_BACKEND = "https://chatgpt.com/backend-api";
+/** Z.ai's OpenAI-compatible base (`zaiAdapter.upstreamBase("openai")`), used for model listing across both styles. */
+const ZAI_OPENAI_BASE = "https://api.z.ai/api/coding/paas/v4";
 const KIMI_V1 = `${KIMI_ANTHROPIC_BASE}/v1`;
 
 const stripTrailingSlash = (p: string): string => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
@@ -177,6 +180,10 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
       // One POST of the project lists a member's models (the adapter's `listRequest`); the id only cuts one entry from it.
       return { kind: "upstream", url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, side: true, models, ...(id === "" ? {} : { modelId: id.slice(1) }) };
     case "zai":
+      // Z.ai lists its models at one path: the OpenAI-compatible base (`/api/coding/paas/v4/models`, the list the gateway checks and
+      // that OpenAI-style apps read every day). An Anthropic-style app asks the same list: the credential is the same bearer key, and
+      // both answers are `{data: [{id, ...}]}`. Inference calls still follow the app style only.
+      return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/models${id}`, side: true, models };
     case "grok":
     case "opencode": {
       const base = adapterFor(provider).upstreamBase(style);
@@ -219,15 +226,17 @@ export function routeFor(provider: GatewayProvider, style: ApiStyle, method: str
   const { orig, n, path: classified } = classifiedPath(rest);
   const strict = provider === "claude" || provider === "codex";
   if (provider === "gemini") {
-    // The public model list is a read of the gateway: the union of the pool (the console, and the Antigravity CLI lists the models).
-    if (m === "GET") {
+    // One table decides the whole Gemini surface (gemini-surface.ts): a path the table does not pass is refused with a Google-shaped
+    // answer that names the family. A passed route goes on the model path (member pick, live model bound, quota, usage) or, for the
+    // list, is a read of the gateway.
+    const decision = classifySurface(m, orig);
+    if (decision.verdict === "refuse") return { kind: "deny", status: decision.status, refusal: decision };
+    if (decision.row.kind === "list") {
       const list = parseGeminiListPath(orig);
       if (list) return modelsRoute(provider, style, list.id === "" ? "" : `/${list.id}`);
+      return { kind: "deny", status: 404, refusal: { status: 404, family: "unknown", slug: "unknown_path", reason: "This path is not part of the Gemini surface that the gateway serves." } };
     }
-    // A pass-through for every Code Assist call of the Antigravity CLI (`POST /v1internal:<method>`), on the model path: each method
-    // gets the member pick, the refresh after a 401 and the failover after a limit answer. Everything else is denied: any other
-    // path would reach a Google endpoint with a member's login.
-    return m === "POST" && parseCodeAssistPath(orig) ? undefined : { kind: "deny", status: 404 };
+    return undefined;
   }
   // A model list is a side route of its own (the id may carry an encoded slash, which pathAllowed has already vetted).
   if (m === "GET") {

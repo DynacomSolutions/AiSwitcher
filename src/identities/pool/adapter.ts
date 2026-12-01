@@ -75,6 +75,10 @@ export interface PoolUsage {
   capturedAt: string;
   /** Gateway only: the last good figure, kept because the latest refresh failed or had no figure. Shown, never used to refuse. */
   stale?: boolean;
+  /** Claude: the last raw provider usage body, redacted (no ids, tokens or emails). Only the admin limits route returns it. */
+  providerBody?: unknown;
+  /** Claude: when `providerBody` was read from the provider. */
+  providerBodyAt?: string;
   /** Gateway only: the source answered and the member has no plan that can serve (no windows, or only untouched ones). It never blocks, never sets a reset and can never serve. */
   noPlan?: boolean;
 }

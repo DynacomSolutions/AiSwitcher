@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { scanModel } from "./model-scan.ts";
 
 /**
@@ -16,10 +17,8 @@ import { scanModel } from "./model-scan.ts";
  * `sessionId`). Each answer is `{ response, traceId, remainingCredits? }`.
  */
 
-/** The daily Code Assist host: every client call of the pass-through and the gateway's own list read go here. */
+/** The daily Code Assist host: every client call of the pass-through and the gateway's own list and quota summary reads go here. */
 export const GEMINI_DAILY_BASE = "https://daily-cloudcode-pa.googleapis.com";
-/** The production Code Assist host: only the gateway's own quota summary read uses it (the one host that sends `resetTime`). */
-export const GEMINI_PROD_BASE = "https://cloudcode-pa.googleapis.com";
 
 /** Hostname of the upstream, for the models-check memo and tests. */
 export const GEMINI_LIST_METHOD = "fetchAvailableModels";
@@ -56,7 +55,468 @@ export function parseGeminiListPath(rest: string): { id: string } | undefined {
   return id === "" || /[\s/\\]/.test(id) ? undefined : { id };
 }
 
+/** The public model methods the gateway serves (restored from commit 567308c038, which had the native public form). */
+export type GeminiPublicMethod = "streamGenerateContent" | "generateContent" | "countTokens";
+
+/** Exactly `/v1beta/models/<model>:<method>` or `/v1/models/<model>:<method>`: no other version prefix and no sub-path. */
+const PUBLIC_MODEL_CALL = /^\/v1(?:beta)?\/models\/([^/:]+):(streamGenerateContent|generateContent|countTokens)$/;
+
+function decodeSegment(s: string): string | undefined {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The model and the method of a public model call, or undefined when the path is not one of the three. An id with a slash (also an encoded one) is refused. */
+export function parsePublicCall(rest: string): { model: string; method: GeminiPublicMethod } | undefined {
+  const m = PUBLIC_MODEL_CALL.exec(rest.endsWith("/") ? rest.slice(0, -1) : rest);
+  if (!m) return undefined;
+  const id = decodeSegment(m[1] as string);
+  if (id === undefined || id === "" || /[\s/\\]/.test(id)) return undefined;
+  return { model: id, method: m[2] as GeminiPublicMethod };
+}
+
+/** The model a public call names in its path (the adapter's `modelFromPath`). */
+/**
+ * The catalogue id of a public generation call. agy 1.5.20 in the gateway form names the base model in the path and puts the level in the
+ * body (`generationConfig.thinkingConfig.thinkingLevel`, capture of 1 Dec 2026), but Code Assist knows a level model only by its listed id
+ * `<base>-<level>` and answers 404 to the base. When the live list holds `<model>-<level>`, that id is the model; else the model stays.
+ * The body is read only, and only when the list holds an id that starts with `<model>-`.
+ */
+export function levelModelId(model: string, body: Uint8Array | undefined, known: ReadonlySet<string>): string {
+  if (!body || body.length === 0) return model;
+  let any = false;
+  for (const id of known) if (id.startsWith(`${model}-`)) { any = true; break; }
+  if (!any) return model;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return model;
+  }
+  const obj = (v: unknown): Record<string, unknown> | undefined => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
+  const root = obj(parsed);
+  const config = obj(root?.generationConfig) ?? obj(root?.generation_config);
+  const thinking = obj(config?.thinkingConfig) ?? obj(config?.thinking_config);
+  const level = thinking?.thinkingLevel ?? thinking?.thinking_level;
+  if (typeof level !== "string" || !/^[A-Za-z]{1,20}$/.test(level)) return model;
+  const id = `${model}-${level.toLowerCase()}`;
+  return known.has(id) ? id : model;
+}
+
+export const publicModelFromPath = (rest: string): string | undefined => parsePublicCall(rest)?.model;
+
+/** How the answer of a public call is framed for the client: SSE events, a JSON array of chunks (a stream without `alt=sse`), or one JSON body. */
+export type PublicFrame = "sse" | "array" | "json";
+
+/** The framing the client asked for. The upstream is always asked for SSE on a stream; `array` is built from it. */
+export function publicFrameOf(method: GeminiPublicMethod, search: string): PublicFrame {
+  if (method !== "streamGenerateContent") return "json";
+  return new URLSearchParams(search).get("alt") === "sse" ? "sse" : "array";
+}
+
 const enc = new TextEncoder();
+
+/**
+ * Keys of a public request body that never go into the Cloud Code `request`.
+ * - The envelope keys (`model`, `project`, `requestId`, ...): a client body must not set an envelope field.
+ * - `labels`: client metadata (the Gemini SDK and agy send it). The Cloud Code `request` is not proved to accept it, so it is dropped.
+ */
+const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "useragent", "requesttype", "enabledcredittypes", "labels"]);
+
+/** A body key in its comparison form: lower case, no underscore (proto JSON accepts `cachedContent` and `cached_content`). */
+const norm = (k: string): string => k.toLowerCase().replace(/_/g, "");
+
+/** The surface family of a stored resource that a request body names. */
+export type StoredFamily = "cachedContents" | "corpora" | "files";
+
+/** The result of building the Cloud Code envelope of a public call. `stored_resource`: the body names a stored resource, which the surface refuses. */
+export type PublicEnvelope = { kind: "ok"; body: Uint8Array } | { kind: "invalid" } | { kind: "stored_resource"; family: StoredFamily; slug?: string };
+
+/** The reason slug of a refused file reference. */
+export const UNOWNED_FILE_SLUG = "unowned_file_reference";
+/** The reason slug of a body that is too deeply nested to check for file references (refused: fail closed). */
+export const FILE_SCAN_LIMIT_SLUG = "file_scan_limit";
+
+type Stored = { family: StoredFamily; slug?: string };
+const UNOWNED: Stored = { family: "files", slug: UNOWNED_FILE_SLUG };
+const SCAN_LIMIT: Stored = { family: "files", slug: FILE_SCAN_LIMIT_SLUG };
+
+/** The parts of a content: any `fileData` is refused, and `functionResponse.parts` are walked. Every entry is read; a nesting limit refuses. */
+function partsStored(parts: unknown, depth: number): Stored | undefined {
+  if (depth > 6) return SCAN_LIMIT;
+  for (const part of Array.isArray(parts) ? parts : [parts]) {
+    if (!isObj(part)) continue;
+    for (const [k, v] of Object.entries(part)) {
+      const key = norm(k);
+      if (key === "filedata") return UNOWNED;
+      if (key === "functionresponse" && isObj(v)) {
+        for (const [fk, fv] of Object.entries(v)) {
+          if (norm(fk) !== "parts") continue;
+          const hit = partsStored(fv, depth + 1);
+          if (hit) return hit;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** One content, or a list of contents: only their `parts` (the content positions) are read. */
+function contentStored(content: unknown): Stored | undefined {
+  for (const c of Array.isArray(content) ? content : [content]) {
+    if (!isObj(c)) continue;
+    for (const [k, v] of Object.entries(c)) {
+      if (norm(k) !== "parts") continue;
+      const hit = partsStored(v, 0);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The stored resource that a public request body points at, or undefined. A body-level default deny: the surface refuses stored resources, so
+ * a body must not use them either. Keys are compared without case and underscores. Only the schema positions are read, so a tool schema or a
+ * function argument named `fileData` is not a file reference: `cachedContent`; `contents[].parts[]` and `systemInstruction.parts[]` (and
+ * `functionResponse.parts[]`) must hold no `fileData`; the keys of `tools[]` must not be `fileSearch` or `retrieval`. Every entry is read, with no
+ * size limit; a nesting limit refuses (fail closed).
+ */
+export function namesStoredResource(req: Json, depth = 0): Stored | undefined {
+  if (depth > 2) return SCAN_LIMIT;
+  for (const [k, v] of Object.entries(req)) {
+    const key = norm(k);
+    if (key === "cachedcontent") return { family: "cachedContents" };
+    if (key === "contents" || key === "systeminstruction") {
+      const hit = contentStored(v);
+      if (hit) return hit;
+    } else if (key === "tools") {
+      for (const tool of Array.isArray(v) ? v : [v]) {
+        if (!isObj(tool)) continue;
+        for (const tk of Object.keys(tool)) if (norm(tk) === "filesearch" || norm(tk) === "retrieval") return { family: "corpora" };
+      }
+    } else if (key === "generatecontentrequest" && isObj(v)) {
+      const hit = namesStoredResource(v, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The Cloud Code envelope `{ project, requestId, model, request }` of a public `generateContent` or `streamGenerateContent` body
+ * (field names as in the Gemini CLI's Code Assist client and the agy capture, see the head of this file). The client's body goes
+ * under `request` and nowhere else, minus the dropped keys, so no client key can set an envelope field. A body that is not one JSON
+ * object is `invalid`; one that names a stored resource is `stored_resource`. What is checked is what is sent: the body is parsed once and
+ * the parsed object is written out again, so a duplicate key cannot show one value to the check and another to the upstream.
+ */
+export function wrapGenerate(model: string, project: string, body: Uint8Array, requestId: string = newRequestId()): PublicEnvelope {
+  const request = validatedRequest(body);
+  if (typeof request === "object" && "stored" in request) return { kind: "stored_resource", family: request.stored, ...(request.slug ? { slug: request.slug } : {}) };
+  if (!request) return { kind: "invalid" };
+  const head = JSON.stringify({ project, requestId, model });
+  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
+  const out = new Uint8Array(prefix.length + request.length + 1);
+  out.set(prefix, 0);
+  out.set(request, prefix.length);
+  out[out.length - 1] = 0x7d;
+  return { kind: "ok", body: out };
+}
+
+/** A `fileUri` value that names a stored resource: `files/...`, `cachedContents/...` (after any non-word character) or a `gs://` URI. */
+const STORED_URI = /^gs:\/\/|(?:^|[^A-Za-z0-9])(?:files|cachedContents)\/[^/\s]/i;
+
+/** What `checkCodeAssistFileRefs` found. `rewritten`: the body had a repeated key, so the parsed object (what was checked) is the one to send. */
+export type CodeAssistFileCheck = { kind: "unchanged" } | { kind: "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "invalid" };
+
+/**
+ * A Code Assist body is read only when its bytes hold `fileUri`, `file_uri` or a `\u` escape (a key can be spelled with an escape, so the
+ * bytes alone cannot show it). Such a body is parsed; a `fileUri` (any key case, underscores ignored, the value trimmed) that names a stored
+ * resource is refused, and a body that does not parse is `invalid`. A body with a repeated key is sent as the parsed object, so what is checked
+ * is what is sent (a duplicate key cannot show one value to the check and another to the upstream). Every other body passes as it came, as on main.
+ * Every array entry is read, with no size limit.
+ */
+export function checkCodeAssistFileRefs(body: Uint8Array): CodeAssistFileCheck {
+  const text = new TextDecoder().decode(body);
+  if (!/file_?uri|\\u/i.test(text)) return { kind: "unchanged" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { kind: "invalid" };
+  }
+  const stack: unknown[] = [parsed];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (Array.isArray(node)) {
+      for (const v of node) stack.push(v);
+    } else if (isObj(node)) {
+      for (const [k, v] of Object.entries(node)) {
+        if (norm(k) === "fileuri" && typeof v === "string" && STORED_URI.test(v.trim())) return { kind: "refuse" };
+        stack.push(v);
+      }
+    }
+  }
+  // Bytes pass as they came, unless a key repeats: JSON.parse keeps the last value, another parser may keep the first. Then the parsed object is sent.
+  return hasDuplicateKeys(text) ? { kind: "rewritten", body: enc.encode(JSON.stringify(parsed)) } : { kind: "unchanged" };
+}
+
+/** True when any JSON object of the text has the same key twice (keys compared after unescaping). The text is valid JSON. */
+export function hasDuplicateKeys(text: string): boolean {
+  const stack: Array<{ keys: Set<string> | null; expectKey: boolean }> = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.keys && top.expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (top.keys.has(key)) return true;
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "{") stack.push({ keys: new Set(), expectKey: true });
+    else if (ch === "[") stack.push({ keys: null, expectKey: false });
+    else if (ch === "}" || ch === "]") stack.pop();
+    else if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (top?.keys) top.expectKey = true;
+    }
+    i++;
+  }
+  return false;
+}
+
+/** The verdict of one body, kept by the identity of its bytes: a pool replay of the same request does not parse it again. */
+const validated = new WeakMap<Uint8Array, Uint8Array | { stored: StoredFamily; slug?: string } | null>();
+
+function validatedRequest(body: Uint8Array): Uint8Array | { stored: StoredFamily; slug?: string } | undefined {
+  const known = validated.get(body);
+  if (known !== undefined) return known ?? undefined;
+  let result: Uint8Array | { stored: StoredFamily; slug?: string } | null = null;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (isObj(parsed)) {
+      const stored = namesStoredResource(parsed);
+      if (stored) result = { stored: stored.family, ...(stored.slug ? { slug: stored.slug } : {}) };
+      else {
+        const rest: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(parsed)) if (!DROPPED_KEYS.has(norm(k))) rest[k] = v;
+        result = enc.encode(JSON.stringify(rest));
+      }
+    }
+  } catch {
+    result = null;
+  }
+  validated.set(body, result);
+  return result ?? undefined;
+}
+
+/** `agent/<uuid>/<epoch ms>/<uuid>/<n>`, the shape the Antigravity client sends. */
+export function newRequestId(now: number = Date.now()): string {
+  return `agent/${randomUUID()}/${now}/${randomUUID()}/1`;
+}
+
+/**
+ * The Cloud Code count-tokens envelope, built from the client's `{ contents }` (or `{ generateContentRequest: { contents } }`):
+ * `{ request: { model: "models/<id>", contents } }`, as the upstream contract table says and as the Gemini CLI's Code Assist client sends it
+ * (it adds no other field, no `project`).
+ * Not proved live. An upstream refusal reaches the client as it is. A body that names `cachedContent` is `cached_content`.
+ */
+export function wrapCountTokens(model: string, body: Uint8Array): PublicEnvelope {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    if (!isObj(parsed)) return { kind: "invalid" };
+    const inner = isObj(parsed.generateContentRequest) ? parsed.generateContentRequest : parsed;
+    const stored = namesStoredResource(parsed);
+    if (stored) return { kind: "stored_resource", ...stored };
+    if (!Array.isArray(inner.contents)) return { kind: "invalid" };
+    return { kind: "ok", body: enc.encode(JSON.stringify({ request: { model: `models/${model}`, contents: inner.contents } })) };
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
+/**
+ * The JSON text of an answer or of one stream event with the Cloud Code `response` envelope removed. Text without an envelope is returned as
+ * it is, except an error (`{ error }`): it is rebuilt with `cleanPublicError`, so an error event inside a 200 stream shows no member data.
+ */
+export function unwrapJsonText(text: string, projectId?: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!isObj(parsed)) return text;
+  if (isObj(parsed.response)) return JSON.stringify(parsed.response);
+  if (isObj(parsed.error)) return JSON.stringify(cleanPublicError(typeof parsed.error.code === "number" ? parsed.error.code : 500, enc.encode(text), projectId));
+  return text;
+}
+
+/** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */
+export const MAX_SSE_EVENT_BYTES = 8 * 1024 * 1024;
+
+/** The message of the SSE error event sent when one event is longer than the cap. */
+export const SSE_EVENT_TOO_LARGE_MESSAGE = "AIS gateway: the Gemini upstream sent one stream event that is too large; the stream ends here";
+
+/** Largest non-streamed answer that is unwrapped. */
+export const MAX_JSON_ANSWER_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Unwraps each `data:` line of an SSE stream (`data: {"response":{...}}` becomes `data: {...}`). Other lines pass as they are. Lines end
+ * with LF, CRLF or a bare CR and each leaves with its own end. Each complete line leaves as soon as it is whole, and at most one
+ * unfinished line is held. An event over `maxEventBytes` ends the stream: the client first gets one SSE `error` event (Google error
+ * shape) and `onTooLarge` runs once. Restored from commit 567308c038.
+ */
+export function unwrapSseStream(body: ReadableStream<Uint8Array>, opts: { maxEventBytes?: number; onTooLarge?: () => void; project?: string } = {}): ReadableStream<Uint8Array> {
+  const max = opts.maxEventBytes ?? MAX_SSE_EVENT_BYTES;
+  const decoder = new TextDecoder();
+  let held = "";
+  let scanFrom = 0;
+  let stopped = false;
+  const line = (raw: string): string => {
+    if (!raw.startsWith("data:")) return raw;
+    const value = raw.slice(5);
+    const lead = value.startsWith(" ") ? " " : "";
+    return `data:${lead}${unwrapJsonText(value.slice(lead.length), opts.project)}`;
+  };
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (stopped) return;
+        held += decoder.decode(chunk, { stream: true });
+        let out = "";
+        let start = 0;
+        let i = scanFrom;
+        while (i < held.length) {
+          const ch = held[i];
+          if (ch === "\n") {
+            out += `${line(held.slice(start, i))}\n`;
+            start = i = i + 1;
+          } else if (ch === "\r") {
+            // A CR at the end of the text may be the first half of a CRLF split across chunks: wait for the next byte.
+            if (i + 1 >= held.length) break;
+            const end = held[i + 1] === "\n" ? "\r\n" : "\r";
+            out += `${line(held.slice(start, i))}${end}`;
+            start = i = i + end.length;
+          } else i++;
+        }
+        held = held.slice(start);
+        scanFrom = Math.min(i - start, held.length);
+        if (out) controller.enqueue(enc.encode(out));
+        if (held.length > max) {
+          stopped = true;
+          held = "";
+          try {
+            opts.onTooLarge?.();
+          } catch {
+            // Observation must never affect the stream.
+          }
+          controller.enqueue(enc.encode(`event: error\ndata: ${JSON.stringify(googleError(502, SSE_EVENT_TOO_LARGE_MESSAGE))}\n\n`));
+          controller.terminate();
+        }
+      },
+      flush(controller) {
+        if (stopped) return;
+        const rest = held + decoder.decode();
+        held = "";
+        if (!rest) return;
+        controller.enqueue(enc.encode(rest.endsWith("\r") ? `${line(rest.slice(0, -1))}\r` : line(rest)));
+      },
+    }),
+  );
+}
+
+/**
+ * Re-frames an (already unwrapped) SSE stream as the JSON array of chunks that the public API answers a `streamGenerateContent`
+ * call without `alt=sse` with: `[{...},\n{...}]`. Each `data:` payload is one element; other lines are dropped. An empty stream is `[]`.
+ */
+export function sseToJsonArray(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  let held = "";
+  let count = 0;
+  const element = (raw: string): string => {
+    if (!raw.startsWith("data:")) return "";
+    const v = raw.slice(5).trim();
+    if (v === "" || v === "[DONE]") return "";
+    const lead = count === 0 ? "[" : ",\n";
+    count += 1;
+    return `${lead}${v}`;
+  };
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        held += decoder.decode(chunk, { stream: true });
+        const parts = held.split(/\r\n|\n|\r/);
+        held = parts.pop() ?? "";
+        const out = parts.map(element).join("");
+        if (out) controller.enqueue(enc.encode(out));
+      },
+      flush(controller) {
+        const rest = element(held + decoder.decode());
+        controller.enqueue(enc.encode(`${rest}${count === 0 ? "[" : ""}]`));
+      },
+    }),
+  );
+}
+
+const ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo";
+const RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
+
+/**
+ * A Google error body for the client of a public call, rebuilt from the upstream error: the code, the status name, the message (cleaned of
+ * links, emails, project ids and long ids by `scrubGoogleText`), each `ErrorInfo` reason with its `quotaResetDelay` only, and each `RetryInfo`
+ * delay. Every other detail and metadata value (a project, an account, a validation link) is dropped, so an app never sees member data. A body
+ * that is not a Google error gives a plain one of the same status.
+ */
+export function cleanPublicError(status: number, bytes: Uint8Array, projectId?: string): { error: Json } {
+  const generic = `AIS gateway: the Gemini upstream answered ${status}`;
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  if (!err) return googleError(status, generic);
+  const message = typeof err.message === "string" ? scrubGoogleText(err.message, projectId).slice(0, 300) : "";
+  const base = googleError(status, message || generic).error;
+  const named = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+  const details: Json[] = [];
+  for (const d of (Array.isArray(err.details) ? err.details : []).slice(0, 20)) {
+    if (!isObj(d)) continue;
+    if (d["@type"] === ERROR_INFO_TYPE && typeof d.reason === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
+      const reset = isObj(d.metadata) && typeof d.metadata.quotaResetDelay === "string" && parseGoogleDuration(d.metadata.quotaResetDelay) !== undefined ? d.metadata.quotaResetDelay : undefined;
+      details.push({ "@type": ERROR_INFO_TYPE, reason: d.reason, ...(reset ? { metadata: { quotaResetDelay: reset } } : {}) });
+    } else if (d["@type"] === RETRY_INFO_TYPE && typeof d.retryDelay === "string" && parseGoogleDuration(d.retryDelay) !== undefined) {
+      details.push({ "@type": RETRY_INFO_TYPE, retryDelay: d.retryDelay });
+    }
+  }
+  return { error: { code: status, message: base.message, status: named ?? base.status, ...(details.length > 0 ? { details } : {}) } };
+}
+
+/**
+ * The part of one public JSON answer that the usage tap reads: `usageMetadata`, `modelVersion`, and per candidate its `finishReason` and the
+ * names of its `functionCall` parts. The tap gets this digest instead of the whole answer, so an answer over the tap's size limit still counts.
+ */
+export function usageDigest(text: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const root = isObj(parsed) && isObj(parsed.response) ? parsed.response : parsed;
+    if (!isObj(root)) return undefined;
+    const candidates = Array.isArray(root.candidates)
+      ? root.candidates.filter(isObj).map((c) => ({
+          ...(c.finishReason !== undefined ? { finishReason: c.finishReason } : {}),
+          content: { parts: (isObj(c.content) && Array.isArray(c.content.parts) ? c.content.parts : []).filter((p) => isObj(p) && isObj(p.functionCall)).map((p) => ({ functionCall: { name: ((p as Json).functionCall as Json).name } })) },
+        }))
+      : undefined;
+    return JSON.stringify({ ...(root.usageMetadata !== undefined ? { usageMetadata: root.usageMetadata } : {}), ...(root.modelVersion !== undefined ? { modelVersion: root.modelVersion } : {}), ...(candidates ? { candidates } : {}) });
+  } catch {
+    return undefined;
+  }
+}
 
 /** The bytes of a body that are read as text to find the leading member. A body can be 20 KiB or more, and the member is named in its first bytes. */
 const HEAD_BYTES = 512;
@@ -68,9 +528,42 @@ const PROJECT_FIRST = /^(\s*\{\s*"project"\s*:\s*")((?:[^"\\]|\\.)*)(")/;
  * What `withMemberProject` did to a body. `refuse`: the body cannot take the member's project safely (a byte order mark, bytes that are
  * not UTF-8, or a top-level `project` that is not the leading member), so the call gets no upstream.
  */
-export type MemberProjectResult = { kind: "unchanged" | "rewritten"; body: Uint8Array } | { kind: "refuse" };
+export type MemberProjectResult = { kind: "unchanged" | "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "duplicate" } | { kind: "invalid" };
 
 const REFUSE: MemberProjectResult = { kind: "refuse" };
+const DUPLICATE: MemberProjectResult = { kind: "duplicate" };
+const INVALID: MemberProjectResult = { kind: "invalid" };
+
+/**
+ * True when the top-level object of the text holds the key `name` more than once (keys compared after unescaping, so `"pro\u006aect"` counts).
+ * The text must be one valid JSON object (the caller has parsed it); nested objects are skipped.
+ */
+function repeatsTopLevelKey(text: string, name: string): boolean {
+  let depth = 0;
+  let expectKey = false;
+  let seen = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      if (depth === 1 && expectKey) {
+        if ((JSON.parse(text.slice(i, j + 1)) as string) === name && ++seen > 1) return true;
+        expectKey = false;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      depth++;
+      expectKey = ch === "{" && depth === 1;
+    } else if (ch === "}" || ch === "]") depth--;
+    else if (ch === "," && depth === 1) expectKey = true;
+    i++;
+  }
+  return false;
+}
 
 /** The bytes decoded as UTF-8, or undefined when a byte of them is not UTF-8. `stream` holds back a character that the cut of the head splits. */
 function utf8(bytes: Uint8Array): string | undefined {
@@ -101,9 +594,17 @@ function parseObject(text: string): Json | undefined {
  * without a `project` (loadCodeAssist, onboardUser, writeTrajectoryAcls) is returned as it came, the same array; so is every body
  * for a member with no project.
  *
- * Three bodies are refused and never changed: one that starts with a byte order mark, one whose head is not UTF-8 (a replacement
- * character would move the bytes that follow), and one with a top-level `project` that is not the leading member (the gateway cannot
- * pair the token with that project). agy 1.5.20 sends none of them: its capture shows the leading member in every body.
+ * Three bodies are refused (`refuse`) and never changed: one that starts with a byte order mark, one that is not UTF-8 (a replacement
+ * character would move the bytes that follow), and one with a top-level `project` that is not the leading member or that is not a
+ * string (the gateway cannot pair the token with that project), on every method. agy 1.5.20 sends none of them: its capture shows the
+ * leading member in every body. A non-empty body that is not one JSON object (an array, a trailing comma, single quotes) is `invalid`:
+ * the same refusal, 400, because a looser upstream parser could read another `project` in it.
+ *
+ * A body that names a top-level `project` twice (`{"project":"a","project":"b"}`) is `duplicate`: the gateway would replace the first
+ * and the upstream parser would keep the last, so another member's project could ride with this member's token. The call is refused
+ * (400), not re-serialised: writing the parsed object again would change number and string bytes that the client sent. The whole body
+ * is parsed once (it must be one JSON object); the repeat scan runs only when its bytes hold `project` or a `\u` escape (a key can be
+ * spelled with an escape).
  */
 export function withMemberProject(body: Uint8Array, project: string | undefined, insert = false): MemberProjectResult {
   const unchanged: MemberProjectResult = { kind: "unchanged", body };
@@ -111,8 +612,15 @@ export function withMemberProject(body: Uint8Array, project: string | undefined,
   if (body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf) return REFUSE;
   const head = utf8(body.subarray(0, Math.min(body.length, HEAD_BYTES)));
   if (head === undefined) return REFUSE;
+  const text = utf8(body);
+  if (text === undefined) return REFUSE;
+  // The body must be one JSON object. A looser parser upstream could read a body that this one rejects (a trailing comma, single
+  // quotes) with another `project` than the one checked here, so such a body never goes out.
+  const parsed = parseObject(text);
+  if (!parsed) return INVALID;
   const m = PROJECT_FIRST.exec(head);
   if (m) {
+    if ((text.includes("project", m[0].length) || text.includes("\\u")) && repeatsTopLevelKey(text, "project")) return DUPLICATE;
     if (m[2] === project) return unchanged;
     const headBytes = enc.encode(m[1] as string).length + enc.encode(m[2] as string).length + 1;
     const replacement = enc.encode(`${m[1]}${JSON.stringify(project).slice(1, -1)}"`);
@@ -121,13 +629,9 @@ export function withMemberProject(body: Uint8Array, project: string | undefined,
     out.set(body.subarray(headBytes), replacement.length);
     return { kind: "rewritten", body: out };
   }
-  // No leading project member. A top-level `project` elsewhere in the object cannot be replaced where it stands: the call is refused.
-  // A head of whitespace only (the object starts after the head) is read the same way.
-  if (OBJECT_OPEN.test(head) || /^\s*$/.test(head)) {
-    const text = utf8(body);
-    const parsed = text === undefined ? undefined : parseObject(text);
-    if (parsed && typeof parsed.project === "string") return REFUSE;
-  }
+  // No leading project member. A top-level `project` elsewhere in the object (any value, any method) cannot be replaced where it
+  // stands: the call is refused.
+  if (Object.hasOwn(parsed, "project")) return REFUSE;
   return insert ? insertProject(body, head, project) : unchanged;
 }
 
@@ -334,33 +838,53 @@ function errorInfos(bytes: Uint8Array): Json[] {
   }
 }
 
-/** What Google said in a refused call: the status word, the `ErrorInfo` reason and a short, cleaned message. Never a token. */
+const GOOGLE_ERROR_STATUSES = new Set([
+  "ABORTED", "ALREADY_EXISTS", "CANCELLED", "DATA_LOSS", "DEADLINE_EXCEEDED", "FAILED_PRECONDITION", "INTERNAL",
+  "INVALID_ARGUMENT", "NOT_FOUND", "OUT_OF_RANGE", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED",
+  "UNAVAILABLE", "UNIMPLEMENTED", "UNKNOWN",
+]);
+const QUOTA_REFUSAL_REASONS = new Set([
+  "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "MODEL_CAPACITY_EXHAUSTED", "QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED",
+  "SERVICE_DISABLED", "SUBSCRIPTION_REQUIRED", "TOS_VIOLATION", "VALIDATION_REQUIRED",
+]);
+const reviewedCode = (value: unknown, allowed: ReadonlySet<string>): string | undefined =>
+  typeof value === "string" && allowed.has(value) ? value : undefined;
+
+const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALIDATION_REQUIRED";
+
+function parseGoogleErrorBody(text: string): Json | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
+    return isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The fields of a quota refusal that AIS can report. */
 export interface GoogleErrorDetail {
   status?: string;
   reason?: string;
-  message?: string;
-  /** True when the answer carries the `ErrorInfo.reason` `VALIDATION_REQUIRED`. Only reported, never explained to the owner. */
   validationRequired?: true;
+  missingScope?: true;
 }
 
-/** The one rule for a `VALIDATION_REQUIRED` answer: an `ErrorInfo` detail with this reason. Text in the message is never read. */
-const isValidationInfo = (d: unknown): boolean => isObj(d) && d.reason === "VALIDATION_REQUIRED";
-
-/**
- * A message with every token-shaped, address-shaped or project-shaped part removed, on one line, at most 200 characters. A Cloud Code
- * project id has 6 to 30 characters and a project number has 12 digits, so a length rule alone is not enough: the login's own
- * `projectId` is replaced wherever it appears, and so are the usual project forms (`projects/<x>`, `project=<x>`, the word after
- * `project `) and every run of 6 or more digits.
- */
-export function cleanGoogleMessage(text: string, projectId?: string): string {
-  return scrubGoogleText(text, projectId).slice(0, 200);
+export function googleErrorDetail(text: string): GoogleErrorDetail | undefined {
+  const err = parseGoogleErrorBody(text);
+  if (!err) return undefined;
+  const details = Array.isArray(err.details) ? err.details : [];
+  const status = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+  const validationRequired = details.some(isValidationInfo);
+  if (validationRequired) return { ...(status ? { status } : {}), reason: "VALIDATION_REQUIRED", validationRequired: true };
+  const reason = details.flatMap((d) => isObj(d) ? reviewedCode(d.reason, QUOTA_REFUSAL_REASONS) ?? [] : [])[0];
+  const missingScope = reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+    || (typeof err.message === "string" && /insufficient (?:authentication )?scopes?/i.test(err.message));
+  if (!status && !reason && !missingScope) return undefined;
+  return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(missingScope ? { missingScope: true } : {}) };
 }
 
-/**
- * `cleanGoogleMessage` without the length cut: tokens, addresses, project references and long ids removed, on one line. A link in a
- * message can carry an account id or a project id: it never stays.
- */
-function scrubGoogleText(text: string, projectId?: string): string {
+/** Remove common identifiers from the non-validation model diagnostics. */
+export function scrubGoogleText(text: string, projectId?: string): string {
   let out = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/https?:\/\/[^\s"'<>)\]]+/gi, "<link>");
   const own = projectId?.trim();
   if (own) out = out.split(new RegExp(own.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")).join("<project>");
@@ -380,35 +904,6 @@ function scrubGoogleText(text: string, projectId?: string): string {
     .trim();
 }
 
-/**
- * The `error.status`, the first `ErrorInfo.reason` and the first 200 characters of `error.message` of a Google error body. Returns
- * undefined when the body is not a Google error with at least one of the three. Status and reason must be plain upper-case words.
- * `projectId` (the login's own) is removed from the message.
- */
-export function googleErrorDetail(text: string, projectId?: string): GoogleErrorDetail | undefined {
-  try {
-    const parsed: unknown = JSON.parse(text.slice(0, 64 * 1024));
-    const err = isObj(parsed) && isObj(parsed.error) ? parsed.error : undefined;
-    if (!err) return undefined;
-    const word = (v: unknown): string | undefined => (typeof v === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(v) ? v : undefined);
-    const status = word(err.status);
-    const info = (Array.isArray(err.details) ? err.details : []).find((d): d is Json => isObj(d) && typeof d.reason === "string" && word(d.reason) !== undefined);
-    const reason = info ? word(info.reason) : undefined;
-    const validationRequired = (Array.isArray(err.details) ? err.details : []).some(isValidationInfo);
-    // The text of a VALIDATION_REQUIRED answer asks the owner to verify the account: it is never kept.
-    const message = !validationRequired && typeof err.message === "string" ? cleanGoogleMessage(err.message, projectId) : "";
-    if (!status && !reason && !message) return undefined;
-    return { ...(status ? { status } : {}), ...(reason ? { reason } : {}), ...(message ? { message } : {}), ...(validationRequired ? { validationRequired: true as const } : {}) };
-  } catch {
-    return undefined;
-  }
-}
-
-/** True when a refused call says the token lacks a scope: only a new sign-in helps. */
-export function missingScope(d: GoogleErrorDetail | undefined): boolean {
-  return d !== undefined && (d.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || /insufficient (?:authentication )?scopes?/i.test(d.message ?? ""));
-}
-
 /** True when a Google error body is `VALIDATION_REQUIRED`. Not a quota or a ban answer. */
 export function geminiValidationRequired(bytes: Uint8Array): boolean {
   return errorInfos(bytes).some(isValidationInfo);
@@ -425,6 +920,19 @@ export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | u
     if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
     const secs = parseGoogleDuration(d.metadata.quotaResetDelay);
     if (secs !== undefined && secs > 0) return Math.floor(nowMs / 1000 + secs);
+    // Google's own clock time of the reset, when it gives no delay.
+    const stamp = typeof d.metadata.quotaResetTimeStamp === "string" ? Date.parse(d.metadata.quotaResetTimeStamp) : Number.NaN;
+    if (Number.isFinite(stamp) && stamp > nowMs) return Math.floor(stamp / 1000);
+  }
+  return undefined;
+}
+
+/** The model a `QUOTA_EXHAUSTED` ErrorInfo names in its metadata (the refusal is that model's own quota), or undefined. */
+export function geminiQuotaModel(bytes: Uint8Array): string | undefined {
+  for (const d of errorInfos(bytes)) {
+    if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
+    const m = d.metadata.model;
+    if (typeof m === "string" && m.trim() !== "") return m.trim();
   }
   return undefined;
 }
@@ -464,7 +972,8 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
   const retry = geminiRetryDelaySecs(bytes);
   if (status === 429) {
     if (geminiQuotaExhausted(bytes)) {
-      const resetAtSec = geminiQuotaResetAt(bytes, nowMs);
+      // The reset is Google's own (delay or clock time); a `RetryInfo` delay stands in when the ErrorInfo has neither.
+      const resetAtSec = geminiQuotaResetAt(bytes, nowMs) ?? (retry !== undefined && retry > 0 ? Math.floor(nowMs / 1000 + retry) : undefined);
       return { kind: "quota", ...(resetAtSec !== undefined ? { resetAtSec } : {}), ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
     }
     return { kind: "rate", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
@@ -709,39 +1218,6 @@ export function jsonShape(body: unknown): string[] {
   return [...paths].sort().map((p) => p.replace(/[^\w.\[\]{}:()<>-]/g, "?").slice(0, 80));
 }
 
-/** One model's quota window from `fetchAvailableModels`. `remaining` is absent when the share is unknown (display only, never a figure). */
-export interface GeminiModelQuota {
-  model: string;
-  /** The model's display name in the answer, when it differs from the id. */
-  displayName?: string;
-  remaining?: number;
-  resetsAt?: string;
-}
-
-/**
- * The per-model `quotaInfo` (`remainingFraction`, `resetTime`) of `fetchAvailableModels`: the fallback when the summary is not served.
- * It follows the same zero rule as the summary (`inferRemaining`): a missing figure is 0 only when another model states its figure under
- * `remainingFraction` and this model has a future reset and no other key that could be a figure; else the share is unknown. A model
- * with neither figure nor reset is left out.
- */
-export function parseModelQuota(body: unknown, now: number = Date.now()): GeminiModelQuota[] | undefined {
-  if (!isObj(body) || !isObj(body.models)) return undefined;
-  const entries = Object.entries(body.models).filter((e): e is [string, Json & { quotaInfo: Json }] => isObj(e[1]) && isObj(e[1].quotaInfo));
-  const fieldProved = entries.some(([, v]) => Number.isFinite(statedRemaining(v.quotaInfo)));
-  const out: GeminiModelQuota[] = [];
-  for (const [key, value] of entries) {
-    const q = value.quotaInfo;
-    const resetsAt = instantOf(q.resetTime ?? q.reset_time);
-    const frac = inferRemaining(q, resetsAt, fieldProved, now);
-    const known = Number.isFinite(frac);
-    if (!known && resetsAt === undefined) continue;
-    const model = typeof value.modelName === "string" && value.modelName ? value.modelName : key;
-    const displayName = typeof value.displayName === "string" && value.displayName.trim() !== "" && value.displayName !== model ? value.displayName.trim().slice(0, 80) : undefined;
-    out.push({ model, ...(displayName ? { displayName } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) });
-  }
-  return out;
-}
-
 /** The upstream request of the quota summary. */
 export const GEMINI_QUOTA_METHOD = "retrieveUserQuotaSummary";
 
@@ -751,38 +1227,30 @@ const SAFE_DETAIL_KEY = /^@?[A-Za-z_][A-Za-z0-9_]{0,40}$/;
 /** A link in text as its host only: the path, the query and the fragment (which may carry a token or an id) are dropped. */
 const linksToHost = (text: string): string => text.replace(/\bhttps?:\/\/([^\s/?#"'<>)\]\\]+)[^\s"'<>)\]\\]*/gi, "$1");
 
-/**
- * The full `error.details` array of a Google error body, cleaned for one log line: every link is cut to its host, tokens, addresses,
- * project references and long ids are removed (`scrubGoogleText`), a key that is not a plain identifier shows as `<key>`, a number of 6 or more digits
- * shows as `<number>`. At most depth 6, 30 keys for each object, 20 entries for each list, 300 characters for each text and 4 KiB in all.
- * Undefined when the body is not a Google error with a details list.
- */
-export function redactedErrorDetails(text: string, projectId?: string): unknown[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.slice(0, 64 * 1024));
-  } catch {
-    return undefined;
-  }
-  if (!isObj(parsed) || !isObj(parsed.error) || !Array.isArray(parsed.error.details)) return undefined;
-  const clean = (v: unknown, depth: number): unknown => {
-    if (typeof v === "string") return scrubGoogleText(linksToHost(v), projectId).slice(0, 300);
-    if (typeof v === "number") return Math.abs(v) >= 100000 ? "<number>" : v;
-    if (typeof v === "boolean" || v === null) return v;
-    if (depth >= 6) return "<deep>";
-    if (Array.isArray(v)) return v.slice(0, 20).map((n) => clean(n, depth + 1));
-    if (isObj(v)) return Object.fromEntries(Object.entries(v).slice(0, 30).map(([k, n]) => [SAFE_DETAIL_KEY.test(k) ? k : "<key>", clean(n, depth + 1)]));
-    return "<value>";
-  };
-  const out: unknown[] = [];
-  for (const d of parsed.error.details.slice(0, 20)) {
-    out.push(clean(d, 1));
-    if (JSON.stringify(out).length > 4096) {
-      out.pop();
-      break;
-    }
-  }
-  return out;
+interface QuotaRefusalDetail {
+  reason?: string;
+  quotaResetDelaySecs?: number;
+  retryDelaySecs?: number;
+}
+
+/** Keep reviewed reason codes and numeric durations from named quota fields. */
+export function quotaRefusalDetails(text: string): QuotaRefusalDetail[] {
+  return reviewedQuotaDetails(parseGoogleErrorBody(text)?.details);
+}
+
+function reviewedQuotaDetails(details: unknown): QuotaRefusalDetail[] {
+  if (!Array.isArray(details)) return [];
+  return details.slice(0, 20).filter(isObj).flatMap((d) => {
+    const reason = reviewedCode(d.reason, QUOTA_REFUSAL_REASONS);
+    const quotaResetDelaySecs = isObj(d.metadata) ? parseGoogleDuration(d.metadata.quotaResetDelay) : undefined;
+    const retryDelaySecs = parseGoogleDuration(d.retryDelay);
+    if (!reason && quotaResetDelaySecs === undefined && retryDelaySecs === undefined) return [];
+    return [{
+      ...(reason ? { reason } : {}),
+      ...(quotaResetDelaySecs !== undefined ? { quotaResetDelaySecs } : {}),
+      ...(retryDelaySecs !== undefined ? { retryDelaySecs } : {}),
+    }];
+  });
 }
 
 /** A plain duration (`3.5s`) or an ISO instant: the only metadata values of a refusal that keep their digits in the log. */
@@ -800,6 +1268,7 @@ export interface GeminiRefusalLog {
   /** `ErrorInfo.metadata` entries whose key is not private, each value cleaned (timings such as `quotaResetDelay` keep their digits). */
   metadata?: Record<string, string>;
   retryDelaySecs?: number;
+  quotaResetDelaySecs?: number;
   violations?: Array<{ subject?: string; description?: string; quotaMetric?: string; quotaId?: string }>;
 }
 
@@ -810,18 +1279,29 @@ const cleanLogText = (v: unknown, projectId: string | undefined, max: number): s
  * `RetryInfo.retryDelay` and the `QuotaFailure` violations (the subject is cut to its kind when it names a project or an account).
  * `projectId` (the login's own) is removed from every text. Undefined when the body is not a Google error with any of these.
  */
-export function geminiRefusalLog(bytes: Uint8Array, projectId?: string): GeminiRefusalLog | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
-  } catch {
-    return undefined;
+export function geminiRefusalLog(bytes: Uint8Array, projectId?: string, method?: string): GeminiRefusalLog | undefined {
+  const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
+  const err = parseGoogleErrorBody(text);
+  if (!err) return undefined;
+  const validationRequired = Array.isArray(err.details) && err.details.some(isValidationInfo);
+  if (method === GEMINI_QUOTA_METHOD || validationRequired) {
+    const status = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+    const details = reviewedQuotaDetails(err.details);
+    const reason = validationRequired ? "VALIDATION_REQUIRED" : details.find((d) => d.reason !== undefined)?.reason;
+    const retryDelaySecs = details.find((d) => d.retryDelaySecs !== undefined)?.retryDelaySecs;
+    const quotaResetDelaySecs = details.find((d) => d.quotaResetDelaySecs !== undefined)?.quotaResetDelaySecs;
+    if (!status && !reason && retryDelaySecs === undefined && quotaResetDelaySecs === undefined) return undefined;
+    return {
+      ...(status ? { status } : {}),
+      ...(reason ? { reason } : {}),
+      ...(retryDelaySecs !== undefined ? { retryDelaySecs } : {}),
+      ...(quotaResetDelaySecs !== undefined ? { quotaResetDelaySecs } : {}),
+    };
   }
-  if (!isObj(parsed) || !isObj(parsed.error)) return undefined;
   const out: GeminiRefusalLog = {};
-  const status = parsed.error.status;
+  const status = err.status;
   if (typeof status === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(status)) out.status = status;
-  const details = Array.isArray(parsed.error.details) ? parsed.error.details.filter(isObj).slice(0, 20) : [];
+  const details = Array.isArray(err.details) ? err.details.filter(isObj).slice(0, 20) : [];
   for (const d of details) {
     if (typeof d.reason === "string" && out.reason === undefined && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
       out.reason = d.reason;

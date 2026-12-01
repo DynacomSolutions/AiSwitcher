@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CreditCard, RefreshCw, RotateCcw } from "lucide-react";
+import { CreditCard, Info, RefreshCw, RotateCcw } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -32,6 +32,7 @@ import {
   CardHeader,
 } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
 import { autoResetProviderFor, memberClaimFor } from "@/lib/auto-reset";
 import { qk, useAutoResetQuery, useLimitsQuery, usePoolsUsageQuery, useRefreshLimits, type LimitsRefreshTarget } from "@/hooks/queries";
@@ -61,17 +62,38 @@ function windowTone(percent: number): string | undefined {
   return undefined;
 }
 
-function WindowRow({ window }: { window: LimitWindow }) {
+function WindowRow({ window, showPrecision = false }: { window: LimitWindow; showPrecision?: boolean }) {
   const pct = clampPercent(window.usedPercent);
+  const percentLabel = `${pct.toFixed(showPrecision ? 0 : 1)}%`;
   return (
     <div className="space-y-1.5">
-      <div className="flex items-baseline justify-between gap-3 text-sm">
+      <div className={cn("flex justify-between gap-3 text-sm", showPrecision ? "items-center" : "items-baseline")}>
         <span className="min-w-0 truncate" title={window.label}>
           {window.label}
         </span>
-        <span className="shrink-0 font-medium tabular-nums">{pct.toFixed(1)}%</span>
+        {showPrecision ? (
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="tabular-nums"
+                aria-label={`${window.label}: ${percentLabel} used. Show precise usage`}
+              >
+                {percentLabel}
+                <Info aria-hidden className="size-3.5 text-muted-foreground" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-auto px-3 py-2 text-sm" aria-label={`${window.label} details`}>
+              <p className="font-medium">{window.label}</p>
+              <p className="tabular-nums text-muted-foreground">{pct.toFixed(2)}% used</p>
+            </PopoverContent>
+          </Popover>
+        ) : (
+          <span className="shrink-0 font-medium tabular-nums">{percentLabel}</span>
+        )}
       </div>
-      <Progress value={pct} indicatorClassName={windowTone(pct)} />
+      <Progress value={pct} aria-label={window.label} indicatorClassName={windowTone(pct)} />
       {/* The times wrap inside the card. The separator stays on the times. The countdown is one piece that wraps alone. */}
       {(window.resetsAt || window.resetsAtMs !== undefined || window.note) && (
         <div
@@ -99,6 +121,42 @@ function WindowRow({ window }: { window: LimitWindow }) {
           ) : null}
         </div>
       )}
+    </div>
+  );
+}
+
+const GEMINI_WINDOWS = [
+  { category: "session", label: "Current usage (5 hours)" },
+  { category: "week", label: "Weekly limit" },
+] as const;
+
+function GeminiWindows({ windows }: { windows: LimitWindow[] }) {
+  return (
+    <div className="space-y-4">
+      {GEMINI_WINDOWS.map(({ category, label }) => {
+        const candidates = windows.filter((w) => w.category === category && w.usedPercent >= 0 && w.usedPercent <= 100);
+        const window = candidates.find((w) => w.model === "Gemini") ?? candidates.find((w) => w.model === undefined);
+        return window ? (
+          <WindowRow key={category} window={{ ...window, label }} showPrecision />
+        ) : (
+          <div key={category} className="flex items-baseline justify-between gap-3 text-sm">
+            <span>{label}</span>
+            <span className="text-xs text-muted-foreground">Unavailable</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The session row of a member whose plan has no 5-hour limit: the label and a plain sentence, no percentage and no bar. */
+export function NoSessionLimitRow() {
+  return (
+    <div data-slot="no-session-limit" className="space-y-1.5">
+      <div className="flex items-baseline justify-between gap-3 text-sm">
+        <span className="min-w-0 truncate">session (5h)</span>
+        <span className="shrink-0 text-xs text-muted-foreground">No session limit on this plan</span>
+      </div>
     </div>
   );
 }
@@ -442,6 +500,7 @@ function RefreshButton({ label, onClick, busy, disabled, text }: { label: string
 /** `claim` is set only for a provider with automatic reset. A member has no setting: its pool owns it. */
 function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result: ToolLimitResult; supported: boolean; claim?: AutoResetLastClaim; onRefresh: (target: LimitsRefreshTarget) => void; refreshing: boolean }) {
   const unavailable = result.status === "unavailable" || result.status === "pending";
+  const gemini = result.toolName === "gemini";
   return (
     <Card className="gap-4">
       <CardHeader className="space-y-0">
@@ -483,8 +542,11 @@ function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {!unavailable && result.windows.length > 0 ? (
+        {gemini && !result.identity.swapPool ? (
+          <GeminiWindows windows={unavailable ? [] : result.windows} />
+        ) : !unavailable && result.windows.length > 0 ? (
           <div className="space-y-4">
+            {result.noSessionLimit && !result.windows.some((w) => w.category === "session") ? <NoSessionLimitRow /> : null}
             {result.windows.map((w) => (
               <WindowRow key={w.label} window={w} />
             ))}
@@ -501,7 +563,7 @@ function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result
             {result.note}
           </p>
         ) : null}
-        {result.windows.length === 0 && !unavailable ? (
+        {!gemini && result.windows.length === 0 && !unavailable ? (
           <p className="text-sm text-muted-foreground">This tool reported no quota windows.</p>
         ) : null}
         {result.overage ? <OverageBlock overage={result.overage} /> : null}
@@ -511,7 +573,7 @@ function LimitCard({ result, supported, claim, onRefresh, refreshing }: { result
             <span>{creditsNote(result.extraUsage)}</span>
           </div>
         ) : null}
-        {result.toolName === "gemini" && !unavailable && result.extraUsage ? (
+        {gemini && !unavailable && result.extraUsage ? (
           <div className="flex items-start gap-2 text-xs text-muted-foreground" data-slot="gemini-credits">
             <CreditCard aria-hidden className="mt-0.5 size-3.5 shrink-0" />
             <span>{result.extraUsage.label}</span>

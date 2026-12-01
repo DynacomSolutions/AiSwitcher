@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
-import type { BrowserBinding, BrowserTarget } from "../../browser/types.ts";
+import { type BrowserBinding, type BrowserTarget } from "../../browser/types.ts";
+import { GATEWAY_PROVIDERS } from "../types.ts";
 import { generateToken } from "../tokens.ts";
 import { BINDING_NAME, type BrowserDeps } from "./deps.ts";
 
@@ -16,20 +17,37 @@ function slug(label: string): string {
   return s || "browser";
 }
 
-/** Validates the target, or returns a message naming the problem. Unknown pools are refused. */
+const PROVIDER_LIST = GATEWAY_PROVIDERS.join(", ");
+
+/** A provider name from a request: undefined when absent, a message when it is not a known provider. */
+function parseProvider(raw: unknown, what: string): { provider?: string } | string {
+  if (raw === undefined || raw === null || raw === "") return {};
+  if (typeof raw !== "string" || !(GATEWAY_PROVIDERS as readonly string[]).includes(raw)) return `${what} must be one of: ${PROVIDER_LIST}`;
+  return { provider: raw };
+}
+
+/**
+ * Validates the target, or returns a message naming the problem. Unknown pools are refused. With a `provider`, the name must
+ * exist in that provider's registry and the binding serves the tokens of that provider only. Without one the binding is the
+ * older kind: it serves every provider's token of the name.
+ */
 async function parseTarget(deps: BrowserDeps, raw: unknown): Promise<BrowserTarget | string> {
   if (!isObj(raw)) return "target is required";
+  const p = parseProvider(raw.provider, "target.provider");
+  if (typeof p === "string") return p;
+  const provider = p.provider;
+  const scoped = provider !== undefined ? { provider } : {};
   if (raw.kind === "identity") {
     if (typeof raw.identity !== "string" || !raw.identity || raw.identity.length > MAX_IDENTITY) return "target.identity is required";
-    const canonical = deps.browserIdentityExists ? await deps.browserIdentityExists(raw.identity) : raw.identity;
-    if (canonical === undefined) return `identity "${raw.identity}" is not a known identity`;
-    return { kind: "identity", identity: canonical };
+    const canonical = deps.browserIdentityExists ? await deps.browserIdentityExists(raw.identity, provider) : raw.identity;
+    if (canonical === undefined) return `identity "${raw.identity}" is not a known identity${provider ? ` of provider ${provider}` : ""}`;
+    return { kind: "identity", identity: canonical, ...scoped };
   }
   if (raw.kind === "pool") {
     if (typeof raw.pool !== "string" || !raw.pool || raw.pool.length > MAX_IDENTITY) return "target.pool is required";
-    const members = await deps.browserPoolMembers?.(raw.pool);
-    if (members === undefined) return `"${raw.pool}" is not a known swap pool`;
-    return { kind: "pool", pool: raw.pool };
+    const members = await deps.browserPoolMembers?.(raw.pool, provider);
+    if (members === undefined) return `"${raw.pool}" is not a known swap pool${provider ? ` of provider ${provider}` : ""}`;
+    return { kind: "pool", pool: raw.pool, ...scoped };
   }
   return "target.kind must be identity or pool";
 }
@@ -100,23 +118,56 @@ export function registerBrowserAdmin(hono: Hono, deps: BrowserDeps): void {
     return c.json({ binding: name, state: "revoked" });
   });
 
+  /**
+   * One agent token per (provider, identity). The body names the provider. A mint with a provider replaces the token of that
+   * provider only: it never touches a token from before providers (that token has no provider). A caller that names none (an
+   * older CLI) gets what it got before providers: a token with no provider, and every token of the identity is revoked. The
+   * answer names the provider (when there is one) and the canonical identity, so a caller can tell a gateway that scopes tokens
+   * by provider from an older one that does not.
+   */
   hono.post("/browser/agents/:identity/tokens", async (c) => {
     const identity = c.req.param("identity");
     if (!identity || identity.length > MAX_IDENTITY) return err(400, "identity is required");
-    const canonical = deps.browserIdentityExists ? await deps.browserIdentityExists(identity) : identity;
-    if (canonical === undefined) return err(404, "no such identity");
-    await store.revokeAgentTokens(canonical);
+    let raw: unknown;
+    try {
+      raw = await readJson(c.req.raw);
+    } catch {
+      return err(400, "body is not valid JSON");
+    }
+    const p = parseProvider(isObj(raw) ? raw.provider : undefined, "provider");
+    if (typeof p === "string") return err(400, p);
+    const { provider } = p;
+    const canonical = deps.browserIdentityExists ? await deps.browserIdentityExists(identity, provider) : identity;
+    if (canonical === undefined) return err(404, `no such identity${provider ? ` of provider ${provider}` : ""}`);
+    // With no provider this revokes every token of the identity, as a mint did before providers.
+    await store.revokeAgentTokens(canonical, provider);
     const t = generateToken();
-    await store.addAgentToken({ identity: canonical, prefix: t.prefix, hash: t.hash, createdAt: deps.now().toISOString() });
+    await store.addAgentToken({ ...(provider !== undefined ? { provider } : {}), identity: canonical, prefix: t.prefix, hash: t.hash, createdAt: deps.now().toISOString() });
     // The only time the token is ever returned.
-    return c.json({ token: t.token });
+    return c.json({ token: t.token, ...(provider !== undefined ? { provider } : {}), identity: canonical });
   });
 
-  hono.delete("/browser/agents/:identity/tokens", async (c) => {
+  /**
+   * Revokes the token of the identity that has no provider (the one shared token of before providers) and nothing else. The CLI calls
+   * it once a full mint has replaced that token in every folder. A gateway from before providers has no such route (404), so the
+   * call can never revoke the tokens that the mint made.
+   */
+  hono.delete("/browser/agents/:identity/tokens/unscoped", async (c) => {
     const given = c.req.param("identity");
     const canonical = (await deps.browserIdentityExists?.(given)) ?? given;
-    await store.revokeAgentTokens(canonical);
-    if (canonical !== given) await store.revokeAgentTokens(given);
-    return c.json({ identity: canonical, revoked: true });
+    await store.revokeUnscopedAgentTokens(canonical);
+    if (canonical !== given) await store.revokeUnscopedAgentTokens(given);
+    return c.json({ identity: canonical, revoked: true, unscoped: true });
+  });
+
+  /** `?provider=<p>` revokes that provider's token only. Without it the identity's tokens under every provider go (the older meaning). */
+  hono.delete("/browser/agents/:identity/tokens", async (c) => {
+    const given = c.req.param("identity");
+    const p = parseProvider(c.req.query("provider"), "provider");
+    if (typeof p === "string") return err(400, p);
+    const canonical = (await deps.browserIdentityExists?.(given, p.provider)) ?? given;
+    await store.revokeAgentTokens(canonical, p.provider);
+    if (canonical !== given) await store.revokeAgentTokens(given, p.provider);
+    return c.json({ ...(p.provider ? { provider: p.provider } : {}), identity: canonical, revoked: true });
   });
 }

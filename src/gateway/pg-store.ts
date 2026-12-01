@@ -32,6 +32,8 @@ import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" wi
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
 import transcriptEncryption0026 from "./migrations/0026_transcript_encryption.sql" with { type: "text" };
+import browserAgentProvider0027 from "./migrations/0027_browser_agent_provider.sql" with { type: "text" };
+import providerHolds0028 from "./migrations/0028_provider_holds.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -64,6 +66,8 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0024_reset_log", sql: resetLog0024 },
   { version: "0025_transcripts", sql: transcripts0025 },
   { version: "0026_transcript_encryption", sql: transcriptEncryption0026 },
+  { version: "0027_browser_agent_provider", sql: browserAgentProvider0027 },
+  { version: "0028_provider_holds", sql: providerHolds0028 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -980,8 +984,8 @@ export class PgGatewayStore implements GatewayStore {
 
   async addAgentToken(r: AgentTokenRecord): Promise<void> {
     await this.sql`
-      INSERT INTO browser_agent_tokens (identity, prefix, hash, created_at, revoked_at)
-      VALUES (${r.identity}, ${r.prefix}, ${r.hash}, ${r.createdAt}::timestamptz, ${r.revokedAt ?? null}::timestamptz)`;
+      INSERT INTO browser_agent_tokens (provider, identity, prefix, hash, created_at, revoked_at)
+      VALUES (${r.provider ?? null}, ${r.identity}, ${r.prefix}, ${r.hash}, ${r.createdAt}::timestamptz, ${r.revokedAt ?? null}::timestamptz)`;
   }
 
   async agentTokenByPrefix(prefix: string): Promise<AgentTokenRecord | undefined> {
@@ -989,11 +993,21 @@ export class PgGatewayStore implements GatewayStore {
       SELECT * FROM browser_agent_tokens WHERE prefix = ${prefix} AND revoked_at IS NULL ORDER BY id LIMIT 1`;
     const r = rows[0];
     if (!r) return undefined;
-    return { identity: r.identity, prefix: r.prefix, hash: r.hash, createdAt: iso(r.created_at) };
+    return { ...(r.provider !== null && r.provider !== undefined ? { provider: r.provider as string } : {}), identity: r.identity, prefix: r.prefix, hash: r.hash, createdAt: iso(r.created_at) };
   }
 
-  async revokeAgentTokens(identity: string): Promise<void> {
+  async revokeUnscopedAgentTokens(identity: string): Promise<void> {
     await this.sql`
-      UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND revoked_at IS NULL`;
+      UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND provider IS NULL AND revoked_at IS NULL`;
+  }
+
+  async revokeAgentTokens(identity: string, provider?: string): Promise<void> {
+    if (provider === undefined) {
+      await this.sql`
+        UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND revoked_at IS NULL`;
+      return;
+    }
+    await this.sql`
+      UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND provider = ${provider} AND revoked_at IS NULL`;
   }
 }

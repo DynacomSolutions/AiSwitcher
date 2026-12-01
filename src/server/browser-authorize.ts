@@ -2,12 +2,21 @@ import { timingSafeEqual } from "node:crypto";
 import type { Hono } from "hono";
 import { TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
+import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { isRetired } from "../identities/retired.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { loadIdentitiesFile } from "../identities/store.ts";
 import { renderAuthorize, renderError } from "./browser-authorize-page.ts";
 
-type Target = { kind: "pool"; pool: string } | { kind: "identity"; identity: string };
+/** A binding target. `provider` limits it to the agent tokens of one provider; without it the binding serves every provider's token of the name. */
+type Target = ({ kind: "pool"; pool: string } | { kind: "identity"; identity: string }) & { provider?: string };
+
+/** The names the page offers, and for each `pool:<name>` or `identity:<name>` the providers whose registry holds that name. */
+export interface AuthorizeTargets {
+  pools: string[];
+  identities: string[];
+  providers?: Record<string, string[]>;
+}
 
 /** Config for the extension sign-in page. The admin token stays on the server and is never sent to the browser. */
 export interface BrowserAuthConfig {
@@ -21,7 +30,7 @@ export interface BrowserAuthConfig {
   /** Allowed Chrome extension ids; empty allows any well-formed id. */
   extensionIds: string[];
   fetch?: typeof fetch;
-  targets?: () => Promise<{ pools: string[]; identities: string[] }>;
+  targets?: () => Promise<AuthorizeTargets>;
 }
 
 const MAX_LABEL = 80;
@@ -50,17 +59,36 @@ export async function browserAuthFromEnv(env: NodeJS.ProcessEnv = process.env): 
   return { proxyUrl, adminUrl, adminToken, relayUrl, extensionIds };
 }
 
-export async function defaultTargets(): Promise<{ pools: string[]; identities: string[] }> {
+export async function defaultTargets(): Promise<AuthorizeTargets> {
   const pools = new Set<string>();
   const identities = new Set<string>();
-  for (const cfg of Object.values(TOOL_CONFIGS)) {
+  const providers: Record<string, Set<string>> = {};
+  for (const [tool, cfg] of Object.entries(TOOL_CONFIGS)) {
     const file = await loadIdentitiesFile(cfg.identitiesJsonPath).catch(() => undefined);
     for (const i of file?.identities ?? []) {
       if (isRetired(i)) continue;
+      const key = `${isSwapPool(i) ? "pool" : "identity"}:${i.name}`;
       (isSwapPool(i) ? pools : identities).add(i.name);
+      // A binding provider is a gateway provider. Tools that are no gateway provider (pi) name none.
+      if ((GATEWAY_PROVIDERS as readonly string[]).includes(tool)) (providers[key] ??= new Set()).add(tool);
     }
   }
-  return { pools: [...pools].sort(), identities: [...identities].sort() };
+  return { pools: [...pools].sort(), identities: [...identities].sort(), providers: Object.fromEntries(Object.entries(providers).map(([k, v]) => [k, [...v].sort()])) };
+}
+
+/**
+ * The provider of a binding the page makes. A named provider must be a gateway provider; "any" makes the older kind with none. "auto"
+ * (the default) takes the provider of the target when only one registry holds the name, and asks the user to pick when several do or none does:
+ * a binding for every provider is never made by chance, only by the explicit "any".
+ */
+export function chooseProvider(raw: string | null, target: string, targets: AuthorizeTargets): { provider?: string } | { error: string } {
+  const value = raw ?? "auto";
+  if (value === "any") return {};
+  if (value !== "auto") return (GATEWAY_PROVIDERS as readonly string[]).includes(value) ? { provider: value } : { error: "Pick a provider from the list." };
+  const fits = targets.providers?.[target] ?? [];
+  if (fits.length === 1) return { provider: fits[0]! };
+  if (fits.length > 1) return { error: `"${target.slice(target.indexOf(":") + 1)}" exists under several providers (${fits.join(", ")}). Go back and pick one provider.` };
+  return { error: `No provider holds "${target.slice(target.indexOf(":") + 1)}". Go back and pick a provider from the list, or choose "any" to serve every provider.` };
 }
 
 function readCookie(header: string | undefined, name: string): string | undefined {
@@ -147,12 +175,12 @@ export function mountBrowserAuthorize(app: Hono, config: BrowserAuthConfig | und
     if ("error" in redirect) return page(renderError(redirect.error), 400);
     const state = q.get("state") ?? "";
     if (!state || state.length > MAX_STATE || !STATE_RE.test(state)) return page(renderError("The request has no valid state."), 400);
-    const targets = await (config.targets ?? defaultTargets)().catch(() => ({ pools: [] as string[], identities: [] as string[] }));
+    const targets = await (config.targets ?? defaultTargets)().catch((): AuthorizeTargets => ({ pools: [], identities: [] }));
     const selected = targets.pools[0] ? `pool:${targets.pools[0]}` : targets.identities[0] ? `identity:${targets.identities[0]}` : "";
     if (!selected) return page(renderError("No pools or identities are set up on this AIS yet."), 400);
     const csrf = Buffer.from(crypto.getRandomValues(new Uint8Array(24))).toString("base64url");
     const secure = new URL(c.req.url).protocol === "https:" || c.req.header("x-forwarded-proto") === "https" ? "; Secure" : "";
-    const html = renderAuthorize({ label: cleanLabel(q.get("label")), redirectUri: redirect.ok, state, csrf, pools: targets.pools, identities: targets.identities, selected });
+    const html = renderAuthorize({ label: cleanLabel(q.get("label")), redirectUri: redirect.ok, state, csrf, pools: targets.pools, identities: targets.identities, selected, providers: GATEWAY_PROVIDERS });
     return page(html, 200, { "set-cookie": `${CSRF_COOKIE}=${csrf}; HttpOnly; SameSite=Strict; Path=/${secure}` });
   });
 
@@ -176,8 +204,11 @@ export function mountBrowserAuthorize(app: Hono, config: BrowserAuthConfig | und
     const kind = raw.slice(0, sep);
     const name = raw.slice(sep + 1);
     if (sep < 0 || !name || (kind !== "pool" && kind !== "identity")) return page(renderError("Pick a pool or identity."), 400);
+    const targets = await (config.targets ?? defaultTargets)().catch((): AuthorizeTargets => ({ pools: [], identities: [] }));
+    const chosen = chooseProvider(form.get("provider"), raw, targets);
+    if ("error" in chosen) return page(renderError(chosen.error), 400);
     try {
-      const r = await approveViaGateway(config, cleanLabel(form.get("label")), kind === "pool" ? { kind, pool: name } : { kind, identity: name });
+      const r = await approveViaGateway(config, cleanLabel(form.get("label")), { ...(kind === "pool" ? { kind, pool: name } : { kind, identity: name }), ...chosen });
       return go({ token: r.token, binding: r.binding, gateway: config.relayUrl, target_kind: r.target.kind, target_name: r.target.kind === "pool" ? r.target.pool : r.target.identity });
     } catch (e) {
       return page(renderError(e instanceof Error ? e.message : "Approval failed."), 502);

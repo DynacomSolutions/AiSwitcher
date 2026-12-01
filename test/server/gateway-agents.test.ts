@@ -3,9 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
-import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppProviders, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import { TOOL_CONFIGS, type LoadedFile } from "../../src/cli/identities/resolve-tool.ts";
 import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
-import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, createGatewayAgentsSource, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
+import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
+import { loadPoolsByProvider, poolRefsWithRetired, poolsByProvider, type PoolRefWithRetired } from "../../src/server/pools-usage.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
 import type { AgentInfoDto, GatewayAgentsDto } from "../../src/server/types.ts";
 
@@ -363,7 +365,8 @@ describe("agents with no session id", () => {
   });
 
   test("the API and the widget give the same number and say how many have no session id", async () => {
-    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => requests });
+    const apps = async () => ({ configured: true, routes: new Map<string, "pool" | "pin">([["agents-claude", "pool"], ["t3-codex-a", "pin"]]), providers: new Map([["agents-claude", "claude"], ["t3-codex-a", "codex"]]) });
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => requests, apps, poolNames: async () => new Map([["claude", [{ name: "agent-pool", members: ["personal"] }]]]) });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),
@@ -377,18 +380,207 @@ describe("agents with no session id", () => {
     expect(api.gateway.total).toBe(7);
     expect(api.gateway.noSessionId).toBe(5);
     expect(panel.summary).toBe(`7 agents running (${AGENT_ACTIVE_RULE})`);
-    expect(panel.rows.reduce((n, r) => n + (r.sessions ?? 0), 0)).toBe(7);
-    const codex = panel.rows.find((r) => r.app === "t3-codex-a")!;
-    expect(codex).toMatchObject({ value: "2", sessions: 2 });
-    expect(codex.detail).toBe("carol 1, dave 1 (2 with no session id)");
-    const claude = panel.rows.find((r) => r.app === "agents-claude")!;
-    expect(claude.detail).toBe("personal 2");
+    // One row per agent: the row count is the total.
+    expect(panel.rows).toHaveLength(7);
+    expect(panel.tables![0]!.rows).toHaveLength(7);
+    const codex = panel.rows.filter((r) => r.app === "t3-codex-a");
+    expect(codex).toHaveLength(2);
+    expect(codex.every((r) => r.identitySource === "gateway-ledger")).toBe(true);
+    expect(codex.map((r) => r.identity).sort()).toEqual(["carol", "dave"]);
+    // The pool comes from the app route: a pool app gives the name of its AIS pool (not the app name), a pinned app gives none.
+    expect(codex.map((r) => [r.pool, r.route])).toEqual([[null, "pin"], [null, "pin"]]);
+    const claude = panel.rows.filter((r) => r.app === "agents-claude");
+    expect(claude.map((r) => [r.pool, r.identity, r.route])).toEqual([["agent-pool", "personal", "pool"], ["agent-pool", "personal", "pool"]]);
     // The ledger error shows as an error in both.
     const downAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => ({ configured: true, rows: [], error: "admin answered 503" }) });
     const down = new WidgetService({ limits: async () => ({ results: [] }), auth: async () => ({ entries: [] }), gatewayAgents: downAgents, gatewayUsage: async () => ({ configured: false, rows: [] }) }, () => NOW);
     const bad = (await down.get("agents")).body as PanelModel;
     expect(bad.status).toBe("crit");
     expect(bad.summary).toBe("Agent count unavailable: request ledger: admin answered 503");
+  });
+});
+
+describe("the pool of each running agent", () => {
+  const sessions = view([session("sess-p1-synthetic", "pool-app", "claude", "alice", 1), session("sess-p2-synthetic", "pin-app", "codex", "bob", 2), session("sess-p3-synthetic", "gone-app", "claude", "carol", 3)]);
+  const routes = (map: Array<[string, "pool" | "pin"]>, over: Partial<GatewayAppRoutesView> = {}): GatewayAppRoutesView => ({ configured: true, routes: new Map(map), ...over });
+
+  const named = (map: Array<[string, "pool" | "pin"]>, providers: Array<[string, string]>, poolNames: Array<[string, string]>): GatewayAppRoutesView => ({ ...routes(map), providers: new Map(providers), poolNames: new Map(poolNames) });
+
+  test("a pool app gives the name of its pool, never the app name; a pinned app gives none; an unlisted app is unknown", () => {
+    const dto = summariseGatewayAgents(sessions, NOW, NO_REQUESTS, named([["pool-app", "pool"], ["pin-app", "pin"]], [["pool-app", "claude"], ["pin-app", "codex"]], [["pool-app", "synthetic-pool"]]));
+    const by = (id: string) => dto.sessions.find((s) => s.sessionId === id)!;
+    expect(by("sess-p1-synthetic")).toMatchObject({ app: "pool-app", route: "pool", pool: "synthetic-pool" });
+    expect(by("sess-p2-synthetic")).toMatchObject({ route: "pin", pool: null });
+    expect(by("sess-p3-synthetic")).toMatchObject({ route: "unknown", pool: null });
+  });
+
+  test("a pool app whose pool name is not known keeps the route pool and has no pool name", () => {
+    const dto = summariseGatewayAgents(sessions, NOW, NO_REQUESTS, routes([["pool-app", "pool"]]));
+    expect(dto.sessions.find((s) => s.sessionId === "sess-p1-synthetic")).toMatchObject({ route: "pool", pool: null });
+  });
+
+  test("two apps of different providers that serve one pool give one pool name", () => {
+    const two = view([session("sess-c1-synthetic", "agents-claude", "claude", "alice", 1), session("sess-x1-synthetic", "agents-codex", "codex", "bob", 2)]);
+    const apps = withAppPoolNames(
+      { ...routes([["agents-claude", "pool"], ["agents-codex", "pool"]]), providers: new Map([["agents-claude", "claude"], ["agents-codex", "codex"]]) },
+      new Map([["claude", [{ name: "shared-pool", members: ["alice"] }]], ["codex", [{ name: "shared-pool", members: ["bob"] }]]]),
+    );
+    const dto = summariseGatewayAgents(two, NOW, NO_REQUESTS, apps);
+    expect(dto.sessions.map((s) => [s.app, s.pool]).sort()).toEqual([["agents-claude", "shared-pool"], ["agents-codex", "shared-pool"]]);
+  });
+
+  test("withAppPoolNames names pool apps only, by provider, and leaves a provider with no pool name unnamed", () => {
+    const apps = withAppPoolNames(
+      { ...routes([["a", "pool"], ["b", "pin"], ["c", "pool"], ["d", "pool"]]), providers: new Map([["a", "claude"], ["b", "claude"], ["c", "grok"]]) },
+      new Map([["claude", [{ name: "p1", members: ["m"] }]]]),
+    );
+    expect([...apps.poolNames!]).toEqual([["a", "p1"]]);
+  });
+
+  test("poolsByProvider lists the live pools of each tool with their allowed, not retired members; a pool with none is ignored", () => {
+    const m = (name: string, allowed = true, retired = false) => ({ name, allowed, retired });
+    const refs: PoolRefWithRetired[] = [
+      { tool: "claude", name: "synthetic-pool", members: [m("a"), m("b")] },
+      { tool: "kimi", name: "z-pool", members: [m("d")] },
+      { tool: "kimi", name: "off-pool", members: [m("f", false)] },
+      { tool: "kimi", name: "gone-pool", members: [m("h", true, true)] },
+      { tool: "zai", name: "only-off", members: [m("g", false)] },
+      { tool: "grok", name: "only-retired", members: [m("i", true, true)] },
+    ];
+    expect([...poolsByProvider(refs)]).toEqual([
+      ["claude", [{ name: "synthetic-pool", members: ["a", "b"] }]],
+      ["kimi", [{ name: "z-pool", members: ["d"] }]],
+      ["zai", [{ name: "only-off", members: [] }]],
+      ["grok", [{ name: "only-retired", members: [] }]],
+    ]);
+    expect(poolsByProvider([]).size).toBe(0);
+  });
+
+  test("poolRefsWithRetired resolves an alias member, marks a retired and a deleted member, and matches disallowed by the raw name", async () => {
+    const id = (name: string, extra: Record<string, unknown> = {}) => ({ name, label: name, configDir: `/synthetic/${name}`, ...extra });
+    const files: LoadedFile[] = [
+      {
+        cfg: TOOL_CONFIGS.claude,
+        file: {
+          version: 1,
+          identities: [
+            id("alice", { aliases: ["al"] }),
+            id("bob", { retired: true }),
+            id("carol"),
+            id("synthetic-pool", { swapPool: { accounts: ["al", "bob", "carol", "ghost"], disallowed: ["carol"] } }),
+          ],
+        },
+      },
+    ];
+    expect(poolRefsWithRetired(files)).toEqual([
+      {
+        tool: "claude",
+        name: "synthetic-pool",
+        members: [
+          { name: "alice", allowed: true, retired: false },
+          { name: "bob", allowed: true, retired: true },
+          { name: "carol", allowed: false, retired: false },
+          { name: "ghost", allowed: true, retired: true },
+        ],
+      },
+    ]);
+    const pools = await loadPoolsByProvider(async () => files);
+    expect(pools.get("claude")).toEqual([{ name: "synthetic-pool", members: ["alice"] }]);
+  });
+
+  describe("a provider with several live pools", () => {
+    const claudePools = [{ name: "x-pool", members: ["xena"] }, { name: "agent-pool", members: ["alice", "shared"] }, { name: "y-pool", members: ["shared"] }];
+    const apps = withAppPoolNames(
+      { ...routes([["agents-claude", "pool"], ["agents-codex", "pool"]]), providers: new Map([["agents-claude", "claude"], ["agents-codex", "codex"]]) },
+      new Map([["claude", claudePools], ["codex", [{ name: "agent-pool", members: ["alice"] }]]]),
+    );
+
+    test("a row takes the single pool that holds the account that served it, so Claude and Codex group by one name", () => {
+      const dto = summariseGatewayAgents(view([session("sess-c1-synthetic", "agents-claude", "claude", "alice", 1), session("sess-x1-synthetic", "agents-codex", "codex", "alice", 2), session("sess-c2-synthetic", "agents-claude", "claude", "xena", 3)]), NOW, NO_REQUESTS, apps);
+      const by = (id: string) => dto.sessions.find((s) => s.sessionId === id)!.pool;
+      expect(by("sess-c1-synthetic")).toBe("agent-pool");
+      expect(by("sess-x1-synthetic")).toBe("agent-pool");
+      expect(by("sess-c2-synthetic")).toBe("x-pool");
+    });
+
+    test("an account in several pools, an account in none, and an idle pod row (no account) give the joined names", () => {
+      const dto = summariseGatewayAgents(view([session("sess-c3-synthetic", "agents-claude", "claude", "shared", 1), session("sess-c4-synthetic", "agents-claude", "claude", "nobody", 2)]), NOW, NO_REQUESTS, apps);
+      expect(dto.sessions.map((s) => s.pool)).toEqual(["agent-pool, x-pool, y-pool", "agent-pool, x-pool, y-pool"]);
+      const merged = mergeAgentPods(dto, { configured: true, cut: false, pods: [{ provider: "claude", app: "agents-codex", identity: "pool", startedAt: ago(9) }, { provider: "claude", app: "agents-claude", identity: "pool", startedAt: ago(8) }, { provider: "claude", app: "agents-claude", identity: "pool", startedAt: ago(7) }, { provider: "claude", app: "agents-claude", identity: "pool", startedAt: ago(6) }] }, apps);
+      expect(merged.idle.map((r) => [r.app, r.pool])).toEqual([["agents-codex", "agent-pool"], ["agents-claude", "agent-pool, x-pool, y-pool"]]);
+    });
+  });
+
+  test("a pool app with no known pool name adds one note per app, keeps route pool, and a named app adds none", () => {
+    const two = view([session("sess-n1-synthetic", "unnamed-app", "claude", "alice", 1), session("sess-n2-synthetic", "unnamed-app", "claude", "bob", 2), session("sess-n3-synthetic", "named-app", "codex", "carol", 3)]);
+    const apps: GatewayAppRoutesView = { ...routes([["unnamed-app", "pool"], ["named-app", "pool"]]), providers: new Map([["unnamed-app", "claude"], ["named-app", "codex"]]) };
+    // The claude provider has no pool record (a missing registry): its pool app has no name. Codex has one.
+    const source = createGatewayAgentsSource({ now: () => NOW, sessions: async () => two, requests: async () => NO_REQUESTS, apps: async () => apps, poolNames: async () => new Map([["codex", [{ name: "agent-pool", members: ["carol"] }]]]) });
+    return source().then((dto) => {
+      expect(dto.sessions.filter((s) => s.app === "unnamed-app").every((s) => s.route === "pool" && s.pool === null)).toBe(true);
+      expect(dto.notes).toEqual([poolNameUnknownNote("unnamed-app")]);
+      expect(dto.notes[0]).toBe("pool name unknown for unnamed-app");
+      expect(dto.total).toBe(3);
+    });
+  });
+
+  test("an app list that fails or is not configured gives unknown for every agent, and the count stays", () => {
+    for (const apps of [routes([["pool-app", "pool"]], { error: "admin unreachable" }), routes([], { configured: false }), undefined]) {
+      const dto = summariseGatewayAgents(sessions, NOW, NO_REQUESTS, apps);
+      expect(dto.total).toBe(3);
+      expect(dto.sessions.every((s) => s.route === "unknown" && s.pool === null)).toBe(true);
+    }
+  });
+
+  test("an agent with no session id takes the route of its app too", () => {
+    const dto = summariseGatewayAgents(view([]), NOW, reqView([reqRow("pool-app", "gemini", "alice", 3, 5, 1)]), named([["pool-app", "pool"]], [["pool-app", "gemini"]], [["pool-app", "synthetic-pool"]]));
+    expect(dto.sessions).toEqual([expect.objectContaining({ sessionId: null, noSessionId: true, route: "pool", pool: "synthetic-pool", accounts: [] })]);
+  });
+
+  test("the source reads the app routes with the ledgers, and a failed app read never fails the count", async () => {
+    const ok = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => NO_REQUESTS, apps: async () => ({ ...routes([["pool-app", "pool"]]), providers: new Map([["pool-app", "claude"]]) }), poolNames: async () => new Map([["claude", [{ name: "synthetic-pool", members: ["alice"] }]]]) });
+    expect((await ok()).sessions.find((s) => s.app === "pool-app")).toMatchObject({ route: "pool", pool: "synthetic-pool" });
+    // A pool registry that cannot be read leaves the pool name out, adds a note, and never fails the count.
+    const noPools = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => NO_REQUESTS, apps: async () => ({ ...routes([["pool-app", "pool"]]), providers: new Map([["pool-app", "claude"]]) }), poolNames: async () => { throw new Error("boom at /srv/synthetic/path"); } });
+    const noPoolsDto = await noPools();
+    expect(noPoolsDto.total).toBe(3);
+    expect(noPoolsDto.sessions.find((s) => s.app === "pool-app")).toMatchObject({ route: "pool", pool: null });
+    expect(noPoolsDto.notes).toEqual([POOL_NAMES_UNREADABLE_NOTE]);
+    const down = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => NO_REQUESTS, apps: async () => { throw new Error("boom"); } });
+    const dto = await down();
+    expect(dto.total).toBe(3);
+    expect(dto.error).toBeNull();
+    expect(dto.sessions.every((s) => s.route === "unknown")).toBe(true);
+  });
+});
+
+describe("mapGatewayAppRoutes and loadGatewayAppRoutes", () => {
+  test("keeps the pool and pin targets and drops malformed apps", () => {
+    const map = mapGatewayAppRoutes({ apps: [{ name: "a", target: { kind: "pool" } }, { name: "b", target: { kind: "pin", identity: "x" } }, { name: "c", target: { kind: "other" } }, { target: { kind: "pool" } }, null] });
+    expect([...map.entries()]).toEqual([["a", "pool"], ["b", "pin"]]);
+    expect(mapGatewayAppRoutes(null).size).toBe(0);
+  });
+
+  test("maps each app to its provider and drops entries with none", () => {
+    const map = mapGatewayAppProviders({ apps: [{ name: "a", provider: "zai", target: { kind: "pin" } }, { name: "b", target: { kind: "pool" } }, { provider: "claude" }, null] });
+    expect([...map.entries()]).toEqual([["a", "zai"]]);
+    expect(mapGatewayAppProviders(undefined).size).toBe(0);
+  });
+
+  test("reads GET /apps with the bearer token and reports a failure as an error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ais-routes-"));
+    try {
+      const secrets = join(dir, "secrets");
+      writeFileSync(secrets, "AIS_GATEWAY_ADMIN_URL=http://admin.invalid\nAIS_GATEWAY_ADMIN_TOKEN=SYNTHETIC_FIXTURE_admin_token\n");
+      const seen: Array<{ url: string; auth: string | null }> = [];
+      const good = await loadGatewayAppRoutes({ secretsPath: secrets, fetch: (async (url: string, init?: RequestInit) => { seen.push({ url, auth: new Headers(init?.headers).get("authorization") }); return Response.json({ apps: [{ name: "a", target: { kind: "pool" } }] }); }) as unknown as typeof fetch });
+      expect(seen).toEqual([{ url: "http://admin.invalid/apps", auth: "Bearer SYNTHETIC_FIXTURE_admin_token" }]);
+      expect(good.routes.get("a")).toBe("pool");
+      const bad = await loadGatewayAppRoutes({ secretsPath: secrets, fetch: (async () => new Response("no", { status: 503 })) as unknown as typeof fetch });
+      expect(bad).toMatchObject({ configured: true, error: "admin answered 503" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -446,7 +638,7 @@ describe("console API and widget give one number", () => {
   const scanAgents = async () => ({ processes: locals, scannedAt: NOW.toISOString() });
 
   async function both(ledger: GatewaySessionsView, requests: GatewayRecentUsageView = NO_REQUESTS): Promise<{ api: { processes: unknown[]; gateway: GatewayAgentsDto }; panel: PanelModel }> {
-    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests });
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests, apps: async () => ({ configured: true, routes: new Map() }) });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),
@@ -468,7 +660,7 @@ describe("console API and widget give one number", () => {
     expect(api.gateway.total).toBe(5);
     expect(api.gateway.total).not.toBe(api.processes.length);
     expect(panel.summary).toBe(`5 agents running (${AGENT_ACTIVE_RULE})`);
-    expect(panel.rows.reduce((n, r) => n + (r.sessions ?? 0), 0)).toBe(api.gateway.total as number);
+    expect(panel.rows).toHaveLength(api.gateway.total as number);
     expect(panel.tables).toHaveLength(1);
     expect(JSON.stringify(panel)).not.toContain("pid");
   });

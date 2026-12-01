@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isGatewayAccessToken } from "./claude-gateway-entry.ts";
@@ -59,6 +60,10 @@ export interface MemberUsage {
   error?: string;
   retryAfterSeconds?: number;
   capturedAt: string;
+  /** The last raw provider usage body of the member, redacted by `redactUsageBody` (no ids, tokens or emails). Admin and raw views only. */
+  providerBody?: unknown;
+  /** When `providerBody` was read from the provider. */
+  providerBodyAt?: string;
 }
 
 /** The login's plan from GET /api/oauth/profile, e.g. type `claude_max`, tier `default_claude_max_20x`. */
@@ -152,8 +157,12 @@ export function scopedWindowsFromBody(body: unknown): ScopedWindowReading[] {
   return out;
 }
 
-/** Defensive parse of the usage body: unknown/missing windows are skipped. */
-export function parseUsageBody(body: unknown, capturedAt: string = new Date().toISOString()): MemberUsage {
+/**
+ * The windows of a usage body. This is the ONE reading rule for every path (direct read, saved last-good copy, `ais
+ * limits`). The top-level `five_hour` and `seven_day` fields win; `limits[]` fills a window the top level lacks. When
+ * both carry a figure for one window, the top-level figure is the one shown (live rule since #520). Figures clamp to 0..100.
+ */
+export function usageWindowsFromBody(body: unknown): { fiveHour?: UsageWindowReading; sevenDay?: UsageWindowReading; scoped: ScopedWindowReading[] } {
   const rec = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
   const limits = (Array.isArray(rec.limits) ? rec.limits : []).filter((l): l is Record<string, unknown> => typeof l === "object" && l !== null);
   const fromLimits = (kind: string) => {
@@ -162,7 +171,22 @@ export function parseUsageBody(body: unknown, capturedAt: string = new Date().to
   };
   const fiveHour = window(rec.five_hour) ?? fromLimits("session");
   const sevenDay = window(rec.seven_day) ?? fromLimits("weekly_all");
-  const scoped = scopedWindowsFromBody(body);
+  return { ...(fiveHour ? { fiveHour } : {}), ...(sevenDay ? { sevenDay } : {}), scoped: scopedWindowsFromBody(body) };
+}
+
+/**
+ * True when a provider usage body shows no 5-hour session window: `five_hour` is null or missing and `limits[]` has no session
+ * entry, while the body does carry a week window (so it is a real usage body, not an empty or foreign one).
+ */
+export function bodyHasNoSessionLimit(body: unknown): boolean {
+  if (typeof body !== "object" || body === null) return false;
+  const found = usageWindowsFromBody(body);
+  return found.fiveHour === undefined && found.sevenDay !== undefined;
+}
+
+/** Defensive parse of the usage body: unknown/missing windows are skipped. */
+export function parseUsageBody(body: unknown, capturedAt: string = new Date().toISOString()): MemberUsage {
+  const { fiveHour, sevenDay, scoped } = usageWindowsFromBody(body);
   const values = [fiveHour?.utilization, sevenDay?.utilization].filter((v): v is number => v !== undefined);
   if (values.length === 0) return { status: "unavailable", error: "usage response carried no five_hour/seven_day utilisation", capturedAt };
   const extraUsage = extraUsageFromBody(body);
@@ -186,6 +210,8 @@ export interface FetchUsageDeps extends ClaudeGatewayUsageDeps {
   cacheDir?: string;
   /** Never refresh an expired token: report the account unavailable instead. For callers that must not rotate grants (the gateway). */
   noRefresh?: boolean;
+  /** Attach the last redacted raw provider body (`providerBody`, `providerBodyAt`) to the answer. Only the gateway usage reading sets it; every other caller gets no body. */
+  withProviderBody?: boolean;
   /** Ask the endpoint now, even when another process read it less than a minute ago (the gateway, right after a quota 429). The 429 backoff still applies. */
   fresh?: boolean;
 }
@@ -219,6 +245,149 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
 }
 
 const clearBackoff = (member: Identity, cacheDir: string) => rm(backoffPath(member, cacheDir), { force: true }).catch(() => {});
+
+// Redaction of a raw provider body before it is stored or shown. This is an ALLOWLIST: a value stays only where the usage schema
+// names its key, and only when it fits that key's shape (a number, a flag, an ISO time or a strict label). Every other value becomes
+// "REDACTED", and an unknown key keeps only null. A key that names an identity or a credential (any case, camelCase or snake_case)
+// takes its whole subtree with it. Key names stay only as short lowercase snake_case.
+const REDACTED = "REDACTED";
+const BODY_MAX_BYTES = 32_768;
+const MAX_DEPTH = 8;
+const MAX_ITEMS = 50;
+const SENSITIVE_WORDS = new Set([
+  "id", "ids", "uuid", "guid", "account", "accounts", "org", "orgs", "organization", "organisation", "user", "users", "username", "email", "mail",
+  "token", "tokens", "secret", "key", "keys", "bearer", "auth", "authorization", "password", "passwd", "cookie", "session", "device", "credential",
+  "credentials", "grant", "name", "fullname", "phone", "address", "url", "uri", "link", "href", "jwt", "signature",
+]);
+
+/** The words of a key: `apiKey`, `API_KEY` and `api-key` all give `api`, `key`. */
+function keyWords(key: string): string[] {
+  return key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+const isSensitiveKey = (key: string): boolean => keyWords(key).some((w) => SENSITIVE_WORDS.has(w));
+
+// Each shape names what one key may hold. A value that does not fit its shape becomes "REDACTED". A key with no shape keeps only null.
+type Shape = "num" | "pct" | "index" | "bool" | "time" | "kind" | "label" | "display" | { obj: Record<string, Shape> } | { arr: Shape };
+const WINDOW: Shape = { obj: { utilization: "num", resets_at: "time" } };
+const GRANT: Shape = { obj: { label: "label", kind: "kind", resets_left: "num", usable_now: "bool", paused: "bool", ends_at: "time" } };
+/** The top level of a usage body. `seven_day_<model>` windows are added by `redactValue`. */
+const SHAPE: Record<string, Shape> = {
+  five_hour: WINDOW,
+  seven_day: WINDOW,
+  limits: { arr: { obj: { kind: "kind", group: "kind", percent: "num", resets_at: "time", is_active: "bool", scope: { obj: { model: { obj: { display_name: "display" } }, surface: "kind" } } } } },
+  extra_usage: { obj: { is_enabled: "bool", monthly_limit: "num", used_credits: "num", utilization: "num", spend_limit_reached: "bool", disabled_reason: "kind", currency: "kind" } },
+  // The weekly breakdown: numbers, times and short labels only. `key` and `display_name` keep their strict label shapes.
+  seven_day_breakdown: { obj: { as_of: "time", window_started_at: "time", rows: { arr: { obj: { key: "kind", display_name: "display", percent: "pct", percent_of_limit: "pct" } } } } },
+  weekly_scoped_shares: { arr: { obj: { limit_index: "index", used_percent_of_weekly: "pct", allowance_percent_of_weekly: "pct" } } },
+  cedar_ember: { obj: { eligible: "bool", ineligible_reason: "kind", at_limit: "bool", exhausted: { arr: GRANT }, grants: { arr: GRANT }, weekly_resets_at: "time", cooldown_until: "time" } },
+};
+const SCOPED_WINDOW_KEY = /^seven_day_[a-z0-9_]+$/;
+// A time has at most 9 fraction digits, so a digit string cannot ride in it. Times are accepted at "time" keys only.
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/;
+const KIND = /^[a-z][a-z0-9_]{0,40}$/;
+const LABEL = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const DISPLAY = /^[A-Za-z0-9 .]{1,30}$/;
+
+/** True when a word could be an identifier or a token: long and mixed letters and digits, long hex, or capitals inside the word. */
+function tokenShapedWord(word: string): boolean {
+  if (word.length > 12 && /[A-Za-z]/.test(word) && /\d/.test(word)) return true;
+  if (word.length >= 8 && /^[0-9a-f]+$/i.test(word)) return true;
+  return /[a-z][A-Z]/.test(word);
+}
+const wordsOf = (text: string): string[] => text.split(/[^A-Za-z0-9]+/).filter(Boolean);
+
+function labelOk(shape: "kind" | "label" | "display", value: string): boolean {
+  if (shape === "kind" && !KIND.test(value)) return false;
+  if (shape === "label" && (value.length > 40 || !LABEL.test(value))) return false;
+  if (shape === "display" && !DISPLAY.test(value)) return false;
+  const words = wordsOf(value);
+  if (words.length === 0 || words.some(tokenShapedWord)) return false;
+  // A kind never has a number as a word ("rt_short_99"); a grant label may ("full-reset-2611").
+  return shape !== "kind" || !words.some((w) => /^\d+$/.test(w));
+}
+
+function redactScalar(value: unknown, shape: Shape | undefined): unknown {
+  if (value === null) return null; // a missing window stays missing
+  if (typeof shape !== "string") return REDACTED; // an unknown key keeps nothing but null
+  if (shape === "bool") return typeof value === "boolean" ? value : REDACTED;
+  // The bounded shapes of the weekly breakdown: a real JSON number in range, never a numeric string.
+  if (shape === "pct") return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1000 ? value : REDACTED;
+  if (shape === "index") return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 49 ? value : REDACTED;
+  if (shape === "num") {
+    if (typeof value === "number") return Number.isFinite(value) ? value : REDACTED;
+    return typeof value === "string" && /^-?\d{1,9}(\.\d{1,9})?$/.test(value) ? Number(value) : REDACTED;
+  }
+  if (typeof value !== "string") return REDACTED;
+  if (shape === "time") return ISO_TIME.test(value) && Number.isFinite(Date.parse(value)) ? value : REDACTED;
+  return labelOk(shape, value) ? value : REDACTED;
+}
+
+/** A key stays only as lowercase snake_case with short words that end in at most 2 digits; anything else (an email, a token) is replaced. */
+function safeKey(key: string): string {
+  return key.length <= 40 && /^[a-z]{1,12}\d{0,2}(_[a-z]{1,12}\d{0,2})*$/.test(key) ? key : REDACTED;
+}
+
+function redactValue(value: unknown, shape: Shape | undefined, depth: number): unknown {
+  if (value === null || typeof value !== "object") return redactScalar(value, shape);
+  if (depth >= MAX_DEPTH) return REDACTED;
+  if (Array.isArray(value)) {
+    const item = shape !== undefined && typeof shape === "object" && "arr" in shape ? shape.arr : undefined;
+    return value.slice(0, MAX_ITEMS).map((v) => redactValue(v, item, depth + 1));
+  }
+  const fields = shape !== undefined && typeof shape === "object" && "obj" in shape ? shape.obj : undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    const known = fields?.[key] ?? (fields === SHAPE && SCOPED_WINDOW_KEY.test(key) ? WINDOW : undefined);
+    // An unknown key that names an identity or a credential takes its whole subtree with it (null stays null).
+    out[safeKey(key)] = known === undefined && isSensitiveKey(key) ? (v === null ? null : REDACTED) : redactValue(v, known, depth + 1);
+  }
+  return out;
+}
+
+/**
+ * A raw provider usage body that is safe to keep. Only the usage schema survives: window figures and reset times, `limits[]`
+ * kinds, groups and model display names, the weekly breakdown rows and scoped shares (numbers, times and short labels), extra-usage
+ * figures and flags, and reset-grant labels and counts. Every other value
+ * (ids, tokens, emails, links, names, numbers at unknown keys) becomes "REDACTED", and a key that names an identity or credential
+ * loses its whole subtree.
+ * Undefined when the body is not an object or is larger than 32 KB (bytes).
+ */
+export function redactUsageBody(body: unknown): unknown {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+  const redacted = redactValue(body, { obj: SHAPE }, 0);
+  return Buffer.byteLength(JSON.stringify(redacted), "utf8") > BODY_MAX_BYTES ? undefined : redacted;
+}
+
+function providerBodyPath(member: Identity, cacheDir: string): string {
+  return join(cacheDir, "claude-usage-body", `${encodeURIComponent(member.name)}.json`);
+}
+
+/** Keeps the redacted raw body next to the saved copy (same cache directory), so every gateway read of this member can serve it. */
+async function saveProviderBody(member: Identity, cacheDir: string, body: unknown, at: string): Promise<void> {
+  const redacted = redactUsageBody(body);
+  if (redacted === undefined) return;
+  const path = providerBodyPath(member, cacheDir);
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await mkdir(join(cacheDir, "claude-usage-body"), { recursive: true, mode: 0o700 });
+    await writeFile(tmp, JSON.stringify({ at, body: redacted }), { mode: 0o600 });
+    await rename(tmp, path);
+  } catch {
+    // Diagnostics only; never fail a fetch over it.
+    await rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+/** The stored body, redacted again on the way out so a file written by an older or hand-edited copy cannot leak. */
+async function loadProviderBody(member: Identity, cacheDir: string): Promise<{ body: unknown; at: string } | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(providerBodyPath(member, cacheDir), "utf8")) as { at?: unknown; body?: unknown };
+    const body = redactUsageBody(parsed.body);
+    return body !== undefined && typeof parsed.at === "string" && Number.isFinite(Date.parse(parsed.at)) ? { body, at: new Date(parsed.at).toISOString() } : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Rebuilds a live MemberUsage from the shared last-good read (session, week and per-model week windows); undefined when it holds neither session nor week. */
 function usageFromLastGood(last: Awaited<ReturnType<typeof loadLastGood>>): MemberUsage | undefined {
@@ -422,6 +591,14 @@ export async function fetchMemberUsage(member: Identity, deps: FetchUsageDeps = 
   // A login the gateway holds: the gateway read is the only source (it polls Anthropic itself; a second poll draws a 429).
   if (claudeReadsViaGateway(member, deps.memberRoot)) return fetchMemberUsageViaGateway(member, deps);
   const cacheDir = deps.cacheDir ?? aisCacheDir();
+  const usage = await fetchMemberUsageRead(member, deps, cacheDir);
+  // Only the gateway reading asks for the body. It then rides on every answer (a saved copy, a 429 and a failed read included).
+  if (deps.withProviderBody !== true) return usage;
+  const stored = await loadProviderBody(member, cacheDir);
+  return stored ? { ...usage, providerBody: stored.body, providerBodyAt: stored.at } : usage;
+}
+
+async function fetchMemberUsageRead(member: Identity, deps: FetchUsageDeps, cacheDir: string): Promise<MemberUsage> {
   const read = await readMemberUsage(member, deps, cacheDir);
   const cachedPlan = read.plan ? undefined : await loadPlan(member, cacheDir);
   const usage = cachedPlan ? { ...read, plan: cachedPlan } : read;
@@ -467,6 +644,7 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
   }
   const usage = parseUsageBody(body, capturedAt);
   await clearBackoff(member, cacheDir);
+  await saveProviderBody(member, cacheDir, body, capturedAt);
   if (usage.status === "live") {
     // Keep ais limits' extra fields (overage); replace what this read knows. Anthropic sends cedar_ember only near a limit:
     // without it the last seen grant list stays, marked stale.

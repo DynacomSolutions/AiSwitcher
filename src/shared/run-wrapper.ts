@@ -1,3 +1,4 @@
+import { kimiBrowserEnv } from "./kimi-browser-env.ts";
 import type { ResolvedIdentity, ToolConfig } from "../identities/types.ts";
 import { basename, join } from "node:path";
 import { expandPath } from "../identities/match.ts";
@@ -236,6 +237,7 @@ export async function runWrapper(
           ...extraEnv,
           ...memoryProjection.env,
           ...(cfg.toolName === "codex" ? await codexLocalGatewayEnv(resolved.configDirValue) : {}),
+          ...(cfg.toolName === "kimi" ? await kimiBrowserEnv(resolved.configDirValue) : {}),
           ...claudeAccountPreloadEnv,
           ...(titleOwnerPid !== undefined ? { AIS_HERDR_TITLE_OWNER_PID: titleOwnerPid } : {}),
           ...(activeIdentity !== undefined ? { [IDENTITY_SESSION_MARKER]: activeIdentity } : {}),

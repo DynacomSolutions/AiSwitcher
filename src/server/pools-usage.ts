@@ -1,8 +1,10 @@
-import { TOOL_CONFIGS, loadAll } from "../cli/identities/resolve-tool.ts";
+import { TOOL_CONFIGS, loadAll, type LoadedFile } from "../cli/identities/resolve-tool.ts";
 import { poolsOf } from "../identities/pool/swap-pool.ts";
+import { findIdentityByNameOrAlias } from "../identities/store.ts";
+import { isRetired } from "../identities/retired.ts";
 import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { geminiPoolMemberNames } from "../gateway/credentials.ts";
-import { loadGatewayIdentityUsage, type GatewayIdentityUsageView } from "../gateway/usage-view.ts";
+import { loadGatewayIdentityUsage, type GatewayIdentityUsageView, type PoolMembership } from "../gateway/usage-view.ts";
 import { accountKey, collectAccounts, type AccountWithShared } from "../identities/account-info.ts";
 import type { IdentityUsageRow } from "../gateway/types.ts";
 
@@ -45,6 +47,57 @@ export interface PoolsUsageDeps {
 export async function loadGatewayOnlyPoolRefs(members: () => Promise<string[]> = () => geminiPoolMemberNames()): Promise<PoolRef[]> {
   const names = await members().catch(() => [] as string[]);
   return names.length > 0 ? [{ tool: "gemini", name: GEMINI_POOL_NAME, members: names.map((name) => ({ name, allowed: true })) }] : [];
+}
+
+/** A pool ref with the members that count: allowed (`allowed`) and not retired (`retired` false or absent). */
+export interface PoolRefWithRetired extends Omit<PoolRef, "members"> {
+  members: Array<{ name: string; allowed: boolean; retired?: boolean }>;
+}
+
+/**
+ * The live pools of each provider, for the pool name of a pool app. A gateway app target holds no pool name (`{ kind: "pool" }`): the
+ * app follows the live pools of its provider (`appPoolMemberNames`). A pool is live when it has an allowed member that is not retired.
+ * A provider with no live pool lists all its pools, so a name is still shown. Each entry holds the allowed, not retired members, to pick
+ * the pool of the account that served a row. A provider with no pool ref is left out.
+ */
+export function poolsByProvider(refs: readonly PoolRefWithRetired[]): Map<string, PoolMembership[]> {
+  const byTool = new Map<string, PoolRefWithRetired[]>();
+  for (const ref of refs) byTool.set(ref.tool, [...(byTool.get(ref.tool) ?? []), ref]);
+  const out = new Map<string, PoolMembership[]>();
+  for (const [tool, list] of byTool) {
+    const counts = (m: { allowed: boolean; retired?: boolean }): boolean => m.allowed && m.retired !== true;
+    const live = list.filter((p) => p.members.some(counts));
+    out.set(tool, (live.length > 0 ? live : list).map((p) => ({ name: p.name, members: p.members.filter(counts).map((m) => m.name) })));
+  }
+  return out;
+}
+
+/**
+ * Pool refs of the loaded registries, with each member resolved to its canonical name (aliases follow `findIdentityByNameOrAlias`).
+ * A member counts as retired when its identity is retired or is not in the registry any more (a deleted identity), like the gateway,
+ * which lists real identities only (`appPoolMemberNames`). The `disallowed` match uses the raw name, like `isAllowed`.
+ */
+export function poolRefsWithRetired(files: readonly LoadedFile[]): PoolRefWithRetired[] {
+  const refs: PoolRefWithRetired[] = [];
+  for (const f of files) {
+    for (const p of poolsOf(f.file)) {
+      const off = new Set(p.swapPool.disallowed ?? []);
+      refs.push({
+        tool: f.cfg.toolName,
+        name: p.name,
+        members: p.swapPool.accounts.map((name) => {
+          const found = findIdentityByNameOrAlias(f.file.identities, name);
+          return { name: found?.name ?? name, allowed: !off.has(name), retired: found === undefined || isRetired(found) };
+        }),
+      });
+    }
+  }
+  return refs;
+}
+
+/** `poolsByProvider` over the registries of this host and the derived Gemini pool. */
+export async function loadPoolsByProvider(files: () => Promise<LoadedFile[]> = () => loadAll(Object.values(TOOL_CONFIGS))): Promise<Map<string, PoolMembership[]>> {
+  return poolsByProvider([...poolRefsWithRetired(await files()), ...(await loadGatewayOnlyPoolRefs())]);
 }
 
 export async function loadPoolRefs(): Promise<PoolRef[]> {

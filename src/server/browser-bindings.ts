@@ -52,8 +52,8 @@ export function mapBrowserBindings(json: unknown, now: number): BrowserBindingDt
     if (!r || typeof r.name !== "string" || r.name === "") continue;
     const t = r.target as Record<string, unknown> | null | undefined;
     const target: BrowserTarget | undefined =
-      t?.kind === "pool" && typeof t.pool === "string" ? { kind: "pool", pool: t.pool }
-      : t?.kind === "identity" && typeof t.identity === "string" ? { kind: "identity", identity: t.identity }
+      t?.kind === "pool" && typeof t.pool === "string" ? { kind: "pool", pool: t.pool, ...(typeof t.provider === "string" ? { provider: t.provider } : {}) }
+      : t?.kind === "identity" && typeof t.identity === "string" ? { kind: "identity", identity: t.identity, ...(typeof t.provider === "string" ? { provider: t.provider } : {}) }
       : undefined;
     if (!target) continue;
     const state = r.state === "revoked" ? "revoked" : "active";

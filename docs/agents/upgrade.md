@@ -59,6 +59,27 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 92
   is checked against the pin before anything is unpacked; the single executable `antigravity` is saved as `agy` in the managed bin
   folder (temporary name, atomic rename). The row is a failure unless `agy --version` reports the pinned version afterwards. Only
   `linux-x64` has a pin: another platform fails with a clear reason. A new release needs a new pin in a pull request.
+  ZCode (the Z.AI CLI that runs the T3 Z.AI entries) has no npm package either. `ais upgrade` installs it only when a Z.AI T3
+  instance exists (`presence`, `hasZaiT3Instance`). Two rows: `zcode` (installer `zcode-bundle`, `src/cli/upgrade-zcode.ts`) and
+  `zcode-acp` (npm `zcode-acp-server` at an EXACT pin: no `/latest` lookup, `--ignore-scripts`, no native updater, no fallback).
+  `zcode` is a PINNED release deb of the vendor CDN (release version, URL and SHA-512 in the source). The deb is streamed to a work
+  folder under `~/.ais/zcode`, its SHA-512 is checked before anything is unpacked, the `ar` archive is read in TypeScript (no `ar`
+  needed), and `tar -xJ` unpacks only the `glm` folder and the built-in provider table to `~/.ais/zcode/<version>` (paths from
+  `src/shared/ais-home.ts`). A shell shim `zcode` in the managed bin folder runs the bundle with Node. The version folder is swapped in three steps (old folder aside, new folder in, old folder deleted; a failure moves the old one back). The previous version stays, so a running session keeps its bundle; only older ones are deleted. Temporary names hold the host name, because a host and a pod can share `~/.ais` and a pid means nothing across them: `.work-<host>-<pid>`, `.<version>.<host>.<pid>.tmp` and `.<version>.<host>.<pid>.old`. Each run first deletes the stale entries of dead pids of its own host in `~/.ais/zcode` (entries of another host stay), and the stale `.zcode.<host>.<pid>.tmp` shim files in the managed bin folder. A `.old` folder of a pre-release version also comes back. A prune of old versions that fails after a good install is a warning, not an error. The host needs Node with
+  `node:sqlite` and `node:sea` (22.13 or later): without it the row fails with that reason. `zcode --version` prints the CLI version
+  (`ZCODE_CLI_VERSION`, 0.17.1), not the release version (`ZCODE_APP_VERSION`, 3.18.2): the row checks the first. Both rows are a
+  failure unless the probe reports exactly the pin (a newer binary is also reinstalled). Only `linux-x64` has a pin. Tests never
+  download: they use synthetic deb fixtures and fake `download`/`extract` deps.
+- **Every provider ships its CLI** (owner rule, 29 Nov 2026). `src/cli/provider-clis.ts` (`PROVIDER_CLIS`) is typed over
+  `GatewayProvider`: a new provider is a compile error until its CLI is listed. The `cli` capability of
+  `test/provider-contract.test.ts` fails on a provider with no CLI, a CLI with no `UPGRADE_SPECS` entry, a `source` pin with no exact
+  version or checksum or no row in `src/cli/cli-pins.json`, and a T3 instance kind whose binary is not listed with role `t3`
+  (`T3_KIND_BINARIES`; this is what stops Z.ai from passing on `crush` while T3 runs ZCode). Pins in source: `agy` (1.5.20,
+  sha256 and sha512), `zcode` (3.18.2, sha512) and `zcode-acp-server` (0.88.1). The other CLIs follow the newest release. Regenerate
+  the committed file with `bun scripts/cli-pins.ts --write`; a test fails on drift.
+- **Pods use the same pins.** `ais upgrade --pins` prints the pins as JSON (and the installed version of each `latest` CLI). The
+  cluster images name their Dockerfile ARGs in `podArgs`. A pin bump is two pull requests, in this order: the pin here first, then
+  the Dockerfile ARGs. The cluster side tests equality against `src/cli/cli-pins.json`.
   Since the parallel-status redesign (2026-09), the upgrades themselves run
   CONCURRENTLY: `planUpgrades` checks every shim, then groups specs by
   installer key so identical physical installers collapse onto one

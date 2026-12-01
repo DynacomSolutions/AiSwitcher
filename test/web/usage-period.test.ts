@@ -139,3 +139,28 @@ describe("cost buckets", () => {
     expect(providersByTokens(rows, 0, now, "cost")).toEqual(["b", "a"]);
   });
 });
+
+describe("many providers", () => {
+  const now = new Date(2026, 10, 3, 12).getTime();
+  const names = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
+  // Provider pN has N tokens on each of two days, so every provider is real and the smallest are beyond any top five.
+  const rows = names.map((name, i) => row({ provider: name, dailyUsage: { "2026-10-01": i + 1, "2026-10-02": i + 1 } }));
+
+  test("every provider keeps its own key and value, with no other key", () => {
+    const buckets = buildBuckets(rows, "day", 0, now);
+    expect(buckets).toHaveLength(2);
+    for (const bucket of buckets) {
+      expect(Object.keys(bucket).sort()).toEqual(["date", ...names].sort());
+      expect("other" in bucket).toBe(false);
+      names.forEach((name, i) => expect(bucket[name]).toBe(i + 1));
+      expect(names.reduce((sum, name) => sum + Number(bucket[name]), 0)).toBe(36);
+    }
+  });
+
+  test("the same holds for cost and for monthly buckets", () => {
+    const costRows = names.map((name, i) => row({ provider: name, dailyTotals: { "2026-10-01": [0, 0, 0, 0, 1, i + 1] } }));
+    const [bucket] = buildBuckets(costRows, "month", 0, now, "cost");
+    expect("other" in bucket!).toBe(false);
+    names.forEach((name, i) => expect(bucket![name]).toBe(i + 1));
+  });
+});

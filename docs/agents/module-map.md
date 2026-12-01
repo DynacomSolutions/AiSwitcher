@@ -137,21 +137,35 @@ src/
                           relay.ts holds the rules (a failed turn answered `end_turn` becomes a
                           JSON-RPC error with its reason, a generic error message gets the detail
                           from `data`, an empty turn gets a notice; every other line unchanged),
+                          browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
+                          limit-snooze.ts snoozes and resumes a limited thread through T3's MCP tools; relay.ts option `limitInMessage` (agy only) reads a limit shown as the final chat message (gateway.md, "Gemini (agy) usage limit"),
+                          question-form.ts rewrites a ZCode or Kimi Code `elicitation/create`
+                          question form so T3 0.1.7's card shows `enum` buttons (it ignores `oneOf`,
+                          and effect-acp strips `enum` from an array field, so a Kimi multi-select
+                          becomes a string field with `enum` and an "Options:" line), and maps the
+                          answer back (Kimi keeps only a declared label; typed text is matched by
+                          exact label, an option number when no label has a digit, or a yes word for
+                          the one safe "(Recommended)" option, never by prefix; no match passes
+                          unchanged),
                           relay-process.ts runs the agent and passes both streams. Installed by
                           `ais gateway t3-acp` (identities/t3-acp-relay.ts: launchers in
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
                           See gateway.md, "T3 Code ACP agents"
   t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids and
                           kinds, claude, codex, opencode, grok, kimi, zai, gemini; a zai ACP
-                          instance takes the openai-style app of its pool or identity), sync.ts
-                          (writes settings.json and instance folders), live.ts (reads the apps), audit.ts
+                          instance takes the anthropic-style app of its pool or identity), zcode.ts (the Z.ai
+                          entry: the ZCode CLI behind its ACP server; the provider file text, the
+                          environment and the host launcher; see gateway.md, "Z.ai in T3 Code"), sync.ts (writes
+                          settings.json and instance folders; removes the old grok ACP twin
+                          `t3-grok-<x>-acp` and enables the native instance when the twin was enabled), live.ts (reads the apps), audit.ts
                           (`ais gateway t3-instances --audit`: every instance uses the gateway host
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
                           `agy` arguments of its two forms (gateway, google), environment names,
-                          login file path and placeholder login text of the gemini instances).
-                          See gateway.md, "Gemini"
+                          login file path and placeholder login text of the gemini instances, and the
+                          native `antigravity` switch `AIS_GATEWAY_AGY_NATIVE_BIN`).
+                          See gateway.md, "Gemini" and "Gemini on T3's `antigravity` driver"
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;
@@ -214,6 +228,8 @@ src/
     gateway-agents.ts      the count of running agents: gateway sessions with a request in the last
                             10 min (AGENT_ACTIVE_WINDOW_MS); one source for /api/processes `gateway`
                             and the widget panel "agents"; the pod's /proc rows are never counted
+    agent-pods.ts          running agent pods of namespace `agents` read as metadata only (in-cluster);
+                            merged into the count by mergeAgentPods (every running pod is an agent)
     gateway-sessions.ts    agent sessions (active and historical) from the gateway ledger for
                             GET /api/sessions/gateway, with the fixed transcript cell text per row
     agent-identity.ts      agent records: pool, real login, session id and the per-account
@@ -266,14 +282,14 @@ src/
                              then promptForIdentity and exec through ~/.local/bin/<tool> shim
                              with --identity/--pool; or start a local model (no identity)
     local/dispatch.ts          `ais local list|start`: local llama.cpp model (shared/local-models.ts)
-    browser/                  `ais browser ...`: admin.ts (approve/list/revoke/agent-token), extension.ts
+    browser/                  `ais browser ...`: admin.ts (approve/list/revoke/agent-token; tokens and bindings are per (provider, identity), see browser.md), extension.ts
                              (`extension path|update [--from=<zip>]`: atomic install of the release asset
                              ais-browser-extension.zip into ~/.ais/browser-extension), dispatch.ts,
-                             headers.ts + src/browser/headers.ts (`headers`; the session label order, agent folder and session id lookup are in src/browser/session-label.ts, see browser.md: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), codex-config.ts (`codex-config`: managed `[mcp_servers.ais-browser]` block in Codex config.toml), upload.ts (`upload`: files from
+                             headers.ts + src/browser/headers.ts (`headers`, one registry per tool, no cross-provider read; the session label order, agent folder and session id lookup are in src/browser/session-label.ts, see browser.md: JSON headers for the gateway MCP endpoint, run by the Claude plugin's headersHelper and by Codex), mcp-config.ts (`mcp-config --tool=<provider>|all`: the `ais-browser` entry in the config file of each client, shapes in src/browser/clients.ts) and codex-config.ts (`codex-config`, the old name: calls mcp-config with `--tool=codex`), upload.ts (`upload`: files from
                              the agent's machine, posted to /browser/call). The shared MCP server is
                              the gateway: src/gateway/browser/mcp.ts (`POST|DELETE /browser/mcp`),
                              call path in gateway/browser/routing.ts; shared parts in
-                             src/browser/mcp-core.ts, header builder in src/browser/mcp-launch.ts. No launcher wiring: the server entry comes from the .ais plugin.
+                             src/browser/mcp-core.ts, header builder in src/browser/mcp-launch.ts. Client registry in src/browser/clients.ts (one list per provider, renderers per client config file, `BROWSER_REGISTRIES`), file edits in src/browser/entry-file.ts. No launcher wiring: the Claude entry comes from the .ais plugin, the others from `mcp-config` or the relay (src/acp/browser-entry.ts).
                              Side-panel chat: src/gateway/chat/ (broker.ts turns and leases, store.ts and
                              pg-chat-store.ts, bus.ts, pod-transport.ts and kube-http.ts for the AgentSession
                              pods, acp.ts, frames.ts extension frames, catalog.ts picker list, token.ts per-chat
@@ -293,7 +309,7 @@ src/
                              gemini-wire.ts (Code Assist path logic, the one body change, read-only answer
                              readers, list mapping, 429/503 classification, quota summary and credit parsing);
                              gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the User-Agent of the gateway's own list and summary reads), gemini-state.ts (holds, model
-                             backoff, credit balances), gemini-settings.ts (owner setting `enabledCreditTypes`);
+                             backoff, credit balances), hold-share.ts and hold-sync.ts (Gemini holds shared by the replicas, table `provider_holds`), gemini-settings.ts (owner setting `enabledCreditTypes`);
                              the CONNECT proxy of the Gemini CLI (blocked Google hosts for the agy proxy user) is src/gateway/usage-proxy.ts (destination guard: src/gateway/connect-guard.ts);
                              model-scan.ts reads the top-level `model` of a JSON body for app.ts and for the Gemini
                              adapter (no import of its own, so the adapter causes no cycle through the app);
@@ -319,6 +335,13 @@ src/
                               refreshes this project's own shims
     upgrade-agy.ts             pinned Antigravity CLI (`agy`) tarball install for `ais upgrade`: sha256
                                 check before unpacking, atomic save as `agy` in the managed bin folder
+    upgrade-zcode.ts           pinned ZCode CLI release deb install for `ais upgrade`: sha512 check,
+                                `ar` read in TypeScript, `tar -xJ` of the `glm` bundle to `~/.ais/zcode/<v>`,
+                                `zcode` shim in the managed bin folder; the `zcode-acp-server` pins
+    provider-clis.ts           PROVIDER_CLIS: the CLI of every gateway provider (typed exhaustive), T3 kind
+                                binaries, pins, `providerCliGaps` (the `cli` contract); `cli-pins.json` is its
+                                committed copy for the cluster tests
+    upgrade-pins.ts            `ais upgrade --pins`: the pins as JSON plus the installed version of `latest` CLIs
     upgrade-status.ts             pure status model behind `ais upgrade`'s status list:
                               rows + transition events + reducer + row formatting, no
                               process/terminal access, unit-testable without a TTY
@@ -508,6 +531,11 @@ src/
                             Bedrock columns read through this one
                             implementation, so the two reconcile by
                             construction (see the spend guard case study)
+    local-day.ts            local calendar days as YYYY-MM-DD (localDay,
+                            localMonthStartDay, localNextDay): the Cost
+                            Explorer windows of the usage report and the spend
+                            guard use these, never an ISO (UTC) slice of a
+                            local date, which is a day off east of UTC
     migrate-ais-home.ts       self-healing, idempotent relocation of that data
                             from its old scattered locations (~/.cache/ais,
                             ~/.config/ais, ~/.local/share/ais/npm) into ~/.ais,

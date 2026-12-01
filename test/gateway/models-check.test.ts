@@ -37,17 +37,20 @@ function fixture(): Fixture {
   const calls: Fixture["calls"] = [];
   const inflight = new Map<string, number>();
   const out: Fixture = { calls, maxInflightPerLogin: 0, deps: undefined as unknown as GatewayDeps };
+  // Both zai styles read the one vendor list (the OpenAI-compatible base), so an app and its provider read the same URL with the same login.
   const answer = (url: string, who: string): Response => {
-    const anthropicZai = url.startsWith("https://api.z.ai/api/anthropic/");
     if (who === "alpha") return Response.json(ids("model-a", "model-b"));
     if (who === "beta") return new Response(JSON.stringify({ error: { type: "api_error", message: "upstream is down" } }), { status: 500 });
-    if (who === "delta") return anthropicZai ? new Response(JSON.stringify({ error: { type: "permission_error", message: "forbidden for this route" } }), { status: 403 }) : Response.json(ids("glm-5.3", "glm-5-turbo"));
-    if (who === "eps") return Response.json(anthropicZai ? ids("glm-5.3", "glm-4.7") : ids("glm-5.3", "glm-5-turbo"));
+    // grok: the list URL depends on the app style (an anthropic-style app asks `<base>/v1/models`, and the base ends in `/v1`).
+    if (who === "gamma") return url.endsWith("/v1/v1/models") ? new Response(JSON.stringify({ error: { type: "permission_error", message: "forbidden for this route" } }), { status: 403 }) : Response.json(ids("grok-a", "grok-b"));
+    if (who === "omega") return url.endsWith("/v1/v1/models") ? Response.json(ids("grok-a", "grok-b", "grok-extra")) : Response.json(ids("grok-a", "grok-b"));
+    if (who === "delta") return Response.json(ids("glm-5.3", "glm-5-turbo"));
+    if (who === "eps") return Response.json(ids("glm-5.3", "glm-4.7"));
     return new Response("{}", { status: 404 });
   };
   out.deps = {
     store: new MemoryGatewayStore(),
-    poolMembers: async (p: GatewayProvider) => (p === "claude" ? ["alpha", "beta"] : []),
+    poolMembers: async (p: GatewayProvider) => (p === "claude" ? ["alpha", "beta"] : p === "zai" ? ["delta", "eps"] : []),
     creds: {
       get: async (provider: string, identity: string) => {
         if (identity === "ghost") throw new GatewayCredentialError("login-dead", provider as GatewayProvider, identity);
@@ -56,6 +59,8 @@ function fixture(): Fixture {
       refreshAfter401: async () => {
         throw new Error("not used");
       },
+      // The zai login `eps` is signed out: a pool app leaves it out, while the provider-side union still reads it.
+      loggedOut: async (provider: string, identity: string) => provider === "zai" && identity === "eps",
     },
     fetch: (async (url: string, init: RequestInit) => {
       const login = (new Headers(init.headers).get("authorization") ?? "").replace(/^Bearer tok-/, "").replace("-SYNTHETIC_FIXTURE", "");
@@ -80,6 +85,7 @@ const APPS: GatewayApp[] = [
   app("zai-delta-anthropic", "zai", { kind: "pin", identity: "delta" }, { style: "anthropic" }),
   app("zai-eps-anthropic", "zai", { kind: "pin", identity: "eps" }, { style: "anthropic" }),
   app("zai-eps-old", "zai", { kind: "pin", identity: "eps" }, { state: "revoked" }),
+  app("zai-pool", "zai", { kind: "pool" }, { style: "anthropic" }),
 ];
 const IDENTITIES = [
   { provider: "claude" as const, identity: "alpha" },
@@ -117,31 +123,55 @@ describe("model list check", () => {
     expect(beta.mismatches).toBe(1);
   });
 
-  test("an app 403 is shown at the route stage while the provider list is fine", async () => {
+  test("an Anthropic-style zai app reads the same vendor list as its provider and as an OpenAI-style app: match", async () => {
     const f = fixture();
     const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
     const delta = entryOf(entries, "zai.delta");
     expect(delta.upstream).toMatchObject({ ok: true, models: ["glm-5.3", "glm-5-turbo"] });
-    const open = delta.apps.find((a) => a.app === "zai-delta-openai")!;
-    const anth = delta.apps.find((a) => a.app === "zai-delta-anthropic")!;
-    expect(open.verdict).toBe("match");
-    expect(anth.verdict).toBe("app_error");
-    expect(anth.list.models).toEqual([]);
-    expect(anth.list.stages.find((s) => !s.ok)).toMatchObject({ status: 403, errorClass: "forbidden" });
-    expect(delta.mismatches).toBe(1);
+    for (const name of ["zai-delta-openai", "zai-delta-anthropic"]) expect(delta.apps.find((a) => a.app === name)).toMatchObject({ verdict: "match", missing: [], extra: [] });
+    // One vendor URL for both styles: the zai list is read once for the login.
+    expect(f.calls.filter((c) => c.login === "delta").map((c) => c.url)).toEqual(["https://api.z.ai/api/coding/paas/v4/models"]);
+    expect(delta.mismatches).toBe(0);
   });
 
-  test("a diff lists the models missing from the gateway and the extra ones", async () => {
+  test("a diff lists the models missing from the app (a pool app leaves a signed-out member out)", async () => {
     const f = fixture();
     const { entries } = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES });
-    const eps = entryOf(entries, "zai.eps");
-    const a = eps.apps.find((x) => x.app === "zai-eps-anthropic")!;
+    const pool = entryOf(entries, "pool.zai");
+    expect(pool.upstream).toMatchObject({ ok: true, models: ["glm-5.3", "glm-5-turbo", "glm-4.7"] });
+    const a = pool.apps.find((x) => x.app === "zai-pool")!;
     expect(a.verdict).toBe("diff");
-    expect(a.missing).toEqual(["glm-5-turbo"]);
-    expect(a.extra).toEqual(["glm-4.7"]);
+    expect(a.missing).toEqual(["glm-4.7"]);
+    expect(a.extra).toEqual([]);
+    expect(pool.mismatches).toBe(1);
     // A revoked app is listed and is not read or counted.
+    const eps = entryOf(entries, "zai.eps");
     expect(eps.apps.find((x) => x.app === "zai-eps-old")).toMatchObject({ verdict: "revoked", state: "revoked" });
-    expect(eps.mismatches).toBe(1);
+    expect(eps.mismatches).toBe(0);
+  });
+
+  test("grok: an app list that differs from the provider list shows its extra models, and an app list that fails shows an app error while the provider list is good", async () => {
+    const f = fixture();
+    const grokApps = [
+      app("grok-gamma-openai", "grok", { kind: "pin", identity: "gamma" }),
+      app("grok-gamma-anthropic", "grok", { kind: "pin", identity: "gamma" }, { style: "anthropic" }),
+      app("grok-omega-anthropic", "grok", { kind: "pin", identity: "omega" }, { style: "anthropic" }),
+    ];
+    const { entries } = await runModelsCheck({ deps: f.deps, apps: grokApps, identities: [{ provider: "grok", identity: "gamma" }, { provider: "grok", identity: "omega" }] });
+    const gamma = entryOf(entries, "grok.gamma");
+    expect(gamma.upstream).toMatchObject({ ok: true, models: ["grok-a", "grok-b"] });
+    expect(gamma.apps.find((a) => a.app === "grok-gamma-openai")).toMatchObject({ verdict: "match" });
+    const failed = gamma.apps.find((a) => a.app === "grok-gamma-anthropic")!;
+    expect(failed.verdict).toBe("app_error");
+    expect(failed.list.models).toEqual([]);
+    expect(failed.list.stages.find((s) => !s.ok)).toMatchObject({ status: 403, errorClass: "forbidden" });
+    expect(gamma.mismatches).toBe(1);
+    const omega = entryOf(entries, "grok.omega");
+    const diff = omega.apps.find((a) => a.app === "grok-omega-anthropic")!;
+    expect(diff.verdict).toBe("diff");
+    expect(diff.extra).toEqual(["grok-extra"]);
+    expect(diff.missing).toEqual([]);
+    expect(omega.mismatches).toBe(1);
   });
 
   test("a pool shows the union stage; a failed member does not hide the others", async () => {
@@ -187,7 +217,7 @@ describe("model list check", () => {
   test("the filter keeps one provider or one entry", async () => {
     const f = fixture();
     const zai = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter: { provider: "zai" } });
-    expect(zai.entries.map((e) => e.id)).toEqual(["zai.delta", "zai.eps"]);
+    expect(zai.entries.map((e) => e.id)).toEqual(["pool.zai", "zai.delta", "zai.eps"]);
     const one = await runModelsCheck({ deps: f.deps, apps: APPS, identities: IDENTITIES, filter: { id: "pool.claude" } });
     expect(one.entries.map((e) => e.id)).toEqual(["pool.claude"]);
   });
@@ -429,10 +459,10 @@ describe("admin and console routes", () => {
     const headers = { Host: "localhost", authorization: `Bearer ${CONSOLE}` };
     const index = (await (await consoleApp.request("/api/models", { headers })).json()) as { configured: boolean; rows: Array<{ id: string; mismatches: number; upstreamOk: boolean; upstreamFailedStage?: string }> };
     expect(index.configured).toBe(true);
-    expect(index.rows.map((r) => [r.id, r.mismatches])).toEqual([["pool.claude", 0], ["claude.alpha", 0], ["claude.beta", 1], ["zai.delta", 1], ["zai.eps", 1]]);
+    expect(index.rows.map((r) => [r.id, r.mismatches])).toEqual([["pool.claude", 0], ["claude.alpha", 0], ["claude.beta", 1], ["pool.zai", 1], ["zai.delta", 0], ["zai.eps", 0]]);
     expect(index.rows.find((r) => r.id === "claude.beta")).toMatchObject({ upstreamOk: false, upstreamFailedStage: "upstream" });
     const detail = (await (await consoleApp.request("/api/models/zai.eps", { headers })).json()) as { entry: ModelsCheckEntry };
-    expect(detail.entry.apps.map((x) => x.verdict)).toEqual(["diff", "revoked"]);
+    expect(detail.entry.apps.map((x) => x.verdict)).toEqual(["match", "revoked"]);
     expect((await consoleApp.request("/api/models/bad id", { headers })).status).toBe(400);
     expect((await consoleApp.request("/api/models/zai.nobody", { headers })).status).toBe(404);
     expect((await consoleApp.request("/api/models", { headers: { Host: "localhost" } })).status).toBe(401);
@@ -488,6 +518,33 @@ describe("codex rows of the model list check", () => {
     const { indexRow } = await import("../../src/server/gateway-models.ts");
     const { entries } = await runModelsCheck({ deps, apps: [codexApp], identities: [{ provider: "codex", identity: "synth-one" }] });
     expect(indexRow(entryOf(entries, "codex.synth-one"))).toMatchObject({ upstreamOk: false, upstreamFailedStage: "upstream", upstreamFailedStatus: 400, upstreamFailedDetail: "client_version is required" });
+  });
+
+  test("a removed provider with an active pool app makes no pool or identity entry", async () => {
+    const { deps } = codexDeps(() => new Response(JSON.stringify(ids("m-1")), { status: 200 }));
+    const removed = app("synth-ali-pool", "ali" as GatewayProvider, { kind: "pool" });
+    const removedPin = app("synth-ali-pin", "ali" as GatewayProvider, { kind: "pin", identity: "synth-one" });
+    const { entries } = await runModelsCheck({
+      deps,
+      apps: [removed, removedPin, app("agents-codex", "codex", { kind: "pool" })],
+      identities: [{ provider: "ali" as GatewayProvider, identity: "synth-one" }, { provider: "codex", identity: "synth-one" }],
+    });
+    expect(entries.map((e) => e.id)).toEqual(["pool.codex", "codex.synth-one"]);
+    expect(entries.some((e) => e.provider === ("ali" as string))).toBe(false);
+  });
+
+  test("the console drops a removed provider that an older gateway still reports", async () => {
+    const entry = (id: string, provider: string) => ({ id, provider, kind: "pool", name: "pool", members: [], upstream: { ok: true, models: [], stages: [] }, apps: [], mismatches: 0 });
+    const consoleApp = createApp({
+      port: 47129, startedAt: Date.now(), token: CONSOLE,
+      gatewayModels: {
+        adminConfig: async () => ({ url: "http://admin.test", token: ADMIN }),
+        fetch: (async () => new Response(JSON.stringify({ generatedAt: NOW.toISOString(), entries: [entry("pool.ali", "ali"), entry("pool.codex", "codex")] }), { status: 200 })) as unknown as typeof fetch,
+      },
+    });
+    const headers = { Host: "localhost", authorization: `Bearer ${CONSOLE}` };
+    const index = (await (await consoleApp.request("/api/models", { headers })).json()) as { rows: Array<{ id: string }> };
+    expect(index.rows.map((r) => r.id)).toEqual(["pool.codex"]);
   });
 
   test("a pool with no member says so instead of 'no member answered'", async () => {

@@ -5,10 +5,10 @@ export interface BrowserDeps {
   store: GatewayStore;
   now(): Date;
   metrics?: GatewayMetrics;
-  /** Member accounts of a swap pool; undefined when no such pool exists. */
-  browserPoolMembers?(pool: string): Promise<string[] | undefined>;
-  /** The canonical name of an identity (alias resolved), or undefined when it does not exist. When absent, names are used as given. */
-  browserIdentityExists?(identity: string): Promise<string | undefined>;
+  /** Member accounts of a swap pool; undefined when no such pool exists. With `provider`, only that provider's registry counts. */
+  browserPoolMembers?(pool: string, provider?: string): Promise<string[] | undefined>;
+  /** The canonical name of an identity (alias resolved), or undefined when it does not exist. With `provider`, only that provider's registry counts. When absent, names are used as given. */
+  browserIdentityExists?(identity: string, provider?: string): Promise<string | undefined>;
   /** Clean-up of the chats of a revoked binding (pods and records). With `before` (epoch ms) only chats made earlier. */
   onBindingRevoked?(binding: string, before?: number): Promise<void>;
   /** Closes the live extension socket of a revoked binding. */

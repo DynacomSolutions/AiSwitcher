@@ -2,7 +2,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { categorizeByLabel, categorizeByMinutes } from "../cli/limits/bucket.ts";
 import type { ExtraUsageInfo, LimitCategory, LimitHold, LimitWindow, LimitsToolName, ManualResetInfo, OverageInfo, ResetGrant, ToolLimitResult } from "../cli/limits/types.ts";
 import { providerForTool } from "../cli/usage/providers.ts";
-import { claudePlanLabel, resetGrantKind } from "./claude-usage-api.ts";
+import { claudePlanLabel, redactUsageBody, resetGrantKind } from "./claude-usage-api.ts";
 import type { Identity } from "./types.ts";
 import { GEMINI_POOL_NAME, withGeminiPoolRow } from "./pool/gemini-pool.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
@@ -35,6 +35,12 @@ export interface GatewayLimitRow {
   plan?: { type: string; tier?: string; checkedAt?: string; stale?: boolean };
   /** Other providers: the short plan display label from the limits fetch. */
   planLabel?: string;
+  /** Claude: the last raw provider usage body, redacted by the gateway. Admin route only. */
+  /** Claude: the provider body shows no 5-hour window. Always sent by the gateway. */
+  noSessionLimit?: boolean;
+  /** Claude: the last raw provider usage body, redacted by the gateway. Sent only for `?body=1`. */
+  providerBody?: unknown;
+  providerBodyAt?: string;
   error?: string;
 }
 
@@ -66,13 +72,12 @@ function windowDisplay(provider: string, label: string, model?: string): { label
   }
   if (provider === "gemini") {
     // The Gemini web usage page shows two limits, "Current usage" (5 hours) and "Weekly limit"; the console uses its words. The scope
-    // (Gemini) rides in `model` for model matching. Any other label keeps its own text.
+    // (Gemini) rides in `model` for model matching. Any other label is not shown (see `mapGatewayLimitRow`).
     // The third-party group is Google's "Claude and GPT models" group (bucket ids `3p-*`); its label names the group so two rows never
     // look alike. Another scope (Argon) stays in the label in brackets.
     const scope = model === undefined || model === "Gemini" ? "" : model === "Third-party" ? ", Claude and GPT models" : ` (${model})`;
     if (label === "five-hour") return { label: `Current usage (5 hours)${scope}`, category: "session", ...(model ? { model } : {}) };
     if (label === "seven-day") return { label: `Weekly limit${scope}`, category: "week", ...(model ? { model } : {}) };
-    return { label: model ? `${label} (${model})` : label, category: categorizeByLabel(label), ...(model ? { model } : {}) };
   }
   const approx = /^~(\d+)([dh])$/.exec(label);
   if (approx) return { label, category: categorizeByMinutes(Number(approx[1]) * (approx[2] === "d" ? 1440 : 60)) };
@@ -191,7 +196,12 @@ function parseHolds(raw: unknown): LimitHold[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
+/** Options of the row mapping. `raw` keeps the redacted provider body on the row (`/api/limits?raw=1`); the default drops it. */
+export interface MapGatewayRowOptions {
+  raw?: boolean;
+}
+
+export function mapGatewayLimitRow(raw: unknown, options: MapGatewayRowOptions = {}): ToolLimitResult | undefined {
   const r = raw as Record<string, unknown> | null;
   if (!r || typeof r.provider !== "string" || !LIMIT_TOOLS.has(r.provider) || typeof r.identity !== "string" || r.identity === "") return undefined;
   const toolName = r.provider as LimitsToolName;
@@ -202,6 +212,8 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
   for (const rawWindow of Array.isArray(r.windows) ? r.windows : []) {
     const w = rawWindow as Record<string, unknown> | null;
     if (!w || typeof w.label !== "string" || typeof w.utilization !== "number" || !Number.isFinite(w.utilization)) continue;
+    // Gemini shows two limits only, the 5-hour and the weekly one. A per-model or other window, from a stale stored reading, is dropped.
+    if (r.provider === "gemini" && w.label !== "five-hour" && w.label !== "seven-day") continue;
     const model = typeof w.model === "string" && w.model ? w.model : undefined;
     const display = windowDisplay(r.provider, w.label, model);
     windows.push({
@@ -227,12 +239,19 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
     };
   }
   const extraUsage = parseExtraUsage(r.extraUsage);
+  // The body is redacted again here, so a gateway that stored it before redaction cannot leak through the console.
+  const providerBody = r.provider === "claude" ? redactUsageBody(r.providerBody) : undefined;
+  // The gateway decides from the stored body whether the plan has no 5-hour limit; the body itself travels only with `?body=1`.
+  const noSessionLimit = r.provider === "claude" && r.noSessionLimit === true && !windows.some((w) => w.category === "session");
+  const providerBodyAt = typeof r.providerBodyAt === "string" && Number.isFinite(Date.parse(r.providerBodyAt)) ? r.providerBodyAt : undefined;
   const manualReset = r.provider === "claude" ? parseManualReset(r.manualReset) : r.provider === "codex" ? parseCodexReset(r.manualReset) : undefined;
   return {
     ...base,
     windows,
     ...(manualReset ? { manualReset } : {}),
     ...(plan ? { plan } : {}),
+    ...(noSessionLimit ? { noSessionLimit: true as const } : {}),
+    ...(options.raw && providerBody !== undefined ? { providerBody, ...(providerBodyAt ? { providerBodyAt } : {}) } : {}),
     ...(r.provider === "gemini" && typeof r.note === "string" && r.note !== "" ? { note: r.note } : {}),
     // "rate-limited" with a figure is a live reading at 100% (codex/kimi/zai) or a stale claude backoff (stale: true).
     status: r.stale === true ? "cached" : "live",
@@ -244,10 +263,10 @@ export function mapGatewayLimitRow(raw: unknown): ToolLimitResult | undefined {
 }
 
 /** Maps the admin `GET /limits` body to console rows, dropping malformed entries. */
-export function mapGatewayLimits(json: unknown): ToolLimitResult[] {
+export function mapGatewayLimits(json: unknown, options: MapGatewayRowOptions = {}): ToolLimitResult[] {
   const list = (json as { limits?: unknown } | null | undefined)?.limits;
   if (!Array.isArray(list)) return [];
-  return list.flatMap((raw) => mapGatewayLimitRow(raw) ?? []);
+  return list.flatMap((raw) => mapGatewayLimitRow(raw, options) ?? []);
 }
 
 export interface LoadGatewayLimitsDeps {
@@ -260,6 +279,8 @@ export interface LoadGatewayLimitsDeps {
   identity?: string;
   /** Requests a read-only, account-scoped usage refresh (`?fresh=1`). */
   fresh?: boolean;
+  /** Keeps the redacted raw provider body on each Claude row (`/api/limits?raw=1`). Default: dropped. */
+  raw?: boolean;
   /**
    * The Gemini pool members known on this host. Asked only when the gateway does not mark pool members on its rows (an older
    * version). Default: the member store of this host. A failed read means no members, never a guess.
@@ -286,13 +307,14 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
     if (deps.provider) query.set("provider", deps.provider);
     if (deps.identity && !poolOnly) query.set("identity", deps.identity);
     if (deps.fresh) query.set("fresh", "1");
+    if (deps.raw) query.set("body", "1");
     const qs = query.size > 0 ? `?${query}` : "";
     const res = await doFetch(`${url.replace(/\/+$/, "")}/limits${qs}`, {
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(deps.timeoutMs ?? 15_000),
     });
     if (!res.ok) return { configured: true, rows: [], error: res.status === 404 ? "gateway admin has no limits route yet (older version)" : `admin answered ${res.status}` };
-    const mapped = mapGatewayLimits(await res.json());
+    const mapped = mapGatewayLimits(await res.json(), deps.raw ? { raw: true } : {});
     let localMembers: string[] | undefined;
     // Only an older gateway needs the local member list: a new one marks `poolMember` on every row.
     if (withPool && mapped.some((r) => r.toolName === "gemini" && r.gatewayPoolMember === undefined && r.identity.name !== GEMINI_POOL_NAME)

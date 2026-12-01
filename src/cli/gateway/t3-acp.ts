@@ -1,3 +1,4 @@
+import { browserEntryFor } from "../../acp/browser-entry.ts";
 import { adapterFor, runAcpRelay } from "../../acp/relay-process.ts";
 import { checkAcpRelay, installAcpRelay, removeAcpRelay, resolveAgentInstall, ZCODE_AGENT_ID, type AcpRelayOptions, type AcpRelayResult } from "../../identities/t3-acp-relay.ts";
 import { boolFlag, type ParsedArgs } from "../args.ts";
@@ -46,6 +47,14 @@ export async function runT3AcpCommand(args: string[], flags: ParsedArgs["flags"]
   deps.out(r.changed ? "t3-acp: done; sessions started from now on use the relay (a running agent keeps going as it is)" : "t3-acp: already in place");
 }
 
+/** The id the Gemini (Antigravity) launcher runs under: `ais __acp_relay agy --binary=<launcher>`. It shows a usage limit as a chat message, so the relay reads it there (relay.ts `limitInMessage`). */
+export const AGY_AGENT_ID = "agy";
+
+/** Agents whose question forms the relay rewrites for T3 (question-form.ts): ZCode and Kimi Code only, the shapes measured. */
+export function questionFormsFor(agentId: string): boolean {
+  return agentId === ZCODE_AGENT_ID || agentId === "kimi-code";
+}
+
 /**
  * `ais __acp_relay <agentId> [--binary=<executable> | --fallback=<executable>] [agent arguments]`: what a launcher starts.
  * Takes the agent's place on stdin and stdout and runs the agent T3 Code installed behind the relay; with no install
@@ -75,7 +84,8 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   const env = { ...process.env };
   if (install.binDirectory) env.PATH = `${install.binDirectory}${process.platform === "win32" ? ";" : ":"}${env.PATH ?? ""}`;
   const adapter = adapterFor(agentId, env);
+  const browserEntry = await browserEntryFor(agentId, env).catch(() => undefined);
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
-  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const, questionForms: true } : {}) });
+  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(agentId === AGY_AGENT_ID ? { limitInMessage: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
 }

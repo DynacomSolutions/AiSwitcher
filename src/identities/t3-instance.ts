@@ -53,8 +53,15 @@ export interface T3InstanceOptions {
   remove?: boolean;
   /** An existing instance keeps its own display name and enabled flag (the sync sets them on create only). */
   keepExisting?: boolean;
+  /** With `keepExisting`: an existing display name that equals this text is the earlier generated name, so it becomes `name`. Any other name stays. */
+  renameFrom?: string;
   /** Changes go into this in-memory copy of settings.json; the caller writes it once with `flushSettingsBatch`. */
   batch?: SettingsBatch;
+  /**
+   * grok only: the T3 server is in a cluster pod and `binary` is the agent-run shim for the real grok. The entry then names that
+   * shim directly: no launcher, no token file, no key. agent-run sets the gateway login in the agent pod.
+   */
+  agentPod?: boolean;
 }
 
 /** An in-memory copy of settings.json shared by many instance writes, so one run makes one write and one backup. */
@@ -63,6 +70,8 @@ export interface SettingsBatch {
   settings: Json;
   /** Instance ids this run set or removed. Only these are merged into the file when it is flushed. */
   dirty: Set<string>;
+  /** Top-level settings keys this run sets (for example `enableProviderUpdateChecks`). They are merged into the file when it is flushed. */
+  topLevel?: Record<string, unknown>;
 }
 
 export async function loadSettingsBatch(settingsPath: string): Promise<SettingsBatch> {
@@ -75,19 +84,35 @@ export async function loadSettingsBatch(settingsPath: string): Promise<SettingsB
  * Writes the batch: re-reads settings.json now, applies only the instances this run touched, and writes once (atomic, one backup)
  * when the result differs. Anything T3 or another tool changed since the batch was loaded stays. Returns the backup path.
  */
-export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number): Promise<string | undefined> {
-  if (batch.dirty.size === 0) return undefined;
+export async function flushSettingsBatch(settingsPath: string, batch: SettingsBatch, backupsDir: string, now: number, protect?: readonly string[]): Promise<string | undefined> {
+  const top = batch.topLevel ?? {};
+  if (batch.dirty.size === 0 && Object.keys(top).length === 0) return undefined;
   const text = await readText(settingsPath);
+  const readAt = text === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
   const fresh: Json = text === undefined ? {} : (obj(JSON.parse(text)) ?? (() => { throw new Error(`${settingsPath} is not a JSON object`); })());
   const instances = { ...obj(fresh.providerInstances) };
+  if (protect) {
+    const original = batch.text === undefined ? undefined : obj(JSON.parse(batch.text));
+    const previous = obj(original?.providerInstances) ?? {};
+    // Only the Gemini entries are guarded. A T3 edit to another provider's entry never fails the run: the merge below keeps the run's own copy of the entries it touched, as before.
+    const guarded = new Set([...[...batch.dirty].filter((id) => id.startsWith("t3-gemini-")), ...protect]);
+    if ([...guarded].some((id) => stable(instances[id]) !== stable(previous[id]))
+        || Object.keys(top).some((key) => stable(fresh[key]) !== stable(original?.[key]))) {
+      throw new Error("T3 settings changed during Gemini sync; retry the sync");
+    }
+  }
   const mine = obj(batch.settings.providerInstances) ?? {};
   for (const id of batch.dirty) {
     if (mine[id] === undefined) delete instances[id];
     else instances[id] = mine[id];
   }
-  if (stable(instances) === stable(obj(fresh.providerInstances) ?? {})) return undefined;
-  fresh.providerInstances = instances;
-  return writeSettings(settingsPath, text, fresh, backupsDir, now);
+  const same = stable(instances) === stable(obj(fresh.providerInstances) ?? {});
+  // Top-level keys this run sets (for example `enableProviderUpdateChecks`): they count as a change only when the value differs.
+  const topSame = Object.entries(top).every(([k, v]) => stable(fresh[k]) === stable(v));
+  if (same && topSame) return undefined;
+  const next: Json = { ...fresh, ...top };
+  if (!same) next.providerInstances = instances;
+  return writeSettings(settingsPath, text, next, backupsDir, now, protect !== undefined);
 }
 
 export interface T3InstanceResult {
@@ -178,9 +203,22 @@ export function grokLauncherSource(opts: { binary?: string; t3Home: string; fall
     '  echo "grok launcher: cannot read the gateway token at \\$GROK_HOME/token (GROK_HOME=${GROK_HOME:-unset})" >&2',
     "  exit 1",
     "fi",
+    "# The chat proxy base follows the xAI base of the instance (`<app URL>/xai/v1` gives `<app URL>/cli-chat-proxy/v1`). It is set here,",
+    "# for the grok process only: with it in the instance environment T3 shows no Grok limits. Without a gateway xAI URL grok would use",
+    "# its vendor hosts and send the gateway token there, so the launcher stops.",
+    'case "${GROK_XAI_API_BASE_URL:-}" in',
+    '  */xai/v1)',
+    '    GROK_CLI_CHAT_PROXY_BASE_URL="${GROK_XAI_API_BASE_URL%/xai/v1}/cli-chat-proxy/v1"',
+    "    export GROK_CLI_CHAT_PROXY_BASE_URL",
+    "    ;;",
+    "  *)",
+    '    echo "grok launcher: GROK_XAI_API_BASE_URL is not a gateway .../xai/v1 URL" >&2',
+    "    exit 1",
+    "    ;;",
+    "esac",
     "# Use XAI_API_KEY, not GROK_CODE_XAI_API_KEY: with the second one `grok models` says \"You are not authenticated\"",
     "# and T3 shows the instance as not logged in. This is safe for usage: T3's usage reader checks only the",
-    "# instance environment in settings.json, and that never holds XAI_API_KEY.",
+    "# instance environment in settings.json, and that never holds XAI_API_KEY or GROK_CLI_CHAT_PROXY_BASE_URL.",
     `XAI_API_KEY=$(tr -d '\\r\\n' < "$GROK_HOME/token")`,
     "export XAI_API_KEY",
     "unset GROK_CODE_XAI_API_KEY",
@@ -246,7 +284,7 @@ async function backupSettings(backupsDir: string, before: string, now: number): 
   }
 }
 
-export async function writeSettings(path: string, before: string | undefined, settings: Json, backupsDir: string, now: number): Promise<string | undefined> {
+export async function writeSettings(path: string, before: string | undefined, settings: Json, backupsDir: string, now: number, verifyBeforePublish = false): Promise<string | undefined> {
   let backup: string | undefined;
   let mode = 0o600;
   let indent: string | number = 2;
@@ -259,7 +297,9 @@ export async function writeSettings(path: string, before: string | undefined, se
   } else {
     await mkdir(dirname(path), { recursive: true });
   }
-  await writeFileAtomic(path, `${JSON.stringify(settings, null, indent)}${newline ? "\n" : ""}`);
+  await writeFileAtomic(path, `${JSON.stringify(settings, null, indent)}${newline ? "\n" : ""}`, verifyBeforePublish ? async () => {
+    if (await readText(path) !== before) throw new Error("T3 settings changed during Gemini sync; retry the sync");
+  } : undefined);
   await chmod(path, mode);
   return backup;
 }
@@ -317,7 +357,7 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
 
   const token = opts.token ?? (await readSecretsKey(appTokenKey(opts.app), opts.secretsPath));
   if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) throw new Error(`No gateway token (${GATEWAY_TOKEN_PREFIX}...) for app ${opts.app} in the secrets file`);
-  const displayName = opts.keepExisting && typeof existing?.displayName === "string" ? existing.displayName : (opts.name ?? opts.id);
+  const displayName = opts.keepExisting && typeof existing?.displayName === "string" && !(opts.renameFrom !== undefined && existing.displayName === opts.renameFrom && opts.name) ? existing.displayName : (opts.name ?? opts.id);
   const enabled = opts.keepExisting && existing && typeof existing.enabled === "boolean" ? existing.enabled : true;
   const models = opts.models ?? [];
   const plans: Plan[] = [{ path: join(folder, "token"), content: `${token}\n`, mode: 0o600, label: "token" }];
@@ -424,7 +464,9 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     plans.push({ path: join(folder, "opencode.json"), content: `${JSON.stringify(own, null, 2)}\n`, mode: 0o600, label: "opencode.json" });
   } else {
     const launcher = grokLauncherPath(opts.id, { home, ...(opts.env ? { env: opts.env } : {}) });
-    const config: Json = { ...obj(existing?.config), binaryPath: launcher };
+    const pod = opts.agentPod === true;
+    if (pod && !opts.binary) throw new Error("agentPod needs the agent-run shim as the binary");
+    const config: Json = { ...obj(existing?.config), binaryPath: pod ? opts.binary! : launcher };
     if (models.length > 0) config.customModels = models;
     else delete config.customModels;
     entry = {
@@ -434,12 +476,18 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
       enabled,
       environment: [
         { name: "GROK_HOME", value: folder, sensitive: false },
-        { name: "GROK_AUTH_PATH", value: join(folder, "cli-auth.json"), sensitive: false },
-        { name: "GROK_XAI_API_BASE_URL", value: opts.gatewayUrl, sensitive: false },
+        ...(pod ? [] : [{ name: "GROK_AUTH_PATH", value: join(folder, "cli-auth.json"), sensitive: false }]),
+        // Grok keeps each base URL as it is and appends one path segment, so the value ends in /v1. The `/xai` prefix tells the
+        // gateway which upstream host a request is for (gateway routes.ts, grokHostOf). GROK_CLI_CHAT_PROXY_BASE_URL must NOT be
+        // here: with it (or XAI_API_KEY, or any name of GROK_BLOCKING_ENV in t3-usage-credentials.ts) T3 shows no Grok limits. The
+        // launcher derives it for the grok process; in a pod agent-run sets it.
+        { name: "GROK_XAI_API_BASE_URL", value: `${opts.gatewayUrl.replace(/\/+$/, "")}/xai/v1`, sensitive: false },
       ],
       config,
     };
-    plans.push({ path: launcher, content: grokLauncherSource({ ...(opts.binary ? { binary: opts.binary } : {}), t3Home, fallback: join(home, ".local", "bin", "grok"), ais: join(home, ".local", "bin", "ais") }), mode: 0o755, label: "launcher" });
+    // A pod entry holds no secret and needs no launcher: the folder token and the launcher are not written.
+    if (pod) plans.length = 0;
+    else plans.push({ path: launcher, content: grokLauncherSource({ ...(opts.binary ? { binary: opts.binary } : {}), t3Home, fallback: join(home, ".local", "bin", "grok"), ais: join(home, ".local", "bin", "ais") }), mode: 0o755, label: "launcher" });
   }
 
   const warnings: string[] = [];

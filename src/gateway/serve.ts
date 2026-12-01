@@ -73,6 +73,7 @@ import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
 import type { GatewayStore } from "./store.ts";
+import { MemoryHoldShare, PgHoldShare, type HoldShare } from "./hold-share.ts";
 import { MemoryUsageReadings, PgUsageReadings, type UsageReadings } from "./usage-readings.ts";
 import { createResetLogger, MemoryResetLog, PgResetLog, type ResetLogStore } from "./reset-log.ts";
 import { createCodexResetSource, createUsageSource, fetchCodexResetCredits, fetchGatewayCodexUsage, fetchPoolUsage, withOpencodeUsage, USAGE_READER_PROVIDERS, type FetchUsage } from "./usage-source.ts";
@@ -206,6 +207,8 @@ export interface GatewayHooks {
   usageReadings?: UsageReadings;
   /** The reset log (reset-log.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
   resetLogStore?: ResetLogStore;
+  /** Provider holds shared by the replicas (hold-share.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
+  holdShare?: HoldShare;
   pingMs?: number;
   /** How often every replica re-reads its logins for the expiry, lifetime and revoked gauges (default 60 s). */
   gaugeMs?: number;
@@ -454,12 +457,21 @@ export function browserPoolMemberNames(file: IdentitiesFile, pool: string): stri
   });
 }
 
-/** Members of the named swap pool across all tool registries (Claude and Codex may define the same pool name), or undefined when no tool has such a pool. */
-async function defaultBrowserPoolMembers(pool: string): Promise<string[] | undefined> {
+/**
+ * Members of the named swap pool. With a provider: that provider's registry only (undefined when it has no such pool; Gemini has no pools).
+ * Without: across all tool registries (Claude and Codex may define the same pool name), or undefined when no tool has such a pool.
+ */
+async function defaultBrowserPoolMembers(pool: string, provider?: string): Promise<string[] | undefined> {
+  if (provider !== undefined) {
+    if (!isToolProvider(provider)) return undefined;
+    return browserPoolMembersAcross([await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath)], pool);
+  }
   const files: IdentitiesFile[] = [];
   for (const cfg of Object.values(TOOL_CONFIGS)) files.push(await loadIdentitiesFile(cfg.identitiesJsonPath));
   return browserPoolMembersAcross(files, pool);
 }
+
+const isToolProvider = (p: string): p is keyof typeof TOOL_CONFIGS => Object.hasOwn(TOOL_CONFIGS, p);
 
 /** Union (deduped, first-seen order) of the pool's members across all registries; undefined when none has the pool. */
 export function browserPoolMembersAcross(files: IdentitiesFile[], pool: string): string[] | undefined {
@@ -471,12 +483,20 @@ export function browserPoolMembersAcross(files: IdentitiesFile[], pool: string):
   return all;
 }
 
-async function defaultBrowserIdentityExists(name: string): Promise<string | undefined> {
-  for (const cfg of Object.values(TOOL_CONFIGS)) {
-    const found = findIdentityByNameOrAlias((await loadIdentitiesFile(cfg.identitiesJsonPath)).identities, name);
-    if (found && !isRetired(found) && !isSwapPool(found)) return found.name;
+/** The canonical name of a live identity. With a provider: that provider's registry only. Without: the first registry that has it. */
+async function defaultBrowserIdentityExists(name: string, provider?: string): Promise<string | undefined> {
+  const live = (found: Identity | undefined): string | undefined => (found && !isRetired(found) && !isSwapPool(found) ? found.name : undefined);
+  if (provider !== undefined) {
+    if (isToolProvider(provider)) return live(findIdentityByNameOrAlias((await loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath)).identities, name));
+    if (provider !== "gemini") return undefined;
+    // Gemini has no tool config: its logins sit in the gateway member store only.
+    return live(findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, name));
   }
-  return undefined;
+  for (const cfg of Object.values(TOOL_CONFIGS)) {
+    const found = live(findIdentityByNameOrAlias((await loadIdentitiesFile(cfg.identitiesJsonPath)).identities, name));
+    if (found) return found;
+  }
+  return live(findIdentityByNameOrAlias((await loadRegistryFor("gemini").catch(() => ({ identities: [] }))).identities, name));
 }
 
 async function defaultIdentityState(provider: GatewayProvider, name: string): Promise<IdentityState> {
@@ -1324,6 +1344,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     now,
     metrics: recoverOnSuccess(metrics, alerter),
     geminiState,
+    holdShare: hooks.holdShare ?? (readingsSql ? new PgHoldShare(readingsSql) : new MemoryHoldShare()),
   };
   const proxy = createGatewayApp(appDeps);
   /** The active app of one of the given providers that a gateway token belongs to, for the CONNECT proxy. */
@@ -2159,6 +2180,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           ...(connect.publishCaTo ? { publishCaTo: connect.publishCaTo } : {}),
           ...(connect.denyAddresses ? { denyAddresses: connect.denyAddresses } : {}),
           ...(connect.agyAllowHosts ? { agyAllowHosts: connect.agyAllowHosts } : {}),
+          onRefusal: (label) => metrics.connectRefusal(label),
           appForToken,
           // The kubelet's readiness and liveness probes tunnel to the proxy port on loopback: they are not client traffic.
           isProbeTarget: (host: string, port: number) => port === (server.port as number) && (host === "127.0.0.1" || host === "localhost" || host === "::1"),

@@ -17,6 +17,12 @@ const MONTH_START = new Date(2026, 8, 1); // 1 Sep 2026 local
 
 /** A realistic codex rollout slice: session_meta, a turn_context naming the
  * model, then token_count deltas (input_tokens covers its cached subsets). */
+/** The local calendar day of an ISO instant, from the Date getters (the source buckets by local day, so the expected key depends on TZ). */
+function localDay(iso: string): string {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function codexLine(kind: string, extra: Record<string, unknown> = {}): string {
   if (kind === "turn_context") {
     return JSON.stringify({ timestamp: "2026-09-02T03:00:00.000Z", type: "turn_context", payload: { model: "openai.gpt-6-astra", ...extra } });
@@ -239,7 +245,7 @@ describe("readIdentityLocalSpend", () => {
     expect(read.models[0]!.usd).toBeCloseTo(read.usd, 12);
     expect(read.usd).toBeCloseTo(estimateIdentityLocalSpend("codex", "/id", MONTH_START, fixtureDeps(fixture)).usd, 15);
     // Both events share one local day: dailyTokens keys on input+output only.
-    expect(read.dailyTokens).toEqual({ "2026-09-02": 1750 });
+    expect(read.dailyTokens).toEqual({ [localDay("2026-09-02T03:00:01.000Z")]: 1750 });
     expect(read.firstMs).toBe(Date.parse("2026-09-02T03:00:01.000Z"));
     expect(read.lastMs).toBe(Date.parse("2026-09-02T03:00:01.000Z"));
   });
@@ -269,7 +275,7 @@ describe("readIdentityLocalSpend", () => {
     expect(read.models.map((m) => m.model).sort()).toEqual(["openai.gpt-5.6-luna", "unknown"]);
     expect(read.firstMs).toBe(Date.parse("2026-09-03T03:00:01.000Z"));
     expect(read.lastMs).toBe(read.firstMs);
-    expect(Object.keys(read.dailyTokens)).toEqual(["2026-09-03"]);
+    expect(Object.keys(read.dailyTokens)).toEqual([localDay("2026-09-03T03:00:01.000Z")]);
   });
 
   test("readerless tools and unreadable roots return zeroed token fields with the guard's exact notes", () => {

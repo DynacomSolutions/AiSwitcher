@@ -1,20 +1,33 @@
-import { chmod, mkdir, readdir, rm } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
-import { readSecretsKey } from "../../cli/gateway/secrets-file.ts";
-import { writeFileAtomic } from "../../identities/pool/fs.ts";
+import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
+import { AGY_DISABLED_DETAIL, AGY_DISABLED_REASON, AGY_PASSTHROUGH_GATE, AGY_NATIVE_BIN_ENV, agyAppToken, agyNativeBin, isAgyAppToken } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
+import { instanceFileStat, stageInstanceFiles, type InstanceFileEdit } from "./file-transaction.ts";
 import { planT3Instances, type GatewayApp } from "./plan.ts";
-import { syncT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
+import { withT3InstanceSyncLock } from "./sync-lock.ts";
+import { syncLockedT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
+const appName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** Reads the gateway app list now (`GET /apps`). Every call asks the gateway again: nothing is kept between calls. */
 export async function fetchGatewayApps(admin: Admin): Promise<GatewayApp[]> {
   const { json } = await admin.call("GET", "/apps");
-  const list = Array.isArray(json.apps) ? (json.apps as Record<string, unknown>[]) : [];
+  if (!Array.isArray(json?.apps)) throw new Error("the gateway returned a malformed app list; nothing is changed");
+  const list = json.apps as Record<string, unknown>[];
+  const names = new Set<string>();
   return list.map((a) => {
-    const t = (a.target ?? {}) as { kind?: unknown; identity?: unknown; provider?: unknown };
+    if (!a || !appName.test(str(a.name)) || names.has(str(a.name))
+        || typeof a.provider !== "string" || (a.state !== "active" && a.state !== "revoked")) {
+      throw new Error("the gateway returned a malformed app list; nothing is changed");
+    }
+    names.add(str(a.name));
+    const t = a.target as { kind?: unknown; identity?: unknown; provider?: unknown } | undefined;
+    if (!t || (t.kind !== "pool" && (t.kind !== "pin" || !str(t.identity)))) {
+      throw new Error("the gateway returned a malformed app list; nothing is changed");
+    }
     return {
       name: str(a.name),
       provider: str(a.provider),
@@ -54,6 +67,12 @@ async function setting(deps: GatewayCliDeps, key: string): Promise<string | unde
  * file per app (mode 0600). Without it the admin token reads the list and the app tokens come from the token folder or ~/.secrets.
  */
 export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyncOptions = {}): Promise<SyncItem[]> {
+  // Read and check the native Gemini switch first: a relative value fails here, before any token file is written.
+  agyNativeBin(opts.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
+  return withT3InstanceSyncLock(opts, () => syncLiveLocked(cliDeps, opts));
+}
+
+async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): Promise<SyncItem[]> {
   const deps = withSecrets(cliDeps, opts);
   // The scoped credential is for a pod, which has no admin token. A host that has the admin token uses it (and its own app tokens).
   const scoped = (await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN")) ? undefined : await setting(deps, INSTANCES_TOKEN_KEY);
@@ -65,42 +84,99 @@ export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyn
   const { onAudit, ...syncOpts } = opts;
   const secretsPath = deps.secretsPath;
   const out: Omit<LiveSyncOptions, "onAudit"> & { apps: GatewayApp[] } = { ...syncOpts, apps };
-  let extra: SyncItem[] = [];
+  const extra: SyncItem[] = [];
+  if (apps.length === 0) throw new Error("the gateway returned no gateway apps; nothing is changed");
   if (scoped && url) {
-    // The apps the plan uses, asked one by one, now. A refused or unknown app has no token: the sync skips it and keeps its instance.
-    const tokens = new Map<string, string | undefined>();
-    const keep = new Set<string>();
-    const failed: SyncItem[] = [];
+    const tokens = new Map<string, string>();
     for (const name of new Set(planT3Instances(apps).map((p) => p.app))) {
+      let reply: Awaited<ReturnType<Admin["call"]>>;
       try {
-        const { status, json } = await admin.call("POST", `/apps/${encodeURIComponent(name)}/instance-token`, undefined, [403, 404]);
-        tokens.set(name, status < 300 && typeof json.token === "string" ? json.token : undefined);
-      } catch (e) {
-        // A gateway error on one app does not stop the run: that app keeps its instance and its token file, and the run reports it.
-        failed.push({ id: name, status: "failed", detail: `instance token: ${e instanceof Error ? e.message : String(e)}` });
-        tokens.set(name, undefined);
-        keep.add(name);
+        reply = await admin.call("POST", `/apps/${encodeURIComponent(name)}/instance-token`, undefined, [403, 404]);
+      } catch {
+        extra.push({ id: name, status: "failed", detail: "instance token request failed" });
+        continue;
       }
+      if (reply.status === 403 || reply.status === 404) continue;
+      const token = reply.json?.token;
+      if (typeof token !== "string" || !isAgyAppToken(token)
+          || (reply.json.app !== undefined && reply.json.app !== name)) {
+        throw new Error(`the gateway returned a malformed instance token for ${name}; nothing is changed`);
+      }
+      tokens.set(name, token);
     }
     out.tokenFor = async (name) => tokens.get(name);
-    if (opts.tokenDir && !opts.check) {
-      await mkdir(opts.tokenDir, { recursive: true });
-      for (const [name, token] of tokens) {
+    const tokenDir = opts.tokenDir;
+    if (tokenDir) out.stageTokens = async (ready) => {
+      const edits: InstanceFileEdit[] = [];
+      // `ready` holds every planned app, as before this change, except a Gemini app whose entry did not pass validation.
+      for (const name of ready) {
+        const token = tokens.get(name);
         if (!token) continue;
-        const file = join(opts.tokenDir, name);
-        await writeFileAtomic(file, `${token}\n`);
-        await chmod(file, 0o600);
+        const path = join(tokenDir, name);
+        const stat = await instanceFileStat(path);
+        if (stat && !stat.isFile()) throw new Error(`instance token path for ${name} is not a regular file`);
+        if (stat && (stat.mode & 0o777) === 0o600 && await readFile(path, "utf8") === `${token}\n`) continue;
+        edits.push({ file: { path, ...(stat ? { stat } : {}) }, text: `${token}\n` });
       }
-      // A token file of an app that is gone (or has no token now) is deleted. An app whose call failed keeps its file.
-      for (const f of await readdir(opts.tokenDir).catch(() => [] as string[])) {
-        if (!tokens.get(f) && !keep.has(f) && !f.startsWith(".")) await rm(join(opts.tokenDir, f), { force: true });
-      }
-    }
-    extra = failed;
+      return edits.length ? stageInstanceFiles(edits, "Instance token") : undefined;
+    };
   }
-  const items = await syncT3Instances({ ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
-  if (onAudit) onAudit(await auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) }));
+  if ((opts.check && opts.tokenDir) || (opts.flavour === "pod" && !opts.tokenDir)) {
+    const geminiApps = new Set(apps.filter((app) => app.provider === "gemini").map((app) => app.name));
+    if (geminiApps.size) {
+      // The pod adapter reads the mounted token. A fetched token alone cannot make a Gemini replacement launchable.
+      const lookup = out.tokenFor ?? ((name: string) => readSecretsKey(appTokenKey(name), secretsPath));
+      const mount = opts.tokenDir;
+      out.tokenFor = async (name) => geminiApps.has(name)
+        ? mount ? agyAppToken({ tokenDir: mount }, name) : undefined
+        : lookup(name);
+    }
+  }
+  const items = await syncLockedT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
+  const rows = !onAudit && auditApps.length === 0 ? [] : await auditT3Instances({ ...syncOpts, ...(out.tokenFor && (opts.check || !opts.tokenDir) ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  onAudit?.(rows);
+
+  // The ticker consumes sync items, so a Gemini audit failure must replace any healthy status for that entry.
+  for (const row of rows) {
+    if ((!row.id.startsWith("t3-gemini-") && row.id !== AGY_NATIVE_BIN_ENV) || row.verdict === "pass") continue;
+    const index = items.findIndex((i) => i.id === row.id);
+    const item = items[index];
+    // The sync already checked a disabled entry with every rule but the token mount. It gets no token file, so the audit finds no mount for it.
+    if (item?.status === "skipped" && item.detail === AGY_DISABLED_DETAIL) continue;
+    if (row.reason === AGY_DISABLED_REASON) {
+      // A disabled Gemini entry is the user's choice: skipped, never failed (a failure count feeds an alert).
+      if (index === -1) items.push({ id: row.id, status: "skipped", detail: AGY_DISABLED_DETAIL });
+      else if (item?.status === "current") items[index] = { id: row.id, status: "skipped", detail: AGY_DISABLED_DETAIL };
+      continue;
+    }
+    if (item?.status === "failed" || (opts.check && item && item.status !== "current" && item.status !== "skipped")) continue;
+    const failure: SyncItem = { id: row.id, status: "failed", detail: row.reason ?? "Gemini audit failed" };
+    if (index === -1) items.push(failure);
+    else items[index] = failure;
+  }
+  if (scoped && url && opts.tokenDir && !opts.check && planT3Instances(apps).length > 0
+      && [...items, ...extra].every((item) => (item.status !== "failed" && item.status !== "skipped") || item.id === AGY_PASSTHROUGH_GATE || item.detail === AGY_DISABLED_DETAIL)) {
+    await pruneInstanceTokens(opts.tokenDir, new Set(apps.map((app) => app.name)));
+  }
   return [...items, ...extra];
+}
+
+/** Prune only recognised token files after a complete, successful sync. Keep every listed app. */
+async function pruneInstanceTokens(dir: string, listed: ReadonlySet<string>): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const edits: InstanceFileEdit[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !appName.test(entry.name) || listed.has(entry.name)) continue;
+    const path = join(dir, entry.name);
+    const stat = await instanceFileStat(path);
+    if (!stat?.isFile() || !isAgyAppToken((await readFile(path, "utf8")).trim())) continue;
+    edits.push({ file: { path, stat } });
+  }
+  if (edits.length) await (await stageInstanceFiles(edits, "Stale instance token")).finish();
 }
 
 /** `ais gateway t3-instances --audit`: reads the app list now and audits the instances it plans. Writes nothing. */
@@ -113,5 +189,8 @@ export async function auditT3InstancesLive(cliDeps: GatewayCliDeps, opts: Omit<L
   if (!root) throw new Error("Proxy base URL unknown: set AIS_GATEWAY_PROXY_URL in ~/.secrets");
   const apps = await fetchGatewayApps(admin);
   const secretsPath = deps.secretsPath;
-  return auditT3Instances({ apps, gatewayRoot: root, ...(opts.home ? { home: opts.home } : {}), ...(opts.env ? { env: opts.env } : {}), ...(opts.gatewayDir ? { gatewayDir: opts.gatewayDir } : {}), ...(opts.tokenDir ? { tokenDir: opts.tokenDir } : {}), ...(secretsPath ? { secretsPath } : {}) });
+  return auditT3Instances({
+    ...opts, apps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}),
+    ...(opts.flavour === "pod" && !opts.tokenDir ? { tokenFor: async () => undefined } : {}),
+  });
 }

@@ -16,11 +16,18 @@ export interface ProviderCredential {
 export interface PreparedRequest {
   url: string;
   body: Uint8Array;
+  /**
+   * Replaces every client header: the upstream call carries exactly these, plus the credential headers of `authHeaders` and
+   * `accept-encoding: identity`. Absent: the client's own headers pass (minus the gateway's credential headers).
+   */
+  ownHeaders?: Record<string, string>;
+  /** Set on top of the client's headers (the client's other headers still pass). Ignored when `ownHeaders` is set. */
+  setHeaders?: Record<string, string>;
 }
 
 /** A request the provider's rewrite cannot make (a body that is not a JSON object, a grant without a project). */
 export interface RequestRefusal {
-  refuse: { status: number; message: string; slug: string };
+  refuse: { status: number; message: string; slug: string; /** A Gemini surface family: the answer is then the full refusal body of the surface (family, slug, reason, sanitised path). */ family?: string };
 }
 
 export interface ProviderAdapter {
@@ -45,12 +52,12 @@ export interface ProviderAdapter {
    * Adapts a client call before it goes out (Gemini: the URL of the host the client named, and the serving member's project in the
    * body). Undefined: the path is not one the provider serves. Only called for a buffered body.
    */
-  prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined }): PreparedRequest | RequestRefusal | undefined;
+  prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; publicModel?: string; /** The client's request headers. */ headers?: Headers }): PreparedRequest | RequestRefusal | undefined;
   /**
    * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
    * are never changed. Runs after the quota and failover decisions.
    */
-  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void }): Promise<Response>;
+  transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void; /** Gemini: the call is a public one (`/v1beta/models/<m>:<method>`), so the answer is unwrapped and framed this way. */ frame?: "sse" | "array" | "json"; /** Gemini public call: the serving member's project, removed from error messages. */ project?: string; /** Gemini public call, frame `array` or `json`: receives what the usage tap reads (the unwrapped events, or a digest of the answer), instead of the bytes the client gets. */ tapWrite?: (chunk: Uint8Array) => void }): Promise<Response>;
   /**
    * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for
    * every provider with a plain list.

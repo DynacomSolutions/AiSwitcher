@@ -333,7 +333,7 @@ test("link updates the grants so a tab call outside the set is forbidden_tab", a
   const call = async (tabId: number) => {
     const p = await broker.principal(token);
     if (!p) throw new Error("no principal");
-    return caller("alpha", { session: { id: `chat:${rec.id}`, label: "L" }, tool: "read_page", args: { tabId } }, undefined, { binding: p.binding, color: p.color, linked: p.linked });
+    return caller({ identity: "alpha" }, { session: { id: `chat:${rec.id}`, label: "L" }, tool: "read_page", args: { tabId } }, undefined, { binding: p.binding, color: p.color, linked: p.linked });
   };
   expect((await call(9)).body).toMatchObject({ ok: false, error: "forbidden_tab" });
   expect(calls).toHaveLength(0);

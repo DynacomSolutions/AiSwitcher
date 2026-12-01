@@ -1,11 +1,29 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runUpdate } from "../../src/cli/update.ts";
 
 const dirs: string[] = [];
+
+// A GitHub token in the environment switches the release download to the authenticated API path (a JSON lookup of the release),
+// which these stub fetches do not answer. The tests use the anonymous path, so they clear the token and restore it afterwards.
+const TOKEN_ENV = ["GH_TOKEN", "GITHUB_TOKEN"] as const;
+const savedToken: Partial<Record<(typeof TOKEN_ENV)[number], string>> = {};
+beforeEach(() => {
+  for (const name of TOKEN_ENV) {
+    const value = process.env[name];
+    if (value !== undefined) savedToken[name] = value;
+    delete process.env[name];
+  }
+});
 afterEach(async () => {
+  for (const name of TOKEN_ENV) {
+    const value = savedToken[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+    delete savedToken[name];
+  }
   await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 

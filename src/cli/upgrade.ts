@@ -18,8 +18,18 @@ import type { ToolConfig } from "../identities/types.ts";
 import { cyan, dim, green, red, yellow } from "./colors.ts";
 import { spinnerChar, withLiveRender } from "./live.ts";
 import { insideHerdrPane } from "./herdr.ts";
-import { hasGeminiT3Instance } from "../t3/instances/present.ts";
+import { hasGeminiT3Instance, hasZaiT3Instance } from "../t3/instances/present.ts";
 import { AGY_VERSION, defaultAgyInstallDeps, installAgyRelease } from "./upgrade-agy.ts";
+import {
+  defaultZcodeInstallDeps,
+  installZcodeRelease,
+  ZCODE_ACP_BINARY,
+  ZCODE_ACP_SERVER_PACKAGE,
+  ZCODE_ACP_SERVER_VERSION,
+  ZCODE_APP_VERSION,
+  ZCODE_BINARY,
+  ZCODE_CLI_VERSION,
+} from "./upgrade-zcode.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import {
   applyUpgradeEvent,
@@ -132,20 +142,28 @@ async function awaitUpgradeStep<T>(promise: Promise<T>, label: string, log: (mes
 /** What the upgrade needs of a tool: its name and the binary it installs. A wrapped tool gives a whole ToolConfig. */
 export interface UpgradeCfg {
   toolName: string;
-  realBinaryName: ToolConfig["realBinaryName"] | "agy";
+  realBinaryName: ToolConfig["realBinaryName"] | "agy" | "zcode" | "zcode-acp";
 }
 
 /** The Antigravity CLI is not a wrapped tool (no shim, no identities): the gateway provider `gemini` runs it (`agy acp`) as a T3 Code ACP agent. */
 export const AGY_UPGRADE_CFG: UpgradeCfg = { toolName: "agy", realBinaryName: "agy" };
 
-interface UpgradeSpec {
+/** The ZCode CLI and its ACP server are not wrapped tools either: the gateway provider `zai` runs them in T3 Code (`zcode-acp server`). */
+export const ZCODE_UPGRADE_CFG: UpgradeCfg = { toolName: "zcode", realBinaryName: ZCODE_BINARY };
+export const ZCODE_ACP_UPGRADE_CFG: UpgradeCfg = { toolName: "zcode-acp", realBinaryName: ZCODE_ACP_BINARY };
+
+export interface UpgradeSpec {
   cfg: UpgradeCfg;
   /** True when the tool is meant to be installed here although it has no shim (for agy: a gemini T3 instance exists). */
   presence?: () => Promise<boolean>;
   npmPackage?: string;
   allowedScriptPackages?: string[];
   nativeUpdateArgs?: string[];
-  installer: "npm" | "grok-script" | "agy-tarball";
+  /** An exact npm version (never "latest", no registry lookup, no native updater): the binary must report it after the install. */
+  pinnedNpmVersion?: string;
+  /** Run npm with `--ignore-scripts` (a package whose install script is not needed). Excludes `allowedScriptPackages`. */
+  ignoreScripts?: boolean;
+  installer: "npm" | "grok-script" | "agy-tarball" | "zcode-bundle";
 }
 
 // Presence of this project's corresponding shim decides whether a real CLI
@@ -203,6 +221,21 @@ export const UPGRADE_SPECS: UpgradeSpec[] = [
     presence: hasGeminiT3Instance,
     installer: "agy-tarball",
   },
+  // ZCode (the Z.AI CLI that runs the T3 Z.AI entries): a pinned vendor deb with a SHA-512 check (./upgrade-zcode.ts), plus the ACP
+  // bridge from npm at an exact pin. Both install only when a Z.AI T3 instance exists.
+  {
+    cfg: ZCODE_UPGRADE_CFG,
+    presence: hasZaiT3Instance,
+    installer: "zcode-bundle",
+  },
+  {
+    cfg: ZCODE_ACP_UPGRADE_CFG,
+    presence: hasZaiT3Instance,
+    npmPackage: ZCODE_ACP_SERVER_PACKAGE,
+    pinnedNpmVersion: ZCODE_ACP_SERVER_VERSION,
+    ignoreScripts: true,
+    installer: "npm",
+  },
 ];
 
 export interface UpgradeDeps {
@@ -230,6 +263,8 @@ export interface UpgradeDeps {
   installGrok(): Promise<CapturedRunResult>;
   /** Installs the pinned agy release (checksum checked) into the managed bin folder. Throws with the reason for the row. */
   installAgy(): Promise<CapturedRunResult>;
+  /** Installs the pinned ZCode release (checksum checked) into the managed folders. Throws with the reason for the row. */
+  installZcode(): Promise<CapturedRunResult>;
   latestNpmVersion?(npm: string, packageName: string): Promise<string | undefined>;
   managedNpmVersion?(packageName: string): Promise<string | undefined>;
   /** xAI's stable channel version (the authoritative latest for Grok Build,
@@ -424,6 +459,7 @@ function defaultDeps(log: (message: string) => void = console.log): UpgradeDeps 
     },
     installGrok: defaultInstallGrok,
     installAgy: async () => await installAgyRelease(defaultAgyInstallDeps()),
+    installZcode: async () => await installZcodeRelease({ ...defaultZcodeInstallDeps(), warn: (message) => log(`warning: ${message}`) }),
     latestNpmVersion: async (npm, packageName) =>
       await resolvePublicNpmLatestVersion(npm, packageName, {
         capture: async (command, args) => await spawnCapturedBounded(command, args, {}, 10_000),
@@ -576,11 +612,16 @@ async function runNativeFallback(spec: UpgradeSpec, deps: UpgradeDeps, prefix: s
   return { ok: result.exitCode === 0 };
 }
 
+const npmPackage0 = (spec: UpgradeSpec): string => spec.npmPackage ?? spec.cfg.toolName;
+
 async function installNpmTool(spec: UpgradeSpec, deps: UpgradeDeps, prefix: string): Promise<UpgradeInstallResult> {
   if (!spec.npmPackage) {
     throw new Error(`${spec.cfg.toolName} has no npm package`);
   }
   const npm = deps.which("npm");
+  if (!npm && spec.pinnedNpmVersion) {
+    return { ok: false, reason: `npm is unavailable; ${npmPackage0(spec)}@${spec.pinnedNpmVersion} needs it` };
+  }
   if (!npm) {
     deps.log(`${prefix} ${yellow("npm is unavailable; trying the installed CLI's native updater")}`);
     return await runNativeFallback(spec, deps, prefix);
@@ -588,8 +629,8 @@ async function installNpmTool(spec: UpgradeSpec, deps: UpgradeDeps, prefix: stri
 
   await deps.prepareManagedPrefix();
   const npmPackage = spec.npmPackage;
-  let version: string | undefined;
-  if (deps.latestNpmVersion) {
+  let version: string | undefined = spec.pinnedNpmVersion;
+  if (!spec.pinnedNpmVersion && deps.latestNpmVersion) {
     try {
       version = await awaitUpgradeStep(
         deps.latestNpmVersion(npm, npmPackage),
@@ -617,7 +658,7 @@ async function installNpmTool(spec: UpgradeSpec, deps: UpgradeDeps, prefix: stri
         // older version, no reinstall can help: that is PATH shadowing, and
         // the row must say so instead of showing a green "already".
         const reported = extractSemver(probe.stdout);
-        if (!reported || compareSemver(reported, version) >= 0) {
+        if (!reported || (spec.pinnedNpmVersion ? reported === version : compareSemver(reported, version) >= 0)) {
           const resolved = tryResolve(spec, deps);
           const resolvedVersion = resolved
             ? resolved === managedBinary
@@ -658,7 +699,8 @@ async function installNpmTool(spec: UpgradeSpec, deps: UpgradeDeps, prefix: stri
     // the @latest fallback (no pinned version) is exactly where stale
     // metadata would silently reinstall yesterday's release.
     "--prefer-online",
-    ...(spec.allowedScriptPackages?.length
+    ...(spec.ignoreScripts ? ["--ignore-scripts"] : []),
+    ...(spec.allowedScriptPackages?.length && !spec.ignoreScripts
       ? [`--allow-scripts=${spec.allowedScriptPackages.join(",")}`]
       : []),
     resolvedPackageSpec,
@@ -686,6 +728,10 @@ async function installNpmTool(spec: UpgradeSpec, deps: UpgradeDeps, prefix: stri
           reason: `${npmPackage} manifest still reports ${updatedVersion} after installing ${version}`,
         };
       }
+      const probed = extractSemver(probe.stdout);
+      if (spec.pinnedNpmVersion && probed !== spec.pinnedNpmVersion) {
+        return { ok: false, reason: `${managedBinary} reports ${probed ?? "no version"} after installing the pin ${spec.pinnedNpmVersion}` };
+      }
       const expected = version ?? updatedVersion;
       if (expected) {
         const resolved = tryResolve(spec, deps);
@@ -705,6 +751,12 @@ async function installNpmTool(spec: UpgradeSpec, deps: UpgradeDeps, prefix: stri
     }
   }
 
+  if (spec.pinnedNpmVersion) {
+    return {
+      ok: false,
+      reason: result.exitCode === 0 ? `${resolvedPackageSpec} finished but did not provide a runnable ${spec.cfg.realBinaryName}` : `${resolvedPackageSpec} exited with code ${result.exitCode}`,
+    };
+  }
   deps.log(
     `${prefix} ${yellow(
       result.exitCode === 0
@@ -805,6 +857,30 @@ async function installOrUpgradeAgy(spec: UpgradeSpec, deps: UpgradeDeps, prefix:
   return { ok: true, detail: describeVersionChange(before, installed) };
 }
 
+/** zcode: a pinned deb, never "latest". The bundled CLI reports its own version (ZCODE_CLI_VERSION), which is read back: an exit code is not proof. */
+async function installOrUpgradeZcode(spec: UpgradeSpec, deps: UpgradeDeps, prefix: string): Promise<UpgradeInstallResult> {
+  const managedBinary = join(MANAGED_REAL_BIN_DIR, spec.cfg.realBinaryName);
+  const before = (await deps.managedBinaryExists(spec.cfg.realBinaryName)) ? await capturedBinaryVersion(deps, managedBinary) : undefined;
+  if (before === ZCODE_CLI_VERSION) {
+    deps.log(`${prefix} zcode ${before} already up to date`);
+    return { ok: true, detail: `already ${before}` };
+  }
+  deps.log(`${prefix} installing ${cyan(`zcode ${ZCODE_APP_VERSION}`)} (pinned deb, checksum checked, CLI ${ZCODE_CLI_VERSION})`);
+  const install = await awaitUpgradeStep(deps.installZcode(), "zcode installer", deps.log);
+  const cancelled = cancellationFor(install.exitCode);
+  if (cancelled) throw cancelled;
+  if (install.exitCode !== 0) return { ok: false, reason: `unpacking the zcode deb exited with code ${install.exitCode}` };
+  const installed = await capturedBinaryVersion(deps, managedBinary);
+  if (!installed) return { ok: false, reason: `${managedBinary} does not report a version after the install` };
+  if (installed !== ZCODE_CLI_VERSION) return { ok: false, reason: `${managedBinary} reports ${installed} after installing the pin ${ZCODE_CLI_VERSION}` };
+  const resolved = tryResolve(spec, deps);
+  const resolvedVersion = resolved && resolved !== managedBinary ? await capturedBinaryVersion(deps, resolved) : undefined;
+  if (resolvedVersion && resolvedVersion !== ZCODE_CLI_VERSION) {
+    return { ok: false, reason: `${resolved} reports ${resolvedVersion} but ${ZCODE_CLI_VERSION} is installed in ${MANAGED_REAL_BIN_DIR} (another install is shadowing the managed one)` };
+  }
+  return { ok: true, detail: describeVersionChange(before, installed) };
+}
+
 function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
@@ -877,7 +953,9 @@ export async function runUpgradeWithDeps(
           ? await installNpmTool(task.spec, taskDeps, prefix)
           : task.spec.installer === "agy-tarball"
             ? await installOrUpgradeAgy(task.spec, taskDeps, prefix)
-            : await installOrUpgradeGrok(task.spec, taskDeps, prefix);
+            : task.spec.installer === "zcode-bundle"
+              ? await installOrUpgradeZcode(task.spec, taskDeps, prefix)
+              : await installOrUpgradeGrok(task.spec, taskDeps, prefix);
       outcome = { ok: result.ok, detail: result.detail, reason: result.reason };
     } catch (err) {
       if (err instanceof UpgradeCancelledError) {

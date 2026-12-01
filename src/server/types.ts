@@ -101,9 +101,21 @@ export interface GatewayAgentGroupDto {
   sessions: number;
   /** How many of `sessions` are agents with no session id (counted once per account). */
   noSessionId: number;
-  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. */
+  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. Idle agent pods are not listed here. */
   identities: Array<{ identity: string; sessions: number }>;
-  /** The newest request of any session of this group, ISO 8601 UTC. */
+  /** The newest request of any session of this group, ISO 8601 UTC. Null for a group of idle agent pods only (no request). */
+  lastSeen: string | null;
+}
+
+/** One account of a running agent session. */
+export interface GatewayAgentAccountDto {
+  identity: string;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  firstSeen: string;
   lastSeen: string;
 }
 
@@ -119,6 +131,17 @@ export interface GatewayAgentSessionDto {
   startedAt: string;
   lastRequestAt: string;
   requests: number;
+  /**
+   * How the gateway routed this agent. "pool": the app serves an AIS pool, so `pool` is the name of that pool (not the app name:
+   * apps of two providers that serve one pool name give one `pool` value). "pin": the app is pinned to one login, so `pool` is null
+   * and the agent is direct.
+   * "unknown": the app list was not readable or does not hold the app. Never shown as direct.
+   */
+  route: "pool" | "pin" | "unknown";
+  /** The name of the pool of the agent when `route` is "pool" (null when that name is unknown), else null. */
+  pool: string | null;
+  /** Every account the session used with its turns and tokens, newest first. Empty for an agent with no session id. */
+  accounts: GatewayAgentAccountDto[];
 }
 
 /** A group of requests (app, provider, account) in the request ledger that no listed session explains, when the admin cut its session list. It is not counted. */
@@ -129,6 +152,21 @@ export interface GatewayAgentUnlistedDto {
   /** The requests of the group in the window. */
   requests: number;
   lastRequestAt: string;
+}
+
+/**
+ * A running agent pod that sent no request in the window (see `mergeAgentPods`). It counts as one agent. The pool and the route
+ * follow the rule of `GatewayAgentSessionDto`. `identity` is the identity the pod was started with: the gateway has not served a
+ * request of it, so the account behind a pool is not known.
+ */
+export interface GatewayAgentIdleDto {
+  app: string;
+  provider: string;
+  identity: string;
+  route: "pool" | "pin" | "unknown";
+  pool: string | null;
+  /** The creation time of the pod, ISO 8601 UTC. */
+  startedAt: string;
 }
 
 /**
@@ -153,6 +191,10 @@ export interface GatewayAgentsDto {
   unlisted: GatewayAgentUnlistedDto[];
   /** True when the admin cut its session list: `total` comes from the admin totals, `groups` cover the newest sessions only. */
   truncated: boolean;
+  /** Running agent pods with no request in the window. Counted in `total` and `groups`, not in `sessions`. Empty when the pods were not read. */
+  idle: GatewayAgentIdleDto[];
+  /** Short facts that limit the count, for example a failed pod list or an unreadable app list. Empty when nothing limits it. */
+  notes: string[];
   error: string | null;
   asOf: string;
 }

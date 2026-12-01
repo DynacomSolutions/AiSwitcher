@@ -21,6 +21,7 @@ describe("agy pin", () => {
   test("the linux-x64 build is pinned with a sha256 and the pinned version", () => {
     const build = AGY_RELEASE_BUILDS["linux-x64"]!;
     expect(build.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(build.sha512).toMatch(/^[0-9a-f]{128}$/);
     expect(build.url).toContain(`/${AGY_VERSION}-`);
     expect(build.url.startsWith("https://")).toBe(true);
     expect(agyPlatformKey("linux", "x64")).toBe("linux-x64");
@@ -62,6 +63,13 @@ describe("installAgyRelease", () => {
     ).rejects.toThrow(/checksum mismatch/);
     expect(extracted).toBe(false);
     expect(await readdir(bin)).toEqual([]);
+  });
+
+  test("a build with a sha512 is checked against it too: a SHA-256 match alone is not enough", async () => {
+    AGY_RELEASE_BUILDS[PLATFORM] = { url: "https://storage.googleapis.com/synthetic/agy.tar.gz", sha256: sha256Hex(BYTES), sha512: "0".repeat(128) };
+    let extracted = false;
+    await expect(installAgyRelease({ platformKey: PLATFORM, binDir: bin, download: async () => BYTES, extract: async () => ((extracted = true), { exitCode: 0, stdout: "", stderr: "" }) })).rejects.toThrow(/checksum mismatch \(got sha512/);
+    expect(extracted).toBe(false);
   });
 
   test("a platform with no pin fails with its name", async () => {

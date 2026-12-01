@@ -179,6 +179,12 @@ export interface ToolLimitResult {
   autoResetClaim?: AutoResetLastClaim;
   /** True when the Gateway credential store owns this provider identity. */
   gatewayManaged?: boolean;
+  /** Claude gateway rows: the provider's usage body says the member has no 5-hour session limit (`five_hour` is null or missing). The console then shows a session row with no percentage. */
+  noSessionLimit?: true;
+  /** Claude gateway rows, only when the console is asked for raw bodies (`/api/limits?raw=1`): the last raw provider usage body, with ids, tokens and emails redacted. */
+  providerBody?: unknown;
+  /** When `providerBody` was read from the provider. */
+  providerBodyAt?: string;
   /** True when the gateway reports the stored login dead (the provider refused its refresh token): only a new sign-in helps. */
   loginRevoked?: true;
   /** Gateway rows: true when the identity is in the provider's gateway pool, false when only a pinned app lists it. Absent: an older gateway that does not say. */

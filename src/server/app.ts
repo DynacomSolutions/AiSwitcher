@@ -42,7 +42,7 @@ import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult
 import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
-import { poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
+import { loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
 import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favourites/metrics.ts";
@@ -63,6 +63,7 @@ import {
 } from "./registries.ts";
 import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
+import { createAgentPodsReader } from "./agent-pods.ts";
 import { createGatewaySessionsSource, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
@@ -112,7 +113,7 @@ export interface ConsoleAppDeps extends GuardDeps {
   /** The running agents from the gateway session ledger. Default: the admin API (`server/gateway-agents.ts`). */
   gatewayAgents?: () => Promise<GatewayAgentsDto>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
-  gatewayLimits?: () => Promise<GatewayLimitsView>;
+  gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
   gatewayAutoReset?: GatewayAutoResetDeps;
   /** Test seam for GET /api/logs/resets; defaults to the gateway admin API. */
   gatewayResetLog?: GatewayResetLogDeps;
@@ -178,7 +179,7 @@ async function freshRefreshStatus(scheduler: AuthRefreshScheduler | undefined): 
 /** Agent scan with pool and login attribution. One scanner keeps its short gateway-ledger cache across requests. */
 const scanAgents = createAgentScanner();
 /** The running agents from the gateway session ledger: the one count behind `/api/processes` and the widget panel "agents". */
-const defaultGatewayAgents = createGatewayAgentsSource();
+const defaultGatewayAgents = createGatewayAgentsSource({ pods: createAgentPodsReader(), poolNames: loadPoolsByProvider });
 /** Active and historical agent sessions from the gateway ledger, all nodes. */
 const defaultGatewaySessions = createGatewaySessionsSource();
 
@@ -192,19 +193,19 @@ async function registryPoolKeys(): Promise<Set<string>> {
 }
 
 /** The `/api/limits` answer: the host scan merged with the gateway limits, with accounts per row. */
-async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, maxAgeS: number, onGateway?: (view: GatewayLimitsView | undefined) => void, freshCodexIdentity?: string, refresh = false): Promise<unknown> {
+async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, maxAgeS: number, onGateway?: (view: GatewayLimitsView | undefined) => void, freshCodexIdentity?: string, refresh = false, raw = false): Promise<unknown> {
   // The cluster gateway is the source of truth for the limits of the identities it manages; the host scan covers the rest.
   // Both reads run together; a gateway failure keeps the host scan unchanged (never blank the page).
   const [result, gateway] = await Promise.all([
     runScanIsolated("limits", { ...filters, maxAgeS, ...(refresh ? { noCache: true } : {}) }, 45_000),
     (deps.gatewayLimits
-      ? deps.gatewayLimits()
+      ? deps.gatewayLimits(raw ? { raw: true } : undefined)
       : refresh && filters.tool
         // A manual refresh reads the provider again for the named tool (and identity), past the gateway's 45 second caches.
-        ? loadGatewayLimits({ provider: filters.tool, ...(filters.identity ? { identity: filters.identity } : {}), fresh: true, timeoutMs: 40_000 })
+        ? loadGatewayLimits({ provider: filters.tool, ...(filters.identity ? { identity: filters.identity } : {}), fresh: true, timeoutMs: 40_000, ...(raw ? { raw: true } : {}) })
         : freshCodexIdentity
-          ? loadGatewayLimits({ provider: "codex", identity: freshCodexIdentity, fresh: true })
-          : loadGatewayLimits()).catch(() => undefined),
+          ? loadGatewayLimits({ provider: "codex", identity: freshCodexIdentity, fresh: true, ...(raw ? { raw: true } : {}) })
+          : loadGatewayLimits(raw ? { raw: true, provider: "claude", ...(filters.identity ? { identity: filters.identity } : {}) } : {})).catch(() => undefined),
   ]);
   onGateway?.(gateway);
   if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "limits scan failed");
@@ -432,8 +433,12 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const refresh = queryValue(c, "refresh") === "1";
     if (refresh && !filters.tool) throw new HttpError(400, "a refresh needs a tool");
     const maxAge = numberQuery(c, "maxAge", 45);
-    if (!filters.tool && !filters.identity && !freshCodexIdentity && maxAge === 45) return c.json(await events.read("limits"));
-    return c.json(await loadLimitsPayload(deps, filters, maxAge, undefined, freshCodexIdentity, refresh));
+    // `raw=1` adds the redacted raw provider body to each Claude gateway row (diagnosis). It needs a tool, never uses the shared
+    // 45 second event cache, and the default answer carries no body.
+    const raw = queryValue(c, "raw") === "1";
+    if (raw && filters.tool !== "claude") throw new HttpError(400, "raw=1 needs tool=claude");
+    if (!raw && !filters.tool && !filters.identity && !freshCodexIdentity && maxAge === 45) return c.json(await events.read("limits"));
+    return c.json(await loadLimitsPayload(deps, filters, maxAge, undefined, freshCodexIdentity, refresh, raw));
   });
   app.get("/api/usage", async (c) => {
     const filters = {

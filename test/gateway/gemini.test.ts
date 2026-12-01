@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createGatewayApp, upstreamHeaders, type GatewayDeps } from "../../src/gateway/app.ts";
 import { extractToken } from "../../src/gateway/auth.ts";
 import { ANTIGRAVITY_CLIENT_USER_AGENT, ANTIGRAVITY_USER_AGENT } from "../../src/identities/gemini-oauth.ts";
-import {
+import { levelModelId,
   codeAssistUrl,
   envelopeModel,
   geminiRefusalLog,
@@ -22,6 +22,7 @@ import {
   type MemberProjectResult,
 } from "../../src/gateway/gemini-wire.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
+import { MemoryHoldShare, type HoldShare } from "../../src/gateway/hold-share.ts";
 import { isModelCall } from "../../src/gateway/overload.ts";
 import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
 import { CredentialCache, GatewayCredentialError, NotRefreshableError, RefreshCooldownError, geminiExcluded, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
@@ -123,7 +124,7 @@ describe("gemini wire: paths and the one body change", () => {
     expect(dec.decode(bytesOf(withMemberProject(enc.encode('{ "project" : "SYNTHETIC_FIXTURE-old" , "model" : "models/x" }'), PROJECT)))).toBe(`{ "project" : "${PROJECT}" , "model" : "models/x" }`);
     expect(dec.decode(bytesOf(withMemberProject(enc.encode('{"project":"caf\\u00e9-old","a":1}'), PROJECT)))).toBe(`{"project":"${PROJECT}","a":1}`);
     // The text after the project is not touched: escapes and UTF-8 stay as they came.
-    const tail = '{"request":{"contents":[{"parts":[{"text":"café \\"q\\" \\u00e9"}]}]},"model":"models/gemini-synthetic-1","userAgent":"x"}';
+    const tail = '"request":{"contents":[{"parts":[{"text":"café \\"q\\" \\u00e9"}]}]},"model":"models/gemini-synthetic-1","userAgent":"x"}';
     expect(dec.decode(bytesOf(withMemberProject(enc.encode(`{"project":"x",${tail}`), PROJECT)))).toBe(`{"project":"${PROJECT}",${tail}`);
     // A body with no leading project (loadCodeAssist, onboardUser), a member with no project, an empty body: the same array.
     const plain = enc.encode('{"metadata":{"ideType":"ANTIGRAVITY"}}');
@@ -149,6 +150,42 @@ describe("gemini wire: paths and the one body change", () => {
     sameAs(split, withMemberProject(split, PROJECT));
   });
 
+  test("a body that names a top-level project twice is refused as a duplicate; a nested or text project is not", () => {
+    const dup = (tail: string): Uint8Array => enc.encode(`{"project":"${PROJECT}",${tail}`);
+    // The first key is already the member's own: the second would still win upstream.
+    expect(withMemberProject(enc.encode(`{"project":"${PROJECT}","project":"${CACHED}","model":"models/x"}`), PROJECT, true)).toEqual({ kind: "duplicate" });
+    expect(withMemberProject(enc.encode(`{"project":"${CACHED}","project":"${PROJECT}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    // Later in the body, after nested values and an escaped spelling of the key.
+    expect(withMemberProject(dup(`"request":{"project":"n","a":[{"project":1}]},"project":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    expect(withMemberProject(dup(`"pro\\u006aect":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    // A non-string repeat, with no leading member: refused for a model method, which would insert a second key.
+    expect(withMemberProject(enc.encode('{"model":"models/x","project":null}'), PROJECT, true)).toEqual({ kind: "refuse" });
+    // One top-level project, with the word elsewhere (text, nested key): not a duplicate.
+    const fine = dup('"request":{"project":"n","contents":[{"parts":[{"text":"project project"}]}]},"model":"models/x"}');
+    expect(withMemberProject(fine, PROJECT).kind).toBe("unchanged");
+    expect(withMemberProject(dup(`"request":{"project":"n"}}`), "SYNTHETIC_FIXTURE-other").kind).toBe("rewritten");
+  });
+
+  test("a non-empty body that is not one JSON object is invalid, whatever the method and whatever it holds", () => {
+    // A trailing comma or single quotes: a looser upstream parser could read a second project that the check does not see.
+    for (const text of ['{"project":"a","project":"b",}', `{"project":"a",'project':"b"}`, '{"project":"a"} {"project":"b"}', "[1]", '"x"', "null", "7", "{", " ", "{}x"]) {
+      for (const insert of [false, true]) expect(withMemberProject(enc.encode(text), PROJECT, insert)).toEqual({ kind: "invalid" });
+    }
+    // A body that is one JSON object is not invalid, with or without a project.
+    expect(withMemberProject(enc.encode(' {"a":[1,{"project":"n"}]} '), PROJECT).kind).toBe("unchanged");
+  });
+
+  test("a top-level project that is not a string is refused on every method, as is any project that does not lead", () => {
+    for (const value of ["null", "1", "true", '{"a":1}', '["x"]']) {
+      for (const text of [`{"project":${value},"a":1}`, `{"a":1,"project":${value}}`]) {
+        for (const insert of [false, true]) expect(withMemberProject(enc.encode(text), PROJECT, insert)).toEqual({ kind: "refuse" });
+      }
+    }
+    // An escaped spelling of the key is the same key.
+    expect(withMemberProject(enc.encode('{"pro\\u006aect":"a"}'), PROJECT)).toEqual({ kind: "refuse" });
+    expect(withMemberProject(enc.encode('{"project":"a"}'), PROJECT).kind).toBe("rewritten");
+  });
+
   test("a model method always carries the member's project first: replaced when agy sent one, inserted when it sent none; any other method without a project stays as it came", () => {
     const noProject = enc.encode(JSON.stringify({ requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", userAgent: CLIENT_UA, requestType: "agent" }));
     const out = withMemberProject(noProject, PROJECT, true);
@@ -163,9 +200,7 @@ describe("gemini wire: paths and the one body change", () => {
     // Not a model method and no project (loadCodeAssist, onboardUser): the same array.
     const load = enc.encode('{"metadata":{"ideType":"ANTIGRAVITY"}}');
     sameAs(load, withMemberProject(load, PROJECT));
-    // No object, or a member with no project: the same array.
-    const array = enc.encode("[1]");
-    sameAs(array, withMemberProject(array, PROJECT, true));
+    // A member with no project: the same array.
     sameAs(noProject, withMemberProject(noProject, undefined, true));
   });
 
@@ -326,6 +361,23 @@ describe("gemini wire: model list", () => {
   });
 });
 
+describe("gemini wire: level model id", () => {
+  const known = new Set(["gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-pro-orchestrator-neon"]);
+  const body = (o: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(o));
+  test("a base model with a level in the body becomes the listed level id (agy 1.5.20 gateway form)", () => {
+    expect(levelModelId("gemini-4-neon", body({ contents: [], generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: "MEDIUM" } } }), known)).toBe("gemini-4-neon-medium");
+    expect(levelModelId("gemini-4-neon", body({ generation_config: { thinking_config: { thinking_level: "low" } } }), known)).toBe("gemini-4-neon-low");
+  });
+  test("the model stays when the level id is not listed, the body names no level, or the body is not JSON", () => {
+    expect(levelModelId("gemini-4-neon", body({ generationConfig: { thinkingConfig: { thinkingLevel: "XHIGH" } } }), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-4-neon", body({ generationConfig: {} }), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-4-neon", body({ generationConfig: { thinkingConfig: { thinkingLevel: "../x" } } }), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-pro-orchestrator-neon", body({ generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } } }), known)).toBe("gemini-pro-orchestrator-neon");
+    expect(levelModelId("gemini-4-neon", new TextEncoder().encode("{not json"), known)).toBe("gemini-4-neon");
+    expect(levelModelId("gemini-4-neon", undefined, known)).toBe("gemini-4-neon");
+  });
+});
+
 describe("usage tap: gemini", () => {
   test("a stream's last usageMetadata wins; thinking counts as output; cache is split from input", () => {
     const tap = new UsageTap("gemini", "text/event-stream");
@@ -387,7 +439,7 @@ describe("usage tap: gemini", () => {
 });
 describe("routes", () => {
   test("every Code Assist call passes through on the model path; lists are served; every other path is denied", () => {
-    for (const p of ["/v1internal:loadCodeAssist", "/v1internal:streamGenerateContent", "/v1internal:generateContent", "/v1internal:fetchAvailableModels", "/v1internal:writeTrajectoryAcls"]) {
+    for (const p of ["/v1internal:loadCodeAssist", "/v1internal:streamGenerateContent", "/v1internal:generateContent", "/v1internal:fetchAvailableModels", "/v1internal:retrieveUserQuota", "/v1internal:countTokens"]) {
       expect(routeFor("gemini", "gemini", "POST", p)).toBeUndefined();
     }
     expect(routeFor("gemini", "gemini", "GET", "/v1beta/models")).toMatchObject({ kind: "upstream", side: true, models: "list" });
@@ -395,11 +447,20 @@ describe("routes", () => {
     expect(routeFor("gemini", "gemini", "GET", "/models")).toMatchObject({ kind: "upstream", models: "list" });
     expect(routeFor("gemini", "gemini", "GET", "/v1/models")).toMatchObject({ kind: "upstream", models: "list" });
     // The userinfo call never reaches the gateway (the connect proxy answers it for agy): the path is denied like any other.
-    for (const [m, p] of [["POST", "/_prod/v1internal:loadCodeAssist"], ["POST", "/_prod/v1internal:x/y"], ["GET", "/oauth2/v2/userinfo"], ["POST", "/v1beta/models/x:streamGenerateContent"], ["POST", "/v1beta/models/x:generateContent"], ["GET", "/v1internal:loadCodeAssist"], ["DELETE", "/v1internal:loadCodeAssist"], ["POST", "/v1internal:load_CodeAssist"], ["POST", "/v1internal:x/y"], ["GET", "/v1beta/files"], ["DELETE", "/v1beta/models/x"], ["GET", "/v1beta/models/x:streamGenerateContent"], ["GET", "/oauth2/v2/userinfo/extra"], ["POST", "/oauth2/v2/userinfo"], ["GET", "/oauth2/v2/token"], ["POST", "/v1beta/tunedModels/x:generateContent"]] as const) {
-      expect(routeFor("gemini", "gemini", m, p)).toEqual({ kind: "deny", status: 404 });
+    for (const [m, p] of [["POST", "/_prod/v1internal:loadCodeAssist"], ["POST", "/_prod/v1internal:x/y"], ["GET", "/oauth2/v2/userinfo"], ["GET", "/v1internal:loadCodeAssist"], ["DELETE", "/v1internal:loadCodeAssist"], ["POST", "/v1internal:load_CodeAssist"], ["POST", "/v1internal:x/y"], ["GET", "/v1beta/files"], ["DELETE", "/v1beta/models/x"], ["GET", "/v1beta/models/x:streamGenerateContent"], ["GET", "/oauth2/v2/userinfo/extra"], ["POST", "/oauth2/v2/userinfo"], ["GET", "/oauth2/v2/token"], ["POST", "/v1beta/tunedModels/x:generateContent"]] as const) {
+      expect(routeFor("gemini", "gemini", m, p)).toMatchObject({ kind: "deny", refusal: expect.objectContaining({ family: expect.any(String) }) });
     }
+    // The public model methods are model-path routes too (the restored native form); a wrong HTTP method is not.
+    for (const m of ["generateContent", "streamGenerateContent", "countTokens"]) expect(routeFor("gemini", "gemini", "POST", `/v1beta/models/x:${m}`)).toBeUndefined();
   });
 });
+/** A state whose live model list holds every model: the model bound is the subject of its own tests only. */
+class OpenModelsState extends GeminiState {
+  override async liveModels(): Promise<Set<string> | undefined> {
+    return { has: () => true } as unknown as Set<string>;
+  }
+}
+
 interface Call {
   url: string;
   method: string;
@@ -424,25 +485,37 @@ interface Rig {
 }
 
 interface RigOptions {
+  /** true: the real model bound (the live pool list is read through `fetch`). Default: every model passes, so a test is about its own subject. */
+  liveModels?: boolean;
   members?: string[];
   app?: Partial<GatewayApp>;
   creds?: GatewayDeps["creds"];
   log?: (line: string) => void;
+  /** Provider holds shared by replicas (hold-share.ts). Two rigs given the same share and `replicaOf` behave as two gateway replicas. */
+  holdShare?: HoldShare;
+  /** Another rig whose store, app and token this rig reuses: a second replica of the same gateway. */
+  replicaOf?: Rig;
+  metrics?: GatewayDeps["metrics"];
+  /** The state of the replica (its live model list, holds and credits). Default: a state that lists every model. */
+  state?: GeminiState;
 }
 
 /** A pool app `gem` with the given members; each member has its own token and its own project. The gateway token goes out as a Bearer, as the CLI sends it. */
 async function rig(answer: (call: Call, n: number) => Response | Promise<Response>, over: RigOptions = {}): Promise<Rig> {
   const calls: Call[] = [];
-  const store = new CapturingStore();
+  const store = over.replicaOf?.store ?? new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
-  await store.putApp(app);
-  const t = generateToken();
-  await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
+  const t = over.replicaOf ? { token: over.replicaOf.token } : generateToken();
+  if (!over.replicaOf) {
+    await store.putApp(app);
+    const issued = t as ReturnType<typeof generateToken>;
+    await store.addToken({ app: app.name, prefix: issued.prefix, hash: issued.hash, createdAt: NOW.toISOString() });
+  }
   const blocked = new Set<string>();
   const refreshed: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
-  const state = new GeminiState();
+  const state = over.state ?? (over.liveModels ? new GeminiState() : new OpenModelsState());
   const creds: GatewayDeps["creds"] = over.creds ?? ({
     get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) }),
     refreshAfter401: async (_p: string, identity: string) => {
@@ -468,7 +541,8 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
       return answer(c, calls.length);
     }) as unknown as typeof fetch,
     now: () => NOW,
-    metrics: noopMetrics,
+    metrics: over.metrics ?? noopMetrics,
+    ...(over.holdShare ? { holdShare: over.holdShare } : {}),
     log: (line) => {
       over.log?.(line);
       try {
@@ -507,13 +581,15 @@ const json = (text: string, status = 200): Response => new Response(text, { stat
 const GEN = "/gem/v1internal:streamGenerateContent?alt=sse";
 /** The headers the CLI sends: its own User-Agent, content type and client headers. */
 const CLIENT_HEADERS = { "content-type": "application/json", accept: "text/event-stream", "user-agent": CLIENT_UA, "x-goog-api-client": "gl-go/1.0.0", "x-client-trace-id": "SYNTHETIC_FIXTURE-trace-0003", "x-goog-fieldmask": "candidates", "x-custom-header": "kept" };
+/** The CLI headers with the string that Google accepts: a refusal for it is never retried. */
+const AG_HEADERS = { ...CLIENT_HEADERS, "user-agent": ANTIGRAVITY_USER_AGENT };
 const projectOf = (member: string): string => `SYNTHETIC_FIXTURE-project-${member}`;
 const DAILY = "https://daily-cloudcode-pa.googleapis.com";
 
 const requestLog = (r: Rig): Array<Record<string, unknown>> => r.logs.filter((l) => l.event === "request");
 /** The bytes of a body result that is not a refusal. */
 const bytesOf = (r: MemberProjectResult): Uint8Array => {
-  if (r.kind === "refuse") throw new Error("unexpected refusal");
+  if (r.kind === "refuse" || r.kind === "duplicate" || r.kind === "invalid") throw new Error("unexpected refusal");
   return r.body;
 };
 /** The result is `unchanged` and holds the same array. */
@@ -523,6 +599,7 @@ const sameAs = (body: Uint8Array, r: MemberProjectResult): void => {
 };
 const info = (reason: string, metadata?: Record<string, string>): Record<string, unknown> => ({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, ...(metadata ? { metadata } : {}) });
 const googleError = (code: number, status: string, details: unknown[], message = "m"): string => JSON.stringify({ error: { code, message, status, details } });
+const MODEL_ID = "gemini-synthetic-1";
 const QUOTA = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })], "Quota exhausted");
 const TOS = googleError(403, "PERMISSION_DENIED", [info("TOS_VIOLATION")], "raw words of Google");
 const STREAM_B = wrapped({ ...chunk("from b", { finishReason: "STOP" }), usageMetadata: usage });
@@ -654,6 +731,86 @@ describe("gateway: Gemini pass-through", () => {
     expect(JSON.stringify(r.logs)).not.toContain(CACHED);
   });
 
+  test("a body with a repeated project key is refused with 400 duplicate_project and the upstream hears nothing", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const dup = `{"project":"${PROJECT}","project":"${CACHED}","requestId":"${REQUEST_ID}","request":{"contents":[]},"model":"models/gemini-synthetic-1"}`;
+    for (const [path, body] of [[GEN, dup], ["/gem/v1internal:loadCodeAssist", `{"project":"${PROJECT}","project":"${CACHED}","metadata":{}}`]] as const) {
+      const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("x-ais-gateway-error")).toBe("duplicate_project");
+    }
+    expect(r.calls).toHaveLength(0);
+    expect(JSON.stringify(r.logs)).not.toContain(CACHED);
+  });
+
+  test("a Code Assist body that is not one JSON object is refused with 400 body_invalid and the upstream hears nothing", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const bodies = [
+      `{"project":"${PROJECT}","project":"${CACHED}",}`,
+      `{"project":"${PROJECT}",'project':"${CACHED}"}`,
+      `{"project":"${PROJECT}"} {"project":"${CACHED}"}`,
+      `[{"project":"${CACHED}"}]`,
+    ];
+    for (const path of [GEN, "/gem/v1internal:loadCodeAssist"]) {
+      for (const body of bodies) {
+        const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
+        expect(res.status).toBe(400);
+        expect(res.headers.get("x-ais-gateway-error")).toBe("body_invalid");
+        // One slug, one text, whichever check refused the body.
+        expect(await res.text()).toContain("the request body is not one JSON object");
+      }
+    }
+    expect(r.calls).toHaveLength(0);
+    expect(JSON.stringify(r.logs)).not.toContain(CACHED);
+  });
+
+  test("a top-level project that is not a string is refused for every Code Assist method, not only a model method", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    for (const path of ["/gem/v1internal:loadCodeAssist", "/gem/v1internal:writeTrajectoryAcls", GEN]) {
+      for (const body of ['{"metadata":{},"project":null}', '{"project":{"id":"x"},"metadata":{}}']) {
+        const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
+        expect(res.status).toBe(502);
+        expect(res.headers.get("x-ais-gateway-error")).toBe("unsupported_request_body");
+      }
+    }
+    expect(r.calls).toHaveLength(0);
+  });
+
+  test("a content encoding on a Code Assist body is refused with 415, and the content type that goes upstream is always application/json", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const body = envelope();
+    for (const encoding of ["gzip", "br", "deflate, gzip", "zstd"]) {
+      const res = await r.call(GEN, { method: "POST", body, headers: { ...CLIENT_HEADERS, "content-encoding": encoding } });
+      expect(res.status).toBe(415);
+      expect(res.headers.get("x-ais-gateway-error")).toBe("unsupported_content_encoding");
+    }
+    expect(r.calls).toHaveLength(0);
+    // `identity` is no encoding. Any client content type (none, text, a charset) leaves as application/json; the other client headers stay.
+    for (const type of [undefined, "text/plain", "application/x-www-form-urlencoded", "application/json; charset=utf-8", "application/octet-stream"]) {
+      const { "content-type": _drop, ...rest } = CLIENT_HEADERS;
+      const res = await r.call(GEN, { method: "POST", body, headers: { ...rest, ...(type ? { "content-type": type } : {}), "content-encoding": "identity" } });
+      expect(res.status).toBe(200);
+      const sent = r.calls[r.calls.length - 1]!;
+      expect(sent.headers.get("content-type")).toBe("application/json");
+      expect(sent.headers.get("x-custom-header")).toBe("kept");
+      expect(sent.headers.get("user-agent")).toBe(CLIENT_UA);
+      expect(sent.headers.get("content-encoding")).toBe("identity");
+    }
+    expect(r.calls).toHaveLength(5);
+  });
+
+  test("an escaped duplicate of project does not get 400: the file check collapses it to the last value, and the member's project replaces it", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const dup = `{"project":"${CACHED}","pro\\u006aect":"${CACHED}-last","requestId":"${REQUEST_ID}","request":{"contents":[]},"model":"models/gemini-synthetic-1"}`;
+    const res = await r.call(GEN, { method: "POST", body: dup, headers: CLIENT_HEADERS });
+    expect(res.status).toBe(200);
+    expect(r.calls).toHaveLength(1);
+    const sent = JSON.parse(r.calls[0]!.body) as Record<string, unknown>;
+    expect(Object.keys(sent).filter((k) => k === "project")).toHaveLength(1);
+    expect(sent.project).toBe(projectOf("a"));
+    expect(r.calls[0]!.body).not.toContain(CACHED);
+  });
+
   test("the app model allowlist and the ledger read the envelope's model; a method that runs no model has no allowlist", async () => {
     // The answer names no model of its own, so the row keeps the model of the request.
     const r = await rig(() => sse(wrapped({ candidates: [] })), { app: { models: ["zz-allowed"] } });
@@ -685,10 +842,11 @@ describe("gateway: Gemini pass-through", () => {
 
   test("a path that is not a Code Assist call is denied with 404, and a wrong gateway token is refused; the upstream hears nothing", async () => {
     const r = await rig(() => sse(wrapped(chunk("ok"))));
-    for (const [method, path] of [["POST", "/gem/v1beta/models/gemini-synthetic-1:streamGenerateContent?alt=sse"], ["POST", "/gem/v1internal:load_CodeAssist"], ["GET", "/gem/v1internal:loadCodeAssist"], ["POST", "/gem/oauth2/v2/token"], ["GET", "/gem/oauth2/v2/userinfo"], ["POST", "/gem/_prod/v1internal:loadCodeAssist"]] as const) {
+    for (const [method, path] of [["POST", "/gem/v1internal:load_CodeAssist"], ["GET", "/gem/v1internal:loadCodeAssist"], ["POST", "/gem/oauth2/v2/token"], ["GET", "/gem/oauth2/v2/userinfo"], ["POST", "/gem/_prod/v1internal:loadCodeAssist"]] as const) {
       const res = await r.call(path, { method, body: "{}" });
       expect(res.status).toBe(404);
-      expect(res.headers.get("x-ais-gateway-error")).toBe("path_denied");
+      expect(res.headers.get("x-ais-gateway-error")).toBe("unknown_path");
+      expect(((await res.json()) as { error: { message: string } }).error.message).toContain("family unknown");
     }
     const wrong = await createGatewayApp(r.deps).request(`http://gw.test${GEN}`, { method: "POST", body: envelope(), headers: { authorization: "Bearer aisg_wrong_SYNTHETIC_FIXTURE" } });
     expect(wrong.status).toBe(401);
@@ -812,6 +970,76 @@ describe("gateway: Gemini pass-through", () => {
     expect(JSON.stringify(r.logs)).not.toContain("tok-");
   });
 
+  describe("holds shared by the replicas", () => {
+    const refusals: Array<[string, string, string]> = [];
+    const metrics = { ...noopMetrics, geminiRefusal: (app: string, model: string, kind: string) => void refusals.push([app, model, kind]), holdShareError: (op: string) => void refusals.push(["share-error", op, ""]) };
+
+    test("a member that Google refused on one replica is not asked by another replica, and the metric counts the refusal by app and model", async () => {
+      refusals.length = 0;
+      const share = new MemoryHoldShare(() => NOW.getTime());
+      const one = await rig(() => json(QUOTA, 429), { holdShare: share, metrics });
+      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one, metrics });
+      const first = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(first.status).toBe(429);
+      expect(one.calls).toHaveLength(1);
+      const second = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(second.status).toBe(429);
+      expect(two.calls).toHaveLength(0); // Google hears nothing from the second replica
+      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
+      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"]]);
+    });
+
+    test("a hold for one model (its key carries the model id) is shared too, and holds that model only on the other replica", async () => {
+      const perModel = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { model: MODEL_ID, quotaResetDelay: "3600s" })], "Quota exhausted");
+      const share = new MemoryHoldShare(() => NOW.getTime());
+      const one = await rig(() => json(perModel, 429), { holdShare: share });
+      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one });
+      expect((await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS })).status).toBe(429);
+      const held = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(held.status).toBe(429);
+      expect(two.calls).toHaveLength(0); // the hold of that model reached the second replica
+      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: MODEL_ID }]);
+      const other = await two.call(GEN, { method: "POST", body: envelope({ model: "models/gemini-synthetic-2" }), headers: CLIENT_HEADERS });
+      expect(other.status).toBe(200); // another model of the same member is still served
+      expect(two.calls).toHaveLength(1);
+    });
+
+    test("the refusal metric names a model of the pool list only; a model the client invented counts as other", async () => {
+      refusals.length = 0;
+      class ListedState extends GeminiState {
+        override async liveModels(): Promise<Set<string> | undefined> { return new Set(["gemini-synthetic-1"]); }
+      }
+      const r = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
+      await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      const other = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
+      await other.call(GEN, { method: "POST", body: envelope({ model: "models/SYNTHETIC_FIXTURE-invented-by-client" }), headers: CLIENT_HEADERS });
+      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"], ["gem", "other", "quota"]]);
+    });
+
+    test("without sharing the second replica asks Google again (the control of the test above)", async () => {
+      const one = await rig(() => json(QUOTA, 429));
+      const two = await rig(() => sse(STREAM_B), { replicaOf: one });
+      await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      const second = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(second.status).toBe(200);
+      expect(two.calls).toHaveLength(1);
+    });
+
+    test("a table that fails changes nothing: the call is served, the failure is counted, and the replica keeps its own hold", async () => {
+      refusals.length = 0;
+      const broken: HoldShare = { put: async () => { throw new Error("down"); }, remove: async () => { throw new Error("down"); }, list: async () => { throw new Error("down"); } };
+      const one = await rig(() => json(QUOTA, 429), { holdShare: broken, metrics, members: ["a", "b"] });
+      const res = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(res.status).toBe(429);
+      expect(one.calls).toHaveLength(2); // a, then b: both refused locally
+      const again = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(again.status).toBe(429);
+      expect(one.calls).toHaveLength(2); // the local hold still stands
+      expect(refusals.some(([a, op]) => a === "share-error" && op === "list")).toBe(true);
+      expect(refusals.some(([a, op]) => a === "share-error" && op === "put")).toBe(true);
+    });
+  });
+
   test("a suspension blocks the member at once: the next member serves, and the blocked member is never asked again", async () => {
     const r = await rig((c) => (c.headers.get("authorization")?.includes("tok-a-") ? json(TOS, 403) : sse(STREAM_B)), { members: ["a", "b"] });
     const first = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
@@ -854,7 +1082,7 @@ describe("gateway: Gemini pass-through", () => {
   test("403 VALIDATION_REQUIRED passes through unchanged: the member is not held or blocked, and the log names the reason", async () => {
     const verify = googleError(403, "PERMISSION_DENIED", [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", metadata: { validation_url: "https://accounts.google.com/signin/continue?plt=SYNTHETIC_FIXTURE-plt" } }], "Verify your account to continue.");
     const r = await rig(() => json(verify, 403), { members: ["a", "b"] });
-    const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    const res = await r.call(GEN, { method: "POST", body: envelope(), headers: AG_HEADERS });
     expect(res.status).toBe(403);
     expect(res.headers.get("x-ais-gateway-error")).toBeNull();
     expect(await res.text()).toBe(verify);
@@ -862,12 +1090,11 @@ describe("gateway: Gemini pass-through", () => {
     expect([...r.blocked]).toEqual([]);
     expect(r.state.holdsOf("a", NOW.getTime())).toEqual([]);
     expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
-    // The link of the metadata shows as its host only; its path never reaches a log line.
+    expect(requestLog(r).at(-1)!.google).toEqual({ status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED" });
+    expect(JSON.stringify(requestLog(r))).not.toContain("accounts.google.com");
     expect(JSON.stringify(requestLog(r))).not.toContain("SYNTHETIC_FIXTURE-plt");
-    expect(JSON.stringify(requestLog(r))).not.toContain("signin");
-    expect((requestLog(r).at(-1)!.google as { metadata: Record<string, string> }).metadata.validation_url).toBe("accounts.google.com");
     // Not a hold: the next call reaches Google again.
-    await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+    await r.call(GEN, { method: "POST", body: envelope(), headers: AG_HEADERS });
     expect(r.calls).toHaveLength(2);
   });
 
@@ -1302,5 +1529,92 @@ describe("gateway: Gemini 429 details", () => {
     expect(await list.text()).not.toContain("aisQuota");
     const one = await r.call(`/gem/v1beta/models/${MODEL}`);
     expect(await one.text()).not.toContain("aisQuota");
+  });
+});
+
+describe("gateway: Gemini pass-through forwards a client call once", () => {
+  const VERIFY = googleError(403, "PERMISSION_DENIED", [info("VALIDATION_REQUIRED")], "Verify your account to continue.");
+  const SUMMARY = "/gem/v1internal:retrieveUserQuotaSummary";
+  const PIN = { app: { name: "gem", target: { kind: "pin", identity: "a" } } as Partial<GatewayApp> };
+  const post = (r: Rig, path: string, ua: string = CLIENT_UA): Promise<Response> => r.call(path, { method: "POST", body: envelope(), headers: { "content-type": "application/json", "user-agent": ua } });
+  const uaOf = (c: Call): string | null => c.headers.get("user-agent");
+  let savedEnv: string | undefined;
+  beforeEach(() => {
+    savedEnv = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = savedEnv;
+  });
+  // Google refuses every client string: nothing may reach it a second time, with any string.
+  const refuse = (): Response => json(VERIFY, 403);
+
+  for (const [name, path] of [["streamGenerateContent", GEN], ["generateContent", "/gem/v1internal:generateContent"], ["retrieveUserQuotaSummary", SUMMARY]] as const) {
+    test(`${name} refused with 403 VALIDATION_REQUIRED: one upstream call, the real 403 reaches the client`, async () => {
+      const r = await rig(refuse, PIN);
+      const res = await post(r, path);
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe(VERIFY);
+      expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+      expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required", ua: "client-1.5.20" });
+    });
+  }
+
+  test("a call that is answered 200 is forwarded once with the client's own string", async () => {
+    const r = await rig(() => json(JSON.stringify({ response: { summary: "SYNTHETIC_FIXTURE-ok" } })), PIN);
+    const res = await post(r, SUMMARY, "SYNTHETIC_FIXTURE-client/9.9 (other)");
+    expect(res.status).toBe(200);
+    expect(r.calls.map(uaOf)).toEqual(["SYNTHETIC_FIXTURE-client/9.9 (other)"]);
+  });
+
+  test("a quota summary 429 relays the response and logs only reviewed codes and numeric quota data", async () => {
+    const description = "Synthetic private quota note for account abc73";
+    const body = googleError(429, "RESOURCE_EXHAUSTED", [
+      info("QUOTA_EXHAUSTED", { quotaResetDelay: "3.5s", hint: description }),
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2s" },
+      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ subject: "abc73", description }] },
+    ], description);
+    const r = await rig(() => new Response(body, { status: 429, headers: {
+      "content-type": "application/json", "retry-after": "3",
+    } }), PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("3");
+    expect(await res.text()).toBe(body);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+    expect(requestLog(r).at(-1)?.google).toEqual({
+      status: "RESOURCE_EXHAUSTED", reason: "QUOTA_EXHAUSTED", retryDelaySecs: 2, quotaResetDelaySecs: 3.5,
+    });
+    expect(JSON.stringify(r.logs)).not.toContain(description);
+    expect(JSON.stringify(r.logs)).not.toContain("abc73");
+  });
+
+  test("two calls in a row both carry the client's own string: nothing is pinned", async () => {
+    const r = await rig(refuse, PIN);
+    await post(r, SUMMARY);
+    await post(r, SUMMARY);
+    await post(r, GEN);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA, CLIENT_UA, CLIENT_UA]);
+    expect(r.calls.map(uaOf)).not.toContain(ANTIGRAVITY_USER_AGENT);
+  });
+
+  test("a suspension and another 403 pass through after one call", async () => {
+    const other = googleError(403, "PERMISSION_DENIED", [info("SOMETHING_ELSE")], "Denied.");
+    for (const body of [TOS, other]) {
+      const r = await rig(() => json(body, 403), PIN);
+      const res = await post(r, SUMMARY);
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe(body);
+      expect(r.calls).toHaveLength(1);
+    }
+  });
+
+  test("AIS_GATEWAY_GEMINI_USER_AGENT set: the call is still forwarded once", async () => {
+    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = "SYNTHETIC_FIXTURE-ua/1";
+    const r = await rig(refuse, PIN);
+    const res = await post(r, SUMMARY);
+    expect(res.status).toBe(403);
+    expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
   });
 });

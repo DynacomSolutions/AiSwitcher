@@ -2,20 +2,48 @@ import { Hono } from "hono";
 import { BROWSER_TOOLS, SESSION_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, UPLOAD_CALL_TIMEOUT_MS, WAIT_CALL_TIMEOUT_MS, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult } from "../../browser/protocol.ts";
 import { shortSessionId } from "../../browser/session-label.ts";
 import { validateToolArgs } from "../../browser/tool-args.ts";
-import type { BrowserBinding } from "../../browser/types.ts";
+import type { BrowserAgent, BrowserBinding } from "../../browser/types.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { ChatAuth } from "./chat-auth.ts";
 import { authAgentToken } from "./auth.ts";
 import type { BrowserHub } from "./hub.ts";
 import type { BrowserDeps } from "./deps.ts";
 
-/** Connected bindings an identity may use: pinned to it, or bound to a pool it currently belongs to. */
-export async function allowedBindings(identity: string, connected: BrowserBinding[], poolMembers: (pool: string) => Promise<string[]>): Promise<BrowserBinding[]> {
+/**
+ * The caller of a browser call: the (provider, identity) of an agent token. The provider is absent for a token from before
+ * providers (see `BrowserAgent`) and for a chat principal (a chat scope replaces the binding rules).
+ */
+export type CallerRef = BrowserAgent;
+
+/**
+ * Connected bindings an agent may use: pinned to its (provider, identity), or bound to a pool it currently belongs to. A binding
+ * with a provider serves the tokens of that provider only. A binding stored without one serves every provider's token of the
+ * name, as before providers were part of the key. Pool members are read from the binding's provider registry, or from all of
+ * them for a binding with none. A caller with no provider (a token from before providers) matches no provider binding.
+ */
+export async function allowedBindings(agent: BrowserAgent, connected: BrowserBinding[], poolMembers: (pool: string, provider?: string) => Promise<string[]>): Promise<BrowserBinding[]> {
   const out: BrowserBinding[] = [];
   for (const b of connected) {
+    const bound = b.target.provider;
+    if (bound !== undefined && bound !== agent.provider) continue;
     if (b.target.kind === "identity") {
-      if (b.target.identity === identity) out.push(b);
-    } else if ((await poolMembers(b.target.pool)).includes(identity)) out.push(b);
+      if (b.target.identity === agent.identity) out.push(b);
+    } else if ((await poolMembers(b.target.pool, bound)).includes(agent.identity)) out.push(b);
+  }
+  return out;
+}
+
+/**
+ * Connected provider-scoped bindings that would serve this agent if its token had a provider: the cause of a "no browser" answer for a
+ * token from before providers. Empty for a token that has a provider.
+ */
+async function providerBindingsOf(agent: BrowserAgent, connected: BrowserBinding[], poolMembers: (pool: string, provider?: string) => Promise<string[]>): Promise<BrowserBinding[]> {
+  if (agent.provider !== undefined) return [];
+  const out: BrowserBinding[] = [];
+  for (const b of connected) {
+    const bound = b.target.provider;
+    if (bound === undefined) continue;
+    if (b.target.kind === "identity" ? b.target.identity === agent.identity : (await poolMembers(b.target.pool, bound)).includes(agent.identity)) out.push(b);
   }
   return out;
 }
@@ -63,8 +91,8 @@ export interface CallDeps extends BrowserDeps {
 /** An HTTP-shaped answer: `/browser/call` returns it as is, the MCP endpoint reads the `CallResult` out of it. */
 export interface CallOutcome { status: number; body: CallResult | { error: string } }
 
-/** The identity behind `Authorization: Bearer <agent token>`, or undefined. Shared by `/browser/call` and `/browser/mcp`. */
-export async function agentFromRequest(deps: Pick<BrowserDeps, "store">, req: Request): Promise<{ identity: string } | undefined> {
+/** The (provider, identity) behind `Authorization: Bearer <agent token>`, or undefined. Shared by `/browser/call` and `/browser/mcp`. */
+export async function agentFromRequest(deps: Pick<BrowserDeps, "store">, req: Request): Promise<BrowserAgent | undefined> {
   const m = /^Bearer (.+)$/i.exec(req.headers.get("authorization") ?? "");
   return m?.[1] ? authAgentToken(deps.store, m[1].trim()) : undefined;
 }
@@ -73,15 +101,16 @@ export async function agentFromRequest(deps: Pick<BrowserDeps, "store">, req: Re
  * The call path behind `POST /browser/call`, as a function: the MCP endpoint runs the same code in-process.
  * `body` is the untrusted `{browser?, session, tool, args}` object. Tool-level failures are status 200 with `ok:false`.
  */
-export function createBrowserCaller(deps: CallDeps): (identity: string, body: unknown, signal?: AbortSignal, scope?: CallScope) => Promise<CallOutcome> {
+export function createBrowserCaller(deps: CallDeps): (agent: CallerRef, body: unknown, signal?: AbortSignal, scope?: CallScope) => Promise<CallOutcome> {
   const fail = (id: string, tool: string, error: BrowserErrorCode, message: string): CallOutcome => {
     deps.metrics?.browserCall(tool, error, 0);
     return { status: 200, body: { id, ok: false, error, message } };
   };
   const reject = (status: number, error: string): CallOutcome => ({ status, body: { error } });
-  const poolMembers = async (pool: string): Promise<string[]> => (await deps.browserPoolMembers?.(pool)) ?? [];
+  const poolMembers = async (pool: string, provider?: string): Promise<string[]> => (await deps.browserPoolMembers?.(pool, provider)) ?? [];
 
-  return async (identity, body, signal, scope) => {
+  return async (agent, body, signal, scope) => {
+    const { identity } = agent;
     if (!isObj(body) || !isObj(body.session) || typeof body.session.id !== "string" || body.session.id === "" || body.session.id.length > 128) return reject(400, "session.id is required");
     if (!scope && usesReservedSessionId(body.session.id)) return reject(400, "reserved session id prefix");
     const tool = body.tool;
@@ -101,7 +130,7 @@ export function createBrowserCaller(deps: CallDeps): (identity: string, body: un
 
     const connected = deps.hub.connected();
     // A chat scope replaces the identity rules: the one binding that made the chat, and only if it is connected.
-    const allowed = scope ? connected.filter((b) => b.name === scope.binding) : await allowedBindings(identity, connected, poolMembers);
+    const allowed = scope ? connected.filter((b) => b.name === scope.binding) : await allowedBindings(agent, connected, poolMembers);
     if (scope && tool !== "list_browsers" && tool !== SESSION_END_TOOL) {
       // `tabs_create` stays allowed: the extension links the created tab to the chat and sends `chat.link` before the result.
       if (tool === "tabs_create" && args.groupId !== undefined) return fail(id, tool, "forbidden_tab", "A chat cannot open a tab in a granted group.");
@@ -136,6 +165,11 @@ export function createBrowserCaller(deps: CallDeps): (identity: string, body: un
         return fail(id, tool, "no_browser", "That browser is not connected.");
       }
     } else if (allowed.length === 0) {
+      const blocking = await providerBindingsOf(agent, connected, poolMembers);
+      if (blocking.length > 0) {
+        const providers = [...new Set(blocking.map((b) => b.target.provider))].join(", ");
+        return fail(id, tool, "no_browser", `This agent token has no provider (it is from before providers), and the connected browser binding for ${identity} serves a token of provider ${providers} only. Mint a token for that provider: ais browser agent-token ${identity} --tool=${blocking[0]!.target.provider}`);
+      }
       return fail(id, tool, "no_browser", "No browser is bound to this identity and connected.");
     } else if (allowed.length > 1) {
       return fail(id, tool, "ambiguous_browser", `Several browsers are connected (${allowed.map((b) => b.name).join(", ")}); pass \`browser\`.`);
@@ -189,7 +223,7 @@ export function createCallRoutes(deps: CallDeps): Hono {
     } catch {
       return c.json({ error: "invalid JSON" }, 400);
     }
-    const out = await caller(a.identity, body, c.req.raw.signal);
+    const out = await caller(a, body, c.req.raw.signal);
     return c.json(out.body, out.status as 200);
   });
   return hono;

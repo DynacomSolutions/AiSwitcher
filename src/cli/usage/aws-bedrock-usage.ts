@@ -6,6 +6,7 @@ import type { Identity, ToolConfig } from "../../identities/types.ts";
 import { aisCacheDir } from "../../shared/ais-home.ts";
 import { resolveAwsProfileForIdentity, type AwsProfileDeps } from "../../identities/aws-profile.ts";
 import { fetchAccountBudgetWires, isSsoAuthError, withAwsTransientRetry, type BudgetsApi } from "../limits/aws-bedrock-limits.ts";
+import { localMonthStartDay } from "../../shared/local-day.ts";
 import { readIdentityLocalSpendAsync, type AsyncLocalEstimateDeps, type LocalSpendRead } from "../../shared/local-spend.ts";
 import { budgetSnapshotsFromWires, chooseBudget } from "../../spend/state.ts";
 import type { TokscaleEntry, TokscaleReport } from "./tokscale.ts";
@@ -179,6 +180,8 @@ export interface AwsBedrockUsageResult {
 
 const WINDOW_MONTHS = 3;
 
+export { localMonthStartDay };
+
 function isoDay(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
@@ -283,7 +286,7 @@ async function fetchRealCost(
     const [monthly, daily] = await withAwsTransientRetry(() =>
       Promise.all([api.getCostAndUsage("MONTHLY", start, end), api.getCostAndUsage("DAILY", start, end)]),
     );
-    const mapped = realCostFromCostExplorer(monthly, daily, isoDay(new Date(now.getFullYear(), now.getMonth(), 1)));
+    const mapped = realCostFromCostExplorer(monthly, daily, localMonthStartDay(now));
     monthToDateUsd = mapped.monthToDateUsd;
     windowUsd = mapped.windowUsd;
     dailyCostUsd = mapped.dailyCostUsd;

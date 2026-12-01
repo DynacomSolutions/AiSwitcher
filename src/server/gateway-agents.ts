@@ -1,6 +1,7 @@
-import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView, type PoolMembership } from "../gateway/usage-view.ts";
 import type { ModelUsageRow } from "../gateway/types.ts";
-import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
+import type { GatewayAgentGroupDto, GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
+import type { AgentPodsView } from "./agent-pods.ts";
 
 /**
  * The one definition of "an agent is running". The console (`/api/processes`) and the widget panel "agents" both count
@@ -72,6 +73,26 @@ export function isModelRequestRow(r: Pick<ModelUsageRow, "model" | "inputTokens"
   return r.model !== null || r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0;
 }
 
+/**
+ * The route of one agent from the app list. The pool is the NAME OF THE AIS POOL that the app serves (owner rule, 1 Dec 2026: pools
+ * group by their name, so the Claude and the Codex agent apps of one pool give one `pool` value), never the app name. The app name is
+ * the separate `app` field. The provider can have several live pools. Then the pool is the one whose allowed members include `account`
+ * (the account that served the row), when exactly one does. With no account, or an account in none or in several of them, the pool
+ * is the names of the live pools joined with ", " (the fallback). The pool is null when the app is pinned, and also null when the app
+ * serves a pool whose name is not known (`apps.poolNames` holds no entry): the route is still "pool". An app list that failed, or an
+ * app that it does not hold, gives "unknown": the agent is then never read as direct.
+ */
+export function agentRoute(app: string, apps: GatewayAppRoutesView | undefined, account?: string): Pick<GatewayAgentSessionDto, "route" | "pool"> {
+  const kind = apps && apps.configured && apps.error === undefined && app !== "" ? apps.routes.get(app) : undefined;
+  if (kind === "pool") {
+    const joined = apps?.poolNames?.get(app) ?? null;
+    const named = account !== undefined && account !== "" && account !== "-" ? (apps?.appPools?.get(app) ?? []).filter((p) => p.members.includes(account)) : [];
+    return { route: "pool", pool: named.length === 1 ? named[0]!.name : joined };
+  }
+  if (kind === "pin") return { route: "pin", pool: null };
+  return { route: "unknown", pool: null };
+}
+
 const groupKey = (app: string, provider: string, identity: string): string => `${app}\u0000${provider}\u0000${identity}`;
 
 /**
@@ -81,10 +102,10 @@ const groupKey = (app: string, provider: string, identity: string): string => `$
  * per app and provider, each with the split over the account that served the latest request. A view that failed gives
  * `total: null` and an `error`, never 0.
  */
-export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView): GatewayAgentsDto {
+export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView, apps?: GatewayAppRoutesView): GatewayAgentsDto {
   const base = { source: "gateway-sessions" as const, rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, asOf: now.toISOString() };
   const reason = failureReason(view) ?? requestFailureReason(requests);
-  if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, error: reason };
+  if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], notes: [], error: reason };
 
   const since = now.getTime() - AGENT_ACTIVE_WINDOW_MS;
   const byGroup = new Map<string, { app: string; provider: string; sessions: number; noSessionId: number; lastAt: number; identities: Map<string, number> }>();
@@ -109,7 +130,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     const at = Date.parse(s.lastTs);
     if (!Number.isFinite(at) || at < since) continue;
     counted += 1;
-    sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns });
+    sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns, ...agentRoute(s.app, apps, s.activeIdentity), accounts: s.identities.map((i) => ({ identity: i.identity, turns: i.turns, inputTokens: i.inputTokens, outputTokens: i.outputTokens, cacheReadTokens: i.cacheReadTokens, cacheWriteTokens: i.cacheWriteTokens, firstSeen: i.firstTs, lastSeen: i.lastTs })) });
     add(s.app, s.provider, s.activeIdentity, at, false);
     for (const i of s.identities) {
       const k = groupKey(s.app, s.provider, i.identity);
@@ -170,7 +191,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   }
   for (const f of failedSessions.values()) {
     counted += 1;
-    sessions.push({ sessionId: f.sessionKey, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: f.requests });
+    sessions.push({ sessionId: f.sessionKey, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: f.requests, ...agentRoute(f.app, apps, f.identity), accounts: [{ identity: f.identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: f.firstTs, lastSeen: f.lastTs }] });
     add(f.app, f.provider, f.identity, f.lastAt, false);
   }
 
@@ -189,7 +210,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     if (left <= 0) continue;
     noSessionId += 1;
     counted += 1;
-    sessions.push({ sessionId: null, noSessionId: true, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: left });
+    sessions.push({ sessionId: null, noSessionId: true, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: left, ...agentRoute(f.app, apps, f.identity), accounts: [] });
     add(f.app, f.provider, f.identity, f.lastAt, true);
   }
   unlisted.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider) || a.identity.localeCompare(b.identity));
@@ -208,7 +229,104 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   // The admin cuts a very long list. Then the groups cover the newest sessions only, and the total comes from the admin totals.
   const total = truncated && view.totalSessions !== undefined ? Math.max(view.totalSessions + failedSessions.size + noSessionId, counted) : counted;
   sessions.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || (a.sessionId ?? "").localeCompare(b.sessionId ?? "") || a.app.localeCompare(b.app) || a.identity.localeCompare(b.identity));
-  return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, error: null };
+  // A failed app list leaves every pool unknown. The count stays right, but a reader must be told why no row names a pool.
+  const notes = apps !== undefined && (!apps.configured || apps.error !== undefined) ? [APPS_UNREADABLE_NOTE] : [];
+  return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, idle: [], notes, error: null };
+}
+
+/** The note for an app list that could not be read: the route of each agent is then "unknown". */
+export const APPS_UNREADABLE_NOTE = "gateway app list unreadable, pools unknown";
+
+/** The note for a pool registry that could not be read: a pool agent then has `pool` null. */
+export const POOL_NAMES_UNREADABLE_NOTE = "pool names unreadable, pool agents have no pool name";
+
+/**
+ * Adds the pool name of each pool app. A pool app follows the live pools of its provider (`byProvider`: provider to its live pools).
+ * Two apps of different providers that serve pools of one name give one name. An app of a provider with no live pool, or a pinned
+ * app, gets none. With several live pools, `poolNames` holds their names joined with ", " and `appPools` lets `agentRoute` pick the
+ * pool of the account that served a row.
+ */
+export function withAppPoolNames(apps: GatewayAppRoutesView, byProvider: ReadonlyMap<string, readonly PoolMembership[]>): GatewayAppRoutesView {
+  const poolNames = new Map<string, string>();
+  const appPools = new Map<string, readonly PoolMembership[]>();
+  for (const [app, kind] of apps.routes) {
+    if (kind !== "pool") continue;
+    const pools = byProvider.get(apps.providers?.get(app) ?? "") ?? [];
+    const names = [...new Set(pools.map((p) => p.name).filter((n) => n !== ""))].sort((x, y) => x.localeCompare(y));
+    if (names.length === 0) continue;
+    poolNames.set(app, names.join(", "));
+    appPools.set(app, pools);
+  }
+  return { ...apps, poolNames, appPools };
+}
+
+/** The note for a pool app whose pool name is unknown, named per app. The route of its rows stays "pool". */
+export const poolNameUnknownNote = (app: string): string => `pool name unknown for ${app}`;
+
+/** One note per pool app that has a row and no pool name. Sorted by app name. */
+function unnamedPoolNotes(dto: GatewayAgentsDto): string[] {
+  const apps = new Set<string>();
+  for (const r of [...dto.sessions, ...dto.idle]) if (r.route === "pool" && r.pool === null) apps.add(r.app);
+  return [...apps].sort((x, y) => x.localeCompare(y)).map(poolNameUnknownNote);
+}
+
+/** The rule text after a successful pod read. */
+export const AGENT_POD_RULE_SUFFIX = ", plus one per running agent pod with no recent request";
+
+/**
+ * Adds the running agent pods that the ledgers do not show. Every running pod is an agent, also one that waits and sent no request.
+ *
+ * Matching rule. A pod names its gateway app (annotation). A ledger agent (a session, or an agent with no session id) names its app
+ * too. The ledger cannot name its pod: a session id is not a pod name. The match is by COUNT per gateway APP, never by provider: the
+ * provider label of a pod can differ from the provider of the app in the ledger (a zcode pod on a Z.ai app, a pi pod on an app of
+ * another provider). With P pods and L ledger agents of an app, the first min(P, L) pods (oldest first) are the ledger agents and the
+ * other P - L pods are idle. The total grows by P - L when P is larger and by nothing otherwise, so nothing is counted twice. Ledger
+ * agents of an app with fewer pods (agents on a host, which run in no pod) stay: they are never removed. Which pods of an app are
+ * listed idle is arbitrary (the newest); the count is exact when each ledger agent runs in a pod. A host agent of the same app as
+ * an idle pod can hide that pod (a floor, like the no-session-id count). A pod with no gateway-app annotation never matches: it is idle.
+ *
+ * An idle agent has the provider of its app from the app list (the provider that the ledger rows of the app carry). Only when the app
+ * list does not hold the app does the pod label give the provider. An idle agent adds no identity to its group and no last-seen time:
+ * the gateway served no request of it, and the identity of the pod is the one it started with, not an account that served a request.
+ *
+ * Not merged, with a note: a failed pod read (the count stays as the ledgers give it), and a cut session list (the listed sessions
+ * are then only some of the ledger agents, so the match would count a pod twice). A console outside a cluster says nothing.
+ */
+export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?: GatewayAppRoutesView): GatewayAgentsDto {
+  if (dto.total === null) return dto;
+  if (!pods.configured) return pods.reason === "no-group" ? { ...dto, notes: [...dto.notes, "agent pods not read: no pod label group configured"] } : dto;
+  if (pods.error !== undefined) return { ...dto, notes: [...dto.notes, `agent pods not read: ${pods.error}`] };
+  const notes = [...dto.notes];
+  if (dto.truncated) return { ...dto, notes: [...notes, "agent pods not matched: the gateway cut its session list"] };
+  if (pods.cut) notes.push("agent pod list cut: some pods are not counted");
+
+  const ledger = new Map<string, number>();
+  for (const s of dto.sessions) ledger.set(s.app, (ledger.get(s.app) ?? 0) + 1);
+  // Per app, the first `ledger` pods are taken as the ledger agents; the rest are idle.
+  const seen = new Map<string, number>();
+  const idle: GatewayAgentIdleDto[] = [];
+  for (const pod of pods.pods) {
+    if (pod.app !== "") {
+      const n = (seen.get(pod.app) ?? 0) + 1;
+      seen.set(pod.app, n);
+      if (n <= (ledger.get(pod.app) ?? 0)) continue;
+    }
+    const provider = apps?.providers?.get(pod.app) ?? pod.provider;
+    idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt });
+  }
+  if (idle.length === 0) return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, notes };
+
+  const groups = dto.groups.map((g) => ({ ...g, identities: g.identities.map((i) => ({ ...i })) }));
+  for (const a of idle) {
+    let g = groups.find((x) => x.app === a.app && x.provider === a.provider);
+    if (!g) {
+      g = { app: a.app, provider: a.provider, sessions: 0, noSessionId: 0, identities: [], lastSeen: null };
+      groups.push(g);
+    }
+    g.sessions += 1;
+  }
+  groups.sort((a, b) => b.sessions - a.sessions || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider));
+  return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, total: dto.total + idle.length, groups, idle, notes };
 }
 
 export interface GatewayAgentsSourceDeps {
@@ -216,6 +334,18 @@ export interface GatewayAgentsSourceDeps {
   sessions?: (since: Date, until: Date) => Promise<GatewaySessionsView>;
   /** The gateway request read (every request, with or without a session id) for the same window. Default: the admin API through `loadGatewayRecentUsage`. */
   requests?: (since: Date, until: Date) => Promise<GatewayRecentUsageView>;
+  /** How each gateway app routes (pool or pin), for the pool of each agent. Default: the admin API through `loadGatewayAppRoutes`. A failed read gives unknown routes, never a failed count. */
+  apps?: () => Promise<GatewayAppRoutesView>;
+  /**
+   * The pool name of each provider (provider to its live AIS pools with their members), for the pool of each pool agent: a gateway app target holds
+   * no pool name. Absent: pool agents have `pool` null. A failed read gives the same and adds a note, never a failed count.
+   */
+  poolNames?: () => Promise<ReadonlyMap<string, readonly PoolMembership[]>>;
+  /**
+   * The running agent pods (`createAgentPodsReader`). Absent: no pod is read and the count is the ledgers only. A failed read never
+   * fails the count: it adds a note (`mergeAgentPods`).
+   */
+  pods?: () => Promise<AgentPodsView>;
   now?: () => Date;
 }
 
@@ -224,6 +354,9 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
   const now = deps.now ?? (() => new Date());
   const readSessions = deps.sessions ?? ((since: Date, until: Date) => loadGatewaySessions(since, [], { until }));
   const readRequests = deps.requests ?? ((since: Date, until: Date) => loadGatewayRecentUsage(since, { until }));
+  const readApps = deps.apps ?? (() => loadGatewayAppRoutes());
+  const readPods = deps.pods;
+  const readPoolNames = deps.poolNames;
   let cache: { at: number; value: Promise<GatewayAgentsDto> } | undefined;
   return () => {
     const t = now().getTime();
@@ -234,7 +367,17 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
       const value = Promise.all([
         readSessions(since, until).catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" })),
         readRequests(since, until).catch((): GatewayRecentUsageView => ({ configured: true, rows: [], error: "admin unreachable" })),
-      ]).then(([sessions, requests]) => summariseGatewayAgents(sessions, new Date(t), requests));
+        readApps().catch((): GatewayAppRoutesView => ({ configured: true, routes: new Map(), error: "admin unreachable" })),
+        readPods ? readPods().catch((): AgentPodsView => ({ configured: true, pods: [], cut: false, error: "unreachable" })) : Promise.resolve(undefined),
+        readPoolNames ? readPoolNames().catch(() => null) : Promise.resolve(undefined),
+      ]).then(([sessions, requests, apps, pods, poolNames]) => {
+        const named = poolNames ? withAppPoolNames(apps, poolNames) : apps;
+        const dto = summariseGatewayAgents(sessions, new Date(t), requests, named);
+        const merged = pods ? mergeAgentPods(dto, pods, named) : dto;
+        if (poolNames === null) return { ...merged, notes: [...merged.notes, POOL_NAMES_UNREADABLE_NOTE] };
+        // An app list that failed has no route, so no pool app: no note then.
+        return poolNames === undefined ? merged : { ...merged, notes: [...merged.notes, ...unnamedPoolNotes(merged)] };
+      });
       cache = { at: t, value };
     }
     return cache.value;

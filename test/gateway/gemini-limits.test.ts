@@ -12,19 +12,16 @@ import { geminiCreditTypes, parseCreditTypes, resetGeminiSettingsCache } from ".
 import { GeminiState, creditExtraUsage } from "../../src/gateway/gemini-state.ts";
 import {
   classifyGeminiError,
-  cleanGoogleMessage,
   creditsOfEnvelope,
   geminiFamilyOf,
   geminiScopeApplies,
   geminiValidationRequired,
   googleErrorDetail,
   jsonShape,
-  missingScope,
   observeCredits,
-  parseModelQuota,
   parseQuotaSummary,
   parseRemainingCredits,
-  redactedErrorDetails,
+  quotaRefusalDetails,
 } from "../../src/gateway/gemini-wire.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
@@ -36,6 +33,7 @@ import { fetchGeminiLimits } from "../../src/cli/limits/gemini-limits.ts";
 import { collectLimitTargets, geminiLimitTarget } from "../../src/cli/limits/collect.ts";
 import { formatLimitsReport } from "../../src/cli/limits/report.ts";
 import { mapGatewayLimitRow } from "../../src/identities/gateway-limits-reader.ts";
+import { geminiPoolRow } from "../../src/identities/pool/gemini-pool.ts";
 import { mergeGatewayLimits } from "../../src/server/gateway-limits.ts";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 
@@ -82,11 +80,6 @@ describe("gemini limits: wire reading of Google's answers", () => {
     expect(out[0]!.resetsAt).toBeUndefined();
     expect(parseQuotaSummary({})).toBeUndefined();
     expect(parseQuotaSummary("x")).toBeUndefined();
-  });
-
-  test("the model quota is the fallback shape", () => {
-    expect(parseModelQuota({ models: { k1: { modelName: "m-one", quotaInfo: { remainingFraction: 0.3, resetTime: "2026-11-29T10:00:00Z" } }, k2: { quotaInfo: { remainingFraction: "x" } }, k3: {} } }, T0)).toEqual([{ model: "m-one", remaining: 0.3, resetsAt: "2026-11-29T10:00:00.000Z" }]);
-    expect(parseModelQuota({}, T0)).toBeUndefined();
   });
 
   test("model families decide which windows limit a request", () => {
@@ -193,45 +186,16 @@ describe("gemini limits: the credits owner setting", () => {
 });
 
 describe("gemini limits: Google's refusal detail", () => {
-  test("status, first ErrorInfo reason and a cleaned message are read; a body that is not a Google error gives nothing", () => {
-    expect(googleErrorDetail(errBody(403, "PERMISSION_DENIED", [RETRY("3s"), INFO("SERVICE_DISABLED"), INFO("OTHER")], "line one\nline two"))).toEqual({ status: "PERMISSION_DENIED", reason: "SERVICE_DISABLED", message: "line one line two" });
-    expect(googleErrorDetail(JSON.stringify({ error: { code: 404 } }))).toBeUndefined();
+  test("the quota error keeps reviewed codes", () => {
+    expect(googleErrorDetail(errBody(403, "PERMISSION_DENIED", [INFO("SYNTHETIC_FIXTURE_ACCOUNT"), INFO("SERVICE_DISABLED")], "Private provider text"))).toEqual({ status: "PERMISSION_DENIED", reason: "SERVICE_DISABLED" });
+    expect(googleErrorDetail(errBody(403, "SYNTHETIC_FIXTURE_ACCOUNT", [INFO("SYNTHETIC_FIXTURE_ACCOUNT")], ""))).toBeUndefined();
     expect(googleErrorDetail("<html>no</html>")).toBeUndefined();
-    expect(googleErrorDetail(JSON.stringify({ error: { status: "bad status with spaces", message: "" } }))).toBeUndefined();
   });
 
-  test("the message is cut at 200 characters and loses tokens, addresses and long ids", () => {
-    expect(cleanGoogleMessage("word ".repeat(100))).toHaveLength(200);
-    expect(cleanGoogleMessage("Bearer abc.def ya29.SYNTHETIC_FIXTURE a@b.example 0123456789abcdef0123456789abcdef0123")).toBe("<token> <token> <email> <id>");
-    // A token with dots in its body is removed whole, not cut at the first dot.
-    expect(cleanGoogleMessage("bad ya29.a0AfB_SYNTHETIC_FIXTURE.part2-x end")).toBe("bad <token> end");
-  });
-
-  test("a short project id and a project number never stay in the message", () => {
-    const own = "SYNTHETIC_FIXTURE-fuze-4kx2m";
-    const number = "123456789012";
-    expect(cleanGoogleMessage(`Permission denied on resource project ${own}.`, own)).toBe("Permission denied on resource project <project>.");
-    expect(cleanGoogleMessage(`Cloud API has not been used in project ${number} before`, own)).toBe("Cloud API has not been used in project <project> before");
-    expect(cleanGoogleMessage(`See ${own.toLowerCase()} and ${own} twice`, own)).toBe("See <project> and <project> twice");
-    // Without the login's own id, the forms of a project reference still go.
-    expect(cleanGoogleMessage("denied for projects/other-4kx2m/locations and project=abc-123 and project 'my-proj-9' ok")).toBe("denied for projects/<project>/locations and project=<project> and project '<project>' ok");
-    // An id after `projectId`, `project_id`, `projects:` and a JSON `"project"` key is removed (synthetic ids, each with its own marker).
-    const sid = "SYNTHETIC_FIXTURE-pid-7";
-    expect(cleanGoogleMessage(`bad projectId ${sid} here`)).toBe("bad projectId <project> here");
-    expect(cleanGoogleMessage(`projectId: ${sid} and project_id=${sid}`)).toBe("projectId: <project> and project_id=<project>");
-    expect(cleanGoogleMessage(`quota for projects: ${sid}, next`)).toBe("quota for projects: <project>, next");
-    expect(cleanGoogleMessage(`{"project":"${sid}","x":1}`)).toBe('{"project":"<project>","x":1}');
-    expect(cleanGoogleMessage('the projectId is missing')).toBe("the projectId is missing");
-    expect(cleanGoogleMessage("quota 1234567 left, 12345 spare")).toBe("quota <number> left, 12345 spare");
-    // Plain words after "project" stay.
-    expect(cleanGoogleMessage("the project has no access")).toBe("the project has no access");
-  });
-
-  test("a missing scope is told from its reason or its message", () => {
-    expect(missingScope({ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" })).toBe(true);
-    expect(missingScope({ message: "Request had insufficient authentication scopes." })).toBe(true);
-    expect(missingScope({ status: "PERMISSION_DENIED", reason: "SERVICE_DISABLED" })).toBe(false);
-    expect(missingScope(undefined)).toBe(false);
+  test("a missing scope is detected from its reason or message", () => {
+    expect(googleErrorDetail(errBody(403, "PERMISSION_DENIED", [INFO("ACCESS_TOKEN_SCOPE_INSUFFICIENT")]))?.missingScope).toBe(true);
+    expect(googleErrorDetail(errBody(403, "PERMISSION_DENIED", [], "Request had insufficient authentication scopes."))?.missingScope).toBe(true);
+    expect(googleErrorDetail(errBody(403, "PERMISSION_DENIED", [INFO("SERVICE_DISABLED")]))?.missingScope).toBeUndefined();
   });
 });
 
@@ -245,14 +209,24 @@ describe("gemini limits: reading the quota from Google", () => {
   const FIVE = { label: "five-hour", utilization: 25, resetsAt: "2026-11-29T12:00:00.000Z", model: "Gemini" };
   const WEEK = { label: "seven-day", utilization: 50, resetsAt: "2026-12-03T00:00:00.000Z", model: "Gemini" };
 
-  test("only the summary call is made, to the production host; only the Gemini 5-hour and weekly buckets are windows", async () => {
+  let savedUa: string | undefined;
+  beforeEach(() => {
+    savedUa = process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+  });
+  afterEach(() => {
+    if (savedUa === undefined) delete process.env.AIS_GATEWAY_GEMINI_USER_AGENT;
+    else process.env.AIS_GATEWAY_GEMINI_USER_AGENT = savedUa;
+  });
+
+  test("only the summary call is made, to the daily host; only the Gemini 5-hour and weekly buckets are windows", async () => {
     const calls: Array<{ url: string; body: string; auth: string | null }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(input), body: String(init?.body), auth: new Headers(init?.headers).get("authorization") });
       return json(SUMMARY_GEMINI);
     }) as unknown as typeof fetch;
     const usage = await fetchGeminiUsage(cred, fake, () => T0);
-    expect(calls.map((c) => c.url)).toEqual(["https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
+    expect(calls.map((c) => c.url)).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
     expect(calls[0]).toMatchObject({ body: JSON.stringify({ project: PROJECT }), auth: "Bearer tok-a-SYNTHETIC_FIXTURE" });
     expect(usage.status).toBe("live");
     expect(usage.capturedAt).toBe("2026-11-29T08:00:00.000Z");
@@ -271,6 +245,20 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
   });
 
+  test("the gateway and console preserve Gemini usage below one percent", async () => {
+    const summary = { buckets: [
+      { bucketId: "gemini-5h", remainingFraction: 0.99013 },
+      { bucketId: "gemini-weekly", remainingFraction: 0.99763 },
+      { bucketId: "3p-5h", remainingFraction: 0 },
+    ] };
+    const usage = await fetchGeminiUsage(cred, route(() => json(summary)), () => T0);
+    const row = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage })!;
+    expect(row.windows[0]?.usedPercent).toBeCloseTo(0.987, 9);
+    expect(row.windows[1]?.usedPercent).toBeCloseTo(0.237, 9);
+    expect(utilisationOf(usageForModel(usage, "gemini-example"))).toBeCloseTo(0.987, 9);
+    expect(utilisationOf(usageForModel(usage, "gpt-example"))).toBe(100);
+  });
+
   test("with no weekly bucket the note says Google gave no weekly limit, and never a monthly one", async () => {
     const fiveOnly = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.75, "2026-11-29T12:00:00Z")] }] };
     const usage = await fetchGeminiUsage(cred, route(() => json(fiveOnly)), () => T0);
@@ -279,64 +267,56 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(usage.note).not.toContain("monthly");
   });
 
-  test("the production host sends the reset times: each window carries its resetsAt", async () => {
+  test("the daily host sends the reset times: each window carries its resetsAt", async () => {
     const usage = await fetchGeminiUsage(cred, (async () => json(SUMMARY_GEMINI)) as unknown as typeof fetch, () => T0);
     expect(usage.windows!.map((w) => [w.label, w.resetsAt])).toEqual([["five-hour", "2026-11-29T12:00:00.000Z"], ["seven-day", "2026-12-03T00:00:00.000Z"]]);
   });
 
-  describe("daily host fallback", () => {
-    const hostOf = (input: string | URL | Request): string => new URL(String(input)).host;
-    const PROD = "cloudcode-pa.googleapis.com";
+  describe("the quota summary is read from the daily host only (30 Nov 2026)", () => {
     const DAILY = "daily-cloudcode-pa.googleapis.com";
-    /** The daily host answers the shares with no reset; the production host fails as `prod` says. */
-    const fakeWith = (prod: () => Response, hosts: string[]): typeof fetch => (async (input: string | URL | Request) => {
-      hosts.push(hostOf(input));
-      if (hostOf(input) === PROD) return prod();
-      return json({ groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.75 }, { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.5 }] }] });
-    }) as unknown as typeof fetch;
+    const hostOf = (input: string | URL | Request): string => new URL(String(input)).host;
+    const DAILY_SUMMARY = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.9911, "2026-11-29T12:00:00Z"), bucket("gemini-weekly", "weekly", 0.9977, "2026-12-03T00:00:00Z")] }] };
 
-    test.each([[503], [500], [404]])("production answers HTTP %i: the daily host is asked, its windows show with no reset", async (code) => {
-      const hosts: string[] = [];
-      const usage = await fetchGeminiUsage(cred, fakeWith(() => json({}, code), hosts), () => T0);
-      expect(hosts).toEqual([PROD, DAILY]);
-      expect(usage.status).toBe("live");
-      expect(usage.windows).toEqual([{ label: "five-hour", utilization: 25, model: "Gemini" }, { label: "seven-day", utilization: 50, model: "Gemini" }]);
+    test("(a) the daily host returns both windows with the client string in one call", async () => {
+      const calls: string[] = [];
+      const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+        calls.push(`${hostOf(input)} ${new Headers(init?.headers).get("user-agent") === ANTIGRAVITY_CLIENT_USER_AGENT ? "client" : "other"}`);
+        return json(DAILY_SUMMARY);
+      }) as unknown as typeof fetch;
+      const usage = await fetchGeminiUsage(cred, fake, () => T0);
+      expect(calls).toEqual([`${DAILY} client`]);
+      expect(usage.windows!.map((w) => [w.label, w.resetsAt])).toEqual([["five-hour", "2026-11-29T12:00:00.000Z"], ["seven-day", "2026-12-03T00:00:00.000Z"]]);
+      expect(usage.windows![0]!.utilization).toBeCloseTo(0.89, 9);
+      expect(usage.windows![1]!.utilization).toBeCloseTo(0.23, 9);
     });
 
-    test("production cannot be reached: the daily host is asked", async () => {
+    test.each([[503], [500], [404]])("(b) the daily host answers HTTP %i: unavailable, and the production host is never asked", async (code) => {
       const hosts: string[] = [];
       const fake = (async (input: string | URL | Request) => {
         hosts.push(hostOf(input));
-        if (hostOf(input) === PROD) throw new Error("connect failed");
-        return json(SUMMARY_GEMINI);
+        return json({}, code);
       }) as unknown as typeof fetch;
       const usage = await fetchGeminiUsage(cred, fake, () => T0);
-      expect(hosts).toEqual([PROD, DAILY]);
-      expect(usage.windows).toEqual([FIVE, WEEK]);
-    });
-
-    test("a refusal from production (HTTP 403) is final: the daily host is not asked", async () => {
-      const hosts: string[] = [];
-      const usage = await fetchGeminiUsage(cred, fakeWith(() => new Response(refusal(), { status: 403 }), hosts), () => T0);
-      expect(hosts).toEqual([PROD]);
+      expect(hosts).toEqual([DAILY]);
       expect(usage.status).toBe("unavailable");
-      expect(usage.error).toContain("HTTP 403");
+      expect(usage.windows).toEqual([]);
+      expect(usage.error).toContain(String(code));
     });
 
-    test("both hosts fail: the reading names the production answer", async () => {
+    test("(b) a network error on the daily host: unavailable, and the production host is never asked", async () => {
       const hosts: string[] = [];
       const fake = (async (input: string | URL | Request) => {
         hosts.push(hostOf(input));
-        return json({}, hostOf(input) === PROD ? 503 : 502);
+        throw new Error("connect failed");
       }) as unknown as typeof fetch;
       const usage = await fetchGeminiUsage(cred, fake, () => T0);
-      expect(hosts).toEqual([PROD, DAILY]);
+      expect(hosts).toEqual([DAILY]);
       expect(usage.status).toBe("unavailable");
-      expect(usage.error).toContain("503");
+      expect(usage.error).toBe("retrieveUserQuotaSummary could not be read (network error)");
     });
   });
 
-  test("the summary call sends the Antigravity headers to the production host and makes no second call", async () => {
+  test("the summary call sends the Antigravity headers to the daily host and makes no second call", async () => {
     const seen: Array<{ url: string; body: string; headers: Headers }> = [];
     const fake = (async (input: string | URL | Request, init?: RequestInit) => {
       seen.push({ url: String(input), body: String(init?.body), headers: new Headers(init?.headers) });
@@ -345,11 +325,10 @@ describe("gemini limits: reading the quota from Google", () => {
     await fetchGeminiUsage(cred, fake, () => T0);
     expect(seen).toHaveLength(1);
     const summary = seen[0]!;
-    expect(seen.some((c) => c.url.includes("daily-cloudcode-pa") || c.url.endsWith(":retrieveUserQuota"))).toBe(false);
-    expect(summary.url).toBe("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
+    expect(seen.some((c) => c.url.endsWith(":retrieveUserQuota"))).toBe(false);
+    expect(summary.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
     expect(JSON.parse(summary.body)).toEqual({ project: PROJECT });
-    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
-    expect(summary.headers.get("user-agent")).toBe("antigravity/1.0");
+    expect(summary.headers.get("user-agent")).toBe(ANTIGRAVITY_CLIENT_USER_AGENT);
     expect(summary.headers.get("accept-encoding")).toBe("gzip");
     expect(summary.headers.has("accept")).toBe(false);
     expect([...summary.headers.keys()].sort()).toEqual(["accept-encoding", "authorization", "content-type", "user-agent"]);
@@ -384,12 +363,13 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(row.windows.map((w) => w.label)).toEqual(["Current usage (5 hours)", "Weekly limit", "Current usage (5 hours), Claude and GPT models", "Weekly limit, Claude and GPT models"]);
   });
 
-  test("with a third-party group but no 5-hour bucket the reading stays honestly unavailable", async () => {
+  test("a third-party weekly bucket keeps its scope when the 5-hour bucket is missing", async () => {
     const weeklyOnly = { groups: [{ buckets: [bucket("3p-weekly", "weekly", 0.9, "2026-12-02T00:00:00Z")] }] };
     const usage = await fetchGeminiUsage(cred, route(() => json(weeklyOnly)), () => T0);
-    expect(usage.status).toBe("unavailable");
-    expect(usage.windows).toEqual([]);
-    expect(usage.error).toContain("Google gave no 5-hour limit");
+    expect(usage.status).toBe("live");
+    expect(usage.windows).toEqual([{ label: "seven-day", utilization: 10, resetsAt: "2026-12-02T00:00:00.000Z", model: "Third-party" }]);
+    expect(usage.note).toBe("Google gave no 5-hour limit figure");
+    expect(utilisationOf(usageForModel(usage, "gemini-example"))).toBeUndefined();
   });
 
   test("a label that appears twice keeps one window, the one with the highest use", async () => {
@@ -398,39 +378,74 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(usage.windows).toEqual([{ label: "five-hour", utilization: 60, resetsAt: "2026-11-29T13:00:00.000Z", model: "Gemini" }, WEEK]);
   });
 
-  test("when the summary call is refused there is no window and no zero: an error reading with a neutral refusal text, no token", async () => {
-    const usage = await fetchGeminiUsage(cred, route(() => new Response(refusal(), { status: 403 })), () => T0);
-    expect(usage.status).toBe("unavailable");
-    expect(usage.windows).toEqual([]);
-    expect(usage.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
-    expect(usage.error).not.toContain("tok-a-SYNTHETIC_FIXTURE");
+  test("account validation refusal gives one daily quota request and no windows", async () => {
+    const calls: Array<{ url: string; ua: string | null }> = [];
+    const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+      const ua = new Headers(init?.headers).get("user-agent");
+      calls.push({ url: String(input), ua });
+      return ua === ANTIGRAVITY_USER_AGENT ? json(SUMMARY_3P) : new Response(refusal(), { status: 403 });
+    }) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0);
+    expect(calls).toEqual([{
+      url: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+      ua: ANTIGRAVITY_CLIENT_USER_AGENT,
+    }]);
+    expect(usage).toEqual({
+      status: "unavailable",
+      windows: [],
+      error: "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)",
+      capturedAt: new Date(T0).toISOString(),
+    });
   });
 
-  test("a refused summary logs Google's status and reason, and the whole redacted error.details, with no token, link path or id", async () => {
-    const own = "SYNTHETIC_FIXTURE-fuze-4kx2m";
-    const details = [
-      { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", domain: "cloudcode-pa.googleapis.com", metadata: { validation_url: `https://accounts.example.test/signin/continue?token=ya29.SYNTHETIC_FIXTURE-token&project=${own}`, user: "user@example.test", "other@example.test": "x" } },
-      { "@type": "type.googleapis.com/google.rpc.Help", links: [{ description: `Verify project ${own}`, url: "https://support.example.test/a/b/c?x=1#frag" }] },
-      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", number: 123456789012, small: 7 },
+  test("a quota suspension gives one daily quota request and no windows", async () => {
+    const calls: string[] = [];
+    const fake = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return new Response(refusal("TOS_VIOLATION", "Suspended."), { status: 403 });
+    }) as unknown as typeof fetch;
+    const usage = await fetchGeminiUsage(cred, fake, () => T0);
+    expect(calls).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
+    expect(usage).toMatchObject({ status: "unavailable", windows: [], error: expect.stringContaining("TOS_VIOLATION") });
+  });
+
+  test("a quota refusal uses the configured User-Agent in its only request", async () => {
+    process.env.AIS_GATEWAY_GEMINI_USER_AGENT = "SYNTHETIC_FIXTURE-client/9";
+    const agents: Array<string | null> = [];
+    const fake = (async (_input: string | URL | Request, init?: RequestInit) => {
+      agents.push(new Headers(init?.headers).get("user-agent"));
+      return new Response(refusal(), { status: 403 });
+    }) as unknown as typeof fetch;
+    expect(await fetchGeminiUsage(cred, fake, () => T0)).toMatchObject({ status: "unavailable", windows: [] });
+    expect(agents).toEqual(["SYNTHETIC_FIXTURE-client/9"]);
+  });
+
+  test("validation logs and the quota error contain only reviewed fields", async () => {
+    const accountId = "acct-73";
+    const verification = "Verify your account to continue";
+    const link = "https://accounts.example.test/signin?token=ya29.SYNTHETIC_FIXTURE-token";
+    const refusalDetails = [
+      INFO("VALIDATION_REQUIRED", { accountId, hint: verification, validation_url: link, quotaResetDelay: "2.5s" }),
+      { "@type": "type.googleapis.com/google.rpc.Help", links: [{ description: verification, url: link }] },
+      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", accountId: 73, violations: [{ subject: accountId, description: verification }] },
+      INFO("SYNTHETIC_FIXTURE_ACCOUNT"),
+      RETRY("1.5s"),
     ];
     const lines: string[] = [];
-    const usage = await fetchGeminiUsage({ ...cred, projectId: own }, route(() => new Response(refusal("VALIDATION_REQUIRED", `Verify your account for project ${own} with Bearer ya29.SYNTHETIC_FIXTURE-token by user@example.test`, details), { status: 403 })), () => T0, undefined, (l) => lines.push(l), "a");
-    expect(usage.status).toBe("unavailable");
-    expect(usage.error).toBe("Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)");
-    for (const bad of [own, "ya29", "user@example.test", "Verify"]) expect(usage.error).not.toContain(bad);
-    expect(lines.map((l) => (JSON.parse(l) as { event: string }).event)).toEqual(["gemini-quota-summary-refused", "gemini-quota-refused-details"]);
-    expect(JSON.parse(lines[0]!)).toMatchObject({ http: 403, status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", identity: "a" });
-    expect(lines[0]).not.toContain("Verify");
-    const full = JSON.parse(lines[1]!) as { method: string; http: number; identity: string; details: Array<Record<string, any>> };
-    expect(full).toMatchObject({ method: "retrieveUserQuotaSummary", http: 403, identity: "a" });
-    expect(full.details).toHaveLength(3);
-    expect(full.details[0]).toMatchObject({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", domain: "cloudcode-pa.googleapis.com" });
-    expect(full.details[0]!.metadata.validation_url).toBe("accounts.example.test");
-    expect(full.details[0]!.metadata.user).toBe("<email>");
-    expect(Object.keys(full.details[0]!.metadata)).toEqual(["validation_url", "user", "<key>"]);
-    expect(full.details[1]!.links[0]).toEqual({ description: "Verify project <project>", url: "support.example.test" });
-    expect(full.details[2]).toMatchObject({ number: "<number>", small: 7 });
-    for (const line of lines) for (const bad of [own, "ya29", "tok-a-SYNTHETIC_FIXTURE", "user@example.test", "other@example.test", "/a/b/c", "frag", "123456789012"]) expect(line).not.toContain(bad);
+    const usage = await fetchGeminiUsage(cred, route(() => new Response(refusal("VALIDATION_REQUIRED", `${verification} ${accountId}`, refusalDetails), { status: 403 })), () => T0, undefined, (l) => lines.push(l), "a");
+    expect(usage).toMatchObject({ status: "unavailable", windows: [], error: "Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)" });
+    expect(lines.map((l) => JSON.parse(l))).toEqual([
+      { event: "gemini-quota-summary-refused", identity: "a", http: 403, status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", validationRequired: true },
+      {
+        event: "gemini-quota-refused-details", identity: "a", http: 403, method: "retrieveUserQuotaSummary",
+        details: [{ reason: "VALIDATION_REQUIRED", quotaResetDelaySecs: 2.5 }, { retryDelaySecs: 1.5 }],
+      },
+    ]);
+    const publicRow = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usage });
+    expect(publicRow?.error).toBe(usage.error);
+    for (const output of [...lines, JSON.stringify(publicRow)]) {
+      for (const bad of [accountId, "accountId", verification, "accounts.example.test", "ya29", "SYNTHETIC_FIXTURE_ACCOUNT"]) expect(output).not.toContain(bad);
+    }
   });
 
   test("a refusal with no details logs an empty list", async () => {
@@ -442,14 +457,11 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(parsed[1]).toMatchObject({ http: 403, details: [] });
   });
 
-  test("redactedErrorDetails bounds its output and ignores a body that is not a Google error", () => {
-    expect(redactedErrorDetails("<html>no</html>")).toBeUndefined();
-    expect(redactedErrorDetails(JSON.stringify({ error: { code: 403 } }))).toBeUndefined();
-    const big = redactedErrorDetails(JSON.stringify({ error: { details: Array.from({ length: 40 }, (_, i) => ({ "@type": "t", i, text: `word ${"x ".repeat(400)}` })) } }))!;
-    expect(JSON.stringify(big).length).toBeLessThanOrEqual(4096);
-    expect(big.length).toBeLessThan(20);
-    const deep = redactedErrorDetails(JSON.stringify({ error: { details: [{ a: { b: { c: { d: { e: { f: { g: 1 } } } } } } }] } }))!;
-    expect(JSON.stringify(deep)).toContain("<deep>");
+  test("quota details ignore unknown fields and process at most 20 entries", () => {
+    expect(quotaRefusalDetails("<html>no</html>")).toEqual([]);
+    expect(quotaRefusalDetails(JSON.stringify({ error: { details: [{ quotaInfo: 1, metadata: { next: "2s" } }] } }))).toEqual([]);
+    const big = JSON.stringify({ error: { details: Array.from({ length: 30 }, () => RETRY("3s")) } });
+    expect(quotaRefusalDetails(big)).toEqual(Array.from({ length: 20 }, () => ({ retryDelaySecs: 3 })));
   });
 
   test("a refusal for a missing scope says the login needs a new sign-in", async () => {
@@ -460,22 +472,36 @@ describe("gemini limits: reading the quota from Google", () => {
     expect(JSON.parse(lines[0]!)).toMatchObject({ action: "sign-in-again" });
   });
 
-  test("each model that has a quotaInfo with a share below 1 or a reset is one window, labelled by its display name; the status stays on the account windows", async () => {
-    const summaryOk = { quotaSummary: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.5, resetTime: "2026-11-29T10:00:00Z" }] } };
-    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } }, "model-full": { displayName: "Model Full", quotaInfo: { remainingFraction: 1 } }, "model-none": { displayName: "No Quota" } } };
-    const fake = (async (input: string | URL | Request) => (String(input).endsWith(":fetchAvailableModels") ? json(list) : json(summaryOk))) as unknown as typeof fetch;
+  test("the usage fetcher gives only the 5-hour and weekly windows and never calls fetchAvailableModels, also when the model list has a quotaInfo", async () => {
+    const summaryOk = { groups: [{ buckets: [bucket("gemini-5h", "5h", 0.5, "2026-11-29T10:00:00Z"), bucket("gemini-weekly", "weekly", 0.25, "2026-12-03T00:00:00Z")] }] };
+    const list = { models: { "model-zero": { displayName: "Model Zero", quotaInfo: { remainingFraction: 0, resetTime: "2026-11-30T03:00:00Z" } }, "model-half": { displayName: "Model Half", quotaInfo: { remainingFraction: 0.5 } } } };
+    const urls: string[] = [];
+    const fake = (async (input: string | URL | Request) => {
+      urls.push(String(input));
+      return String(input).endsWith(":fetchAvailableModels") ? json(list) : json(summaryOk);
+    }) as unknown as typeof fetch;
     const fetcher = withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, fake, () => T0, () => undefined);
     const usage = (await fetcher("gemini", "a"))!;
     expect(usage.status).toBe("live");
-    expect(usage.windows?.filter((w) => w.model?.startsWith("model-"))).toEqual([
-      { label: "Model Zero", utilization: 100, resetsAt: "2026-11-30T03:00:00.000Z", model: "model-zero" },
-      { label: "Model Half", utilization: 50, model: "model-half" },
-    ]);
-    expect(usage.windows?.find((w) => w.label === "five-hour")).toBeDefined();
-    // A refused model list leaves the reading as it was.
-    const refused = (async (input: string | URL | Request) => (String(input).endsWith(":fetchAvailableModels") ? new Response("{}", { status: 403 }) : json(summaryOk))) as unknown as typeof fetch;
-    const plain = (await withGeminiUsage({ get: async () => cred }, new GeminiState(), (async () => undefined) as never, refused, () => T0, () => undefined)("gemini", "a"))!;
-    expect(plain.windows?.some((w) => w.model?.startsWith("model-"))).toBe(false);
+    expect(usage.windows?.map((w) => w.label)).toEqual(["five-hour", "seven-day"]);
+    expect(urls.some((u) => u.endsWith(":fetchAvailableModels"))).toBe(false);
+    expect(urls).toEqual(["https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]);
+  });
+
+  test("the limits reader shows only the 5-hour and weekly rows for gemini, also when a stored reading carries per-model windows", () => {
+    const row = mapGatewayLimitRow({
+      provider: "gemini",
+      identity: "a",
+      status: "live",
+      windows: [
+        { label: "five-hour", utilization: 50, resetsAt: "2026-11-29T10:00:00Z", model: "Gemini" },
+        { label: "seven-day", utilization: 25, resetsAt: "2026-12-03T00:00:00Z", model: "Gemini" },
+        { label: "Model Zero", utilization: 100, resetsAt: "2026-11-30T03:00:00Z", model: "model-zero" },
+        { label: "Model Half", utilization: 50, model: "model-half" },
+        { label: "monthly", utilization: 10 },
+      ],
+    })!;
+    expect(row.windows.map((w) => [w.label, w.category])).toEqual([["Current usage (5 hours)", "session"], ["Weekly limit", "week"]]);
   });
 
   test("the usage fetcher logs a repeated refusal once for each identity, however many polls", async () => {
@@ -580,10 +606,6 @@ describe("gemini limits: reading the quota from Google", () => {
     const empty = await fetchGeminiUsage(cred, (async () => json({ groups: [] })) as unknown as typeof fetch, () => T0);
     expect(empty.status).toBe("unavailable");
     expect(empty.windows).toEqual([]);
-    // Only weekly buckets (Gemini and third-party): no 5-hour limit to show.
-    const weeklyOnly = await fetchGeminiUsage(cred, route(() => json({ groups: [{ buckets: [bucket("gemini-weekly", "weekly", 0.5, "2026-12-03T00:00:00Z"), bucket("3p-weekly", "weekly", 0.5, "2026-12-02T00:00:00Z")] }] })), () => T0);
-    expect(weeklyOnly.status).toBe("unavailable");
-    expect(weeklyOnly.error).toContain("Google gave no 5-hour limit");
     const noProject = await fetchGeminiUsage({ identity: "a", accessToken: "x" }, down, () => T0);
     expect(noProject.status).toBe("unavailable");
     expect(noProject.error).toContain("no Cloud Code project");
@@ -656,6 +678,48 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
     expect(b.error).toContain("HTTP 503");
     expect(b.loginRevoked).toBe(true);
   });
+
+  test("a dead Gemini login retains the flag and keeps windows only when it has history", async () => {
+    const error = "the Google login is dead: sign in again on the console Auth page";
+    const rows = await limits(admin({
+      usageFor: async (_provider, identity) => identity === "a" ? { ...usageRow, stale: true } : undefined,
+      usageFailureFor: async () => ({ error, at: new Date(T0 + 16_000).toISOString() }),
+      loginRevokedFor: async () => true,
+    }));
+    const [cached, unavailable] = rows.map((row) => mapGatewayLimitRow(row)!);
+    expect(cached).toMatchObject({ status: "cached", error, loginRevoked: true, capturedAt: usageRow.capturedAt });
+    expect(cached!.windows).toHaveLength(2);
+    expect(unavailable).toMatchObject({ status: "unavailable", error, loginRevoked: true, windows: [] });
+  });
+
+  test.each([
+    ["live 20% and the default reserve", 20, undefined, "b"],
+    ["live 100% and the default reserve", 100, undefined, "a"],
+    ["live 20% at the configured reserve", 20, 20, "a"],
+  ] as const)(
+    "the Gemini pool display and router agree with stale 5% and %s",
+    async (_scenario, utilization, reservePercent, active) => {
+      const reading = (utilization: number, stale: boolean): PoolUsage => ({
+        status: "live", capturedAt: usageRow.capturedAt, stale,
+        windows: [{ label: "five-hour", utilization, model: "Gemini" }],
+      });
+      const usages = { a: reading(5, true), b: reading(utilization, false) };
+      const rows = Object.entries(usages).map(([identity, usage]) =>
+        mapGatewayLimitRow({ provider: "gemini", identity, poolMember: true, ...usage })!);
+      const pool = geminiPoolRow(rows, undefined, T0, reservePercent);
+      const app: GatewayApp = {
+        name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini",
+        target: { kind: "pool" }, state: "active", createdAt: usageRow.capturedAt, reservePercent,
+      };
+      const picked = await pickIdentity(app, {
+        usageFor: async (_provider, identity) => usages[identity as keyof typeof usages],
+        poolMembers: async () => ["a", "b"],
+      }, undefined, "gemini-example");
+      expect(picked).toEqual({ identity: active });
+      expect(rows[0]).toMatchObject({ status: "cached", windows: [{ usedPercent: 5 }] });
+      expect(pool?.identity.swapPool).toEqual({ accounts: ["a", "b"], active });
+    },
+  );
 
   test("the console maps a gateway row: windows with their scope, holds and credits, and a gateway-only row is added to the host scan", async () => {
     const mapped = mapGatewayLimitRow({ provider: "gemini", identity: "a", ...usageRow, holds: [{ kind: "quota", until: "2026-11-29T09:00:00.000Z", reason: "QUOTA_EXHAUSTED" }, { kind: "bad" }] })!;
@@ -774,11 +838,18 @@ class CapturingStore extends MemoryGatewayStore {
   }
 }
 
+/** A state whose live model list holds every model: the model bound is tested in gemini.test.ts. */
+class OpenModelsState extends GeminiState {
+  override async liveModels(): Promise<Set<string> | undefined> {
+    return { has: () => true } as unknown as Set<string>;
+  }
+}
+
 class Rig {
   clock = T0;
   calls: Call[] = [];
   logs: Array<Record<string, unknown>> = [];
-  state = new GeminiState();
+  state: GeminiState = new OpenModelsState();
   blocked: string[] = [];
   token = "";
   gw!: ReturnType<typeof createGatewayApp>;
@@ -1156,16 +1227,9 @@ describe("gemini limits: errors reach the client and the console, never silently
       const d = googleErrorDetail(refusalBody([INFO("SERVICE_DISABLED")], `Verify your account to continue: ${VERIFY_URL}`));
       expect(d?.validationRequired).toBeUndefined();
       expect(geminiValidationRequired(new TextEncoder().encode(refusalBody([], "Verify your account to continue.")))).toBe(false);
-      // Another refusal keeps Google's own words (cleaned), as before.
+      // The refusal keeps its reviewed status and reason.
       const other = await fetchGeminiUsage(cred, summaryRefused(refusalBody([INFO("SERVICE_DISABLED")], "The API is off.")), () => T0);
-      expect(other.error).toBe("HTTP 403 PERMISSION_DENIED: SERVICE_DISABLED (The API is off.)");
-    });
-
-    test("when both quota calls are refused, the error of the reading is the same neutral text", async () => {
-      const fake = (async () => new Response(refusalBody([INFO("VALIDATION_REQUIRED", { validation_url: VERIFY_URL })]), { status: 403 })) as unknown as typeof fetch;
-      const usage = await fetchGeminiUsage(cred, fake, () => T0);
-      expect(usage.status).toBe("unavailable");
-      expect(usage.error).toBe(NEUTRAL);
+      expect(other.error).toBe("HTTP 403 PERMISSION_DENIED: SERVICE_DISABLED");
     });
 
     test("the error carries no token, address or project id, whatever the message holds", async () => {
@@ -1193,20 +1257,32 @@ describe("gemini limits: errors reach the client and the console, never silently
       expect(r.blocked).toEqual([]);
       expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required" });
       expect(JSON.stringify(requestLog(r).at(-1))).not.toContain("SYNTHETIC_FIXTURE-plt");
-      // The message of Google's refusal can hold the link or the member's project: a Gemini request log line carries no message at all.
-      const withLink = await rig(() => new Response(errBody(403, "PERMISSION_DENIED", [INFO("VALIDATION_REQUIRED")], `Verify your account to continue: ${VERIFY_URL}`), { status: 403, headers: { "content-type": "application/json" } }), { members: ["a"] });
+      const accountId = "acct-44";
+      const verification = "Verify your account to continue";
+      const bodyWithLink = JSON.stringify({
+        error: {
+          code: accountId, type: accountId, status: "PERMISSION_DENIED", message: verification,
+          details: [
+            INFO("VALIDATION_REQUIRED", { accountId, hint: verification, quotaResetDelay: "2s" }),
+            { "@type": "type.googleapis.com/google.rpc.Help", links: [{ description: verification, url: VERIFY_URL }] },
+            { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ subject: accountId, description: verification }] },
+          ],
+        },
+      });
+      const withLink = await rig(() => new Response(bodyWithLink, { status: 403, headers: { "content-type": "application/json" } }), { members: ["a"] });
       const second = await withLink.call();
       expect(second.status).toBe(403);
+      expect(await second.text()).toBe(bodyWithLink);
       const logged = requestLog(withLink).at(-1)!;
       expect(logged).toMatchObject({ status: "upstream_error", http: 403, reason: "upstream_validation_required", upstream: { code: "403" } });
-      expect(logged.upstream).not.toHaveProperty("message");
-      const line = JSON.stringify(logged);
-      expect(line).toContain("upstream_validation_required");
-      expect(line).not.toContain("Verify your account");
-      expect(line).not.toContain("SYNTHETIC_FIXTURE-plt");
-      expect(line).not.toContain("accounts.google.com");
+      expect(logged.google).toEqual({ status: "PERMISSION_DENIED", reason: "VALIDATION_REQUIRED", quotaResetDelaySecs: 2 });
+      expect(logged.upstream).toEqual({ code: "403" });
+      for (const bad of [accountId, verification, "accounts.google.com", "SYNTHETIC_FIXTURE-plt"]) {
+        expect(JSON.stringify(withLink.logs)).not.toContain(bad);
+      }
       // Not a hold: the next call reaches Google again.
       await r.call();
+      // Each generation call goes once: it is never retried with `antigravity/1.0` (that string cannot serve the agent models).
       expect(r.calls).toHaveLength(2);
     });
   });
@@ -1384,6 +1460,61 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "quota", family: "Gemini" }]);
   });
 
+  describe("a per-model quota refusal (1 Dec 2026)", () => {
+    const stamp = new Date(T0 + 7 * 60_000).toISOString();
+    const perModel = (model: string) => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model, quotaResetTimeStamp: stamp })]);
+    const under: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 57, resetsAt: new Date(T0 + 7_200_000).toISOString(), model: "Gemini" }, { label: "seven-day", utilization: 42, resetsAt: new Date(T0 + 86_400_000).toISOString(), model: "Gemini" }] };
+
+    test("Google's own reset time (quotaResetTimeStamp) is the reset of the hold", () => {
+      const body = enc.encode(errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: "gemini-lite-synthetic", quotaResetTimeStamp: stamp })]));
+      expect(classifyGeminiError(429, body, T0)).toEqual({ kind: "quota", resetAtSec: (T0 + 7 * 60_000) / 1000 });
+    });
+
+    test("the hold stands for that model only, to Google's reset; the client's answer says a per-model rate limit with that time", async () => {
+      const r = await rig((c) => (modelOf(c) === "gemini-lite-synthetic" ? perModel("gemini-lite-synthetic") : ok("other model")), { members: ["a"], readingFor: () => under });
+      r.readings.set("a", under);
+      const first = await r.call("gemini-lite-synthetic");
+      expect(first.status).toBe(429);
+      await Bun.sleep(20);
+      // No false-429 downgrade: the aggregate reading (57%) cannot overrule a refusal that names its model.
+      expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "quota", until: T0 + 7 * 60_000, reason: "QUOTA_EXHAUSTED", family: "gemini-lite-synthetic" }]);
+      const message = ((await first.json()) as { error: { message: string } }).error.message;
+      expect(message).toStartWith("You've hit your rate limit (");
+      expect(message).toEndWith(`Resets at ${stamp}.`);
+      // A later call for the same model is answered by the gateway with the same reset (never the 5-hour window's).
+      r.clock = T0 + 60_000;
+      const again = await r.call("gemini-lite-synthetic");
+      expect(again.status).toBe(429);
+      expect(((await again.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${stamp}.`);
+      expect(r.calls).toHaveLength(1);
+      // Another model of the same member is still served.
+      const other = await r.call("gemini-4-neon");
+      expect(other.status).toBe(200);
+      expect(await answerBody(other)).toBe("other model");
+      // After Google's reset the model goes to the member again.
+      r.clock = T0 + 8 * 60_000;
+      await r.call("gemini-lite-synthetic");
+      expect(r.calls.map(modelOf)).toEqual(["gemini-lite-synthetic", "gemini-4-neon", "gemini-lite-synthetic"]);
+    });
+
+    test("a short rate hold also gives its own reset, not the 5-hour window's", async () => {
+      const r = await rig((c) => (modelOf(c) === "gemini-lite-synthetic" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("20s")]) : ok("x")), { members: ["a"] });
+      r.readings.set("a", under);
+      const first = await r.call("gemini-lite-synthetic");
+      expect(((await first.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${new Date(T0 + 20_000).toISOString()}.`);
+    });
+
+    test("a member truly over its window reserve gives the window reset", async () => {
+      const windowReset = new Date(T0 + 7_200_000).toISOString();
+      const over: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 100, resetsAt: windowReset, model: "Gemini" }] };
+      const r = await rig(() => ok("never"), { members: ["a"] });
+      r.readings.set("a", over);
+      const res = await r.call("gemini-lite-synthetic");
+      expect(res.status).toBe(429);
+      expect(((await res.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${windowReset}.`);
+    });
+  });
+
   test("holds and the credit line name the replica that saw them", () => {
     const state = new GeminiState("pod-synthetic-1");
     state.setHold("a", { kind: "quota", until: T0 + 1000, reason: "QUOTA_EXHAUSTED", family: "Third-party" });
@@ -1494,9 +1625,9 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
     expect(usage.note).not.toContain("unknown");
     const unknownFive = { groups: [{ buckets: [{ bucketId: "gemini-5h", window: "5h", resetTime: FUTURE, unlimited: true }, { bucketId: "gemini-monthly", window: "monthly", resetTime: FUTURE, remainingAmount: 0.7 }, bucket("gemini-weekly", "weekly", 0.5, FUTURE)] }] };
     const none = await fetchGeminiUsage(cred, (async (input: string | URL | Request) => (String(input).endsWith(":retrieveUserQuotaSummary") ? json(unknownFive) : json({ buckets: [] }))) as unknown as typeof fetch, () => T0);
-    expect(none.status).toBe("unavailable");
-    expect(none.windows).toEqual([]);
-    expect(none.error).toContain("gave no trusted 5-hour figure");
+    expect(none.status).toBe("live");
+    expect(none.windows).toEqual([{ label: "seven-day", utilization: 50, resetsAt: "2026-12-03T00:00:00.000Z", model: "Gemini" }]);
+    expect(none.note).toContain("Google gave no 5-hour limit figure");
     expect(usage.status).toBe("live");
   });
 
@@ -1568,13 +1699,5 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
     expect(scopedModelMatches("claude-sonnet-5-5", "claude-sonnet-5-5-thinking")).toBe(false);
     // A display name still matches by containment (Claude's per-model windows).
     expect(scopedModelMatches("Fable", "claude-fable-5-2")).toBe(true);
-  });
-
-  test("the model quota follows the same zero rule", () => {
-    const body = { models: { a: { modelName: "m-one", quotaInfo: { remainingFraction: 0.3, resetTime: "2026-11-29T10:00:00Z" } }, b: { modelName: "m-two", quotaInfo: { resetTime: FUTURE } }, c: { modelName: "m-three", quotaInfo: { resetTime: FUTURE, remainingAmount: 0.5 } }, d: { modelName: "m-four", quotaInfo: { resetTime: "2020-01-01T00:00:00Z" } }, e: { modelName: "m-five", quotaInfo: { remainingFraction: "x" } } } };
-    const out = parseModelQuota(body, T0)!;
-    expect(out.map((q) => [q.model, q.remaining])).toEqual([["m-one", 0.3], ["m-two", 0], ["m-three", undefined], ["m-four", undefined]]);
-    // No model states a figure: nothing proves the field name, so a reset alone is unknown.
-    expect(parseModelQuota({ models: { b: { modelName: "m-two", quotaInfo: { resetTime: FUTURE } } } }, T0)!.map((q) => q.remaining)).toEqual([undefined]);
   });
 });

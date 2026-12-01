@@ -121,9 +121,10 @@ export interface GatewayAgentGroup {
   sessions: number;
   /** How many of `sessions` are agents with no session id (one per account). */
   noSessionId: number;
-  /** The account that served the latest request of each session, with the sessions it serves now. */
+  /** The account that served the latest request of each session, with the sessions it serves now. Idle agent pods are not listed. */
   identities: Array<{ identity: string; sessions: number }>;
-  lastSeen: string;
+  /** Null for a group of idle agent pods only. */
+  lastSeen: string | null;
 }
 
 /** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
@@ -140,6 +141,10 @@ export interface GatewayAgents {
   unlisted?: Array<{ app: string; provider: string; identity: string; requests: number; lastRequestAt: string }>;
   /** True when the gateway cut its session list: `total` is complete, `groups` cover the newest sessions. */
   truncated: boolean;
+  /** Running agent pods with no request in the window. They are in `total` and `groups`. */
+  idle?: Array<{ app: string; provider: string; identity: string; route: "pool" | "pin" | "unknown"; pool: string | null; startedAt: string }>;
+  /** Short facts that limit the count, for example a failed pod list. */
+  notes?: string[];
   error: string | null;
   asOf: string;
 }
@@ -470,6 +475,8 @@ export interface ToolLimitResult {
   /** Short account plan label from real wire data, e.g. "Max 20x", "Plus", "Go".
    * Absent when the provider exposes no plan or it could not be read: render nothing then. */
   plan?: string;
+  /** Claude gateway rows: the provider says this member has no 5-hour session limit. The page shows a session row with no percentage. */
+  noSessionLimit?: true;
   /** Local query state. A Codex reset rechecks this account until this deadline. */
   resetPendingUntil?: number;
 }
@@ -611,7 +618,8 @@ export interface GatewayRotateResult {
 
 /* AIS Browser */
 
-export type BrowserTargetDto = { kind: "pool"; pool: string } | { kind: "identity"; identity: string };
+/** `provider` is absent on a binding from before providers: it serves every provider that has the name. */
+export type BrowserTargetDto = { kind: "pool"; pool: string; provider?: string } | { kind: "identity"; identity: string; provider?: string };
 
 export interface BrowserBindingDto {
   name: string;

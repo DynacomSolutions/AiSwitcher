@@ -1,4 +1,5 @@
 import type { ToolConfig } from "../../identities/types.ts";
+import { isRemovedProvider } from "../../shared/removed-providers.ts";
 
 const PROVIDER_ALIASES: Record<string, string> = {
   anthropic: "anthropic",
@@ -50,6 +51,16 @@ const PROVIDER_LABELS: Record<string, string> = {
   unattributed: "Unattributed",
   detecting: "Detecting providers",
 };
+
+/**
+ * True when `provider` (any alias or comma-joined label) names only removed providers (list in
+ * src/shared/removed-providers.ts). The gateway ledger and the imported host history keep their rows (history is never
+ * deleted), but the live Usage report must not list them.
+ */
+export function isRemovedUsageProvider(provider: string): boolean {
+  const parts = provider.split(",").map((part) => canonicalUsageProvider(part)).filter((part) => part !== "unattributed");
+  return parts.length > 0 && parts.every((part) => isRemovedProvider(part));
+}
 
 /** Collapses provider aliases emitted by different clients into the actual
  * upstream provider. This is intentionally client-agnostic: OpenAI usage is

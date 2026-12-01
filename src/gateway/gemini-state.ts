@@ -28,12 +28,51 @@ export interface GeminiCreditReading {
   at: string;
 }
 
+/** How long a live model list is kept for the model bound. */
+const LIVE_MODELS_TTL_MS = 30_000;
+/** A list that could not be read again is used for this long at most; later, the model bound answers 503. */
+const LIVE_MODELS_STALE_MS = 10 * 60_000;
+
+/** The last list when it is not older than the stale limit. */
+function staleIds(have: { at: number; ids: Set<string> } | undefined, nowMs: number): Set<string> | undefined {
+  return have && nowMs - have.at < LIVE_MODELS_STALE_MS ? have.ids : undefined;
+}
+
 export class GeminiState {
   /**
    * `replica` names the gateway replica (pod) that owns this memory. Holds and credit balances are per replica and are not shared
    * through the store, so every line the read-out builds from them says which replica saw it.
    */
   constructor(readonly replica?: string) {}
+
+  private readonly modelSets = new Map<string, { at: number; ids: Set<string> }>();
+  private readonly modelLoads = new Map<string, Promise<Set<string> | undefined>>();
+
+  /**
+   * The model ids of an app's live pool list (the list `GET models` answers), for the model bound of a Gemini model call. The list is
+   * read through `load` and kept for 30 seconds; concurrent calls share one read. When a read fails, the last list is used (and kept), and
+   * with no earlier list the answer is `undefined`: the caller says so, it never lets an unchecked model through.
+   */
+  async liveModels(app: string, nowMs: number, load: () => Promise<Set<string>>): Promise<Set<string> | undefined> {
+    const have = this.modelSets.get(app);
+    if (have && nowMs - have.at < LIVE_MODELS_TTL_MS) return have.ids;
+    const running = this.modelLoads.get(app);
+    if (running) return (await running) ?? staleIds(have, nowMs);
+    const read = load().then(
+      (ids) => {
+        if (ids.size === 0) return undefined;
+        this.modelSets.set(app, { at: nowMs, ids });
+        return ids;
+      },
+      () => undefined,
+    );
+    this.modelLoads.set(app, read);
+    try {
+      return (await read) ?? staleIds(have, nowMs);
+    } finally {
+      this.modelLoads.delete(app);
+    }
+  }
 
   private readonly credits = new Map<string, GeminiCreditReading>();
   private readonly holds = new Map<string, GeminiHold>();
@@ -59,6 +98,11 @@ export class GeminiState {
   clearHold(identity: string, family?: string): void {
     this.holds.delete(GeminiState.key(identity, undefined));
     if (family !== undefined) this.holds.delete(GeminiState.key(identity, family));
+  }
+
+  /** Ends exactly one hold: the member-wide one, or the one of `family`. */
+  dropHold(identity: string, family?: string): void {
+    this.holds.delete(GeminiState.key(identity, family));
   }
 
   /** The holds that stand now for one member: its own holds (member-wide and per family) and every model with no capacity. */

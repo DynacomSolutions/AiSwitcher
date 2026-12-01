@@ -379,3 +379,47 @@ describe("admin reset grants", () => {
     expect((await post(appWith({}), "/limits/claude/m1/resets/g1")).status).toBe(404);
   });
 });
+
+describe("admin GET /limits: raw provider body", () => {
+  const body = { five_hour: null, seven_day: { utilization: 71, resets_at: RESET_WEEK }, limits: [{ kind: "weekly_all", percent: 71, resets_at: RESET_WEEK }] };
+  const row = async (app: ReturnType<typeof createAdminApp>, query: string, identity = "m3") =>
+    (await (await call(app, `/limits?provider=claude&identity=${identity}${query}`)).json() as { limits: Array<Record<string, unknown>> }).limits[0]!;
+  const app = () => appWith({ poolMembers: async (provider) => (provider === "claude" ? ["m3"] : []) });
+
+  test("the body leaves only with ?body=1 and the admin token, and is redacted again on the way out", async () => {
+    readings.set("claude/m3", reading({ windows: [{ label: "seven-day", utilization: 71, resetsAt: RESET_WEEK }], providerBody: { ...body, owner: "SYNTHETIC_FIXTURE-person@example.com", account_uuid: "00000000-0000-4000-8000-000000000000" }, providerBodyAt: STAMP }));
+    try {
+      const withBody = await row(app(), "&body=1");
+      expect(withBody.providerBody).toEqual({ ...body, owner: "REDACTED", account_uuid: "REDACTED" });
+      expect(withBody.providerBodyAt).toBe(STAMP);
+      // Without the flag the row has no body and no time, but still says the plan has no session limit.
+      const plain = await row(app(), "");
+      expect("providerBody" in plain).toBe(false);
+      expect("providerBodyAt" in plain).toBe(false);
+      expect(plain.noSessionLimit).toBe(true);
+      // No token, a wrong token and an app-style token never reach the body.
+      for (const token of [null, "wrong-SYNTHETIC_FIXTURE", "app-SYNTHETIC_FIXTURE"]) {
+        const denied = await call(app(), "/limits?provider=claude&identity=m3&body=1", token);
+        expect(denied.status).toBe(401);
+        expect(await denied.text()).not.toContain("seven_day");
+      }
+    } finally {
+      readings.delete("claude/m3");
+    }
+  });
+
+  test("a row with no stored body has no noSessionLimit and no body fields", async () => {
+    const plain = await row(appWith({}), "&body=1", "m1");
+    expect(plain.identity).toBe("m1");
+    for (const key of ["providerBody", "providerBodyAt", "noSessionLimit"]) expect(key in plain).toBe(false);
+  });
+
+  test("a body with a five_hour figure is no 'no session limit'", async () => {
+    readings.set("claude/m3", reading({ providerBody: { ...body, five_hour: { utilization: 40, resets_at: STAMP } }, providerBodyAt: STAMP }));
+    try {
+      expect("noSessionLimit" in (await row(app(), ""))).toBe(false);
+    } finally {
+      readings.delete("claude/m3");
+    }
+  });
+});

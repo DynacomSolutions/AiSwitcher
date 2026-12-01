@@ -334,18 +334,19 @@ back; meeting it is the app's job.
   (`GROK_CHAT_PROXY_BASE`, the base of every bare app path) and the xAI API
   `https://api.x.ai/v1` (`GROK_XAI_BASE`). The app path prefix selects the host. See
   "grok, two upstream hosts" under "Extra routes".
-- **zai** (anthropic or openai): choose the style that matches your client. The gateway forwards by app, never by
-  request path (owner rule: it is a proxy to the original APIs, not a custom harness). An Anthropic-style app sends
-  every request to `https://api.z.ai/api/anthropic`. An OpenAI-style app sends every request to
-  `https://api.z.ai/api/coding/paas/v4`. The app style also picks the usage tap, the error shape and the model
-  list (`.../api/anthropic/v1/models`, `.../api/coding/paas/v4/models`). The T3 ACP instance `t3-zai-<x>-acp`
-  (glm-acp-agent, an OpenAI chat client) uses an OpenAI-style app: glm-acp-agent 1.18.0 sends
-  `POST <base>/chat/completions` with no `/v1`, so the app URL is its base URL as it is. Claude Code sessions that
-  use Z.AI in Anthropic style use an Anthropic-style app (`/v1/messages`, the Claude usage routes and the
-  `/api/monitor/*` account calls). Until 30 Nov 2026 the gateway picked the upstream from the request path, so the
-  Anthropic-style pool app `agents-zai` served the ACP instance. That rule (`effectiveStyle`, `zaiPathFamily`) is
-  removed: a chat completions POST on an Anthropic-style app now goes to the Anthropic base, and Z.AI answers what
-  it answers. Kimi has no such rule: its apps keep one style. Tests: `test/gateway/zai-by-app.test.ts`.
+- **zai** (anthropic or openai): choose the style that matches your client. The gateway forwards inference by app, never
+  by request path (owner rule: it is a proxy to the original APIs, not a custom harness). An Anthropic-style app sends
+  inference requests to `https://api.z.ai/api/anthropic`. An OpenAI-style app sends inference requests to
+  `https://api.z.ai/api/coding/paas/v4`. The app style also picks the usage tap and the error shape. Model listing is
+  the one exception: `GET /models` and `GET /v1/models` of every zai app, either style, go to the OpenAI-compatible list
+  (`https://api.z.ai/api/coding/paas/v4/models`, see "Z.ai in T3 Code"). The T3 ACP instance `t3-zai-<x>-acp` runs the
+  ZCode CLI (`anthropic-messages`, calling `/v1/messages`, see "Z.ai in T3 Code: the ZCode CLI") and uses an
+  Anthropic-style app, as do Claude Code sessions that use Z.AI in Anthropic style (`/v1/messages`, the Claude usage
+  routes and the `/api/monitor/*` account calls). Until 30 Nov 2026 the gateway picked the upstream from the request
+  path, so the Anthropic-style pool app `agents-zai` served the earlier `glm-acp-agent` instance. That rule
+  (`effectiveStyle`, `zaiPathFamily`) is removed: a chat completions POST on an Anthropic-style app now goes to the
+  Anthropic base, and Z.AI answers what it answers. Kimi has no such rule: its apps keep one style. Tests:
+  `test/gateway/zai-by-app.test.ts`.
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
@@ -386,48 +387,119 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (or any header the gateway accepts). `?key=` is never read.
 - **T3 Code (owner rule 29 Nov 2026: every T3 provider goes through the gateway with its gateway app token, never direct).** A
   gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
-  (pin app `t3-gemini-<identity>`), made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
-  The Gemini CLI is deprecated (Google stopped serving consumer requests on 18 June 2026), so the instance runs the Antigravity
-  CLI as an ACP server: `agy` (version 1.5.20, closed source Go binary). It is a local command, not a registry agent
-  (`config: {source: "local", commandPath, commandArgs}`, as for ZCode), so the relay never wraps it. On a host the command path
-  is `~/.ais/npm/bin/agy`; in a pod it is the binary `agy` of the toolset. An entry has one of two forms (`AgyForm` in
-  `src/t3/instances/agy.ts`). **Google form** (agy in its own Google sign-in mode): a host always gets it. A pod gets it only with
-  `AIS_GATEWAY_AGY_PASSTHROUGH=1` in the environment of the sync, which the cluster chart sets after the fixed cluster image is live
-  on that node. Both flavours then write the same argument list, in this order:
+  (pin app `t3-gemini-<identity>`). With `AIS_GATEWAY_AGY_NATIVE_BIN` set it gives the native instance of T3's own `antigravity`
+  driver instead, with the same ids and no `-acp` suffix (see "Gemini on T3's `antigravity` driver" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
+  An ACP entry starts the configured cluster adapter at `<binary-dir>/agy`. The adapter starts the Antigravity CLI in an agent pod.
+  **Forms.** A pod always gets the gateway form (see below). The Google form needs a proxy that confines the Google user-info call, and the sync never
+  writes a proxy variable, so the sync never writes a Google-form entry (owner rule, 30 Nov 2026). `AIS_GATEWAY_AGY_PASSTHROUGH` no longer selects a form.
+  In a pod with the value `1`, the sync ignores it, writes the gateway form and prints one warning line that names the variable (item id
+  `AIS_GATEWAY_AGY_PASSTHROUGH`, status `skipped`, no token and no URL). Remove the variable from the deployment.
+  A Google-form entry that an earlier run wrote moves to the gateway form and loses its proxy variables when the run succeeds. When the run fails for that id,
+  the run removes its proxy variables and sets `enabled: false` (the entry keeps its Google-form arguments but cannot start). That disable is reversible:
+  when the entry was enabled, the run writes the marker `<gateway dir>/<id>/.ais-sync-disabled` (mode 0600, no secret). The next successful run for the id
+  writes the gateway form with `enabled` true, stages its token as for any enabled entry, deletes the marker after the settings write, and reports `updated`.
+  A disable without a marker is the user's: the entry stays disabled, reported `skipped`, with no token file. `--check` writes no marker and removes none.
+  If the marker cannot be written, the run still disables the entry and the failed item says so: enable the entry again in T3 after the cause is fixed.
+  A gateway-form or native entry on a failed path keeps its enabled state.
+  On a host, direct ACP fails with the prerequisite text below and the sync writes no Google-form entry there either. Only unit tests reach the Google-form
+  code, through the test-only option `googleForm` (no variable, flag or CLI path sets it).
+  The text below describes the argument list of that retired form.
+  The Google-form argument order is
   `["acp", "--disable-telemetry", "--cloud_code_endpoint=<proxy>/<app>", "--gemini-dir=<instance folder>"]` (`agyCommandArgs`).
   The endpoint argument is `<gateway root>/<app>` with no trailing slash. The gateway root is the gateway proxy URL of the sync: its
-  in-cluster `http://` form in a T3 pod, its public `https://` form on a host. `--cloud_code_endpoint` points the Code Assist calls
+  in-cluster `http://` form in a T3 pod. `--cloud_code_endpoint` points the Code Assist calls
   of agy (`POST /v1internal:<method>`) at the gateway app, which forwards them (see "Pass-through"). `--gemini-dir` moves the login
   file and the settings of agy to `<instance folder>/antigravity-cli/`. agy ignores `GEMINI_HOME` for them. Without the flag it
   reads `<HOME>/.gemini/antigravity-cli/`, where a personal Google login can be. The sync never writes there.
   **Gateway form** (v0.5.144, agy in its own gateway mode, the public Gemini API through the gateway app): a pod without the gate
   keeps it unchanged. `commandArgs` is `["acp"]`; the environment is `GEMINI_HOME=<instance folder>`, `AGY_LLM_GATEWAY_URL=<proxy>/<app>`
-  and `AGY_ACP_FORCE_FILE_STORAGE=1`, with no key in the entry; the settings file `antigravity-acp/settings.json` selects auth type
-  `gateway`; no login file is written. The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
-  The environment of the google form is `GEMINI_HOME=<instance folder>` (the cluster adapter names the folder with it),
-  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (agy reads the login file also where a D-Bus session bus exists; agy does not read
-  `AGY_CLI_FORCE_FILE_STORAGE` or `AGY_ACP_FORCE_FILE_STORAGE`), `HTTPS_PROXY=http://agy@<connect proxy>` and `NO_PROXY` and `no_proxy` (the same value: the gateway app host, the host of the gateway base URL, the Service names `ais-gateway` and `ais-gateway-connect` in short form and as `<svc>.<ns>.svc` and `<svc>.<ns>.svc.cluster.local` (`<ns>` from `AIS_GATEWAY_NAMESPACE`, a DNS label, default `dev`; no two-label `<svc>.<ns>`, because its last label can be a public TLD), `.svc`, `.cluster.local`, `localhost`, `127.0.0.1`, `::1`, and the hosts of `AIS_GATEWAY_NO_PROXY_HOSTS`). Only strict entries stay: a DNS name, a `.suffix` or an IP literal, each with an optional `:port`. `*`, wildcards, CIDRs, spaces and an entry that Go matches to a blocked Google host are dropped, and the sync detail names each one (`NO_PROXY dropped: ...`). Each shown entry is cut at the first `@` or `/` (at the first `:` too when it holds an `@`) and ends in `...`, so a pasted URL or password never reaches the detail. The tools agy starts inherit these variables, and the CONNECT proxy answers 403 to a host that is not on the agy allowlist, so every gateway or cluster name must go direct. The proxy URL is the sync option `connectProxyUrl`, else the environment variable `AIS_GATEWAY_CONNECT_PROXY_URL`
-  (a pod chart sets it), else the gateway base on port 47132 (`deriveT3ConnectProxyUrl`). With no proxy URL known, the entry has
-  no `HTTPS_PROXY`. The sync item says why, and the audit fails the entry: agy would send the app token to Google. The entry holds
-  no `AGY_LLM_GATEWAY_URL` and no `AGY_LLM_GATEWAY_API_KEY`: with them
-  agy uses its gateway mode (the public Gemini API), also with the flag (proved with agy 1.5.20, run R13).
-  A host writes the placeholder login file `<instance folder>/antigravity-cli/antigravity-oauth-token` (mode 0600, written again
-  only when its text differs). Its `token.access_token` is the gateway app token: agy sends it as `Authorization: Bearer` and the
-  gateway swaps it. `refresh_token` is the fixed marker `ais-gateway-placeholder` and `expiry` is `2099-12-31T23:59:59Z`, so agy
-  makes no refresh call. agy needs `auth_method` and an RFC 3339 `expiry` with a zone (`agyPlaceholderLoginText`). A pod writes no
-  login file and holds no key: the command path is the `t3-agent-adapter` of `.cluster`, which relays the session to an agent pod
-  like grok, kimi and zai. The adapter reads the gateway app from the last path segment of `--cloud_code_endpoint` and the folder
-  from `GEMINI_HOME`. The pod shim writes the placeholder login file into that folder with the mounted app token. The pod process
-  holds no `AGY_LLM_GATEWAY_*` variable. **The cluster image must ship `agy` and the pod shim must write the placeholder before the
-  chart sets the gate for a node.**
-  The google form writes no settings file (agy reads none in that form). It removes the `antigravity-acp/settings.json` of the
-  gateway form. Both forms remove a stale `.gemini/.env` of the Gemini CLI era (a plaintext token). agy has no documented
-  default-model setting, so AIS writes no model and the model sync (`syncT3GatewayModels`) does not touch Gemini folders.
+  with no key in the entry. The settings file `antigravity-acp/settings.json` selects gateway auth.
+  The stage-2 relay authenticates privately. It does not require `AGY_ACP_FORCE_FILE_STORAGE`, which the publisher removes.
+  The detail of the sync item names the form (`agy form: google` or `agy form: gateway`).
+  The Google form sets `GEMINI_HOME` for the cluster adapter and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` for agy.
+  Normal sync removes proxy variable names in any case, including `AIS_AGY_PROXY` and the retired bypass settings.
+  It keeps unrelated ACP environment entries. The Google form omits `AGY_LLM_GATEWAY_URL` and `AGY_LLM_GATEWAY_API_KEY`
+  because agy uses gateway mode when those variables are present.
+  The adapter reads the app from `--cloud_code_endpoint` and the folder from `GEMINI_HOME`. The pod shim writes the placeholder
+  with the mounted app token. The long expiry prevents refresh. The gateway holds the Google credentials.
+  The Google form clears only the old gateway auth selection. Both ACP forms keep unrelated settings in the instance profile.
+  The legacy `.gemini/.env` migration removes only the complete AIS block. It preserves comments and multiline user settings byte for byte.
+  If it cannot identify the block, sync and audit report incomplete migration and keep the original file.
+  Sync validates the profile and stages all edits before it publishes an entry. A write failure restores the previous profile.
+  For gateway-form ACP, sync removes only an AIS-owned placeholder. Unknown login files block the change and remain in place.
+  AIS writes no models. The catalogue comes from agy.
+  **Direct host ACP requires a verified launcher.** The pinned vendor binary does not provide userinfo confinement on its own.
+  Host sync reports the prerequisite and does not create a direct entry. It disables any retained managed direct ACP entry.
+  This does not change a running session or remove its history. A host with a supported native adapter can use the native driver.
   `agy` is in `UPGRADE_SPECS` (installer `agy-tarball`, `src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and
   SHA-256 in the source; only `linux-x64` has a pin, any other platform fails with a clear row). The tarball holds one executable named
   `antigravity`; it is saved as `agy` in the managed bin folder by a temporary name and an atomic rename. A checksum mismatch unpacks
   nothing. The run re-probes `agy --version` and fails the row unless it reports the pinned version (an exit code alone is no proof).
-  `ais upgrade` installs it only when a gemini T3 instance exists. A new agy release needs a new pin in a pull request.
+  `ais upgrade` installs it only when a Gemini T3 instance exists. The installer writes the executable. T3 and the runtime control
+  the launch environment. A new agy release needs a new pin in a pull request.
+- **Rollout for 24.453 and 130.1118.** Release the agent runtime first. Its in-band authentication path keeps compatibility with older T3.
+  Deploy the compatible T3 image with the previous AIS pin. A pod selects gateway-form ACP whatever `AIS_GATEWAY_AGY_PASSTHROUGH` holds (the value `1` only adds a warning).
+  The ACP entry uses `/opt/t3-agents/default/agy` and `["acp"]`. The relay authenticates privately over ACP before initialisation.
+  T3 0.1.7 only accepts its native sign-in methods in settings. Keep `config.authMethod: "oauth-personal"` for native T3.
+  The stage-2 relay must acknowledge the native client's eager request after private gateway authentication.
+  The native eager request must never reach agy as a Google login.
+  Keep the native launcher path and app bindings. Prove startup, userinfo confinement, and proxy-free child environments on the deployed stack.
+  Once a node passes, update `AIS_VERSION` and `AIS_SHA256` in the T3 image build. The cluster pins these in `t3-cluster/Dockerfile`.
+  Keep offline or incompatible nodes on their matched runtime and AIS pins until they can follow the same order.
+  Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
+  To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
+  Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
+- **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
+  always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
+  `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
+  with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
+  **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
+  Either explicit disable flag takes precedence. A disabled replacement cannot displace an enabled twin.
+  Pod Gemini sync requires the token directory that the launcher reads. A malformed scoped token reply or empty app list leaves
+  the previous settings and mounts intact. Gemini and Kimi profile writes and token mounts roll back if the settings write fails.
+  Pruning requires a successful sync. If another sync holds the settings, profiles or token mount lock, retry after it completes.
+  If a managed setting changes during sync, the write stops and the profile rolls back. A retry starts from the current settings.
+  If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
+  On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
+  **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
+  including the host profile-sync daemon tick (`src/sync/t3-instances-ticker.ts`). Pods use the container environment.
+  The rollback leaves `enableProviderUpdateChecks` as it is: the earlier value is not known, so AIS does not restore it.
+  **Adapter check.** Before any write, the sync makes the check that T3 0.1.7 makes: the path resolves (`realpath`), the real file
+  is a file with an execute bit, and an executable file `localharness_external` is in the folder of the REAL path. When one check
+  fails, the run goes on as if the switch were not set (the `-acp` entries are planned and kept, nothing native is written, no
+  top-level key is set) and reports one `failed` item named `AIS_GATEWAY_AGY_NATIVE_BIN` that gives the path and the failed check. It never
+  throws. The audit makes the same check and fails every native entry while it fails.
+  **Ownership.** With the switch on or off (the rollback needs it), an id `t3-gemini-<x>` without `-acp` is owned only when this run plans it, or when its entry has
+  `driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP` (`isNativeGeminiEntry`). A hand-made entry such as
+  `t3-gemini-mine` with another driver is never removed or changed.
+  With the switch set, the plan for `gemini` holds one kind, `antigravity` (`src/t3/instances/plan.ts`, `geminiNative`), with ids
+  `t3-gemini-pool` and `t3-gemini-<identity>`. The `acp-gemini` kind is not planned. The sync removes the old `t3-gemini-*-acp` entry of
+  an instance with the usual removal path, once its native twin is made or current. A twin that is skipped or failed keeps the old entry.
+  The entry is exactly:
+  `{driver: "antigravity", displayName, enabled: true, config: {authMethod: "oauth-personal", binaryPath: <the switch value>},
+  environment: [{name: "AIS_GATEWAY_AGY_APP", value: <gateway app name of the instance>, sensitive: false}]}`. `enabled: true` is
+  required, because the T3 schema default is false. The sync keeps the keys that T3 or the user own (`displayName`, `enabled`,
+  `accentColor`, other `config` keys). It removes `config.apiKey`, `gcpProject`, `gcpLocation`, `customModels` and every ACP key
+  (`command`, `commandPath`, `commandArgs`, `source`, `agentId`, `authMethodId`, `distribution`). The environment holds that one name only.
+  T3 starts `<binaryPath> --uid=` and speaks ACP. In a T3 pod that path is the cluster adapter, which starts the real `agy` in an
+  agent pod. That pod holds the gateway URL and the placeholder login. T3 sends `authenticate` with `oauth-personal` and `agy` answers
+  from the placeholder. The models and the `thought_level` option come from `agy` over ACP, so AIS holds no model list.
+  **No login file, no token and no proxy variable go into the T3 home.** The sync writes nothing in the instance folder: no
+  placeholder, no `antigravity-acp/settings.json`, no `.env`. It does not create the folder, and an old folder stays. The reason is the
+  T3 usage probe. After every provider health check it reads `<T3 base dir>/userdata/providers/antigravity/<sha256 hex of the
+  instance id>/antigravity-acp/acp_token.json`. When that file holds `client_id`, `client_secret` and `refresh_token`, the T3 server
+  calls Google with it (token refresh, user info, Code Assist). When the file does not exist, the probe is silent.
+  With the switch set, the sync also sets the top-level T3 setting `enableProviderUpdateChecks: false` in `settings.json`. T3 then makes
+  no hourly model-manifest fetch. Without the switch the key is not touched. Other top-level keys stay.
+  The audit judges a native entry by its shape (`judgeNative` in `audit.ts`): driver `antigravity`, `authMethod` `oauth-personal`, an
+  absolute `binaryPath` equal to the switch, and exactly one `AIS_GATEWAY_AGY_APP` that is non-empty and names the planned app, with
+  no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
+  `GOOGLE_API_KEY` or any proxy variable, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
+  exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
+  no token evidence in the entry: `host` and `token` read `none`. Audit requires the app token from the configured mount or host secrets store.
+  The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
+  `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes
+  `ais upgrade` install `agy`) treat both forms alike. The plan, the sync and the removal rule still choose one form by the switch.
 - **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
   source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
@@ -435,41 +507,42 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `settings.json` and the token in `.credentials.json`, codex the gateway provider `base_url` and the `auth.json` login, kimi
   `[providers.gateway]`, gemini the login file `antigravity-cli/antigravity-oauth-token` of the instance folder (the base URL of a gemini
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
-  The audit judges the form that `commandArgs` names; a mix of the two forms fails on the arguments. A gemini instance in the
-  google form also fails when: `commandArgs` is not the list above for its folder; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is not set;
-  the entry holds `AGY_LLM_GATEWAY_URL` or `AGY_LLM_GATEWAY_API_KEY`; `HTTPS_PROXY` is not set or has no user `agy` (agy then sends
-  the app token to Google); `NO_PROXY` or `no_proxy` is not set or lacks one of the required names (the gateway host, the short Service names, `.svc`, `.cluster.local`, the loopback names); `NO_PROXY` or `no_proxy` holds `*` or an entry that matches `www.googleapis.com`, `play.googleapis.com` or `oauth2.googleapis.com` under Go rules (the host itself or a suffix on a label boundary, the port ignored); `NO_PROXY` or `no_proxy` holds any entry that is not strict (`strictNoProxyEntry` in `agy.ts`: a DNS name, a `.suffix` or an IP literal, each with an optional valid `:port`), for example `host:`, `[host]:443`, a fullwidth name or `\u0085*`, because Go may read such an entry in a way that the audit does not model; `NO_PROXY` or `no_proxy` is redacted (the audit cannot check it) or is set more than once; a file that looks
-  like a login (a name with `oauth`, `cred`, `token` or `keyring`) other than the placeholder sits in `antigravity-cli/`,
-  `antigravity-acp/` or the legacy `.gemini/` folder of the instance; the placeholder holds a Google token (an access token that
-  starts with `ya29.`, a refresh token that starts with `1//`) or is not the gateway placeholder (an access token with the `aisg_`
-  prefix, a refresh token equal to the marker); or the `antigravity-acp/settings.json` of the gateway form selects the `gateway`
-  auth type. The access token of the placeholder is the token evidence of a host instance (fingerprint only). A pod holds no
-  placeholder in the instance folder: its token evidence is the token folder. A gemini instance in the gateway form
-  (`commandArgs` `["acp"]`) fails when its `AGY_LLM_GATEWAY_URL` is not the gateway host and the planned app, when
-  `antigravity-acp/settings.json` does not select the `gateway` auth type, when any login file sits in an agy folder, or when the
-  entry holds a variable of the google form. A pod OpenCode chat instance has no
+  Gemini ACP audit checks the saved driver, local command path, arguments, environment, and exact app URL against the selected form.
+  Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains its native twin and reports the mismatch.
+  Use the same `--flavour`, `--binary-dir`, and `--token-dir` for standalone audit as for sync.
+  The gateway form takes its URL from `AGY_LLM_GATEWAY_URL` (the retired Google form took it from `--cloud_code_endpoint`).
+  Both forms reject credential selectors and login files outside the expected placeholder rules.
+  Gemini sync and the host ticker report audit failures. Missing app tokens fail the run for Gemini and do not suppress proxy cleanup.
+  A Gemini entry that fails validation for any reason (wrong app family, unknown login file, failed native audit, an error during the run) keeps no
+  proxy variable: the run removes them from the retained entry, and still reports `failed`. The list also holds `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
+  `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`.
+  A Gemini entry that a user disabled in T3 is reported as `skipped` (detail `disabled in T3; ...`), never `failed`, because the cluster runs the sync
+  every 300 s and a failure count feeds an alert. The run still removes proxy variables and credentials from it and never enables it. The standalone
+  `--audit` still lists it as `fail` with the reason `Gemini instance is disabled in T3`.
+  The T3 settings guard of Gemini sync ("T3 settings changed during Gemini sync") covers the Gemini entries only. A T3 edit to another provider's entry
+  during a run does not fail the run. Token files are staged for every planned app, as before, except a Gemini app whose entry failed or was skipped (a user-disabled entry gets no token file, and the live audit does not fail it for that).
+  `--check` writes nothing and validates the live Gemini token mount. `--only-missing` applies Gemini launch repairs and preserves unrelated settings.
+  A pod OpenCode chat instance has no
   `opencode.json`: its base URL is read from the folder of its `-usage` twin. T3 blanks a sensitive env value after it reads it; such a
   redacted key counts only when `.gateway-token-sha` in the folder equals the hash of the current app token (a pod token file or the secrets
   file). With no hash file or no token to compare, the row is `unverified` (not a pass); with another hash it is a fail. `--audit` exits non-zero
   on anything but a pass.
-- **Gemini privacy.** `--disable-telemetry` stops the `play.googleapis.com/log` call of agy. One `GET www.googleapis.com/oauth2/v2/userinfo`
-  call per session stays, and it carries the bearer (the app token). `HTTPS_PROXY=http://agy@<connect proxy>` sends it to the gateway
-  CONNECT proxy, which answers 502 for `www.googleapis.com`, `play.googleapis.com` and `oauth2.googleapis.com` for the proxy user
-  `agy` (a block rule, no certificate), and agy continues. `NO_PROXY` keeps the calls to the gateway and cluster names direct. The instance holds
-  no Google token: the audit passes only the placeholder login file with the gateway app token and fails every other login file.
+- **Gemini privacy.** The audit fails any managed Gemini entry that contains a proxy variable, including empty and redacted entries.
+  It prints the variable names only. It also checks managed entries that remain outside the current plan.
+  This audit covers saved settings. Release also requires proof that the runtime confines the userinfo request and removes inherited proxy
+  variables from agy and its child commands. `--disable-telemetry` remains set. The gateway holds the Google credentials.
 - **Provider contract.** `test/provider-contract.test.ts` prints a provider by capability table (sign-in, renewal, automatic apps,
   models, CLI, T3 kind, limits, usage tap, metrics, and each console page) and fails on a gap that is not in its dated allowlist.
 - **Routes served.** A pass-through for every Code Assist call of the CLI: `POST /<app>/v1internal:<method>`, sent to
   `daily-cloudcode-pa`. agy runs with `--cloud_code_endpoint=<gateway app URL>`, so the call arrives at the gateway as a plain request.
-  The method is a plain word (`loadCodeAssist`, `onboardUser`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, `fetchUserInfo`,
+  The method is a plain word (`loadCodeAssist`, `onboardUser` (refused since 30 Nov 2026, see "Gemini fixed vendor API surface"), `fetchAvailableModels`, `retrieveUserQuotaSummary`, `fetchUserInfo`,
   `fetchAdminControls`, `listExperiments`, `writeTrajectoryAcls`, `streamGenerateContent`, `generateContent`, ...). The methods
   `streamGenerateContent`, `generateContent` and `countTokens` run a model. Every method goes on the model path, so each gets the
   member pick, the refresh after a 401, the hold and the failover after a limit answer (see "Holds" and "Errors"). A method that
   runs no model has no model allowlist and no daily token cap, and writes a ledger row with the status only (no token counts).
   `GET /<app>/v1beta/models`, `/v1/models` and `/models` are the union list of the pool, a read for the console (unchanged).
-  Every other path and method is denied with 404 and no upstream call, so a member's login never reaches another Google endpoint.
-  The account call of the CLI (`GET www.googleapis.com/oauth2/v2/userinfo`) never reaches the gateway: the CONNECT proxy answers
-  it for agy (see "CONNECT proxy").
+  Every other path and method is refused with a Google-shaped body and no upstream call (see "Gemini fixed vendor API surface"), so a member's login never reaches another Google endpoint.
+  The rollout must prove confinement of the CLI account call (`GET www.googleapis.com/oauth2/v2/userinfo`) at the runtime boundary.
 - **Request.** The body passes byte for byte, except its `project` member (`withMemberProject` in `gemini-wire.ts`): when the body
   starts with `"project":"..."`, the value becomes the project of the serving member. A model method (`streamGenerateContent`,
   `generateContent`, `countTokens`) always carries the serving member's project as its first member: agy sends a generate envelope
@@ -477,7 +550,18 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Any other method without a `project` (`loadCodeAssist` is `{"metadata":{...}}`, `onboardUser`, `writeTrajectoryAcls`) passes
   unchanged. A member with no project gets 502 `no_project` for every Code Assist call. Its token never goes out with a body that
   can hold another member's project. Three bodies get 502 `unsupported_request_body` and no upstream call. The first starts with a
-  byte order mark. The second has a head that is not UTF-8. The third has a top-level `project` that is not the leading member.
+  byte order mark. The second is not UTF-8. The third has a top-level `project` that is not the leading member, or that is not a
+  string (every method, not only a model method). A non-empty body that is not one JSON object (an array, a trailing comma,
+  single quotes, text after the object) gets 400 `body_invalid` and no upstream call: a looser upstream parser could read a second
+  `project` in it. An empty body passes as it came. A `Content-Encoding` other than `identity` gets 415
+  `unsupported_content_encoding` (the gateway never decodes a body, so it cannot check one). The upstream always gets
+  `Content-Type: application/json`, whatever the client sent.
+  A body that names a top-level `project` twice, both keys spelled in plain text, gets 400 `duplicate_project` and no upstream call:
+  the gateway would replace the first key and the upstream parser would keep the last. The gateway refuses it and does not write
+  the parsed object again, because that would change number and string bytes that the client sent. An escaped duplicate
+  (`"pro\u006aect"`) does not reach that check: the file-reference check reads every body that holds a `\u` escape and sends a body
+  with a repeated key as the parsed object (the last value wins, one `project` key stays). The member's project then replaces it, so
+  the call is served with one `project`, the member's own (proved by a gateway test).
   The client's path and its own query string pass as they came. The gateway adds no field: no `requestId`, no `userAgent`, no `requestType`, no `enabledCreditTypes` (the credit owner
   setting now decides the pool pick only, see "Credits"). The model of a generation call is the top-level `model` of the envelope
   (`models/<id>` or `<id>`, both read as the bare id; `envelopeModel`), so an app's model allowlist, the ledger and the hold family
@@ -485,7 +569,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   headers, the headers that carry the gateway token (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
-  header it changes. A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"; direct run of agy 1.5.20 against Google, 30 Nov 2026). A client call is sent to one host (one `fetch` in `app.ts`). The gateway's own quota read has no host retry either: it asks the daily host only (see "Hosts for the summary call"). A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
@@ -510,17 +594,16 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (`markBlocked` writes the marker; see "Google block") and the next member gets the request. When no member is left, the client
   gets Google's own answer with `x-ais-gateway-error: upstream_suspended`, never the pool's limit answer. A 403 blocks a member
   only on the `ErrorInfo` reason, never on text that holds the word. **403 `VALIDATION_REQUIRED`** passes through unchanged: the
-  member is not held, blocked or retried (report only, reason `upstream_validation_required` in the log). Any other 412 (for example
+  member is not held or blocked (report only, reason `upstream_validation_required` in the log). Any other 412 (for example
   "This model is disabled for your project tier") passes through as an honest error with no block marker. **Every member held:** the
   client gets the gateway's own limit answer in Gemini's shape (`429`, `RESOURCE_EXHAUSTED`, "Resets at ..." with the reset of the
   hold, a short `retry-after` for rate holds) and no upstream call is made. `503 MODEL_CAPACITY_EXHAUSTED` is a backoff for the
   model, not a hold (see "Holds").
   **Refusal details (30 Nov 2026).** The Gemini `request` log line holds `method` (the Code Assist method), `model`, `ua` (the kind
   of the client's `User-Agent`: `client-1.5.20`, `antigravity-1.0` or `other`), `host` (`daily`) and, for a non-2xx answer,
-  `google`: `status`, `reason`, `domain`, `ErrorInfo.metadata` (keys that name a project, consumer, account or key are dropped;
-  timings such as `quotaResetDelay` stay), `retryDelaySecs` and the `QuotaFailure` violations (a project or account subject shows as
-  `project:<redacted>`). The `upstream` summary of the line has no `message`: Google's text can name the member's project, and
-  `google` holds the reason and the cleaned detail. A 429 that a pool answers with the next member writes a `gemini_refusal` line.
+  `google`: `status`, `reason`, filtered metadata and quota violations. Quota summary refusals and validation refusals log only reviewed
+  codes and numeric quota durations. The `upstream` summary contains the HTTP status as its code. A 429 that a pool answers with the next
+  member writes a `gemini_refusal` line.
   It also writes a ledger row with the status only for the refused call (`upstream_error`, no tokens, no metric). The request writes
   its own row when it ends. The project id and the token never reach a log. A request the gateway refuses before the call is logged as
   `rejected`, never as `upstream_error`, and it starts no failover. Four refusals exist. A path that is not served answers 404. A
@@ -529,9 +612,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota). It maps to
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota`
   (`remainingFraction`, `resetTime`) inside the gateway only. `withoutAisQuota` removes it before any client answer. The console reads
-  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini adds one
-  window for each model with a share below 1 or a reset. The label of the window is the model's display name and `model` is the id.
-  The account status ignores them. The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
+  it: `/api/models/gemini.<identity>` has `upstream.quota` (one row for each model with a quota). `/api/limits` for gemini does NOT
+  carry per-model windows: it shows only the 5-hour and the weekly limit ("Windows shown" below). The usage fetcher makes no
+  `fetchAvailableModels` call, and `mapGatewayLimitRow` drops any other Gemini window label (owner defect, 30 Nov 2026: PR 1029 had
+  added per-model windows, the same defect that PRs 977 and 987 fixed). The pool list is the union by id (`mergeModelLists`). The model list check (`models-check.ts`)
   has `gemini` entries (`gemini.<identity>`, `pool.gemini`) that read the same way. Its fetch allows this one POST and memoises it
   by URL, login and body.
 - **Grant.** There is one grant store and one refresh path, both owned by the console sign-in (`provider-first.md`, "Google One AI
@@ -575,21 +659,14 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
 - **Limits and resets (row 24.424).** Route is the owner's choice against Google's terms (29 Nov). All of it is real data from Google,
   never an estimate (`model-pricing.ts` has no Gemini entry on purpose: the Ultra plan is flat and Google publishes no per-token
   price for this route, so a token cost would be invented).
-  - *Windows shown (owner fact, 29 Nov 2026).* A one-time read of the real Gemini web usage page for the PsychoZone Ultra account
-    shows exactly two limits: "Current usage" (the 5-hour pool, resets in hours) and "Weekly limit" (resets on 6 Dec). There is NO monthly
-    limit. So the reading holds at most two windows: the 5-hour window (`gemini-5h`, label `five-hour`) and the weekly window
-    (`gemini-weekly`, label `seven-day`), of the Gemini group (`gemini-*`) and of the third-party group (`3p-*`, "Claude and GPT models"), whichever Google sends
-    (`SHOWN_WINDOWS` and `isShown` in `gemini-quota.ts`). The real summary of one account (29 Nov 2026) is ONE group, "Claude and GPT
-    models", with the buckets `3p-5h` and `3p-weekly` and no `gemini-5h` or `gemini-weekly`. When both groups come, both show their 5-hour
-    and weekly windows. The console shows "Current usage (5 hours)" and "Weekly limit" for the Gemini group and the same with
-    ", Claude and GPT models" for the third-party group (`windowDisplay` in `gateway-limits-reader.ts`); no label is invented. The reading
-    status follows the Gemini windows when they exist, so a full third-party window does not mark Gemini models as limited. Monthly, Argon and per-model windows
-    are NOT windows (the per-model `fetchAvailableModels` quota is not read for the reading). Facts behind it (row 24.444): the web
-    usage view (`gemini.google.com/usage`) is a cookie-authenticated GraphQL `UsagePageQuery`; its `getUsageInfo.pools` carry
-    `GXU_FIVE_HOURLY` and `GXU_WEEKLY` only (CodexBar `gemini-web.ts` lines 86 to 87 and `docs/gemini.md`). No call AIS can make with an
-    OAuth grant is needed for more. When Google sends no weekly figure the reading carries the note `Google gave no weekly limit (its
-    answer names: 5-hour); only the 5-hour limit is shown`. A weekly figure is never invented. With no 5-hour figure (Gemini or third-party) the reading is
-    an `unavailable` row with the reasons, not a per-model fallback.
+  - *Quota windows.* The Gemini web usage page shows two windows, "Current usage" (5 hours) and "Weekly limit".
+    Its `UsagePageQuery` returns `GXU_FIVE_HOURLY` and `GXU_WEEKLY` (row 24.444).
+    The gateway summary retains both windows for each group that Google sends.
+    The Gemini group uses bucket IDs `gemini-5h` and `gemini-weekly`. The third-party group uses `3p-5h` and `3p-weekly`.
+    The gateway keeps the upstream precision when it converts each fraction to a percentage.
+    If one window is missing, the reading keeps the other window and gives a note.
+    If the summary gives no trusted figure for either group, the reading is unavailable.
+    The summary excludes monthly, Argon and per-model windows.
   - *Gemini CLI quota call: not used (row 24.444).* The open-source `@google/gemini-cli` v0.67.0 reads quota with `retrieveUserQuota
     {"project"}` on the production host (`cloudcode-pa.googleapis.com`, method `v1internal:retrieveUserQuota`). It is the call behind
     `/stats`: `refreshUserQuota` in
@@ -606,14 +683,16 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     `retrieveUserQuotaSummary` (an Antigravity method, not in gemini-cli; cortexkit antigravity-auth, cq, sub2api), which gives the
     5-hour and weekly buckets that match the web page. Per-model windows are dropped on purpose. A third-party window is scoped to Claude and GPT
     models (`geminiScopeApplies`), so it never limits a Gemini request.
-  - *Hosts for the summary call (proved live, 30 Nov 2026).* With the one Antigravity `User-Agent`, the production host
-    `cloudcode-pa.googleapis.com` answers the summary 200 WITH `resetTime`. The daily host answers 200 with the shares but NO `resetTime`,
-    so a reading from it has no reset times. So the call goes to the production host first. The daily host is the fallback only when the
-    production call gets no answer (network error, timeout) or HTTP 404 or 5xx. A 401 or 403 is final and is not asked again on the daily
-    host. When both hosts fail, the error names the production answer. The model list read of the gateway stays on the daily host;
-    a client call goes to the host the client named (see "Routes served").
+  - *Hosts for the summary call (proved live, 30 Nov 2026, same account, same token, client string).* The DAILY host
+    (`daily-cloudcode-pa.googleapis.com`) is the host that serves the client's calls (real agy never called the other host in any run). It
+    answers the real state: `gemini-5h` 0.9912 and `gemini-weekly` 0.9978 left, each with a FIXED `resetTime` (the same in every read
+    since the window began). The PRODUCTION host (`cloudcode-pa.googleapis.com`) answers 200 too, but every bucket is 1 and `resetTime` is
+    the second of the request plus the window: an untouched counter that this client never uses (generation there answers 429
+    RESOURCE_EXHAUSTED for the same account). A 200 from it is wrong data, a fabricated zero, so the gateway never asks it and has no host
+    fallback. So the call goes to the daily host only. When it fails (any error), the reading is its honest error (`unavailable`) and the
+    usage source keeps its last reading as stale. A client call goes to the host the client named (see "Routes served").
     The limits mapping turns the bucket reset into `resetsAt` (the label from `formatResetLabel`) and `resetsAtMs`.
-  - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the production host (daily host as fallback) with the member's own login. The
+  - *Read.* `src/gateway/gemini-quota.ts` posts `retrieveUserQuotaSummary {"project"}` to the daily host only with the member's own login. The
     buckets `gemini-5h`, `gemini-weekly`, `3p-5h` and `3p-weekly` become windows (`gemini-argon-wtu-weekly` does not) with `remainingFraction`
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
     The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
@@ -623,69 +702,50 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     later than now, no `disabled` or `unlimited` flag is set in any form (`true`, `"true"`, `1`), and it holds no other number, flag or
     object that could be a figure under another name. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
     `utilisationOf`, the pick or a hold) and appears only as a `note` line, `<scope> <window>: unknown, resets at <ICT> (<UK>)`. The
-    per-model `quotaInfo` follows the same rule. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
-    never a substring; a display name (`Fable`) still matches by containment. Only the Gemini and third-party 5-hour and weekly buckets become windows (see "Windows shown"). A summary that is not read (HTTP error,
-    unknown shape, no usable bucket) makes the reading `unavailable` with the reasons (the usage source keeps the last good figure as stale); an answer with no usable bucket logs one `gemini-quota-summary-shape` line for each gateway usage fetcher with key
-    paths only (never values; a key that is not a plain identifier shows as `<key>`). A failed read is an `unavailable` reading with the reason (`... answered HTTP 503`, no token in it): the usage
-    source keeps the last good figure as stale and the row shows why. The read goes through `withGeminiUsage` (provider "gemini" is in
-    `USAGE_READER_PROVIDERS` and `LIMITS_PROVIDERS`), so `GET /limits`, the pool pick and `ais limits` read the same cached reading.
-    The poll may refresh an expiring token through the one refresh path (`ensureFreshGeminiGrant`, under its lock).
-  - *User-Agent.* A client call keeps the `User-Agent` of the client: the CLI sends its own string and the gateway forwards it
-    unchanged (row 24.453, 30 Nov 2026). The gateway chooses a string only for its OWN reads (`src/gateway/gemini-ua.ts`): the model
-    list (`fetchAvailableModels`) sends the CLI 1.5.20 string (`ANTIGRAVITY_CLIENT_USER_AGENT` in `src/identities/gemini-oauth.ts`;
-    Google gates the catalogue by client version, and only this string gives the full catalogue), and the quota summary
-    (`retrieveUserQuotaSummary`) sends `antigravity/1.0` (`ANTIGRAVITY_USER_AGENT`; with the CLI string Google answered 403
-    VALIDATION_REQUIRED for the same account). There is no generation string. `AIS_GATEWAY_GEMINI_USER_AGENT` wins for both kinds
-    and switches the summary retry off. The gateway logs one line `gemini-ua-policy` at start (the two strings).
-    *Retry of a client-string refusal on the summary call.* When the string sent was the CLI string and Google answers 403
-    VALIDATION_REQUIRED, Google refuses the client string, not the account: the summary call (`postJson` in `gemini-quota.ts`) goes
-    once more with `antigravity/1.0`. A suspension (`TOS_VIOLATION`) is never retried. A VALIDATION_REQUIRED answer for
-    `antigravity/1.0` itself, or with the env override set, is final. Login calls (`loadCodeAssist`, user info in `gemini-oauth.ts`)
-    keep `antigravity/1.0`. Earlier proofs stay valid for those reads: with one token, one project and one host, `antigravity/1.0`
-    and `antigravity` answered 200 where `GeminiCLI/0.67.0`, `google-api-nodejs-client/9.15.1`, `node`, `bun` and
-    `Antigravity/2.0.0 linux/amd64` answered 403 `VALIDATION_REQUIRED`; the older real string `antigravity/cli/1.5.8 (...;
-    cl=1020628950; ...)` gave 41 models but 403 on the summary; `antigravity/1.0` gave 200 but only 18 models. The catalogue and
-    the 403 depend on the client version in the string.
+    Models page applies the same rule to per-model `quotaInfo`. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
+    never a substring; a display name (`Fable`) still matches by containment.
+    A failed read keeps the last successful windows, their full precision and their original capture time.
+    Each replica reads the latest Gemini observation from shared storage. The store uses its own clock to order the start of each read.
+    Reads made during an outage use a local clock for their age.
+    The replica subtracts the age reported by the store from its local query start time.
+    The replica keeps the local result until a shared observation can be placed at or after it.
+    A success clears the failure if its observation time is the same or later.
+    When a read fails, the store keeps the latest successful windows in shared storage.
+    Shared refusals without windows preserve any successful windows the replica already has.
+    The store repairs rows dated in its future and excludes their windows from the failed reading.
+    A reading becomes stale at its TTL. Refresh jitter changes when the replica polls again.
+    Stale windows do not affect pool selection or reserves.
+    The pool display uses the default reserve, available credits and the same fallback order as the router.
+    With no successful reading, the row is unavailable and shows the failure reason.
+    A dead login keeps `loginRevoked: true` with or without cached windows.
+    The quota poll can refresh an expiring token through `ensureFreshGeminiGrant`.
+  - *User-Agent.* The gateway forwards client calls with their original `User-Agent`.
+    Its own model list and quota summary reads use the Antigravity CLI 1.5.20 string from `src/identities/gemini-oauth.ts`.
+    If configured, `AIS_GATEWAY_GEMINI_USER_AGENT` sets the string for both reads.
+    The gateway logs both strings in `gemini-ua-policy` at start.
+    Each quota read makes one request. The usage source stores the refusal reason.
+    Login calls (`loadCodeAssist` and user info in `gemini-oauth.ts`) use `antigravity/1.0`.
   - *Model list body and keys.* The list body stays `{"project"}`: the real client and the open-source clients send only the project, and the client identity (version) rides in the `User-Agent`; the `metadata` object
     (`ideType`) belongs to `loadCodeAssist`; the real client sends it nowhere else. The model list is ONLY Google's answer: no model name is
     written in the code and there is no fallback list (`test/gateway/gemini-ua.test.ts` holds it). `mapAvailableModels` reads every model key of the answer: the
     `models` map, any other top-level model map, `agentModelSorts[].groups[].modelIds` and `defaultAgentModelId`. The id lists of tab,
     command, image, web search and commit message models are not chat models and are not read.
-  - *Call headers and refusals.* The summary call (`retrieveUserQuotaSummary`) sends exactly the headers of the
-    open-source clients (cortexkit `fetchQuotaSummary`, OmniRoute `getAntigravityContentHeaders`): CLI `User-Agent`, Bearer token,
-    `Content-Type: application/json`, `Accept-Encoding: gzip`, no `Accept`. The `User-Agent` is the one constant (next item). A refused call (HTTP error) puts Google's `error.status`, the first
-    `ErrorInfo.reason` and the first 200 characters of `error.message` in the error reading (`HTTP 403 PERMISSION_DENIED: <reason>
-    (<message>)`), and in one log line `gemini-quota-summary-refused` for each identity and gateway instance. A refused quota call
-    also logs one `gemini-quota-refused-details` line with the whole `error.details` array after redaction
-    (`redactedErrorDetails`: links cut to their host, tokens, addresses, project references and long ids removed, keys that are not plain
-    identifiers shown as `<key>`, at most depth 6, 20 entries, 4 KiB). Its purpose: read the 403 `VALIDATION_REQUIRED` detail of the
-    consumer grant in the release logs. The body is read in chunks up to 64 KiB, then the stream is cancelled. `cleanGoogleMessage` removes
-    tokens (`ya29.` tokens with dots too), addresses, the login's own `projectId` (every place, as `<project>`), `projects/<x>`,
-    `project=<x>`, the id after the word `project`, `projectId`, `project_id` or `projects:`, the value of a JSON `"project"` key, runs of 32 or more id characters, and runs of 6 or more digits (project numbers).
-    A length rule alone is not enough: a Cloud Code project id has 6 to 30 characters. The once-only log of an identity restarts only after a read in which the
-    summary call was answered (a refused call never clears it, so a refusal logs once, however many polls), and a full log (64 lines) writes one `gemini-quota-log-cap-reached` line. A missing scope
-    (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) adds "sign in again on the console Auth page".
-    `VALIDATION_REQUIRED` (29 Nov 2026, live: 403 `PERMISSION_DENIED`, "Verify your account to continue." on `retrieveUserQuotaSummary`, while
-    `fetchAvailableModels` still worked) was first read as "the account owner must verify the account". That reading was wrong for the proved case: Google refused the
-    client identity (see "The one User-Agent"), and the same account answered 200 with `antigravity/1.0`. If Google still answers it with
-    the proved `User-Agent`, the reading says only what happened. One rule detects it everywhere
-    (`googleErrorDetail` and `geminiValidationRequired`): an `ErrorInfo` detail with the reason `VALIDATION_REQUIRED`. The words of the
-    message alone never count. Owner order, 29 Nov 2026: no verification text anywhere, and nobody is asked to verify. The `error` of the
-    `unavailable` reading (and so the stored failure text that the Limits page shows, `lastFailure`) is the plain fact
-    `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)` (`describeRefusal`): no link, no step for the owner, no sign-in
-    instruction and no Google message text. `googleErrorDetail` keeps no link and no message for this reason. The
-    `gemini-quota-summary-refused` line has `validationRequired` and no host. The `usage-read` line and the
-    request log replace every `http` or `https` link in their error text with `<link>` (`redactLinks`, `src/gateway/upstream-error.ts`;
-    the usage source applies it when it logs, the upstream error summary applies it to every message). `cleanGoogleMessage` replaces every
-    link in a message with `<link>`. A generation call that answers it passes through unchanged and the request log reason is
-    `upstream_validation_required`; the member is not held, blocked or retried (reporting only).
+  - *Call headers and refusals.* The summary request sends the CLI `User-Agent`, bearer token, JSON content type and gzip encoding.
+    The gateway reads up to 64 KiB from an error body. The public error and `gemini-quota-summary-refused` log use reviewed status
+    and reason codes. The `gemini-quota-refused-details` log adds reviewed reason codes and numeric quota durations.
+    A missing scope adds the fixed instruction to sign in again on the console Auth page.
+    The account validation error is `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)`.
+    Logs and quota errors omit provider text, account IDs and links.
+    A client call still receives the original Google response.
   - *Scope.* Each window limits one family of models, set in `window.model`: `Gemini` or `Third-party` (the two scopes shown now; the
     `Third-party` group is Google's "Claude and GPT models"). `Argon` windows are not read; the scope code stays for model matching. `select.ts` `scopedModelMatches` knows these scopes (`gemini-wire.ts` `geminiScopeApplies`),
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Limits page has a "google" tab with the same rows. Rows show the windows (`Current usage (5 hours)` and `Weekly limit`),
-    the credit balance and the holds. A failed read, a blocked login or a dead login is an honest error row.
+    The console Limits page shows two Gemini quota rows per identity in the "google" tab.
+    Each available row shows a whole percent and a popover with two decimal places.
+    An absent Gemini window shows "Unavailable". Third-party windows stay in the API and CLI.
+    The page also shows the credit balance, holds and errors that the gateway reports.
   - *Credits (the reset analogue).* Purchased GOOGLE_ONE_AI credits are drawn by Google only when the request envelope carries
     `enabledCreditTypes: ["GOOGLE_ONE_AI"]`. Since the pass-through (30 Nov 2026) the gateway sends nothing in the body, so the owner
     setting no longer reaches the envelope: the client's envelope goes out as it came, and Google draws credits only when the client
@@ -714,18 +774,172 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
     with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
     Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
-    A quota hold belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
+    **Per-model quota (1 Dec 2026).** A `QUOTA_EXHAUSTED` whose ErrorInfo names its model (`metadata.model`) limits that model alone: the hold key is
+    the model id (the hold row's `family` shows it), other models still go to the member, and the false-429 downgrade does not apply (the aggregate
+    summary cannot overrule Google's own reset). Its reset is Google's `quotaResetDelay`, else `quotaResetTimeStamp`, else the `RetryInfo` delay.
+    When no member can serve the model, the answer's "Resets at" is the earliest reset at which a member can serve THAT model: a member under its
+    reserve is held only by its own holds (Google's per-model reset, or a short rate hold), never by the 5-hour window; a member over its reserve is
+    held by its window. An answer decided by a hold says `You've hit your rate limit (AIS gateway: Google limits model <m> on every pool member for
+    now; ...)`, so the ACP relay snoozes the thread only until that short reset (it reads `rate` like `usage`).
+    A quota hold without a model name belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
     family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
     check reads only the windows of that family; a full window of another family does not hide room.
-    Holds, the backoff and the credit balances are in memory per replica, as the Claude and Codex holds are, and are NOT in the shared store.
-    `GET /limits` answers from one replica, so it shows only the holds and credit line that replica saw. To make that visible, every hold row
-    and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
-    only". Sharing holds across replicas is not built.
+    Gemini holds are shared by the replicas (1 Dec 2026; `hold-share.ts`, `hold-sync.ts`, table `provider_holds`, migration 0028). A replica that gets a
+    refusal writes the hold (the opaque key of its own hold map, the kind `quota` or `rate`, the reason, the family and the remaining time by the
+    database clock; no token, body or message text). Each replica starts a read of the table at most every 2 s, on a good or a failed read. Only its first read after start-up can make a
+    request wait (1.5 s at most). Later reads run in the background, so a request never waits for the table. A replica takes every hold that is
+    longer than its own at its next read, so another replica can still send one call that Google refuses in the up to 2 s before the hold arrives.
+    After that, no replica sends that call to Google until the reset. A shared hold of quota also counts as proven quota, and a local credential hold is never replaced by one.
+    Writes of one key run in order, and a row keeps the later end: only a `false_429` write may shorten it. A hold that another replica shortens (the "false 429" path) is shortened here too. A member that
+    serves again removes the row, and the other replicas drop their copy at their next read. Fail-open: a failed or slow table leaves the local holds as
+    they are (`ais_gateway_hold_share_errors_total{op}` counts it). Each replica still probes a long quota hold once per 5 min, from the time it took the hold.
+    The backoff after a `503 MODEL_CAPACITY_EXHAUSTED` and the credit balances stay in memory per replica. `GET /limits` answers from one replica; the hold rows
+    it shows (also the ones taken from the table) carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X only".
+    Metric `ais_gateway_gemini_refusals_total{app,model,kind}` counts every Gemini 429 from Google by app and model (kind `quota` or `rate`). `model` is a model of the app's live pool list, else `other`.
+  - *Where the flash-lite calls come from (1 Dec 2026, proved on `agy` 1.5.20 with a local stand-in gateway, no real account).* `agy acp` names a
+    conversation with a small call to a flash-lite model: no tools, a system prompt of about 660 characters ("conversation title generator"), the
+    first user message as its only content, one call for each new conversation (a loaded conversation does not repeat it). It goes out as
+    `/v1beta/models/<flash-lite id>:streamGenerateContent`, so on a pool app it counts against the flash-lite quota and not against the main model.
+    The env var `AGY_LLM_GATEWAY_TIER_FLASH_LITE=<model id>` moves that tier to another model (proved: the title call then goes to the named model;
+    `AGY_LLM_GATEWAY_TIER_FLASH` and `AGY_LLM_GATEWAY_TIER_PRO` exist for the other tiers). agy has no setting that turns the title call off. The T3 pod
+    launch env (`.cluster`, `agent-runtime`) is where the variable belongs; whether to set it, and to which model, is an owner choice.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
     `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
     the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
+### Gemini fixed vendor API surface (30 Nov 2026)
+
+Owner decision (30 Nov 2026): Gemini model API calls use the AIS base URL. Everything else goes direct. The pods hold no proxy
+variable and no Google token. The gateway is the sign-in and the usage meter of the vendor API. It is NOT a generic proxy.
+
+One table decides every path of a Gemini app: `SURFACE` in `src/gateway/gemini-surface.ts`. This section holds the same table
+(a test fails when the two differ; `bun run` the function `surfaceTableMarkdown` prints it). To move a family between PASS and
+REFUSE, change its row and its test. A path that no row matches is denied (default deny).
+
+**Upstream contract.** One origin only: the daily Code Assist host (`GEMINI_DAILY_BASE`, `/v1internal:<method>`). The credential is the
+selected member's OAuth access token (`Authorization: Bearer`). The gateway never uses an API key, never calls
+`generativelanguage.googleapis.com` and never restores the production Code Assist host. A second origin needs a new credential and owner
+approval. Upstream calls use `redirect: "manual"`: any 3xx answer is an upstream error (502, `upstream_redirect`), never followed and never
+relayed, so the member token cannot go to another host. The app token never goes upstream: it is read from `x-goog-api-key`,
+`Authorization: Bearer` or the `key` query parameter (only on a Gemini app) and removed. A public call goes out with its own headers only
+(content type, the Antigravity `User-Agent`, `Authorization`): the client's SDK headers, such as `x-goog-user-project`, stay at the gateway.
+
+| Client family | Upstream method and path | Envelope | Response | Usage |
+| --- | --- | --- | --- | --- |
+| `/{v1\|v1beta}/models/<m>:generateContent` | `POST /v1internal:generateContent` | `{project: member project, requestId, model: <m>, request: <client body>}`; the client body goes only under `request` | `{response: X}` becomes `X` | `usageMetadata` of `X` |
+| `/{v1\|v1beta}/models/<m>:streamGenerateContent` (with or without `alt=sse`) | `POST /v1internal:streamGenerateContent?alt=sse` (always SSE) | same | each SSE event `data: {response: X}` becomes `data: X` (event size bounded). Without `alt=sse` the gateway builds the JSON array `[X, ...]` from the events | last `usageMetadata` |
+| `/{v1\|v1beta}/models/<m>:countTokens` | `POST /v1internal:countTokens` | `{request: {model: "models/<m>", contents}}` | as the upstream answers | none; the model bound still applies |
+| `GET /{v1\|v1beta}/models`, `/models/<m>` (query `pageSize`, `pageToken` ignored) | `POST /v1internal:fetchAvailableModels` | `{project: member project}` | mapped to `{models: [{name: "models/<id>", ...}]}` | none |
+| `/v1internal:<allowed method>` (a client that speaks Code Assist, for example agy) | same method, same host | client envelope; `project` replaced by the member project | no unwrap | as for any model call |
+
+**Body rules.** `wrapGenerate` and `unwrapSseStream` are restored from commit 567308c038 (the native public form). The client body can not
+set an envelope key (`model`, `project`, `requestId`, `userAgent`, `requestType`, `enabledCreditTypes`): those keys are removed. The client
+`labels` field is dropped: client metadata, not proved to be accepted by the Cloud Code `request`. A body that names a stored resource is
+refused (403): `cachedContent` or `cached_content` (family `cachedContents`), `fileSearch`, `fileSearchStoreNames` or `retrieval` (family `corpora`),
+and any `fileData` or `file_data` part of `contents[].parts[]`, `systemInstruction.parts[]` or `functionResponse.parts[]` (family `files`, slug
+`unowned_file_reference`, 403, the URI is never echoed; `inlineData` stays allowed; a tool schema or function argument named `fileData` is not a
+file reference). Every entry is read, with no size limit; a nesting limit refuses (`file_scan_limit`, fail closed). A public body is sent as the parsed
+object, so what is checked is what is sent (a repeated key cannot hide a reference). On `/v1internal` only a `fileUri` that names a stored resource
+(`files/...`, `cachedContents/...`, `gs://`, value trimmed, key escapes decoded) is refused, with the same slug. That check reads the parsed JSON, so an
+escaped key is caught; a body with a repeated key is sent as the parsed object; every other Code Assist body passes as on main. An error event
+inside a 200 public stream is rebuilt like a public error body. The `countTokens` envelope is not proved live; an upstream refusal reaches the client as it is.
+The `streamGenerateContent` SDK framing: the Gemini SDKs (JavaScript, Python, Go) and the Gemini CLI send `alt=sse`; the JSON array form
+is the answer to a plain REST call without it (the public API documents it).
+
+**Model bound.** A PUBLIC model call (`/{v1|v1beta}/models/<m>:<method>`) must name a model in the app's live pool list: the same union list
+that `GET models` answers (`fetchAvailableModels` of the members, kept 30 s; the read has its own time limit; a list that cannot be read again
+is used for 10 minutes at most). There is no static list. An unknown model is 404 in Google error JSON. When no list can be read, the call is
+refused 503 (`model_list_unavailable`), never let through unchecked. A Code Assist call (`/v1internal:<method>`) has NO live model bound: it keeps
+the behaviour of main, because agy uses tab, command, image and other models there that the chat list does not hold, and a Code Assist
+`countTokens` body has no top-level model. Quota, holds, the member pick, the 401 refresh, the failover, suspension and the usage tap are the
+ones of a Code Assist call for both forms.
+
+**Code Assist (`/v1internal:<method>`).** Every method that main passes still passes, unchanged and never answered locally (thin proxy, no made-up
+answer): `writeTrajectoryAcls`, `recordCodeAssistMetrics` and `embedContent` included. Only two account writes are refused, `onboardUser` and
+`setCodeAssistGlobalUserSetting`. The agy path inventory of the fixture owner confirms this list; a method that agy needs and the table refuses is
+a one-row change. The "Request" and "Answer" paragraphs of "Routes served" above describe these calls.
+
+**Public errors.** An upstream error of a public call is rebuilt for the app: code, status name, a cleaned message (no link, email or project id),
+each `ErrorInfo` reason with its `quotaResetDelay`, and each `RetryInfo` delay. Other details and metadata values are dropped, so an app never
+sees member data. The gateway reads the raw upstream error first for the quota, hold and suspension decisions.
+
+**Usage.** An SSE frame is tapped as it streams. A JSON-array frame is tapped from the unwrapped SSE events before they become the array, and a
+JSON frame from a digest of the answer (`usageMetadata`, `modelVersion`, finish reasons, tool names). Tokens count when the client leaves
+mid-stream and for answers over the tap size limit.
+
+**Query key.** `?key=<app token>` works for Gemini SDKs, and the gateway removes it before its own logs and the upstream call. A proxy or
+ingress in front of the gateway may still write the URL to its access log, so clients should send `x-goog-api-key` instead.
+
+**Refusals.** Every refusal is a Google-shaped error with the family, a reason slug, a short reason sentence and the SANITISED path
+(app name and method kept; no query string; resource ids, model ids, file names, project ids, emails and tokens replaced by `{id}`).
+A refused known family is 403; an unknown path is 404 with family `unknown`. The request log line holds the same sanitised path,
+never the query. Reasons: stored resources (`files`, `cachedContents`, `batches`, `tunedModels`, `corpora`, `operations`) have no app owner;
+`account` calls (`onboardUser`, `setCodeAssistGlobalUserSetting`) change the member account; public `embeddings`, `predict` and `live` have no Code
+Assist path with its own quota. Public embeddings: no Code Assist embedding method is proved (the repository has none; the Gemini CLI client
+stubs it), so no PASS entry exists. On `/v1internal` an `embedContent` call passes as on main.
+
+**Surface table** (generated from `SURFACE`):
+
+| Verdict | Family | Method | Route | Upstream method | Enforcement |
+| --- | --- | --- | --- | --- | --- |
+| PASS | generate | POST | `/{v1\|v1beta}/models/{model}:generateContent` | `generateContent` | app token, member pick, live model bound, quota and failover, usage; body wrapped in the Cloud Code envelope with the member project; labels dropped |
+| PASS | stream | POST | `/{v1\|v1beta}/models/{model}:streamGenerateContent` | `streamGenerateContent?alt=sse` | app token, member pick, live model bound, quota and failover, usage; upstream is always SSE, the client gets SSE (alt=sse) or a JSON array |
+| PASS | count | POST | `/{v1\|v1beta}/models/{model}:countTokens` | `countTokens` | app token, member pick, live model bound; no usage tokens counted; no project in the envelope (contract table) |
+| PASS | models | GET | `/{v1\|v1beta}/models and /models (query pageSize, pageToken ignored)` | `fetchAvailableModels` | app token; the live pool list, never a static list |
+| PASS | model | GET | `/{v1\|v1beta}/models/{model} and /models/{model}` | `fetchAvailableModels` | app token; cut from the live pool list |
+| REFUSE | account | any | `/v1internal:onboardUser` | - | 403 `account_change`: This call changes the member account, so an app cannot make it. |
+| REFUSE | account | any | `/v1internal:setCodeAssistGlobalUserSetting` | - | 403 `account_change`: This call changes the member account settings, so an app cannot make it. |
+| PASS | ca-generate | POST | `/v1internal:generateContent` | `generateContent` | app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here) |
+| PASS | ca-stream | POST | `/v1internal:streamGenerateContent` | `streamGenerateContent` | app token, member pick, quota and failover, usage; member project put in the envelope; no live model bound (agy uses tab, command and image models here) |
+| PASS | ca-count | POST | `/v1internal:countTokens` | `countTokens` | app token, member pick; member project put in the envelope; no live model bound |
+| PASS | ca-models | POST | `/v1internal:fetchAvailableModels` | `fetchAvailableModels` | app token, member pick; read; no model bound |
+| PASS | ca-load | POST | `/v1internal:loadCodeAssist` | `loadCodeAssist` | app token, member pick; read; no model bound |
+| PASS | ca-quota | POST | `/v1internal:retrieveUserQuota` | `retrieveUserQuota` | app token, member pick; read; no model bound |
+| PASS | ca-quota-summary | POST | `/v1internal:retrieveUserQuotaSummary` | `retrieveUserQuotaSummary` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-admin | POST | `/v1internal:fetchAdminControls` | `fetchAdminControls` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-experiments | POST | `/v1internal:listExperiments` | `listExperiments` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-user-info | POST | `/v1internal:fetchUserInfo` | `fetchUserInfo` | app token, member pick; read (agy 1.5.20 capture, session start); no model bound |
+| PASS | ca-other | POST | `/v1internal:<any other method>` | `same method` | as on main: forwarded unchanged with the member token and project, member pick and quota; no local answer. Includes writeTrajectoryAcls, recordCodeAssistMetrics and embedContent. The agy path inventory of the fixture owner confirms the list of refused methods |
+| REFUSE | files | any | `/{version}/files/..., /upload/{version}/files` | - | 403 `stored_resource_files`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | cachedContents | any | `/{version}/cachedContents/...` | - | 403 `stored_resource_cached_contents`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | batches | any | `/{version}/batches/..., models/{model}:batchGenerateContent` | - | 403 `stored_resource_batches`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | batches | any | `/{version}/models/{model}:batchGenerateContent` | - | 403 `stored_resource_batches`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | tunedModels | any | `/{version}/tunedModels/...` | - | 403 `stored_resource_tuned_models`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | corpora | any | `/{version}/corpora/..., /{version}/fileSearchStores/...` | - | 403 `stored_resource_corpora`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | corpora | any | `/{version}/fileSearchStores/...` | - | 403 `stored_resource_corpora`: The gateway cannot tie a stored resource to an app owner, so apps cannot create or read it. |
+| REFUSE | operations | any | `/{version}/operations/..., /{version}/models/{model}/operations/...` | - | 403 `long_running_operations`: A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it. |
+| REFUSE | operations | any | `/{version}/models/{model}/operations/...` | - | 403 `long_running_operations`: A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it. |
+| REFUSE | operations | any | `/v1internal/operations/...` | - | 403 `long_running_operations`: A long-running operation is a stored resource with no app owner, so apps cannot poll or cancel it. |
+| REFUSE | embeddings | any | `/{version}/models/{model}:embedContent, :batchEmbedContents, :asyncBatchEmbedContent` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | embeddings | any | `(same)` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | embeddings | any | `(same)` | - | 403 `no_quota_path_embeddings`: Code Assist has no embedding method with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | predict | any | `/{version}/models/{model}:predict` | - | 403 `no_quota_path_predict`: Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | predict | any | `/{version}/models/{model}:predictLongRunning` | - | 403 `no_quota_path_predict`: Image and video generation (Imagen, Veo) has no Code Assist path with its own quota, so the gateway cannot enforce quota for it. |
+| REFUSE | live | any | `/ws/... (Live API, bidirectional WebSocket)` | - | 403 `no_quota_path_live`: The Live API is a WebSocket session that the gateway cannot meter or bound, so it is not served. |
+| REFUSE | unknown | any | any other path or method | - | 404 `unknown_path`: default deny |
+
+### Claude usage body: one parser and the raw body (row 24.471)
+
+- One reading rule for every path. `usageWindowsFromBody` (`src/identities/claude-usage-api.ts`) turns a provider usage body into the
+  session, week and per-model week windows. The top-level `five_hour` and `seven_day` fields win. `limits[]` (`session`, `weekly_all`)
+  fills a window the top level lacks. When both carry a figure, the top-level figure shows (the live rule since #520). Figures clamp to 0..100.
+  `parseUsageBody` (the direct read) and `windowsFromUsageBody` (`src/cli/limits/claude-limits.ts`: the saved copy, `ais limits` and the
+  console) both use it, so a saved copy gives the same windows as the direct read. Before this, the saved copy read only `limits[]`, and the week
+  flipped between two figures every 60 seconds. Other `limits[]` kinds follow as extra windows on the host list only.
+- The raw body. The direct read keeps the last provider body per member in `<cache>/claude-usage-body/<identity>.json` (mode 0600, random
+  temp name), next to the saved copy. `redactUsageBody` is an ALLOWLIST with a strict shape per key: numbers, flags, ISO times (at time keys only, at most 9 fraction digits) and
+  short labels (`kind`, `group`, `surface`, `currency` and the reason keys: lowercase snake_case; grant `label`: lowercase words joined by `-`;
+  model `display_name`: plain words). The weekly breakdown stays as numbers, times and labels only: `seven_day_breakdown.as_of` and `window_started_at` (time keys), `rows[].percent` and `percent_of_limit` (a JSON number, 0 to 1000, never a numeric string), `rows[].key` (the `kind` label shape) and `rows[].display_name` (the model `display_name` shape); `weekly_scoped_shares[].limit_index`, `used_percent_of_weekly` and `allowance_percent_of_weekly` (numbers). Any other key there stays redacted. They help to find why a member at `weekly_all` 100 can still serve turns. A label with a token-shaped word (long mixed letters and digits, long hex, capitals inside a word)
+  is replaced. An unknown key keeps only null, and its value becomes `"REDACTED"`. A key that names an identity or a credential (any case or camelCase) loses its
+  whole subtree. A key name stays only as short lowercase snake_case, otherwise it becomes `"REDACTED"`. No header is kept. A body over 32 KB (bytes) is dropped. The redaction runs before the write, again on read, again in the
+  admin route and again in the console.
+- Who gets the body. Only the gateway usage reading asks for it (`withProviderBody` in `fetchPoolUsage`), so it rides on the shared reading as
+  `providerBody` and `providerBodyAt` and every replica returns it. Every other caller of `fetchMemberUsage` gets none, and `poolStatus` strips
+  it, so `GET /api/claude-swap` and `ais swap status --json` never print it.
+- Access. The admin `GET /limits` row carries the body only with `?body=1` (admin token). The row always carries `noSessionLimit` when the
+  stored body shows no 5-hour window. The console asks for `?body=1` only on `GET /api/limits?tool=claude&raw=1`. No web page shows the body.
+
 ### Extra routes (`src/gateway/routes.ts`)
 
 These sit beside the plain pass-through. They use the same app key, pool, failover,
@@ -747,8 +961,9 @@ speech call is not a model call); the daily token cap does.
 - **grok, two upstream hosts** (`grokHostOf` and `grokHostRoute` in `src/gateway/routes.ts`).
   Grok 1.0.79 keeps each of its two base URL variables as it is and appends one path segment:
   `GROK_CLI_CHAT_PROXY_BASE_URL` is the chat proxy and `GROK_XAI_API_BASE_URL` the xAI API.
-  `ais gateway t3-instances sync` gives the ACP twin the values `<app URL>/cli-chat-proxy/v1`
-  and `<app URL>/xai/v1` (`src/t3/instances/sync.ts`). The app path prefix names the host:
+  `ais gateway t3-instances sync` gives the native `grok` instance only `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`
+  (`src/identities/t3-instance.ts`, grok branch). The launcher derives `GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1`
+  for the grok process; in a pod agent-run sets it. It must never be in the T3 entry (see "Grok twin removal"). The app path prefix names the host:
   `/xai/<rest>` goes to `https://api.x.ai/v1/<rest>` and `/cli-chat-proxy/<rest>` to
   `https://cli-chat-proxy.grok.com/v1/<rest>`. A `v1` segment of the client after the prefix is
   dropped, because each base holds its version. Under either prefix, `GET /models` (and
@@ -811,7 +1026,7 @@ speech call is not a model call); the daily token cap does.
   an `aisg_` token the gateway does not accept is 401 and never sent on. Other bearers are forwarded unchanged.
   No Google host is intercepted: the Antigravity CLI runs with `--cloud_code_endpoint=<gateway app URL>`, so every Code Assist
   call arrives at the gateway as a plain request. One block rule, no TLS and no certificate (`BLOCKED_CONNECT_HOSTS`, `AGY_PROXY_USER`
-  in `src/gateway/usage-proxy.ts`): the AIS sync gives agy the proxy URL `http://agy@<host:port>`, so its CONNECT carries
+  in `src/gateway/usage-proxy.ts`): an older workload that still uses the proxy sends
   `Proxy-Authorization: Basic` with the user `agy`. A CONNECT of that client to `www.googleapis.com`, `play.googleapis.com` or
   `oauth2.googleapis.com` is answered `502 Bad Gateway` and opens no tunnel: agy sends its bearer (the gateway app token in a pod)
   to `www.googleapis.com/oauth2/v2/userinfo` once per session, and agy tolerates the 502 and continues. Every other client of the
@@ -840,6 +1055,11 @@ speech call is not a model call); the daily token cap does.
   lines a second, no header value). The probe (`isProbeTarget`) is exempt by exact match only (loopback literal or `localhost`, and
   the gateway port) AND only when the client peer address is itself loopback; it dials the loopback literal. Any other loopback
   target, or the probe target from a non-loopback peer, is refused.
+  `::1` is refused with the label `loopback` (also when the proxy's own interface list holds it); the other refused addresses keep their labels.
+  **Refusal counter** (row 23.466): every refused CONNECT adds 1 to `ais_gateway_connect_refused_total{reason}` (also when its log line is
+  suppressed). The reasons are a fixed set (`CONNECT_REFUSAL_LABELS`): `private` (every refused address class), `node` (operator list and own
+  interfaces), `bad-host`, `agy-allowlist`, `agy-blocked`, `no-deny-list`, `unresolved` (the 502) and `other`. Every reason is present at 0 on a
+  replica that runs a CONNECT proxy, so an alert can use `increase()`; the series is absent when no CONNECT proxy is configured.
   **agy allowlist** (default deny): the proxy user `agy` may tunnel only to `AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS` (exact names or
   `*.suffix`, never an address; default EMPTY); any other host is `403`, and the three blocked hosts stay `502` even when listed (also in upper case or with one trailing dot; a host that is empty, still ends with a dot or holds `..` gets `400` `bad-host` for every client).
   Proof of the empty default (a probe run of agy 1.5.20 against a logging proxy that refuses every tunnel: its only tunnel request is
@@ -929,17 +1149,19 @@ under `~/.t3/gateway/` (`T3CODE_HOME` honoured), and reads the ZCode ACP launche
 - `opencode.json`: for each `provider.<p>` with `options.baseURL`, `options.apiKey` and a `models` map, the map becomes the
   gateway ids; an entry that stays keeps its keys and `name` follows the gateway. `{file:...}` and `{env:...}` in the key,
   base URL and headers are resolved as OpenCode does; the request sends the provider's headers (`x-opencode-session`).
-- ZCode personal provider config (JSON): for each `acpRegistry` instance in settings.json whose launcher exports
-  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, that file's gateway provider rule (an `api.baseUrl` with an `access.apiKey`) has its
+- ZCode personal provider config (JSON): for each `acpRegistry` instance in settings.json. A managed Z.ai instance (`t3-zai-<x>-acp`)
+  names its file by `ZCODE_HOME` (`<ZCODE_HOME>/v2/provider_config.json`); any other instance (one a user made, `t3-zcode-*`) by the
+  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` its launcher exports (a quoted path with spaces is read whole). Only the rule `ais-gateway`
+  is synced, and only when its `api.baseUrl` is on the gateway origin of the entry (`ZCODE_GATEWAY_URL`) or of `AIS_GATEWAY_PROXY_URL`:
+  the call carries the rule's key, so a vendor rule is never called and never rewritten. That rule has its
   `personalModelIds` and `modelOrder` set to the gateway ids, in gateway order. Its `providerModelRules` gain one entry per
   model: a rule that stays keeps its keys (`contextWindow` follows the gateway when the gateway gives one), a new model gets
   the gateway's context and output limits when present. Rules of other providers, `manualProviderModelRules` and every other
-  key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model.
+  key stay. A `defaultModelSelection` naming a model that is gone moves to the first gateway model. The file is written in the
+  encoding of the ZCode CLI (strict schema, both rule lists, its key order).
 
 Clients that list models themselves are not written. grok-build fetches the gateway list (`GET <xai base>/models`, the
-pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members). The glm-acp-agent advertises a built-in
-list (or `ACP_GLM_AVAILABLE_MODELS`), but T3 Code stores its key redacted in settings.json, so AIS cannot read a key to fetch
-that list. It is left as it is.
+pool union of the xAI host) into its own `models_cache.json`, and Codex fetches it through its CLI (the pool list is the union of the members).
 
 A list that cannot be read (network error, non-2xx such as an expired upstream key, empty list) leaves the file as it is.
 Files keep their mode. The host profile-sync daemon (`ais __profile_sync_daemon`) runs the sync at start and every
@@ -956,9 +1178,67 @@ Jev, typesafe or telemetry plugin, marketplace, hook or env key is copied. `ais 
 (`--source=<identity>|none`; `--like` only gives the binary path). `ais gateway t3-claude-sync [--check]` repairs or reports all homes;
 the profile-sync daemon runs the check every 10 minutes and logs drift (`src/shared/t3-claude-sync.ts`).
 
+### Z.ai in T3 Code: the ZCode CLI (`src/t3/instances/zcode.ts`, `applyZcode` in `sync.ts`)
+
+Owner order, 30 Nov 2026: every T3 provider except Gemini runs its real CLI, the gateway is only a proxy to the original API,
+all sign-in goes through it and AIS tracks all usage. For Z.ai the real CLI is ZCode (the headless CLI of the ZCode desktop app,
+3.18.2 in the cluster images), started through its ACP server `zcode-acp-server`. The earlier entry (`glm-acp-agent` from the T3
+registry, a community agent) is gone. The instance ids stay (`t3-zai-<x>-acp`), so the favourites, the audit and the cluster
+adapter map keep working; the sync rewrites an old entry in place (also with `--only-missing`) and leaves the old `sessions`
+folder on disk (and the `.gateway-token-sha` file of the old form: nothing reads it for a ZCode entry). The instances `t3-zcode-*`
+that a user made are never planned or changed, and the model sync reads only the rule `ais-gateway` on the gateway origin.
+The sync makes or moves an entry only after it has a model list (see "Provider file"), and on a host only when `zcode-acp` is installed.
+
+- **Entry.** `{driver: "acpRegistry", config: {source: "local", commandPath, commandArgs: []}, environment}`, no `agentId`.
+  Environment (none is a secret): `ZCODE_HOME=<folder>/.zcode`, `ZCODE_GATEWAY_URL=<proxy>/<app>` and
+  `ZCODE_ENDPOINT_ORIGIN=<proxy>/<app>` and `ZCODE_PROVIDER=ais-gateway` (pins the provider: the bridge otherwise picks its built-in vendor
+  default when the file lists no model). The ACP server reads `ZCODE_HOME` for its own files, and the ZCode backend honours it
+  only when the last segment is `.zcode` (otherwise the session database goes to the home folder of the user, shared by every
+  instance). `ZCODE_GATEWAY_URL` is what the cluster adapter reads to find the gateway app.
+- **Command.** A host gets the launcher `<folder>/zcode-launch` (mode 0755, written by the sync): it exports
+  `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` and `ZCODE_PROVIDER`, unsets the proxy variables (the call to the gateway is direct), shortens
+  a `TMPDIR` of more than 15 characters (the ZCode backend socket path must stay under 62 characters) and runs `zcode-acp server` by
+  the absolute path the sync found (the managed npm folder, then `PATH`; without it the sync skips the instance and keeps the old entry). When the sync also finds `zcode` (the same folders), the launcher exports it as `ZCODE_BIN`, because T3 starts the launcher with a `PATH` that lacks the managed folder; a pod writes no launcher and keeps the `zcode` of its image. `ais gateway t3-acp` then puts the relay in front of it (the
+  generic ZCode path); the sync keeps the relay's launcher as `commandPath` while it records this launcher as its original. A host
+  needs `zcode-acp` (the npm package `zcode-acp-server`) and the ZCode CLI: `ais upgrade` installs both at pinned versions when a Z.AI T3 instance exists (docs/agents/upgrade.md). A pod gets the
+  agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.
+- **Provider file.** `<folder>/.zcode/v2/provider_config.json` (mode 0600): provider `ais-gateway`, `access.type: "api-key"`
+  with the app token, `api.type: "anthropic-messages"` and `api.baseUrl: <proxy>/<app>`. ZCode then calls
+  `POST <proxy>/<app>/v1/messages` with the token, which every zai app serves whatever its style (`zaiPathFamily`), so no new
+  gateway app is needed. The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
+  output limits): the sync reads them when it is given `fetch` (the live sync is), and `ais gateway t3-models` and the profile-sync
+  daemon keep them equal later. When the gateway does not answer, the lists of a file that has models stay. A file with none makes no
+  entry and moves no old one (`skipped`): there is no built-in list, and the bridge would use a vendor default model. Other rules and keys
+  of the file stay. The file follows the strict schema of the ZCode CLI 3.18.2 (every object is `.strict()`; both `providerModelRules` and
+  `manualProviderModelRules` are required) and its own key order (`canonicalZcodeConfig`), so the CLI does not rewrite it. The CLI
+  writes the file with mode 0600 (temporary file, then rename), so a rewrite by the CLI never loosens the mode.
+  **Model list of a zai app (30 Nov 2026):** `routes.ts` `modelsRoute` sends `GET /models` and `GET /v1/models` of every zai app, either
+  style, to the vendor's OpenAI-compatible list (`.../api/coding/paas/v4/models`) with the app's own upstream key (Bearer for both
+  styles). That is the list the gateway checks (`models-check.ts`) and that OpenAI-style apps read every day; the Anthropic base
+  (`.../api/anthropic/v1/models`) was never seen to answer. A client of an Anthropic-style zai app therefore gets an OpenAI-shaped list
+  (`{data: [{id, ...}]}`, no `display_name`). Chat is unchanged (`POST /v1/messages` still goes to the Anthropic base). The list is the
+  vendor's own, never one that AIS makes up.
+- **`v2/config.json` is never written.** It is the legacy credentials file of ZCode. The quota client of the ACP server reads the
+  key from it and sends it to a Z.ai host (not to the gateway). Without that file the quota call fails before any request. A test
+  pins that the folder holds only `v2/provider_config.json`.
+- **Reasoning.** It is a separate ACP option, not a repeated model: the ACP server sends `configOptions` with id `thought` and
+  category `thought_level`, and the model option is `<provider>\<model>`. T3's generic ACP reasoning field uses it. The level list
+  per model is the fallback of the server (`low`, `high`, `max`) unless the provider file names levels; the sync writes none.
+- **The one call outside the provider.** At each backend start the ACP server asks `GET <origin>/api/v1/client/configs` (an
+  anonymous call that decides if the dynamic-workflow feature is on). `ZCODE_ENDPOINT_ORIGIN` points it at the gateway app. The
+  gateway answers 401 (`bad_token`: the call has no token), and the server then treats the gate as off (fail closed). So the
+  call never leaves the gateway, and no gateway route exists for it: a route would need an open path to a vendor host, or an
+  invented answer. The cost is one 401 row per backend start in the request log, and no dynamic-workflow commands in ZCode.
+- **Audit.** The provider file is the token evidence of the instance (`audit.ts`): its `api.baseUrl` must be the gateway host and
+  name the app, its key must carry the gateway prefix. `ZCODE_ENDPOINT_ORIGIN` is checked like a base URL and must be set. The audit also
+  fails when `.zcode/v2/config.json` exists, or when the provider file breaks the CLI schema (`zcodeProviderFileIssues`).
+- **Not proved yet (no live run was made):** the exact reasoning level list of a custom model, the session index tables of
+  `cli/db/db.sqlite`, whether the plugin marketplace and account calls of the CLI stay silent with egress denied, and the
+  telemetry switch `ZCODE_MODEL_TELEMETRY_ENABLED`. The cluster proves the egress with one session on a synthetic prompt.
+
 ### T3 Code ACP agents: a failed turn shows its error (`src/acp/`)
 
-T3 Code runs Kimi, Grok and Z.ai through ACP agents from its registry (`kimi-code`, `grok-build`, `glm-acp-agent`). It
+T3 Code runs Kimi through an ACP agent from its registry (`kimi-code`). Z.ai runs the ZCode CLI (see above, it was `glm-acp-agent` until 30 Nov 2026). Grok runs on T3's native `grok` driver (an earlier release also made an ACP twin on `grok-build`; the sync removes it). It
 shows a turn as failed, with a message, only when the agent answers `session/prompt` with a JSON-RPC error. Measured on
 18 Nov 2026 with each real agent against a stub provider:
 
@@ -1046,6 +1326,46 @@ directory (`~/.ais/t3/acp-<hash>`). T3 Code itself is not changed.
 - `ais gateway t3-acp --remove` takes the override out (a ZCode instance gets its original launcher back) and deletes the
   launchers.
 
+### Gemini (agy) usage limit: snooze and wake (row 24.507)
+
+Fault, 1 Dec 2026: a T3 Gemini thread (native `antigravity` driver, a `delegate_task` child) ended its run as "completed". Its final
+message was the gateway limit text. Nothing snoozed the thread or woke it at the reset, and the parent got the limit text as the result.
+
+Where the text comes from (measured with the real `agy` 1.5.20 against a stub gateway, 1 Dec 2026):
+
+- The gateway makes it: `limitMessage` in `src/gateway/native-limit.ts` (`You've hit your usage limit (AIS gateway: ...; resets ...). Resets at <ISO>Z.`),
+  sent as a Gemini-shaped `429 RESOURCE_EXHAUSTED` with a `RetryInfo` entry.
+- agy turns that answer into a chat message and ends the turn normally. The ACP stream holds
+  `agent_message_chunk` `"\n⚠ You've hit your usage limit (...). Resets at <ISO>Z.\n"` and then `{"stopReason":"end_turn"}`. There is no ACP error.
+- A Google-shaped `QUOTA_EXHAUSTED` answer does not help: agy then shows `You have exhausted your quota on this model.` with no reset time,
+  and still ends with `end_turn`. So the gateway answer shape cannot fix this.
+- T3's own native driver finds a failed agy turn only by reading agy's local session log (`<profile>/antigravity-acp/conversations/<session>.db`).
+  agy runs in an agent pod, and the T3 pod cannot read that file. T3 then sees `end_turn` and records a completed run. The log text
+  (`RESOURCE_EXHAUSTED (code 429): ...`) has no `quotaResetTimeStamp` or `retryDelay`, so T3 would have no reset time even with the file.
+
+The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for `ais __acp_relay agy ...`):
+
+- It keeps the tail of the message text of each open prompt. When the prompt ends with `end_turn` and the last line is the gateway
+  limit sentence (an optional `⚠`, `You've hit your <5-hour|weekly|usage|rate> limit ... Resets at <ISO>Z.`), the answer becomes a JSON-RPC error
+  (`-32603`, message is the limit sentence, `data.code` `usage_limit`, `data.resetAt`). T3 records a failed run, never a completed one.
+  A limit sentence in the middle of an answer, or without the reset, is never read.
+- **No chat text (1 Dec 2026).** The gateway already answers this case with an HTTP `429` Gemini error (`RESOURCE_EXHAUSTED` plus `RetryInfo` of
+  the reset), not a 200 stream, and agy 1.5.20 still turns it into chat text. So the relay holds back the chunks that start an agent message
+  while the text may still be the limit sentence (`mayBeLimitMessage`: a prefix of `You've hit your <kind> limit ... Resets at <ISO>Z.`, or the
+  whole sentence). Other text is released at once, with the chunks held so far, in order. When the turn then ends with the sentence as its last
+  line, the held chunks are dropped and T3 gets only the JSON-RPC error. Held chunks of any other turn end, a tool call or an agent exit are
+  written before the next line, so no text is lost.
+- The same call runs the snooze of row 5.246 (`src/acp/limit-snooze.ts`): `t3_thread_organize` snooze until the reset, and a `schedule_task`
+  resume at the reset plus 30 s, bound to the thread. A reset in the past, or more than 8 days away, snoozes and resumes nothing.
+- A child that a coordinator or person started (`relationshipToParent` `subagent` with `delegatedFrom` set, or a creation source other than `provider`)
+  keeps its resume: the resume goes to the child itself, and the parent gets the child's real result when the child finishes. Only a
+  provider-native subagent (made by the agent itself, creation source `provider`) loses the resume, because that resume would wake the parent.
+
+Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
+(`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
+the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
+That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
+
 ### Codex usage limits on a folder
 
 `ais gateway codex-home <dir>...` sets up Codex folders (CODEX_HOME, for example T3 Code's) that run through the gateway
@@ -1057,8 +1377,12 @@ so Codex and `codex app-server` show real limits. It reads the app from the fold
   non-empty signature segment: codex 0.145 rejects an empty one);
 - sets top-level `chatgpt_base_url = "<base>/<app>/backend-api"` in config.toml and `requires_openai_auth = true` on the
   provider, and removes `[model_providers.ais-gateway.auth]` (codex refuses provider auth combined with
-  `requires_openai_auth`); every other key survives; reruns change nothing;
+  `requires_openai_auth`);
+- sets `features.apps = false` for the gateway home. The placeholder login grants model and limit access through AIS.
+  The built-in ChatGPT Apps server needs a ChatGPT session. Direct Codex logins can still use their own Apps;
 - registers the folder in `~/.ais/gateway-codex-homes.json`.
+
+Run the command again for existing gateway homes. A full `ais gateway t3-instances sync` updates T3's managed Codex homes.
 
 `app add` and `app rotate` then rewrite `auth.json` in every registered folder of that app and report the count (never the
 token); a failure there is reported and never hides the minted-token message. `--check` writes nothing and reports each
@@ -1325,14 +1649,49 @@ Instance mapping. No instance id is listed in code or here: the pattern is defin
 | `<claude or codex>-pool` | claude, codex | `@pool` |
 | `t3-<claude, codex>-<identity>` | claude, codex | `<identity>` |
 | `t3-<kimi, zai>-<identity>-acp` | kimi, zai | `<identity>` |
-| `t3-grok-<identity>`, `t3-grok-<identity>-acp` | grok | `<identity>` |
+| `t3-grok-<identity>` (an old `-acp` twin still maps until the sync removes it) | grok | `<identity>` |
 | `t3-opencode-<identity>` | opencode | `<identity>` |
-| `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-grok-pool-acp`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
+| `t3-<kimi, zai>-pool-acp`, `t3-grok-pool`, `t3-opencode-pool` | kimi, zai, grok, opencode | `@pool` |
 | `claudeAgent`, `codex`, `t3-claude-kimi-*`, `t3-claude-zai-*` (retired), `t3-zcode-*`, any id that ends in `-usage` | none | not synced |
 
-Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi, Z.ai and Gemini use the ACP driver only (ids end in `-acp`). A Z.ai ACP instance uses the openai-style app of its pool or identity, because the glm-acp-agent speaks OpenAI chat completions and the gateway forwards by app style. When the list holds both styles for one pool or identity, the openai-style app wins the instance. When it holds only an Anthropic-style zai app, the plan still names the instance, so nothing removes it, and the sync reports it as skipped with the reason and changes nothing. Grok gets the built-in driver and the ACP twin. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
-The Grok ACP twin gets two base URLs, one per upstream host: `<app URL>/cli-chat-proxy/v1` for the chat proxy and
-`<app URL>/xai/v1` for the xAI API (see "grok, two upstream hosts" under "Extra routes").
+Provider instances from the live app list. `ais gateway t3-instances sync [--check]` reads `GET /apps` each time it runs and makes T3's `providerInstances` match it. Each active app of a known provider (claude, codex, grok, kimi, opencode, zai, gemini) gives its instances by the pattern above: a pool app (`agents-<provider>` for claude and codex, `t3-<provider>-pool` for the others) gives the pool instance, a pin app named `t3-<provider>-...` gives `t3-<provider>-<pinned identity>`. Kimi and Z.ai use ACP. A Z.ai ACP instance runs the ZCode CLI (`anthropic-messages`) and uses the anthropic-style app of its pool or identity, because the gateway forwards inference by app style. When the list holds both styles for one pool or identity, the anthropic-style app wins the instance. When it holds only an OpenAI-style zai app, the plan still names the instance, so nothing removes it, and the sync reports it as skipped with the reason and changes nothing. Gemini supports native and ACP modes as described above. Grok uses the native `grok` driver. A revoked or removed app drops its instances. Other instances (your own, ZCode, usage-only, T3's defaults) are never changed, and the retired `t3-claude-kimi-*` and `t3-claude-zai-*` entries are removed. The settings file is backed up on every change. An app with no token in `~/.secrets` is skipped and keeps its instance. An empty app list changes nothing. Nothing caches the list: the profile-sync daemon runs the command every 5 minutes, and a new pool app shows on the next run. In a pod, `--flavour=pod --token-dir=<mounted tokens>` uses the pod's agent binaries and reads each app token from a file.
+Order in T3 Code (pools first). T3 Code 0.1.7 has no order field and no collapse, hide or group flag for a provider instance. It sorts the provider list by display name. The key order of `providerInstances` in settings.json has no effect. Evidence from the T3 Code source (tag `v0.1.7`; every image of the cluster pins that version):
+- `apps/server/src/provider/providerStatusCache.ts`, `orderProviderSnapshots`: sorts by the driver rank (`BUILT_IN_DRIVER_ORDER`: codex, claudeAgent, cursor, grok, opencode, antigravity, fx, kiro, then other drivers by name), then `displayName.localeCompare`, then the instance id. `ProviderRegistry.ts` calls it on all three paths that publish the list. The registry builds its entries in key order, but this sort discards that order.
+- `apps/web/src/providerInstances.ts`: the client groups the instances by driver and puts the default instance (`claude`, `codex`, `grok`) first. It keeps the server order for the rest. A disabled default instance is hidden, so a pool is then the first visible entry. The kimi, zai, gemini and opencode-chat instances share the `acpRegistry` group.
+- Schema `ProviderInstanceConfig`: the fields are `driver`, `displayName`, `accentColor`, `environment`, `enabled`, `config`. There is no order, hidden, collapsed or group field, and the schema drops unknown keys. `enabled: false` hides an instance, but it also disables it, and the sync leaves `enabled` to the user, so AIS does not use it.
+- The Favourites view orders models by the instance order of the server list, so pool favourites lead with no change to `src/t3/favourites/*`.
+Owner decision (1 Dec 2026): the name does the ordering. Every pool instance has a leading star: `★ Pool (Claude)`, `★ Pool (Codex)`, `★ Pool (Grok)`, `★ Pool (Kimi)`, `★ Pool (Z.AI)`, `★ Pool (OpenCode Go)`, `★ Pool (Gemini)`. A pod also names its OpenCode chat entry `★ Pool (OpenCode Go) chat`. Identity entries have no star. A star sorts before every letter, and the pools of one driver sort together by name. A name that starts with punctuation (for example `(Work)` or `_work`) sorts before the star, because the T3 comparison puts punctuation before symbols. A user-chosen name of that kind therefore leads the list, ahead of the pools. T3 Code is not ours: do not change its sort. The earlier key reorder (`orderInstanceIds`, the `instance-order` item, PR #1054) had no effect and is removed. A sync never reorders keys now.
+The sync gives a new pool entry the starred name (`displayName` in `src/t3/instances/sync.ts`). An existing entry keeps its name, with one exception: an existing pool entry whose name equals the earlier generated name (`Pool (<Provider>)`, with ` chat` for the OpenCode chat entry) is renamed to the starred name. Any other name is the user's and stays. A pin is never renamed. The rename runs in a normal sync. It does not run with `--only-missing` for a Claude, Codex, Grok, Kimi, OpenCode or ZCode pool entry, because that flag leaves every existing field as it is. Two kinds are the exception (`applyInstance` in `src/t3/instances/sync.ts`, the first line): a Gemini entry (ACP and native) and a Z.AI entry of the earlier GLM kind (`glm-acp-agent`) are always applied, so `--only-missing` still renames them. The pod sync of the cluster chart runs without `--only-missing`. The 5-minute daemon run applies it to a host. The cluster chart (`DynacomSolutions/.cluster`, `t3-cluster/k8s/values.yaml`) also seeds `claude-pool` and `codex-pool` with the starred names, so the seed and the sync agree. T3 reloads the file by itself. T3 Code has no way to collapse the pinned instances by default: that needs a T3 Code change (a per-instance flag in `ProviderInstanceConfig`, for example `collapsed`, a user-set value that wins, and a "more" row in the sidebar of `ProviderModelPicker`).
+
+The native Grok instance holds `GROK_HOME`, `GROK_AUTH_PATH` (host only) and `GROK_XAI_API_BASE_URL=<app URL>/xai/v1`. Its launcher
+reads the gateway app token from `$GROK_HOME/token`, exports it as `XAI_API_KEY`, and derives
+`GROK_CLI_CHAT_PROXY_BASE_URL=<app URL>/cli-chat-proxy/v1` from the xAI URL for the grok process only (see "grok, two upstream hosts"
+under "Extra routes"). No vendor token is stored.
+
+T3 keeps its Grok limit panel (owner order, 30 Nov 2026: "not negotiable"). T3 0.1.7 `readGrokCredential` reads `$GROK_HOME/auth.json`
+and calls `cli-chat-proxy.grok.com/v1/billing`, which the T3 server preload sends to the gateway (`src/gateway/usage-proxy.ts`). It returns early,
+and the panel stays empty, when the instance environment holds any name of `GROK_BLOCKING_ENV` (`XAI_API_KEY`,
+`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_MODELS_BASE_URL`, `GROK_AUTH`, `GROK_OIDC_*`, `GROK_OAUTH2_*`, and others), or when `$GROK_HOME/config.toml` sets
+`auth`, `grok_com_config` or `endpoints`. So none of those names may be in a native grok entry (a test pins it), and `ais gateway t3-usage`
+reports a `config.toml` with those keys as a problem. `src/identities/t3-usage-credentials.ts` writes `auth.json` with the gateway
+token. It runs in the sync for both flavours: a pod gives the token through `tokenFor` or `tokenDir` and needs no secrets file. In a pod the
+live token source comes first, and an old folder `token` of an earlier sync (a persistent mount) is removed, because it is stale after the token
+window and T3's billing call would get a 401 (a dry run reports it as out of date).
+Owners also see Grok limits with `ais limits --tool=grok` and in the AIS console (`src/cli/limits/grok-limits.ts`, `src/server/gateway-usage.ts`).
+
+Grok twin removal (owner order, 30 Nov 2026). T3 runs Grok on its native `grok` driver only. The sync removes a leftover
+`t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
+"more than half" guard, because the native instance proves the app list holds that app. If the twin was enabled, the native instance
+becomes enabled in the same run, because the user ran Grok through the twin. After that run the native `enabled` flag is the
+user's. A check run reports the carry-over. A twin is an entry with driver `acpRegistry` and agent `grok-build` (an entry named `*-acp` with another
+driver is the user's own and is never removed). A twin stays, and the run reports "kept", when its native instance is planned but
+skipped or failed, or left "current" by `--only-missing` (that mode repairs nothing, so it is no replacement). When the native instance
+is not planned, `twinOf` is undefined and the twin is an ordinary stale id under the "more than half" size guard. For Gemini, `--only-missing` still repairs the chosen entry and removes prohibited values from any retained twin. A full sync retires the twin after the replacement is ready.
+
+Grok in a pod (`flavour: "pod"`). The entry names the agent-run `grok` shim in the binary directory (default `/opt/t3-agents/default/grok`)
+directly. No launcher, no folder token file and no `XAI_API_KEY`: agent-run sets the gateway URL and login in the agent pod, and the
+pod's own values win, including `GROK_CLI_CHAT_PROXY_BASE_URL`. The entry environment holds `GROK_HOME` and `GROK_XAI_API_BASE_URL` only,
+with no sensitive value.
 
 Instances token. A pod must not hold the admin token and needs no sealed token per app. The gateway accepts a derived `t3-instances` bearer token on two routes only: `GET /apps` (a reduced view: name, namespace, provider, style, state, target; never owner, models, limits or token data) and `POST /apps/<app>/instance-token`. Every other route answers 401 to it. The token is `HMAC-SHA256(adminToken, "ais-t3-instances-v1")` as hex (`src/gateway/instances-token.ts`); `ais gateway instances-token` prints it. The second route returns the token that the instance uses for that app. The gateway stores hashes only, so the token is derived from the admin token, the app and a 7 day window: the first call in a window adds its hash with an expiry of the window end plus 1 day, later calls in the window return the same token, and the next window gets a new one (every sync run asks again, so a token never runs out). Minted tokens have a prefix that starts with `z`, which the gateway never gives to other tokens. Rotating the app (`POST /apps/<app>/tokens`) caps every minted token at the rotation overlap and changes the next mint (the derivation holds the number of the app's own tokens), so after a leak rotate the app. Rotating the admin token also stops every derived token. A mint deletes the expired minted records of the app. Other tokens of the app are not touched. The route refuses an app outside `AIS_GATEWAY_INSTANCES_NAMESPACES` (default `dev`, empty turns the scope off), or an app that no T3 instance maps to, with 403, and the scope's `GET /apps` lists only those namespaces, answers 404 for a revoked or unknown app, and logs one JSON line per read (event `instance-token`, app, outcome, prefix; never the token). With `AIS_GATEWAY_INSTANCES_TOKEN` set, `ais gateway t3-instances sync` reads the list and every app token from the gateway at each run and writes them to `--token-dir` (mode 0600). The Kimi folder `config.toml` follows a changed token: only `base_url` and `api_key` of `[providers.gateway]` change, the model lines stay.
 

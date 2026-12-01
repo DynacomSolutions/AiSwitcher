@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
 import type { GatewayApp } from "../../src/t3/instances/plan.ts";
+import { TOKEN_STAMP_FILE, tokenStamp } from "../../src/t3/instances/stamp.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
 const ROOT = "https://gw.example/gateway";
@@ -115,20 +116,26 @@ describe("T3 instance audit, codex", () => {
 });
 
 describe("T3 instance audit, redacted keys", () => {
-  const ZAI: GatewayApp = { name: "agents-zai", provider: "zai", style: "openai", target: { kind: "pool" }, state: "active" };
+  const ZAI: GatewayApp = { name: "agents-zai", provider: "zai", style: "anthropic", target: { kind: "pool" }, state: "active" };
   const KEY = "aisg_SYNTHETIC_FIXTURE_zai";
   const id = "t3-zai-pool-acp";
   const folder = () => join(home, ".t3", "gateway", id);
   const run = (extra: Partial<Parameters<typeof auditT3Instances>[0]> = {}) => auditT3Instances({ apps: [ZAI], gatewayRoot: ROOT, home, env: {}, secretsPath: store, ...extra });
 
-  /** A host instance as T3 leaves it: the key entry is redacted, and no plaintext key is left in the folder. */
+  /**
+   * An instance whose key entry T3 redacted, and no plaintext key is left in the folder. The sync makes no sensitive entry now (the
+   * ZCode form keeps the key in the provider file), so the redacted entry and its hash file are made here, as an older form left them.
+   */
   async function redacted(): Promise<void> {
     await writeFile(store, `AIS_GATEWAY_APP_AGENTS_ZAI_TOKEN=${KEY}\n`);
-    await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: store, gatewayRoot: ROOT });
+    // A pod run needs no zcode-acp on the host; the gateway list gives the entry its models.
+    const fetchImpl = (async () => Response.json({ data: [{ id: "model-a" }] })) as unknown as typeof fetch;
+    await syncT3Instances({ apps: [ZAI], home, env: {}, secretsPath: store, gatewayRoot: ROOT, flavour: "pod", binaryDir: "/opt/agents", fetch: fetchImpl });
     const s = JSON.parse(await readFile(settingsPath(), "utf8"));
-    s.providerInstances[id].environment = s.providerInstances[id].environment.map((e: { name: string }) => (e.name === "Z_AI_API_KEY" ? { name: e.name, value: "", sensitive: true, valueRedacted: true } : e));
+    s.providerInstances[id].environment.push({ name: "Z_AI_API_KEY", value: "", sensitive: true, valueRedacted: true });
     await writeFile(settingsPath(), JSON.stringify(s));
-    await rm(join(folder(), "token"), { force: true });
+    await rm(join(folder(), ".zcode"), { recursive: true, force: true });
+    await writeFile(join(folder(), TOKEN_STAMP_FILE), `${tokenStamp(KEY)}\n`);
   }
 
   test("a redacted key is proved by the hash of the current token", async () => {
@@ -137,7 +144,7 @@ describe("T3 instance audit, redacted keys", () => {
   });
   test("a redacted key with no hash file is unverified, not a pass", async () => {
     await redacted();
-    await rm(join(folder(), ".gateway-token-sha"));
+    await rm(join(folder(), TOKEN_STAMP_FILE));
     const [row] = await run();
     expect(row!.verdict).toBe("unverified");
     expect(row!.tokenSource).toBe("none");

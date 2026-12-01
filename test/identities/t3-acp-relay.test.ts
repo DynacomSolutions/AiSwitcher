@@ -369,7 +369,7 @@ test("zcode: the model-list sync still finds the config through the generated la
   const rule = { providerId: "ais-gateway", config: { personalModelIds: ["glm-old"], modelOrder: ["glm-old"], access: { type: "api-key", apiKey: "aisg_SYNTHETIC_FIXTURE_zcode" }, api: { type: "openai-chat-completions", baseUrl: "https://gw.example.test/gateway/t3-zai/v1" } } };
   await writeFile(configFile, JSON.stringify({ schemaVersion: 1, config: { providerConfigRules: { providerRules: [rule] }, modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] }, defaultModelSelection: { providerId: "ais-gateway", modelId: "glm-old" } } }));
   const fetchStub = (async () => new Response(JSON.stringify({ data: [{ id: "glm-5.3" }] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
-  const results = await syncT3GatewayModels({ home: h.home, env: {}, fetch: fetchStub });
+  const results = await syncT3GatewayModels({ home: h.home, env: { AIS_GATEWAY_PROXY_URL: "https://gw.example.test/gateway" }, fetch: fetchStub });
   expect(results.map((x) => [x.provider, x.status])).toEqual([["ais-gateway", "updated"]]);
   expect(JSON.parse(await readFile(configFile, "utf8")).config.providerConfigRules.providerRules[0].config.personalModelIds).toEqual(["glm-5.3"]);
 });

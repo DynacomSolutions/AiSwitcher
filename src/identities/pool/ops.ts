@@ -35,6 +35,22 @@ export function chooseBest(
   return ranked[0]?.name;
 }
 
+export const DEFAULT_RESERVE_PERCENT = 100;
+
+/** Choose from eligible gateway members. A missing usage figure stays eligible after the known options. */
+export function chooseGatewayPoolMember(
+  rows: Array<{ name: string; usage?: PoolUsage }>,
+  options: { reservePercent?: number; allowFull?: boolean; canUseCredits?: (usage: PoolUsage) => boolean } = {},
+): string | undefined {
+  const reserve = options.reservePercent ?? DEFAULT_RESERVE_PERCENT;
+  // At 100% the member needs credits or explicit permission to serve.
+  const known = chooseBest(rows, { belowPercent: Math.min(reserve, 99.999), requireKnown: true });
+  if (known) return known;
+  const full = rows.filter((r) => (r.usage?.maxUtilization ?? -1) >= 100);
+  const available = full.filter((r) => options.allowFull || (r.usage && options.canUseCredits?.(r.usage)));
+  return chooseBest(available, { belowPercent: 100.001, requireKnown: true }) ?? rows.find((r) => r.usage === undefined)?.name;
+}
+
 export interface PoolOpsDeps<U extends PoolUsage = PoolUsage> {
   registryPath?: string;
   ledgerPath?: string;
@@ -42,8 +58,16 @@ export interface PoolOpsDeps<U extends PoolUsage = PoolUsage> {
   fetchUsage?: (member: Identity) => Promise<U>;
 }
 
+/** A usage reading without the raw provider body: pool rows reach `ais swap status --json` and `GET /api/claude-swap`, which never carry it. */
+function withoutProviderBody<U extends PoolUsage>(usage: U): U {
+  if (!("providerBody" in usage) && !("providerBodyAt" in usage)) return usage;
+  const { providerBody: _body, providerBodyAt: _at, ...rest } = usage;
+  return rest as U;
+}
+
 function usageOf<U extends PoolUsage>(adapter: PoolAdapter<U>, deps: PoolOpsDeps<U>) {
-  return deps.fetchUsage ?? ((member: Identity) => adapter.fetchUsage(member, deps));
+  const read = deps.fetchUsage ?? ((member: Identity) => adapter.fetchUsage(member, deps));
+  return async (member: Identity): Promise<U> => withoutProviderBody(await read(member));
 }
 
 async function load(adapter: PoolAdapter<any>, deps: PoolOpsDeps<any>, poolKey: string | undefined) {

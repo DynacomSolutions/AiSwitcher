@@ -63,12 +63,11 @@ describe("the Gemini agent-pool row", () => {
     expect(geminiPoolActive(mapped)).toBe("sample-a");
   });
 
-  test("a pool with no member row is no pool, and no member has a figure: no active member is named", () => {
+  test("a pool without figures shows the eligible fallback member", () => {
     expect(geminiPoolRow([])).toBeUndefined();
     expect(withGeminiPoolRow([])).toEqual([]);
     const only = [{ toolName: "gemini", provider: "google", identity: { name: MEMBER, label: MEMBER, configDir: "" }, windows: [], status: "unavailable", gatewayPoolMember: true }] as unknown as ToolLimitResult[];
-    expect(geminiPoolRow(only)!.identity.swapPool).toEqual({ accounts: [MEMBER] });
-    expect(geminiPoolRow(only)!.error).toContain("none has a figure yet");
+    expect(geminiPoolRow(only)!.identity.swapPool).toEqual({ accounts: [MEMBER], active: MEMBER });
   });
 
   test("adds the row once and never for another provider", () => {

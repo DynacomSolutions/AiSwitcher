@@ -7,7 +7,7 @@ import { expandPath } from "../identities/match.ts";
 import { allowedAccounts, findPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
-import { CLAUDE_CONFIG, CODEX_CONFIG } from "../identities/tool-configs.ts";
+import { BROWSER_REGISTRIES, type BrowserTool } from "./clients.ts";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { chatNameResolver, type ChatTool } from "./chat-name.ts";
 import { agentSessionId, sessionName } from "./session-label.ts";
@@ -198,7 +198,8 @@ export async function readTokenFile(dir: string): Promise<string | undefined> {
 
 /** Active member of swap pool `poolName` (read fresh from the registry) and its token. */
 export async function resolvePoolAuth(poolName: string, tool: string, registryPath?: string): Promise<{ identity?: string; token?: string; error?: string }> {
-  const cfg = tool === "codex" ? CODEX_CONFIG : CLAUDE_CONFIG;
+  const cfg = BROWSER_REGISTRIES[tool as BrowserTool];
+  if (!cfg) return { error: `internal: no identity registry for ${tool}` };
   let file;
   try {
     file = await loadIdentitiesFile(registryPath ?? cfg.identitiesJsonPath);

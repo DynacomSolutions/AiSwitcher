@@ -141,3 +141,17 @@ describe("loadGatewayUsageHistory", () => {
     expect(out).toEqual({ configured: true, rows: [], error: "admin answered 500" });
   }));
 });
+
+describe("imported history of a removed provider", () => {
+  test("ali history rows build no usage row, other providers stay", () => {
+    const base = { generation: "2026-11-19T00:00:00.000Z", day: null, model: "SYNTHETIC_FIXTURE-model", inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 3, estCostUsd: 1, firstDay: "2026-11-01", lastDay: "2026-11-02", zone: ZONE };
+    const rows = historyHostRows({
+      configured: true,
+      rows: [
+        { ...base, source: "host-snapshot-models", provider: "ali", identity: "m1" },
+        { ...base, source: "host-snapshot-models", provider: "codex", identity: "c1" },
+      ],
+    });
+    expect(rows.map((r) => `${r.provider}/${r.identity.name}`)).toEqual(["openai/c1"]);
+  });
+});

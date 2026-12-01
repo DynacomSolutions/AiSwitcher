@@ -7,10 +7,12 @@ import { applyBlock, codexBlock, hasForeignEntry, runCodexConfig, stripBlock } f
 const root = mkdtempSync(join(tmpdir(), "ais-codex-config-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const GW = "https://gw.example.test/gateway";
-const deps = (out: string[]) => ({ gatewayUrl: async () => GW, aisBinary: () => "/bin/ais", defaultHomes: async () => [], out: (l: string) => out.push(l) });
+const known: string[] = [];
+const deps = (out: string[]) => ({ gatewayUrl: async () => GW, aisBinary: () => "/bin/ais", defaultHomes: async () => [], registryDirs: async () => known, out: (l: string) => out.push(l) });
 const home = (name: string, text?: string): string => {
   const d = join(root, name);
   mkdirSync(d, { recursive: true });
+  known.push(d);
   if (text !== undefined) writeFileSync(join(d, "config.toml"), text);
   return d;
 };
@@ -52,14 +54,19 @@ test("shell-quotes paths with spaces and quotes", () => {
   expect(cmd).toBe("'/my bin/ais' browser headers --tool=codex --config-dir='/h/it'\\''s here'");
 });
 
-test("skips folders that are missing, not Codex, Kimi, Z.ai or have an own entry, and goes on", async () => {
+test("skips folders that are missing, not Codex or have an own entry, and goes on; a folder of another provider is a usage error", async () => {
   const good = home("good", 'model = "m"\n');
   const missing = join(root, "missing");
   const plain = home("plain-dir");
-  const kimi = home("t3-kimi-pool-acp", "x = 1\n");
+  const kimi = join(root, "t3-kimi-pool-acp");
+  mkdirSync(kimi, { recursive: true });
+  writeFileSync(join(kimi, "config.toml"), "x = 1\n");
   const own = home("own", '[mcp_servers.ais-browser]\ncommand = "x"\n');
   const out: string[] = [];
-  expect(await runCodexConfig([missing, plain, kimi, own, good], {}, deps(out))).toBe(false);
+  known.push(missing);
+  await expect(runCodexConfig([kimi, good], {}, deps(out))).rejects.toThrow(/does not belong/);
+  expect(readFileSync(join(good, "config.toml"), "utf8")).toBe('model = "m"\n');
+  expect(await runCodexConfig([missing, plain, own, good], {}, deps(out))).toBe(false);
   expect(readFileSync(join(good, "config.toml"), "utf8")).toContain("browser/mcp");
   expect(() => readFileSync(join(missing, "config.toml"))).toThrow();
   expect(() => readFileSync(join(plain, "config.toml"))).toThrow();

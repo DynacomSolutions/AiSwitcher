@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { favToKey, instanceToAis, keyToFav, mappedKeys, type MapContext } from "../../src/t3/favourites/mapping.ts";
+import { favToKey, instanceCandidates, instanceToAis, keyToFav, mappedKeys, type MapContext } from "../../src/t3/favourites/mapping.ts";
 import { POOL_IDENTITY } from "../../src/browser/chat-protocol.ts";
 import { CLAUDE_POOL, CODEX_POOL, INSTANCES, key, names, poolKey } from "./favourites-fixtures.ts";
 
@@ -66,8 +66,8 @@ describe("favourites", () => {
     expect(keyToFav(key("m"), ctx())).toEqual({ provider: "t3-claude-work", model: "m" });
     expect(keyToFav(poolKey("m"), ctx())).toEqual({ provider: CLAUDE_POOL, model: "m" });
     expect(keyToFav(key("m", "work", "grok"), ctx())).toEqual({ provider: "t3-grok-work", model: "m" });
-    // Without the driver instance the ACP twin holds it.
-    expect(keyToFav(key("m", "work", "grok"), ctx(["t3-grok-work-acp"]))).toEqual({ provider: "t3-grok-work-acp", model: "m" });
+    // Grok has no ACP twin any more: a leftover twin id is not a target.
+    expect(keyToFav(key("m", "work", "grok"), ctx(["t3-grok-work-acp"]))).toBeUndefined();
     expect(keyToFav(key("m", "work", "kimi"), ctx())).toEqual({ provider: "t3-kimi-work-acp", model: "m" });
     expect(keyToFav(key("m", "work", "zai"), ctx())).toEqual({ provider: "t3-zai-work-acp", model: "m" });
     expect(keyToFav(key("m", "work", "opencode"), ctx())).toEqual({ provider: "t3-opencode-work", model: "m" });
@@ -99,7 +99,7 @@ describe("every instance form of all six providers", () => {
       case "codex": return [`t3-codex-${who}`];
       case "kimi": return [`t3-kimi-${who}-acp`];
       case "zai": return [`t3-zai-${who}-acp`];
-      case "grok": return [`t3-grok-${who}`, `t3-grok-${who}-acp`];
+      case "grok": return [`t3-grok-${who}`];
       case "opencode": return [`t3-opencode-${who}`];
     }
   };
@@ -124,7 +124,7 @@ describe("every instance form of all six providers", () => {
     expect(favToKey({ provider: ["t3", "codex", "pool"].join("-"), model: "m" })).toEqual(poolKey("m", "codex"));
   });
 
-  test("a grok pool favourite on both of its instances is one key", () => {
+  test("a grok pool favourite on the native instance and on a leftover ACP twin is one key", () => {
     expect(mappedKeys([{ provider: "t3-grok-pool", model: "g" }, { provider: "t3-grok-pool-acp", model: "g" }])).toEqual([poolKey("g", "grok")]);
   });
 });
@@ -134,4 +134,37 @@ test("an identity with characters beyond letters, digits, dot, dash and undersco
   expect(_toAis("t3-claude-a+b")).toEqual({ provider: "claude", identity: "a+b" });
   expect(_toAis("t3-kimi-team:eu-acp")).toEqual({ provider: "kimi", identity: "team:eu" });
   expect(_toFav({ provider: "claude", identity: "a+b", model: "m" }, { instances: new Set(["t3-claude-a+b"]) })).toEqual({ provider: "t3-claude-a+b", model: "m" });
+});
+
+describe("gemini: the -acp id and the native id (no suffix) map the same way", () => {
+  // Gemini is not a chat provider of the side panel, so `favToKey` leaves it out for both forms, as it did for `-acp` before.
+  const asChat = (provider: string, identity: string) => ({ provider, identity, model: "m" }) as never;
+  test.each([["t3-gemini-work-acp", "work"], ["t3-gemini-work", "work"], ["t3-gemini-a-b-acp", "a-b"], ["t3-gemini-a-b", "a-b"]])("%s is gemini / %s", (id, identity) => {
+    expect(instanceToAis(id, names())).toEqual({ provider: "gemini", identity } as never);
+  });
+  test("the pool instance of both forms is the fixed pool identity", () => {
+    for (const id of ["t3-gemini-pool-acp", "t3-gemini-pool"]) expect(instanceToAis(id)).toEqual({ provider: "gemini", identity: POOL_IDENTITY } as never);
+  });
+  test("an identity or the pool has both candidate ids, the -acp id first", () => {
+    expect(instanceCandidates("gemini" as never, "work")).toEqual(["t3-gemini-work-acp", "t3-gemini-work"]);
+    expect(instanceCandidates("gemini" as never, POOL_IDENTITY)).toEqual(["t3-gemini-pool-acp", "t3-gemini-pool"]);
+  });
+  test("a key goes to the form that exists on this host", () => {
+    expect(keyToFav(asChat("gemini", "work"), ctx(["t3-gemini-work"]))).toEqual({ provider: "t3-gemini-work", model: "m" });
+    expect(keyToFav(asChat("gemini", "work"), ctx(["t3-gemini-work-acp"]))).toEqual({ provider: "t3-gemini-work-acp", model: "m" });
+    expect(keyToFav(asChat("gemini", POOL_IDENTITY), ctx(["t3-gemini-pool"]))).toEqual({ provider: "t3-gemini-pool", model: "m" });
+    expect(keyToFav(asChat("gemini", "work"), ctx([]))).toBeUndefined();
+  });
+  test("both directions agree for both forms", () => {
+    for (const id of ["t3-gemini-work", "t3-gemini-work-acp", "t3-gemini-pool", "t3-gemini-pool-acp"]) {
+      const a = instanceToAis(id)!;
+      expect(keyToFav({ ...a, model: "m" } as never, ctx([id]))).toEqual({ provider: id, model: "m" });
+    }
+  });
+  test("no other tool changes: kimi and zai without -acp stay unmapped, a gemini usage twin stays unmapped", () => {
+    for (const id of ["t3-kimi-work", "t3-zai-work", "t3-gemini-work-usage", "t3-gemini-"]) expect(instanceToAis(id, names())).toBeUndefined();
+  });
+  test("a gemini favourite is not a chat-provider key, in either form", () => {
+    for (const provider of ["t3-gemini-work", "t3-gemini-work-acp"]) expect(favToKey({ provider, model: "m" }, names())).toBeUndefined();
+  });
 });

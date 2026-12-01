@@ -856,6 +856,11 @@ npm's broad allow-all switch. `ais update` remains separate: it updates the AIS 
 binaries themselves. When multiple shims share an identical physical
 installer, `ais upgrade` runs it once and reuses that result for each alias.
 
+Every gateway provider ships its CLI. Besides the tools above, `ais upgrade` installs two pinned CLIs when a T3 Code instance needs
+them: the Antigravity CLI `agy` (Gemini) and the ZCode CLI with its ACP server `zcode-acp-server` (Z.AI). Each is an exact,
+checksummed release (never "latest") on `linux-x64`, and the row fails unless `--version` reports the pin. `ais upgrade --pins` prints
+the pins as JSON, so that the cluster images can use the same versions.
+
 `claude`'s, `codex`'s, `grok`'s, `kimi`'s, and `zai`'s `identities.json`
 are independent registries, so `--tool=claude|codex|grok|kimi|zai|pi` is always
 required for `create` (the name doesn't exist yet in any of them) — but every

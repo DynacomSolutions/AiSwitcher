@@ -15,8 +15,9 @@ export interface MapContext {
 
 /**
  * The T3 provider instance ids AIS makes follow one pattern, defined in `src/t3/instances/plan.ts` (no id is listed here):
- * `<claude|codex>-pool` and `t3-<claude|codex>-<identity>`, `t3-<opencode>-<pool|identity>`, `t3-grok-<pool|identity>` with the ACP
- * twin `-acp`, `t3-<kimi|zai>-<pool|identity>-acp`.
+ * `<claude|codex>-pool` and `t3-<claude|codex>-<identity>`, `t3-<opencode>-<pool|identity>`, `t3-grok-<pool|identity>` (native driver only;
+ * the earlier ACP twin `-acp` still maps to its Grok identity until the sync removes it), `t3-<kimi|zai>-<pool|identity>-acp`,
+ * `t3-gemini-<pool|identity>` with or without `-acp` (the native `antigravity` form has no suffix; both parse).
  *
  * A pool instance maps to the same AIS identity on every host and pod, `POOL_IDENTITY`, whatever the pool is called. No pool name is read.
  *

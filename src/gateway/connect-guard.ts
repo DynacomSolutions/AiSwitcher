@@ -190,14 +190,16 @@ function classifyV4(b: ArrayLike<number>, deny: readonly Cidr[]): string | undef
 /** Why a parsed address may not be a destination, or undefined when it may. `b` is 4 or 16 bytes. */
 export function refusalReason(b: Uint8Array, deny: readonly Cidr[] = []): string | undefined {
   if (b.length === 4) return classifyV4(b, deny);
-  if (inDenyList(b, deny)) return "denied-address";
   const zeros = (n: number): boolean => b.subarray(0, n).every((x) => x === 0);
+  // Loopback is named before the operator list: the proxy's own `::1` interface is in that list, and the label must still say loopback.
+  if (zeros(15) && b[15] === 1) return "loopback";
+  if (inDenyList(b, deny)) return "denied-address";
   // IPv4-mapped: judged by the embedded IPv4 address.
   if (zeros(10) && b[10] === 0xff && b[11] === 0xff) {
     const why = classifyV4(b.subarray(12), deny);
     return why ? `ipv4-mapped ${why}` : undefined;
   }
-  // The "::/96" block: unspecified, loopback and the deprecated IPv4-compatible form.
+  // The rest of the "::/96" block: unspecified and the deprecated IPv4-compatible form.
   if (zeros(12)) return "unspecified-or-loopback";
   // NAT64 well-known prefix: judged by the embedded IPv4 address. The local-use NAT64 block is refused.
   if (prefixMatch(b, [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0], 96)) {
@@ -244,6 +246,33 @@ export function parseConnectHost(raw: string): ParsedHost {
 export type Verdict =
   | { ok: true; addresses: string[] }
   | { ok: false; status: 403 | 502; reason: string };
+
+/** Fixed label set of `ais_gateway_connect_refused_total`; `other` is the overflow label. */
+export const CONNECT_REFUSAL_LABELS = ["private", "node", "bad-host", "agy-allowlist", "agy-blocked", "no-deny-list", "unresolved", "other"] as const;
+export type ConnectRefusalLabel = (typeof CONNECT_REFUSAL_LABELS)[number];
+
+/**
+ * The metric label of one refusal reason text (the text the log line and the 403 body carry): `private` for every refused
+ * address class, `node` for the operator list and own interfaces, `bad-host`, `agy-allowlist`, `agy-blocked`, `no-deny-list`
+ * and `unresolved` (the 502 of a name that did not resolve). Anything else is `other`.
+ */
+export function connectRefusalLabel(reason: string): ConnectRefusalLabel {
+  switch (reason) {
+    case "node deny list not set":
+      return "no-deny-list";
+    case "agy host not allowed":
+      return "agy-allowlist";
+    case "agy blocked host":
+      return "agy-blocked";
+    case "bad-host":
+    case "bad-ip-literal":
+      return "bad-host";
+    case "name did not resolve":
+      return "unresolved";
+  }
+  if (/^(address|name resolves to) /.test(reason)) return reason.includes("denied-address") ? "node" : "private";
+  return "other";
+}
 
 /** One resolver answer text as bytes (strict forms only). */
 function addressBytes(text: string): Uint8Array | undefined {

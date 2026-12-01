@@ -20,11 +20,13 @@ const APPS: GatewayApp[] = [
   app("t3-grok-pool", "grok", pool),
   app("t3-kimi-pool", "kimi", pool),
   app("t3-opencode-pool", "opencode", pool),
-  app("t3-zai-pool", "zai", pool, "active", "openai"),
+  app("t3-zai-pool", "zai", pool, "active", "anthropic"),
 ];
 let clock = 1_700_000_000_000;
+// The Z.AI entry needs a model list from the gateway and, on a host, an installed zcode-acp (a fake file in the managed npm folder).
+const modelList = (async () => Response.json({ data: [{ id: "model-a" }] })) as unknown as typeof fetch;
 const run = (apps: GatewayApp[], extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-  syncT3Instances({ apps, home, env: {}, secretsPath: secrets, gatewayRoot: "https://gw.example/gateway", now: () => (clock += 5000), ...extra });
+  syncT3Instances({ apps, home, env: {}, secretsPath: secrets, gatewayRoot: "https://gw.example/gateway", now: () => (clock += 5000), fetch: modelList, ...extra });
 const settings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
 const backups = async () => (await readdir(join(home, ".t3", "backups")).catch(() => [])).length;
 
@@ -35,6 +37,8 @@ beforeEach(async () => {
   await writeFile(secrets, names.map((n) => `AIS_GATEWAY_APP_${n}_TOKEN=${TOKEN}\n`).join(""));
   settingsPath = join(home, ".t3", "userdata", "settings.json");
   await mkdir(join(home, ".t3", "userdata"), { recursive: true });
+  await mkdir(join(home, ".ais", "npm", "bin"), { recursive: true });
+  await writeFile(join(home, ".ais", "npm", "bin", "zcode-acp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   await writeFile(settingsPath, JSON.stringify({ theme: "dark", providerInstances: { "my-own": { driver: "codex", enabled: true }, "t3-zcode-org-acp": { driver: "acpRegistry", enabled: true } } }, null, 2) + "\n", { mode: 0o600 });
 });
 afterEach(() => rm(home, { recursive: true, force: true }));
@@ -44,7 +48,7 @@ describe("syncT3Instances", () => {
     const items = await run(APPS);
     expect(items.filter((i) => i.status === "failed")).toEqual([]);
     const s = await settings();
-    expect(Object.keys(s.providerInstances).sort()).toEqual([POOL_CLAUDE, "codex-pool", "my-own", "t3-grok-pool", "t3-grok-pool-acp", "t3-kimi-pool-acp", "t3-opencode-pool", "t3-zai-pool-acp", "t3-zcode-org-acp"]);
+    expect(Object.keys(s.providerInstances).sort()).toEqual([POOL_CLAUDE, "codex-pool", "my-own", "t3-grok-pool", "t3-kimi-pool-acp", "t3-opencode-pool", "t3-zai-pool-acp", "t3-zcode-org-acp"]);
     expect(s.theme).toBe("dark");
     expect(s.providerInstances[POOL_CLAUDE].driver).toBe("claudeAgent");
     expect(s.providerInstances["codex-pool"].driver).toBe("codex");
@@ -55,8 +59,8 @@ describe("syncT3Instances", () => {
     expect(kimi.environment).toEqual([{ name: "KIMI_CODE_HOME", value: join(home, ".t3", "gateway", "t3-kimi-pool-acp"), sensitive: false }]);
     expect(await readFile(join(home, ".t3", "gateway", "t3-kimi-pool-acp", "config.toml"), "utf8")).toContain("https://gw.example/gateway/t3-kimi-pool/v1");
     const zai = s.providerInstances["t3-zai-pool-acp"];
-    expect(zai.config.agentId).toBe("glm-acp-agent");
-    expect(zai.environment.find((e: { name: string }) => e.name === "ACP_GLM_BASE_URL").value).toBe("https://gw.example/gateway/t3-zai-pool");
+    expect(zai.config).toMatchObject({ source: "local", commandArgs: [] });
+    expect(zai.environment.find((e: { name: string }) => e.name === "ZCODE_GATEWAY_URL").value).toBe("https://gw.example/gateway/t3-zai-pool");
   });
 
   test("a second run changes nothing and keeps no new backup", async () => {
@@ -84,7 +88,8 @@ describe("syncT3Instances", () => {
     expect(items.find((i) => i.id === "t3-grok-org")?.status).toBe("created");
     expect(items.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("removed");
     const ids = Object.keys((await settings()).providerInstances);
-    expect(ids).toContain("t3-grok-org-acp");
+    expect(ids).toContain("t3-grok-org");
+    expect(ids.filter((i) => i.startsWith("t3-grok-") && i.endsWith("-acp"))).toEqual([]);
     expect(ids).not.toContain("t3-zai-pool-acp");
     expect(ids).toContain("my-own");
     expect(ids).toContain("t3-zcode-org-acp");
@@ -203,19 +208,6 @@ describe("hardening", () => {
     await writeFile(settingsPath, JSON.stringify(s, null, 2) + "\n");
   };
 
-  test("a value that T3 redacted is equal until the token changes; the plaintext is not written back", async () => {
-    await run(zai);
-    await redact();
-    const before = await backups();
-    const items = await run(zai);
-    expect(items.every((i) => i.status === "current")).toBe(true);
-    expect(await backups()).toBe(before);
-    expect(JSON.stringify(await settings())).not.toContain(TOKEN);
-    await writeFile(secrets, (await readFile(secrets, "utf8")).replaceAll(TOKEN, ROTATED));
-    expect((await run(zai)).find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("updated");
-    expect(JSON.stringify(await settings())).toContain(ROTATED);
-  });
-
   test("an existing instance keeps its display name, enabled flag and colour", async () => {
     await run(APPS);
     const s = await settings();
@@ -289,30 +281,30 @@ describe("hardening", () => {
 });
 
 describe("the zai ACP instance", () => {
-  const ANTHROPIC_STYLE = app("agents-zai", "zai", pool, "active", "anthropic");
+  const OPENAI_STYLE = app("agents-zai", "zai", pool, "active", "openai");
   const withAgentsZai = async (): Promise<void> => {
     await writeFile(secrets, (await readFile(secrets, "utf8")) + `AIS_GATEWAY_APP_AGENTS_ZAI_TOKEN=${TOKEN}\n`);
   };
-  const glmBase = async (): Promise<unknown> => (await settings()).providerInstances["t3-zai-pool-acp"]?.environment.find((e: { name: string }) => e.name === "ACP_GLM_BASE_URL")?.value;
+  const zcodeGatewayUrl = async (): Promise<unknown> => (await settings()).providerInstances["t3-zai-pool-acp"]?.environment.find((e: { name: string }) => e.name === "ZCODE_GATEWAY_URL")?.value;
 
-  test("uses the openai-style app when the list holds both styles for the pool", async () => {
+  test("uses the anthropic-style app when the list holds both styles for the pool", async () => {
     await withAgentsZai();
-    const items = await run([...APPS, ANTHROPIC_STYLE]);
+    const items = await run([...APPS, OPENAI_STYLE]);
     expect(items.filter((i) => i.status === "failed")).toEqual([]);
-    expect(await glmBase()).toBe("https://gw.example/gateway/t3-zai-pool");
+    expect(await zcodeGatewayUrl()).toBe("https://gw.example/gateway/t3-zai-pool");
   });
 
-  test("with only an Anthropic-style app the instance is unchanged and the item says why", async () => {
+  test("with only an OpenAI-style app the instance is unchanged and the item says why", async () => {
     await run(APPS);
     await withAgentsZai();
-    const items = await run([...APPS.filter((a) => a.name !== "t3-zai-pool"), ANTHROPIC_STYLE]);
-    expect(items.find((i) => i.id === "t3-zai-pool-acp")).toEqual({ id: "t3-zai-pool-acp", status: "skipped", detail: "app agents-zai is anthropic style; the Z.AI ACP instance needs an openai-style app, so the instance is unchanged" });
-    expect(await glmBase()).toBe("https://gw.example/gateway/t3-zai-pool");
+    const items = await run([...APPS.filter((a) => a.name !== "t3-zai-pool"), OPENAI_STYLE]);
+    expect(items.find((i) => i.id === "t3-zai-pool-acp")).toEqual({ id: "t3-zai-pool-acp", status: "skipped", detail: "app agents-zai is openai style; the Z.AI ACP instance needs an anthropic-style app, so the instance is unchanged" });
+    expect(await zcodeGatewayUrl()).toBe("https://gw.example/gateway/t3-zai-pool");
   });
 
-  test("an Anthropic-style app alone makes no instance", async () => {
+  test("an OpenAI-style app alone makes no instance", async () => {
     await withAgentsZai();
-    const items = await run([ANTHROPIC_STYLE]);
+    const items = await run([OPENAI_STYLE]);
     expect(items.find((i) => i.id === "t3-zai-pool-acp")?.status).toBe("skipped");
     expect((await settings()).providerInstances["t3-zai-pool-acp"]).toBeUndefined();
   });

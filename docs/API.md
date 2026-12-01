@@ -142,13 +142,45 @@ session, and it can hold a user name or id, which the console shows as it is.
 - `gateway.sessions`: the running sessions themselves, newest request first: `sessionId` (`null` for an agent with no
   session id, which also has `noSessionId: true`), `app`,
   `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`
-  and `requests` (for an agent with no session id: the requests no session explains). It is the list behind `total` and `groups`.
+  and `requests` (for an agent with no session id: the requests no session explains), plus `route` and `pool` (see below) and
+  `accounts` (each account of the session with `turns`, token counts and `firstSeen`/`lastSeen`; empty for an agent with no session id).
+  It is the list behind `total` and `groups`. `route` is `pool` when the gateway app serves a pool (then `pool` is the NAME OF THE AIS POOL, never the app name: the app is
+  the separate `app` field, and a Claude app and a Codex app that serve pools of one name give one `pool` value; the app target holds no pool
+  name, so the console reads it from the pool registry of the provider;
+  `pool` is `null` while `route` is `pool` when that name is unknown; when the provider has several live pools, the pool whose allowed members include `identity` is
+  the `pool`, and the live pool names joined with `, ` are used only when no single pool holds that account, or for an idle pod row, which has no account), `pin` when the app is pinned to one login (`pool` is null: a direct agent), and
+  `unknown` when the app list (admin `GET /apps`) cannot be read or does not hold the app. An unknown route is never shown as direct.
+  A failed app read does not fail the count.
 - `gateway.truncated`: true when the admin cut its session list (at 1000 sessions).
   `total` stays complete; `groups` then cover the newest sessions only.
 - `gateway.unlisted`: only when `truncated` is true. Groups (`app`, `provider`, `identity`, `requests`, `lastRequestAt`) of
   the request ledger that no listed session names. They may be agents with no session id or sessions that the cut removed,
   so they are NOT in `total` or `noSessionId`. Empty when the list is not cut.
 - `gateway.asOf`: when the count was read. One read serves every caller for 10 seconds.
+- `gateway.idle` and the pod read: when the console runs in the cluster (the service account files exist) and the variable
+  `AIS_AGENT_PODS_GROUP` names the label group of the agent runtime (deployment config; the repository holds no host name), it also
+  lists the running agent pods of the namespace `agents` as METADATA only (the Kubernetes `PartialObjectMetadataList`; label selector
+  `app.kubernetes.io/name=agent,app.kubernetes.io/managed-by=agent-runtime,<group>/provider!=exec`, so one-off exec pods are left out;
+  field selector `status.phase=Running`; no spec, env or status is read). Every running pod is one agent, also a pod that waits and
+  sent no request in the window. A pod names its gateway app (the `<group>/gateway-app` annotation), its provider (the
+  `<group>/provider` label) and its identity (the `<group>/identity` annotation). A pod that is being deleted is skipped. Matching
+  rule: the ledger cannot name the pod of a session, so the match is by COUNT per gateway APP, never by provider (the provider
+  label of a pod can differ from the provider of its app in the ledger: a zcode pod on a Z.ai app, a pi pod on an app of another
+  provider). With P pods and L ledger agents (sessions and agents with no session id) of an app, the first L pods (oldest first) are
+  the ledger agents and the other P - L pods are idle: each is one entry of `gateway.idle` (`app`, `provider` the provider of the
+  app from the app list, the pod label only when the app list does not hold the app, `identity` the pod was started with, `route`
+  and `pool` by the rule of `sessions`, and `startedAt` the pod creation time). `total` and `groups` include them; `sessions` does
+  not. An idle pod adds no identity to its group and no `lastSeen` (a group of idle pods only has `lastSeen: null`). Nothing is
+  counted twice, a pod with traffic keeps its ledger entry, and ledger agents that match no pod (agents on a host) stay. A host
+  agent of the same app as an idle pod can hide that pod, so the count is a floor. A pod with no gateway-app annotation is always
+  idle, with the app `""` and an unknown route. With pods read, `rule` ends with `, plus one per running agent pod with no recent
+  request`. The console needs a Role in the namespace `agents` that gives `list` on `pods` to its service account.
+- `gateway.notes`: short facts that limit the count. Empty when nothing limits it. `agent pods not read: <reason>` (inside a
+  cluster only: `no pod label group configured`, `access denied by the cluster`, `timeout`, `unreachable`, `HTTP <code>`): the count is the ledgers only. A console outside a cluster adds no note. `agent pods not
+  matched: the gateway cut its session list`: a cut list cannot be matched against pods. `agent pod list cut: some pods are not
+  counted`. `gateway app list unreadable, pools unknown`: every route is `unknown`. `pool names unreadable, pool agents have no pool name`: the pool
+  registry could not be read, so a pool agent has `pool: null`. `pool name unknown for <app>`: a pool app that has a row but no pool name (no pool record for its provider); its rows keep `route: pool` and `pool: null`.
+  A failed pod, app or pool read never fails the count.
 
 **`processes` and `scannedAt` stay as before** and describe the console node only. The
 console pod shares the process table of its node (`hostPID`), so the rows are the agent
@@ -199,6 +231,8 @@ session sidecar (`<tool> __session-sidecar`) is a helper and is not listed:
         "lastSeen": "2026-11-30T01:55:00.000Z" }
     ],
     "truncated": false,
+    "idle": [],                // running agent pods with no recent request (counted in total and groups)
+    "notes": [],               // for example "agent pods not read: access denied by the cluster"
     "error": null,
     "asOf": "2026-11-30T02:00:00.000Z"
   },
@@ -566,6 +600,18 @@ with the outer spaces removed) gives no `plan`. No label is ever invented.
 An absent `plan` means that the provider exposes no plan, or that the plan
 could not be read. Clients render nothing then, never a guessed label.
 
+`GET /api/limits?tool=claude&raw=1` (optionally with `identity=`) adds two fields to each Claude gateway row, for diagnosis:
+`providerBody` is the last raw Anthropic usage body that the gateway read for the member, and `providerBodyAt` is the time of that read.
+Only the usage schema survives redaction (figures, flags, ISO times, `limits[]` kinds and groups, model display names, grant labels). Every other
+string, and any subtree under a key that names an identity or a credential, is replaced with `"REDACTED"` before the gateway stores it and again
+before the console returns it. The gateway admin route returns the body only for `?body=1`, which the console sends only for `raw=1`. `raw=1`
+needs `tool=claude` (otherwise 400), skips the shared 45 second event cache and has the same access as the rest of the console API. The default
+answer never carries `providerBody`, and no web page shows it.
+
+A Claude row has `noSessionLimit: true` when the provider body shows no 5-hour window (`five_hour` is null or missing, and `limits[]` has no
+`session` entry). The Limits page then shows a `session (5h)` row with the text "No session limit on this plan" and no percentage. The row
+adds no entry to `windows[]`. An older gateway sends no body, so the flag is absent.
+
 When the gateway admin API is configured (`AIS_GATEWAY_ADMIN_URL` and
 `AIS_GATEWAY_ADMIN_TOKEN`), the cluster gateway is the source of truth for
 the identities it manages: its `GET /limits` rows replace the host-scan rows
@@ -575,15 +621,19 @@ unreachable gateway leaves the host scan as it is. The `tool` and `identity`
 filters apply to both sources.
 
 `tool: "gemini"` (Google One AI Ultra, provider `google`) has no wrapper and no
-host registry: its rows come from the gateway only. Each window is a real reading
-of Google's `retrieveUserQuotaSummary` (the 5h and weekly buckets, read from the production host, which sends the reset time; each window carries `resetsAt` and `resetsAtMs`), followed by the per-model quota as detail
-(`model quota (<model>)`; alone, with a `note` that says why, when the summary is not read) and limits one family of models: `session (5h, Gemini)`, `week (Third-party)`.
+host registry. The gateway makes one `retrieveUserQuotaSummary` request to the daily host per read.
+Each window carries the 5-hour or weekly usage and reset time for one family of models.
+The reset fields are `resetsAt` and `resetsAtMs`.
 `extraUsage.label` carries the Google One AI credit balance from the last answers.
 `holds` lists what rests now: `{ kind: "rate" | "quota" | "model_capacity", until, reason, model?, family?, replica? }`. `family` is the model family of a quota hold. Holds are in the memory of one gateway replica, and `replica` names it: another replica may not show the hold.
-A failed read, a blocked login or a dead login is a row with `status: "unavailable"`
-and the reason in `error` (`loginRevoked: true` for a dead login), never a zero.
-The derived pool `agent-pool` is one more `gemini` row (`identity.swapPool.accounts` lists the pool members only, `active` is the member with the
-most headroom, which the gateway tries first; a member with a dead login or a hold on the whole member is never named).
+After a failed read, the row shows the last successful windows as cached and reports the reason in `error`.
+If no successful reading exists, the row has `status: "unavailable"` and the reason in `error`.
+The same rule applies when the quota read finds a blocked or dead login.
+A dead login carries `loginRevoked: true` on both cached and unavailable rows.
+The derived `agent-pool` row lists its members in `identity.swapPool.accounts`.
+The display sets `active` using current windows, the default reserve and available credits.
+An eligible member with unknown or stale usage is a fallback.
+The display excludes dead logins and members with a hold that covers the whole member.
 The gateway `GET /limits` row carries `poolMember` (true for a pool member, false for an identity that only a pinned app lists); an older gateway
 omits it, and then the members come from the member store of the host, or the row lists none and says so. It carries no window of its own (`status: "unavailable"`, a reason in `error`): the figures are the members' rows.
 It is added when the read has at least one member row and no identity filter, or `identity=agent-pool`. `GET /api/pools/usage` lists it as the pool `agent-pool` of tool `gemini`.
@@ -647,7 +697,7 @@ group: every row and every stat shows at its real size.
 |---|---|---|
 | `limits` | 5-hour, weekly, monthly and other windows per provider and identity (from `/api/limits`). Pools and retired identities are left out. Warn at 0.8, crit at 0.95. A failed read is a row with status `unknown`. | 300 |
 | `identities` | Login state per identity (from `/api/auth`). Stats count logged in, expiring, expired and not logged in. Retired identities and swap pools are left out. | 300 |
-| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)`; `No agents running (...)` for none. A stat per provider; a row per gateway app and provider (`label` `app / provider`, `detail` the accounts with their sessions, and "(n with no session id)" when some have none, `value` the sessions; optional row fields `app`, `provider`, `sessions`). A `tables` entry "Agents" has the columns app, provider, identity, sessions and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
+| `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)`; `No agents running (...)` for none. A stat per provider. One row per running agent, so the row count is the total: `label` and `tool` the provider, `detail` `pool / account`, the account alone for a pinned agent, or `account (route unknown)`, `value` the age of the session; row fields `pool` (the AIS pool name, never the gateway app name: null for a pinned app, and null for a pool app whose pool name is unknown, and `route` tells these apart; when the provider has several live pools, the pool that holds the account that served the row, else the live pool names joined with `, `), `identity` and `activeIdentity` (the account that served the latest request; null when the route is unknown, so a reader shows the agent as not reported and never as direct), `identitySource` (`gateway-session`, or `gateway-ledger` for an agent with no session id, or `pod-idle` for a running agent pod that sent no request in the window: `activeIdentity` is null and `identities` is empty and `lastRequest` is `-`; a pool agent has `identity` null and the identity the pod started with in `sessionIdentity`, a pinned agent has it as `identity`), `identities` (accounts with turns and tokens), `app`, `provider`, `route` and `lastRequest`. When the admin cut its session list, each agent that `total` counts but the list lacks has a row with `identitySource` `gateway-truncated` and no pool or account. These rows stop at 200; the summary then says `rows capped: 200 of <total> agents listed`. The summary also ends with the `gateway.notes` of the count, joined by `; ` (for example a failed pod list or an unreadable app list). A `tables` entry "Agents" has one row per agent with the columns app, provider, pool, identity, tool, identitySource, accounts, age and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
@@ -887,6 +937,16 @@ call is made for them (no OAuth limits/extra-cost lookups, no AWS Cost
 Explorer or Budgets), so a retired Bedrock identity reports local tokens and
 the estimated cost with no `realCost` and never errors because its AWS
 profile or account is gone. Breakdown results for them carry `retired: true`.
+
+`/api/usage` takes no `days` parameter (an unknown query key is ignored). With a
+gateway admin configured, a read returns the imported host history (all time)
+plus the gateway ledger of the last 90 days. The page narrows the window itself
+from the per-day figures. Two kinds of ledger or history row never build a usage
+row: a row of a removed provider (`ali`, removed in v0.5.145) and a row with no
+tokens and no cost that has either no model or no account (a refusal, health
+probe, model list, account call, search call or speech call). Only the retired `ali` tool name is hidden: `alibaba`
+usage through a live tool stays. The stored rows stay in the gateway store;
+only this answer leaves them out.
 
 `/api/usage` and `/api/usage/breakdown` are stale-while-revalidate. Once a scan
 has succeeded, a request older than the server TTL returns the last-good
