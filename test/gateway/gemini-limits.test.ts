@@ -1366,6 +1366,75 @@ describe("gemini limits: usage limits act like the other providers", () => {
     }
   });
 
+  test.each([
+    { trialDelay: "300s", olderDelay: "1s", trialWins: true, retryMs: 300_000 },
+    { trialDelay: "2s", olderDelay: "5s", trialWins: false, retryMs: 5_000 },
+  ])("overlapping Gemini rate refusals retain the later deadline ($trialDelay, $olderDelay)", async ({ trialDelay, olderDelay, trialWins, retryMs }) => {
+    const olderSent = Promise.withResolvers<void>();
+    const trialSent = Promise.withResolvers<void>();
+    const olderRefusal = Promise.withResolvers<Response>();
+    const trialRefusal = Promise.withResolvers<Response>();
+    const trialAndFollowerWaiting = Promise.withResolvers<void>();
+    const olderWaiting = Promise.withResolvers<void>();
+    const client = new AbortController();
+    const waits: number[] = [];
+    let attempts = 0;
+    const r = await rig(() => {
+      switch (++attempts) {
+        case 1:
+          olderSent.resolve();
+          return olderRefusal.promise;
+        case 2: return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+        case 3:
+          trialSent.resolve();
+          return trialRefusal.promise;
+        default: throw new Error("unexpected upstream attempt");
+      }
+    }, {
+      members: ["a"],
+      sleep: async (_r, delay, signal) => {
+        waits.push(delay);
+        if (waits.length === 2) trialAndFollowerWaiting.resolve();
+        if (waits.length === 3) olderWaiting.resolve();
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    });
+    const pending = [r.call("gemini-flash-lite", undefined, undefined, client.signal)];
+    try {
+      await olderSent.promise;
+      expect((await r.call()).status).toBe(429);
+      r.clock = T0 + 61_000;
+      r.readings.set("a", {
+        status: "live", capturedAt: new Date(r.clock).toISOString(),
+        windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+      });
+      pending.push(r.call("gemini-4-neon", undefined, undefined, client.signal));
+      await trialSent.promise;
+      pending.push(r.call("gemini-flash-lite", undefined, undefined, client.signal));
+      const trialAt = r.clock;
+      trialRefusal.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY(trialDelay)]));
+      await trialAndFollowerWaiting.promise;
+      r.clock += 500;
+      olderRefusal.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY(olderDelay)]));
+      await olderWaiting.promise;
+
+      const observedAt = trialWins ? trialAt : r.clock;
+      const until = new Date(observedAt + retryMs).toISOString();
+      expect(r.state.holdRowsOf("a", r.clock)).toContainEqual({
+        kind: "rate", reason: "RESOURCE_EXHAUSTED", until,
+        providerObservedAt: new Date(observedAt).toISOString(), providerRetry: { at: until, source: "retry_info" },
+      });
+      if (trialWins) expect(waits[2]).toBeGreaterThan(1_000);
+      else expect(waits[2]).toBe(retryMs);
+      expect(attempts).toBe(3);
+    } finally {
+      client.abort();
+      olderRefusal.resolve(ok("cleanup"));
+      trialRefusal.resolve(ok("cleanup"));
+      await Promise.all(pending);
+    }
+  });
+
   test("repeated rate-limited family trials stop within the retry budget", async () => {
     const attempts: number[] = [];
     const waits: number[] = [];

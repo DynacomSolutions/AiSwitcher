@@ -1032,9 +1032,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       const burstUntil = burstHoldUntil(res.headers, nowMs);
       const trialRetryAt = rateLimitedTrial ? geminiRefusalTimes.get(res)?.retry?.at : undefined;
-      exhausted.set(key, Math.max(burstUntil, trialRetryAt ?? 0));
-      holds.set(key, { kind: "burst", long: false });
-      if (app.provider === "gemini") noteGeminiHold(name, res);
+      const until = Math.max(burstUntil, trialRetryAt ?? 0);
+      const previous = holds.get(key);
+      const previousUntil = exhausted.get(key) ?? 0;
+      // Keep the later deadline and its provider timing together when Gemini refusals overlap.
+      const keepBurst = app.provider === "gemini" && previous?.kind === "burst" && !previous.false429 &&
+        previousUntil > nowMs && previousUntil >= until;
+      if (!keepBurst) {
+        exhausted.set(key, until);
+        holds.set(key, { kind: "burst", long: false });
+        if (app.provider === "gemini") noteGeminiHold(name, res);
+      }
       // Publish the rate hold before waking followers. The family hold still admits one trial after the delay.
       if (rateLimitedTrial) releaseGeminiTrial?.();
       return;
