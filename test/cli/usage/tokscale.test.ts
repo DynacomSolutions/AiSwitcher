@@ -519,13 +519,13 @@ describe("dailyUsageFromHourlyEntries", () => {
     expect(dailyUsageFromHourlyEntries([])).toBeUndefined();
   });
 
-  test("rolls hour buckets up into a per-day total (input+output), keyed by the date portion of the bucket", () => {
+  test("rolls hour buckets up into a per-day total (input+cacheWrite+output), keyed by the date portion of the bucket", () => {
     const result = dailyUsageFromHourlyEntries([
-      { hour: "2026-03-10 09:00", input: 100, output: 20 },
-      { hour: "2026-03-10 14:00", input: 50, output: 10 },
+      { hour: "2026-03-10 09:00", input: 100, output: 20, cacheWrite: 30 },
+      { hour: "2026-03-10 14:00", input: 50, output: 10, cacheRead: 999 },
       { hour: "2026-03-11 08:00", input: 200, output: 5 },
     ]);
-    expect(result?.daily).toEqual({ "2026-03-10": 180, "2026-03-11": 205 });
+    expect(result?.daily).toEqual({ "2026-03-10": 210, "2026-03-11": 205 });
   });
 
   test("dateSpan is the min/max of every bucket's parsed local timestamp", () => {

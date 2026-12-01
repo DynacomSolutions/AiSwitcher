@@ -124,7 +124,7 @@ function buildModelRows(results: UsageResult[]): ModelRow[] {
       row.cost += entry.cost;
     }
   }
-  return [...rows.values()].sort((a, b) => b.cost - a.cost || b.input + b.output - (a.input + a.output));
+  return [...rows.values()].sort((a, b) => b.cost - a.cost || b.input + b.cacheWrite + b.output - (a.input + a.cacheWrite + a.output));
 }
 
 function StatCard({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -464,7 +464,7 @@ export function UsagePage() {
   const period = periodLabel(since);
   // Per-model figures exist only for the whole history, so this card is always all time.
   const modelRows = useMemo(() => buildModelRows(filtered), [filtered]);
-  const modelTotal = modelRows.reduce((sum, row) => sum + row.input + row.output, 0);
+  const modelTotal = modelRows.reduce((sum, row) => sum + row.input + row.cacheWrite + row.output, 0);
   const totalCost = sumReport(shown, (r) => r.totalCost);
   const totalInput = sumReport(shown, (r) => r.totalInput);
   const totalOutput = sumReport(shown, (r) => r.totalOutput);
@@ -564,9 +564,9 @@ export function UsagePage() {
           {active === "overview" ? (
             <>
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-                <StatCard label="Input tokens" value={formatCount(totalInput)} sub={period} />
+                <StatCard label="Input tokens" value={formatCount(totalInput + totalCacheWrite)} sub={`incl. cache writes, ${period}`} />
                 <StatCard label="Output tokens" value={formatCount(totalOutput)} sub={period} />
-                <StatCard label="Cache tokens" value={formatCount(totalCacheRead + totalCacheWrite)} sub={`reads + writes, ${period}`} />
+                <StatCard label="Cache read" value={formatCount(totalCacheRead)} sub={period} />
                 <StatCard label="Messages" value={formatCount(totalMessages)} sub={period} />
                 <StatCard label={`Est. cost (${period})`} value={formatMoney(totalCost)} sub={since === 0 ? "for selected sources" : "sum of per-day costs"} />
               </div>
@@ -587,7 +587,7 @@ export function UsagePage() {
                       <CardDescription>
                         {metric === "cost"
                           ? "Estimated USD from per-day totals, stacked by provider. Not real spend."
-                          : "Input plus output, stacked by provider."}
+                          : "Input, cache writes and output, stacked by provider."}
                       </CardDescription>
                     </div>
                     <div className="flex flex-wrap gap-3">
@@ -657,7 +657,7 @@ export function UsagePage() {
                       </TableHeader>
                       <TableBody>
                         {modelRows.map((row) => {
-                          const share = modelTotal > 0 ? (row.input + row.output) / modelTotal : 0;
+                          const share = modelTotal > 0 ? (row.input + row.cacheWrite + row.output) / modelTotal : 0;
                           return (
                             <TableRow key={row.model}>
                               <TableCell className="max-w-72 truncate font-mono text-xs" title={row.model}>

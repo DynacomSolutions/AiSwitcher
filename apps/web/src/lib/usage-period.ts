@@ -47,7 +47,7 @@ export function applyPeriod(results: UsageResult[], since: SinceDays, nowMs: num
       continue;
     }
     const report = reportFromDays(result, since, nowMs);
-    if (report.totalMessages === 0 && report.totalCost === 0 && report.totalInput === 0 && report.totalOutput === 0) continue;
+    if (report.totalMessages === 0 && report.totalCost === 0 && report.totalInput === 0 && report.totalCacheWrite === 0 && report.totalOutput === 0) continue;
     rows.push({ ...result, report });
   }
   return { rows, withoutHistory };
@@ -77,7 +77,7 @@ export function bucketKey(dateKey: string, granularity: Granularity): string {
   return formatDateMs(new Date(date.getFullYear(), date.getMonth(), date.getDate() - sinceMonday).getTime());
 }
 
-/** What the usage chart plots: tokens (input plus output) or estimated cost in USD. */
+/** What the usage chart plots: tokens (input, cache write and output) or estimated cost in USD. */
 export type ChartMetric = "tokens" | "cost";
 
 /** One series' per-day values for the metric. Tokens come from `dailyUsage`;

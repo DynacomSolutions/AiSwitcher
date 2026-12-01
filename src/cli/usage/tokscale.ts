@@ -873,8 +873,8 @@ export interface DateSpan {
 
 export interface DailyUsage {
   dateSpan: DateSpan;
-  /** Local "YYYY-MM-DD" (see local-day.ts) -> total input+output tokens
-   * that day. Only ever the days that actually had activity — a day with
+  /** Local "YYYY-MM-DD" (see local-day.ts) -> total input + cache write + output
+   * tokens that day. Only ever the days that actually had activity: a day with
    * no entry means no tracked usage, never a fabricated 0 for days outside
    * what tokscale actually returned. */
   daily: Record<string, number>;
@@ -908,7 +908,7 @@ export function dailyUsageFromHourlyEntries(entries: TokscaleHourlyEntry[]): Dai
     firstMs = firstMs === undefined ? ms : Math.min(firstMs, ms);
     lastMs = lastMs === undefined ? ms : Math.max(lastMs, ms);
     const dayKey = e.hour.slice(0, 10);
-    daily[dayKey] = (daily[dayKey] ?? 0) + e.input + e.output;
+    daily[dayKey] = (daily[dayKey] ?? 0) + e.input + (e.cacheWrite ?? 0) + e.output;
     addDailyTotals(totals, dayKey, e.input, e.output, e.cacheRead ?? 0, e.cacheWrite ?? 0, e.messageCount ?? 0, e.cost ?? 0);
   }
 

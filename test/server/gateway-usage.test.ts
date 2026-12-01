@@ -351,7 +351,7 @@ describe("mergeGatewayUsage", () => {
     const host = payload([hostRow("anthropic", "m1"), hostRow("openai", "c1")]);
     const merged = (await mergeGatewayUsage(host, view(gatewayRows, { daily, dailyZone: "UTC" }), {}, noRegistries, noManaged)) as typeof host;
     const m1 = merged.results[0] as Record<string, any>;
-    expect(m1.dailyUsage).toEqual({ "2026-11-19": 11, "2026-11-18": 6 });
+    expect(m1.dailyUsage).toEqual({ "2026-11-19": 11, "2026-11-18": 13 });
     expect(m1.dailyTotals).toEqual({
       "2026-11-19": [7, 4, 50, 0, 2, 0.3],
       "2026-11-18": [4, 2, 0, 7, 1, 0.2],

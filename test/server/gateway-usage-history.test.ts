@@ -82,6 +82,18 @@ describe("history rows shaped like host rows", () => {
     expect(historyHostRows(history(), { identity: "old" }).map((r) => r.identity.name)).toEqual(["old"]);
     expect(historyHostRows({ configured: true, rows: [], error: "x" })).toEqual([]);
   });
+
+  test("includes cache write tokens in dailyUsage for host-snapshot-daily rows", () => {
+    const base = { generation: "2026-11-19T00:00:00.000Z", provider: "claude", identity: "m1", messages: 2, estCostUsd: 1, firstDay: "2026-11-01", lastDay: "2026-11-01", zone: ZONE };
+    const rows = historyHostRows({
+      configured: true,
+      rows: [
+        { ...base, source: "host-snapshot-models", day: null, model: "sonnet", inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheWriteTokens: 25 },
+        { ...base, source: "host-snapshot-daily", day: "2026-11-01", model: null, inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheWriteTokens: 25 },
+      ],
+    });
+    expect(rows[0]!.dailyUsage).toEqual({ "2026-11-01": 40 });
+  });
 });
 
 describe("gateway-only merge", () => {
