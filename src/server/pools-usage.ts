@@ -1,4 +1,4 @@
-import { TOOL_CONFIGS, loadAll } from "../cli/identities/resolve-tool.ts";
+import { TOOL_CONFIGS, loadAll, type LoadedFile } from "../cli/identities/resolve-tool.ts";
 import { poolsOf } from "../identities/pool/swap-pool.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { isRetired } from "../identities/retired.ts";
@@ -72,9 +72,12 @@ export function poolsByProvider(refs: readonly PoolRefWithRetired[]): Map<string
   return out;
 }
 
-/** `poolsByProvider` over the registries of this host and the derived Gemini pool. */
-export async function loadPoolsByProvider(): Promise<Map<string, PoolMembership[]>> {
-  const files = await loadAll(Object.values(TOOL_CONFIGS));
+/**
+ * Pool refs of the loaded registries, with each member resolved to its canonical name (aliases follow `findIdentityByNameOrAlias`).
+ * A member counts as retired when its identity is retired or is not in the registry any more (a deleted identity), like the gateway,
+ * which lists real identities only (`appPoolMemberNames`). The `disallowed` match uses the raw name, like `isAllowed`.
+ */
+export function poolRefsWithRetired(files: readonly LoadedFile[]): PoolRefWithRetired[] {
   const refs: PoolRefWithRetired[] = [];
   for (const f of files) {
     for (const p of poolsOf(f.file)) {
@@ -84,12 +87,17 @@ export async function loadPoolsByProvider(): Promise<Map<string, PoolMembership[
         name: p.name,
         members: p.swapPool.accounts.map((name) => {
           const found = findIdentityByNameOrAlias(f.file.identities, name);
-          return { name: found?.name ?? name, allowed: !off.has(name), retired: found !== undefined && isRetired(found) };
+          return { name: found?.name ?? name, allowed: !off.has(name), retired: found === undefined || isRetired(found) };
         }),
       });
     }
   }
-  return poolsByProvider([...refs, ...(await loadGatewayOnlyPoolRefs())]);
+  return refs;
+}
+
+/** `poolsByProvider` over the registries of this host and the derived Gemini pool. */
+export async function loadPoolsByProvider(files: () => Promise<LoadedFile[]> = () => loadAll(Object.values(TOOL_CONFIGS))): Promise<Map<string, PoolMembership[]>> {
+  return poolsByProvider([...poolRefsWithRetired(await files()), ...(await loadGatewayOnlyPoolRefs())]);
 }
 
 export async function loadPoolRefs(): Promise<PoolRef[]> {

@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
 import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppProviders, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import { TOOL_CONFIGS, type LoadedFile } from "../../src/cli/identities/resolve-tool.ts";
 import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
-import { poolsByProvider, type PoolRefWithRetired } from "../../src/server/pools-usage.ts";
+import { loadPoolsByProvider, poolRefsWithRetired, poolsByProvider, type PoolRefWithRetired } from "../../src/server/pools-usage.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
 import type { AgentInfoDto, GatewayAgentsDto } from "../../src/server/types.ts";
 
@@ -453,6 +454,38 @@ describe("the pool of each running agent", () => {
       ["grok", [{ name: "only-retired", members: [] }]],
     ]);
     expect(poolsByProvider([]).size).toBe(0);
+  });
+
+  test("poolRefsWithRetired resolves an alias member, marks a retired and a deleted member, and matches disallowed by the raw name", async () => {
+    const id = (name: string, extra: Record<string, unknown> = {}) => ({ name, label: name, configDir: `/synthetic/${name}`, ...extra });
+    const files: LoadedFile[] = [
+      {
+        cfg: TOOL_CONFIGS.claude,
+        file: {
+          version: 1,
+          identities: [
+            id("alice", { aliases: ["al"] }),
+            id("bob", { retired: true }),
+            id("carol"),
+            id("synthetic-pool", { swapPool: { accounts: ["al", "bob", "carol", "ghost"], disallowed: ["carol"] } }),
+          ],
+        },
+      },
+    ];
+    expect(poolRefsWithRetired(files)).toEqual([
+      {
+        tool: "claude",
+        name: "synthetic-pool",
+        members: [
+          { name: "alice", allowed: true, retired: false },
+          { name: "bob", allowed: true, retired: true },
+          { name: "carol", allowed: false, retired: false },
+          { name: "ghost", allowed: true, retired: true },
+        ],
+      },
+    ]);
+    const pools = await loadPoolsByProvider(async () => files);
+    expect(pools.get("claude")).toEqual([{ name: "synthetic-pool", members: ["alice"] }]);
   });
 
   describe("a provider with several live pools", () => {

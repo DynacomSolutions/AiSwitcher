@@ -126,8 +126,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   Pool name (owner decision, 1 Dec 2026: "pools are grouped by their name; agents-pool for codex is the same as agents-pool for claude"):
   the `pool` of a row is the name of the AIS pool, never the gateway APP name (`agents-claude`, `agents-codex`, `agents-gemini`). The app
   stays in `app`. Why not from `/apps`: the app target is `{kind:"pool"}` with no pool name, because a pool app follows the live pool of
-  its provider (`appPoolMemberNames`). So `createGatewayAgentsSource` takes `poolNames` (provider to pool name, `poolNamesByProvider` over
-  `loadPoolRefs` in `src/server/pools-usage.ts`) and `withAppPoolNames` adds the name of each pool app by the provider of its app. The provider can have several live pools (an allowed, not retired member). A row then takes the one pool that holds the account that served it
+  its provider (`appPoolMemberNames`). So `createGatewayAgentsSource` takes `poolNames` (provider to its live pools, `poolsByProvider` over
+  `loadPoolsByProvider` in `src/server/pools-usage.ts`) and `withAppPoolNames` adds the name of each pool app by the provider of its app. The provider can have several live pools (an allowed member that is in the registry and not retired). A row then takes the one pool that holds the account that served it
   (`agentRoute`); the names joined with `, ` are the fallback for an idle pod row or an account in none or several of them. A pool app
   with no known name keeps `route: "pool"` and `pool: null` and adds the note `pool name unknown for <app>`; an
   unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
