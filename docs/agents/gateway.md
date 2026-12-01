@@ -759,10 +759,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     reset credit with a POST to the provider and then reads the windows again (`AUTO_RESET_PROVIDERS`: codex, claude). Google has no
     spend call: credits are drawn by Google inside a request when the envelope allows it. So Gemini stays in `AUTO_RESET_UNSUPPORTED`
     and the owner setting replaces the per-pool switch.
-  - *Holds (`app.ts` `geminiQuota`, `holdQuota`).* 429 `QUOTA_EXHAUSTED` with `metadata.quotaResetDelay` is a long hold on that member until the
-    reset (the common proven-quota path). Any other 429 (`RESOURCE_EXHAUSTED`, with `RetryInfo.retryDelay` or without) is a short hold: the
-    delay, at most 60 s, default 30 s. In both cases the pool tries the next member. When no member can serve after the bounded wait,
-    the gateway returns a Gemini-shaped 429 with the provider reset for quota exhaustion or a short retry delay for a rate hold.
+  - *Holds (`app.ts` `geminiQuota`, `holdQuota`).* For `QUOTA_EXHAUSTED`, the gateway uses Google's future
+    `metadata.quotaResetTimeStamp` first and uses `metadata.quotaResetDelay` if the timestamp is absent or invalid.
+    Without either value, the reset stays unknown. A provider `Retry-After` or `RetryInfo` can still give a retry hint.
+    Other 429s hold the member briefly. The hold lasts at most 60 s and defaults to 30 s if Google supplies no delay.
+    The pool tries each eligible member. It calculates each member's availability from its latest applicable hold or
+    reserve window and reports the earliest known availability in the pool. A rate hold gives a retry delay.
     Every Code Assist method gets this behaviour, model method or not; a hold after a method that runs no model is account-wide (the call
     names no model family). A call another member now takes leaves a ledger row with the status only for the refused member.
     What agy does with a refusal (proved, 30 Nov 2026): a 429 with a long `RetryInfo`, a 403 or a 412 makes agy give up generating for
@@ -770,6 +772,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so the gateway's hold and switch on `loadCodeAssist` stops the burst.
     A quota refusal starts one fresh quota check for the member (`bridgeUntilReading`). If the check confirms room for the model,
     the gateway replaces the quota hold with a 60 s cooldown (`false_429`). Requests with no eligible member share the pending check.
+    A newer applicable shared reading, including one from a manual refresh on another replica, can also end a contradictory quota hold.
+    The gateway keeps any provider retry delay in effect. Stale, failed and unrelated readings leave the hold in place.
     The wait has a 90 s total budget and stops on client disconnect or replica drain. After the cooldown, one waiting request probes the member
     on each replica. The gateway retries a buffered request only before it sends a response to the client.
     `503 MODEL_CAPACITY_EXHAUSTED` gives the model a short backoff:
@@ -778,10 +782,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
     **Per-model quota (1 Dec 2026).** A `QUOTA_EXHAUSTED` whose ErrorInfo names its model (`metadata.model`) limits that model alone: the hold key is
     the model id (the hold row's `family` shows it), other models still go to the member, and the false-429 downgrade does not apply (the aggregate
-    summary cannot overrule Google's own reset). Its reset is Google's `quotaResetDelay`, else `quotaResetTimeStamp`, else the `RetryInfo` delay.
+    summary cannot overrule Google's own reset). Its reset is Google's `quotaResetTimeStamp`, else `quotaResetDelay`.
     When no member can serve the model, the answer's "Resets at" is the earliest reset at which a member can serve THAT model: a member under its
     reserve is held only by its own holds (Google's per-model reset, or a short rate hold), never by the 5-hour window; a member over its reserve is
-    held by its window. An answer decided by a hold says `You've hit your rate limit (AIS gateway: Google limits model <m> on every pool member for
+    held by its window. An answer decided by a per-model quota hold says `You've hit your rate limit (AIS gateway: Google limits model <m> on every pool member for
     now; ...)`, so the ACP relay snoozes the thread only until that short reset (it reads `rate` like `usage`).
     A quota hold without a model name belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
     family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
@@ -797,6 +801,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     they are (`ais_gateway_hold_share_errors_total{op}` counts it). Each replica still probes a long quota hold once per 5 min, from the time it took the hold.
     The backoff after a `503 MODEL_CAPACITY_EXHAUSTED` and the credit balances stay in memory per replica. `GET /limits` answers from one replica; the hold rows
     it shows (also the ones taken from the table) carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X only".
+    Hold rows include `providerObservedAt`, `providerReset` and `providerRetry` when available. `until` is the gateway's hold deadline. Each provider time includes its source.
     Metric `ais_gateway_gemini_refusals_total{app,model,kind}` counts every Gemini 429 from Google by app and model (kind `quota` or `rate`). `model` is a model of the app's live pool list, else `other`.
   - *Where the flash-lite calls come from (1 Dec 2026, proved on `agy` 1.5.20 with a local stand-in gateway, no real account).* `agy acp` names a
     conversation with a small call to a flash-lite model: no tools, a system prompt of about 660 characters ("conversation title generator"), the

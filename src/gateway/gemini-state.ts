@@ -1,5 +1,5 @@
 import type { ExtraUsageInfo } from "../cli/limits/types.ts";
-import type { GeminiCreditBalance } from "./gemini-wire.ts";
+import type { GeminiCreditBalance, GeminiResetSource } from "./gemini-wire.ts";
 import { GEMINI_CREDIT_TYPE } from "./gemini-settings.ts";
 
 /**
@@ -20,6 +20,21 @@ export interface GeminiHold {
   model?: string;
   /** Set for a quota hold: the model family that has no quota (`Gemini`, `Third-party`, `Argon`). Other families of the same member still serve. */
   family?: string;
+}
+
+export interface GeminiHoldTiming {
+  observedAt: number;
+  model?: string;
+  reset?: { at: number; source: GeminiResetSource };
+  retry?: { at: number; source: "retry_after" | "retry_info" };
+}
+
+export interface GeminiHoldRow extends Omit<GeminiHold, "until"> {
+  until: string;
+  replica?: string;
+  providerObservedAt?: string;
+  providerReset?: { at: string; source: GeminiResetSource };
+  providerRetry?: { at: string; source: "retry_after" | "retry_info" };
 }
 
 export interface GeminiCreditReading {
@@ -75,7 +90,7 @@ export class GeminiState {
   }
 
   private readonly credits = new Map<string, GeminiCreditReading>();
-  private readonly holds = new Map<string, GeminiHold>();
+  private readonly holds = new Map<string, { hold: GeminiHold; timing?: GeminiHoldTiming }>();
   private readonly capacity = new Map<string, GeminiHold>();
   private readonly quotaGenerations = new Map<string, { generation: number; recovered: boolean }>();
   private quotaSequence = 0;
@@ -108,14 +123,18 @@ export class GeminiState {
     return latest !== undefined && latest.generation >= generation && latest.recovered;
   }
 
-  setHold(identity: string, hold: GeminiHold): void {
-    this.holds.set(GeminiState.key(identity, hold.family), hold);
+  quotaGeneration(identity: string, family: string | undefined): number | undefined {
+    return this.quotaGenerations.get(GeminiState.key(identity, family))?.generation;
+  }
+
+  setHold(identity: string, hold: GeminiHold, timing?: GeminiHoldTiming): void {
+    this.holds.set(GeminiState.key(identity, hold.family), { hold, timing });
   }
 
   /** Ends the member-wide hold and the hold of one family (the family a served request belonged to). */
   clearHold(identity: string, family?: string): void {
-    this.holds.delete(GeminiState.key(identity, undefined));
-    if (family !== undefined) this.holds.delete(GeminiState.key(identity, family));
+    this.dropHold(identity);
+    if (family !== undefined) this.dropHold(identity, family);
   }
 
   /** Ends exactly one hold: the member-wide one, or the one of `family`. */
@@ -123,26 +142,40 @@ export class GeminiState {
     this.holds.delete(GeminiState.key(identity, family));
   }
 
-  /** The holds that stand now for one member: its own holds (member-wide and per family) and every model with no capacity. */
-  holdsOf(identity: string, nowMs: number): GeminiHold[] {
-    const out: GeminiHold[] = [];
+  private memberHolds(identity: string, nowMs: number): Array<{ hold: GeminiHold; timing?: GeminiHoldTiming }> {
+    const out: Array<{ hold: GeminiHold; timing?: GeminiHoldTiming }> = [];
     const prefix = `${identity}\u0000`;
-    for (const [k, h] of [...this.holds]) {
+    for (const [k, entry] of this.holds) {
       if (!k.startsWith(prefix)) continue;
-      if (h.until > nowMs) out.push(h);
+      if (entry.hold.until > nowMs) out.push(entry);
       else this.holds.delete(k);
     }
-    return [...out, ...this.modelBackoffs(nowMs)];
+    return out;
+  }
+
+  /** Provider timing for an active account-wide or family hold. */
+  timingOf(identity: string, family: string | undefined, nowMs: number): GeminiHoldTiming | undefined {
+    const entry = this.holds.get(GeminiState.key(identity, family));
+    return entry && entry.hold.until > nowMs ? entry.timing : undefined;
+  }
+
+  /** The active holds of one member and the active model backoffs. */
+  holdsOf(identity: string, nowMs: number): GeminiHold[] {
+    return [...this.memberHolds(identity, nowMs).map(({ hold }) => hold), ...this.modelBackoffs(nowMs)];
   }
 
   /** The holds of one member as a limits row shows them: ISO times, the family of a quota hold and the replica that holds them. */
-  holdRowsOf(identity: string, nowMs: number): Array<{ kind: GeminiHoldKind; until: string; reason: string; model?: string; family?: string; replica?: string }> {
-    return this.holdsOf(identity, nowMs).map((h) => ({
+  holdRowsOf(identity: string, nowMs: number): GeminiHoldRow[] {
+    const entries = [...this.memberHolds(identity, nowMs), ...this.modelBackoffs(nowMs).map((hold) => ({ hold, timing: undefined }))];
+    return entries.map(({ hold: h, timing }) => ({
       kind: h.kind,
       until: new Date(h.until).toISOString(),
       reason: h.reason,
       ...(h.model !== undefined ? { model: h.model } : {}),
       ...(h.family !== undefined ? { family: h.family } : {}),
+      ...(timing ? { providerObservedAt: new Date(timing.observedAt).toISOString() } : {}),
+      ...(timing?.reset ? { providerReset: { at: new Date(timing.reset.at).toISOString(), source: timing.reset.source } } : {}),
+      ...(timing?.retry ? { providerRetry: { at: new Date(timing.retry.at).toISOString(), source: timing.retry.source } } : {}),
       ...(this.replica ? { replica: this.replica } : {}),
     }));
   }

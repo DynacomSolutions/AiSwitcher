@@ -93,6 +93,35 @@ export interface LimitCandidate {
   claim: LimitSlot;
 }
 
+export interface GeminiBlocker {
+  kind: "quota" | "rate";
+  /** Epoch milliseconds. An unknown quota reset has no time. */
+  at?: number;
+  /** True when the blocker is a per-model quota hold (`modelScopedKey`). */
+  perModel?: boolean;
+}
+
+/** A member becomes available after all its applicable holds and reserve windows clear. */
+export function geminiMemberAvailability(holds: GeminiBlocker[], usage: PoolUsage | undefined, reserve: number, now: number): GeminiBlocker | undefined {
+  const blockers = [...holds];
+  if (usage && !usage.stale && usage.status !== "unavailable") {
+    let hasReserveWindow = false;
+    for (const window of usage.windows ?? []) {
+      if (!(window.utilization >= reserve)) continue;
+      hasReserveWindow = true;
+      const reset = parseReset(window.resetsAt);
+      blockers.push({ kind: "quota", ...(reset !== undefined && reset * 1000 > now ? { at: reset * 1000 } : {}) });
+    }
+    if (!hasReserveWindow && (usage.maxUtilization ?? -Infinity) >= reserve) blockers.push({ kind: "quota" });
+  }
+  return blockers.reduce<GeminiBlocker | undefined>((latest, blocker) => {
+    if (!latest || blocker.at === undefined) return blocker;
+    if (latest.at === undefined || latest.at > blocker.at) return latest;
+    if (latest.at === blocker.at && latest.kind === "quota" && (!latest.perModel || blocker.perModel || blocker.kind !== "quota")) return latest;
+    return blocker;
+  }, undefined);
+}
+
 /** The earliest reset across the members, from their usage readings and their own 429 answers. Resets already in the past are ignored (stale figures). */
 export function summariseLimit(usages: Array<PoolUsage | undefined>, reservePercent: number, now: Date, extra: LimitCandidate[] = []): LimitInfo {
   const nowSec = Math.floor(now.getTime() / 1000);

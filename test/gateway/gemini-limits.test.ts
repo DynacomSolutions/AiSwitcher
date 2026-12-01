@@ -24,10 +24,13 @@ import {
   quotaRefusalDetails,
 } from "../../src/gateway/gemini-wire.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
+import { MemoryHoldShare } from "../../src/gateway/hold-share.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import { pickIdentity, scopedModelMatches, usageForModel, utilisationOf } from "../../src/gateway/select.ts";
+import { MemoryUsageReadings } from "../../src/gateway/usage-readings.ts";
+import { createUsageSource } from "../../src/gateway/usage-source.ts";
 import type { GatewayApp, UsageRow } from "../../src/gateway/types.ts";
 import { fetchGeminiLimits } from "../../src/cli/limits/gemini-limits.ts";
 import { collectLimitTargets, geminiLimitTarget } from "../../src/cli/limits/collect.ts";
@@ -112,7 +115,7 @@ describe("gemini limits: wire reading of Google's answers", () => {
     const body = (s: string) => enc.encode(s);
     expect(classifyGeminiError(429, body(errBody(429, "RESOURCE_EXHAUSTED", [RETRY("7s")])), now)).toEqual({ kind: "rate", retryAfterSec: 7 });
     expect(classifyGeminiError(429, body(errBody(429, "RESOURCE_EXHAUSTED", [])), now)).toEqual({ kind: "rate" });
-    expect(classifyGeminiError(429, body(errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "1h" })])), now)).toEqual({ kind: "quota", resetAtSec: 1000 + 3600 });
+    expect(classifyGeminiError(429, body(errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "1h" })])), now)).toEqual({ kind: "quota", resetAtSec: 1000 + 3600, resetSource: "quota_delay" });
     expect(classifyGeminiError(503, body(errBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("20s")])), now)).toEqual({ kind: "capacity", retryAfterSec: 20 });
     expect(classifyGeminiError(503, body(errBody(503, "UNAVAILABLE", [])), now)).toEqual({ kind: "other" });
     expect(classifyGeminiError(403, body(errBody(403, "PERMISSION_DENIED", [INFO("TOS_VIOLATION")])), now)).toEqual({ kind: "suspended" });
@@ -886,7 +889,7 @@ class Rig {
   }
 }
 
-async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void>; drainSignal?: AbortSignal } = {}): Promise<Rig> {
+async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void>; drainSignal?: AbortSignal; usageSource?: ReturnType<typeof createUsageSource>; holdShare?: GatewayDeps["holdShare"] } = {}): Promise<Rig> {
   const r = new Rig();
   const store = new CapturingStore();
   r.store = store;
@@ -907,9 +910,10 @@ async function rig(answer: (call: Call, who: string) => Response | Promise<Respo
         markBlocked: async (_p: string, identity: string) => { r.blocked.push(identity); },
         loggedOut: async (_p: string, identity: string) => r.blocked.includes(identity),
       } as unknown as GatewayDeps["creds"]),
-    usageFor: async (_p, identity) => r.readings.get(identity),
+    usageFor: over.usageSource?.get ?? (async (_p, identity) => r.readings.get(identity)),
     refreshUsage: async (_p, identity) => {
       r.refreshed.push(identity);
+      if (over.usageSource) return over.usageSource.refreshNow("gemini", identity);
       const reading = await over.readingFor?.(identity);
       if (reading) r.readings.set(identity, reading);
     },
@@ -927,6 +931,7 @@ async function rig(answer: (call: Call, who: string) => Response | Promise<Respo
     sleep: (ms, signal) => over.sleep?.(r, ms, signal) ?? Promise.resolve(),
     drainSignal: over.drainSignal,
     geminiState: r.state,
+    ...(over.holdShare ? { holdShare: over.holdShare } : {}),
   };
   r.gw = createGatewayApp(deps);
   return r;
@@ -973,6 +978,490 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.state.holdsOf("a", r.clock)[0]!.until).toBe(T0 + 60_000);
   });
 
+  test("Google's absolute quota reset takes precedence over its relative delay", () => {
+    const reset = (metadata: Record<string, string>) => classifyGeminiError(429, new TextEncoder().encode(errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", metadata)])), T0);
+    expect(reset({ quotaResetTimeStamp: new Date(T0 + 90_000).toISOString(), quotaResetDelay: "2h" }))
+      .toEqual({ kind: "quota", resetAtSec: T0 / 1000 + 90, resetSource: "quota_timestamp" });
+    expect(reset({ quotaResetTimeStamp: "2027-02-30T00:00:00Z", quotaResetDelay: "10s" }))
+      .toEqual({ kind: "quota", resetAtSec: T0 / 1000 + 10, resetSource: "quota_delay" });
+    expect(reset({ quotaResetTimeStamp: new Date(T0 - 1000).toISOString() })).toEqual({ kind: "quota" });
+  });
+
+  test("the first eligible reset uses the latest applicable hold for each member", async () => {
+    const timed = (delay: number) => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", {
+      quotaResetTimeStamp: new Date(T0 + delay * 1000).toISOString(), quotaResetDelay: "2h",
+    })]);
+    let bRefuses = false;
+    const r = await rig((c, who) => {
+      if (who === "a") return timed(c.url.endsWith(":loadCodeAssist") ? 90 : 20);
+      return bRefuses ? timed(50) : ok("b");
+    });
+    expect((await r.call()).status).toBe(200);
+    expect((await r.gw.request("http://gw.test/gem/v1internal:loadCodeAssist", {
+      method: "POST", body: "{}", headers: { authorization: `Bearer ${r.token}`, "content-type": "application/json", "user-agent": ANTIGRAVITY_CLIENT_USER_AGENT },
+    })).status).toBe(200);
+    bRefuses = true;
+    const res = await r.call();
+    expect(res.headers.get("retry-after")).toBe("50");
+    expect(await res.text()).toContain(new Date(T0 + 50_000).toISOString());
+    expect(r.who()).toEqual(["a", "b", "a", "b", "b"]);
+    expect(r.state.holdRowsOf("b", r.clock)).toMatchObject([{
+      family: "Gemini", providerReset: { at: new Date(T0 + 50_000).toISOString(), source: "quota_timestamp" },
+    }]);
+    r.clock += 51_000;
+    bRefuses = false;
+    expect(await answerBody(await r.call())).toBe("b");
+    expect(r.who().at(-1)).toBe("b");
+  });
+
+  test("the earlier burst wins even when its member has higher utilisation", async () => {
+    const r = await rig((_c, who) => {
+      const refusal = limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("45s")]);
+      if (who === "b") refusal.headers.set("retry-after", "5");
+      return refusal;
+    });
+    for (const [name, utilization] of [["a", 3], ["b", 10]] as const) {
+      r.readings.set(name, { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{
+        label: "five-hour", utilization, model: "Gemini", resetsAt: new Date(T0 + 3600_000).toISOString(),
+      }] });
+    }
+    const res = await r.call();
+    expect(res.headers.get("retry-after")).toBe("5");
+    expect(await res.text()).not.toContain("Resets at");
+    expect(r.who()).toEqual(["a", "b"]);
+    expect(r.state.holdRowsOf("a", r.clock)).toMatchObject([{ providerRetry: { at: new Date(T0 + 45_000).toISOString(), source: "retry_info" } }]);
+    expect(r.state.holdRowsOf("b", r.clock)).toMatchObject([{ providerRetry: { at: new Date(T0 + 5000).toISOString(), source: "retry_after" } }]);
+  });
+
+  test("a burst member's later reserve window lets another member's quota reset win", async () => {
+    const r = await rig((_c, who) => {
+      if (who === "a") return limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("5s")]);
+      r.readings.set("a", { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{
+        label: "five-hour", utilization: 100, model: "Gemini", resetsAt: new Date(T0 + 90_000).toISOString(),
+      }] });
+      return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "50s" })]);
+    });
+    const res = await r.call();
+    expect(res.headers.get("retry-after")).toBe("50");
+    expect(await res.text()).toContain(new Date(T0 + 50_000).toISOString());
+    expect(r.who()).toEqual(["a", "b"]);
+  });
+
+  test("a reserve window without a reset cannot borrow the member's quota hold deadline", async () => {
+    const r = await rig((_c, who) => {
+      if (who === "b") r.readings.set("a", {
+        status: "live", capturedAt: new Date(T0).toISOString(),
+        windows: [{ label: "five-hour", utilization: 85, model: "Gemini" }],
+      });
+      return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: who === "a" ? "20s" : "50s" })]);
+    }, { app: { reservePercent: 80 } });
+    const res = await r.call();
+    expect(r.who()).toEqual(["a", "b"]);
+    expect(res.headers.get("retry-after")).toBe("50");
+    expect(await res.text()).toContain(new Date(T0 + 50_000).toISOString());
+  });
+
+  test("a hard quota probe waits for the original provider Retry-After", async () => {
+    let refused = true;
+    const r = await rig(() => {
+      if (!refused) return ok("recovered");
+      const res = limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+      res.headers.set("retry-after", "600");
+      return res;
+    }, { members: ["a"] });
+    expect((await r.call()).status).toBe(429);
+    refused = false;
+    r.clock = T0 + 301_000;
+    expect((await r.call()).status).toBe(429);
+    expect(r.who()).toEqual(["a"]);
+    expect(r.logs.some((row) => row.event === "quota_probe")).toBe(false);
+    expect(r.state.holdRowsOf("a", r.clock)).toMatchObject([{
+      providerObservedAt: new Date(T0).toISOString(),
+      providerReset: { at: new Date(T0 + 3600_000).toISOString(), source: "quota_delay" },
+      providerRetry: { at: new Date(T0 + 600_000).toISOString(), source: "retry_after" },
+    }]);
+    r.clock = T0 + 600_000;
+    expect(await answerBody(await r.call())).toBe("recovered");
+    expect(r.who()).toEqual(["a", "a"]);
+  });
+
+  test("a claimed hard quota probe rechecks an account Retry-After before its send", async () => {
+    const accountSent = Promise.withResolvers<void>();
+    const accountAnswer = Promise.withResolvers<Response>();
+    const probeGettingCredential = Promise.withResolvers<void>();
+    const provideCredential = Promise.withResolvers<void>();
+    let credentialReads = 0;
+    const r = await rig((c) => {
+      if (c.url.endsWith(":loadCodeAssist")) {
+        accountSent.resolve();
+        return accountAnswer.promise;
+      }
+      if (r.clock === T0) return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+      return ok("recovered");
+    }, {
+      members: ["a"],
+      creds: {
+        get: async () => {
+          if (++credentialReads === 3) {
+            probeGettingCredential.resolve();
+            await provideCredential.promise;
+          }
+          return { identity: "a", accessToken: "tok-a-SYNTHETIC_FIXTURE", projectId: projectOf("a") };
+        },
+        loggedOut: async () => false,
+      } as unknown as GatewayDeps["creds"],
+    });
+    const account = r.gw.request("http://gw.test/gem/v1internal:loadCodeAssist", {
+      method: "POST", body: "{}", headers: { authorization: `Bearer ${r.token}`, "content-type": "application/json", "user-agent": ANTIGRAVITY_CLIENT_USER_AGENT },
+    });
+    await accountSent.promise;
+    expect((await r.call()).status).toBe(429);
+    r.clock = T0 + 301_000;
+    const probe = r.call();
+    await probeGettingCredential.promise;
+    expect(r.logs.some((row) => row.event === "quota_probe")).toBe(true);
+    const retry = limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "30s" })]);
+    retry.headers.set("retry-after", "600");
+    accountAnswer.resolve(retry);
+    try {
+      expect((await account).status).toBe(429);
+    } finally {
+      provideCredential.resolve();
+    }
+    expect((await probe).status).toBe(429);
+    expect(r.who()).toEqual(["a", "a"]);
+    expect(r.state.holdRowsOf("a", r.clock)).toMatchObject([
+      { family: "Gemini", providerReset: { at: new Date(T0 + 3600_000).toISOString(), source: "quota_delay" } },
+      {
+        providerObservedAt: new Date(T0 + 301_000).toISOString(),
+        providerReset: { at: new Date(T0 + 331_000).toISOString(), source: "quota_delay" },
+        providerRetry: { at: new Date(T0 + 901_000).toISOString(), source: "retry_after" },
+      },
+    ]);
+    r.clock = T0 + 901_000;
+    expect(await answerBody(await r.call())).toBe("recovered");
+  });
+
+  test("an unknown provider reset never borrows a stale quota date or the local probe time", async () => {
+    let refused = true;
+    const r = await rig(() => refused ? limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED")]) : ok("recovered"), { members: ["a"] });
+    r.readings.set("a", { status: "rate-limited", stale: true, capturedAt: new Date(T0 - 60_000).toISOString(), windows: [{
+      label: "five-hour", utilization: 100, model: "Gemini", resetsAt: new Date(T0 + 3600_000).toISOString(),
+    }] });
+    const res = await r.call();
+    expect(res.status).toBe(429);
+    expect(res.headers.has("retry-after")).toBe(false);
+    expect(await res.text()).toContain("reset time is unknown");
+    expect(r.state.holdRowsOf("a", r.clock)[0]).not.toHaveProperty("providerReset");
+    r.clock += 301_000;
+    refused = false;
+    expect(await answerBody(await r.call())).toBe("recovered");
+  });
+
+  test("an unknown quota reset keeps a provider retry hint without naming a reset", async () => {
+    const r = await rig(() => {
+      const res = limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED")]);
+      res.headers.set("retry-after", "19");
+      return res;
+    }, { members: ["a"] });
+    const res = await r.call();
+    expect(res.headers.get("retry-after")).toBe("19");
+    expect(await res.text()).toContain("reset time is unknown");
+  });
+
+  test("an admin refresh on another replica reconciles a local family hold", async () => {
+    let now = T0;
+    let servingReads = 0;
+    let adminReads = 0;
+    const shared = new MemoryUsageReadings(() => now);
+    const room = (at: number): PoolUsage => ({
+      status: "live", capturedAt: new Date(at).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    const serving = createUsageSource({
+      shared, now: () => now, log: () => {},
+      fetchUsage: async () => { servingReads++; return room(T0 - 1000); },
+    });
+    const operator = createUsageSource({
+      shared, now: () => now, log: () => {},
+      fetchUsage: async () => { adminReads++; return room(now); },
+    });
+    await serving.prefill("gemini", "a");
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [
+      INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" }),
+    ]), { members: ["a"], usageSource: serving });
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
+    const admin = createAdminApp({
+      store: r.store, adminToken: ADMIN, now: () => new Date(now),
+      poolMembers: async (provider) => provider === "gemini" ? ["a"] : [],
+      usageFor: operator.get, refreshUsageFor: operator.refreshManual,
+    });
+    now = T0 + 10_000;
+    r.clock = now;
+    const fresh = await admin.request("http://admin.test/limits?provider=gemini&fresh=1", { headers: { authorization: `Bearer ${ADMIN}` } });
+    expect(fresh.status).toBe(200);
+    const soft = await r.call("gemini-4-neon");
+    expect(soft.headers.get("retry-after")).toBe("50");
+    expect(await soft.text()).not.toContain("Resets at");
+    expect(r.who()).toEqual(["a"]);
+    expect(servingReads).toBe(2);
+    expect(adminReads).toBe(1);
+  });
+
+  test("a later shared quota reading reconciles a previous hold without another forced check", async () => {
+    let refused = true;
+    const r = await rig(() => {
+      if (!refused) return ok("recovered");
+      const res = limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+      res.headers.set("retry-after", "17");
+      return res;
+    }, { members: ["a"] });
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
+    const room = (at: number, model = "Gemini", utilization = 10): PoolUsage => ({
+      status: "live", capturedAt: new Date(at).toISOString(), windows: [{ label: "five-hour", utilization, model }],
+    });
+    const rejectedReadings: PoolUsage[] = [
+      room(T0 - 1), { ...room(T0 + 1000), stale: true, error: "quota read failed" },
+      { ...room(T0 + 2000), status: "unavailable" }, room(T0 + 3000, "Third-party"), {
+        ...room(T0 + 4000),
+        windows: [{ label: "five-hour", utilization: 100, model: "Gemini", resetsAt: new Date(T0 + 3600_000).toISOString() }],
+      },
+    ];
+    for (const reading of rejectedReadings) {
+      r.clock = T0 + 10_000;
+      r.readings.set("a", reading);
+      expect((await r.call("gemini-4-neon")).headers.get("retry-after")).toBe("3590");
+    }
+    expect(r.who()).toEqual(["a"]);
+    r.clock = T0 + 12_000;
+    r.readings.set("a", room(r.clock));
+    const soft = await r.call("gemini-4-neon");
+    expect(soft.headers.get("retry-after")).toBe("48");
+    expect(await soft.text()).not.toContain("Resets at");
+    expect(r.who()).toEqual(["a"]);
+    expect(r.state.holdRowsOf("a", r.clock)).toMatchObject([{
+      kind: "rate", reason: "false_429", providerRetry: { at: new Date(T0 + 17_000).toISOString(), source: "retry_after" },
+    }]);
+    expect(r.state.holdRowsOf("a", r.clock)[0]).not.toHaveProperty("providerReset");
+    r.clock = T0 + 61_000;
+    refused = false;
+    expect(await answerBody(await r.call("gemini-4-neon"))).toBe("recovered");
+    expect(r.refreshed).toEqual(["a"]);
+  });
+
+  test("shared headroom after the cooldown permits one probe before recovery", async () => {
+    const probing = Promise.withResolvers<void>();
+    const upstream = Promise.withResolvers<Response>();
+    let attempts = 0;
+    const r = await rig(() => {
+      attempts++;
+      if (attempts === 1) return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+      if (attempts === 2) {
+        probing.resolve();
+        return upstream.promise;
+      }
+      return ok("follower");
+    }, { members: ["a"] });
+    expect((await r.call("gemini-flash-lite")).status).toBe(429);
+    const generation = r.state.quotaGeneration("a", "Gemini")!;
+    r.clock = T0 + 61_000;
+    r.readings.set("a", {
+      status: "live", capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    const leader = r.call("gemini-4-neon");
+    await probing.promise;
+    const follower = r.call("gemini-flash-lite");
+    try {
+      await Bun.sleep(0);
+      expect(r.who()).toEqual(["a", "a"]);
+      expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(false);
+    } finally {
+      upstream.resolve(ok("probe"));
+      await Promise.all([leader, follower]);
+    }
+    expect(await answerBody(await leader)).toBe("probe");
+    expect(await answerBody(await follower)).toBe("follower");
+    expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(true);
+    expect(r.who()).toEqual(["a", "a", "a"]);
+  });
+
+  test("a rate-limited family trial retries after RetryInfo and releases its follower", async () => {
+    const started = Promise.withResolvers<void>();
+    const refused = Promise.withResolvers<Response>();
+    const bothSleeping = Promise.withResolvers<void>();
+    const retryStarted = Promise.withResolvers<void>();
+    const retryAnswer = Promise.withResolvers<Response>();
+    const timers: Array<{ delay: number; wake: () => void }> = [];
+    const attempts: number[] = [];
+    const client = new AbortController();
+    const r = await rig((call) => {
+      attempts.push(r.clock);
+      const { model } = JSON.parse(call.body) as { model: string };
+      switch (attempts.length) {
+        case 1: return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+        case 2:
+          started.resolve();
+          return refused.promise;
+        case 3:
+          retryStarted.resolve();
+          return retryAnswer.promise;
+        case 4: return ok(model);
+        default: throw new Error("unexpected upstream attempt");
+      }
+    }, {
+      members: ["a"],
+      sleep: async (_r, delay) => {
+        const timer = Promise.withResolvers<void>();
+        timers.push({ delay, wake: timer.resolve });
+        if (timers.length === 2) bothSleeping.resolve();
+        await timer.promise;
+      },
+    });
+    expect((await r.call("gemini-flash-lite")).headers.get("retry-after")).toBe("3600");
+    const generation = r.state.quotaGeneration("a", "Gemini")!;
+    r.clock = T0 + 61_000;
+    r.readings.set("a", {
+      status: "live", capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    const owner = r.call("gemini-4-neon", undefined, undefined, client.signal);
+    await started.promise;
+    const follower = r.call("gemini-flash-lite", undefined, undefined, client.signal);
+    const deadline = AbortSignal.timeout(1_000);
+    const timeout = new Promise<never>((_, reject) => {
+      deadline.addEventListener("abort", () => reject(new Error("recovery trial did not progress")), { once: true });
+    });
+    try {
+      await Bun.sleep(0);
+      expect(attempts).toEqual([T0, T0 + 61_000]);
+      expect(timers).toHaveLength(0);
+      refused.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("1s")]));
+      await Promise.race([bothSleeping.promise, timeout]);
+      expect(timers.map(({ delay }) => delay)).toEqual([1000, 1000]);
+      expect(attempts).toEqual([T0, T0 + 61_000]);
+      expect(r.state.holdRowsOf("a", r.clock)).toContainEqual(expect.objectContaining({
+        kind: "rate", reason: "RESOURCE_EXHAUSTED", providerRetry: { at: new Date(T0 + 62_000).toISOString(), source: "retry_info" },
+      }));
+      expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(false);
+
+      r.clock = T0 + 62_000;
+      for (const timer of timers) timer.wake();
+      await Promise.race([retryStarted.promise, timeout]);
+      await Bun.sleep(0);
+      expect(attempts).toEqual([T0, T0 + 61_000, T0 + 62_000]);
+      const { model } = JSON.parse(r.calls[2]!.body) as { model: string };
+      retryAnswer.resolve(ok(model));
+
+      const responses = await Promise.race([Promise.all([owner, follower]), timeout]);
+      expect(await Promise.all(responses.map(answerBody))).toEqual(["models/gemini-4-neon", "models/gemini-flash-lite"]);
+      expect(attempts).toEqual([T0, T0 + 61_000, T0 + 62_000, T0 + 62_000]);
+      expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(true);
+      expect(r.state.holdsOf("a", r.clock)).toEqual([]);
+      expect(r.refreshed).toEqual(["a"]);
+    } finally {
+      client.abort();
+      refused.resolve(ok("cleanup"));
+      retryAnswer.resolve(ok("cleanup"));
+      for (const timer of timers) timer.wake();
+      await Promise.all([owner, follower]);
+    }
+  });
+
+  test.each([
+    { trialDelay: "300s", olderDelay: "1s", trialWins: true, retryMs: 300_000 },
+    { trialDelay: "2s", olderDelay: "5s", trialWins: false, retryMs: 5_000 },
+  ])("overlapping Gemini rate refusals retain the later deadline ($trialDelay, $olderDelay)", async ({ trialDelay, olderDelay, trialWins, retryMs }) => {
+    const olderSent = Promise.withResolvers<void>();
+    const trialSent = Promise.withResolvers<void>();
+    const olderRefusal = Promise.withResolvers<Response>();
+    const trialRefusal = Promise.withResolvers<Response>();
+    const trialAndFollowerWaiting = Promise.withResolvers<void>();
+    const olderWaiting = Promise.withResolvers<void>();
+    const client = new AbortController();
+    const waits: number[] = [];
+    let attempts = 0;
+    const r = await rig(() => {
+      switch (++attempts) {
+        case 1:
+          olderSent.resolve();
+          return olderRefusal.promise;
+        case 2: return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+        case 3:
+          trialSent.resolve();
+          return trialRefusal.promise;
+        default: throw new Error("unexpected upstream attempt");
+      }
+    }, {
+      members: ["a"],
+      sleep: async (_r, delay, signal) => {
+        waits.push(delay);
+        if (waits.length === 2) trialAndFollowerWaiting.resolve();
+        if (waits.length === 3) olderWaiting.resolve();
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    });
+    const pending = [r.call("gemini-flash-lite", undefined, undefined, client.signal)];
+    try {
+      await olderSent.promise;
+      expect((await r.call()).status).toBe(429);
+      r.clock = T0 + 61_000;
+      r.readings.set("a", {
+        status: "live", capturedAt: new Date(r.clock).toISOString(),
+        windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+      });
+      pending.push(r.call("gemini-4-neon", undefined, undefined, client.signal));
+      await trialSent.promise;
+      pending.push(r.call("gemini-flash-lite", undefined, undefined, client.signal));
+      const trialAt = r.clock;
+      trialRefusal.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY(trialDelay)]));
+      await trialAndFollowerWaiting.promise;
+      r.clock += 500;
+      olderRefusal.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY(olderDelay)]));
+      await olderWaiting.promise;
+
+      const observedAt = trialWins ? trialAt : r.clock;
+      const until = new Date(observedAt + retryMs).toISOString();
+      expect(r.state.holdRowsOf("a", r.clock)).toContainEqual({
+        kind: "rate", reason: "RESOURCE_EXHAUSTED", until,
+        providerObservedAt: new Date(observedAt).toISOString(), providerRetry: { at: until, source: "retry_info" },
+      });
+      if (trialWins) expect(waits[2]).toBeGreaterThan(1_000);
+      else expect(waits[2]).toBe(retryMs);
+      expect(attempts).toBe(3);
+    } finally {
+      client.abort();
+      olderRefusal.resolve(ok("cleanup"));
+      trialRefusal.resolve(ok("cleanup"));
+      await Promise.all(pending);
+    }
+  });
+
+  test("repeated rate-limited family trials stop within the retry budget", async () => {
+    const attempts: number[] = [];
+    const waits: number[] = [];
+    const r = await rig(() => {
+      attempts.push(r.clock);
+      return attempts.length === 1
+        ? limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })])
+        : limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("1s")]);
+    }, {
+      members: ["a"],
+      sleep: async (r, delay) => { waits.push(delay); r.clock += delay; },
+    });
+    expect((await r.call()).status).toBe(429);
+    const generation = r.state.quotaGeneration("a", "Gemini")!;
+    r.clock = T0 + 61_000;
+    r.readings.set("a", {
+      status: "live", capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    expect((await r.call()).status).toBe(429);
+    expect(waits).toEqual([1000, 1000, 1000]);
+    expect(attempts).toEqual([T0, T0 + 61_000, T0 + 62_000, T0 + 63_000, T0 + 64_000]);
+    expect(r.state.quotaRecoveredSince("a", "Gemini", generation)).toBe(false);
+  });
+
   test("429 QUOTA_EXHAUSTED holds the member until Google's reset; the pool rotates in the meantime", async () => {
     const quota = () => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
     const r = await rig((_c, who) => (who === "a" ? quota() : ok("from b")));
@@ -990,7 +1479,11 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(rows[1]).toMatchObject({ identity: "b", model: "gemini-synthetic-1", status: "ok", httpStatus: 200 });
     // GET /limits shows the hold on a with its reset, and none on b.
     const limits = await r.limits();
-    expect(limits.find((l) => l.identity === "a")?.holds).toEqual([{ kind: "quota", until: new Date(T0 + 3_600_000).toISOString(), reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
+    expect(limits.find((l) => l.identity === "a")?.holds).toEqual([{
+      kind: "quota", until: new Date(T0 + 3_600_000).toISOString(), reason: "QUOTA_EXHAUSTED", family: "Gemini",
+      providerObservedAt: new Date(T0).toISOString(),
+      providerReset: { at: new Date(T0 + 3_600_000).toISOString(), source: "quota_delay" },
+    }]);
     expect(limits.find((l) => l.identity === "b")?.holds ?? []).toEqual([]);
     r.clock = T0 + 30 * 60_000;
     await r.call();
@@ -1102,7 +1595,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.state.modelBackoffs(T0)).toEqual([]);
   });
 
-  test("a false 429: a quota refusal while Google's own quota summary shows room is a short hold only", async () => {
+  test("a false 429 keeps serving from the other member while it has room", async () => {
     const quota = () => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
     const room: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }, { label: "seven-day", utilization: 20, model: "Gemini" }] };
     const r = await rig((_c, who) => (who === "a" ? quota() : ok("from b")), { readingFor: () => room });
@@ -1112,7 +1605,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "rate", until: T0 + 60_000, reason: "false_429", family: "Gemini" }]);
     r.clock = T0 + 61_000;
     await r.call();
-    expect(r.who().slice(2)).toEqual(["a", "b"]);
+    expect(r.who().slice(2)).toEqual(["b"]);
   });
 
   test("a true quota refusal (the summary agrees the Gemini window is full) stays a long hold", async () => {
@@ -1359,7 +1852,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
       members: ["a"],
       readingFor: (): PoolUsage => ({
         status: "live", capturedAt: new Date(r.clock).toISOString(),
-        windows: [{ label: "five-hour", utilization: full ? 100 : 10, model: "Gemini" }],
+        windows: [{ label: "five-hour", utilization: full ? 100 : 10, model: "Gemini", resetsAt: new Date(r.clock + 3600_000).toISOString() }],
       }),
       sleep: async () => {
         if (++sleeps === 1) {
@@ -1414,7 +1907,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
         status: "live",
         capturedAt: new Date(kind === "old" ? T0 - 1 : T0).toISOString(),
         stale: kind === "stale",
-        windows: [{ label: "five-hour", utilization: kind === "full" ? 100 : 10, model: kind === "other family" ? "Third-party" : "Gemini" }],
+        windows: [{ label: "five-hour", utilization: kind === "full" ? 100 : 10, model: kind === "other family" ? "Third-party" : "Gemini", resetsAt: new Date(T0 + 3600_000).toISOString() }],
       }),
       sleep: async () => { throw new Error("hard quota must not sleep"); },
     });
@@ -1819,7 +2312,7 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
 
     test("Google's own reset time (quotaResetTimeStamp) is the reset of the hold", () => {
       const body = enc.encode(errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: "gemini-lite-synthetic", quotaResetTimeStamp: stamp })]));
-      expect(classifyGeminiError(429, body, T0)).toEqual({ kind: "quota", resetAtSec: (T0 + 7 * 60_000) / 1000 });
+      expect(classifyGeminiError(429, body, T0)).toEqual({ kind: "quota", resetAtSec: (T0 + 7 * 60_000) / 1000, resetSource: "quota_timestamp" });
     });
 
     test("the hold stands for that model only, to Google's reset; the client's answer says a per-model rate limit with that time", async () => {
@@ -1849,11 +2342,66 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
       expect(r.calls.map(modelOf)).toEqual(["gemini-lite-synthetic", "gemini-4-neon", "gemini-lite-synthetic"]);
     });
 
-    test("a short rate hold also gives its own reset, not the 5-hour window's", async () => {
+    test("a short rate hold gives its own retry delay, not the 5-hour window's reset", async () => {
       const r = await rig((c) => (modelOf(c) === "gemini-lite-synthetic" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("20s")]) : ok("x")), { members: ["a"] });
       r.readings.set("a", under);
       const first = await r.call("gemini-lite-synthetic");
-      expect(((await first.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${new Date(T0 + 20_000).toISOString()}.`);
+      expect(first.headers.get("retry-after")).toBe("20");
+      expect(((await first.json()) as { error: { message: string } }).error.message).not.toContain("Resets at");
+    });
+
+    test("a synced shared quota hold without local timing preserves its until reset time in geminiPoolLimit", async () => {
+      let clock = T0;
+      const share = new MemoryHoldShare(() => clock);
+      const replicaA = await rig(() => perModel("gemini-lite-synthetic"), { members: ["a"], holdShare: share });
+      const replicaB = await rig(() => ok("must not hit upstream"), { members: ["a"], holdShare: share });
+      replicaA.clock = clock;
+      replicaB.clock = clock;
+      replicaA.readings.set("a", under);
+      replicaB.readings.set("a", under);
+
+      const first = await replicaA.call("gemini-lite-synthetic");
+      expect(first.status).toBe(429);
+      await Bun.sleep(10);
+
+      // Replica B pulls the shared hold via HoldSync.apply (timing === undefined) and reports its until deadline.
+      const synced = await replicaB.call("gemini-lite-synthetic");
+      expect(synced.status).toBe(429);
+      expect(replicaB.calls).toHaveLength(0);
+      expect(replicaB.state.timingOf("a", "gemini-lite-synthetic", clock)).toBeUndefined();
+      const message = ((await synced.json()) as { error: { message: string } }).error.message;
+      expect(message).toStartWith("You've hit your rate limit (");
+      expect(message).toEndWith(`Resets at ${stamp}.`);
+      expect(message).not.toContain("unknown");
+    });
+
+    test("reconcileGeminiQuota leaves a per-model hold intact when a newer aggregate family reading shows headroom", async () => {
+      let clock = T0;
+      const share = new MemoryHoldShare(() => clock);
+      const r = await rig(() => perModel("gemini-lite-synthetic"), { members: ["a"], holdShare: share });
+      r.clock = clock;
+      r.readings.set("a", under);
+
+      const first = await r.call("gemini-lite-synthetic");
+      expect(first.status).toBe(429);
+      await Bun.sleep(10);
+
+      // A newer aggregate family reading arrives with plenty of headroom.
+      clock = T0 + 10_000;
+      r.clock = clock;
+      r.readings.set("a", {
+        status: "live",
+        capturedAt: new Date(r.clock).toISOString(),
+        windows: [{ label: "five-hour", utilization: 10, resetsAt: new Date(T0 + 7_200_000).toISOString(), model: "Gemini" }],
+      });
+
+      const again = await r.call("gemini-lite-synthetic");
+      expect(again.status).toBe(429);
+      expect(r.calls).toHaveLength(1);
+      expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "quota", until: T0 + 7 * 60_000, reason: "QUOTA_EXHAUSTED", family: "gemini-lite-synthetic" }]);
+      const message = ((await again.json()) as { error: { message: string } }).error.message;
+      expect(message).toStartWith("You've hit your rate limit (");
+      expect(message).toEndWith(`Resets at ${stamp}.`);
     });
 
     test("a member truly over its window reserve gives the window reset", async () => {
