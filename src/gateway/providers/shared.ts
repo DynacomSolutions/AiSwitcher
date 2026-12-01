@@ -25,6 +25,16 @@ export interface PreparedRequest {
   setHeaders?: Record<string, string>;
 }
 
+/** `PreparedRequest` for a body that is too big to hold: the body is a stream, rewritten as it passes, and the checks that need the whole body run while it goes. */
+export interface PreparedStreamRequest {
+  url: string;
+  body: ReadableStream<Uint8Array>;
+  ownHeaders?: Record<string, string>;
+  setHeaders?: Record<string, string>;
+  /** The refusal the stream stopped for, when it stopped: the caller answers with it in place of an upstream failure. Undefined while the body is sound. */
+  fault(): RequestRefusal | undefined;
+}
+
 /** A request the provider's rewrite cannot make (a body that is not a JSON object, a grant without a project). */
 export interface RequestRefusal {
   refuse: { status: number; message: string; slug: string; /** A Gemini surface family: the answer is then the full refusal body of the surface (family, slug, reason, sanitised path). */ family?: string };
@@ -53,6 +63,11 @@ export interface ProviderAdapter {
    * body). Undefined: the path is not one the provider serves. Only called for a buffered body.
    */
   prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; publicModel?: string; /** The client's request headers. */ headers?: Headers }): PreparedRequest | RequestRefusal | undefined;
+  /**
+   * `prepare` for a streamed body (one over the replay cap). Absent: a streamed body for this provider is refused with 413. The body
+   * is read once and never held: the rewrite and its checks run as the bytes pass, with memory that does not grow with the body.
+   */
+  prepareStream?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: ReadableStream<Uint8Array>; publicModel?: string; headers?: Headers }): PreparedStreamRequest | RequestRefusal | undefined;
   /**
    * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
    * are never changed. Runs after the quota and failover decisions.

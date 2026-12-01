@@ -124,10 +124,10 @@ const enc = new TextEncoder();
  * - The envelope keys (`model`, `project`, `requestId`, ...): a client body must not set an envelope field.
  * - `labels`: client metadata (the Gemini SDK and agy send it). The Cloud Code `request` is not proved to accept it, so it is dropped.
  */
-const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "useragent", "requesttype", "enabledcredittypes", "labels"]);
+export const DROPPED_KEYS: ReadonlySet<string> = new Set(["model", "project", "requestid", "useragent", "requesttype", "enabledcredittypes", "labels"]);
 
 /** A body key in its comparison form: lower case, no underscore (proto JSON accepts `cachedContent` and `cached_content`). */
-const norm = (k: string): string => k.toLowerCase().replace(/_/g, "");
+export const norm = (k: string): string => k.toLowerCase().replace(/_/g, "");
 
 /** The surface family of a stored resource that a request body names. */
 export type StoredFamily = "cachedContents" | "corpora" | "files";
@@ -205,6 +205,12 @@ export function namesStoredResource(req: Json, depth = 0): Stored | undefined {
   return undefined;
 }
 
+/** The bytes of a public generate envelope before the client's request object: `{"project":..,"requestId":..,"model":..,"request":`. */
+export function generateEnvelopeHead(model: string, project: string, requestId: string = newRequestId()): string {
+  const head = JSON.stringify({ project, requestId, model });
+  return `${head.slice(0, -1)},"request":`;
+}
+
 /**
  * The Cloud Code envelope `{ project, requestId, model, request }` of a public `generateContent` or `streamGenerateContent` body
  * (field names as in the Gemini CLI's Code Assist client and the agy capture, see the head of this file). The client's body goes
@@ -216,8 +222,7 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
   const request = validatedRequest(body);
   if (typeof request === "object" && "stored" in request) return { kind: "stored_resource", family: request.stored, ...(request.slug ? { slug: request.slug } : {}) };
   if (!request) return { kind: "invalid" };
-  const head = JSON.stringify({ project, requestId, model });
-  const prefix = enc.encode(`${head.slice(0, -1)},"request":`);
+  const prefix = enc.encode(generateEnvelopeHead(model, project, requestId));
   const out = new Uint8Array(prefix.length + request.length + 1);
   out.set(prefix, 0);
   out.set(request, prefix.length);
@@ -226,7 +231,7 @@ export function wrapGenerate(model: string, project: string, body: Uint8Array, r
 }
 
 /** A `fileUri` value that names a stored resource: `files/...`, `cachedContents/...` (after any non-word character) or a `gs://` URI. */
-const STORED_URI = /^gs:\/\/|(?:^|[^A-Za-z0-9])(?:files|cachedContents)\/[^/\s]/i;
+export const STORED_URI = /^gs:\/\/|(?:^|[^A-Za-z0-9])(?:files|cachedContents)\/[^/\s]/i;
 
 /** What `checkCodeAssistFileRefs` found. `rewritten`: the body had a repeated key, so the parsed object (what was checked) is the one to send. */
 export type CodeAssistFileCheck = { kind: "unchanged" } | { kind: "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "invalid" };
