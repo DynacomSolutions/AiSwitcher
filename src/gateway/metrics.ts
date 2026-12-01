@@ -1,4 +1,5 @@
 import { BROWSER_ERROR_CODES, BROWSER_TOOLS } from "../browser/protocol.ts";
+import { CONNECT_REFUSAL_LABELS } from "./connect-guard.ts";
 
 /** Fixed label sets of ais_gateway_browser_mcp_requests_total. */
 export const MCP_METHOD_LABELS = ["initialize", "ping", "tools/list", "tools/call", "notification", "delete", "get", "other"] as const;
@@ -191,6 +192,7 @@ const LAG_BUCKETS = [1, 5, 15, 30, 60, 120, 300, 900, 3600, 21600, 86400];
 export class PrometheusMetrics implements GatewayMetrics {
   private readonly requests = new Counter("ais_gateway_requests_total", "Proxied requests by outcome.");
   private readonly tokens = new Counter("ais_gateway_tokens_total", "Tokens used by proxied requests.");
+  private readonly connectRefused = new Counter("ais_gateway_connect_refused_total", "CONNECT requests the proxy refused, by reason (private, node, bad-host, agy-allowlist, agy-blocked, no-deny-list, unresolved, other).");
   private readonly toolCalls = new Counter("ais_gateway_tool_calls_total", "Tool calls the model made in answers, by provider and model.");
   private readonly toolErrors = new Counter("ais_gateway_tool_errors_total", "Tool results flagged as errors in requests, by provider and model.");
   private readonly ttfb = new Map<string, { l: Record<string, string>; h: Histogram }>();
@@ -339,6 +341,10 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void {
     this.failOpens.inc({ app, reason });
+  }
+  /** One refused CONNECT. `reason` is a CONNECT_REFUSAL_LABELS value; anything else counts as "other". */
+  connectRefusal(reason: string): void {
+    this.connectRefused.inc({ reason: (CONNECT_REFUSAL_LABELS as readonly string[]).includes(reason) ? reason : "other" });
   }
   /** `event` and `errorType` come from the provider; both are cut to a safe label, and past 40 distinct error types the rest count as "other". */
   streamError(e: { app: string; provider: string; event: string; errorType?: string | undefined }): void {
@@ -564,6 +570,11 @@ export class PrometheusMetrics implements GatewayMetrics {
     if (cp.configured) {
       out.push("# HELP ais_gateway_connect_proxy_up 1 while the CONNECT proxy listens, 0 while it is configured but not listening (absent when not configured).", "# TYPE ais_gateway_connect_proxy_up gauge", `ais_gateway_connect_proxy_up ${cp.up ? 1 : 0}`);
       out.push("# HELP ais_gateway_connect_proxy_down_seconds Seconds the configured CONNECT proxy has not been listening (0 while it listens).", "# TYPE ais_gateway_connect_proxy_down_seconds gauge", `ais_gateway_connect_proxy_down_seconds ${cp.downSeconds}`);
+    }
+    if (cp.configured) {
+      // Every reason is present at 0 from the start, so a rate() or increase() alert sees the series before the first refusal.
+      for (const reason of CONNECT_REFUSAL_LABELS) this.connectRefused.inc({ reason }, 0);
+      out.push(...this.connectRefused.render());
     }
     out.push("# HELP ais_gateway_connect_proxy_start_failures_total Failed attempts to start the CONNECT proxy listener.", "# TYPE ais_gateway_connect_proxy_start_failures_total counter", `ais_gateway_connect_proxy_start_failures_total ${cp.failures}`);
     const uw = this.usageWarmup();

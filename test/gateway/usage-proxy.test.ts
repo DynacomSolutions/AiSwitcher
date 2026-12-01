@@ -802,6 +802,41 @@ describe("usage proxy: refuses CONNECT to private destinations", () => {
 
 afterAll(() => rm(dir, { recursive: true, force: true }));
 
+describe("usage proxy: refusal counter hook (board row 23.466)", () => {
+  const basic = (s: string): string => `Basic ${Buffer.from(s).toString("base64")}`;
+
+  test("every refused CONNECT calls onRefusal once with its label, a tunnel that opens does not", async () => {
+    const seen: string[] = [];
+    const { p } = await echoingProxy([], { denyAddresses: [parseCidr(`${ip(5, 6, 0, 0)}/16`)], agyAllowHosts: ["allowed.test"], resolveHost: async (n) => [n === "inner.test" ? ip(10, 0, 0, 9) : n === "gone.test" ? "" : ip(1, 2, 3, 4)].filter(Boolean), onRefusal: (l) => seen.push(l) });
+    const AGY = { "proxy-authorization": basic("agy:") };
+    expect((await connect(p.port, `${ip(10, 0, 0, 1)}:443`)).status).toBe("HTTP/1.1 403 Forbidden");
+    expect((await connect(p.port, "[::1]:443")).status).toBe("HTTP/1.1 403 Forbidden");
+    expect((await connect(p.port, "inner.test:443")).status).toBe("HTTP/1.1 403 Forbidden");
+    expect((await connect(p.port, `${ip(5, 6, 7, 8)}:443`)).status).toBe("HTTP/1.1 403 Forbidden");
+    expect((await connect(p.port, "bad..name:443")).status).toBe("HTTP/1.1 400 Bad Request");
+    expect((await connect(p.port, "other.test:443", AGY)).status).toBe("HTTP/1.1 403 Forbidden");
+    expect((await connect(p.port, "www.googleapis.com:443", AGY)).status).toBe("HTTP/1.1 502 Bad Gateway");
+    expect((await connect(p.port, "gone.test:443")).status).toBe("HTTP/1.1 502 Bad Gateway");
+    expect(seen).toEqual(["private", "private", "private", "node", "bad-host", "agy-allowlist", "agy-blocked", "unresolved"]);
+    expect((await connect(p.port, "public.test:443")).status).toBe("HTTP/1.1 200 Connection Established");
+    expect(seen).toHaveLength(8);
+  });
+
+  test("fail closed counts no-deny-list, and a throwing hook never changes the answer", async () => {
+    const seen: string[] = [];
+    const { p } = await echoingProxy([], { denyAddresses: undefined as never, onRefusal: (l) => (seen.push(l), (() => { throw new Error("boom"); })()) });
+    expect((await connect(p.port, "public.test:443")).status).toBe("HTTP/1.1 403 Forbidden");
+    expect(seen).toEqual(["no-deny-list"]);
+  });
+
+  test("a refusal whose log line is suppressed is still counted", async () => {
+    const seen: string[] = [];
+    const { p } = await echoingProxy([], { denyAddresses: "none", log: () => {}, onRefusal: (l) => seen.push(l) });
+    for (let i = 0; i < 25; i += 1) await connect(p.port, `${ip(10, 0, 0, 1)}:443`);
+    expect(seen).toHaveLength(25);
+  });
+});
+
 describe("usage proxy: review hardening (fail closed, host form, log, probe peer, deadline)", () => {
   const basic = (s: string): string => `Basic ${Buffer.from(s).toString("base64")}`;
 

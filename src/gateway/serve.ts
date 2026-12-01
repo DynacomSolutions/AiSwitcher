@@ -2176,6 +2176,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           ...(connect.publishCaTo ? { publishCaTo: connect.publishCaTo } : {}),
           ...(connect.denyAddresses ? { denyAddresses: connect.denyAddresses } : {}),
           ...(connect.agyAllowHosts ? { agyAllowHosts: connect.agyAllowHosts } : {}),
+          onRefusal: (label) => metrics.connectRefusal(label),
           appForToken,
           // The kubelet's readiness and liveness probes tunnel to the proxy port on loopback: they are not client traffic.
           isProbeTarget: (host: string, port: number) => port === (server.port as number) && (host === "127.0.0.1" || host === "localhost" || host === "::1"),
