@@ -436,7 +436,7 @@ function idleRow(a: GatewayAgentIdleDto, now: Date): Row {
   const identity = a.route === "pin" ? named : null;
   return {
     label: a.provider || "agent",
-    detail: a.route === "pool" ? `${a.pool} / ${a.identity || "idle"} (idle)` : a.route === "pin" ? `${a.identity} (idle)` : "idle (route unknown)",
+    detail: a.route === "pool" ? `${a.pool ?? "pool"} / ${a.identity || "idle"} (idle)` : a.route === "pin" ? `${a.identity} (idle)` : "idle (route unknown)",
     value: ageText(a.startedAt, now),
     status: "ok",
     tool: a.provider || "agent",
@@ -455,13 +455,13 @@ function idleRow(a: GatewayAgentIdleDto, now: Date): Row {
 
 /**
  * One running agent as a panel row, with the fields of the Headlamp plugin (`pool`, `identity`, `activeIdentity`, `identitySource`,
- * `identities`). A pool agent carries its pool (the gateway app name) and the real account. A pinned agent has no pool: it is direct.
+ * `identities`). A pool agent carries its pool (the name of the AIS pool, never the gateway app name) and the real account. A pinned agent has no pool: it is direct.
  * An agent whose route is unknown carries neither a pool nor an identity, so the dashboard shows it as not reported, never as direct.
  */
 function agentRow(s: GatewayAgentSessionDto, now: Date): Row {
   const known = s.route !== "unknown";
   const identity = known ? s.identity : null;
-  const route = s.route === "pool" ? `${s.pool} / ${s.identity}` : s.route === "pin" ? s.identity : `${s.identity} (route unknown)`;
+  const route = s.route === "pool" ? `${s.pool ?? "pool"} / ${s.identity}` : s.route === "pin" ? s.identity : `${s.identity} (route unknown)`;
   return {
     label: s.provider || "agent",
     detail: route,
