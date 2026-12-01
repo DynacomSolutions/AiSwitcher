@@ -51,6 +51,7 @@ import type {
   PoolResetConfirmation,
   PoolResetResult,
   PoolResetReview,
+  PricingResponse,
   UsageResponse,
 } from "@/types/api";
 
@@ -142,6 +143,8 @@ export const api = {
   getPermissions: (refresh = false) => request<PermissionsDto>(refresh ? "/api/permissions?refresh=1" : "/api/permissions"),
 
   getLocalModels: () => request<LocalModelsResponse>("/api/local-models"),
+
+  getPricing: (signal?: AbortSignal) => request<PricingResponse>("/api/pricing", { signal }),
 
   getIdentities: () => request<RegistriesResponse>("/api/identities"),
   createIdentity: (tool: ToolName, body: CreateIdentityBody) =>
