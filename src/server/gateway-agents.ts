@@ -1,4 +1,4 @@
-import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../gateway/usage-view.ts";
 import type { ModelUsageRow } from "../gateway/types.ts";
 import type { GatewayAgentGroupDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
 
@@ -72,6 +72,18 @@ export function isModelRequestRow(r: Pick<ModelUsageRow, "model" | "inputTokens"
   return r.model !== null || r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0;
 }
 
+/**
+ * The route of one agent from the app list. The pool is the app name when the app serves a pool, null when the app is pinned
+ * (the rule of `gateway/account.ts`: `pool: pinned ? null : app.name`). An app list that failed, or an app that it does not
+ * hold, gives "unknown": the agent is then never read as direct.
+ */
+export function agentRoute(app: string, apps: GatewayAppRoutesView | undefined): Pick<GatewayAgentSessionDto, "route" | "pool"> {
+  const kind = apps && apps.configured && apps.error === undefined && app !== "" ? apps.routes.get(app) : undefined;
+  if (kind === "pool") return { route: "pool", pool: app };
+  if (kind === "pin") return { route: "pin", pool: null };
+  return { route: "unknown", pool: null };
+}
+
 const groupKey = (app: string, provider: string, identity: string): string => `${app}\u0000${provider}\u0000${identity}`;
 
 /**
@@ -81,7 +93,7 @@ const groupKey = (app: string, provider: string, identity: string): string => `$
  * per app and provider, each with the split over the account that served the latest request. A view that failed gives
  * `total: null` and an `error`, never 0.
  */
-export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView): GatewayAgentsDto {
+export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView, apps?: GatewayAppRoutesView): GatewayAgentsDto {
   const base = { source: "gateway-sessions" as const, rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, asOf: now.toISOString() };
   const reason = failureReason(view) ?? requestFailureReason(requests);
   if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, error: reason };
@@ -109,7 +121,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     const at = Date.parse(s.lastTs);
     if (!Number.isFinite(at) || at < since) continue;
     counted += 1;
-    sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns });
+    sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns, ...agentRoute(s.app, apps), accounts: s.identities.map((i) => ({ identity: i.identity, turns: i.turns, inputTokens: i.inputTokens, outputTokens: i.outputTokens, cacheReadTokens: i.cacheReadTokens, cacheWriteTokens: i.cacheWriteTokens, firstSeen: i.firstTs, lastSeen: i.lastTs })) });
     add(s.app, s.provider, s.activeIdentity, at, false);
     for (const i of s.identities) {
       const k = groupKey(s.app, s.provider, i.identity);
@@ -170,7 +182,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   }
   for (const f of failedSessions.values()) {
     counted += 1;
-    sessions.push({ sessionId: f.sessionKey, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: f.requests });
+    sessions.push({ sessionId: f.sessionKey, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: f.requests, ...agentRoute(f.app, apps), accounts: [{ identity: f.identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: f.firstTs, lastSeen: f.lastTs }] });
     add(f.app, f.provider, f.identity, f.lastAt, false);
   }
 
@@ -189,7 +201,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     if (left <= 0) continue;
     noSessionId += 1;
     counted += 1;
-    sessions.push({ sessionId: null, noSessionId: true, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: left });
+    sessions.push({ sessionId: null, noSessionId: true, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: left, ...agentRoute(f.app, apps), accounts: [] });
     add(f.app, f.provider, f.identity, f.lastAt, true);
   }
   unlisted.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider) || a.identity.localeCompare(b.identity));
@@ -216,6 +228,8 @@ export interface GatewayAgentsSourceDeps {
   sessions?: (since: Date, until: Date) => Promise<GatewaySessionsView>;
   /** The gateway request read (every request, with or without a session id) for the same window. Default: the admin API through `loadGatewayRecentUsage`. */
   requests?: (since: Date, until: Date) => Promise<GatewayRecentUsageView>;
+  /** How each gateway app routes (pool or pin), for the pool of each agent. Default: the admin API through `loadGatewayAppRoutes`. A failed read gives unknown routes, never a failed count. */
+  apps?: () => Promise<GatewayAppRoutesView>;
   now?: () => Date;
 }
 
@@ -224,6 +238,7 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
   const now = deps.now ?? (() => new Date());
   const readSessions = deps.sessions ?? ((since: Date, until: Date) => loadGatewaySessions(since, [], { until }));
   const readRequests = deps.requests ?? ((since: Date, until: Date) => loadGatewayRecentUsage(since, { until }));
+  const readApps = deps.apps ?? (() => loadGatewayAppRoutes());
   let cache: { at: number; value: Promise<GatewayAgentsDto> } | undefined;
   return () => {
     const t = now().getTime();
@@ -234,7 +249,8 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
       const value = Promise.all([
         readSessions(since, until).catch((): GatewaySessionsView => ({ configured: true, sessions: [], error: "admin unreachable" })),
         readRequests(since, until).catch((): GatewayRecentUsageView => ({ configured: true, rows: [], error: "admin unreachable" })),
-      ]).then(([sessions, requests]) => summariseGatewayAgents(sessions, new Date(t), requests));
+        readApps().catch((): GatewayAppRoutesView => ({ configured: true, routes: new Map(), error: "admin unreachable" })),
+      ]).then(([sessions, requests, apps]) => summariseGatewayAgents(sessions, new Date(t), requests, apps));
       cache = { at: t, value };
     }
     return cache.value;

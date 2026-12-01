@@ -204,6 +204,42 @@ export async function loadGatewayRecentUsage(since: Date, deps: LoadGatewayUsage
   }
 }
 
+export interface GatewayAppRoutesView {
+  configured: boolean;
+  /** App name to how the gateway routes it: "pool" (a pool of logins) or "pin" (one login). Apps with an unreadable target are left out. */
+  routes: Map<string, "pool" | "pin">;
+  error?: string;
+}
+
+/** Maps the admin `GET /apps` body to routes, dropping malformed entries. */
+export function mapGatewayAppRoutes(json: unknown): Map<string, "pool" | "pin"> {
+  const list = (json as { apps?: unknown } | null | undefined)?.apps;
+  const out = new Map<string, "pool" | "pin">();
+  if (!Array.isArray(list)) return out;
+  for (const raw of list) {
+    const r = raw as Record<string, unknown> | null;
+    const kind = (r?.target as { kind?: unknown } | null | undefined)?.kind;
+    if (!r || typeof r.name !== "string" || r.name === "" || (kind !== "pool" && kind !== "pin")) continue;
+    out.set(r.name, kind);
+  }
+  return out;
+}
+
+/** How each gateway app routes (admin `GET /apps`): the pool of an agent is its app name when the app serves a pool. Never throws. */
+export async function loadGatewayAppRoutes(deps: LoadGatewayUsageDeps = {}): Promise<GatewayAppRoutesView> {
+  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  if (!url || !token) return { configured: false, routes: new Map() };
+  const doFetch = deps.fetch ?? fetch;
+  try {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/apps`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000) });
+    if (!res.ok) return { configured: true, routes: new Map(), error: `admin answered ${res.status}` };
+    return { configured: true, routes: mapGatewayAppRoutes(await res.json()) };
+  } catch {
+    return { configured: true, routes: new Map(), error: "admin unreachable" };
+  }
+}
+
 export interface GatewaySessionsView {
   configured: boolean;
   sessions: SessionUsage[];

@@ -2,7 +2,7 @@ import { isIP } from "node:net";
 import { usageProviderLabel } from "../cli/usage/providers.ts";
 import { PollCache } from "./expensive.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
-import type { GatewayAgentGroupDto, GatewayAgentsDto } from "./types.ts";
+import type { GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
 
 /** Widget panels: small, read-only summaries of console data for dashboards
  * (the Headlamp widget panel API). Each panel maps the output of an existing
@@ -40,7 +40,10 @@ export interface Row {
   /** Agent rows only: the gateway app and provider of the group and its running sessions. */
   app?: string;
   provider?: string;
-  sessions?: number;
+  /** How the gateway routed the agent: "pool", "pin" or "unknown". */
+  route?: "pool" | "pin" | "unknown";
+  /** The time since the latest request of the agent, as text. */
+  lastRequest?: string;
   /** Limit rows only: when the window resets, as an ISO 8601 UTC string. Absent when the source gives no reset. */
   meta?: { resetsAt?: string };
 }
@@ -359,12 +362,6 @@ function accountsText(list: AgentIdentityLike[]): string {
   return list.map((i) => `${i.identity} ${i.turns} ${i.turns === 1 ? "turn" : "turns"}`).join(", ");
 }
 
-/** "alice 3, bob 2": the accounts that serve the sessions of one group now, most sessions first. */
-function groupIdentitiesText(g: GatewayAgentGroupDto): string {
-  const text = g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ");
-  return g.noSessionId > 0 ? `${text} (${g.noSessionId} with no session id)` : text;
-}
-
 /**
  * Running agents, counted from the gateway session ledger (`server/gateway-agents.ts`), the same number `/api/processes`
  * gives. A gateway that cannot be read gives an error row, never 0. No process of the console pod is ever counted or shown.
@@ -384,35 +381,64 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
   const byProvider = new Map<string, number>();
   for (const g of gateway.groups) byProvider.set(g.provider || "other", (byProvider.get(g.provider || "other") ?? 0) + g.sessions);
   const stats = [...byProvider.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([provider, n]) => stat(provider, n));
-  const rows: Row[] = gateway.groups.map((g) => ({
-    label: `${g.app || "(no app)"} / ${g.provider || "unknown"}`,
-    detail: groupIdentitiesText(g),
-    value: String(g.sessions),
-    status: "ok" as const,
-    app: g.app,
-    provider: g.provider,
-    sessions: g.sessions,
-  }));
+  // One row per running agent, so a reader that counts rows (the Headlamp dashboard) gets the same number as `total`. Each
+  // session of the gateway list is one agent, also an agent with no session id (one per app, provider and account).
+  const rows: Row[] = gateway.sessions.map((s) => agentRow(s, now));
+  // An admin that cut its session list leaves agents out of `sessions`, but `total` counts them. Each gets a row that names nothing.
+  for (let n = rows.length; n < gateway.total; n += 1) {
+    rows.push({ label: "agent", detail: "not listed by the gateway", value: "-", status: "ok", tool: "agent", pool: null, identity: null, identitySource: "gateway-truncated", activeIdentity: null, identities: [], app: "", provider: "", lastRequest: "-" });
+  }
   const noun = gateway.total === 1 ? "1 agent running" : `${gateway.total} agents running`;
   return {
     status: "ok",
     summary: `${gateway.total === 0 ? "No agents running" : noun} (${gateway.rule})`,
     stats: stats.length > 0 ? stats : [stat("Running", gateway.total)],
     rows,
-    // One table row per app, provider and account, so a reader that parses `tables` (the Headlamp dashboard) gets them as columns.
+    // The same agents as table rows, for a reader that parses `tables` instead of the row fields.
     tables: [
       {
         title: "Agents",
         columns: [
           { key: "app", label: "App", align: "left" },
           { key: "provider", label: "Provider", align: "left" },
+          { key: "pool", label: "Pool", align: "left" },
           { key: "identity", label: "Identity", align: "left" },
-          { key: "sessions", label: "Sessions", align: "right" },
+          { key: "tool", label: "Tool", align: "left" },
+          { key: "identitySource", label: "Source", align: "left" },
+          { key: "accounts", label: "Accounts", align: "left" },
+          { key: "age", label: "Age", align: "right" },
           { key: "lastSeen", label: "Last request", align: "right" },
         ],
-        rows: gateway.groups.flatMap((g) => g.identities.map((i) => ({ app: g.app, provider: g.provider, identity: i.identity, sessions: i.sessions, lastSeen: ageText(g.lastSeen, now) }))),
+        rows: rows.map((r) => ({ app: r.app ?? "", provider: r.provider ?? "", pool: r.pool ?? "", identity: r.identity ?? "", tool: r.tool ?? r.label, identitySource: r.identitySource ?? "", accounts: accountsText(r.identities ?? []), age: r.value, lastSeen: r.lastRequest ?? "-" })),
       },
     ],
+  };
+}
+
+/**
+ * One running agent as a panel row, with the fields of the Headlamp plugin (`pool`, `identity`, `activeIdentity`, `identitySource`,
+ * `identities`). A pool agent carries its pool (the gateway app name) and the real account. A pinned agent has no pool: it is direct.
+ * An agent whose route is unknown carries neither a pool nor an identity, so the dashboard shows it as not reported, never as direct.
+ */
+function agentRow(s: GatewayAgentSessionDto, now: Date): Row {
+  const known = s.route !== "unknown";
+  const identity = known ? s.identity : null;
+  const route = s.route === "pool" ? `${s.pool} / ${s.identity}` : s.route === "pin" ? s.identity : `${s.identity} (route unknown)`;
+  return {
+    label: s.provider || "agent",
+    detail: route,
+    value: ageText(s.startedAt, now),
+    status: "ok",
+    tool: s.provider || "agent",
+    pool: s.pool,
+    identity,
+    identitySource: s.sessionId === null ? "gateway-ledger" : "gateway-session",
+    activeIdentity: identity,
+    identities: s.accounts,
+    app: s.app,
+    provider: s.provider,
+    route: s.route,
+    lastRequest: ageText(s.lastRequestAt, now),
   };
 }
 
