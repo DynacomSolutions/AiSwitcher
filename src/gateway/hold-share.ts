@@ -70,24 +70,38 @@ interface Row {
   remaining_ms: string | number;
 }
 
+/**
+ * Encodes an opaque hold key for PostgreSQL `TEXT`, which rejects NUL bytes.
+ * Escapes `%` as `%25` and `\u0000` as `%00` so decoding is lossless.
+ */
+export function encodeHoldKey(key: string): string {
+  return key.replaceAll("%", "%25").replaceAll("\u0000", "%00");
+}
+
+/** Reverses {@link encodeHoldKey}. */
+export function decodeHoldKey(encoded: string): string {
+  return encoded.replace(/%(00|25)/g, (_, code: string) => (code === "00" ? "\u0000" : "%"));
+}
+
 /** PostgreSQL table `provider_holds`. Times use the database clock. */
 export class PgHoldShare implements HoldShare {
   constructor(private readonly sql: SQL) {}
   async put(provider: GatewayProvider, hold: Omit<SharedHold, "remainingMs">, ttlMs: number): Promise<void> {
     const secs = Math.max(0, ttlMs) / 1000;
+    const key = encodeHoldKey(hold.key);
     await this.sql`INSERT INTO provider_holds (provider, key, kind, reason, family, until_at)
-      VALUES (${provider}, ${hold.key}, ${hold.kind}, ${hold.reason}, ${hold.family ?? null}, now() + make_interval(secs => ${secs}::float8))
+      VALUES (${provider}, ${key}, ${hold.kind}, ${hold.reason}, ${hold.family ?? null}, now() + make_interval(secs => ${secs}::float8))
       ON CONFLICT (provider, key) DO UPDATE SET kind = EXCLUDED.kind, reason = EXCLUDED.reason, family = EXCLUDED.family, until_at = EXCLUDED.until_at
       WHERE EXCLUDED.reason = 'false_429' OR EXCLUDED.until_at >= provider_holds.until_at OR provider_holds.until_at <= now()`;
     // Ended holds are of no use to anyone: the writer of a new hold clears them, so the table stays small without a timer.
     await this.sql`DELETE FROM provider_holds WHERE provider = ${provider} AND until_at < now() - interval '1 hour'`;
   }
   async remove(provider: GatewayProvider, key: string): Promise<void> {
-    await this.sql`DELETE FROM provider_holds WHERE provider = ${provider} AND key = ${key}`;
+    await this.sql`DELETE FROM provider_holds WHERE provider = ${provider} AND key = ${encodeHoldKey(key)}`;
   }
   async list(provider: GatewayProvider): Promise<SharedHold[]> {
     const rows: Row[] = await this.sql`SELECT key, kind, reason, family, extract(epoch from until_at - now()) * 1000 AS remaining_ms
       FROM provider_holds WHERE provider = ${provider} AND until_at > now()`;
-    return rows.map((r) => ({ key: r.key, kind: r.kind === "quota" ? "quota" : "rate", reason: r.reason, ...(r.family ? { family: r.family } : {}), remainingMs: Number(r.remaining_ms) }));
+    return rows.map((r) => ({ key: decodeHoldKey(r.key), kind: r.kind === "quota" ? "quota" : "rate", reason: r.reason, ...(r.family ? { family: r.family } : {}), remainingMs: Number(r.remaining_ms) }));
   }
 }

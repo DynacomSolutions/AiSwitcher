@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { MemoryHoldShare, type HoldShare, type SharedHold } from "../../src/gateway/hold-share.ts";
+import type { SQL } from "bun";
+import {
+  decodeHoldKey,
+  encodeHoldKey,
+  MemoryHoldShare,
+  PgHoldShare,
+  type HoldShare,
+  type SharedHold,
+} from "../../src/gateway/hold-share.ts";
 import { HoldSync, HOLD_SYNC_TTL_MS, HOLD_SYNC_WAIT_MS } from "../../src/gateway/hold-sync.ts";
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
@@ -219,5 +227,57 @@ describe("hold share", () => {
     t += 61_000;
     await share.put("gemini", { key: KEY, kind: "rate", reason: "RESOURCE_EXHAUSTED" }, 30_000);
     expect((await share.list("gemini"))[0]).toMatchObject({ reason: "RESOURCE_EXHAUSTED", remainingMs: 30_000 });
+  });
+
+  test("hold key encoding removes NUL bytes and round-trips keys with NUL and percent characters", () => {
+    const samples = [
+      KEY,
+      "",
+      "plain-key",
+      "\u0000",
+      "%",
+      "%00",
+      "%25",
+      "%2500",
+      "%\u0000%",
+      "gemini\u0000member-a%25\u0000%00\u0000Gemini",
+    ];
+    for (const raw of samples) {
+      const encoded = encodeHoldKey(raw);
+      expect(encoded.includes("\u0000")).toBe(false);
+      expect(decodeHoldKey(encoded)).toBe(raw);
+    }
+  });
+
+  test("PgHoldShare encodes keys on write and delete and decodes them on list", async () => {
+    const rawKey = "gemini\u0000member-a%25\u0000model\u0000Gemini";
+    const stored = new Map<string, { key: string; kind: string; reason: string; family: string | null; remaining_ms: number }>();
+    const fakeSql = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = strings.join("?");
+      if (query.startsWith("INSERT INTO provider_holds")) {
+        const [, key, kind, reason, family] = values as [string, string, string, string, string | null];
+        expect(key.includes("\u0000")).toBe(false);
+        stored.set(key, { key, kind, reason, family, remaining_ms: 60_000 });
+        return [];
+      }
+      if (query.startsWith("DELETE FROM provider_holds WHERE provider = ? AND key = ?")) {
+        const [, key] = values as [string, string];
+        expect(key.includes("\u0000")).toBe(false);
+        stored.delete(key);
+        return [];
+      }
+      if (query.startsWith("SELECT key, kind, reason, family")) {
+        return [...stored.values()];
+      }
+      return [];
+    }) as unknown as SQL;
+
+    const share = new PgHoldShare(fakeSql);
+    await share.put("gemini", { key: rawKey, kind: "quota", reason: "QUOTA_EXHAUSTED", family: "Gemini" }, 60_000);
+    expect(await share.list("gemini")).toEqual([
+      { key: rawKey, kind: "quota", reason: "QUOTA_EXHAUSTED", family: "Gemini", remainingMs: 60_000 },
+    ]);
+    await share.remove("gemini", rawKey);
+    expect(await share.list("gemini")).toEqual([]);
   });
 });
