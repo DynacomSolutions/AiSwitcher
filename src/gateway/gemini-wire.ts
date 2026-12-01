@@ -924,6 +924,16 @@ export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | u
   return undefined;
 }
 
+/** The ACP wake time from a typed provider quota refusal, at scheduler precision. */
+export function geminiConfirmedQuotaResetMs(bytes: Uint8Array, nowMs: number): number | undefined {
+  for (const detail of errorInfos(bytes)) {
+    if (detail["@type"] !== ERROR_INFO_TYPE || detail.reason !== "QUOTA_EXHAUSTED" || !isObj(detail.metadata)) continue;
+    const secs = parseGoogleDuration(detail.metadata.quotaResetDelay);
+    if (secs !== undefined && secs > 0) return Math.ceil(nowMs + secs * 1000);
+  }
+  return undefined;
+}
+
 /** The `RetryInfo.retryDelay` of a Google error body in seconds (any detail that carries a `retryDelay`), or undefined. */
 export function geminiRetryDelaySecs(bytes: Uint8Array): number | undefined {
   try {

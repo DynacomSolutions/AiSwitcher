@@ -12,6 +12,7 @@ import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
+import { agyCascade, agyGatewayLimit, agyLimitResponse, type AgyLimit } from "./gemini-acp-limit.ts";
 import { CLIENT_RETRY_AFTER_CAP_SECONDS, PoolHoldGate, confirmedPoolAnswers, fullPoolAnswers, heldReplays, heldStreamResponse, poolHoldFromEnv, visiblePoolErrors, wantsStream } from "./pool-hold.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import type { RunawayTracker } from "./runaway.ts";
@@ -29,7 +30,7 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaResetAt, geminiConfirmedQuotaResetMs } from "./gemini-wire.ts";
 import { GeminiState } from "./gemini-state.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
@@ -697,6 +698,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let model: string | undefined;
   /** The listed level id of a public Gemini call, when it differs from the path model. */
   let publicModel: string | undefined;
+  let agySession: string | undefined;
+  let agyLimit: AgyLimit | undefined;
   const ctrl = new AbortController();
   const onAbort = (): void => ctrl.abort();
   req.signal.addEventListener("abort", onAbort, { once: true });
@@ -726,7 +729,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     settleFullPoolFlight();
   };
   try {
-    return await run();
+    const response = await run();
+    if (agySession && response.status === 429) {
+      return await agyLimitResponse(response, agySession, agyLimit ?? agyGatewayLimit(response), deps.now().getTime());
+    }
+    return response;
   } catch {
     // Anything unexpected after auth: one ledger row and the app's own error shape, never the cause.
     req.signal.removeEventListener("abort", onAbort);
@@ -886,6 +893,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // `GET models` answers). No static list. A Code Assist call (`/v1internal:<method>`) keeps the behaviour of main: agy uses tab, command, image
   // and other models there that the chat list does not hold, and a Code Assist `countTokens` body has no top-level model.
   if (publicCall) {
+    if (publicCall.method === "streamGenerateContent" && body.kind === "buffered") agySession = agyCascade(body.bytes);
     const bound = await geminiModelBound(publicCall.model);
     if (bound) return bound;
     // agy names the base model and puts the level in the body: the listed level id is the model that Code Assist knows.
@@ -965,6 +973,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** Resets that members' own proven-exhaustion 429s reported during this request (they count even when a reading is stale). */
   const limitResets: LimitCandidate[] = [];
+  /** Resets from providers during this request only. Pool holds and usage snapshots never enter this value. */
+  let freshGeminiReset: number | undefined;
   const noteLimitReset = (headers: Headers): void => {
     const reset = Number(headers.get("anthropic-ratelimit-unified-reset"));
     if (!Number.isFinite(reset) || reset <= 0) return;
@@ -1567,7 +1577,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ctrl.signal.throwIfAborted();
     }
     if (!p.whole) return { quota: false, res: p.res };
-    const limit = classifyGeminiError(429, p.bytes, deps.now().getTime());
+    const observedAt = deps.now().getTime();
+    const limit = classifyGeminiError(429, p.bytes, observedAt);
     // A refusal that the pool answers with the next member is not a request row, so its own line says what Google said.
     const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
     log(JSON.stringify({ event: "gemini_refusal", app: app.name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(google ? { google } : {}) }));
@@ -1575,6 +1586,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (limit.kind === "quota") {
       headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
       headers.set(GEMINI_LIMIT_HEADER, "quota");
+      const fresh = agySession ? geminiConfirmedQuotaResetMs(p.bytes, observedAt) : undefined;
+      if (fresh !== undefined) freshGeminiReset = Math.min(freshGeminiReset ?? Infinity, fresh);
       if (limit.resetAtSec !== undefined) {
         headers.set(SUBSCRIPTION_RESET_HEADER, String(limit.resetAtSec));
         limitResets.push({ resetAtSec: limit.resetAtSec, claim: "long" });
@@ -2135,6 +2148,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
         quietRefusals = replaying;
         if (out) {
+          if (agySession && cur.headers.get(GEMINI_LIMIT_HEADER) === "quota" && out.headers.get(GATEWAY_ERROR_HEADER) !== "pool_members_held") {
+            agyLimit = { kind: "quota", ...(freshGeminiReset !== undefined ? { resetAtMs: freshGeminiReset } : {}) };
+          }
           await discard(cur);
           req.signal.removeEventListener("abort", onAbort);
           return out;
@@ -2209,7 +2225,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (app.provider === "gemini" && !side && up.status >= 400 && !refused) {
     const p = await peek(up, ERROR_PEEK_BYTES);
     up = p.res;
-    const limit = p.whole ? classifyGeminiError(up.status, p.bytes, deps.now().getTime()) : { kind: "other" as const };
+    const observedAt = deps.now().getTime();
+    const limit = p.whole ? classifyGeminiError(up.status, p.bytes, observedAt) : { kind: "other" as const };
+    if (agySession && limit.kind === "quota") agyLimit = { kind: "quota", resetAtMs: geminiConfirmedQuotaResetMs(p.bytes, observedAt) };
+    if (agySession && limit.kind === "rate") agyLimit = { kind: "rate" };
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;

@@ -132,6 +132,7 @@ export interface RelayProcessOptions {
   log?: (line: string) => void;
   /** Snooze and resume on a usage limit through the T3 MCP server of each session. On by default. */
   limit?: LimitSnoozer | false;
+  gemini?: boolean;
   /** See RelayOptions.answerIdlePermissions. */
   answerIdlePermissions?: boolean;
   /** See RelayOptions.questionForms. */
@@ -198,7 +199,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     flushHeld();
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log }));
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), gemini: opts.gemini, ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;

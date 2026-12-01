@@ -841,7 +841,9 @@ class CapturingStore extends MemoryGatewayStore {
 /** A state whose live model list holds every model: the model bound is tested in gemini.test.ts. */
 class OpenModelsState extends GeminiState {
   override async liveModels(): Promise<Set<string> | undefined> {
-    return { has: () => true } as unknown as Set<string>;
+    const models = new Set<string>();
+    models.has = () => true;
+    return models;
   }
 }
 
@@ -862,6 +864,12 @@ class Rig {
     const query = method === "streamGenerateContent" ? "?alt=sse" : "";
     const res = await this.gw.request(`http://gw.test/gem/v1internal:${method}${query}`, { method: "POST", body: envelope(model, body), headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json", "user-agent": ANTIGRAVITY_CLIENT_USER_AGENT } });
     return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
+  }
+  async agy(session: string): Promise<Response> {
+    const body = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }], labels: { client: "antigravity-cli", cascade_id: session, root_cascade_id: session } });
+    return this.gw.request("http://gw.test/gem/v1beta/models/gemini-synthetic-1:streamGenerateContent?alt=sse", {
+      method: "POST", body, headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+    });
   }
   who(): string[] {
     return this.calls.map((c) => /tok-(\w+)-/.exec(c.headers.get("authorization") ?? "")?.[1] ?? "?");
@@ -937,6 +945,27 @@ const limitBody = (code: number, status: string, details: unknown[]) => new Resp
 const requestLog = (r: Rig) => r.logs.filter((l) => l.event === "request");
 
 describe("gemini limits: usage limits act like the other providers", () => {
+  test("agy gets fresh quota timing, even when a later call gets a cached refusal", async () => {
+    const session = crypto.randomUUID();
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]));
+    const fresh = await r.agy(session);
+    expect(await fresh.text()).toContain(`AIS Gemini ACP limit v1 ${session} quota ${T0 + 3_600_000}.`);
+    const cached = await r.agy(session);
+    const text = await cached.text();
+    expect(text).toContain(`AIS Gemini ACP limit v1 ${session} gateway unknown.`);
+    expect(text).not.toContain("Resets at");
+    expect(r.who()).toEqual(["a", "b"]);
+  });
+
+  test("agy gets the accepted stream after a soft limit on the first member", async () => {
+    const r = await rig((_c, who) => who === "a" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("1s")])
+      : new Response(`data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: "accepted" }] } }] } })}\n\n`, { headers: { "content-type": "text/event-stream" } }));
+    const res = await r.agy(crypto.randomUUID());
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("accepted");
+    expect(r.who()).toEqual(["a", "b"]);
+  });
+
   test("429 with RetryInfo is a short hold on that member: the pool rotates, then the member serves again", async () => {
     const r = await rig((_c, who) => (who === "a" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("7s")]) : ok("from b")));
     const first = await r.call();

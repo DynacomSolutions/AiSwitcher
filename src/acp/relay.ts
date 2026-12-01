@@ -41,6 +41,8 @@ export interface TurnFailure {
   /** The provider's HTTP status. */
   status?: number;
   retryable?: boolean;
+  /** Gemini timing comes from the gateway's fresh provider result in a typed agent record. */
+  geminiLimit?: { resetAt?: string };
 }
 
 /** How a turn ended by the agent's own records: its failure, "ok" (ended without one), or undefined when nothing is known. */
@@ -70,6 +72,8 @@ export interface RelayOptions {
   now?: () => number;
   /** Snoozes and resumes a thread whose turn failed on a usage limit (limit-snooze.ts). */
   limit?: LimitSnoozer;
+  /** Gemini does not use assistant text or untyped ACP error details to schedule recovery. */
+  gemini?: boolean;
   /**
    * Whether a permission request while no prompt is open is answered here (the Kimi rule above). Default true. Off for
    * agents where it was not measured, so their own wake turns and approval mode reach the client unchanged.
@@ -185,6 +189,7 @@ export class AcpRelay {
   /** The latest `Resets at <ISO>Z` text seen in a session's message chunks (Grok shows its limit text there). */
   private readonly lastResetText = new Map<string, string>();
   private readonly newSessions = new Map<string, McpEndpoint>();
+  private readonly geminiSetups = new Map<string, { sessionId?: string; endpoint?: McpEndpoint }>();
   /** Question forms rewritten for the client, by request id, until the client answers. */
   private readonly forms = new Map<string, FormMap>();
 
@@ -278,22 +283,36 @@ export class AcpRelay {
   private trackClient(line: string): void {
     if (this.asked.size > 0 && line.includes('"outcome"')) this.notePermissionAnswer(line);
     if (this.opts.limit && /"session\/(new|load|resume)"/.test(line)) this.noteSessionSetup(line);
-    if (!line.includes('"session/prompt"')) return;
+    const cancel = this.opts.gemini && line.includes('"session/cancel"');
+    if (!cancel && !line.includes('"session/prompt"')) return;
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
     } catch {
       return;
     }
+    if (cancel && msg?.method === "session/cancel") {
+      const sessionId = str(obj(msg.params)?.sessionId);
+      if (sessionId) {
+        this.opts.limit?.cancelPendingGemini(sessionId);
+        for (const prompt of this.prompts.values()) if (prompt.sessionId === sessionId) prompt.mark = undefined;
+      }
+      return;
+    }
     if (!msg || msg.method !== "session/prompt") return;
     const key = idKey(msg.id);
     const sessionId = str(obj(msg.params)?.sessionId);
     if (key === undefined || sessionId === undefined) return;
+    if (this.opts.gemini) this.opts.limit?.cancelPendingGemini(sessionId);
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
     } catch {
       mark = undefined;
+    }
+    if (this.opts.gemini && this.promptOpen(sessionId)) {
+      mark = undefined;
+      for (const prompt of this.prompts.values()) if (prompt.sessionId === sessionId) prompt.mark = undefined;
     }
     this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
   }
@@ -308,6 +327,13 @@ export class AcpRelay {
     }
     const params = obj(msg?.params);
     const endpoint = endpointFromServers(params?.mcpServers);
+    if (this.opts.gemini && msg && ["session/new", "session/load", "session/resume"].includes(String(msg.method))) {
+      const key = idKey(msg.id);
+      const sessionId = msg.method === "session/new" ? undefined : str(params?.sessionId);
+      if (sessionId) this.opts.limit?.clearEndpoint(sessionId);
+      if (key !== undefined) this.geminiSetups.set(key, { sessionId, endpoint });
+      return;
+    }
     if (!msg || !endpoint) return;
     if (msg.method === "session/new") {
       const key = idKey(msg.id);
@@ -339,6 +365,7 @@ export class AcpRelay {
 
   /** A failed prompt: a usage limit with a reset time snoozes the thread. Fire and forget. */
   private limitFailure(sessionId: string, text: string, status?: number, code?: string): void {
+    if (this.opts.gemini) return;
     this.opts.limit?.onFailure(sessionId, { text, ...(status !== undefined ? { status } : {}), ...(code !== undefined ? { code } : {}) });
   }
 
@@ -390,7 +417,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !(this.opts.questionForms && line.includes('"elicitation/create"'))) return [line];
+    if (this.prompts.size === 0 && this.newSessions.size === 0 && this.geminiSetups.size === 0 && !line.includes('session/') && !(this.opts.questionForms && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -402,7 +429,7 @@ export class AcpRelay {
       const params = obj(msg.params);
       const kind = obj(params?.update)?.sessionUpdate;
       const sessionId = str(params?.sessionId);
-      if (this.opts.limit && sessionId !== undefined && kind === "agent_message_chunk") {
+      if (this.opts.limit && !this.opts.gemini && sessionId !== undefined && kind === "agent_message_chunk") {
         const text = str(obj(obj(params?.update)?.content)?.text);
         const found = text !== undefined ? /Resets at \d{4}-\d{2}-\d{2}T[\d:.]+Z/.exec(text)?.[0] : undefined;
         if (found !== undefined) this.lastResetText.set(sessionId, found);
@@ -416,7 +443,7 @@ export class AcpRelay {
       }
       return [line];
     }
-    if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit) this.xaiPromptComplete(msg);
+    if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit && !this.opts.gemini) this.xaiPromptComplete(msg);
     if (msg.method === "session/request_permission") return this.permissionRequest(msg, line);
     if (msg.method === "elicitation/create" && this.opts.questionForms) {
       const key = idKey(msg.id);
@@ -428,6 +455,14 @@ export class AcpRelay {
     }
     if (msg.method !== undefined) return [line];
     const key = idKey(msg.id);
+    const geminiSetup = key !== undefined ? this.geminiSetups.get(key) : undefined;
+    if (key !== undefined && geminiSetup) {
+      this.geminiSetups.delete(key);
+      const result = obj(msg.result);
+      const sessionId = geminiSetup.sessionId ?? str(result?.sessionId);
+      if (result && sessionId && geminiSetup.endpoint && msg.error === undefined) this.opts.limit?.setEndpoint(sessionId, geminiSetup.endpoint);
+      return [line];
+    }
     const setup = key !== undefined ? this.newSessions.get(key) : undefined;
     if (key !== undefined && setup) {
       this.newSessions.delete(key);
@@ -460,16 +495,21 @@ export class AcpRelay {
       outcome = undefined;
     }
     if (outcome === "ok") {
-      this.opts.limit?.onSuccess(prompt.sessionId);
+      if (this.opts.gemini) await this.opts.limit?.onGeminiSuccess(prompt.sessionId);
+      else this.opts.limit?.onSuccess(prompt.sessionId);
       return [line];
     }
     const failure = outcome;
     if (failure) {
+      if (failure.geminiLimit?.resetAt && ![...this.asked.values()].some((request) => request.sessionId === prompt.sessionId)) {
+        await this.opts.limit?.onConfirmedGeminiLimit(prompt.sessionId, failure.geminiLimit.resetAt);
+      }
       this.limitFailure(prompt.sessionId, failure.message, failure.status, failure.code);
       this.opts.log?.(`acp-relay: failed turn reported as an error (${failure.code ?? "no code"}${failure.status !== undefined ? `, HTTP ${failure.status}` : ""})`);
-      const data = { source: ERROR_SOURCE, ...(failure.code !== undefined ? { code: failure.code } : {}), ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}) };
+      const data = { source: ERROR_SOURCE, ...(failure.code !== undefined ? { code: failure.code } : {}), ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}), ...(failure.geminiLimit?.resetAt ? { resetAt: failure.geminiLimit.resetAt } : {}) };
       return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: failureMessage(failure), data } })];
     }
+    if (this.opts.gemini) return [line];
     if (!hadOutput) {
       const busy = this.busyAlone.has(prompt.sessionId);
       this.opts.log?.(busy ? "acp-relay: empty turn while the agent is busy on its own, notice added" : "acp-relay: empty turn, notice added");

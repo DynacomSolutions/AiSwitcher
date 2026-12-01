@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { agyAdapter } from "../../acp/agy-turn.ts";
 import { browserEntryFor } from "../../acp/browser-entry.ts";
 import { adapterFor, runAcpRelay } from "../../acp/relay-process.ts";
 import { checkAcpRelay, installAcpRelay, removeAcpRelay, resolveAgentInstall, ZCODE_AGENT_ID, type AcpRelayOptions, type AcpRelayResult } from "../../identities/t3-acp-relay.ts";
@@ -63,6 +66,7 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   const [agentId, ...rest] = argv;
   if (agentId === "--supported") return 0;
   if (agentId === "--supported=binary") return 0; // old builds know no `--binary=`: they fail this probe
+  if (agentId === "--supported=agy-limit") return 0;
   if (!agentId) {
     process.stderr.write("ais __acp_relay: an agent id is required\n");
     return 2;
@@ -80,9 +84,11 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   // As T3 Code does for its own installs: the agent's bin directory comes first on PATH.
   const env = { ...process.env };
   if (install.binDirectory) env.PATH = `${install.binDirectory}${process.platform === "win32" ? ";" : ":"}${env.PATH ?? ""}`;
-  const adapter = adapterFor(agentId, env);
+  const gemini = agentId === "agy";
+  const geminiDir = agentArgs.find((arg) => arg.startsWith("--gemini-dir="))?.slice("--gemini-dir=".length);
+  const adapter = gemini ? agyAdapter(resolve(geminiDir || resolve(homedir(), ".gemini"))) : adapterFor(agentId, env);
   const browserEntry = await browserEntryFor(agentId, env).catch(() => undefined);
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
-  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
+  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, gemini, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
 }
