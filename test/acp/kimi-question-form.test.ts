@@ -89,6 +89,29 @@ describe("Kimi question forms", () => {
     expect(logs.some((l) => l.includes("matches no option"))).toBe(true);
   });
 
+  test("a form that closes without an answer logs the action and no answer text", async () => {
+    const options = [
+      { const: "Alpha", title: "Alpha", description: "First." },
+      { const: "Beta", title: "Beta", description: "Second." },
+    ];
+    const form = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "elicitation/create",
+      params: { sessionId: "s1", toolCallId: "t1", mode: "form", message: "Pick one", requestedSchema: { type: "object", properties: { q0: { type: "string", title: "Pick", oneOf: options } }, required: ["q0"] } },
+    });
+    const { r, logs } = relay();
+    await r.fromAgent(form);
+    const ok = JSON.parse(r.fromClient(accept(5, { q0: "beta" }))!);
+    expect(ok.result.content).toEqual({ q0: "Beta" });
+    expect(logs.some((l) => l.includes("closed with action"))).toBe(false);
+    await r.fromAgent(form);
+    const cancelled = JSON.parse(r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 5, result: { action: "cancel", content: { q0: "secret typed words" } } }))!);
+    expect(cancelled.result.action).toBe("cancel");
+    expect(logs).toContain("acp-relay: question form closed with action cancel");
+    expect(logs.join("\n")).not.toMatch(/secret typed words|Alpha|Beta/);
+  });
+
   test("a start of a label is not a match (no prefix matching)", async () => {
     const { r } = relay();
     await r.fromAgent(kimiForm());
