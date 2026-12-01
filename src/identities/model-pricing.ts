@@ -238,12 +238,38 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   "gpt-5.6-terra": listPrice(2, 12, 0.2, 2.5),
   "gpt-6-astra": listPrice(10, 50, 1, 12.5),
   "gpt-4o": listPrice(2.5, 10, 1.25),
+  "gemini-4-neon": listPrice(3, 15, 0.15),
+  "gemini-4-hydrogen": listPrice(1.5, 7.5, 0.075),
+  "gemini-4-argon": listPrice(4, 20, 0.2),
+  "gemini-4-carbon": listPrice(4, 20, 0.2),
+  "gemini-3.8-flash": listPrice(0.75, 3.75, 0.075),
 };
 
+const CHAT_MODEL_ALIASES: Record<string, string> = {
+  "gemini-4-hydrogen-sonar": "gemini-4-hydrogen",
+  "gemini-pro-orchestrator-neon": "gemini-4-neon",
+};
+
+function hasChatModelPrice(id: string): boolean {
+  return (fetchedChatPriceLookup?.(id) ?? CHAT_MODEL_PRICES[id]) !== undefined;
+}
+
 /** Dated snapshot ids (`claude-opus-4-8-20260101`) price like their base
- * entry; provider path prefixes (`openai/`, `anthropic/`) are dropped. */
+ * entry; provider path prefixes (`openai/`, `anthropic/`, `gemini/`) are
+ * dropped. Code Assist and Antigravity Gemini variants map to their base
+ * priced model, and Gemini effort suffixes (`-low`, `-medium`, `-high`) are
+ * stripped when the unsuffixed model exists. */
 export function normaliseChatModelId(model: string): string {
-  return normaliseModelId(model).replace(/-\d{8}$/, "");
+  const base = normaliseModelId(model).replace(/-\d{8}$/, "");
+  const aliased = CHAT_MODEL_ALIASES[base] ?? base;
+  if (aliased.startsWith("gemini-")) {
+    const unsuffixed = aliased.replace(/-(low|medium|high)$/, "");
+    if (unsuffixed !== aliased) {
+      const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
+      if (hasChatModelPrice(target)) return target;
+    }
+  }
+  return aliased;
 }
 
 let fetchedChatPriceLookup: ((normalisedId: string) => ListModelPrice | undefined) | undefined;

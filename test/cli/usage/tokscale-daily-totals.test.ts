@@ -22,7 +22,7 @@ describe("exact per-day totals", () => {
     ]);
     expect(daily?.totals["2026-11-01"]).toEqual([11, 22, 33, 44, 55, 2]);
     expect(daily?.totals["2026-11-02"]).toEqual([1, 1, 0, 0, 1, 2]);
-    expect(daily?.daily["2026-11-01"]).toBe(33);
+    expect(daily?.daily["2026-11-01"]).toBe(77);
   });
 
   test("merging adds days and keeps unmatched ones", () => {

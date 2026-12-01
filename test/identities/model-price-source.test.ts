@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { estimateChatModelTokenCost, setFetchedChatPriceLookup } from "../../src/identities/model-pricing.ts";
+import { estimateChatModelTokenCost, normaliseChatModelId, setFetchedChatPriceLookup } from "../../src/identities/model-pricing.ts";
 import { ModelPriceSource, parseLitellmPrices, REFRESH_INTERVAL_MS } from "../../src/identities/model-price-source.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import type { UsageRow } from "../../src/gateway/types.ts";
@@ -33,6 +33,45 @@ describe("parseLitellmPrices", () => {
     expect(p["claude-haiku-5-5"]).toEqual([0.1, 0.5, 0.01, 0.1]);
     expect(p["claude-sonnet-5-5"]).toBeUndefined();
     expect(p["text-embedding-3"]).toBeUndefined();
+  });
+
+  test("strips gemini/ prefix and lets bare keys win over prefixed keys", () => {
+    const p = parseLitellmPrices({
+      "gemini/gemini-2.5-pro": { input_cost_per_token: 2e-6, output_cost_per_token: 1e-5, cache_read_input_token_cost: 2e-7, mode: "chat" },
+      "gemini-2.5-pro": { input_cost_per_token: 1.25e-6, output_cost_per_token: 1e-5, cache_read_input_token_cost: 1.25e-7, mode: "chat" },
+      "gemini/gemini-2.5-flash": { input_cost_per_token: 3e-7, output_cost_per_token: 2.5e-6, cache_read_input_token_cost: 3e-8, mode: "chat" },
+      "vertex_ai/gemini-2.5-flash-lite": { input_cost_per_token: 1e-7, output_cost_per_token: 4e-7, mode: "chat" },
+    });
+    expect(p["gemini-2.5-pro"]).toEqual([1.25, 10, 0.125, 1.25]);
+    expect(p["gemini-2.5-flash"]).toEqual([0.3, 2.5, 0.03, 0.3]);
+    expect(p["gemini-2.5-flash-lite"]).toBeUndefined();
+  });
+});
+
+describe("Gemini model normalisation and fallback pricing", () => {
+  test("normalises Code Assist, Antigravity and effort-suffixed Gemini model ids", () => {
+    expect(normaliseChatModelId("gemini-4-hydrogen-sonar")).toBe("gemini-4-hydrogen");
+    expect(normaliseChatModelId("gemini-pro-orchestrator-neon")).toBe("gemini-4-neon");
+    expect(normaliseChatModelId("gemini-4-neon-medium")).toBe("gemini-4-neon");
+    expect(normaliseChatModelId("gemini/gemini-4-argon-high")).toBe("gemini-4-argon");
+    expect(normaliseChatModelId("gemini-4-hydrogen-sonar-low")).toBe("gemini-4-hydrogen");
+    expect(normaliseChatModelId("gemini-unknown-medium")).toBe("gemini-unknown-medium");
+  });
+
+  test("strips Gemini effort suffixes when the unsuffixed model exists in fetched prices", () => {
+    setFetchedChatPriceLookup((id) => (id === "gemini-2.5-pro" ? { usdPer1mInput: 1.25, usdPer1mOutput: 10, usdPer1mCacheRead: 0.125, usdPer1mCacheWrite: 1.25 } : undefined));
+    expect(normaliseChatModelId("gemini-2.5-pro-high")).toBe("gemini-2.5-pro");
+    expect(estimateChatModelTokenCost("gemini-2.5-pro-high", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(11.375, 6);
+  });
+
+  test("prices Gemini fallback models and variants at expected list rates", () => {
+    expect(estimateChatModelTokenCost("gemini-4-neon", 1_000_000, 1_000_000, 1_000_000, 1_000_000)).toBeCloseTo(21.15, 6);
+    expect(estimateChatModelTokenCost("gemini-pro-orchestrator-neon", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(18.15, 6);
+    expect(estimateChatModelTokenCost("gemini-4-neon-medium", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(18.15, 6);
+    expect(estimateChatModelTokenCost("gemini-4-hydrogen-sonar", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(9.075, 6);
+    expect(estimateChatModelTokenCost("gemini-4-argon", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(24.2, 6);
+    expect(estimateChatModelTokenCost("gemini-4-carbon", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(24.2, 6);
+    expect(estimateChatModelTokenCost("gemini-3.8-flash", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(4.575, 6);
   });
 });
 

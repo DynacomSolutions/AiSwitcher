@@ -21,22 +21,29 @@ interface CacheFile {
 }
 
 /** Reduces the LiteLLM document to per-million prices keyed by normalised id.
- * Only first-party ids (no provider path, or `anthropic/` and `openai/`) are
- * used; the first such entry for a normalised id wins. */
+ * Only first-party ids (no provider path, or `anthropic/`, `openai/` and
+ * `gemini/`) are used. Bare ids win over prefixed ids, and the first entry of
+ * the same kind for a normalised id wins. */
 export function parseLitellmPrices(doc: unknown): CacheFile["prices"] {
   const out: CacheFile["prices"] = {};
+  const fromBare = new Set<string>();
   if (!doc || typeof doc !== "object") return out;
   for (const [key, raw] of Object.entries(doc as Record<string, unknown>)) {
     if (!raw || typeof raw !== "object") continue;
     const slash = key.indexOf("/");
-    if (slash !== -1 && !/^(anthropic|openai)\//.test(key)) continue;
+    if (slash !== -1 && !/^(anthropic|openai|gemini)\//.test(key)) continue;
     const e = raw as Record<string, unknown>;
     if (e.mode !== undefined && e.mode !== "chat" && e.mode !== "responses" && e.mode !== "completion") continue;
     const inp = e.input_cost_per_token;
     const outp = e.output_cost_per_token;
     if (typeof inp !== "number" || typeof outp !== "number" || !(inp >= 0) || !(outp >= 0)) continue;
     const id = normaliseChatModelId(key);
-    if (id in out) continue;
+    if (slash === -1) {
+      if (fromBare.has(id)) continue;
+      fromBare.add(id);
+    } else if (id in out) {
+      continue;
+    }
     const cr = typeof e.cache_read_input_token_cost === "number" ? e.cache_read_input_token_cost : inp;
     const cw = typeof e.cache_creation_input_token_cost === "number" ? e.cache_creation_input_token_cost : inp;
     out[id] = [inp * 1e6, outp * 1e6, cr * 1e6, cw * 1e6].map((v) => Math.round(v * 1e6) / 1e6) as [number, number, number, number];

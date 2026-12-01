@@ -142,7 +142,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
     if (filters.identity !== undefined && row.identity !== filters.identity) continue;
     if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
     const g = groupFor(row.provider, row.identity);
-    g.daily[row.day] = (g.daily[row.day] ?? 0) + row.inputTokens + row.outputTokens;
+    g.daily[row.day] = (g.daily[row.day] ?? 0) + row.inputTokens + row.cacheWriteTokens + row.outputTokens;
     addDailyTotals(g.totals, row.day, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.requests, row.estCostUsd);
   }
   const results: UsageResult[] = [];
@@ -530,7 +530,7 @@ function nextDay(day: string): string {
  * on them unchanged. One result per provider and identity, built only from results that have a models row (the
  * all-time per-model figures). Each source is read on its own and never added to another:
  *  - host-snapshot-models: report entries and the date span (first and last day, whole days in the row's zone);
- *  - host-snapshot-daily: dailyTotals and dailyUsage (input plus output);
+ *  - host-snapshot-daily: dailyTotals and dailyUsage (input, cache write and output);
  *  - host-snapshot-daily-tokens: dailyUsage only, for results with no cost days.
  * The tool and identity filters apply here, like they do for ledger rows.
  */
@@ -565,7 +565,7 @@ export function historyHostRows(view: GatewayUsageHistoryView, filters: { tool?:
     } else if (r.source === "host-snapshot-daily" && r.day) {
       const g = groupFor(r);
       addDailyTotals(g.totals, r.day, r.inputTokens, r.outputTokens, r.cacheReadTokens, r.cacheWriteTokens, r.messages, r.estCostUsd);
-      g.daily[r.day] = (g.daily[r.day] ?? 0) + r.inputTokens + r.outputTokens;
+      g.daily[r.day] = (g.daily[r.day] ?? 0) + r.inputTokens + r.cacheWriteTokens + r.outputTokens;
     } else if (r.source === "host-snapshot-daily-tokens" && r.day) {
       const g = groupFor(r);
       g.tokenDays[r.day] = (g.tokenDays[r.day] ?? 0) + r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens;
