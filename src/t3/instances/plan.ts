@@ -4,20 +4,22 @@
 //   opencode:      pool `t3-opencode-pool`, pin `t3-opencode-<identity>`
 //   grok:          `t3-grok-<x>` on T3's native `grok` driver only (the earlier ACP twin `t3-grok-<x>-acp` is removed by the sync)
 //   kimi:          ACP only, `t3-kimi-<x>-acp`
-//   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command)
+//   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
 //   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
- * The fields of one gateway app (`GET /apps`) that the plan reads. The plan works for either app style (anthropic or openai):
- * a zai app of either style gives the same `-acp` instance, because the gateway routes a Z.ai request by its path family
- * (`effectiveStyle` in `src/gateway/routes.ts`). The `-acp` instance of Z.ai runs the real ZCode CLI (`./zcode.ts`): it calls
- * `<app>/v1/messages` (the Anthropic path family), whatever the style of the app. The ids `t3-zcode-*` stay the user's: they are
- * never planned here.
+ * The fields of one gateway app (`GET /apps`) that the plan reads. A zai app of either style gives the same `-acp` instance
+ * id, so an app list that holds only an OpenAI-style zai app never removes the instance. The gateway forwards by app style,
+ * never by request path, and the `-acp` instance of Z.ai runs the real ZCode CLI (`./zcode.ts`), which calls
+ * `<app>/v1/messages` (Anthropic messages), so the instance takes the anthropic-style app when the list has one.
+ * The ids `t3-zcode-*` stay the user's: they are never planned here.
  */
 export interface GatewayApp {
   name: string;
   provider: string;
+  /** The API style of the app: `anthropic` or `openai`. */
+  style: string;
   target: { kind: "pool" | "pin"; identity?: string; provider?: string };
   state: string;
 }
@@ -36,6 +38,8 @@ export interface PlannedInstance {
   app: string;
   /** `pool` or the pinned identity. */
   who: string;
+  /** The API style of `app`. A zai ACP instance is made only for an anthropic-style app. */
+  style: string;
 }
 
 interface ProviderShape {
@@ -103,13 +107,15 @@ export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions =
     const who = appWho(app, opts);
     const shape = shapeOf(app.provider, opts);
     if (!who || !shape) continue;
+    const named = (a: string): boolean => a === baseId(app.provider, shape, who) || (who === "pool" && a === `agents-${app.provider}`);
     for (const k of shape.kinds) {
       const id = `${baseId(app.provider, shape, who)}${k.suffix}`;
-      const next: PlannedInstance = { id, kind: k.kind, provider: app.provider, app: app.name, who };
+      const next: PlannedInstance = { id, kind: k.kind, provider: app.provider, app: app.name, who, style: app.style };
       const have = byId.get(id);
-      // Two active apps for one instance: the app named after the instance wins, then the first by name.
-      const named = (a: string): boolean => a === baseId(app.provider, shape, who) || (who === "pool" && a === `agents-${app.provider}`);
-      if (!have || (!named(have.app) && (named(app.name) || app.name < have.app))) byId.set(id, next);
+      // Two active apps for one instance: an anthropic-style zai app first (the ZCode CLI speaks Anthropic messages), then the app
+      // named after the instance, then the first by name.
+      const rank = (p: PlannedInstance): number => (p.provider === "zai" && p.style !== "anthropic" ? 2 : 0) + (named(p.app) ? 0 : 1);
+      if (!have || rank(next) < rank(have) || (rank(next) === rank(have) && app.name < have.app)) byId.set(id, next);
     }
   }
   return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : 1));

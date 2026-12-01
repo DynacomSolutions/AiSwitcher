@@ -176,6 +176,9 @@ async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   const gemini = p.kind === "acp-gemini" || p.kind === "antigravity";
   if (!gemini && c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
+  // The ZCode CLI speaks Anthropic messages (`anthropic-messages`) and the gateway forwards by app style, so the instance
+  // needs an anthropic-style app. With only an OpenAI-style zai app in the list the instance stays as it is.
+  if (p.kind === "acp-zai" && p.style !== "anthropic") return { id: p.id, status: "skipped", detail: `app ${p.app} is ${p.style} style; the Z.AI ACP instance needs an anthropic-style app, so the instance is unchanged` };
   const url = `${c.o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
   if (p.kind === "acp-gemini" && c.flavour === "host") {
     await cleanRetainedGemini(c, p.id, true);

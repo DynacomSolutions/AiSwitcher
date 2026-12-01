@@ -21,8 +21,8 @@ import { canonicalZcodeConfig, transformZcodeConfig, ZCODE_GATEWAY_PROVIDER_ID, 
 export const ZCODE_PROVIDER_ID = ZCODE_GATEWAY_PROVIDER_ID;
 const ZCODE_PROVIDER_NAME = "Z.AI (gateway)";
 /**
- * The API style of the provider. ZCode then calls `POST <baseUrl>/v1/messages`, which every Z.AI gateway app serves whatever its
- * own style (`zaiPathFamily` in `src/gateway/routes.ts`), so the existing zai apps need no change.
+ * The API style of the provider. ZCode calls `POST <baseUrl>/v1/messages`, so the instance uses an `anthropic`-style Z.AI
+ * gateway app (the gateway forwards by app style, never by request path).
  */
 export const ZCODE_API_TYPE = "anthropic-messages";
 

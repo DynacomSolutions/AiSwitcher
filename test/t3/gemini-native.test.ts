@@ -13,10 +13,10 @@ const ROOT = "https://gw.example/gateway";
 /** A real adapter (an executable file with an executable `localharness_external` beside it), made in each test home. */
 let BIN = "";
 const SWITCH = "AIS_GATEWAY_AGY_NATIVE_BIN";
-const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", target, state: "active" });
+const app = (name: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider: "gemini", style: "anthropic", target, state: "active" });
 const POOL = app("agents-gemini", { kind: "pool" });
 const PIN = app("t3-gemini-org", { kind: "pin", identity: "org" });
-const KIMI: GatewayApp = { name: "t3-kimi-org", provider: "kimi", target: { kind: "pin", identity: "org" }, state: "active" };
+const KIMI: GatewayApp = { name: "t3-kimi-org", provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "org" }, state: "active" };
 const POOL_ID = "t3-gemini-pool";
 const PIN_ID = "t3-gemini-org";
 const OLD_POOL = "t3-gemini-pool-acp";

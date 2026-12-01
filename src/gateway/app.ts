@@ -34,7 +34,7 @@ import { GeminiState } from "./gemini-state.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
-import { collapseSlashes, effectiveStyle, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
+import { collapseSlashes, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
 import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
@@ -604,8 +604,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return providerError(guessStyle(url.pathname), 404, "no app of this name", "unknown_app");
   }
   const app: GatewayApp = found;
-  // The style of this request: the app's, except that zai routes a chat completions or messages POST by its path family.
-  const style = effectiveStyle(app.provider, app.style, req.method, rest);
+  // The style of this request is the app's style. A zai app of either style is a plain proxy to its own Z.AI base: the
+  // request path never picks the upstream (owner rule: the gateway is a proxy to the original APIs, not a custom harness).
+  const style = app.style;
   const adapter = adapterFor(app.provider);
 
   // A Gemini SDK may send its key as `?key=`. For a Gemini app that one parameter is read as a gateway token candidate and removed, so

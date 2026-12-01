@@ -557,18 +557,20 @@ unknown.
   surfacing a read as a genuine failure — not a blind "retry everything"
   policy, just this specific, observed transient-open failure class.
 
-#### zai gateway addendum (2026-11-29): the gateway routes by path family
+#### zai gateway addendum (2026-11-30): the gateway forwards by app
 
 Z.ai serves OpenAI chat completions (`https://api.z.ai/api/coding/paas/v4`) and Anthropic messages
-(`https://api.z.ai/api/anthropic`) with the same key. The gateway therefore picks the upstream family from the
-request path, not only from the app's style (`effectiveStyle` in `src/gateway/routes.ts`): a POST of
-`/chat/completions` or `/v1/chat/completions` goes to the OpenAI base, and a POST of `/v1/messages` or
-`/v1/messages/count_tokens` goes to the Anthropic base. The usage tap, the error shape and the caps follow that
-family. Other paths keep the app's style. Reason: the T3 pool instance `t3-zai-pool-acp` (glm-acp-agent, an OpenAI
-chat client) uses the Anthropic-style pool app `agents-zai`. Its chat request reached `.../api/anthropic/chat/completions`
-and the turn failed with `Incomplete model stream: no supported terminal reason`. No gateway app was changed for the fix.
-(Since 30 Nov 2026 that instance runs the ZCode CLI, which uses the Anthropic family, `/v1/messages`; the rule stays for other clients.)
-Tests: `test/gateway/zai-path-family.test.ts`.
+(`https://api.z.ai/api/anthropic`) with the same key. The gateway is a proxy to the original APIs, so a zai app
+forwards every inference request to the base of its own style. The request path never picks the upstream, the usage tap
+or the error shape. Model listing (`GET /models`, `GET /v1/models`) of both styles goes to the OpenAI-compatible list
+(`https://api.z.ai/api/coding/paas/v4/models`), because the Anthropic base does not serve `/v1/models`. The T3 ACP
+instance `t3-zai-<x>-acp` (since 30 Nov 2026 running the ZCode CLI with `anthropic-messages`, calling `/v1/messages`)
+uses an Anthropic-style app, as do Claude Code sessions that use Z.AI in Anthropic style.
+
+History. On 29 Nov 2026 the gateway picked the upstream from the request path instead, so the Anthropic-style pool
+app `agents-zai` served the earlier `glm-acp-agent` instance. Before that, its chat request reached
+`.../api/anthropic/chat/completions` and the turn failed with `Incomplete model stream: no supported terminal reason`.
+The owner removed the path rule on 30 Nov 2026 (the gateway is not a custom harness). Tests: `test/gateway/zai-by-app.test.ts`.
 
 ### ali removed (30 Nov 2026)
 

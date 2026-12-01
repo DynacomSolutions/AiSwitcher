@@ -8,7 +8,7 @@ import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 // T3 Code 0.1.7 sorts each driver's provider list by display name (docs/agents/gateway.md, "Order in T3 Code").
 // A pool carries a leading star so that it sorts before every identity entry.
 const TOKEN = "aisg_SYNTHETIC_FIXTURE_names";
-const app = (name: string, provider: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider, target, state: "active" });
+const app = (name: string, provider: string, target: GatewayApp["target"]): GatewayApp => ({ name, provider, style: "anthropic", target, state: "active" });
 const pool = { kind: "pool" } as const;
 const pin = (identity: string) => ({ kind: "pin", identity }) as const;
 const APPS: GatewayApp[] = [
