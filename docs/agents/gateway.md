@@ -1308,8 +1308,12 @@ so Codex and `codex app-server` show real limits. It reads the app from the fold
   non-empty signature segment: codex 0.145 rejects an empty one);
 - sets top-level `chatgpt_base_url = "<base>/<app>/backend-api"` in config.toml and `requires_openai_auth = true` on the
   provider, and removes `[model_providers.ais-gateway.auth]` (codex refuses provider auth combined with
-  `requires_openai_auth`); every other key survives; reruns change nothing;
+  `requires_openai_auth`);
+- sets `features.apps = false` for the gateway home. The placeholder login grants model and limit access through AIS.
+  The built-in ChatGPT Apps server needs a ChatGPT session. Direct Codex logins can still use their own Apps;
 - registers the folder in `~/.ais/gateway-codex-homes.json`.
+
+Run the command again for existing gateway homes. A full `ais gateway t3-instances sync` updates T3's managed Codex homes.
 
 `app add` and `app rotate` then rewrite `auth.json` in every registered folder of that app and report the count (never the
 token); a failure there is reported and never hides the minted-token message. `--check` writes nothing and reports each
