@@ -1223,6 +1223,63 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.who()).toEqual(["a", "a"]);
   });
 
+  test.each([false, true])("two upstream quota refusals share recovery with a newer hard hold = %s", async (newerHard) => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const bothSent = Promise.withResolvers<void>();
+    const flashSleeping = Promise.withResolvers<void>();
+    const neonSleeping = Promise.withResolvers<void>();
+    const wakeFlash = Promise.withResolvers<void>();
+    const wakeNeon = Promise.withResolvers<void>();
+    const quota = () => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+    let attempts = 0;
+    let sleeps = 0;
+    let full = false;
+    const r = await rig(() => {
+      attempts++;
+      if (attempts === 1) return first.promise;
+      if (attempts === 2) { bothSent.resolve(); return second.promise; }
+      if (full) return quota();
+      return ok("recovered");
+    }, {
+      members: ["a"],
+      readingFor: (): PoolUsage => ({
+        status: "live", capturedAt: new Date(r.clock).toISOString(),
+        windows: [{ label: "five-hour", utilization: full ? 100 : 10, model: "Gemini" }],
+      }),
+      sleep: async () => {
+        if (++sleeps === 1) {
+          flashSleeping.resolve();
+          await wakeFlash.promise;
+        } else {
+          neonSleeping.resolve();
+          await wakeNeon.promise;
+        }
+      },
+    });
+    const flash = r.call("gemini-flash-lite");
+    const neon = r.call("gemini-4-neon");
+    await bothSent.promise;
+    first.resolve(quota());
+    await flashSleeping.promise;
+    second.resolve(quota());
+    await neonSleeping.promise;
+    r.clock += 60_000;
+    wakeNeon.resolve();
+    expect((await neon).status).toBe(200);
+    expect(r.who()).toEqual(["a", "a", "a"]);
+    if (newerHard) {
+      full = true;
+      const later = await r.call("gemini-4-neon");
+      expect(later.headers.get("retry-after")).toBe("3600");
+    }
+    wakeFlash.resolve();
+    const result = await flash;
+    expect(result.status).toBe(newerHard ? 429 : 200);
+    expect(result.headers.get("retry-after")).toBe(newerHard ? "3600" : null);
+    expect(r.who()).toEqual(["a", "a", "a", "a"]);
+  });
+
   test("replica drain during a Gemini cooldown stops the retry", async () => {
     const drain = new AbortController();
     const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {

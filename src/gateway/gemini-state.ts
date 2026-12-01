@@ -77,6 +77,8 @@ export class GeminiState {
   private readonly credits = new Map<string, GeminiCreditReading>();
   private readonly holds = new Map<string, GeminiHold>();
   private readonly capacity = new Map<string, GeminiHold>();
+  private readonly quotaGenerations = new Map<string, { generation: number; recovered: boolean }>();
+  private quotaSequence = 0;
 
   noteCredits(identity: string, balances: GeminiCreditBalance[], now: Date): void {
     this.credits.set(identity, { balances, at: now.toISOString() });
@@ -88,6 +90,22 @@ export class GeminiState {
 
   private static key(identity: string, family: string | undefined): string {
     return `${identity}\u0000${family ?? ""}`;
+  }
+
+  noteQuotaRefusal(identity: string, family: string | undefined): number {
+    const generation = ++this.quotaSequence;
+    this.quotaGenerations.set(GeminiState.key(identity, family), { generation, recovered: false });
+    return generation;
+  }
+
+  noteQuotaRecovery(identity: string, family: string | undefined, generation: number): void {
+    const latest = this.quotaGenerations.get(GeminiState.key(identity, family));
+    if (latest?.generation === generation) latest.recovered = true;
+  }
+
+  quotaRecoveredSince(identity: string, family: string | undefined, generation: number): boolean {
+    const latest = this.quotaGenerations.get(GeminiState.key(identity, family));
+    return latest !== undefined && latest.generation >= generation && latest.recovered;
   }
 
   setHold(identity: string, hold: GeminiHold): void {

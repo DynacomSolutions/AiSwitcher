@@ -938,7 +938,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** The hold key of `name` for this request's scope, or undefined when the request has no scope. */
   const scopedKey = (name: string): string | undefined => (holdScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${holdScope}` : undefined);
   let ownGeminiTrial: Promise<void> | undefined;
-  const geminiSoftRefusals = new Map<string, FalseGeminiRefusal>();
+  const geminiRefusals = new Map<string, { family: string | undefined; generation: number }>();
   /** Pool members still marked exhausted (their reset has not passed). */
   const exhaustedNames = async (): Promise<Set<string>> => {
     const out = new Set<string>();
@@ -1049,10 +1049,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const bridgeUntilReading = (name: string, key: string, until: number): void => {
     exhausted.set(key, until);
     probes.set(key, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS);
+    const gemini = app.provider === "gemini";
+    const family = key === exKey(name) ? undefined : holdScope;
+    const generation = gemini ? geminiState.noteQuotaRefusal(name, family) : undefined;
+    if (generation !== undefined) geminiRefusals.set(name, { family, generation });
     if (!deps.refreshUsage || recoverySignal) return; // Recovery reads direct usage and publishes confirmed headroom.
     const forModel = model;
     const refusedAt = deps.now().getTime();
-    const gemini = app.provider === "gemini";
     const current = () => exhausted.get(key) === until && (!gemini || geminiQuotaChecks.get(key) === check);
     const check = refreshFromSource(name).then(async () => {
       if (!current()) return;
@@ -1064,14 +1067,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         exhausted.delete(key);
         provenQuota.delete(key);
         probes.delete(key);
-        if (gemini && reading) {
+        if (generation !== undefined && reading) {
           // A "false 429": Google refused with a quota error while its own quota summary shows room. The long hold is wrong, but
           // the refusal was real, so the member rests for a short time and then serves again.
           const shortUntil = deps.now().getTime() + GEMINI_FALSE_429_HOLD_MS;
           exhausted.set(key, shortUntil);
-          const soft = { refusedAt, confirmedAt: reading.capturedAt };
+          const soft = { refusedAt, confirmedAt: reading.capturedAt, generation };
           holds.set(key, { kind: "burst", long: false, false429: soft });
-          geminiSoftRefusals.set(name, soft);
           geminiState.setHold(name, { kind: "rate", until: shortUntil, reason: "false_429", ...(holdScope !== undefined && key !== exKey(name) ? { family: holdScope } : {}) });
         }
       }
@@ -1194,7 +1196,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               for (const { key, hold } of soft) {
                 if (holds.get(key)?.false429 !== hold) continue;
                 if (accepted) {
-                  hold.accepted = true;
+                  geminiState.noteQuotaRecovery(name, key === exKey(name) ? undefined : holdScope, hold.generation);
                   exhausted.delete(key);
                   holds.delete(key);
                 } else delete hold.trial;
@@ -2136,8 +2138,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               let acceptedElsewhere = false;
               if (remainingWait() > 0) {
                 for (const member of tried) {
-                  if (!geminiSoftRefusals.get(member)?.accepted) continue;
-                  geminiSoftRefusals.delete(member);
+                  const refusal = geminiRefusals.get(member);
+                  if (!refusal || !geminiState.quotaRecoveredSince(member, refusal.family, refusal.generation)) continue;
+                  geminiRefusals.delete(member);
                   tried.delete(member);
                   acceptedElsewhere = true;
                 }
@@ -2475,7 +2478,7 @@ interface FalseGeminiRefusal {
   confirmedAt: string;
   waiting?: boolean;
   trial?: Promise<void>;
-  accepted?: boolean;
+  generation: number;
 }
 
 interface Hold {
