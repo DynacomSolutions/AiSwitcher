@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { expandPath } from "../identities/match.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { loadIdentitiesFile } from "../identities/store.ts";
@@ -44,6 +44,10 @@ export interface HeadersInput {
   real?: (p: string) => string;
   /** Reads the file named by `AIS_BROWSER_AGENT_TOKEN_FILE`. Default: the file, trimmed. */
   readTokenPath?: (path: string) => Promise<string | undefined>;
+  /** True when the file named by `AIS_BROWSER_AGENT_TOKEN_FILE` does not exist (ENOENT). Default: `stat`. Tests only. */
+  tokenFileMissing?: (path: string) => Promise<boolean>;
+  /** Receives the one-line note (a path, never a token) when the per-provider pod file is used. Default: stderr. */
+  note?: (line: string) => void;
 }
 
 /** The token in the file, trimmed. `undefined` for a missing, unreadable or empty file, and for a directory. */
@@ -52,6 +56,16 @@ export const readTrimmed = async (path: string): Promise<string | undefined> => 
     return (await readFile(path, "utf8")).trim() || undefined;
   } catch {
     return undefined;
+  }
+};
+
+/** True only for ENOENT. An unreadable or empty file is not missing. */
+const pathIsMissing = async (path: string): Promise<boolean> => {
+  try {
+    await stat(path);
+    return false;
+  } catch (e) {
+    return isMissingFile(e);
   }
 };
 
@@ -80,13 +94,31 @@ export async function browserHeaders(i: HeadersInput): Promise<Record<string, st
     });
     let token = fromRegistry?.token;
     const pool = fromRegistry?.pool;
-    if (!fromRegistry && i.env[BROWSER_TOKEN_FILE_ENV]) token = await (i.readTokenPath ?? readTrimmed)(i.env[BROWSER_TOKEN_FILE_ENV]!);
+    const envFile = i.env[BROWSER_TOKEN_FILE_ENV];
+    if (!fromRegistry && envFile) {
+      const read = i.readTokenPath ?? readTrimmed;
+      token = await read(envFile);
+      // A pod that mounts one file per (provider, identity) has no file at the variable's path. Only a missing file
+      // falls through to `<folder>/<provider>-<identity>`; an unreadable or empty file keeps ending in `{}`.
+      if (!token && (await (i.tokenFileMissing ?? pathIsMissing)(envFile))) {
+        const fallback = join(dirname(envFile), `${tool}-${podIdentity(tool, configDir)}`);
+        token = await read(fallback);
+        if (token) (i.note ?? ((l: string) => void process.stderr.write(`${l}\n`)))(`ais browser headers: ${envFile} is missing, using ${fallback}`);
+      }
+    }
     if (!token) return {};
     const label = await (i.label ?? launchSessionLabel)(i.env, tool, i.cwd, headerTitle(tool, configDir)).catch(() => "");
     return { Authorization: `Bearer ${token}`, ...launchHeaders({ label, pool, chatId: stableChatId(i.env) }) };
   } catch {
     return {};
   }
+}
+
+/** The identity name in the pod file `<provider>-<identity>`: the T3 instance identity, else the folder name. */
+function podIdentity(tool: BrowserTool, configDir: string): string {
+  const name = basename(resolve(expandPath(configDir)));
+  const parsed = parseInstanceId(name);
+  return parsed && parsed.provider === tool ? parsed.who : name;
 }
 
 /**
