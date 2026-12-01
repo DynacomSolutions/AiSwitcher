@@ -272,7 +272,7 @@ export class AcpRelay {
     const result = obj(msg.result);
     if (key === undefined || !map || !result) return undefined;
     this.forms.delete(key);
-    return JSON.stringify({ ...msg, result: fromButtonAnswer(result, map, () => this.opts.log?.("acp-relay: a typed question answer matches no option, so the agent gets it as typed")) });
+    return JSON.stringify({ ...msg, result: fromButtonAnswer(result, map, () => this.opts.log?.("acp-relay: a typed question answer matches no option, so the agent gets it as typed"), (action) => this.opts.log?.(`acp-relay: question form closed with action ${action}`)) });
   }
 
   private trackClient(line: string): void {

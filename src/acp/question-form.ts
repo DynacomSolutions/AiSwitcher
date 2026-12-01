@@ -73,8 +73,8 @@ function toZcodeForm(params: Json, schema: Json, props: Json): { params: Json; m
  * The client's answer to a rewritten form, with the ZCode field names. A button gives its original value; other text
  * gives the typed text in the `_other` field. Anything that is not an accepted answer passes unchanged.
  */
-export function fromButtonAnswer(result: Json, map: FormMap, onUnmatched?: (id: string) => void): Json {
-  if ([...map.values()].some((q) => q.kimi !== undefined)) return fromKimiAnswer(result, map, onUnmatched);
+export function fromButtonAnswer(result: Json, map: FormMap, onUnmatched?: (id: string) => void, onClosed?: (action: string) => void): Json {
+  if ([...map.values()].some((q) => q.kimi !== undefined)) return fromKimiAnswer(result, map, onUnmatched, onClosed);
   if (result.action !== "accept") return result;
   const content = obj(result.content);
   if (!content) return result;
@@ -213,10 +213,15 @@ function kimiParts(typed: string, q: QuestionMap): string[] | undefined {
 /**
  * The client's answer to a rewritten Kimi form: each field gets a declared label (a multi-select: a list of them). Typed
  * text that names no option is passed unchanged, because nothing else can be sent; Kimi then reports a dismissed
- * question. `onUnmatched` is told the field id for each such text (never the text).
+ * question. `onUnmatched` is told the field id for each such text (never the text). `onClosed` is told the action
+ * (for example `cancel` or `decline`) when the form closes without an answer, so the log shows why Kimi got none.
  */
-export function fromKimiAnswer(result: Json, map: FormMap, onUnmatched?: (id: string) => void): Json {
-  if (result.action !== "accept") return result;
+export function fromKimiAnswer(result: Json, map: FormMap, onUnmatched?: (id: string) => void, onClosed?: (action: string) => void): Json {
+  if (result.action !== "accept") {
+    const action = typeof result.action === "string" && /^[a-z_-]{1,32}$/i.test(result.action) ? result.action : "unknown";
+    onClosed?.(action);
+    return result;
+  }
   const content = obj(result.content);
   if (!content) return result;
   const out: Json = {};
