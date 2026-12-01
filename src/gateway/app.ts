@@ -19,7 +19,7 @@ import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "./s
 import { badFiles, fileIds, filesBase, fileVerdict, isChatRequest, isUploadRequest, KnownBadFiles, MAX_FILE_CHECKS, MEDIA_REMOVED_HEADER, mediaAware, mentionedFileIds, rejectedUpload, withoutFiles, type FileVerdict } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
-import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
+import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
 import { claudeCompatibilityLimitMessage, fullWindowReset, geminiMemberAvailability, genericLimitResponse, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
@@ -929,8 +929,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return reject(400, "request body could not be read", identityForRow, undefined, undefined, "body_unreadable");
   }
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
-  // A provider that adapts the request (Gemini: the member's project in the body) needs the whole body: one over the replay cap is not sent.
-  if (adapter.prepare && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
+  // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
+  if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
   // The model bound: a PUBLIC Gemini model call (`/v1beta/models/<m>:<method>`) must name a model of the app's live pool list (the list that
   // `GET models` answers). No static list. A Code Assist call (`/v1internal:<method>`) keeps the behaviour of main: agy uses tab, command, image
   // and other models there that the chat list does not hold, and a Code Assist `countTokens` body has no top-level model.
@@ -1793,6 +1793,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     refusals.set(res, slug);
     return res;
   };
+  const refusalAnswer = (r: RequestRefusal["refuse"]): Response =>
+    r.family
+      ? new Response(JSON.stringify(refusalBody({ status: r.status === 404 ? 404 : 403, family: r.family, slug: r.slug, reason: r.message }, req.method, app.name, rest)), { status: r.status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } })
+      : providerError(style, r.status, r.message, r.slug);
   const send = (cred: ProviderCredential, signal = ctrl.signal): Promise<Response> => {
     // A client that is already gone gets no upstream call.
     if (req.signal.aborted || signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
@@ -1805,20 +1809,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       init.duplex = "half";
     }
     let target = upstreamUrl;
+    let streamFault: (() => RequestRefusal | undefined) | undefined;
     if (adapter.prepare && route === undefined) {
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
-      const prepared = adapter.prepare({ cred, method: req.method, rest, search: url.search, body: body.kind === "buffered" ? body.bytes : undefined, headers: req.headers, ...(publicModel ? { publicModel } : {}) });
+      // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
+      const input = { cred, method: req.method, rest, search: url.search, headers: req.headers, ...(publicModel ? { publicModel } : {}) };
+      const prepared = body.kind === "stream" && adapter.prepareStream ? adapter.prepareStream({ ...input, body: body.stream }) : adapter.prepare({ ...input, body: body.kind === "buffered" ? body.bytes : undefined });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) {
         const r = prepared.refuse;
-        const answer = r.family
-          ? new Response(JSON.stringify(refusalBody({ status: r.status === 404 ? 404 : 403, family: r.family, slug: r.slug, reason: r.message }, req.method, app.name, rest)), { status: r.status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } })
-          : providerError(style, r.status, r.message, r.slug);
+        const answer = refusalAnswer(r);
         return Promise.resolve(refusal(answer, r.slug));
       }
+      if ("fault" in prepared) streamFault = prepared.fault;
       target = prepared.url;
       init.body = prepared.body;
+      if ("fault" in prepared) init.duplex = "half";
       if (prepared.ownHeaders) {
         // Only the adapter's own headers go: the client's headers (SDK metadata, a billing project) stay here.
         headers = new Headers(prepared.ownHeaders);
@@ -1834,9 +1841,25 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       geminiCall.ua = geminiUaKind(req.headers.get("user-agent"));
       geminiCall.host = "daily";
     }
-    const first = deps.fetch(target, init);
+    // A streamed body that stopped on a fault (a duplicate project, a stored resource) never reaches Google whole: the client gets the refusal.
+    const faulted = (): Response | undefined => {
+      const r = streamFault?.();
+      return r ? refusal(refusalAnswer(r.refuse), r.refuse.slug) : undefined;
+    };
+    const first = deps.fetch(target, init).catch((err: unknown) => {
+      const answer = faulted();
+      if (answer) return answer;
+      throw err;
+    });
     // A client call is forwarded once with the client's own `User-Agent`; Google's answer, also a 403 VALIDATION_REQUIRED, goes back unchanged.
     return first.then((res) => {
+      if (!refusals.has(res)) {
+        const answer = faulted();
+        if (answer) {
+          void discard(res);
+          return answer;
+        }
+      }
       // The member's token goes to the one Code Assist host only. A redirect is never followed (`redirect: "manual"`) and never relayed
       // (its `Location` could name another host): it is an upstream error.
       if (app.provider === "gemini" && res.status >= 300 && res.status < 400) {

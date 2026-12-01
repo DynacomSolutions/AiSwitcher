@@ -24,13 +24,16 @@ import {
   observeCredits,
   parseCodeAssistPath,
   withMemberProject,
+  generateEnvelopeHead,
+  newRequestId,
   MAX_UPSTREAM_ERROR_BYTES,
 } from "../gemini-wire.ts";
+import { rewriteGeminiBody, type StreamFault } from "../gemini-stream.ts";
 import { geminiUserAgent } from "../gemini-ua.ts";
 import { refusedFamilies } from "../gemini-surface.ts";
 import { GATEWAY_ERROR_HEADER } from "../errors.ts";
 import type { PublicFrame } from "../gemini-wire.ts";
-import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type ProviderAdapter } from "./shared.ts";
+import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type PreparedStreamRequest, type ProviderAdapter, type RequestRefusal } from "./shared.ts";
 
 /**
  * The Google One AI Ultra subscription through the Antigravity route. It is the owner's choice and it is against Google's terms.
@@ -168,6 +171,25 @@ async function readFull(res: Response, cap: number): Promise<{ kind: "ok"; bytes
   return { kind: "ok", bytes };
 }
 
+/** The refusal a streamed body stopped for (the same answers as the buffered path gives). */
+function streamRefusal(f: StreamFault): RequestRefusal {
+  switch (f.kind) {
+    case "empty":
+      return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
+    case "duplicate":
+      return { refuse: { status: 400, message: "the request body names the key project more than once", slug: "duplicate_project" } };
+    case "refuse":
+      return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
+    case "stored": {
+      const fam = refusedFamilies().find((x) => x.family === f.family);
+      const reason = f.slug === UNOWNED_FILE_SLUG ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : f.slug === FILE_SCAN_LIMIT_SLUG ? "The request is nested too deeply to check for file references, so it is refused." : (fam?.reason ?? "");
+      return { refuse: { status: 403, message: reason, slug: f.slug ?? fam?.slug ?? "stored_resource", family: f.family } };
+    }
+    default:
+      return { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
+  }
+}
+
 export const geminiAdapter: ProviderAdapter = {
   provider: "gemini",
   upstreamBase: (style) => {
@@ -225,6 +247,34 @@ export const geminiAdapter: ProviderAdapter = {
     if (result.kind === "refuse") return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
     // The body that goes out is checked as JSON, so it goes out as JSON: the client's own content type (any value, or none) is replaced.
     return { url: codeAssistUrl(call, search), body: result.body, setHeaders: { "content-type": "application/json" } };
+  },
+  /**
+   * The streamed form of `prepare` (a body over the replay cap, never held in memory). Same refusals, same headers. A fault inside the
+   * body is found while it passes: the stream fails, no complete body reaches Google, and `fault()` gives the answer for the client.
+   */
+  prepareStream: ({ cred, method, rest, search, body, publicModel, headers }) => {
+    const pub = parsePublicCall(rest);
+    let stopped: StreamFault | undefined;
+    const fail = (f: StreamFault): Error => {
+      stopped ??= f;
+      return new Error("gemini request body refused");
+    };
+    const fault = (): RequestRefusal | undefined => (stopped ? streamRefusal(stopped) : undefined);
+    if (pub) {
+      if (method.toUpperCase() !== "POST") return undefined;
+      if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
+      // A count-tokens call builds a new body from parsed fields: it cannot stream.
+      if (pub.method === "countTokens") return { refuse: { status: 413, message: "request too large for this provider", slug: "body_too_large" } };
+      const head = generateEnvelopeHead(publicModel ?? pub.model, cred.projectId, newRequestId());
+      const url = `${GEMINI_DAILY_BASE}/v1internal:${pub.method}${pub.method === "streamGenerateContent" ? "?alt=sse" : ""}`;
+      return { url, body: rewriteGeminiBody(body, { mode: "public", project: cred.projectId, head, fail }), fault, ownHeaders: { "content-type": "application/json", "user-agent": geminiUserAgent("generation") } };
+    }
+    const call = parseCodeAssistPath(rest);
+    if (!call || method.toUpperCase() !== "POST") return undefined;
+    const encoding = headers?.get("content-encoding")?.trim().toLowerCase();
+    if (encoding && encoding !== "identity") return { refuse: { status: 415, message: "the request body must not use a content encoding", slug: "unsupported_content_encoding" } };
+    if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
+    return { url: codeAssistUrl(call, search), body: rewriteGeminiBody(body, { mode: "code-assist", project: cred.projectId, insert: call.model, fail }), fault, setHeaders: { "content-type": "application/json" } };
   },
   transformResponse: async (res, ctx) => {
     if (ctx?.frame) return transformPublic(res, ctx as PublicCtx);

@@ -582,7 +582,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   headers, the headers that carry the gateway token (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
   `proxy-authorization`), `host`, `content-length` and the proxy and CDN metadata (`cf-*`, `x-envoy-*`, `x-forwarded-*`), and sets
   `accept-encoding: identity` (the gateway does not decompress) and `Authorization: Bearer <the member's token>`. That is the one
-  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"; direct run of agy 1.5.20 against Google, 30 Nov 2026). A client call is sent to one host (one `fetch` in `app.ts`). The gateway's own quota read has no host retry either: it asks the daily host only (see "Hosts for the summary call"). A body over the 32 MiB replay cap is refused with 413 (the member's project must be put into the whole body).
+  header it changes. A client call goes once, with the client's own `User-Agent`, and Google's answer goes back unchanged, also a 403 `VALIDATION_REQUIRED` (owner rule, 30 Nov 2026). There is no `antigravity/1.0` retry and no memory of one (PR 1056 added them; they are removed). Reason: `antigravity/1.0` is a lesser client identity (18 model ids against 41; generation answered 404 NOT_FOUND; quota read gave the third-party group only), and the real 403 is the account check the owner clears (real agy shows "Verification Required"; direct run of agy 1.5.20 against Google, 30 Nov 2026). A client call is sent to one host (one `fetch` in `app.ts`). The gateway's own quota read has no host retry either: it asks the daily host only (see "Hosts for the summary call"). A body over the 32 MiB replay cap is streamed (see "Large bodies" below), not refused.
 - **Answer.** Every answer passes unchanged, in both directions: the JSON envelope `{response, traceId, remainingCredits?}` and each
   SSE `data:` line stay as Google sent them. The gateway only reads the answer (`observeCredits`, `transformResponse`): the credit
   balances (`remainingCredits`) go to the member's state and stay in the client's bytes. Nothing is wrapped, unwrapped, cut or
@@ -620,8 +620,24 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   It also writes a ledger row with the status only for the refused call (`upstream_error`, no tokens, no metric). The request writes
   its own row when it ends. The project id and the token never reach a log. A request the gateway refuses before the call is logged as
   `rejected`, never as `upstream_error`, and it starts no failover. Four refusals exist. A path that is not served answers 404. A
-  body over the replay cap answers 413. A body that cannot take the member's project answers 502 `unsupported_request_body`. A login
+  body over the replay cap is streamed and answers 413 only for a public `countTokens` call (see "Large bodies"). A body that cannot take the member's project answers 502 `unsupported_request_body`. A login
   with no project answers 502 `no_project`.
+- **Large bodies (streamed).** A body over the 32 MiB replay cap (a video or image blob, for example) is no longer refused with 413.
+  `readBody` holds at most the replay cap (and the body budget limits that), then hands the rest on as a stream, and the adapter's
+  `prepareStream` (`providers/gemini.ts`, `src/gateway/gemini-stream.ts`) rewrites it as it passes, with memory that does not grow with
+  the body (a constant-memory JSON reader; no value is held, only keys and a `fileUri` value, each up to 64 KiB). The upstream call has
+  no `content-length` (chunked). A streamed body goes once: it cannot be replayed on another member and gets no 401 retry, as for
+  every provider. The checks are the same as for a buffered body: `Content-Encoding` other than `identity` gets 415, a login with no
+  project gets 502 `no_project`, the upstream content type is `application/json`, the body must be one strict JSON object (UTF-8, no
+  byte order mark, no trailing comma), a stored-resource reference is refused (403), and a repeated or non-string top-level `project`
+  is refused (400 `duplicate_project`, 502 `unsupported_request_body`). Differences from the buffered path, by design: (1) on Code
+  Assist the top-level `project` is replaced wherever it stands (not only as the first member), and a model call with no `project` gets it
+  as the LAST member (the order of the members of a JSON object has no meaning); (2) top-level members are written again with no space
+  between them, nested values pass byte for byte; (3) a fault is found only when the reader reaches it. The reader never writes the
+  closing brace of the top-level object until the whole body has passed, so Google never gets a complete body that failed a check
+  (the upstream call ends on a broken body, and the client gets the refusal from `fault()`); (4) a public `/v1beta/models/<m>:countTokens`
+  body is rebuilt from parsed fields, so it cannot stream: it keeps the 413 `body_too_large`. A public generate body is wrapped
+  as `{"project":..,"requestId":..,"model":..,"request":<the body without its envelope keys>}`. Tests: `test/gateway/gemini-stream.test.ts`.
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota). It maps to
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota`
   (`remainingFraction`, `resetTime`) inside the gateway only. `withoutAisQuota` removes it before any client answer. The console reads
