@@ -973,7 +973,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const holdScope: string | undefined = app.provider === "gemini" ? (model !== undefined ? geminiFamilyOf(model) : undefined) : model;
   /** The hold key of `name` for this request's scope, or undefined when the request has no scope. */
   const scopedKey = (name: string): string | undefined => (holdScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${holdScope}` : undefined);
-  let ownGeminiTrial: Promise<void> | undefined;
+  let ownGeminiTrial: { member: string; promise: Promise<void> } | undefined;
   const geminiRefusals = new Map<string, { family: string | undefined; generation: number }>();
   /**
    * Gemini only: a quota refusal whose Google body names its model limits that model alone (other models of the same member still
@@ -996,7 +996,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         probes.delete(k);
         geminiQuotaChecks.delete(k);
       } else if (k.startsWith(`${app.provider}\u0000`)) {
-        if (ownGeminiTrial && soft?.trial === ownGeminiTrial) continue;
+        if (ownGeminiTrial && soft?.trial === ownGeminiTrial.promise) continue;
         const rest = k.slice(app.provider.length + 1);
         const scoped = rest.indexOf(MODEL_HOLD_SEP);
         if (scoped >= 0) {
@@ -1155,7 +1155,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** A member answered the request without a quota error: its account-wide hold and its hold for this model are over. */
   const releaseHolds = (name: string): void => {
-    if (ownGeminiTrial) {
+    if (ownGeminiTrial?.member === name) {
       releaseGeminiTrial?.(true);
       return;
     }
@@ -1248,7 +1248,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           } else if (delay <= 0 && soft.length) {
             releaseGeminiTrial?.();
             const trial = Promise.withResolvers<void>();
-            ownGeminiTrial = trial.promise;
+            ownGeminiTrial = { member: name, promise: trial.promise };
             for (const { hold } of soft) hold.trial = trial.promise;
             releaseGeminiTrial = (accepted) => {
               for (const { key, hold } of soft) {
@@ -1263,6 +1263,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                   if (app.provider === "gemini") holdSync?.retract(key);
                 } else delete hold.trial;
               }
+              if (ownGeminiTrial?.promise === trial.promise) ownGeminiTrial = undefined;
               trial.resolve();
               releaseGeminiTrial = undefined;
             };
@@ -1563,6 +1564,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const currentUtil = reserveUtilisationOf(current);
     if (currentUtil !== undefined && currentUtil >= (app.reservePercent ?? DEFAULT_RESERVE_PERCENT) && !creditsCoverFullWindow(app, current)) picked = { reject: "no-headroom" };
   }
+  if (ownGeminiTrial && (!("identity" in picked) || picked.identity !== ownGeminiTrial.member)) releaseGeminiTrial?.();
   if (autoReset && "reject" in picked && picked.reject === "no-headroom" && !autoResetSignal.aborted) {
     // The cached full-pool probe (any age) is one provider call per interval and pool state, like a quota-hold probe.
     // The claim key holds each member's weekly reset time, so a changed reset time ends the wait before the interval does.
@@ -2175,9 +2177,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         first = await attempt(identity);
       }
     } catch (err) {
-      if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) throw err;
+      if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
+        if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
+        throw err;
+      }
       credErr = err;
       await holdCredentialFailure(pick.identity, err);
+      if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
     }
     let cur: Response | undefined = first;
     if (!poolReplay && app.target.kind === "pool" && cur) {
@@ -2185,7 +2191,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // the member back, so the next request does not land on the same full member.
       const q = await isQuota(cur, pick.identity);
       cur = q.res;
-      if (q.quota) holdQuota(pick.identity, cur);
+      if (q.quota) {
+        holdQuota(pick.identity, cur);
+        if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
+      }
     }
     if (poolReplay) {
       let quota = false;
@@ -2212,6 +2221,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           } else if (retry) overloaded.add(pick.identity);
           if (!cur) credErr = credErr ?? new Error("upstream answer unreadable");
         }
+        if ((quota || suspended || !cur || retry) && ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
       }
       // Every quota answer before the first byte marks that member exhausted until its reset (or briefly for a burst
       // 429), and a credential failure holds the member back; then the next eligible member gets the replayed body,
@@ -2223,6 +2233,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         while (quota || suspended || !cur || retry) {
           tried.add(name);
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
+          if (ownGeminiTrial && (!("identity" in next) || next.identity !== ownGeminiTrial.member)) releaseGeminiTrial?.();
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
             if (quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
@@ -2258,16 +2269,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           try {
             second = await whileRecovering(() => attempt(next.identity, recoverySignal));
           } catch (err) {
-            if (err === shortWaitDrained) throw err;
+            if (err === shortWaitDrained) {
+              if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
+              throw err;
+            }
             if (req.signal.aborted || ctrl.signal.aborted) {
+              if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
               if (cur) void discard(cur);
               throw new DOMException("aborted", "AbortError");
             }
-            if (recoverySignal?.aborted) throw err;
+            if (recoverySignal?.aborted) {
+              if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
+              throw err;
+            }
             if (isCredentialFailure(err)) {
               credErr = err;
               await whileRecovering(() => holdCredentialFailure(name, err));
             }
+            if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
             tried.add(name);
             continue;
           }
@@ -2293,6 +2312,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           }
           if (!o.res) {
             overloaded.add(name);
+            if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
             credErr = credErr ?? new Error("upstream answer unreadable");
             if (!cur) retry = o.retry;
             continue;
@@ -2331,6 +2351,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           retry = o.retry;
           if (quota && !suspended) holdQuota(name, cur);
           else if (retry) overloaded.add(name);
+          if ((quota || suspended || retry) && ownGeminiTrial?.member === name) releaseGeminiTrial?.();
         }
       } catch (err) {
         if (!recoverySignal?.aborted || ctrl.signal.aborted) {

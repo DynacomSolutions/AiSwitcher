@@ -1210,6 +1210,120 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(r.who()).toEqual(["a", "a", "a"]);
   });
 
+  test.each(["read_failed", "rate_429", "cred_error"] as const)("a failed Gemini trial (%s) wakes followers immediately and failover to b keeps a's hold", async (failure) => {
+    const seedSleeping = Promise.withResolvers<void>();
+    const releaseSeed = Promise.withResolvers<void>();
+    const firstSleeping = Promise.withResolvers<void>();
+    const wakeFirst = Promise.withResolvers<void>();
+    const followerSleeping = Promise.withResolvers<void>();
+    const wakeFollower = Promise.withResolvers<void>();
+    const trialStarted = Promise.withResolvers<void>();
+    const finishTrial = Promise.withResolvers<Response>();
+    const failoverStarted = Promise.withResolvers<void>();
+    const finishFailover = Promise.withResolvers<Response>();
+    let failCredOnA = false;
+    let sleepCount = 0;
+    let aCalls = 0;
+    let bCalls = 0;
+    const room = (): PoolUsage => ({
+      status: "live",
+      capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    const r = await rig(async (c, who) => {
+      if (who === "a") {
+        aCalls++;
+        if (aCalls === 1) return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+        trialStarted.resolve();
+        return finishTrial.promise;
+      }
+      bCalls++;
+      if (bCalls === 1) {
+        r.clock += 5_000;
+        return limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("60s")]);
+      }
+      if (c.body.includes('"first"')) {
+        failoverStarted.resolve();
+        return finishFailover.promise;
+      }
+      return ok("follower on b");
+    }, {
+      members: ["a", "b"],
+      creds: {
+        get: async (_p: string, identity: string) => {
+          if (identity === "a" && failCredOnA) {
+            failCredOnA = false;
+            trialStarted.resolve();
+            await finishTrial.promise;
+            throw new GatewayCredentialError("refresh-failed", "gemini", identity);
+          }
+          return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) };
+        },
+        refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
+        markBlocked: async (_p: string, identity: string) => { r.blocked.push(identity); },
+        loggedOut: async (_p: string, identity: string) => r.blocked.includes(identity),
+      } as unknown as GatewayDeps["creds"],
+      readingFor: () => room(),
+      sleep: async () => {
+        const n = ++sleepCount;
+        if (n === 1) {
+          seedSleeping.resolve();
+          await releaseSeed.promise;
+        } else if (n === 2) {
+          firstSleeping.resolve();
+          await wakeFirst.promise;
+        } else {
+          followerSleeping.resolve();
+          await wakeFollower.promise;
+        }
+      },
+    });
+
+    const seedCtrl = new AbortController();
+    const seed = r.call("gemini-4-neon", '{"contents":[{"role":"user","parts":[{"text":"seed"}]}]}', "generateContent", seedCtrl.signal);
+    await seedSleeping.promise;
+    expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "rate", until: T0 + 60_000, reason: "false_429", family: "Gemini" }]);
+
+    const first = r.call("gemini-4-neon", '{"contents":[{"role":"user","parts":[{"text":"first"}]}]}', failure === "read_failed" ? "streamGenerateContent" : "generateContent");
+    await firstSleeping.promise;
+    const follower = r.call("gemini-4-neon", '{"contents":[{"role":"user","parts":[{"text":"follower"}]}]}');
+    await followerSleeping.promise;
+
+    r.clock = T0 + 60_000;
+    if (failure === "cred_error") failCredOnA = true;
+    wakeFirst.resolve();
+    await trialStarted.promise;
+
+    wakeFollower.resolve();
+    await Bun.sleep(10);
+
+    r.clock = T0 + 65_000;
+    if (failure === "read_failed") {
+      finishTrial.resolve(new Response(new ReadableStream({ start(c) { c.error(new Error("boom")); } }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    } else if (failure === "rate_429") {
+      finishTrial.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("10s")]));
+    } else {
+      finishTrial.resolve(ok("unused"));
+    }
+    await failoverStarted.promise;
+
+    // Follower wakes immediately and finishes on b while first's failover on b is still pending.
+    const followerRes = await follower;
+    expect(followerRes.status).toBe(200);
+    expect(await answerBody(followerRes)).toBe("follower on b");
+
+    // First's failover succeeds on b without clearing a's false_429 hold.
+    finishFailover.resolve(ok("from b"));
+    const firstRes = await first;
+    expect(firstRes.status).toBe(200);
+    expect(await answerBody(firstRes)).toBe("from b");
+    expect(r.state.holdsOf("a", T0)).toContainEqual({ kind: "rate", until: T0 + 60_000, reason: "false_429", family: "Gemini" });
+
+    seedCtrl.abort();
+    releaseSeed.resolve();
+    await seed;
+  });
+
   test("an ordinary RetryInfo burst retries without a quota reading", async () => {
     let attempts = 0;
     const waits: number[] = [];
