@@ -24,8 +24,8 @@ function field(id: number, body: Uint8Array): Uint8Array {
   return Uint8Array.from([...varint(id * 8 + 2), ...varint(body.length), ...body]);
 }
 
-function limitStep(session: string, time: string | number): Uint8Array {
-  const message = new TextEncoder().encode(`RESOURCE_EXHAUSTED (code 429): AIS Gemini ACP limit v1 ${session} quota ${time}. Gemini usage limit reached.`);
+function limitStep(session: string, time: string | number, kind = "quota"): Uint8Array {
+  const message = new TextEncoder().encode(`RESOURCE_EXHAUSTED (code 429): AIS Gemini ACP limit v1 ${session} ${kind} ${time}. Gemini usage limit reached.`);
   return field(24, field(3, field(2, message)));
 }
 
@@ -55,34 +55,68 @@ test("agy accepts only the terminal typed error step added after the prompt in t
   }
 });
 
-test("the Gemini relay binds the setup reply and ignores quota text in ACP messages", async () => {
+test("Gemini reports only the current terminal limit and never mutates T3 recovery state", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ais-agy-turn-"));
   const session = crypto.randomUUID();
-  const bound: string[] = [];
-  const scheduled: string[] = [];
-  class Probe extends LimitSnoozer {
-    override setEndpoint(id: string): void { bound.push(id); }
-    override async onConfirmedGeminiLimit(id: string, at: string): Promise<void> { scheduled.push(`${id}/${at}`); }
+  const dir = join(home, "antigravity-cli", "conversations");
+  mkdirSync(dir, { recursive: true });
+  const db = new Database(join(dir, `${session}.db`));
+  const calls: string[] = [];
+  function replacementRelay() {
+    const limit = new LimitSnoozer({ now: () => now, caller: {
+      async call(_endpoint, tool) {
+        calls.push(tool);
+        return {};
+      },
+    } });
+    return new AcpRelay({ gemini: true, limit, adapter: agyAdapter(home, () => now), answerIdlePermissions: false });
   }
-  let failure = false;
-  const relay = new AcpRelay({
-    gemini: true,
-    limit: new Probe(),
-    adapter: { turnOutcome: async () => failure ? { message: "Gemini usage limit reached.", geminiLimit: { resetAt } } : "ok" },
-  });
   const rpc = (data: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...data });
-  relay.fromClient(rpc({ id: 1, method: "session/new", params: { mcpServers: [{ name: "t3-code", type: "http", url: "https://example.test/mcp", headers: [{ name: "Authorization", value: "Bearer SYNTHETIC_FIXTURE_TOKEN" }] }] } }));
-  await relay.fromAgent(rpc({ id: 1, result: { sessionId: session } }));
-  expect(bound).toEqual([session]);
+  const endpoint = { name: "t3-code", type: "http", url: "https://example.test/mcp", headers: [{ name: "Authorization", value: "Bearer SYNTHETIC_FIXTURE_TOKEN" }] };
+  const prompt = (relay: AcpRelay, id: number) => relay.fromClient(rpc({ id, method: "session/prompt", params: { sessionId: session } }));
+  const end = (id: number) => rpc({ id, result: { stopReason: "end_turn" } });
+  const expectFailure = async (relay: AcpRelay, id: number, reason: string, reset?: string) => {
+    const lines = await relay.fromAgent(end(id));
+    expect(lines).toHaveLength(1);
+    const { error } = JSON.parse(lines[0]!);
+    expect(error.code).toBe(-32603);
+    expect(error.message).toContain(reason);
+    expect(error.data.status).toBe(429);
+    expect(error.data.resetAt).toBe(reset);
+    if (reset) expect(error.message).toContain(reset);
+  };
 
-  relay.fromClient(rpc({ id: 2, method: "session/prompt", params: { sessionId: session } }));
-  await relay.fromAgent(rpc({ method: "session/update", params: { sessionId: session, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Usage limit reached. Resets at ${resetAt}.` } } } }));
-  const end = rpc({ id: 2, result: { stopReason: "end_turn" } });
-  expect(await relay.fromAgent(end)).toEqual([end]);
-  expect(scheduled).toEqual([]);
+  try {
+    db.run("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+    const first = replacementRelay();
+    first.fromClient(rpc({ id: 1, method: "session/new", params: { mcpServers: [endpoint] } }));
+    await first.fromAgent(rpc({ id: 1, result: { sessionId: session } }));
+    prompt(first, 2);
+    const question = rpc({ id: 10, method: "elicitation/create", params: { sessionId: session, message: "Continue?" } });
+    expect(await first.fromAgent(question)).toEqual([question]);
+    db.run("INSERT INTO steps VALUES (0, 17, ?)", [limitStep(session, resetMs)]);
+    await expectFailure(first, 2, "Gemini usage limit reached.", resetAt);
 
-  failure = true;
-  relay.fromClient(rpc({ id: 3, method: "session/prompt", params: { sessionId: session } }));
-  const [failed] = await relay.fromAgent(rpc({ id: 3, result: { stopReason: "end_turn" } }));
-  expect(JSON.parse(failed!)).toMatchObject({ error: { code: -32603, data: { resetAt } } });
-  expect(scheduled).toEqual([`${session}/${resetAt}`]);
+    const replacement = replacementRelay();
+    replacement.fromClient(rpc({ id: 3, method: "session/load", params: { sessionId: session, mcpServers: [endpoint] } }));
+    await replacement.fromAgent(rpc({ id: 3, result: {} }));
+    prompt(replacement, 4);
+    const revisedResetMs = resetMs + 3600_000;
+    db.run("INSERT INTO steps VALUES (1, 17, ?)", [limitStep(session, revisedResetMs)]);
+    await expectFailure(replacement, 4, "Gemini usage limit reached.", new Date(revisedResetMs).toISOString());
+
+    prompt(replacement, 5);
+    const text = rpc({ method: "session/update", params: { sessionId: session, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Usage limit reached. Resets at ${resetAt}.` } } } });
+    expect(await replacement.fromAgent(text)).toEqual([text]);
+    db.run("INSERT INTO steps VALUES (2, 15, NULL)");
+    expect(await replacement.fromAgent(end(5))).toEqual([end(5)]);
+
+    prompt(replacement, 6);
+    db.run("INSERT INTO steps VALUES (3, 17, ?)", [limitStep(session, revisedResetMs, "rate")]);
+    await expectFailure(replacement, 6, "Gemini rate limit reached.");
+    expect(calls).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

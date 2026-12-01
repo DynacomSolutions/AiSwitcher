@@ -1214,17 +1214,19 @@ Stock T3 Code 0.1.13 then records a completed run.
 
 The AIS gateway attaches the root cascade ID and fresh provider quota timing to the terminal HTTP error.
 The relay reads the current session's typed error step after its prompt watermark.
-The relay ignores assistant text, cached reset times and short retry delays for scheduling.
-The gateway's bounded member retries can return an accepted answer without a recovery task.
+The relay ignores assistant text, cached reset times and short retry delays when it reports the reset.
+The gateway can return an accepted answer after its bounded member retries.
+The relay returns a JSON-RPC error with the terminal refusal and any confirmed provider reset.
+Stock T3 classifies this failure as `provider_error`. The user can resume work in the same thread.
 
-For a confirmed reset, the relay checks for pending requests and schedules a one-time message on the same thread.
-Stock T3 requires the provider to own an active run during scheduling.
-The relay holds the final ACP response for this handoff, then returns an error with the reason and reset.
-T3 queues the scheduled message and retains the prior conversation and tool results.
-An unknown reset produces a failed turn with no scheduled wake.
+Stock T3 0.1.13 supports a one-time prompt bound to the current thread through `schedule_task`.
+The provider must own the active run to create that task. T3 can list, update or delete tasks by ID.
+`t3_thread_read` gives a snapshot of thread state. Neither scheduling nor `t3_thread_send` accepts an atomic run or interaction precondition.
+A request ID can deduplicate a request. It cannot make delivery depend on the thread state at the reset time.
 
-Stock T3 classifies this Gemini failure as `provider_error`.
-A first-class Gemini usage-limit status and an atomic failed-run transition with conditional wake require T3 support.
+Gemini automatic wake and snooze are disabled. The relay creates no recovery intent, including after a replacement or a revised reset.
+Automatic recovery requires durable, supersedable intent keyed to the failed run.
+The delivery operation must atomically check that run, later progress, queued work, pending interaction and active runs before it sends.
 The cluster runtime must bundle the updated AIS binary, and the gateway must serve the updated HTTP response.
 
 ### T3 Code ACP agents: a failed turn shows its error (`src/acp/`)

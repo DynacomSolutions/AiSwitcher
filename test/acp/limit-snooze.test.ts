@@ -25,44 +25,6 @@ function setup(opts: { fail?: boolean; subagent?: boolean; now?: () => number } 
 }
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
-test("a confirmed Gemini reset schedules one task at the reset on the session's thread", async () => {
-  const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
-  const limit = new LimitSnoozer({ now: () => NOW, caller: {
-    async call(endpoint, tool, args) {
-      expect(endpoint).toBe(EP);
-      calls.push({ tool, args });
-      if (tool === "orchestrator_capabilities") return { parentThreadId: "thread-synthetic" };
-      if (tool === "t3_thread_read") return { thread: { threadId: "thread-synthetic", pendingRequestCount: 0, archived: false, activeRunId: "run-synthetic", latestRunId: "run-synthetic", status: "running" } };
-      if (tool === "schedule_task") return { scheduledTaskId: "task-synthetic", boundThreadId: "thread-synthetic" };
-      return {};
-    },
-  } });
-  limit.setEndpoint("session-synthetic", EP);
-  limit.onConfirmedGeminiLimit("other-session", RESET);
-  limit.onConfirmedGeminiLimit("session-synthetic", RESET);
-  limit.onConfirmedGeminiLimit("session-synthetic", RESET);
-  await tick();
-  expect(calls.map(({ tool }) => tool)).toEqual(["orchestrator_capabilities", "t3_thread_read", "schedule_task"]);
-  expect(calls[2]?.args).toMatchObject({ schedule: { type: "once", runAt: RESET }, bindToCurrentThread: true });
-  await limit.onGeminiSuccess("session-synthetic");
-  expect(calls.at(-1)).toEqual({ tool: "delete_scheduled_task", args: { scheduledTaskId: "task-synthetic" } });
-});
-
-test("Gemini recovery leaves a thread with a pending question alone", async () => {
-  const tools: string[] = [];
-  const limit = new LimitSnoozer({ now: () => NOW, caller: {
-    async call(_endpoint, tool) {
-      tools.push(tool);
-      if (tool === "orchestrator_capabilities") return { parentThreadId: "thread-synthetic" };
-      return { thread: { threadId: "thread-synthetic", pendingRequestCount: 1, archived: false, status: "failed" } };
-    },
-  } });
-  limit.setEndpoint("session-synthetic", EP);
-  limit.onConfirmedGeminiLimit("session-synthetic", RESET);
-  await tick();
-  expect(tools).toEqual(["orchestrator_capabilities", "t3_thread_read"]);
-});
-
 const newSession = (mcpServers: unknown[]) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers } });
 const newAnswer = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } });
 const prompt = (id: number) => JSON.stringify({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: "s1", prompt: [{ type: "text", text: "hi" }] } });

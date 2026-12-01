@@ -89,7 +89,7 @@ export type McpFetch = (url: string, init: { method: string; headers: Record<str
 
 export interface McpCaller {
   /** Calls one tool and gives its data (structured content, or the JSON text of the first text part). */
-  call(endpoint: McpEndpoint, tool: string, args: Json, signal?: AbortSignal): Promise<Json>;
+  call(endpoint: McpEndpoint, tool: string, args: Json): Promise<Json>;
 }
 
 /** The data object of a `tools/call` result. */
@@ -141,7 +141,7 @@ async function readAnswer(res: Response, id: number): Promise<Json | undefined> 
 /** A small MCP client over streamable HTTP: initialize, initialized, one tool call. Throws on any failure. */
 export function mcpCaller(fetchImpl: McpFetch = fetch as unknown as McpFetch): McpCaller {
   return {
-    async call(endpoint, tool, args, signal) {
+    async call(endpoint, tool, args) {
       let sessionId: string | undefined;
       let nextId = 0;
       const post = async (message: Json, id?: number): Promise<Json | undefined> => {
@@ -155,7 +155,7 @@ export function mcpCaller(fetchImpl: McpFetch = fetch as unknown as McpFetch): M
             ...(sessionId ? { "mcp-protocol-version": MCP_PROTOCOL_VERSION } : {}),
           },
           body: JSON.stringify(message),
-          signal: signal ?? AbortSignal.timeout(MCP_TIMEOUT_MS),
+          signal: AbortSignal.timeout(MCP_TIMEOUT_MS),
           redirect: "error",
         });
         sessionId = res.headers.get("mcp-session-id") ?? sessionId;
@@ -205,7 +205,6 @@ export class LimitSnoozer {
   private readonly done = new Set<string>();
   /** The resume task of each session, until it runs or a prompt succeeds first. */
   private readonly scheduled = new Map<string, Scheduled>();
-  private readonly pendingGemini = new Map<string, string>();
   private readonly caller: McpCaller;
 
   constructor(private readonly opts: LimitSnoozerOptions = {}) {
@@ -218,63 +217,6 @@ export class LimitSnoozer {
 
   setEndpoint(sessionId: string, endpoint: McpEndpoint): void {
     this.endpoints.set(sessionId, endpoint);
-  }
-
-  clearEndpoint(sessionId: string): void {
-    this.endpoints.delete(sessionId);
-    this.pendingGemini.delete(sessionId);
-  }
-
-  cancelPendingGemini(sessionId: string): void {
-    this.pendingGemini.delete(sessionId);
-  }
-
-  /** The Gemini adapter has already validated this reset against the current provider refusal. */
-  async onConfirmedGeminiLimit(sessionId: string, resetAt: string): Promise<void> {
-    const now = this.nowMs();
-    const reset = Date.parse(resetAt);
-    const endpoint = this.endpoints.get(sessionId);
-    const scheduled = this.scheduled.get(sessionId);
-    if (scheduled && scheduled.runAtMs <= now) this.scheduled.delete(sessionId);
-    if (!endpoint || !Number.isFinite(reset) || reset <= now || reset > now + MAX_RESET_MS || this.pendingGemini.has(sessionId) || this.scheduled.has(sessionId)) return;
-    const key = `gemini-limit:${sessionId}:${resetAt}`;
-    if (this.done.has(key)) return;
-    this.pendingGemini.set(sessionId, key);
-    const current = () => this.pendingGemini.get(sessionId) === key && this.endpoints.get(sessionId) === endpoint;
-    const signal = AbortSignal.timeout(5_000);
-    try {
-      const scope = await this.caller.call(endpoint, "orchestrator_capabilities", { search: "-" }, signal);
-      const threadId = str(scope.parentThreadId);
-      if (!threadId || !current()) return;
-      const args = { threadId, limit: 1, runLimit: 1, maxCharsPerItem: 1 };
-      const thread = obj((await this.caller.call(endpoint, "t3_thread_read", args, signal)).thread);
-      const activeRun = str(thread?.activeRunId);
-      if (!current() || thread?.threadId !== threadId || thread.relationshipToParent === "subagent" ||
-          thread.pendingRequestCount !== 0 || thread.archived !== false || !activeRun ||
-          thread.latestRunId !== activeRun || !["starting", "running"].includes(String(thread.status)) ||
-          reset <= this.nowMs()) return;
-      // Stock T3 authorises scheduling only while this provider owns the active run.
-      const task = await this.caller.call(endpoint, "schedule_task", {
-        prompt: "The Gemini usage limit has reset. Continue the unfinished work in this conversation. Use the existing tool results and do not repeat completed actions.",
-        schedule: { type: "once", runAt: resetAt },
-        bindToCurrentThread: true,
-        title: "Resume after Gemini usage limit",
-        clientRequestId: key,
-      }, signal);
-      const taskId = findString(task, "scheduledTaskId");
-      if (!taskId) throw new Error("MCP schedule gave no task ID");
-      if (findString(task, "boundThreadId") !== threadId || !current()) {
-        await this.caller.call(endpoint, "delete_scheduled_task", { scheduledTaskId: taskId }, signal);
-        return;
-      }
-      this.done.add(key);
-      this.scheduled.set(sessionId, { taskId, runAtMs: reset, endpoint, key });
-      this.opts.log?.("acp-relay: Gemini resume scheduled on the same thread");
-    } catch (err) {
-      this.opts.log?.(`acp-relay: Gemini recovery handoff failed: ${ownMessage(err)}`);
-    } finally {
-      if (this.pendingGemini.get(sessionId) === key) this.pendingGemini.delete(sessionId);
-    }
   }
 
   /** Never throws and never waits for the MCP calls: the caller's answer to the client must not be delayed. */
@@ -320,26 +262,6 @@ export class LimitSnoozer {
     } catch {
       // never changes the answer
       return false;
-    }
-  }
-
-  /** Delete a pending wake while T3 still permits the current run to manage it. */
-  async onGeminiSuccess(sessionId: string): Promise<void> {
-    this.cancelPendingGemini(sessionId);
-    const task = this.scheduled.get(sessionId);
-    if (!task) return;
-    if (this.nowMs() >= task.runAtMs) {
-      this.scheduled.delete(sessionId);
-      return;
-    }
-    const endpoint = this.endpoints.get(sessionId);
-    if (!endpoint) return;
-    try {
-      await this.caller.call(endpoint, "delete_scheduled_task", { scheduledTaskId: task.taskId }, AbortSignal.timeout(5_000));
-      this.scheduled.delete(sessionId);
-      this.opts.log?.("acp-relay: Gemini answered before the reset, resume task deleted");
-    } catch (err) {
-      this.opts.log?.(`acp-relay: Gemini resume task not deleted: ${ownMessage(err)}`);
     }
   }
 

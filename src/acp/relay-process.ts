@@ -198,7 +198,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     held.push(line);
     flushHeld();
   };
-  const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log }));
+  const limit = opts.gemini || opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log }));
   const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), gemini: opts.gemini, ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}) });
 
   return new Promise<number>((resolve) => {
