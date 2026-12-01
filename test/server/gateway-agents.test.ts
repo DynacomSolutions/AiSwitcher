@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
-import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppProviders, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
 import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, createGatewayAgentsSource, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
@@ -441,6 +441,12 @@ describe("mapGatewayAppRoutes and loadGatewayAppRoutes", () => {
     expect(mapGatewayAppRoutes(null).size).toBe(0);
   });
 
+  test("maps each app to its provider and drops entries with none", () => {
+    const map = mapGatewayAppProviders({ apps: [{ name: "a", provider: "zai", target: { kind: "pin" } }, { name: "b", target: { kind: "pool" } }, { provider: "claude" }, null] });
+    expect([...map.entries()]).toEqual([["a", "zai"]]);
+    expect(mapGatewayAppProviders(undefined).size).toBe(0);
+  });
+
   test("reads GET /apps with the bearer token and reports a failure as an error", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ais-routes-"));
     try {
@@ -512,7 +518,7 @@ describe("console API and widget give one number", () => {
   const scanAgents = async () => ({ processes: locals, scannedAt: NOW.toISOString() });
 
   async function both(ledger: GatewaySessionsView, requests: GatewayRecentUsageView = NO_REQUESTS): Promise<{ api: { processes: unknown[]; gateway: GatewayAgentsDto }; panel: PanelModel }> {
-    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests });
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => ledger, requests: async () => requests, apps: async () => ({ configured: true, routes: new Map() }) });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),

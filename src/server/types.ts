@@ -101,10 +101,10 @@ export interface GatewayAgentGroupDto {
   sessions: number;
   /** How many of `sessions` are agents with no session id (counted once per account). */
   noSessionId: number;
-  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. */
+  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. Idle agent pods are not listed here. */
   identities: Array<{ identity: string; sessions: number }>;
-  /** The newest request of any session of this group, ISO 8601 UTC. */
-  lastSeen: string;
+  /** The newest request of any session of this group, ISO 8601 UTC. Null for a group of idle agent pods only (no request). */
+  lastSeen: string | null;
 }
 
 /** One account of a running agent session. */
@@ -154,6 +154,21 @@ export interface GatewayAgentUnlistedDto {
 }
 
 /**
+ * A running agent pod that sent no request in the window (see `mergeAgentPods`). It counts as one agent. The pool and the route
+ * follow the rule of `GatewayAgentSessionDto`. `identity` is the identity the pod was started with: the gateway has not served a
+ * request of it, so the account behind a pool is not known.
+ */
+export interface GatewayAgentIdleDto {
+  app: string;
+  provider: string;
+  identity: string;
+  route: "pool" | "pin" | "unknown";
+  pool: string | null;
+  /** The creation time of the pod, ISO 8601 UTC. */
+  startedAt: string;
+}
+
+/**
  * The count of running agents (see `server/gateway-agents.ts` for the rule). `total` is null exactly when `error` is set:
  * a gateway that cannot be read gives an error, never 0.
  */
@@ -175,6 +190,10 @@ export interface GatewayAgentsDto {
   unlisted: GatewayAgentUnlistedDto[];
   /** True when the admin cut its session list: `total` comes from the admin totals, `groups` cover the newest sessions only. */
   truncated: boolean;
+  /** Running agent pods with no request in the window. Counted in `total` and `groups`, not in `sessions`. Empty when the pods were not read. */
+  idle: GatewayAgentIdleDto[];
+  /** Short facts that limit the count, for example a failed pod list or an unreadable app list. Empty when nothing limits it. */
+  notes: string[];
   error: string | null;
   asOf: string;
 }

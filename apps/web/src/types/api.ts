@@ -121,9 +121,10 @@ export interface GatewayAgentGroup {
   sessions: number;
   /** How many of `sessions` are agents with no session id (one per account). */
   noSessionId: number;
-  /** The account that served the latest request of each session, with the sessions it serves now. */
+  /** The account that served the latest request of each session, with the sessions it serves now. Idle agent pods are not listed. */
   identities: Array<{ identity: string; sessions: number }>;
-  lastSeen: string;
+  /** Null for a group of idle agent pods only. */
+  lastSeen: string | null;
 }
 
 /** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
@@ -140,6 +141,10 @@ export interface GatewayAgents {
   unlisted?: Array<{ app: string; provider: string; identity: string; requests: number; lastRequestAt: string }>;
   /** True when the gateway cut its session list: `total` is complete, `groups` cover the newest sessions. */
   truncated: boolean;
+  /** Running agent pods with no request in the window. They are in `total` and `groups`. */
+  idle?: Array<{ app: string; provider: string; identity: string; route: "pool" | "pin" | "unknown"; pool: string | null; startedAt: string }>;
+  /** Short facts that limit the count, for example a failed pod list. */
+  notes?: string[];
   error: string | null;
   asOf: string;
 }

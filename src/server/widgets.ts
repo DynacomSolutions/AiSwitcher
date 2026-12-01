@@ -2,7 +2,7 @@ import { isIP } from "node:net";
 import { usageProviderLabel } from "../cli/usage/providers.ts";
 import { PollCache } from "./expensive.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
-import type { GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
+import type { GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
 
 /** Widget panels: small, read-only summaries of console data for dashboards
  * (the Headlamp widget panel API). Each panel maps the output of an existing
@@ -36,6 +36,8 @@ export interface Row {
   /** Agent rows only: the session id, the account that served its latest request, and every account it used with turns and tokens by type. */
   sessionId?: string | null;
   activeIdentity?: string | null;
+  /** Agent rows only: the identity an idle agent pod started with, when its pool hides the account (the plugin reads it). */
+  sessionIdentity?: string | null;
   identities?: AgentIdentityLike[];
   /** Agent rows only: the gateway app and provider of the group and its running sessions. */
   app?: string;
@@ -369,7 +371,7 @@ function accountsText(list: AgentIdentityLike[]): string {
 async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody> {
   const gateway = await sources
     .gatewayAgents()
-    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, error: "gateway sessions unreadable", asOf: now.toISOString() }));
+    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], notes: [], error: "gateway sessions unreadable", asOf: now.toISOString() }));
   if (gateway.total === null) {
     return {
       status: "crit",
@@ -383,15 +385,20 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
   const stats = [...byProvider.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([provider, n]) => stat(provider, n));
   // One row per running agent, so a reader that counts rows (the Headlamp dashboard) gets the same number as `total`. Each
   // session of the gateway list is one agent, also an agent with no session id (one per app, provider and account).
-  const rows: Row[] = gateway.sessions.map((s) => agentRow(s, now));
+  const rows: Row[] = [...gateway.sessions.map((s) => agentRow(s, now)), ...gateway.idle.map((a) => idleRow(a, now))];
   // An admin that cut its session list leaves agents out of `sessions`, but `total` counts them. Each gets a row that names nothing.
-  for (let n = rows.length; n < gateway.total; n += 1) {
+  // The cut list can hold thousands of agents. The padding stops at `MAX_PADDING_ROWS`, so the answer stays small: `total` and the
+  // summary still give the real count, and a note says that the rows are fewer.
+  const notes = [...gateway.notes];
+  const wanted = gateway.total - rows.length;
+  if (wanted > MAX_PADDING_ROWS) notes.push(`rows capped: ${MAX_PADDING_ROWS} of ${gateway.total} agents listed`);
+  for (let n = 0; n < Math.min(wanted, MAX_PADDING_ROWS); n += 1) {
     rows.push({ label: "agent", detail: "not listed by the gateway", value: "-", status: "ok", tool: "agent", pool: null, identity: null, identitySource: "gateway-truncated", activeIdentity: null, identities: [], app: "", provider: "", lastRequest: "-" });
   }
   const noun = gateway.total === 1 ? "1 agent running" : `${gateway.total} agents running`;
   return {
     status: "ok",
-    summary: `${gateway.total === 0 ? "No agents running" : noun} (${gateway.rule})`,
+    summary: `${gateway.total === 0 ? "No agents running" : noun} (${gateway.rule})${notes.length > 0 ? `; ${notes.join("; ")}` : ""}`,
     stats: stats.length > 0 ? stats : [stat("Running", gateway.total)],
     rows,
     // The same agents as table rows, for a reader that parses `tables` instead of the row fields.
@@ -412,6 +419,37 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
         rows: rows.map((r) => ({ app: r.app ?? "", provider: r.provider ?? "", pool: r.pool ?? "", identity: r.identity ?? "", tool: r.tool ?? r.label, identitySource: r.identitySource ?? "", accounts: accountsText(r.identities ?? []), age: r.value, lastSeen: r.lastRequest ?? "-" })),
       },
     ],
+  };
+}
+
+/** The most rows of agents that the panel invents for a cut session list (see `agentsPanel`). */
+const MAX_PADDING_ROWS = 200;
+
+/**
+ * One idle agent pod as a panel row: a pod that runs but sent no request in the window. The gateway served nothing for it, so no
+ * account is known: `activeIdentity` is always null. A pool agent has no `identity` either (the pod identity is only the name it
+ * started with, for example the pool), so the annotation goes in `sessionIdentity`. A pinned agent is direct: its identity is the
+ * pinned login, which the pod names. An unknown route carries neither. `identitySource` `pod-idle` says that the pod list found it.
+ */
+function idleRow(a: GatewayAgentIdleDto, now: Date): Row {
+  const named = a.identity !== "" ? a.identity : null;
+  const identity = a.route === "pin" ? named : null;
+  return {
+    label: a.provider || "agent",
+    detail: a.route === "pool" ? `${a.pool} / ${a.identity || "idle"} (idle)` : a.route === "pin" ? `${a.identity} (idle)` : "idle (route unknown)",
+    value: ageText(a.startedAt, now),
+    status: "ok",
+    tool: a.provider || "agent",
+    pool: a.pool,
+    identity,
+    identitySource: "pod-idle",
+    activeIdentity: null,
+    sessionIdentity: a.route === "pool" ? named : null,
+    identities: [],
+    app: a.app,
+    provider: a.provider,
+    route: a.route,
+    lastRequest: "-",
   };
 }
 

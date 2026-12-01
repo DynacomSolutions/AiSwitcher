@@ -16,7 +16,6 @@ import { startBackgroundProfileSync } from "../sync/background.ts";
 import { migrateLegacyAisHome } from "../shared/migrate-ais-home.ts";
 import { runAuthCommand } from "./auth/dispatch.ts";
 import { runMemoryCommand } from "./memory.ts";
-import { runWebCommand } from "./web.ts";
 import { runHerdrCommand } from "./herdr.ts";
 import { runTuiCommand } from "./tui.ts";
 import { runClaudeSwapCommand } from "./claude-swap/dispatch.ts";
@@ -145,9 +144,13 @@ export async function runCli(argv: string[]): Promise<void> {
           await runSpendRefreshCommand();
           break;
         }
-      case "web":
+      case "web": {
+        // Loaded here, not at the top: the console server graph is large, and every `ais` process (the remote `ais sync` one too,
+        // whose byte budget test/sync/steady-state-pipeline.test.ts pins) would read it at start.
+        const { runWebCommand } = await import("./web.ts");
         await runWebCommand(rest, flags);
         break;
+      }
       case "tui":
         await runTuiCommand(rest, flags);
         break;
