@@ -525,6 +525,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const sideCounts = new Map<string, number>(); // fallback only, while the store is down
   /** Short holds (burst 429, credential failures) by member key; quota exhaustion has no entry. */
   const holds = new Map<string, Hold>();
+  const geminiQuotaChecks = new Map<string, Promise<void>>();
   /** Quota holds (proven exhaustion, model-scoped): the time from which one request may probe the member again, by hold key. */
   const probes = new Map<string, number>();
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
@@ -534,7 +535,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const holdGate = new PoolHoldGate({ ...poolHoldFromEnv(), ...deps.poolHold });
   const hold: HoldCtl = { gate: holdGate, replay: (r) => handle(r) };
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold, geminiState)
+    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold, geminiState, geminiQuotaChecks)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -550,7 +551,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl, geminiState: GeminiState): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>): Promise<Response> {
   const started = performance.now();
   const url = new URL(req.url);
   const slash = url.pathname.indexOf("/", 1);
@@ -704,6 +705,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let releaseBody: (() => void) | undefined;
   let releaseAutoReset: (() => void) | undefined;
   let releaseCodexProbe: (() => void) | undefined;
+  let releaseGeminiTrial: ((accepted?: boolean) => void) | undefined;
   /** The full-pool probe this request claimed. Its wait is set in `finally` unless the probe settled it first. */
   let fullPoolProbeKey: string | undefined;
   let fullPoolFlight: FullPoolFlight | undefined;
@@ -741,6 +743,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     holdFullPoolProbe();
     releaseAutoReset?.();
     releaseCodexProbe?.();
+    releaseGeminiTrial?.();
     releaseBody?.();
   }
 
@@ -925,18 +928,22 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const holdScope: string | undefined = app.provider === "gemini" ? (model !== undefined ? geminiFamilyOf(model) : undefined) : model;
   /** The hold key of `name` for this request's scope, or undefined when the request has no scope. */
   const scopedKey = (name: string): string | undefined => (holdScope !== undefined ? `${exKey(name)}${MODEL_HOLD_SEP}${holdScope}` : undefined);
+  let ownGeminiTrial: Promise<void> | undefined;
   /** Pool members still marked exhausted (their reset has not passed). */
   const exhaustedNames = async (): Promise<Set<string>> => {
     const out = new Set<string>();
     const now = deps.now().getTime();
     for (const [key, until] of [...provenQuota]) if (until <= now) provenQuota.delete(key);
     for (const [k, until] of [...exhausted]) {
-      if (until <= deps.now().getTime()) {
+      const soft = holds.get(k)?.false429;
+      if (until <= now && (!soft?.waiting || (!soft.trial && now >= until + SHORT_HOLD_WAIT_BUDGET_MS))) {
         exhausted.delete(k);
         provenQuota.delete(k);
         holds.delete(k);
         probes.delete(k);
+        geminiQuotaChecks.delete(k);
       } else if (k.startsWith(`${app.provider}\u0000`)) {
+        if (ownGeminiTrial && soft?.trial === ownGeminiTrial) continue;
         const rest = k.slice(app.provider.length + 1);
         const scoped = rest.indexOf(MODEL_HOLD_SEP);
         if (scoped >= 0) {
@@ -999,8 +1006,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // not read again for it: the busiest member answers burst 429s most often, and a fresh read for each one (per
       // replica, past the shared reading) got its usage endpoint answering 429, so its reading went stale. The regular
       // shared poll keeps the figure current.
-      exhausted.set(exKey(name), burstHoldUntil(res.headers, nowMs));
-      holds.set(exKey(name), { kind: "burst", long: false });
+      const key = exKey(name);
+      if (app.provider === "gemini" && (provenQuota.get(key) ?? 0) > nowMs) return;
+      exhausted.set(key, burstHoldUntil(res.headers, nowMs));
+      holds.set(key, { kind: "burst", long: false });
     }
     if (app.provider === "gemini") noteGeminiHold(name, res);
   };
@@ -1016,6 +1025,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** Reads the member's usage from the source now (single-flight per member), so the next pick decides on real data. */
   const refreshFromSource = (name: string): Promise<void> =>
     deps.refreshUsage ? deps.refreshUsage(app.provider, name).catch(() => undefined) : Promise.resolve();
+  /** A Gemini reading must give a current figure for a window that applies to this request. */
+  const geminiQuotaUsed = (reading: PoolUsage | undefined, refusedAt: number): number | undefined => {
+    if (!reading || reading.stale || reading.noPlan || (reading.status !== "live" && reading.status !== "rate-limited") ||
+      !(Date.parse(reading.capturedAt) >= refusedAt)) return undefined;
+    const applicable = usageForModel(reading, model)?.windows;
+    return utilisationOf({ ...reading, maxUtilization: undefined, windows: applicable });
+  };
   /**
    * A quota hold only bridges until the source has been read again: when the fresh reading (live, not stale) shows the
    * windows that apply to this request's model below 100%, the hold ends; otherwise it stands until the provider's reset.
@@ -1025,29 +1041,38 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     probes.set(key, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS);
     if (!deps.refreshUsage || recoverySignal) return; // Recovery reads direct usage and publishes confirmed headroom.
     const forModel = model;
-    void refreshFromSource(name).then(async () => {
-      if (exhausted.get(key) !== until) return; // a newer answer replaced this hold
+    const refusedAt = deps.now().getTime();
+    const gemini = app.provider === "gemini";
+    const current = () => exhausted.get(key) === until && (!gemini || geminiQuotaChecks.get(key) === check);
+    const check = refreshFromSource(name).then(async () => {
+      if (!current()) return;
       const reading = await deps.usageFor(app.provider, name).catch(() => undefined);
       // A Gemini reading is "rate-limited" when ANY window is full (a third-party one, say): only the request's own family decides.
-      if (!reading || reading.stale || (reading.status !== "live" && !(app.provider === "gemini" && reading.status === "rate-limited"))) return;
-      const util = utilisationOf(usageForModel(reading, forModel));
-      if (util !== undefined && util < 100 && exhausted.get(key) === until) {
+      const util = gemini ? geminiQuotaUsed(reading, refusedAt)
+        : reading?.status === "live" && !reading.stale ? utilisationOf(usageForModel(reading, forModel)) : undefined;
+      if (util !== undefined && util < 100 && current()) {
         exhausted.delete(key);
         provenQuota.delete(key);
         probes.delete(key);
-        if (app.provider === "gemini") {
+        if (gemini && reading) {
           // A "false 429": Google refused with a quota error while its own quota summary shows room. The long hold is wrong, but
           // the refusal was real, so the member rests for a short time and then serves again.
           const shortUntil = deps.now().getTime() + GEMINI_FALSE_429_HOLD_MS;
           exhausted.set(key, shortUntil);
-          holds.set(key, { kind: "burst", long: false });
+          holds.set(key, { kind: "burst", long: false, false429: { refusedAt, confirmedAt: reading.capturedAt } });
           geminiState.setHold(name, { kind: "rate", until: shortUntil, reason: "false_429", ...(holdScope !== undefined && key !== exKey(name) ? { family: holdScope } : {}) });
         }
       }
+    }).finally(() => {
+      if (geminiQuotaChecks.get(key) === check) geminiQuotaChecks.delete(key);
     });
+    if (gemini) geminiQuotaChecks.set(key, check);
   };
   /** The hold keys that keep `name` out of this request: its account-wide hold and its hold for this request's model. */
-  const holdKeysFor = (name: string): string[] => [exKey(name), ...(scopedKey(name) !== undefined ? [scopedKey(name)!] : [])].filter((k) => exhausted.has(k));
+  const holdKeysFor = (name: string): string[] => {
+    const key = scopedKey(name);
+    return (key === undefined ? [exKey(name)] : [exKey(name), key]).filter((k) => exhausted.has(k));
+  };
   /**
    * A held member whose quota-hold probe is due: only quota holds (no short burst or credential hold) whose interval
    * has passed. Claims the probe at once (no await between the check and the claim), so one request per member and
@@ -1065,32 +1090,119 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** A member answered the request without a quota error: its account-wide hold and its hold for this model are over. */
   const releaseHolds = (name: string): void => {
+    if (ownGeminiTrial) {
+      releaseGeminiTrial?.(true);
+      return;
+    }
+    let keptGeminiHold = false;
     for (const k of holdKeysFor(name)) {
+      if (holds.get(k)?.false429 || geminiQuotaChecks.has(k)) {
+        keptGeminiHold = true;
+        continue;
+      }
       exhausted.delete(k);
       holds.delete(k);
       probes.delete(k);
     }
-    if (app.provider === "gemini") geminiState.clearHold(name, holdScope);
+    if (app.provider === "gemini" && !keptGeminiHold) geminiState.clearHold(name, holdScope);
   };
   // While the pool still has headroom and only short holds (burst 429s, brief credential retries) stand in the way,
   // the gateway waits for the first hold to end instead of answering 429: a client CLI treats a 429 as a hard limit.
   const waitStart = deps.now().getTime();
+  const waitDeadline = performance.now() + SHORT_HOLD_WAIT_BUDGET_MS;
+  const remainingWait = (): number => Math.min(
+    waitStart + SHORT_HOLD_WAIT_BUDGET_MS - deps.now().getTime(),
+    Math.ceil(waitDeadline - performance.now()),
+  );
   let waits = 0;
-  const waitForShortHold = async (): Promise<boolean> => {
-    if (app.target.kind !== "pool" || waits >= SHORT_HOLD_MAX_WAITS || req.signal.aborted) return false;
-    const now = deps.now().getTime();
-    const left = waitStart + SHORT_HOLD_WAIT_BUDGET_MS - now;
+  let retryMember: string | undefined;
+  const waitForShortHold = async (exclude?: ReadonlySet<string>): Promise<boolean> => {
+    ctrl.signal.throwIfAborted();
+    retryMember = undefined;
+    if (app.target.kind !== "pool" || waits >= SHORT_HOLD_MAX_WAITS) return false;
+    const left = remainingWait();
     if (left <= 0) return false;
-    const held = await exhaustedNames();
-    const shortHeld = [...held].filter((n) => { const h = holds.get(exKey(n)); return h !== undefined && !h.long; });
-    if (shortHeld.length === 0) return false;
-    // Only worth waiting when some member would be picked once the short holds are gone.
-    const quotaOut = new Set([...held].filter((n) => !shortHeld.includes(n)));
-    if (!("identity" in (await pickIdentity(app, deps, quotaOut, model)))) return false;
-    const soonest = Math.min(...shortHeld.map((n) => exhausted.get(exKey(n)) ?? now));
-    waits++;
-    await (deps.sleep ?? defaultSleep)(Math.min(Math.max(soonest - now, SHORT_HOLD_MIN_SLEEP_MS), left), req.signal);
-    return !req.signal.aborted;
+    const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(left)]);
+    try {
+      return await untilStopped(signal, async () => {
+        const held = await exhaustedNames();
+        if (held.size === 0) return false;
+        const eligible = app.provider === "gemini" ? new Set(await eligibleMembers(app, deps)) : undefined;
+        const keys = new Map([...held].filter((name) => !exclude?.has(name) && (!eligible || eligible.has(name))).map((name) => [name, holdKeysFor(name)]));
+        const short = [...keys].filter(([, keys]) => keys.length > 0 && keys.every((k) => holds.get(k)?.long === false));
+        const checks = [...keys.values()].filter((keys) => keys.every((k) => holds.get(k)?.long === false || geminiQuotaChecks.has(k)))
+          .flatMap((keys) => keys.flatMap((k) => geminiQuotaChecks.get(k) ?? []));
+        const waitForCheck = async (): Promise<boolean> => {
+          if (checks.length === 0) return false;
+          waits++;
+          await Promise.race(checks);
+          return true;
+        };
+        if (short.length === 0) return waitForCheck();
+        const quotaOut = new Set([...held, ...(exclude ?? [])]);
+        const now = deps.now().getTime();
+        const candidates = short.map(([name, keys]) => ({ name, keys, until: Math.max(...keys.map((k) => exhausted.get(k) ?? now)) }))
+          .sort((a, b) => a.until - b.until);
+        for (const { name, keys, until } of candidates) {
+          quotaOut.delete(name);
+          const soft = keys.flatMap((k) => {
+            const h = holds.get(k)?.false429;
+            return h ? [{ key: k, hold: h }] : [];
+          });
+          if (eligible) {
+            let reading = await deps.usageFor(app.provider, name).catch(() => undefined);
+            // The cache TTL can expire during the cooldown. Keep the confirmed sample if the cache only aged it.
+            if (soft.length && reading?.stale && !reading.error && soft.every(({ hold }) => reading?.capturedAt === hold.confirmedAt)) {
+              reading = { ...reading, stale: false };
+            }
+            const util = geminiQuotaUsed(reading, Math.max(...soft.map(({ hold }) => hold.refusedAt)));
+            if (util === undefined || util >= Math.min(100, app.reservePercent ?? DEFAULT_RESERVE_PERCENT)) continue;
+          } else if (!("identity" in (await pickIdentity(app, deps, quotaOut, model)))) continue;
+          signal.throwIfAborted();
+          if (keys.some((k) => holds.get(k)?.long !== false) || soft.some(({ key, hold }) => holds.get(key)?.false429 !== hold)) {
+            waits++;
+            return true;
+          }
+          const flights = soft.flatMap(({ hold }) => hold.trial ?? []);
+          const remaining = remainingWait();
+          if (remaining <= 0) return false;
+          const delay = Math.max(...keys.map((k) => exhausted.get(k) ?? now)) - deps.now().getTime();
+          if (flights.length > 0) {
+            waits++;
+            await Promise.race(flights);
+            if (holdKeysFor(name).length === 0) retryMember = name;
+          } else if (delay <= 0 && soft.length) {
+            releaseGeminiTrial?.();
+            const trial = Promise.withResolvers<void>();
+            ownGeminiTrial = trial.promise;
+            for (const { hold } of soft) hold.trial = trial.promise;
+            releaseGeminiTrial = (accepted) => {
+              for (const { key, hold } of soft) {
+                if (holds.get(key)?.false429 !== hold) continue;
+                if (accepted) {
+                  exhausted.delete(key);
+                  holds.delete(key);
+                } else delete hold.trial;
+              }
+              trial.resolve();
+              releaseGeminiTrial = undefined;
+            };
+            retryMember = name;
+          } else {
+            waits++;
+            for (const { hold } of soft) hold.waiting = true;
+            await (deps.sleep ?? defaultSleep)(Math.min(Math.max(delay, SHORT_HOLD_MIN_SLEEP_MS), remaining), signal);
+            if (soft.length === 0 && until <= deps.now().getTime()) retryMember = name;
+          }
+          return true;
+        }
+        return waitForCheck();
+      });
+    } catch (err) {
+      ctrl.signal.throwIfAborted();
+      if (signal.aborted) return false;
+      throw err;
+    }
   };
   /** Claude pool traffic is the only traffic the full-pool hold covers. A side route and a pinned app keep their own answers. */
   const claudePool = app.target.kind === "pool" && app.provider === "claude" && !side;
@@ -1223,16 +1335,20 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
       // Only the short holds are ignored: members out for proven quota exhaustion stay excluded.
-      const quotaOut = new Set([...(await exhaustedNames())].filter((n) => !holds.has(exKey(n))));
+      const held = await exhaustedNames();
+      const quotaOut = new Set([...held].filter((n) => holdKeysFor(n).some((k) => !holds.has(k))));
+      const reasonKey = (name: string): string | undefined => holdKeysFor(name)
+        .sort((a, b) => exhausted.get(b)! - exhausted.get(a)!)[0];
+      const holdOf = (name: string): Hold | undefined => holds.get(reasonKey(name) ?? "");
       let free = await pickIdentity(app, deps, quotaOut, model);
-      let h = "identity" in free ? holds.get(exKey(free.identity)) : undefined;
+      let h = "identity" in free ? holdOf(free.identity) : undefined;
       if (h?.kind === "cred") {
         // A burst-held member frees sooner than a credential-held one, so it decides the answer.
-        const noCred = new Set([...quotaOut, ...[...holds].filter(([k, v]) => v.kind === "cred" && k.startsWith(exKey(""))).map(([k]) => k.slice(exKey("").length))]);
+        const noCred = new Set([...quotaOut, ...[...held].filter((name) => holdKeysFor(name).some((k) => holds.get(k)?.kind === "cred"))]);
         const alt = await pickIdentity(app, deps, noCred, model);
-        if ("identity" in alt && holds.get(exKey(alt.identity))?.kind === "burst") {
+        if ("identity" in alt && holdOf(alt.identity)?.kind === "burst") {
           free = alt;
-          h = holds.get(exKey(alt.identity));
+          h = holdOf(alt.identity);
         }
       }
       // A burst-held member with no usage reading and no plan to read (it can never serve) must not pull the answer to a
@@ -1240,7 +1356,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const unreadable = h?.kind === "burst" && "identity" in free && (await deps.usageFor(app.provider, free.identity).catch(() => undefined))?.noPlan === true;
       const trueReset = unreadable ? fullWindowReset(await memberUsages(app, deps, model), app.reservePercent ?? DEFAULT_RESERVE_PERCENT, deps.now()) : undefined;
       if (h?.kind === "burst" && "identity" in free && trueReset === undefined) {
-        const secs = Math.min(60, Math.max(1, Math.ceil(((exhausted.get(exKey(free.identity)) ?? 0) - deps.now().getTime()) / 1000)));
+        const secs = Math.min(60, Math.max(1, Math.ceil(((exhausted.get(reasonKey(free.identity) ?? "") ?? 0) - deps.now().getTime()) / 1000)));
         record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
         const res = limitError(style, limitMessage("rate", Math.floor(deps.now().getTime() / 1000) + secs, "AIS gateway: every pool member is briefly held after a provider rate limit, retry shortly"), "pool_members_held");
         res.headers.set("retry-after", String(secs));
@@ -1577,7 +1693,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       headers.set(GEMINI_LIMIT_HEADER, "quota");
       if (limit.resetAtSec !== undefined) {
         headers.set(SUBSCRIPTION_RESET_HEADER, String(limit.resetAtSec));
-        limitResets.push({ resetAtSec: limit.resetAtSec, claim: "long" });
       }
     } else {
       const wait = limit.kind === "rate" ? limit.retryAfterSec : undefined;
@@ -1999,8 +2114,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
-            if (quota && cur && !cachedQuotaProbe && !recoverySignal && (await waitForShortHold())) {
-              tried.clear();
+            if (quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal && (await waitForShortHold(app.provider === "gemini" ? overloaded : undefined))) {
+              if (app.provider !== "gemini") tried.clear();
+              else if (retryMember !== undefined) tried.delete(retryMember);
               name = "";
               continue;
             }
@@ -2330,6 +2446,7 @@ interface Hold {
   sig?: string | undefined;
   /** Client message for a credential hold. */
   message?: string;
+  false429?: { refusedAt: number; confirmedAt: string; waiting?: boolean; trial?: Promise<void> };
 }
 
 const CREDENTIAL_HOLD_MS = 10 * 60_000;
@@ -2389,6 +2506,7 @@ interface HoldCtl {
   replay(req: Request): Promise<Response>;
 }
 
+/** Includes the quota check and the cooldown before a short-hold retry. */
 const SHORT_HOLD_WAIT_BUDGET_MS = 90_000;
 const SHORT_HOLD_MAX_WAITS = 8;
 const SHORT_HOLD_MIN_SLEEP_MS = 250;
