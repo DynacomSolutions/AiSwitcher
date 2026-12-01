@@ -914,14 +914,30 @@ export function geminiQuotaExhausted(bytes: Uint8Array): boolean {
   return errorInfos(bytes).some((d) => d.reason === "QUOTA_EXHAUSTED");
 }
 
-/** The reset of a long quota refusal as epoch seconds (`metadata.quotaResetDelay` counted from `nowMs`), or undefined. */
-export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | undefined {
+export type GeminiResetSource = "quota_timestamp" | "quota_delay";
+
+/** Google can report the same reset as an absolute timestamp and a relative delay. Prefer the timestamp. */
+function geminiQuotaReset(bytes: Uint8Array, nowMs: number): { resetAtSec: number; resetSource: GeminiResetSource } | undefined {
+  let relative: number | undefined;
   for (const d of errorInfos(bytes)) {
     if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
+    const stamp = d.metadata.quotaResetTimeStamp;
+    if (typeof stamp === "string" && /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) {
+      const at = Date.parse(stamp);
+      const day = stamp.slice(0, 10);
+      const midnight = new Date(`${day}T00:00:00Z`);
+      if (at > nowMs && !Number.isNaN(midnight.getTime()) && midnight.toISOString().startsWith(day)) {
+        return { resetAtSec: Math.ceil(at / 1000), resetSource: "quota_timestamp" };
+      }
+    }
     const secs = parseGoogleDuration(d.metadata.quotaResetDelay);
-    if (secs !== undefined && secs > 0) return Math.floor(nowMs / 1000 + secs);
+    if (secs !== undefined && secs > 0 && !Number.isNaN(new Date(nowMs + secs * 1000).getTime())) relative ??= Math.ceil(nowMs / 1000 + secs);
   }
-  return undefined;
+  return relative !== undefined ? { resetAtSec: relative, resetSource: "quota_delay" } : undefined;
+}
+
+export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | undefined {
+  return geminiQuotaReset(bytes, nowMs)?.resetAtSec;
 }
 
 /** The `RetryInfo.retryDelay` of a Google error body in seconds (any detail that carries a `retryDelay`), or undefined. */
@@ -950,7 +966,7 @@ export function geminiRetryDelaySecs(bytes: Uint8Array): number | undefined {
  */
 export type GeminiLimit =
   | { kind: "suspended" | "other" }
-  | { kind: "quota"; resetAtSec?: number; retryAfterSec?: number }
+  | ({ kind: "quota"; retryAfterSec?: number } & ({ resetAtSec: number; resetSource: GeminiResetSource } | { resetAtSec?: undefined; resetSource?: undefined }))
   | { kind: "rate"; retryAfterSec?: number }
   | { kind: "capacity"; retryAfterSec?: number };
 
@@ -959,8 +975,9 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
   const retry = geminiRetryDelaySecs(bytes);
   if (status === 429) {
     if (geminiQuotaExhausted(bytes)) {
-      const resetAtSec = geminiQuotaResetAt(bytes, nowMs);
-      return { kind: "quota", ...(resetAtSec !== undefined ? { resetAtSec } : {}), ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
+      const base = { kind: "quota" as const, ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
+      const reset = geminiQuotaReset(bytes, nowMs);
+      return reset ? { ...base, ...reset } : base;
     }
     return { kind: "rate", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
   }

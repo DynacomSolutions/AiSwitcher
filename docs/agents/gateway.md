@@ -757,10 +757,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     reset credit with a POST to the provider and then reads the windows again (`AUTO_RESET_PROVIDERS`: codex, claude). Google has no
     spend call: credits are drawn by Google inside a request when the envelope allows it. So Gemini stays in `AUTO_RESET_UNSUPPORTED`
     and the owner setting replaces the per-pool switch.
-  - *Holds (`app.ts` `geminiQuota`, `holdQuota`).* 429 `QUOTA_EXHAUSTED` with `metadata.quotaResetDelay` is a long hold on that member until the
-    reset (the common proven-quota path). Any other 429 (`RESOURCE_EXHAUSTED`, with `RetryInfo.retryDelay` or without) is a short hold: the
-    delay, at most 60 s, default 30 s. In both cases the pool tries the next member. When no member can serve after the bounded wait,
-    the gateway returns a Gemini-shaped 429 with the provider reset for quota exhaustion or a short retry delay for a rate hold.
+  - *Holds (`app.ts` `geminiQuota`, `holdQuota`).* For `QUOTA_EXHAUSTED`, the gateway uses Google's future
+    `metadata.quotaResetTimeStamp` first and uses `metadata.quotaResetDelay` if the timestamp is absent or invalid.
+    Without either value, the reset stays unknown. A provider `Retry-After` or `RetryInfo` can still give a retry hint.
+    Other 429s hold the member briefly. The hold lasts at most 60 s and defaults to 30 s if Google supplies no delay.
+    The pool tries each eligible member. It calculates each member's availability from its latest applicable hold or
+    reserve window and reports the earliest known availability in the pool. A rate hold gives a retry delay.
     Every Code Assist method gets this behaviour, model method or not; a hold after a method that runs no model is account-wide (the call
     names no model family). A call another member now takes leaves a ledger row with the status only for the refused member.
     What agy does with a refusal (proved, 30 Nov 2026): a 429 with a long `RetryInfo`, a 403 or a 412 makes agy give up generating for
@@ -768,6 +770,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so the gateway's hold and switch on `loadCodeAssist` stops the burst.
     A quota refusal starts one fresh quota check for the member (`bridgeUntilReading`). If the check confirms room for the model,
     the gateway replaces the quota hold with a 60 s cooldown (`false_429`). Requests with no eligible member share the pending check.
+    A newer applicable shared reading, including one from a manual refresh on another replica, can also end a contradictory quota hold.
+    The gateway keeps any provider retry delay in effect. Stale, failed and unrelated readings leave the hold in place.
     The wait has a 90 s total budget and stops on client disconnect or replica drain. After the cooldown, one waiting request probes the member
     on each replica. The gateway retries a buffered request only before it sends a response to the client.
     `503 MODEL_CAPACITY_EXHAUSTED` gives the model a short backoff:
@@ -780,7 +784,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     Holds, the backoff and the credit balances are in memory per replica, as the Claude and Codex holds are, and are NOT in the shared store.
     `GET /limits` answers from one replica, so it shows only the holds and credit line that replica saw. To make that visible, every hold row
     and the credit line carry that replica's name (`replica`; the pod name from `HOSTNAME`), and the read-out says "seen by gateway replica X
-    only". Sharing holds across replicas is not built.
+    only". Sharing holds across replicas is not built. Hold rows include `providerObservedAt`, `providerReset` and
+    `providerRetry` when available. `until` is the gateway's hold deadline. Each provider time includes its source.
   - *Errors, never silent.* The request log line (`event: request`) carries `reason`: `provider_rate_limit`, `provider_quota`, `model_capacity`,
     `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
