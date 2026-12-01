@@ -772,7 +772,14 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
     with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
     Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
-    A quota hold belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
+    **Per-model quota (1 Dec 2026).** A `QUOTA_EXHAUSTED` whose ErrorInfo names its model (`metadata.model`) limits that model alone: the hold key is
+    the model id (the hold row's `family` shows it), other models still go to the member, and the false-429 downgrade does not apply (the aggregate
+    summary cannot overrule Google's own reset). Its reset is Google's `quotaResetDelay`, else `quotaResetTimeStamp`, else the `RetryInfo` delay.
+    When no member can serve the model, the answer's "Resets at" is the earliest reset at which a member can serve THAT model: a member under its
+    reserve is held only by its own holds (Google's per-model reset, or a short rate hold), never by the 5-hour window; a member over its reserve is
+    held by its window. An answer decided by a hold says `You've hit your rate limit (AIS gateway: Google limits model <m> on every pool member for
+    now; ...)`, so the ACP relay snoozes the thread only until that short reset (it reads `rate` like `usage`).
+    A quota hold without a model name belongs to the model family of the request (`Gemini`, `Third-party`, `Argon`; hold key `<member>` + `MODEL_HOLD_SEP` +
     family): a third-party (Claude, GPT-OSS) `QUOTA_EXHAUSTED` never stops Gemini models on the same member, and the reverse. The false-429
     check reads only the windows of that family; a full window of another family does not hide room.
     Holds, the backoff and the credit balances are in memory per replica, as the Claude and Codex holds are, and are NOT in the shared store.

@@ -920,6 +920,19 @@ export function geminiQuotaResetAt(bytes: Uint8Array, nowMs: number): number | u
     if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
     const secs = parseGoogleDuration(d.metadata.quotaResetDelay);
     if (secs !== undefined && secs > 0) return Math.floor(nowMs / 1000 + secs);
+    // Google's own clock time of the reset, when it gives no delay.
+    const stamp = typeof d.metadata.quotaResetTimeStamp === "string" ? Date.parse(d.metadata.quotaResetTimeStamp) : Number.NaN;
+    if (Number.isFinite(stamp) && stamp > nowMs) return Math.floor(stamp / 1000);
+  }
+  return undefined;
+}
+
+/** The model a `QUOTA_EXHAUSTED` ErrorInfo names in its metadata (the refusal is that model's own quota), or undefined. */
+export function geminiQuotaModel(bytes: Uint8Array): string | undefined {
+  for (const d of errorInfos(bytes)) {
+    if (d.reason !== "QUOTA_EXHAUSTED" || !isObj(d.metadata)) continue;
+    const m = d.metadata.model;
+    if (typeof m === "string" && m.trim() !== "") return m.trim();
   }
   return undefined;
 }
@@ -959,7 +972,8 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
   const retry = geminiRetryDelaySecs(bytes);
   if (status === 429) {
     if (geminiQuotaExhausted(bytes)) {
-      const resetAtSec = geminiQuotaResetAt(bytes, nowMs);
+      // The reset is Google's own (delay or clock time); a `RetryInfo` delay stands in when the ErrorInfo has neither.
+      const resetAtSec = geminiQuotaResetAt(bytes, nowMs) ?? (retry !== undefined && retry > 0 ? Math.floor(nowMs / 1000 + retry) : undefined);
       return { kind: "quota", ...(resetAtSec !== undefined ? { resetAtSec } : {}), ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
     }
     return { kind: "rate", ...(retry !== undefined ? { retryAfterSec: retry } : {}) };

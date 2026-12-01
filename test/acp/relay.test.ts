@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { AcpRelay, AUTO_ANSWER_MS, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, limitTextAtEnd, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
+import { limitMessage } from "../../src/gateway/native-limit.ts";
 
 const prompt = (id: number | string, sessionId = "s1") => JSON.stringify({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "SYNTHETIC_FIXTURE prompt" }] } });
 const update = (kind: string, sessionId = "s1") => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: kind, content: { type: "text", text: "x" } } } });
@@ -545,6 +546,18 @@ describe("a usage limit shown as the final chat message (agy, board 24.507)", ()
     expect(JSON.parse(out[0]!).error.message).toBe(rate);
     await settle();
     expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: "2026-12-01T12:00:45.000Z" });
+  });
+
+  test("the gateway's per-model limit text (a 7-minute Google reset) ends as a usage_limit error and snoozes for 7 minutes only", async () => {
+    const { r, calls } = setup();
+    const resetSec = (NOW + 7 * 60_000) / 1000;
+    const text = limitMessage("rate", resetSec, "AIS gateway: Google limits model gemini-lite-synthetic on every pool member for now");
+    const out = await turn(r, 3, [`\n⚠ ${text}\n`]);
+    const error = JSON.parse(out[0]!);
+    expect(error).toEqual({ jsonrpc: "2.0", id: 3, error: { code: TURN_FAILED_CODE, message: text, data: { source: ERROR_SOURCE, code: "usage_limit", status: 429, retryable: true, resetAt: "2026-12-01T12:07:00.000Z" } } });
+    await settle();
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: "2026-12-01T12:07:00.000Z" });
+    expect(calls[1]![1]).toMatchObject({ schedule: { type: "once", runAt: "2026-12-01T12:07:30.000Z" } });
   });
 
   test("without the option (every other agent) the same output passes unchanged", async () => {
