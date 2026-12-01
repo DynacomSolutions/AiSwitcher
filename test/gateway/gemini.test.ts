@@ -599,6 +599,7 @@ const sameAs = (body: Uint8Array, r: MemberProjectResult): void => {
 };
 const info = (reason: string, metadata?: Record<string, string>): Record<string, unknown> => ({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, ...(metadata ? { metadata } : {}) });
 const googleError = (code: number, status: string, details: unknown[], message = "m"): string => JSON.stringify({ error: { code, message, status, details } });
+const MODEL_ID = "gemini-synthetic-1";
 const QUOTA = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })], "Quota exhausted");
 const TOS = googleError(403, "PERMISSION_DENIED", [info("TOS_VIOLATION")], "raw words of Google");
 const STREAM_B = wrapped({ ...chunk("from b", { finishReason: "STOP" }), usageMetadata: usage });
@@ -986,6 +987,21 @@ describe("gateway: Gemini pass-through", () => {
       expect(two.calls).toHaveLength(0); // Google hears nothing from the second replica
       expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
       expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"]]);
+    });
+
+    test("a hold for one model (its key carries the model id) is shared too, and holds that model only on the other replica", async () => {
+      const perModel = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { model: MODEL_ID, quotaResetDelay: "3600s" })], "Quota exhausted");
+      const share = new MemoryHoldShare(() => NOW.getTime());
+      const one = await rig(() => json(perModel, 429), { holdShare: share });
+      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one });
+      expect((await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS })).status).toBe(429);
+      const held = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(held.status).toBe(429);
+      expect(two.calls).toHaveLength(0); // the hold of that model reached the second replica
+      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: MODEL_ID }]);
+      const other = await two.call(GEN, { method: "POST", body: envelope({ model: "models/gemini-synthetic-2" }), headers: CLIENT_HEADERS });
+      expect(other.status).toBe(200); // another model of the same member is still served
+      expect(two.calls).toHaveLength(1);
     });
 
     test("the refusal metric names a model of the pool list only; a model the client invented counts as other", async () => {
