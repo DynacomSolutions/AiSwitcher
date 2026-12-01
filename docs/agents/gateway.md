@@ -139,6 +139,17 @@ Facts from the Claude Code 2.1.159 bundle (read only): the client retries a fail
 `retry_after_too_long` and ends the request. Its persistent retry mode (`CLAUDE_CODE_RETRY_WATCHDOG`) is off by default.
 So a plain 429 cannot keep a worker alive through a pool that stays full for hours (the stops of 24 Nov 2026).
 
+No custom "members held" error (owner rule, 2 Dec 2026). The gateway never answers with a message that says a pool member is
+"held" or "briefly held" (the old `pool_members_held` reason). A member that meets a rate limit is skipped and the next eligible
+member gets the request. When no member can serve it:
+- A member answered with a 429 in this request and none of the pool is quota-exhausted: the provider's own 429 reaches the
+  client as it is (Codex and other pools). A Gemini pool answers with the standard rate limit text and the real reset, because a soft
+  refusal can carry a quota body that the gateway downgraded. A Claude pool still builds its native answer from the hold, because the hold
+  (`holdOrCap`) replays from that answer.
+- The pool was refused before any upstream call: the standard limit answer of the provider with the real end of the hold as
+  its reset (`nativeLimitResponse` for Claude and Codex, `genericLimitResponse` with kind `rate` for the others), plus
+  `retry-after`. The text keeps the form `You've hit your rate limit (...). Resets at <ISO>.` that clients and the ACP relay read.
+
 Design: the gateway holds the request, it does not answer 429. A pool app (never a pinned app) whose claude request wants
 a stream, has a buffered body (up to the 32 MiB replay cap) and meets a full pool with a wait over 55 s gets
 `200 text/event-stream` at once. That ends the client's 10 minute header timeout. The gateway sends an SSE `ping` every
