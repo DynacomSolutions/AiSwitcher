@@ -1588,12 +1588,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         const secs = Math.min(60, Math.max(1, Math.ceil(((exhausted.get(reasonKey(free.identity) ?? "") ?? 0) - deps.now().getTime()) / 1000)));
         if (afterUpstream && !claudePool) return undefined;
         record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
-        // The standard limit answer of the provider, with the real end of the short hold as its reset time.
+        // The standard rate-limit answer (kind "rate"), with the real end of the short hold as its reset time. A short hold
+        // is not a usage limit, so no provider-native usage shape (5h-utilization, usage_limit_reached) is built for it.
         const nowDate = deps.now();
         const holdReset = Math.floor(nowDate.getTime() / 1000) + secs;
-        const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
-        return nativeLimitResponse(app.provider, await memberUsages(app, deps, model), reserve, nowDate, [...limitResets, { resetAtSec: holdReset, claim: "short" }], claudePool)
-          ?? genericLimitResponse(style, holdReset, nowDate, `AIS gateway: ${why ?? "no pool member has headroom below the reserve"}`, "rate");
+        return genericLimitResponse(style, holdReset, nowDate, `AIS gateway: ${why ?? "no pool member has headroom below the reserve"}`, "rate");
       }
       if (h?.kind === "cred") {
         record(identityForRow, "credential_error", 502, undefined, false, undefined, model, reason);

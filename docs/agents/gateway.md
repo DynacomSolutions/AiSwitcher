@@ -142,13 +142,15 @@ So a plain 429 cannot keep a worker alive through a pool that stays full for hou
 No custom "members held" error (owner rule, 2 Dec 2026). The gateway never answers with a message that says a pool member is
 "held" or "briefly held" (the old `pool_members_held` reason). A member that meets a rate limit is skipped and the next eligible
 member gets the request. When no member can serve it:
-- A member answered with a 429 in this request and none of the pool is quota-exhausted: the provider's own 429 reaches the
-  client as it is (Codex and other pools). A Gemini pool answers with the standard rate limit text and the real reset, because a soft
-  refusal can carry a quota body that the gateway downgraded. A Claude pool still builds its native answer from the hold, because the hold
-  (`holdOrCap`) replays from that answer.
-- The pool was refused before any upstream call: the standard limit answer of the provider with the real end of the hold as
-  its reset (`nativeLimitResponse` for Claude and Codex, `genericLimitResponse` with kind `rate` for the others), plus
-  `retry-after`. The text keeps the form `You've hit your rate limit (...). Resets at <ISO>.` that clients and the ACP relay read.
+- A member answered with a 429 in this request, a member would be free if the short holds were ignored, and none of the pool is
+  quota-exhausted: the provider's own 429 reaches the client as it is (Codex and other pools). A Gemini pool answers with the
+  standard rate limit text and the real reset, because a soft refusal can carry a quota body that the gateway downgraded. A Claude
+  pool gets the same generic `rate` answer as below, because the full-pool hold (`holdOrCap`) replays from any 429.
+- The pool was refused before any upstream call, and a member would be free if the short holds were ignored: the generic limit
+  answer (`genericLimitResponse` with kind `rate`) for every provider, with the real end of the hold as its reset, plus
+  `retry-after`. The gateway never builds a provider-native usage answer for a short hold (no `five_hour` claim, no
+  `5h-utilization`, no `usage_limit_reached`), because a short hold is not a usage limit. The text keeps the form
+  `You've hit your rate limit (...). Resets at <ISO>.` that clients and the ACP relay read.
 
 Design: the gateway holds the request, it does not answer 429. A pool app (never a pinned app) whose claude request wants
 a stream, has a buffered body (up to the 32 MiB replay cap) and meets a full pool with a wait over 55 s gets
