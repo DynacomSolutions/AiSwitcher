@@ -200,7 +200,7 @@ test("accent colour follows the provider and the pool, and a colour set by hand 
 });
 
 describe("hardening", () => {
-  const zai = [app("t3-zai-pool", "zai", pool, "active", "openai")];
+  const zai = [app("t3-zai-pool", "zai", pool, "active", "anthropic")];
   const redact = async () => {
     const s = await settings();
     for (const inst of Object.values(s.providerInstances) as { environment?: { sensitive?: boolean; value: string; valueRedacted?: boolean }[] }[])

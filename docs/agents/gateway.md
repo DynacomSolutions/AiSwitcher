@@ -1204,8 +1204,7 @@ The sync makes or moves an entry only after it has a model list (see "Provider f
   agent shim `<binaryDir>/zcode`; the cluster adapter runs the agent pod, which has the CLI and the token.
 - **Provider file.** `<folder>/.zcode/v2/provider_config.json` (mode 0600): provider `ais-gateway`, `access.type: "api-key"`
   with the app token, `api.type: "anthropic-messages"` and `api.baseUrl: <proxy>/<app>`. ZCode then calls
-  `POST <proxy>/<app>/v1/messages` with the token, which every zai app serves whatever its style (`zaiPathFamily`), so no new
-  gateway app is needed. The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
+  `POST <proxy>/<app>/v1/messages` with the token, which requires an `anthropic`-style `zai` app (the gateway forwards by app style only, never by request path). The model lists come from `GET <proxy>/<app>/models` (the live gateway list, gateway order, context and
   output limits): the sync reads them when it is given `fetch` (the live sync is), and `ais gateway t3-models` and the profile-sync
   daemon keep them equal later. When the gateway does not answer, the lists of a file that has models stay. A file with none makes no
   entry and moves no old one (`skipped`): there is no built-in list, and the bridge would use a vendor default model. Other rules and keys
