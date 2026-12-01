@@ -231,3 +231,42 @@ test("a pod Kimi session uses the pod token file of its own identity, with a Kim
   expect(h.Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_kimi");
   expect(decodeURIComponent(h["X-AIS-Session-Label"]!)).toStartWith("Kimi in proj");
 });
+
+test("pod: a missing AIS_BROWSER_AGENT_TOKEN_FILE falls back to the per-provider pod file, the existing file wins", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ais-pod-files-"));
+  try {
+    const noRegistry = { ...base, loadFile: async () => ({ version: 1, identities: [] }) as any };
+    const POD = "aisg_SYNTHETIC_FIXTURE_pod_file";
+    const env = (f: string, cfg = "/home/user/.claude/identities/swap") => ({ CLAUDE_CONFIG_DIR: cfg, AIS_BROWSER_AGENT_TOKEN_FILE: f });
+    const notes: string[] = [];
+    const note = (l: string) => notes.push(l);
+    // Neither file present: the existing result.
+    expect(await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) })).toEqual({});
+    expect(notes).toEqual([]);
+    // The variable's file is missing and the per-provider file exists: Authorization, one note with the path only.
+    writeFileSync(join(dir, "claude-swap"), `${POD}\n`);
+    const h = await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) });
+    expect(h.Authorization).toBe(`Bearer ${POD}`);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain(join(dir, "claude-swap"));
+    expect(notes[0]).not.toContain(POD);
+    // A T3 gateway folder maps to the identity inside its name.
+    writeFileSync(join(dir, "claude-alpha"), "aisg_SYNTHETIC_FIXTURE_alpha");
+    expect((await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token"), "/t3/gateway/t3-claude-alpha") })).Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_alpha");
+    // The provider is the tool's own: a Codex helper never reads the Claude file.
+    expect(await browserHeaders({ ...noRegistry, note, tool: "codex", configDir: "/home/user/.codex/identities/swap", env: { AIS_BROWSER_AGENT_TOKEN_FILE: join(dir, "token") } })).toEqual({});
+    // The variable's file exists: it wins, with no note.
+    writeFileSync(join(dir, "token"), "aisg_SYNTHETIC_FIXTURE_env_file");
+    notes.length = 0;
+    expect((await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) })).Authorization).toBe("Bearer aisg_SYNTHETIC_FIXTURE_env_file");
+    expect(notes).toEqual([]);
+    // The variable's file exists but is empty: no fallback, the existing result.
+    writeFileSync(join(dir, "token"), "");
+    expect(await browserHeaders({ ...noRegistry, note, env: env(join(dir, "token")) })).toEqual({});
+    // The variable names a directory (EISDIR, not ENOENT): no fallback.
+    mkdirSync(join(dir, "folder"));
+    expect(await browserHeaders({ ...noRegistry, note, env: env(join(dir, "folder")) })).toEqual({});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
