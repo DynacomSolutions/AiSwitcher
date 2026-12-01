@@ -1031,6 +1031,11 @@ speech call is not a model call); the daily token cap does.
   lines a second, no header value). The probe (`isProbeTarget`) is exempt by exact match only (loopback literal or `localhost`, and
   the gateway port) AND only when the client peer address is itself loopback; it dials the loopback literal. Any other loopback
   target, or the probe target from a non-loopback peer, is refused.
+  `::1` is refused with the label `loopback` (also when the proxy's own interface list holds it); the other refused addresses keep their labels.
+  **Refusal counter** (row 23.466): every refused CONNECT adds 1 to `ais_gateway_connect_refused_total{reason}` (also when its log line is
+  suppressed). The reasons are a fixed set (`CONNECT_REFUSAL_LABELS`): `private` (every refused address class), `node` (operator list and own
+  interfaces), `bad-host`, `agy-allowlist`, `agy-blocked`, `no-deny-list`, `unresolved` (the 502) and `other`. Every reason is present at 0 on a
+  replica that runs a CONNECT proxy, so an alert can use `increase()`; the series is absent when no CONNECT proxy is configured.
   **agy allowlist** (default deny): the proxy user `agy` may tunnel only to `AIS_GATEWAY_CONNECT_AGY_ALLOW_HOSTS` (exact names or
   `*.suffix`, never an address; default EMPTY); any other host is `403`, and the three blocked hosts stay `502` even when listed (also in upper case or with one trailing dot; a host that is empty, still ends with a dot or holds `..` gets `400` `bad-host` for every client).
   Proof of the empty default (a probe run of agy 1.5.20 against a logging proxy that refuses every tunnel: its only tunnel request is
