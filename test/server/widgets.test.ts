@@ -56,6 +56,8 @@ const GATEWAY_AGENTS: GatewayAgentsDto = {
   ],
   unlisted: [],
   truncated: false,
+  idle: [],
+  notes: [],
   error: null,
   asOf: "2026-11-20T10:00:00.000Z",
 };
