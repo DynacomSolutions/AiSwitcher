@@ -858,9 +858,9 @@ class Rig {
   readings = new Map<string, PoolUsage>();
   refreshed: string[] = [];
 
-  async call(model = "gemini-synthetic-1", body = '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}', method = "generateContent"): Promise<Response> {
+  async call(model = "gemini-synthetic-1", body = '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}', method = "generateContent", signal?: AbortSignal): Promise<Response> {
     const query = method === "streamGenerateContent" ? "?alt=sse" : "";
-    const res = await this.gw.request(`http://gw.test/gem/v1internal:${method}${query}`, { method: "POST", body: envelope(model, body), headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json", "user-agent": ANTIGRAVITY_CLIENT_USER_AGENT } });
+    const res = await this.gw.request(`http://gw.test/gem/v1internal:${method}${query}`, { method: "POST", body: envelope(model, body), signal, headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json", "user-agent": ANTIGRAVITY_CLIENT_USER_AGENT } });
     return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
   }
   who(): string[] {
@@ -886,7 +886,7 @@ class Rig {
   }
 }
 
-async function rig(answer: (call: Call, who: string) => Response, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined; rejections?: string[]; app?: Partial<GatewayApp> } = {}): Promise<Rig> {
+async function rig(answer: (call: Call, who: string) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; readingFor?: (identity: string) => PoolUsage | undefined | Promise<PoolUsage | undefined>; rejections?: string[]; app?: Partial<GatewayApp>; sleep?: (r: Rig, ms: number, signal: AbortSignal) => Promise<void>; drainSignal?: AbortSignal } = {}): Promise<Rig> {
   const r = new Rig();
   const store = new CapturingStore();
   r.store = store;
@@ -910,7 +910,7 @@ async function rig(answer: (call: Call, who: string) => Response, over: { member
     usageFor: async (_p, identity) => r.readings.get(identity),
     refreshUsage: async (_p, identity) => {
       r.refreshed.push(identity);
-      const reading = over.readingFor?.(identity);
+      const reading = await over.readingFor?.(identity);
       if (reading) r.readings.set(identity, reading);
     },
     poolMembers: async () => over.members ?? ["a", "b"],
@@ -924,7 +924,8 @@ async function rig(answer: (call: Call, who: string) => Response, over: { member
     now: () => new Date(r.clock),
     metrics: over.rejections ? { ...noopMetrics, rejection: (_app: string, reason: string) => { over.rejections!.push(reason); } } : noopMetrics,
     log: (line) => { try { r.logs.push(JSON.parse(line) as Record<string, unknown>); } catch { /* not a JSON line */ } },
-    sleep: async () => {},
+    sleep: (ms, signal) => over.sleep?.(r, ms, signal) ?? Promise.resolve(),
+    drainSignal: over.drainSignal,
     geminiState: r.state,
   };
   r.gw = createGatewayApp(deps);
@@ -1124,6 +1125,357 @@ describe("gemini limits: usage limits act like the other providers", () => {
     r.clock = T0 + 120_000;
     await r.call();
     expect(r.who()).toEqual(["a", "b", "b"]);
+  });
+
+  test("a single Gemini member retries its request after fresh quota confirms a soft refusal", async () => {
+    const readingStarted = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<PoolUsage>();
+    const waits: number[] = [];
+    let attempts = 0;
+    const r = await rig(() => (++attempts === 1 ? limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "86400s" })]) : ok("recovered")), {
+      members: ["a"],
+      readingFor: () => { readingStarted.resolve(); return reading.promise; },
+      sleep: async (r, ms) => {
+        waits.push(ms);
+        r.clock += ms;
+        // The production cache expires the confirmed sample after 45 seconds.
+        r.readings.set("a", { ...(await reading.promise), stale: true });
+      },
+    });
+    const call = r.call("gemini-4-neon");
+    await readingStarted.promise;
+    expect(r.who()).toEqual(["a"]);
+    reading.resolve({ status: "live", capturedAt: new Date(r.clock).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] });
+    expect((await call).status).toBe(200);
+    expect(waits).toEqual([60_000]);
+    expect(r.who()).toEqual(["a", "a"]);
+    expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
+  });
+
+  test.each([false, true])("Flash and Neon share one probe when Neon finishes before Flash wakes = %s", async (neonFirst) => {
+    const readingStarted = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<PoolUsage>();
+    const bothSleeping = Promise.withResolvers<void>();
+    const resumeFlash = Promise.withResolvers<void>();
+    const resumeNeon = Promise.withResolvers<void>();
+    const flashSleeping = Promise.withResolvers<void>();
+    const probing = Promise.withResolvers<void>();
+    const answerProbe = Promise.withResolvers<Response>();
+    let attempts = 0;
+    const sleeps: number[] = [];
+    const r = await rig(() => {
+      attempts++;
+      if (attempts === 1) return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+      if (attempts === 2) {
+        probing.resolve();
+        return answerProbe.promise;
+      }
+      return ok("follower");
+    }, {
+      members: ["a"],
+      readingFor: () => { readingStarted.resolve(); return reading.promise; },
+      sleep: async (_r, ms) => {
+        sleeps.push(ms);
+        if (sleeps.length === 1 && neonFirst) {
+          flashSleeping.resolve();
+          await resumeFlash.promise;
+          return;
+        }
+        if (sleeps.length === 2) bothSleeping.resolve();
+        await resumeNeon.promise;
+      },
+    });
+    const flash = r.call("gemini-flash-lite");
+    await readingStarted.promise;
+    r.clock += 3000;
+    const neonWhileReading = neonFirst ? undefined : r.call("gemini-4-neon");
+    reading.resolve({ status: "live", capturedAt: new Date(r.clock).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] });
+    if (neonFirst) await flashSleeping.promise;
+    const neon = neonWhileReading ?? r.call("gemini-4-neon");
+    await bothSleeping.promise;
+    expect(r.refreshed).toEqual(["a"]);
+    expect(r.who()).toEqual(["a"]);
+    expect(sleeps).toEqual([60_000, 60_000]);
+    r.clock += 60_000;
+    resumeNeon.resolve();
+    await probing.promise;
+    await Bun.sleep(0);
+    expect(r.who()).toEqual(["a", "a"]);
+    answerProbe.resolve(ok("probe"));
+    if (neonFirst) {
+      expect((await neon).status).toBe(200);
+      resumeFlash.resolve();
+    }
+    expect((await Promise.all([flash, neon])).map((res) => res.status)).toEqual([200, 200]);
+    expect(r.who()).toEqual(["a", "a", "a"]);
+  });
+
+  test.each(["read_failed", "rate_429", "cred_error"] as const)("a failed Gemini trial (%s) wakes followers immediately and failover to b keeps a's hold", async (failure) => {
+    const seedSleeping = Promise.withResolvers<void>();
+    const releaseSeed = Promise.withResolvers<void>();
+    const firstSleeping = Promise.withResolvers<void>();
+    const wakeFirst = Promise.withResolvers<void>();
+    const followerSleeping = Promise.withResolvers<void>();
+    const wakeFollower = Promise.withResolvers<void>();
+    const trialStarted = Promise.withResolvers<void>();
+    const finishTrial = Promise.withResolvers<Response>();
+    const failoverStarted = Promise.withResolvers<void>();
+    const finishFailover = Promise.withResolvers<Response>();
+    let failCredOnA = false;
+    let sleepCount = 0;
+    let aCalls = 0;
+    let bCalls = 0;
+    const room = (): PoolUsage => ({
+      status: "live",
+      capturedAt: new Date(r.clock).toISOString(),
+      windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }],
+    });
+    const r = await rig(async (c, who) => {
+      if (who === "a") {
+        aCalls++;
+        if (aCalls === 1) return limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+        trialStarted.resolve();
+        return finishTrial.promise;
+      }
+      bCalls++;
+      if (bCalls === 1) {
+        r.clock += 5_000;
+        return limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("60s")]);
+      }
+      if (c.body.includes('"first"')) {
+        failoverStarted.resolve();
+        return finishFailover.promise;
+      }
+      return ok("follower on b");
+    }, {
+      members: ["a", "b"],
+      creds: {
+        get: async (_p: string, identity: string) => {
+          if (identity === "a" && failCredOnA) {
+            failCredOnA = false;
+            trialStarted.resolve();
+            await finishTrial.promise;
+            throw new GatewayCredentialError("refresh-failed", "gemini", identity);
+          }
+          return { identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) };
+        },
+        refreshAfter401: async () => { throw new Error("no refresh in this rig"); },
+        markBlocked: async (_p: string, identity: string) => { r.blocked.push(identity); },
+        loggedOut: async (_p: string, identity: string) => r.blocked.includes(identity),
+      } as unknown as GatewayDeps["creds"],
+      readingFor: () => room(),
+      sleep: async () => {
+        const n = ++sleepCount;
+        if (n === 1) {
+          seedSleeping.resolve();
+          await releaseSeed.promise;
+        } else if (n === 2) {
+          firstSleeping.resolve();
+          await wakeFirst.promise;
+        } else {
+          followerSleeping.resolve();
+          await wakeFollower.promise;
+        }
+      },
+    });
+
+    const seedCtrl = new AbortController();
+    const seed = r.call("gemini-4-neon", '{"contents":[{"role":"user","parts":[{"text":"seed"}]}]}', "generateContent", seedCtrl.signal);
+    await seedSleeping.promise;
+    expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "rate", until: T0 + 60_000, reason: "false_429", family: "Gemini" }]);
+
+    const first = r.call("gemini-4-neon", '{"contents":[{"role":"user","parts":[{"text":"first"}]}]}', failure === "read_failed" ? "streamGenerateContent" : "generateContent");
+    await firstSleeping.promise;
+    const follower = r.call("gemini-4-neon", '{"contents":[{"role":"user","parts":[{"text":"follower"}]}]}');
+    await followerSleeping.promise;
+
+    r.clock = T0 + 60_000;
+    if (failure === "cred_error") failCredOnA = true;
+    wakeFirst.resolve();
+    await trialStarted.promise;
+
+    wakeFollower.resolve();
+    await Bun.sleep(10);
+
+    r.clock = T0 + 65_000;
+    if (failure === "read_failed") {
+      finishTrial.resolve(new Response(new ReadableStream({ start(c) { c.error(new Error("boom")); } }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    } else if (failure === "rate_429") {
+      finishTrial.resolve(limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("10s")]));
+    } else {
+      finishTrial.resolve(ok("unused"));
+    }
+    await failoverStarted.promise;
+
+    // Follower wakes immediately and finishes on b while first's failover on b is still pending.
+    const followerRes = await follower;
+    expect(followerRes.status).toBe(200);
+    expect(await answerBody(followerRes)).toBe("follower on b");
+
+    // First's failover succeeds on b without clearing a's false_429 hold.
+    finishFailover.resolve(ok("from b"));
+    const firstRes = await first;
+    expect(firstRes.status).toBe(200);
+    expect(await answerBody(firstRes)).toBe("from b");
+    expect(r.state.holdsOf("a", T0)).toContainEqual({ kind: "rate", until: T0 + 60_000, reason: "false_429", family: "Gemini" });
+
+    seedCtrl.abort();
+    releaseSeed.resolve();
+    await seed;
+  });
+
+  test("an ordinary RetryInfo burst retries without a quota reading", async () => {
+    let attempts = 0;
+    const waits: number[] = [];
+    const r = await rig(() => (++attempts === 1 ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("5s")]) : ok("recovered")), {
+      members: ["a"],
+      sleep: async (r, ms) => { waits.push(ms); r.clock += ms; },
+    });
+    expect((await r.call()).status).toBe(200);
+    expect(waits).toEqual([5000]);
+    expect(r.refreshed).toEqual([]);
+    expect(r.who()).toEqual(["a", "a"]);
+  });
+
+  test.each([false, true])("two upstream quota refusals share recovery with a newer hard hold = %s", async (newerHard) => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const bothSent = Promise.withResolvers<void>();
+    const flashSleeping = Promise.withResolvers<void>();
+    const neonSleeping = Promise.withResolvers<void>();
+    const wakeFlash = Promise.withResolvers<void>();
+    const wakeNeon = Promise.withResolvers<void>();
+    const quota = () => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]);
+    let attempts = 0;
+    let sleeps = 0;
+    let full = false;
+    const r = await rig(() => {
+      attempts++;
+      if (attempts === 1) return first.promise;
+      if (attempts === 2) { bothSent.resolve(); return second.promise; }
+      if (full) return quota();
+      return ok("recovered");
+    }, {
+      members: ["a"],
+      readingFor: (): PoolUsage => ({
+        status: "live", capturedAt: new Date(r.clock).toISOString(),
+        windows: [{ label: "five-hour", utilization: full ? 100 : 10, model: "Gemini" }],
+      }),
+      sleep: async () => {
+        if (++sleeps === 1) {
+          flashSleeping.resolve();
+          await wakeFlash.promise;
+        } else {
+          neonSleeping.resolve();
+          await wakeNeon.promise;
+        }
+      },
+    });
+    const flash = r.call("gemini-flash-lite");
+    const neon = r.call("gemini-4-neon");
+    await bothSent.promise;
+    first.resolve(quota());
+    await flashSleeping.promise;
+    second.resolve(quota());
+    await neonSleeping.promise;
+    r.clock += 60_000;
+    wakeNeon.resolve();
+    expect((await neon).status).toBe(200);
+    expect(r.who()).toEqual(["a", "a", "a"]);
+    if (newerHard) {
+      full = true;
+      const later = await r.call("gemini-4-neon");
+      expect(later.headers.get("retry-after")).toBe("3600");
+    }
+    wakeFlash.resolve();
+    const result = await flash;
+    expect(result.status).toBe(newerHard ? 429 : 200);
+    expect(result.headers.get("retry-after")).toBe(newerHard ? "3600" : null);
+    expect(r.who()).toEqual(["a", "a", "a", "a"]);
+  });
+
+  test("replica drain during a Gemini cooldown stops the retry", async () => {
+    const drain = new AbortController();
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {
+      members: ["a"],
+      drainSignal: drain.signal,
+      readingFor: () => ({ status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] }),
+      sleep: async (r, ms) => { drain.abort(); r.clock += ms; },
+    });
+    const res = await r.call("gemini-4-neon");
+    expect(res.status).toBe(503);
+    expect(r.who()).toEqual(["a"]);
+  });
+
+  test.each(["full", "stale", "old", "other family"] as const)("a quota reading marked %s keeps the provider reset and sends no retry", async (kind) => {
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {
+      members: ["a"],
+      readingFor: () => ({
+        status: "live",
+        capturedAt: new Date(kind === "old" ? T0 - 1 : T0).toISOString(),
+        stale: kind === "stale",
+        windows: [{ label: "five-hour", utilization: kind === "full" ? 100 : 10, model: kind === "other family" ? "Third-party" : "Gemini" }],
+      }),
+      sleep: async () => { throw new Error("hard quota must not sleep"); },
+    });
+    const res = await r.call("gemini-4-neon");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("3600");
+    expect(r.who()).toEqual(["a"]);
+  });
+
+  test("a newer full reading during the cooldown stops the retry", async () => {
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {
+      members: ["a"],
+      readingFor: () => ({ status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] }),
+      sleep: async (r, ms) => {
+        r.clock += ms;
+        r.readings.set("a", {
+          status: "rate-limited", capturedAt: new Date(r.clock).toISOString(),
+          windows: [{ label: "five-hour", utilization: 100, model: "Gemini", resetsAt: new Date(r.clock + 300_000).toISOString() }],
+        });
+      },
+    });
+    const res = await r.call("gemini-4-neon");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("300");
+    expect(r.who()).toEqual(["a"]);
+  });
+
+  test("repeated soft refusals stop after 90 seconds of waiting and return a short retry", async () => {
+    const sleeps: number[] = [];
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {
+      members: ["a"],
+      readingFor: () => ({ status: "live", capturedAt: new Date(T0 + sleeps.reduce((a, b) => a + b, 0)).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] }),
+      sleep: async (r, ms) => { sleeps.push(ms); r.clock += ms; },
+    });
+    const res = await r.call("gemini-4-neon");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("30");
+    expect(sleeps).toEqual([60_000, 30_000]);
+    expect(r.who()).toEqual(["a", "a"]);
+  });
+
+  test.each(["refresh", "cooldown"] as const)("client cancellation during %s sends no Gemini retry", async (phase) => {
+    const waiting = Promise.withResolvers<void>();
+    const blocked = Promise.withResolvers<never>();
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })]), {
+      members: ["a"],
+      readingFor: () => {
+        if (phase === "refresh") {
+          waiting.resolve();
+          return blocked.promise;
+        }
+        return { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 10, model: "Gemini" }] };
+      },
+      sleep: () => { waiting.resolve(); return blocked.promise; },
+    });
+    const abort = new AbortController();
+    const call = r.call("gemini-4-neon", undefined, "streamGenerateContent", abort.signal);
+    await waiting.promise;
+    abort.abort();
+    expect((await call).status).toBe(499);
+    expect(r.who()).toEqual(["a"]);
   });
 
   test("a full third-party window does not stop a Gemini request, and does stop a Claude request", async () => {

@@ -761,16 +761,18 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     and the owner setting replaces the per-pool switch.
   - *Holds (`app.ts` `geminiQuota`, `holdQuota`).* 429 `QUOTA_EXHAUSTED` with `metadata.quotaResetDelay` is a long hold on that member until the
     reset (the common proven-quota path). Any other 429 (`RESOURCE_EXHAUSTED`, with `RetryInfo.retryDelay` or without) is a short hold: the
-    delay, at most 60 s, default 30 s. In both cases the pool tries the next member. When every member is held, the client gets the
-    gateway's limit answer in Gemini's shape (`429`, `RESOURCE_EXHAUSTED`, "Resets at ..." or a short `retry-after`). A later request
-    that finds every member held gets the same answer with the reset of the standing hold and makes no upstream call.
+    delay, at most 60 s, default 30 s. In both cases the pool tries the next member. When no member can serve after the bounded wait,
+    the gateway returns a Gemini-shaped 429 with the provider reset for quota exhaustion or a short retry delay for a rate hold.
     Every Code Assist method gets this behaviour, model method or not; a hold after a method that runs no model is account-wide (the call
     names no model family). A call another member now takes leaves a ledger row with the status only for the refused member.
     What agy does with a refusal (proved, 30 Nov 2026): a 429 with a long `RetryInfo`, a 403 or a 412 makes agy give up generating for
     the rest of that process, so the gateway's member switch is what hides it; on a 429 agy calls `loadCodeAssist` 10 times in 35 ms,
     so the gateway's hold and switch on `loadCodeAssist` stops the burst.
-    A "false 429": after a long hold, the quota summary is read again (`bridgeUntilReading`); when it shows room for the request's model
-    (used under 100%), the long hold is replaced by a 60 s hold (reason `false_429`). `503 MODEL_CAPACITY_EXHAUSTED` is NOT a member hold:
+    A quota refusal starts one fresh quota check for the member (`bridgeUntilReading`). If the check confirms room for the model,
+    the gateway replaces the quota hold with a 60 s cooldown (`false_429`). Requests with no eligible member share the pending check.
+    The wait has a 90 s total budget and stops on client disconnect or replica drain. After the cooldown, one waiting request probes the member
+    on each replica. The gateway retries a buffered request only before it sends a response to the client.
+    `503 MODEL_CAPACITY_EXHAUSTED` gives the model a short backoff:
     the model gets a short backoff (`RetryInfo` delay, else 30 s, at most 120 s) on this replica. Inside it, the gateway answers `503`
     with `retry-after` at once (`x-ais-gateway-error: model_capacity`) and Google hears nothing; other models and every member are untouched.
     Google's own 503 passes as it came, its headers included: the gateway writes no `retry-after` into it.
