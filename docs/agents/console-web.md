@@ -132,6 +132,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   with no known name keeps `route: "pool"` and `pool: null` and adds the note `pool name unknown for <app>`; an
   unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
   (`src/gateway/account.ts`), where the row names the app on purpose. Padding rows for a cut session list stop at 200.
+- Usage chart (owner fault 1 Dec): the stacked chart and its tooltip list every real provider by name. `buildBuckets` in `apps/web/src/lib/usage-period.ts` has no top-N cut and no `other` key, and bucket totals equal the sum of the providers. Every provider keeps its own colour (palette, then generated hues). The by-project table keeps its 25-row view with a "Show all" button: it is a table, not a provider bucket.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
   /api/sessions/gateway` (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger.
