@@ -20,7 +20,7 @@ import { badFiles, fileIds, filesBase, fileVerdict, isChatRequest, isUploadReque
 import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
-import { claudeCompatibilityLimitMessage, fullWindowReset, geminiMemberAvailability, genericLimitResponse, limitMessage, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
+import { claudeCompatibilityLimitMessage, fullWindowReset, geminiMemberAvailability, genericLimitResponse, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
@@ -1476,7 +1476,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (Number.isFinite(ra) && ra > CLIENT_RETRY_AFTER_CAP_SECONDS) out.headers.set("retry-after", String(CLIENT_RETRY_AFTER_CAP_SECONDS));
     return out;
   };
-  /** Find the first eligible Gemini member with a known recovery time. */
+  /**
+   * Find the first eligible Gemini member with a known recovery time. A short provider rate limit gets the standard rate-limit
+   * answer with the real reset. A soft refusal can carry a quota body that the gateway downgraded, so this answer also replaces
+   * the provider's own 429 after an upstream call.
+   */
   const geminiPoolLimit = async (reason: string, why: string | undefined): Promise<Response> => {
     await exhaustedNames();
     const readings = await Promise.all((await eligibleMembers(app, deps)).map(async (name) => ({
@@ -1545,16 +1549,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       return genericLimitResponse(style, Math.ceil(first.at / 1000), now, message);
     }
-    const res = limitError(style, "AIS gateway: the first eligible pool member is held after a provider rate limit, retry shortly", "pool_members_held");
-    res.headers.set("retry-after", String(Math.max(1, Math.ceil((first.at - nowMs) / 1000))));
-    return res;
+    // A short rate hold: the standard rate-limit answer, with the hold's real end as the reset time.
+    return genericLimitResponse(style, Math.ceil(first.at / 1000), now, message, "rate");
   };
   /**
    * The answer for a pool that is out of capacity. When a member would be free without the short holds, the answer is
    * about the hold, not about usage. Else the provider's native limit answer, whose reset is the earliest across the pool
    * (readings plus the members' own 429 resets). With `why`, a provider without a native shape gets the generic limit answer; without it, the caller keeps the upstream answer.
+   * With `afterUpstream` (a member answered this request with a 429), a pool that is only briefly rate limited returns undefined
+   * so that the provider's own 429 stands, except for a Claude pool (its answer feeds the hold) and Gemini (its own answer has the real reset).
    */
-  const outOfCapacity = async (rejectKind: "no-headroom" | "reserve" | "no-identities", reason: string, why?: string): Promise<Response | undefined> => {
+  const outOfCapacity = async (rejectKind: "no-headroom" | "reserve" | "no-identities", reason: string, why?: string, afterUpstream = false): Promise<Response | undefined> => {
     if (app.provider === "gemini" && rejectKind !== "no-identities") return geminiPoolLimit(reason, why);
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
@@ -1581,10 +1586,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const trueReset = unreadable ? fullWindowReset(await memberUsages(app, deps, model), app.reservePercent ?? DEFAULT_RESERVE_PERCENT, deps.now()) : undefined;
       if (h?.kind === "burst" && "identity" in free && trueReset === undefined) {
         const secs = Math.min(60, Math.max(1, Math.ceil(((exhausted.get(reasonKey(free.identity) ?? "") ?? 0) - deps.now().getTime()) / 1000)));
+        if (afterUpstream && !claudePool) return undefined;
         record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
-        const res = limitError(style, limitMessage("rate", Math.floor(deps.now().getTime() / 1000) + secs, "AIS gateway: every pool member is briefly held after a provider rate limit, retry shortly"), "pool_members_held");
-        res.headers.set("retry-after", String(secs));
-        return res;
+        // The standard rate-limit answer (kind "rate"), with the real end of the short hold as its reset time. A short hold
+        // is not a usage limit, so no provider-native usage shape (5h-utilization, usage_limit_reached) is built for it.
+        const nowDate = deps.now();
+        const holdReset = Math.floor(nowDate.getTime() / 1000) + secs;
+        return genericLimitResponse(style, holdReset, nowDate, `AIS gateway: ${why ?? "no pool member has headroom below the reserve"}`, "rate");
       }
       if (h?.kind === "cred") {
         record(identityForRow, "credential_error", 502, undefined, false, undefined, model, reason);
@@ -2549,7 +2557,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
         // a limit: its answer reaches the client as it is.
         quietRefusals = replaying || holdable();
-        let out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve");
+        let out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve", true);
         if (out && claudePool && out.status === 429) {
           out = await holdOrCap(out, "no pool member has headroom below the reserve");
           quietRefusals = false;

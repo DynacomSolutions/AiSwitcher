@@ -1027,10 +1027,29 @@ describe("gemini limits: usage limits act like the other providers", () => {
     }
     const res = await r.call();
     expect(res.headers.get("retry-after")).toBe("5");
-    expect(await res.text()).not.toContain("Resets at");
+    expect(await res.text()).toContain("Resets at");
     expect(r.who()).toEqual(["a", "b"]);
     expect(r.state.holdRowsOf("a", r.clock)).toMatchObject([{ providerRetry: { at: new Date(T0 + 45_000).toISOString(), source: "retry_info" } }]);
     expect(r.state.holdRowsOf("b", r.clock)).toMatchObject([{ providerRetry: { at: new Date(T0 + 5000).toISOString(), source: "retry_after" } }]);
+  });
+
+  // Owner rule, 2 Dec 2026: no custom "members held" error. The answer after a refusal in this request and the answer of a later
+  // request both carry the standard text; a request that finds every member held answers with the standard rate limit text and the real end of the hold.
+  test("every member burst-held: the standard rate limit answer with the hold's reset, never a custom held message", async () => {
+    const r = await rig(() => limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("45s")]));
+    const first = await r.call();
+    expect(first.status).toBe(429);
+    expect(r.who()).toEqual(["a", "b"]);
+    const second = await r.call();
+    expect(second.status).toBe(429);
+    expect(r.who()).toEqual(["a", "b"]); // nothing went upstream
+    const text = await second.text();
+    expect(text).not.toContain("held");
+    expect(text).not.toContain("retry shortly");
+    expect(text).toMatch(/You've hit your rate limit \(AIS gateway: .*\)\. Resets at /);
+    expect(text).toContain(new Date(T0 + 45_000).toISOString());
+    expect(second.headers.get("x-ais-gateway-error")).not.toBe("pool_members_held");
+    expect(Number(second.headers.get("retry-after"))).toBeGreaterThan(0);
   });
 
   test("a burst member's later reserve window lets another member's quota reset win", async () => {
@@ -1202,7 +1221,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(fresh.status).toBe(200);
     const soft = await r.call("gemini-4-neon");
     expect(soft.headers.get("retry-after")).toBe("50");
-    expect(await soft.text()).not.toContain("Resets at");
+    expect(await soft.text()).toMatch(/^.*You've hit your rate limit .*Resets at .*$/);
     expect(r.who()).toEqual(["a"]);
     expect(servingReads).toBe(2);
     expect(adminReads).toBe(1);
@@ -1237,7 +1256,7 @@ describe("gemini limits: usage limits act like the other providers", () => {
     r.readings.set("a", room(r.clock));
     const soft = await r.call("gemini-4-neon");
     expect(soft.headers.get("retry-after")).toBe("48");
-    expect(await soft.text()).not.toContain("Resets at");
+    expect(await soft.text()).toMatch(/^.*You've hit your rate limit .*Resets at .*$/);
     expect(r.who()).toEqual(["a"]);
     expect(r.state.holdRowsOf("a", r.clock)).toMatchObject([{
       kind: "rate", reason: "false_429", providerRetry: { at: new Date(T0 + 17_000).toISOString(), source: "retry_after" },
@@ -2170,7 +2189,7 @@ describe("gemini limits: errors reach the client and the console, never silently
     await r.call();
     expect(requestLog(r).length).toBe(1);
     expect(requestLog(r)[0]).toMatchObject({ http: 429 });
-    expect(String(requestLog(r)[0]!.reason ?? "")).toMatch(/provider_rate_limit|no-headroom|pool_members_held/);
+    expect(String(requestLog(r)[0]!.reason ?? "")).toMatch(/provider_rate_limit|no-headroom/);
   });
 });
 
@@ -2342,12 +2361,12 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
       expect(r.calls.map(modelOf)).toEqual(["gemini-lite-synthetic", "gemini-4-neon", "gemini-lite-synthetic"]);
     });
 
-    test("a short rate hold gives its own retry delay, not the 5-hour window's reset", async () => {
+    test("a short rate hold gives its own retry delay as the reset, not the 5-hour window's reset", async () => {
       const r = await rig((c) => (modelOf(c) === "gemini-lite-synthetic" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("20s")]) : ok("x")), { members: ["a"] });
       r.readings.set("a", under);
       const first = await r.call("gemini-lite-synthetic");
       expect(first.headers.get("retry-after")).toBe("20");
-      expect(((await first.json()) as { error: { message: string } }).error.message).not.toContain("Resets at");
+      expect(((await first.json()) as { error: { message: string } }).error.message).toContain(`Resets at ${new Date(T0 + 20_000).toISOString()}`);
     });
 
     test("a synced shared quota hold without local timing preserves its until reset time in geminiPoolLimit", async () => {

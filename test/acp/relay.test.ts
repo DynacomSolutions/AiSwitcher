@@ -541,7 +541,7 @@ describe("a usage limit shown as the final chat message (agy, board 24.507)", ()
 
   test("a rate limit text (a short hold of the pool) is read too", async () => {
     const { r, calls } = setup();
-    const rate = `You've hit your rate limit (AIS gateway: every pool member is briefly held; resets 19:01 ICT Tue 1 Dec, 12:01 GMT Tue 1 Dec). Resets at 2026-12-01T12:00:45.000Z.`;
+    const rate = `You've hit your rate limit (AIS gateway: no pool member has headroom below the reserve; resets 19:01 ICT Tue 1 Dec, 12:01 GMT Tue 1 Dec). Resets at 2026-12-01T12:00:45.000Z.`;
     const out = await turn(r, 3, [`⚠ ${rate}`]);
     expect(JSON.parse(out[0]!).error.message).toBe(rate);
     await settle();
