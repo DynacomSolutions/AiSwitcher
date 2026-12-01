@@ -36,6 +36,8 @@ export interface Row {
   /** Agent rows only: the session id, the account that served its latest request, and every account it used with turns and tokens by type. */
   sessionId?: string | null;
   activeIdentity?: string | null;
+  /** Agent rows only: the identity an idle agent pod started with, when its pool hides the account (the plugin reads it). */
+  sessionIdentity?: string | null;
   identities?: AgentIdentityLike[];
   /** Agent rows only: the gateway app and provider of the group and its running sessions. */
   app?: string;
@@ -424,12 +426,14 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
 const MAX_PADDING_ROWS = 200;
 
 /**
- * One idle agent pod as a panel row: a pod that runs but sent no request in the window. The pool and the identity follow the rule of
- * `agentRow` (an unknown route carries neither). `identitySource` `pod-idle` says that the pod list, not the gateway ledger, found it.
+ * One idle agent pod as a panel row: a pod that runs but sent no request in the window. The gateway served nothing for it, so no
+ * account is known: `activeIdentity` is always null. A pool agent has no `identity` either (the pod identity is only the name it
+ * started with, for example the pool), so the annotation goes in `sessionIdentity`. A pinned agent is direct: its identity is the
+ * pinned login, which the pod names. An unknown route carries neither. `identitySource` `pod-idle` says that the pod list found it.
  */
 function idleRow(a: GatewayAgentIdleDto, now: Date): Row {
-  const known = a.route !== "unknown";
-  const identity = known && a.identity !== "" ? a.identity : null;
+  const named = a.identity !== "" ? a.identity : null;
+  const identity = a.route === "pin" ? named : null;
   return {
     label: a.provider || "agent",
     detail: a.route === "pool" ? `${a.pool} / ${a.identity || "idle"} (idle)` : a.route === "pin" ? `${a.identity} (idle)` : "idle (route unknown)",
@@ -439,7 +443,8 @@ function idleRow(a: GatewayAgentIdleDto, now: Date): Row {
     pool: a.pool,
     identity,
     identitySource: "pod-idle",
-    activeIdentity: identity,
+    activeIdentity: null,
+    sessionIdentity: a.route === "pool" ? named : null,
     identities: [],
     app: a.app,
     provider: a.provider,

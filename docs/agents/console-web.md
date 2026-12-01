@@ -112,13 +112,16 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   and no tokens (`isModelRequestRow` in `src/server/gateway-agents.ts` skips it). A refusal that names no model looks the same and is not counted.
   The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
   Running pods (1 Dec 2026, trigger: Headlamp showed 9 agents while 13 to 14 agent-run pods ran): the ledgers list only agents with a
-  request in the window, but a waiting agent still runs. When the console runs in the cluster, `src/server/agent-pods.ts` lists the pods
-  of namespace `agents` (label `app.kubernetes.io/name=agent`, `status.phase=Running`) as METADATA only (`PartialObjectMetadataList`:
-  no spec, env or status), and `mergeAgentPods` makes each pod one agent. The match with the ledger is by COUNT per (gateway app,
-  provider), never by name: a session id is no pod name. Extra pods are idle rows (`identitySource` `pod-idle`, pool by the rule of
-  `agentRoute`, identity from the pod annotation); ledger agents with no pod (host agents) stay. A failed pod read (no RBAC, not in a
-  cluster, a cut pod list) and a cut session list never fail the count; they add a note to `gateway.notes` and to the panel summary.
-  The console service account needs `get` and `list` on `pods` in namespace `agents` (a Role in the `.cluster` agent-runtime chart).
+  request in the window, but a waiting agent still runs. When the console runs in the cluster and `AIS_AGENT_PODS_GROUP` names the
+  label group of the agent runtime (config, never a literal host name in the repo), `src/server/agent-pods.ts` lists the pods of
+  namespace `agents` (`app.kubernetes.io/name=agent`, `managed-by=agent-runtime`, provider not `exec`, `status.phase=Running`) as
+  METADATA only (`PartialObjectMetadataList`: no spec, env or status), and `mergeAgentPods` makes each pod one agent. The match with
+  the ledger is by COUNT per gateway APP, never by name and never by provider (a zcode or pi pod has another provider label than the
+  ledger rows of its app). Extra pods are idle rows (`identitySource` `pod-idle`, pool by the rule of `agentRoute`, provider of the
+  app; `activeIdentity` always null, a pool agent's pod identity in `sessionIdentity`); they add no identity or last-seen to their
+  group. Ledger agents with no pod (host agents) stay. A failed pod read (no RBAC, no group, a cut pod list) and a cut session list
+  never fail the count; they add a note to `gateway.notes` and to the panel summary. A console outside a cluster adds no note.
+  The console service account needs `list` on `pods` in namespace `agents` (a Role in the `.cluster` agent-runtime chart).
   The same summary note appears when the gateway app list cannot be read (every pool unknown). Padding rows for a cut session list stop at 200.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET

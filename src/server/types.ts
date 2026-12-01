@@ -101,10 +101,10 @@ export interface GatewayAgentGroupDto {
   sessions: number;
   /** How many of `sessions` are agents with no session id (counted once per account). */
   noSessionId: number;
-  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. */
+  /** The account that served the latest request of each session, with how many sessions it serves now. Most sessions first. Idle agent pods are not listed here. */
   identities: Array<{ identity: string; sessions: number }>;
-  /** The newest request of any session of this group, ISO 8601 UTC. */
-  lastSeen: string;
+  /** The newest request of any session of this group, ISO 8601 UTC. Null for a group of idle agent pods only (no request). */
+  lastSeen: string | null;
 }
 
 /** One account of a running agent session. */

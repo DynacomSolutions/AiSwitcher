@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AGENT_POD_LABEL_SELECTOR, createAgentPodsReader, podsFromMetadataList } from "../../src/server/agent-pods.ts";
+import { agentPodSelector, createAgentPodsReader, podsFromMetadataList } from "../../src/server/agent-pods.ts";
 import { AGENT_ACTIVE_RULE, AGENT_POD_RULE_SUFFIX, APPS_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
 import type { AgentPodsView } from "../../src/server/agent-pods.ts";
 import type { GatewayAppRoutesView, GatewayRecentUsageView, GatewaySessionsView } from "../../src/gateway/usage-view.ts";
@@ -9,9 +9,12 @@ import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
 const NOW = new Date("2026-12-01T02:00:00.000Z");
 const ago = (m: number): string => new Date(NOW.getTime() - m * 60_000).toISOString();
 
+/** A synthetic label group (RFC 6761 reserved name). The real group comes from deployment config. */
+const GROUP = "pods.example.test";
+
 /** One synthetic item of a Kubernetes PartialObjectMetadataList. */
 const item = (name: string, provider: string, app: string, identity: string, created: string, extra: Record<string, unknown> = {}) => ({
-  metadata: { name, creationTimestamp: created, labels: { "app.kubernetes.io/name": "agent", "agents.dynacom.dev/provider": provider }, annotations: { "agents.dynacom.dev/gateway-app": app, "agents.dynacom.dev/identity": identity }, ...extra },
+  metadata: { name, creationTimestamp: created, labels: { "app.kubernetes.io/name": "agent", [`${GROUP}/provider`]: provider }, annotations: { [`${GROUP}/gateway-app`]: app, [`${GROUP}/identity`]: identity }, ...extra },
 });
 
 describe("podsFromMetadataList", () => {
@@ -26,7 +29,7 @@ describe("podsFromMetadataList", () => {
         { metadata: { labels: {} } },
         null,
       ],
-    });
+    }, GROUP);
     expect(cut).toBe(false);
     expect(pods).toEqual([
       { app: "agents-claude", provider: "claude", identity: "swap", startedAt: ago(90) },
@@ -35,28 +38,32 @@ describe("podsFromMetadataList", () => {
   });
 
   test("a pod with no annotations still counts, with empty fields; a continue token marks the list as cut", () => {
-    const { pods, cut } = podsFromMetadataList({ metadata: { continue: "next-synthetic" }, items: [{ metadata: { name: "pod-x", creationTimestamp: ago(1) } }] });
+    const { pods, cut } = podsFromMetadataList({ metadata: { continue: "next-synthetic" }, items: [{ metadata: { name: "pod-x", creationTimestamp: ago(1) } }] }, GROUP);
     expect(pods).toEqual([{ app: "", provider: "", identity: "", startedAt: ago(1) }]);
     expect(cut).toBe(true);
-    expect(podsFromMetadataList(undefined)).toEqual({ pods: [], cut: false });
+    expect(podsFromMetadataList(undefined, GROUP)).toEqual({ pods: [], cut: false });
   });
 });
 
 describe("createAgentPodsReader", () => {
-  const env = { KUBERNETES_SERVICE_HOST: "10.0.0.1", KUBERNETES_SERVICE_PORT: "443" };
+  const env = { KUBERNETES_SERVICE_HOST: "192.0.2.1", KUBERNETES_SERVICE_PORT: "443", AIS_AGENT_PODS_GROUP: GROUP };
   const files = (p: string): string => (p.endsWith("/token") ? "SYNTHETIC_FIXTURE-token" : "SYNTHETIC_FIXTURE-ca");
 
-  test("outside a cluster it makes no request", async () => {
+  test("outside a cluster, or with no label group, it makes no request", async () => {
     let calls = 0;
     const read = createAgentPodsReader({ env: {}, readFile: files, fetch: async () => { calls += 1; return new Response("{}"); } });
-    expect(await read()).toEqual({ configured: false });
+    expect(await read()).toEqual({ configured: false, reason: "not-in-cluster" });
+    // In a cluster with no label group: no read, and a reason that the panel notes.
+    const { AIS_AGENT_PODS_GROUP: _unused, ...noGroupEnv } = env;
+    const noGroup = createAgentPodsReader({ env: noGroupEnv, readFile: files, fetch: async () => { calls += 1; return new Response("{}"); } });
+    expect(await noGroup()).toEqual({ configured: false, reason: "no-group" });
     // The service account files are missing too.
     const noFiles = createAgentPodsReader({ env, readFile: () => { throw new Error("ENOENT"); }, fetch: async () => { calls += 1; return new Response("{}"); } });
-    expect(await noFiles()).toEqual({ configured: false });
+    expect(await noFiles()).toEqual({ configured: false, reason: "not-in-cluster" });
     expect(calls).toBe(0);
   });
 
-  test("it asks for metadata of Running pods with the agent label in the agents namespace", async () => {
+  test("it asks for metadata of Running agent-runtime pods in the agents namespace and leaves exec pods out", async () => {
     const seen: Array<{ url: string; accept: string; auth: string }> = [];
     const read = createAgentPodsReader({
       env,
@@ -71,19 +78,20 @@ describe("createAgentPodsReader", () => {
     expect(view).toEqual({ configured: true, cut: false, pods: [{ app: "agents-codex", provider: "codex", identity: "codex-pool", startedAt: ago(3) }] });
     const url = new URL(seen[0]!.url);
     expect(url.pathname).toBe("/api/v1/namespaces/agents/pods");
-    expect(url.searchParams.get("labelSelector")).toBe(AGENT_POD_LABEL_SELECTOR);
+    expect(url.searchParams.get("labelSelector")).toBe(agentPodSelector(GROUP));
+    expect(url.searchParams.get("labelSelector")).toBe(`app.kubernetes.io/name=agent,app.kubernetes.io/managed-by=agent-runtime,${GROUP}/provider!=exec`);
     expect(url.searchParams.get("fieldSelector")).toBe("status.phase=Running");
     expect(seen[0]!.accept).toContain("as=PartialObjectMetadataList;g=meta.k8s.io;v=v1");
     expect(seen[0]!.auth).toBe("Bearer SYNTHETIC_FIXTURE-token");
   });
 
   test("a refusal or a network error is an error view with a short reason, never a throw or a leak", async () => {
-    const denied = createAgentPodsReader({ env, readFile: files, fetch: async () => new Response('{"message":"forbidden for 10.9.9.9"}', { status: 403 }) });
+    const denied = createAgentPodsReader({ env, readFile: files, fetch: async () => new Response('{"message":"forbidden for 192.0.2.9"}', { status: 403 }) });
     expect(await denied()).toEqual({ configured: true, cut: false, pods: [], error: "access denied by the cluster" });
-    const down = createAgentPodsReader({ env, readFile: files, fetch: async () => { throw new Error("connect ECONNREFUSED 10.9.9.9:443"); } });
+    const down = createAgentPodsReader({ env, readFile: files, fetch: async () => { throw new Error("connect ECONNREFUSED 192.0.2.9:443"); } });
     const view = await down();
     expect(view).toEqual({ configured: true, cut: false, pods: [], error: "unreachable" });
-    expect(JSON.stringify(view)).not.toContain("10.9.9.9");
+    expect(JSON.stringify(view)).not.toContain("192.0.2.9");
     const broken = createAgentPodsReader({ env, readFile: files, fetch: async () => new Response("not json") });
     expect(await broken()).toMatchObject({ error: "unreachable" });
   });
@@ -95,7 +103,12 @@ const sessionRow = (key: string, app: string, provider: string, identity: string
 } as unknown as SessionUsage);
 const sessionsView = (sessions: SessionUsage[], over: Partial<GatewaySessionsView> = {}): GatewaySessionsView => ({ configured: true, sessions, ...over });
 const NO_REQUESTS: GatewayRecentUsageView = { configured: true, rows: [] };
-const APPS: GatewayAppRoutesView = { configured: true, routes: new Map([["agents-claude", "pool"], ["agents-codex", "pool"], ["agents-gemini", "pool"], ["t3-claude-solo", "pin"]]) };
+const APPS: GatewayAppRoutesView = {
+  configured: true,
+  routes: new Map([["agents-claude", "pool"], ["agents-codex", "pool"], ["agents-gemini", "pool"], ["t3-claude-solo", "pin"], ["t3-zai-synthetic", "pin"], ["t3-claude-kimi-synthetic", "pin"]]),
+  // The provider of each app is the provider of its ledger rows. It can differ from the provider label of a pod.
+  providers: new Map([["agents-claude", "claude"], ["agents-codex", "codex"], ["agents-gemini", "gemini"], ["t3-claude-solo", "claude"], ["t3-zai-synthetic", "zai"], ["t3-claude-kimi-synthetic", "kimi"]]),
+};
 const podsOf = (...p: Array<[string, string, string, string]>): AgentPodsView => ({ configured: true, cut: false, pods: p.map(([provider, app, identity, startedAt]) => ({ provider, app, identity, startedAt })) });
 
 describe("mergeAgentPods: every running pod is an agent", () => {
@@ -127,21 +140,42 @@ describe("mergeAgentPods: every running pod is an agent", () => {
       { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agents-gemini", startedAt: ago(40) },
     ]);
     expect(merged.rule).toBe(AGENT_ACTIVE_RULE + AGENT_POD_RULE_SUFFIX);
-    // The groups add up to the total.
+    // The groups add up to the total. An idle pod adds no identity and no last-seen time to its group.
     expect(merged.groups.reduce((n, g) => n + g.sessions, 0)).toBe(merged.total as number);
-    expect(merged.groups.find((g) => g.app === "agents-gemini")).toMatchObject({ sessions: 2, identities: [{ identity: "pool", sessions: 2 }] });
+    expect(merged.groups.find((g) => g.app === "agents-gemini")).toEqual({ app: "agents-gemini", provider: "gemini", sessions: 2, noSessionId: 0, identities: [], lastSeen: null });
+    expect(merged.groups.find((g) => g.app === "agents-claude")?.identities).toEqual([{ identity: "alice", sessions: 2 }]);
+    expect(merged.groups.find((g) => g.app === "agents-claude")?.lastSeen).toBe(ago(1));
     expect(merged.groups.find((g) => g.app === "agents-claude")).toMatchObject({ sessions: 3 });
   });
 
-  test("no double count: as many pods as ledger agents of an app and provider add nothing, and fewer pods never remove a ledger agent", () => {
+  test("no double count: as many pods as ledger agents of an app add nothing, and fewer pods never remove a ledger agent", () => {
     const same = mergeAgentPods(ledger, podsOf(["claude", "agents-claude", "swap", ago(9)], ["claude", "agents-claude", "swap", ago(8)]), APPS);
     expect(same.total).toBe(3);
     expect(same.idle).toEqual([]);
     const fewer = mergeAgentPods(ledger, podsOf(["claude", "agents-claude", "swap", ago(9)]), APPS);
     expect(fewer.total).toBe(3);
     expect(fewer.sessions).toHaveLength(3);
-    // The same app under another provider is another key.
-    expect(mergeAgentPods(ledger, podsOf(["codex", "agents-claude", "x", ago(9)]), APPS).total).toBe(4);
+    // The match is by app: another provider label on a pod of the same app is still that app's pod.
+    expect(mergeAgentPods(ledger, podsOf(["codex", "agents-claude", "x", ago(9)], ["codex", "agents-claude", "x", ago(8)]), APPS).total).toBe(3);
+  });
+
+  test("a zcode pod on a Z.ai app and a pi pod on a Claude style app match their ledger agents by app, whatever the pod provider label says", () => {
+    // The ledger names the provider of the app (zai, kimi). The pods carry the provider of the tool (zcode, pi).
+    const l = summariseGatewayAgents(sessionsView([sessionRow("sess-z-synthetic", "t3-zai-synthetic", "zai", "zed", 1), sessionRow("sess-k-synthetic", "t3-claude-kimi-synthetic", "kimi", "kay", 2)]), NOW, NO_REQUESTS, APPS);
+    expect(l.total).toBe(2);
+    const matched = mergeAgentPods(l, podsOf(["zcode", "t3-zai-synthetic", "zed", ago(9)], ["pi", "t3-claude-kimi-synthetic", "kay", ago(8)]), APPS);
+    expect(matched.total).toBe(2);
+    expect(matched.idle).toEqual([]);
+    // A second zcode pod on the same app is idle, and it takes the provider of the app (zai), so its group is the ledger group.
+    const more = mergeAgentPods(l, podsOf(["zcode", "t3-zai-synthetic", "zed", ago(9)], ["zcode", "t3-zai-synthetic", "zed", ago(7)]), APPS);
+    expect(more.total).toBe(3);
+    expect(more.idle).toEqual([{ app: "t3-zai-synthetic", provider: "zai", identity: "zed", route: "pin", pool: null, startedAt: ago(7) }]);
+    expect(more.groups.filter((g) => g.app === "t3-zai-synthetic")).toHaveLength(1);
+    expect(more.groups.find((g) => g.app === "t3-zai-synthetic")).toMatchObject({ provider: "zai", sessions: 2 });
+    // An app that the list does not hold: the pod label gives the provider.
+    expect(mergeAgentPods(l, podsOf(["zcode", "t3-other-synthetic", "x", ago(7)]), APPS).idle[0]).toMatchObject({ provider: "zcode", route: "unknown" });
+    // Without a readable app list the provider also comes from the pod label.
+    expect(mergeAgentPods(l, podsOf(["pi", "t3-claude-kimi-synthetic", "kay", ago(9)], ["pi", "t3-claude-kimi-synthetic", "kay", ago(8)]), { configured: true, routes: new Map(), error: "admin unreachable" }).idle[0]).toMatchObject({ provider: "pi" });
   });
 
   test("an idle pod of a pinned app is direct; with no readable app list it is never shown as direct; a pod with no annotations is idle with no route", () => {
@@ -157,8 +191,9 @@ describe("mergeAgentPods: every running pod is an agent", () => {
   test("a failed or missing pod list keeps the ledger count and adds a note", () => {
     const failed = mergeAgentPods(ledger, { configured: true, pods: [], cut: false, error: "access denied by the cluster" }, APPS);
     expect(failed).toMatchObject({ total: 3, idle: [], notes: ["agent pods not read: access denied by the cluster"] });
-    const outside = mergeAgentPods(ledger, { configured: false }, APPS);
-    expect(outside).toMatchObject({ total: 3, notes: ["agent pods not read: not running in a cluster"] });
+    // Outside a cluster the console says nothing. In a cluster with no label group it says so.
+    expect(mergeAgentPods(ledger, { configured: false, reason: "not-in-cluster" }, APPS)).toMatchObject({ total: 3, notes: [] });
+    expect(mergeAgentPods(ledger, { configured: false, reason: "no-group" }, APPS)).toMatchObject({ total: 3, notes: ["agent pods not read: no pod label group configured"] });
     const cut = mergeAgentPods(ledger, { configured: true, cut: true, pods: [] }, APPS);
     expect(cut.notes).toEqual(["agent pod list cut: some pods are not counted"]);
   });
@@ -221,9 +256,16 @@ describe("the agents panel with pods", () => {
     expect(model.summary).toBe(`2 agents running (${AGENT_ACTIVE_RULE}${AGENT_POD_RULE_SUFFIX})`);
     expect(model.rows).toHaveLength(2);
     expect(model.rows[0]).toMatchObject({ pool: "agents-claude", identity: "alice", identitySource: "gateway-session" });
-    expect(model.rows[1]).toMatchObject({ tool: "claude", pool: "agents-claude", identity: "swap", activeIdentity: "swap", identitySource: "pod-idle", app: "agents-claude", provider: "claude", route: "pool", value: "8m", lastRequest: "-", detail: "agents-claude / swap (idle)" });
+    expect(model.rows[1]).toMatchObject({ tool: "claude", pool: "agents-claude", identity: null, activeIdentity: null, sessionIdentity: "swap", identitySource: "pod-idle", app: "agents-claude", provider: "claude", route: "pool", value: "8m", lastRequest: "-", detail: "agents-claude / swap (idle)" });
     expect(model.tables![0]!.rows).toHaveLength(2);
     expect(model.stats).toEqual([{ label: "claude", value: "2", status: "ok" }]);
+  });
+
+  test("an idle pinned pod keeps its login as identity; the active account is never set for an idle pod", async () => {
+    const dto = mergeAgentPods(summariseGatewayAgents(sessionsView([]), NOW, NO_REQUESTS, APPS), podsOf(["claude", "t3-claude-solo", "solo", ago(8)], ["gemini", "agents-gemini", "pool", ago(7)]), APPS);
+    const model = await panelOf(dto);
+    expect(model.rows.find((r) => r.app === "t3-claude-solo")).toMatchObject({ pool: null, identity: "solo", activeIdentity: null, sessionIdentity: null, route: "pin", detail: "solo (idle)" });
+    expect(model.rows.find((r) => r.app === "agents-gemini")).toMatchObject({ pool: "agents-gemini", identity: null, activeIdentity: null, sessionIdentity: "pool" });
   });
 
   test("notes follow the summary: a failed pod list and an unreadable app list", async () => {

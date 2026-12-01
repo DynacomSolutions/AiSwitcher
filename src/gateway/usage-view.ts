@@ -208,7 +208,21 @@ export interface GatewayAppRoutesView {
   configured: boolean;
   /** App name to how the gateway routes it: "pool" (a pool of logins) or "pin" (one login). Apps with an unreadable target are left out. */
   routes: Map<string, "pool" | "pin">;
+  /** App name to the provider of the app, which is the provider that the ledger rows of the app carry. Absent when not read. */
+  providers?: Map<string, string>;
   error?: string;
+}
+
+/** Maps the admin `GET /apps` body to the provider of each app. Entries with no name or provider are dropped. */
+export function mapGatewayAppProviders(json: unknown): Map<string, string> {
+  const list = (json as { apps?: unknown } | null | undefined)?.apps;
+  const out = new Map<string, string>();
+  if (!Array.isArray(list)) return out;
+  for (const raw of list) {
+    const r = raw as Record<string, unknown> | null;
+    if (r && typeof r.name === "string" && r.name !== "" && typeof r.provider === "string" && r.provider !== "") out.set(r.name, r.provider);
+  }
+  return out;
 }
 
 /** Maps the admin `GET /apps` body to routes, dropping malformed entries. */
@@ -234,7 +248,8 @@ export async function loadGatewayAppRoutes(deps: LoadGatewayUsageDeps = {}): Pro
   try {
     const res = await doFetch(`${url.replace(/\/+$/, "")}/apps`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000) });
     if (!res.ok) return { configured: true, routes: new Map(), error: `admin answered ${res.status}` };
-    return { configured: true, routes: mapGatewayAppRoutes(await res.json()) };
+    const body = await res.json();
+    return { configured: true, routes: mapGatewayAppRoutes(body), providers: mapGatewayAppProviders(body) };
   } catch {
     return { configured: true, routes: new Map(), error: "admin unreachable" };
   }

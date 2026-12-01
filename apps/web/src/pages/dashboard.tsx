@@ -88,13 +88,14 @@ function GatewayAgentsCard({ query }: { query: ReturnType<typeof useProcessesQue
                 </TableCell>
                 <TableCell className="text-right tabular-nums">{g.sessions}</TableCell>
                 <TableCell className="text-xs">
-                  <RelativeTime iso={g.lastSeen} />
+                  {g.lastSeen ? <RelativeTime iso={g.lastSeen} /> : "-"}
                 </TableCell>
               </TableRow>
             ))}
           </TableBody>
         </Table>
       )}
+      {(gateway.notes ?? []).length > 0 ? <p className="text-xs text-muted-foreground">{(gateway.notes ?? []).join("; ")}</p> : null}
       {gateway.truncated ? (
         <p className="text-xs text-muted-foreground">The gateway cut its session list. The total is complete; the table shows the newest sessions.</p>
       ) : null}

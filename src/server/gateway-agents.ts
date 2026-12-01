@@ -235,38 +235,43 @@ export const AGENT_POD_RULE_SUFFIX = ", plus one per running agent pod with no r
 /**
  * Adds the running agent pods that the ledgers do not show. Every running pod is an agent, also one that waits and sent no request.
  *
- * Matching rule. A pod names its gateway app (annotation) and its provider (label). A ledger agent (a session, or an agent with no
- * session id) names its app and provider too. The ledger cannot name its pod: a session id is not a pod name. So the match is by
- * COUNT per (app, provider): with P pods and L ledger agents of that key, the first min(P, L) pods are the ledger agents and the
+ * Matching rule. A pod names its gateway app (annotation). A ledger agent (a session, or an agent with no session id) names its app
+ * too. The ledger cannot name its pod: a session id is not a pod name. The match is by COUNT per gateway APP, never by provider: the
+ * provider label of a pod can differ from the provider of the app in the ledger (a zcode pod on a Z.ai app, a pi pod on an app of
+ * another provider). With P pods and L ledger agents of an app, the first min(P, L) pods (oldest first) are the ledger agents and the
  * other P - L pods are idle. The total grows by P - L when P is larger and by nothing otherwise, so nothing is counted twice. Ledger
- * agents of a key with fewer pods (agents on a host, which run in no pod) stay: they are never removed. Which pods of a key are
- * listed idle is arbitrary (the newest, as the pod list is sorted by age); the count is exact when each key's ledger agents run
- * in pods. A host agent of the same app and provider as an idle pod can hide that pod (a floor, like the no-session-id count). A pod
- * with no gateway-app annotation has the key ("", provider), which no ledger agent has: it is idle.
+ * agents of an app with fewer pods (agents on a host, which run in no pod) stay: they are never removed. Which pods of an app are
+ * listed idle is arbitrary (the newest); the count is exact when each ledger agent runs in a pod. A host agent of the same app as
+ * an idle pod can hide that pod (a floor, like the no-session-id count). A pod with no gateway-app annotation never matches: it is idle.
  *
- * Not merged, with a note: a failed or missing pod read (the count stays as the ledgers give it), and a cut session list (the
- * listed sessions are then only some of the ledger agents, so the match would count a pod twice).
+ * An idle agent has the provider of its app from the app list (the provider that the ledger rows of the app carry). Only when the app
+ * list does not hold the app does the pod label give the provider. An idle agent adds no identity to its group and no last-seen time:
+ * the gateway served no request of it, and the identity of the pod is the one it started with, not an account that served a request.
+ *
+ * Not merged, with a note: a failed pod read (the count stays as the ledgers give it), and a cut session list (the listed sessions
+ * are then only some of the ledger agents, so the match would count a pod twice). A console outside a cluster says nothing.
  */
 export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?: GatewayAppRoutesView): GatewayAgentsDto {
   if (dto.total === null) return dto;
-  if (!pods.configured) return { ...dto, notes: [...dto.notes, "agent pods not read: not running in a cluster"] };
+  if (!pods.configured) return pods.reason === "no-group" ? { ...dto, notes: [...dto.notes, "agent pods not read: no pod label group configured"] } : dto;
   if (pods.error !== undefined) return { ...dto, notes: [...dto.notes, `agent pods not read: ${pods.error}`] };
   const notes = [...dto.notes];
   if (dto.truncated) return { ...dto, notes: [...notes, "agent pods not matched: the gateway cut its session list"] };
   if (pods.cut) notes.push("agent pod list cut: some pods are not counted");
 
   const ledger = new Map<string, number>();
-  for (const s of dto.sessions) ledger.set(`${s.app}\u0000${s.provider}`, (ledger.get(`${s.app}\u0000${s.provider}`) ?? 0) + 1);
-  // Per key, the first `ledger` pods are taken as the ledger agents; the rest are idle.
+  for (const s of dto.sessions) ledger.set(s.app, (ledger.get(s.app) ?? 0) + 1);
+  // Per app, the first `ledger` pods are taken as the ledger agents; the rest are idle.
   const seen = new Map<string, number>();
   const idle: GatewayAgentIdleDto[] = [];
   for (const pod of pods.pods) {
-    const key = `${pod.app}\u0000${pod.provider}`;
-    const n = (seen.get(key) ?? 0) + 1;
-    seen.set(key, n);
-    if (n <= (ledger.get(key) ?? 0)) continue;
-    const route = agentRoute(pod.app, apps);
-    idle.push({ app: pod.app, provider: pod.provider, identity: pod.identity, ...route, startedAt: pod.startedAt });
+    if (pod.app !== "") {
+      const n = (seen.get(pod.app) ?? 0) + 1;
+      seen.set(pod.app, n);
+      if (n <= (ledger.get(pod.app) ?? 0)) continue;
+    }
+    const provider = apps?.providers?.get(pod.app) ?? pod.provider;
+    idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt });
   }
   if (idle.length === 0) return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, notes };
 
@@ -274,16 +279,11 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
   for (const a of idle) {
     let g = groups.find((x) => x.app === a.app && x.provider === a.provider);
     if (!g) {
-      g = { app: a.app, provider: a.provider, sessions: 0, noSessionId: 0, identities: [], lastSeen: a.startedAt };
+      g = { app: a.app, provider: a.provider, sessions: 0, noSessionId: 0, identities: [], lastSeen: null };
       groups.push(g);
     }
     g.sessions += 1;
-    const who = g.identities.find((i) => i.identity === a.identity);
-    if (who) who.sessions += 1;
-    else g.identities.push({ identity: a.identity, sessions: 1 });
-    if (Date.parse(a.startedAt) > Date.parse(g.lastSeen)) g.lastSeen = a.startedAt;
   }
-  for (const g of groups) g.identities.sort((a, b) => b.sessions - a.sessions || a.identity.localeCompare(b.identity));
   groups.sort((a, b) => b.sessions - a.sessions || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider));
   return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, total: dto.total + idle.length, groups, idle, notes };
 }

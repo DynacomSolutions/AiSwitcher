@@ -10,14 +10,24 @@ import { inClusterKube, reasonCode } from "../gateway/chat/kube-http.ts";
  * labels and annotations below are read, and no other field leaves this module. The server filters on the label and on
  * `status.phase=Running`. A pod that is being deleted (`deletionTimestamp`) is skipped: it is leaving.
  *
- * Names (verified on a live agent pod, 1 Dec 2026): the label `app.kubernetes.io/name=agent` marks an agent-run pod. The constants
- * below name the provider label and the gateway-app and identity annotations that the agent runtime sets on each pod.
+ * Names (verified on a live agent pod, 1 Dec 2026): `app.kubernetes.io/name=agent` and `app.kubernetes.io/managed-by=agent-runtime`
+ * mark an agent-run pod of the agent runtime. The runtime also sets a provider label and the gateway-app and identity annotations
+ * under its own label group. The group is deployment config (`AIS_AGENT_PODS_GROUP`), the same way the gateway chat takes its group
+ * (`AIS_GATEWAY_CHAT_GROUP`): the repository holds no host name. Without it no pod is read, and the panel says so. A pod whose
+ * provider label is `exec` is a one-off command pod, not an agent: the selector leaves it out.
  */
 export const AGENT_POD_NAMESPACE = "agents";
-export const AGENT_POD_LABEL_SELECTOR = "app.kubernetes.io/name=agent";
-export const POD_PROVIDER_LABEL = "agents.dynacom.dev/provider";
-export const POD_APP_ANNOTATION = "agents.dynacom.dev/gateway-app";
-export const POD_IDENTITY_ANNOTATION = "agents.dynacom.dev/identity";
+export const AGENT_POD_GROUP_ENV = "AIS_AGENT_PODS_GROUP";
+/** The suffixes under the label group. */
+export const POD_PROVIDER_LABEL_SUFFIX = "provider";
+export const POD_APP_ANNOTATION_SUFFIX = "gateway-app";
+export const POD_IDENTITY_ANNOTATION_SUFFIX = "identity";
+
+/** The label selector of agent pods, with the exec pods left out. */
+export function agentPodSelector(group: string): string {
+  return `app.kubernetes.io/name=agent,app.kubernetes.io/managed-by=agent-runtime,${group}/${POD_PROVIDER_LABEL_SUFFIX}!=exec`;
+}
+
 const METADATA_ACCEPT = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json";
 /** One page. A larger answer sets `cut`: the console never reads the next page. A cut list is noted, never silently smaller. */
 const PAGE_LIMIT = 500;
@@ -35,10 +45,11 @@ export interface AgentPod {
 }
 
 /**
- * `configured: false`: the console does not run in a cluster, so no read was tried.
+ * `configured: false`: no read was tried. `reason` "not-in-cluster" (the console is not in a cluster: nothing to say) or "no-group"
+ * (in a cluster, but `AIS_AGENT_PODS_GROUP` is not set: the panel notes it).
  * `error`: the read failed (no RBAC, an unreachable API). A short code only, never a token, an address or a body.
  */
-export type AgentPodsView = { configured: false } | { configured: true; pods: AgentPod[]; cut: boolean; error?: string };
+export type AgentPodsView = { configured: false; reason: "not-in-cluster" | "no-group" } | { configured: true; pods: AgentPod[]; cut: boolean; error?: string };
 
 export interface AgentPodsReaderDeps {
   env?: NodeJS.ProcessEnv;
@@ -47,7 +58,7 @@ export interface AgentPodsReaderDeps {
 }
 
 /** Maps the items of a metadata list to pods. Items without a name or with a deletion time are dropped. Exported for tests. */
-export function podsFromMetadataList(body: unknown): { pods: AgentPod[]; cut: boolean } {
+export function podsFromMetadataList(body: unknown, group: string): { pods: AgentPod[]; cut: boolean } {
   const list = (body ?? {}) as { metadata?: { continue?: unknown }; items?: unknown };
   const items = Array.isArray(list.items) ? list.items : [];
   const pods: AgentPod[] = [];
@@ -58,9 +69,9 @@ export function podsFromMetadataList(body: unknown): { pods: AgentPod[]; cut: bo
     const annotations = (meta.annotations ?? {}) as Record<string, unknown>;
     const text = (v: unknown): string => (typeof v === "string" ? v : "");
     pods.push({
-      app: text(annotations[POD_APP_ANNOTATION]),
-      provider: text(labels[POD_PROVIDER_LABEL]),
-      identity: text(annotations[POD_IDENTITY_ANNOTATION]),
+      app: text(annotations[`${group}/${POD_APP_ANNOTATION_SUFFIX}`]),
+      provider: text(labels[`${group}/${POD_PROVIDER_LABEL_SUFFIX}`]),
+      identity: text(annotations[`${group}/${POD_IDENTITY_ANNOTATION_SUFFIX}`]),
       startedAt: text(meta.creationTimestamp),
     });
   }
@@ -82,10 +93,12 @@ export function createAgentPodsReader(deps: AgentPodsReaderDeps = {}): () => Pro
     try {
       kube = inClusterKube(env, readFile);
     } catch {
-      return { configured: false };
+      return { configured: false, reason: "not-in-cluster" };
     }
+    const group = env[AGENT_POD_GROUP_ENV]?.trim();
+    if (!group) return { configured: false, reason: "no-group" };
     try {
-      const query = new URLSearchParams({ labelSelector: AGENT_POD_LABEL_SELECTOR, fieldSelector: "status.phase=Running", limit: String(PAGE_LIMIT) });
+      const query = new URLSearchParams({ labelSelector: agentPodSelector(group), fieldSelector: "status.phase=Running", limit: String(PAGE_LIMIT) });
       const init = {
         method: "GET",
         headers: { Authorization: `Bearer ${kube.token()}`, Accept: METADATA_ACCEPT },
@@ -97,7 +110,7 @@ export function createAgentPodsReader(deps: AgentPodsReaderDeps = {}): () => Pro
         await res.body?.cancel().catch(() => undefined);
         return { configured: true, pods: [], cut: false, error: res.status === 403 || res.status === 401 ? "access denied by the cluster" : `HTTP ${res.status}` };
       }
-      const { pods, cut } = podsFromMetadataList(await res.json());
+      const { pods, cut } = podsFromMetadataList(await res.json(), group);
       return { configured: true, pods, cut };
     } catch (e) {
       return { configured: true, pods: [], cut: false, error: reasonCode((e as { name?: string })?.name) === "TimeoutError" ? "timeout" : "unreachable" };
