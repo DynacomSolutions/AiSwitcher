@@ -86,6 +86,13 @@ export interface RelayOptions {
    * Undefined result: no change. For Kimi Code, ZCode and glm-acp-agent (src/browser/clients.ts).
    */
   browserEntry?: (session: { cwd?: string }) => Record<string, unknown> | undefined;
+  /**
+   * The agent shows a usage limit as a chat message and ends the turn with `end_turn` (agy, measured 1 Dec 2026, 1.5.20:
+   * `agent_message_chunk` "⚠ You've hit your usage limit (...). Resets at <ISO>Z." then `{"stopReason":"end_turn"}`).
+   * When the final message of a turn is such a text, the turn becomes a JSON-RPC error (so T3 never records it as
+   * completed) and the thread is snoozed and woken at the reset (limit-snooze.ts). On for agy only.
+   */
+  limitInMessage?: boolean;
 }
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
@@ -102,6 +109,17 @@ export function inTurnLimitNotice(resetIso: string): string {
 /** A permission answer quicker than this came from the client's mode, not from a person. */
 export const AUTO_ANSWER_MS = 250;
 const MESSAGE_MAX = 500;
+const MESSAGE_TAIL_MAX = 2000;
+/** The last line of a turn's message text: an optional warning sign, the gateway's limit sentence and its reset. */
+const LIMIT_LINE = /(?:^|\n)[ \t]*(?:⚠\uFE0F?[ \t]*)?(You['’]ve hit your [^\n]*\bResets at \d{4}-\d{2}-\d{2}T[\d:.]+Z\.)[ \t]*$/u;
+
+/** The usage-limit sentence that ends `tail` (the message text of one turn), or undefined. */
+export function limitTextAtEnd(tail: string | undefined): string | undefined {
+  if (tail === undefined) return undefined;
+  const m = LIMIT_LINE.exec(tail.trimEnd());
+  const text = m?.[1];
+  return text !== undefined && isLimitFailure({ text }) ? text : undefined;
+}
 
 /** Session updates that are output of the turn (text, thinking, tools, a plan). */
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
@@ -184,6 +202,8 @@ export class AcpRelay {
   /** The T3 MCP endpoint of a `session/new` request, until its answer gives the session id. */
   /** The latest `Resets at <ISO>Z` text seen in a session's message chunks (Grok shows its limit text there). */
   private readonly lastResetText = new Map<string, string>();
+  /** The tail of the message text of each session's open prompt (`limitInMessage` only). */
+  private readonly messageTail = new Map<string, string>();
   private readonly newSessions = new Map<string, McpEndpoint>();
   /** Question forms rewritten for the client, by request id, until the client answers. */
   private readonly forms = new Map<string, FormMap>();
@@ -295,6 +315,7 @@ export class AcpRelay {
     } catch {
       mark = undefined;
     }
+    this.messageTail.delete(sessionId);
     this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
   }
 
@@ -402,6 +423,10 @@ export class AcpRelay {
       const params = obj(msg.params);
       const kind = obj(params?.update)?.sessionUpdate;
       const sessionId = str(params?.sessionId);
+      if (this.opts.limitInMessage && sessionId !== undefined && kind === "agent_message_chunk" && this.promptOpen(sessionId)) {
+        const chunk = obj(obj(params?.update)?.content)?.text;
+        if (typeof chunk === "string") this.messageTail.set(sessionId, ((this.messageTail.get(sessionId) ?? "") + chunk).slice(-MESSAGE_TAIL_MAX));
+      }
       if (this.opts.limit && sessionId !== undefined && kind === "agent_message_chunk") {
         const text = str(obj(obj(params?.update)?.content)?.text);
         const found = text !== undefined ? /Resets at \d{4}-\d{2}-\d{2}T[\d:.]+Z/.exec(text)?.[0] : undefined;
@@ -451,7 +476,18 @@ export class AcpRelay {
       this.opts.log?.(`acp-relay: prompt error given its reason (code ${String(described.code)})`);
       return [JSON.stringify({ ...msg, error: described })];
     }
+    const tail = this.messageTail.get(prompt.sessionId);
+    if (!this.promptOpen(prompt.sessionId)) this.messageTail.delete(prompt.sessionId);
     if (obj(msg.result)?.stopReason !== "end_turn") return [line];
+
+    const limitText = this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
+    if (limitText !== undefined) {
+      this.limitFailure(prompt.sessionId, limitText, 429);
+      this.opts.log?.("acp-relay: a usage limit shown as the final message, the turn is reported as an error");
+      const resetAt = resetFromText(limitText, this.now())?.toISOString();
+      const data = { source: ERROR_SOURCE, code: "usage_limit", status: 429, retryable: true, ...(resetAt !== undefined ? { resetAt } : {}) };
+      return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: redactText(limitText, MESSAGE_MAX), data } })];
+    }
 
     let outcome: TurnOutcome;
     try {

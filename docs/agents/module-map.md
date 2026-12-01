@@ -139,6 +139,7 @@ src/
                           from `data`, an empty turn gets a notice; every other line unchanged),
                           browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
+                          limit-snooze.ts snoozes and resumes a limited thread through T3's MCP tools; relay.ts option `limitInMessage` (agy only) reads a limit shown as the final chat message (gateway.md, "Gemini (agy) usage limit"),
                           question-form.ts rewrites a ZCode or Kimi Code `elicitation/create`
                           question form so T3 0.1.7's card shows `enum` buttons (it ignores `oneOf`,
                           and effect-acp strips `enum` from an array field, so a Kimi multi-select
