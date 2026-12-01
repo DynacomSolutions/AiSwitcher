@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
-import { loadGatewayRecentUsage, loadGatewaySessions, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
 import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, createGatewayAgentsSource, summariseGatewayAgents } from "../../src/server/gateway-agents.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
@@ -363,7 +363,8 @@ describe("agents with no session id", () => {
   });
 
   test("the API and the widget give the same number and say how many have no session id", async () => {
-    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => requests });
+    const apps = async () => ({ configured: true, routes: new Map<string, "pool" | "pin">([["agents-claude", "pool"], ["t3-codex-a", "pin"]]) });
+    const gatewayAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => requests, apps });
     const widgets = new WidgetService({
       limits: async () => ({ results: [] }),
       auth: async () => ({ entries: [] }),
@@ -377,18 +378,83 @@ describe("agents with no session id", () => {
     expect(api.gateway.total).toBe(7);
     expect(api.gateway.noSessionId).toBe(5);
     expect(panel.summary).toBe(`7 agents running (${AGENT_ACTIVE_RULE})`);
-    expect(panel.rows.reduce((n, r) => n + (r.sessions ?? 0), 0)).toBe(7);
-    const codex = panel.rows.find((r) => r.app === "t3-codex-a")!;
-    expect(codex).toMatchObject({ value: "2", sessions: 2 });
-    expect(codex.detail).toBe("carol 1, dave 1 (2 with no session id)");
-    const claude = panel.rows.find((r) => r.app === "agents-claude")!;
-    expect(claude.detail).toBe("personal 2");
+    // One row per agent: the row count is the total.
+    expect(panel.rows).toHaveLength(7);
+    expect(panel.tables![0]!.rows).toHaveLength(7);
+    const codex = panel.rows.filter((r) => r.app === "t3-codex-a");
+    expect(codex).toHaveLength(2);
+    expect(codex.every((r) => r.identitySource === "gateway-ledger")).toBe(true);
+    expect(codex.map((r) => r.identity).sort()).toEqual(["carol", "dave"]);
+    // The pool comes from the app route: a pool app gives its name, a pinned app gives none.
+    expect(codex.map((r) => [r.pool, r.route])).toEqual([[null, "pin"], [null, "pin"]]);
+    const claude = panel.rows.filter((r) => r.app === "agents-claude");
+    expect(claude.map((r) => [r.pool, r.identity, r.route])).toEqual([["agents-claude", "personal", "pool"], ["agents-claude", "personal", "pool"]]);
     // The ledger error shows as an error in both.
     const downAgents = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => ({ configured: true, rows: [], error: "admin answered 503" }) });
     const down = new WidgetService({ limits: async () => ({ results: [] }), auth: async () => ({ entries: [] }), gatewayAgents: downAgents, gatewayUsage: async () => ({ configured: false, rows: [] }) }, () => NOW);
     const bad = (await down.get("agents")).body as PanelModel;
     expect(bad.status).toBe("crit");
     expect(bad.summary).toBe("Agent count unavailable: request ledger: admin answered 503");
+  });
+});
+
+describe("the pool of each running agent", () => {
+  const sessions = view([session("sess-p1-synthetic", "pool-app", "claude", "alice", 1), session("sess-p2-synthetic", "pin-app", "codex", "bob", 2), session("sess-p3-synthetic", "gone-app", "claude", "carol", 3)]);
+  const routes = (map: Array<[string, "pool" | "pin"]>, over: Partial<GatewayAppRoutesView> = {}): GatewayAppRoutesView => ({ configured: true, routes: new Map(map), ...over });
+
+  test("a pool app gives its name as the pool, a pinned app gives none, an unlisted app is unknown", () => {
+    const dto = summariseGatewayAgents(sessions, NOW, NO_REQUESTS, routes([["pool-app", "pool"], ["pin-app", "pin"]]));
+    const by = (id: string) => dto.sessions.find((s) => s.sessionId === id)!;
+    expect(by("sess-p1-synthetic")).toMatchObject({ route: "pool", pool: "pool-app" });
+    expect(by("sess-p2-synthetic")).toMatchObject({ route: "pin", pool: null });
+    expect(by("sess-p3-synthetic")).toMatchObject({ route: "unknown", pool: null });
+  });
+
+  test("an app list that fails or is not configured gives unknown for every agent, and the count stays", () => {
+    for (const apps of [routes([["pool-app", "pool"]], { error: "admin unreachable" }), routes([], { configured: false }), undefined]) {
+      const dto = summariseGatewayAgents(sessions, NOW, NO_REQUESTS, apps);
+      expect(dto.total).toBe(3);
+      expect(dto.sessions.every((s) => s.route === "unknown" && s.pool === null)).toBe(true);
+    }
+  });
+
+  test("an agent with no session id takes the route of its app too", () => {
+    const dto = summariseGatewayAgents(view([]), NOW, reqView([reqRow("pool-app", "gemini", "alice", 3, 5, 1)]), routes([["pool-app", "pool"]]));
+    expect(dto.sessions).toEqual([expect.objectContaining({ sessionId: null, noSessionId: true, route: "pool", pool: "pool-app", accounts: [] })]);
+  });
+
+  test("the source reads the app routes with the ledgers, and a failed app read never fails the count", async () => {
+    const ok = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => NO_REQUESTS, apps: async () => routes([["pool-app", "pool"]]) });
+    expect((await ok()).sessions.find((s) => s.app === "pool-app")).toMatchObject({ route: "pool", pool: "pool-app" });
+    const down = createGatewayAgentsSource({ now: () => NOW, sessions: async () => sessions, requests: async () => NO_REQUESTS, apps: async () => { throw new Error("boom"); } });
+    const dto = await down();
+    expect(dto.total).toBe(3);
+    expect(dto.error).toBeNull();
+    expect(dto.sessions.every((s) => s.route === "unknown")).toBe(true);
+  });
+});
+
+describe("mapGatewayAppRoutes and loadGatewayAppRoutes", () => {
+  test("keeps the pool and pin targets and drops malformed apps", () => {
+    const map = mapGatewayAppRoutes({ apps: [{ name: "a", target: { kind: "pool" } }, { name: "b", target: { kind: "pin", identity: "x" } }, { name: "c", target: { kind: "other" } }, { target: { kind: "pool" } }, null] });
+    expect([...map.entries()]).toEqual([["a", "pool"], ["b", "pin"]]);
+    expect(mapGatewayAppRoutes(null).size).toBe(0);
+  });
+
+  test("reads GET /apps with the bearer token and reports a failure as an error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ais-routes-"));
+    try {
+      const secrets = join(dir, "secrets");
+      writeFileSync(secrets, "AIS_GATEWAY_ADMIN_URL=http://admin.invalid\nAIS_GATEWAY_ADMIN_TOKEN=SYNTHETIC_FIXTURE_admin_token\n");
+      const seen: Array<{ url: string; auth: string | null }> = [];
+      const good = await loadGatewayAppRoutes({ secretsPath: secrets, fetch: (async (url: string, init?: RequestInit) => { seen.push({ url, auth: new Headers(init?.headers).get("authorization") }); return Response.json({ apps: [{ name: "a", target: { kind: "pool" } }] }); }) as unknown as typeof fetch });
+      expect(seen).toEqual([{ url: "http://admin.invalid/apps", auth: "Bearer SYNTHETIC_FIXTURE_admin_token" }]);
+      expect(good.routes.get("a")).toBe("pool");
+      const bad = await loadGatewayAppRoutes({ secretsPath: secrets, fetch: (async () => new Response("no", { status: 503 })) as unknown as typeof fetch });
+      expect(bad).toMatchObject({ configured: true, error: "admin answered 503" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -468,7 +534,7 @@ describe("console API and widget give one number", () => {
     expect(api.gateway.total).toBe(5);
     expect(api.gateway.total).not.toBe(api.processes.length);
     expect(panel.summary).toBe(`5 agents running (${AGENT_ACTIVE_RULE})`);
-    expect(panel.rows.reduce((n, r) => n + (r.sessions ?? 0), 0)).toBe(api.gateway.total as number);
+    expect(panel.rows).toHaveLength(api.gateway.total as number);
     expect(panel.tables).toHaveLength(1);
     expect(JSON.stringify(panel)).not.toContain("pid");
   });

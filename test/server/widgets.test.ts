@@ -13,7 +13,7 @@ import {
   type WidgetSources,
 } from "../../src/server/widgets.ts";
 import { AGENT_ACTIVE_RULE } from "../../src/server/gateway-agents.ts";
-import type { GatewayAgentsDto } from "../../src/server/types.ts";
+import type { GatewayAgentSessionDto, GatewayAgentsDto } from "../../src/server/types.ts";
 
 const BASE = "https://console.example.com";
 const NOW = new Date("2026-11-20T10:00:00.000Z");
@@ -27,6 +27,16 @@ const limitsResult = (provider: string, name: string, windows: unknown[], extra:
   ...extra,
 });
 
+/** One running agent of the gateway list, started an hour before its latest request at `minutesAgo` minutes before the synthetic clock. */
+function agentSession(sessionId: string | null, app: string, provider: string, identity: string, route: "pool" | "pin" | "unknown", minutesAgo: number): GatewayAgentSessionDto {
+  const at = (m: number): string => new Date(Date.parse("2026-11-20T10:00:00.000Z") - m * 60_000).toISOString();
+  return {
+    sessionId, ...(sessionId === null ? { noSessionId: true as const } : {}), app, provider, identity, startedAt: at(minutesAgo + 60), lastRequestAt: at(minutesAgo), requests: 5,
+    route, pool: route === "pool" ? app : null,
+    accounts: sessionId === null ? [] : [{ identity, turns: 5, inputTokens: 10, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: at(minutesAgo + 60), lastSeen: at(minutesAgo) }],
+  };
+}
+
 const GATEWAY_AGENTS: GatewayAgentsDto = {
   source: "gateway-sessions",
   rule: AGENT_ACTIVE_RULE,
@@ -37,7 +47,13 @@ const GATEWAY_AGENTS: GatewayAgentsDto = {
     { app: "agents-claude", provider: "claude", sessions: 3, noSessionId: 0, identities: [{ identity: "alice", sessions: 2 }, { identity: "bob", sessions: 1 }], lastSeen: "2026-11-20T09:58:00.000Z" },
     { app: "agents-codex", provider: "codex", sessions: 2, noSessionId: 0, identities: [{ identity: "carol", sessions: 2 }], lastSeen: "2026-11-20T09:50:00.000Z" },
   ],
-  sessions: [],
+  sessions: [
+    agentSession("sess-a1-synthetic", "agents-claude", "claude", "alice", "pool", 2),
+    agentSession("sess-a2-synthetic", "agents-claude", "claude", "alice", "pool", 3),
+    agentSession("sess-a3-synthetic", "agents-claude", "claude", "bob", "pool", 4),
+    agentSession("sess-b1-synthetic", "agents-codex", "codex", "carol", "pin", 10),
+    agentSession(null, "agents-codex", "codex", "carol", "unknown", 10),
+  ],
   unlisted: [],
   truncated: false,
   error: null,
@@ -247,20 +263,26 @@ describe("panel mapping", () => {
       { label: "claude", value: "3", status: "ok" },
       { label: "codex", value: "2", status: "ok" },
     ]);
-    // One row per app and provider, never one per local process.
+    // One row per running agent (so a reader that counts rows gets the total), never one per local process.
+    expect(model.rows).toHaveLength(5);
     expect(model.rows.map((r) => [r.label, r.detail, r.value])).toEqual([
-      ["agents-claude / claude", "alice 2, bob 1", "3"],
-      ["agents-codex / codex", "carol 2", "2"],
+      ["claude", "agents-claude / alice", "1h 2m"],
+      ["claude", "agents-claude / alice", "1h 3m"],
+      ["claude", "agents-claude / bob", "1h 4m"],
+      ["codex", "carol", "1h 10m"],
+      ["codex", "carol (route unknown)", "1h 10m"],
     ]);
-    expect(model.rows[0]).toMatchObject({ app: "agents-claude", provider: "claude", sessions: 3 });
+    // The fields the Headlamp parser reads. A pool agent carries its pool; a pinned agent has none (direct).
+    expect(model.rows[0]).toMatchObject({ tool: "claude", pool: "agents-claude", identity: "alice", activeIdentity: "alice", identitySource: "gateway-session", app: "agents-claude", provider: "claude", route: "pool", lastRequest: "2m" });
+    expect(model.rows[0]!.identities).toEqual([expect.objectContaining({ identity: "alice", turns: 5, inputTokens: 10 })]);
+    expect(model.rows[3]).toMatchObject({ pool: null, identity: "carol", route: "pin" });
+    // An unknown route names neither a pool nor an identity: never a direct login.
+    expect(model.rows[4]).toMatchObject({ pool: null, identity: null, activeIdentity: null, identitySource: "gateway-ledger", route: "unknown" });
     expect(model.tables).toHaveLength(1);
     expect(model.tables![0]!.title).toBe("Agents");
-    expect(model.tables![0]!.columns.map((c) => c.key)).toEqual(["app", "provider", "identity", "sessions", "lastSeen"]);
-    expect(model.tables![0]!.rows).toEqual([
-      { app: "agents-claude", provider: "claude", identity: "alice", sessions: 2, lastSeen: "2m" },
-      { app: "agents-claude", provider: "claude", identity: "bob", sessions: 1, lastSeen: "2m" },
-      { app: "agents-codex", provider: "codex", identity: "carol", sessions: 2, lastSeen: "10m" },
-    ]);
+    expect(model.tables![0]!.columns.map((c) => c.key)).toEqual(["app", "provider", "pool", "identity", "tool", "identitySource", "accounts", "age", "lastSeen"]);
+    expect(model.tables![0]!.rows).toHaveLength(5);
+    expect(model.tables![0]!.rows[0]).toEqual({ app: "agents-claude", provider: "claude", pool: "agents-claude", identity: "alice", tool: "claude", identitySource: "gateway-session", accounts: "alice 5 turns", age: "1h 2m", lastSeen: "2m" });
     // No process of the console pod is listed: the panel holds the gateway sessions only.
     expect(model.tables).toHaveLength(1);
     const text = JSON.stringify(model);
@@ -268,13 +290,22 @@ describe("panel mapping", () => {
   });
 
   test("agents: one agent reads as singular, none as 'No agents running'", async () => {
-    const one = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 1, groups: [GATEWAY_AGENTS.groups[1]!].map((g) => ({ ...g, sessions: 1, identities: [{ identity: "carol", sessions: 1 }] })) })}));
+    const one = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 1, groups: [GATEWAY_AGENTS.groups[1]!].map((g) => ({ ...g, sessions: 1, identities: [{ identity: "carol", sessions: 1 }] })), sessions: [GATEWAY_AGENTS.sessions[3]!] })}));
+    expect(one.rows).toHaveLength(1);
     expect(one.summary).toBe("1 agent running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)");
     expect(one.tables).toHaveLength(1);
-    const none = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 0, groups: [] }) }));
+    const none = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 0, groups: [], sessions: [] }) }));
     expect(none.summary).toBe("No agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)");
     expect(none.stats).toEqual([{ label: "Running", value: "0", status: "ok" }]);
     expect(none.status).toBe("ok");
+  });
+
+  test("agents: a cut session list still gives one row per counted agent, and the extra rows name nothing", async () => {
+    const cut = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 8, truncated: true }) }));
+    expect(cut.rows).toHaveLength(8);
+    expect(cut.tables![0]!.rows).toHaveLength(8);
+    const extra = cut.rows.slice(5);
+    expect(extra.every((r) => r.pool === null && r.identity === null && r.activeIdentity === null && r.identitySource === "gateway-truncated")).toBe(true);
   });
 
   test("agents: an unreadable ledger is an error row, never 0", async () => {
@@ -306,7 +337,8 @@ describe("panel mapping", () => {
     expect(usage.rows).toHaveLength(60);
 
     const groups = Array.from({ length: 70 }, (_, i) => ({ app: `app-${i}`, provider: `prov-${i % 6}`, sessions: 1, noSessionId: 0, identities: [{ identity: `id-${i}`, sessions: 1 }], lastSeen: NOW.toISOString() }));
-    const agents = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 70, groups }) }));
+    const listed = Array.from({ length: 70 }, (_, i) => agentSession(`sess-${i}-synthetic`, `app-${i}`, `prov-${i % 6}`, `id-${i}`, "pool", 1));
+    const agents = await panel("agents", sources({ gatewayAgents: async () => ({ ...GATEWAY_AGENTS, total: 70, groups, sessions: listed }) }));
     expect(agents.rows).toHaveLength(70);
     expect(agents.stats).toHaveLength(6);
     expect(agents.stats.map((s) => s.label)).not.toContain("Other");

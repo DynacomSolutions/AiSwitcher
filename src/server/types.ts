@@ -107,6 +107,18 @@ export interface GatewayAgentGroupDto {
   lastSeen: string;
 }
 
+/** One account of a running agent session. */
+export interface GatewayAgentAccountDto {
+  identity: string;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  firstSeen: string;
+  lastSeen: string;
+}
+
 /** One running agent session. */
 export interface GatewayAgentSessionDto {
   /** The client session id, or null for an agent with no session id (then `noSessionId` is true). */
@@ -119,6 +131,16 @@ export interface GatewayAgentSessionDto {
   startedAt: string;
   lastRequestAt: string;
   requests: number;
+  /**
+   * How the gateway routed this agent. "pool": the app serves a pool, so `pool` is the app name (the rule of the gateway account
+   * view: `pinned ? null : app.name`). "pin": the app is pinned to one login, so `pool` is null and the agent is direct.
+   * "unknown": the app list was not readable or does not hold the app. Never shown as direct.
+   */
+  route: "pool" | "pin" | "unknown";
+  /** The pool of the agent: the app name when `route` is "pool", else null. */
+  pool: string | null;
+  /** Every account the session used with its turns and tokens, newest first. Empty for an agent with no session id. */
+  accounts: GatewayAgentAccountDto[];
 }
 
 /** A group of requests (app, provider, account) in the request ledger that no listed session explains, when the admin cut its session list. It is not counted. */
