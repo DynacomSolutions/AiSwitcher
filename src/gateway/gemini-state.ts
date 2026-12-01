@@ -100,6 +100,11 @@ export class GeminiState {
     if (family !== undefined) this.holds.delete(GeminiState.key(identity, family));
   }
 
+  /** Ends exactly one hold: the member-wide one, or the one of `family`. */
+  dropHold(identity: string, family?: string): void {
+    this.holds.delete(GeminiState.key(identity, family));
+  }
+
   /** The holds that stand now for one member: its own holds (member-wide and per family) and every model with no capacity. */
   holdsOf(identity: string, nowMs: number): GeminiHold[] {
     const out: GeminiHold[] = [];

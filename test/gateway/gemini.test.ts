@@ -22,6 +22,7 @@ import { levelModelId,
   type MemberProjectResult,
 } from "../../src/gateway/gemini-wire.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
+import { MemoryHoldShare, type HoldShare } from "../../src/gateway/hold-share.ts";
 import { isModelCall } from "../../src/gateway/overload.ts";
 import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
 import { CredentialCache, GatewayCredentialError, NotRefreshableError, RefreshCooldownError, geminiExcluded, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
@@ -490,21 +491,31 @@ interface RigOptions {
   app?: Partial<GatewayApp>;
   creds?: GatewayDeps["creds"];
   log?: (line: string) => void;
+  /** Provider holds shared by replicas (hold-share.ts). Two rigs given the same share and `replicaOf` behave as two gateway replicas. */
+  holdShare?: HoldShare;
+  /** Another rig whose store, app and token this rig reuses: a second replica of the same gateway. */
+  replicaOf?: Rig;
+  metrics?: GatewayDeps["metrics"];
+  /** The state of the replica (its live model list, holds and credits). Default: a state that lists every model. */
+  state?: GeminiState;
 }
 
 /** A pool app `gem` with the given members; each member has its own token and its own project. The gateway token goes out as a Bearer, as the CLI sends it. */
 async function rig(answer: (call: Call, n: number) => Response | Promise<Response>, over: RigOptions = {}): Promise<Rig> {
   const calls: Call[] = [];
-  const store = new CapturingStore();
+  const store = over.replicaOf?.store ?? new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
-  await store.putApp(app);
-  const t = generateToken();
-  await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
+  const t = over.replicaOf ? { token: over.replicaOf.token } : generateToken();
+  if (!over.replicaOf) {
+    await store.putApp(app);
+    const issued = t as ReturnType<typeof generateToken>;
+    await store.addToken({ app: app.name, prefix: issued.prefix, hash: issued.hash, createdAt: NOW.toISOString() });
+  }
   const blocked = new Set<string>();
   const refreshed: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
-  const state = over.liveModels ? new GeminiState() : new OpenModelsState();
+  const state = over.state ?? (over.liveModels ? new GeminiState() : new OpenModelsState());
   const creds: GatewayDeps["creds"] = over.creds ?? ({
     get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`, projectId: projectOf(identity) }),
     refreshAfter401: async (_p: string, identity: string) => {
@@ -530,7 +541,8 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
       return answer(c, calls.length);
     }) as unknown as typeof fetch,
     now: () => NOW,
-    metrics: noopMetrics,
+    metrics: over.metrics ?? noopMetrics,
+    ...(over.holdShare ? { holdShare: over.holdShare } : {}),
     log: (line) => {
       over.log?.(line);
       try {
@@ -587,6 +599,7 @@ const sameAs = (body: Uint8Array, r: MemberProjectResult): void => {
 };
 const info = (reason: string, metadata?: Record<string, string>): Record<string, unknown> => ({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, ...(metadata ? { metadata } : {}) });
 const googleError = (code: number, status: string, details: unknown[], message = "m"): string => JSON.stringify({ error: { code, message, status, details } });
+const MODEL_ID = "gemini-synthetic-1";
 const QUOTA = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { quotaResetDelay: "3600s" })], "Quota exhausted");
 const TOS = googleError(403, "PERMISSION_DENIED", [info("TOS_VIOLATION")], "raw words of Google");
 const STREAM_B = wrapped({ ...chunk("from b", { finishReason: "STOP" }), usageMetadata: usage });
@@ -955,6 +968,76 @@ describe("gateway: Gemini pass-through", () => {
     expect(r.logs.find((l) => l.event === "failover")).toMatchObject({ reason: "quota", from: "a", to: "b" });
     expect(JSON.stringify(r.logs)).not.toContain("SYNTHETIC_FIXTURE-project");
     expect(JSON.stringify(r.logs)).not.toContain("tok-");
+  });
+
+  describe("holds shared by the replicas", () => {
+    const refusals: Array<[string, string, string]> = [];
+    const metrics = { ...noopMetrics, geminiRefusal: (app: string, model: string, kind: string) => void refusals.push([app, model, kind]), holdShareError: (op: string) => void refusals.push(["share-error", op, ""]) };
+
+    test("a member that Google refused on one replica is not asked by another replica, and the metric counts the refusal by app and model", async () => {
+      refusals.length = 0;
+      const share = new MemoryHoldShare(() => NOW.getTime());
+      const one = await rig(() => json(QUOTA, 429), { holdShare: share, metrics });
+      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one, metrics });
+      const first = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(first.status).toBe(429);
+      expect(one.calls).toHaveLength(1);
+      const second = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(second.status).toBe(429);
+      expect(two.calls).toHaveLength(0); // Google hears nothing from the second replica
+      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: "Gemini" }]);
+      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"]]);
+    });
+
+    test("a hold for one model (its key carries the model id) is shared too, and holds that model only on the other replica", async () => {
+      const perModel = googleError(429, "RESOURCE_EXHAUSTED", [info("QUOTA_EXHAUSTED", { model: MODEL_ID, quotaResetDelay: "3600s" })], "Quota exhausted");
+      const share = new MemoryHoldShare(() => NOW.getTime());
+      const one = await rig(() => json(perModel, 429), { holdShare: share });
+      const two = await rig(() => sse(STREAM_B), { holdShare: share, replicaOf: one });
+      expect((await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS })).status).toBe(429);
+      const held = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(held.status).toBe(429);
+      expect(two.calls).toHaveLength(0); // the hold of that model reached the second replica
+      expect(two.state.holdsOf("a", NOW.getTime())).toEqual([{ kind: "quota", until: NOW.getTime() + 3_600_000, reason: "QUOTA_EXHAUSTED", family: MODEL_ID }]);
+      const other = await two.call(GEN, { method: "POST", body: envelope({ model: "models/gemini-synthetic-2" }), headers: CLIENT_HEADERS });
+      expect(other.status).toBe(200); // another model of the same member is still served
+      expect(two.calls).toHaveLength(1);
+    });
+
+    test("the refusal metric names a model of the pool list only; a model the client invented counts as other", async () => {
+      refusals.length = 0;
+      class ListedState extends GeminiState {
+        override async liveModels(): Promise<Set<string> | undefined> { return new Set(["gemini-synthetic-1"]); }
+      }
+      const r = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
+      await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      const other = await rig(() => json(QUOTA, 429), { metrics, state: new ListedState() });
+      await other.call(GEN, { method: "POST", body: envelope({ model: "models/SYNTHETIC_FIXTURE-invented-by-client" }), headers: CLIENT_HEADERS });
+      expect(refusals).toEqual([["gem", "gemini-synthetic-1", "quota"], ["gem", "other", "quota"]]);
+    });
+
+    test("without sharing the second replica asks Google again (the control of the test above)", async () => {
+      const one = await rig(() => json(QUOTA, 429));
+      const two = await rig(() => sse(STREAM_B), { replicaOf: one });
+      await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      const second = await two.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(second.status).toBe(200);
+      expect(two.calls).toHaveLength(1);
+    });
+
+    test("a table that fails changes nothing: the call is served, the failure is counted, and the replica keeps its own hold", async () => {
+      refusals.length = 0;
+      const broken: HoldShare = { put: async () => { throw new Error("down"); }, remove: async () => { throw new Error("down"); }, list: async () => { throw new Error("down"); } };
+      const one = await rig(() => json(QUOTA, 429), { holdShare: broken, metrics, members: ["a", "b"] });
+      const res = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(res.status).toBe(429);
+      expect(one.calls).toHaveLength(2); // a, then b: both refused locally
+      const again = await one.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
+      expect(again.status).toBe(429);
+      expect(one.calls).toHaveLength(2); // the local hold still stands
+      expect(refusals.some(([a, op]) => a === "share-error" && op === "list")).toBe(true);
+      expect(refusals.some(([a, op]) => a === "share-error" && op === "put")).toBe(true);
+    });
   });
 
   test("a suspension blocks the member at once: the next member serves, and the blocked member is never asked again", async () => {

@@ -308,7 +308,7 @@ src/
                              gemini-wire.ts (Code Assist path logic, the one body change, read-only answer
                              readers, list mapping, 429/503 classification, quota summary and credit parsing);
                              gemini-quota.ts (quota read and usage fetcher), gemini-ua.ts (the User-Agent of the gateway's own list and summary reads), gemini-state.ts (holds, model
-                             backoff, credit balances), gemini-settings.ts (owner setting `enabledCreditTypes`);
+                             backoff, credit balances), hold-share.ts and hold-sync.ts (Gemini holds shared by the replicas, table `provider_holds`), gemini-settings.ts (owner setting `enabledCreditTypes`);
                              the CONNECT proxy of the Gemini CLI (blocked Google hosts for the agy proxy user) is src/gateway/usage-proxy.ts (destination guard: src/gateway/connect-guard.ts);
                              model-scan.ts reads the top-level `model` of a JSON body for app.ts and for the Gemini
                              adapter (no import of its own, so the adapter causes no cycle through the app);
