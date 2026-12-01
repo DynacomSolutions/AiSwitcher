@@ -1302,6 +1302,40 @@ directory (`~/.ais/t3/acp-<hash>`). T3 Code itself is not changed.
 - `ais gateway t3-acp --remove` takes the override out (a ZCode instance gets its original launcher back) and deletes the
   launchers.
 
+### Gemini (agy) usage limit: snooze and wake (row 24.507)
+
+Fault, 1 Dec 2026: a T3 Gemini thread (native `antigravity` driver, a `delegate_task` child) ended its run as "completed". Its final
+message was the gateway limit text. Nothing snoozed the thread or woke it at the reset, and the parent got the limit text as the result.
+
+Where the text comes from (measured with the real `agy` 1.5.20 against a stub gateway, 1 Dec 2026):
+
+- The gateway makes it: `limitMessage` in `src/gateway/native-limit.ts` (`You've hit your usage limit (AIS gateway: ...; resets ...). Resets at <ISO>Z.`),
+  sent as a Gemini-shaped `429 RESOURCE_EXHAUSTED` with a `RetryInfo` entry.
+- agy turns that answer into a chat message and ends the turn normally. The ACP stream holds
+  `agent_message_chunk` `"\n⚠ You've hit your usage limit (...). Resets at <ISO>Z.\n"` and then `{"stopReason":"end_turn"}`. There is no ACP error.
+- A Google-shaped `QUOTA_EXHAUSTED` answer does not help: agy then shows `You have exhausted your quota on this model.` with no reset time,
+  and still ends with `end_turn`. So the gateway answer shape cannot fix this.
+- T3's own native driver finds a failed agy turn only by reading agy's local session log (`<profile>/antigravity-acp/conversations/<session>.db`).
+  agy runs in an agent pod, and the T3 pod cannot read that file. T3 then sees `end_turn` and records a completed run. The log text
+  (`RESOURCE_EXHAUSTED (code 429): ...`) has no `quotaResetTimeStamp` or `retryDelay`, so T3 would have no reset time even with the file.
+
+The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for `ais __acp_relay agy ...`):
+
+- It keeps the tail of the message text of each open prompt. When the prompt ends with `end_turn` and the last line is the gateway
+  limit sentence (an optional `⚠`, `You've hit your <5-hour|weekly|usage|rate> limit ... Resets at <ISO>Z.`), the answer becomes a JSON-RPC error
+  (`-32603`, message is the limit sentence, `data.code` `usage_limit`, `data.resetAt`). T3 records a failed run, never a completed one.
+  A limit sentence in the middle of an answer, or without the reset, is never read.
+- The same call runs the snooze of row 5.246 (`src/acp/limit-snooze.ts`): `t3_thread_organize` snooze until the reset, and a `schedule_task`
+  resume at the reset plus 30 s, bound to the thread. A reset in the past, or more than 8 days away, snoozes and resumes nothing.
+- A child that a coordinator or person started (`relationshipToParent` `subagent` with `delegatedFrom` set, or a creation source other than `provider`)
+  keeps its resume: the resume goes to the child itself, and the parent gets the child's real result when the child finishes. Only a
+  provider-native subagent (made by the agent itself, creation source `provider`) loses the resume, because that resume would wake the parent.
+
+Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
+(`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
+the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
+That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
+
 ### Codex usage limits on a folder
 
 `ais gateway codex-home <dir>...` sets up Codex folders (CODEX_HOME, for example T3 Code's) that run through the gateway

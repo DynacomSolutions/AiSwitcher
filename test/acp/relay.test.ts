@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, limitTextAtEnd, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 
@@ -423,5 +423,144 @@ describe("in-turn limit watch", () => {
     expect(JSON.parse(out[0]!).error.code).toBe(TURN_FAILED_CODE); // the failed answer still becomes an error
     await tick();
     expect(calls.filter((c) => c[0] === "t3_thread_organize").length).toBe(1); // the done set dedupes
+  });
+});
+
+describe("a usage limit shown as the final chat message (agy, board 24.507)", () => {
+  const NOW = Date.parse("2026-12-01T12:00:00Z");
+  const RESET = "2026-12-01T16:03:50.000Z";
+  // The gateway's own text, as agy 1.5.20 shows it (measured 1 Dec 2026): a warning sign and a new line around it.
+  const LIMIT = `You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE no pool member has headroom; resets 23:04 ICT Tue 1 Dec, 16:04 GMT Tue 1 Dec). Resets at ${RESET}.`;
+  const EP: McpEndpoint = { url: "http://127.0.0.1:1/mcp", authorization: ["Bear", "er SYNTHETIC"].join("") };
+  const stdioServer = { name: "t3-code", command: "t3", args: ["acp-mcp-bridge"], env: [{ name: "T3_ACP_MCP_ENDPOINT", value: EP.url }, { name: "T3_ACP_MCP_AUTHORIZATION", value: EP.authorization }] };
+  const chunk = (text: string, sessionId = "s1") => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+
+  function setup(opts: { limitInMessage?: boolean; delegated?: boolean } = {}) {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const logs: string[] = [];
+    const caller: McpCaller = {
+      async call(_e, tool, args) {
+        calls.push([tool, args]);
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "child-1" } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: "subagent", creationSource: opts.delegated === false ? "provider" : "mcp", ...(opts.delegated === false ? {} : { delegatedFrom: { threadId: "parent-1" } }) } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, log: (l) => logs.push(l) });
+    const r = new AcpRelay({ limit, log: (l) => logs.push(l), ...(opts.limitInMessage === false ? {} : { limitInMessage: true }), now: () => NOW });
+    return { r, calls, logs };
+  }
+  const settle = () => new Promise((res) => setTimeout(res, 5));
+  async function turn(r: AcpRelay, id: number, texts: string[]) {
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [stdioServer] } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } }));
+    r.fromClient(prompt(id));
+    for (const t of texts) await r.fromAgent(chunk(t));
+    return r.fromAgent(endTurn(id));
+  }
+
+  test("the exact agy output ends as a JSON-RPC error, never as a completed turn", async () => {
+    const { r } = setup();
+    const out = await turn(r, 3, [`\n⚠ ${LIMIT}\n`]);
+    expect(out.length).toBe(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 3,
+      error: { code: TURN_FAILED_CODE, message: LIMIT, data: { source: ERROR_SOURCE, code: "usage_limit", status: 429, retryable: true, resetAt: RESET } },
+    });
+  });
+
+  test("the thread is snoozed until the reset and a resume is scheduled at the reset plus 30 s", async () => {
+    const { r, calls } = setup();
+    await turn(r, 3, [`\n⚠ ${LIMIT}\n`]);
+    await settle();
+    expect(calls.map((c) => c[0])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read"]);
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: RESET });
+    expect(calls[1]![1]).toMatchObject({ bindToCurrentThread: true, schedule: { type: "once", runAt: "2026-12-01T16:04:20.000Z" } });
+  });
+
+  test("a delegated child keeps its own resume; a provider-native subagent loses it", async () => {
+    const child = setup();
+    await turn(child.r, 3, [`⚠ ${LIMIT}`]);
+    await settle();
+    expect(child.calls.some((c) => c[0] === "delete_scheduled_task")).toBe(false);
+    const native = setup({ delegated: false });
+    await turn(native.r, 3, [`⚠ ${LIMIT}`]);
+    await settle();
+    expect(native.calls.map((c) => c[0])).toEqual(["t3_thread_organize", "schedule_task", "t3_thread_read", "delete_scheduled_task"]);
+  });
+
+  test("the text may arrive in several chunks", async () => {
+    const { r, calls } = setup();
+    const out = await turn(r, 3, ["\n⚠ ", LIMIT.slice(0, 40), LIMIT.slice(40), "\n"]);
+    expect(JSON.parse(out[0]!).error.message).toBe(LIMIT);
+    await settle();
+    expect(calls[0]![0]).toBe("t3_thread_organize");
+  });
+
+  test("work done before the limit does not hide it", async () => {
+    const { r } = setup();
+    const out = await turn(r, 3, ["I read three files.\n", `\n⚠ ${LIMIT}\n`]);
+    expect(JSON.parse(out[0]!).error.message).toBe(LIMIT);
+  });
+
+  test("no wake is scheduled for a reset past the trusted horizon, but the turn still is not completed", async () => {
+    const { r, calls } = setup();
+    const far = LIMIT.replace(RESET, "2026-12-20T16:03:50.000Z");
+    const out = await turn(r, 3, [`⚠ ${far}`]);
+    expect(JSON.parse(out[0]!).error.data.resetAt).toBeUndefined();
+    await settle();
+    expect(calls).toEqual([]);
+  });
+
+  test("a reset already in the past schedules nothing", async () => {
+    const { r, calls } = setup();
+    await turn(r, 3, [`⚠ ${LIMIT.replace(RESET, "2026-12-01T11:00:00.000Z")}`]);
+    await settle();
+    expect(calls).toEqual([]);
+  });
+
+  test("a model that talks about a limit mid-answer, a normal final answer, and a next turn pass unchanged", async () => {
+    const { r, calls } = setup();
+    const answer = endTurn(4);
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [stdioServer] } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { sessionId: "s1" } }));
+    r.fromClient(prompt(4));
+    await r.fromAgent(chunk(`The log said: ${LIMIT} That is old.`));
+    expect(await r.fromAgent(answer)).toEqual([answer]);
+    r.fromClient(prompt(5));
+    await r.fromAgent(chunk(`⚠ ${LIMIT}`));
+    expect(JSON.parse((await r.fromAgent(endTurn(5)))[0]!).error).toBeDefined();
+    r.fromClient(prompt(6)); // the tail of the limited turn never leaks into the next one
+    await r.fromAgent(chunk("Done."));
+    expect(await r.fromAgent(endTurn(6))).toEqual([endTurn(6)]);
+    await settle();
+    expect(calls.filter((c) => c[0] === "t3_thread_organize").length).toBe(1);
+  });
+
+  test("a rate limit text (a short hold of the pool) is read too", async () => {
+    const { r, calls } = setup();
+    const rate = `You've hit your rate limit (AIS gateway: every pool member is briefly held; resets 19:01 ICT Tue 1 Dec, 12:01 GMT Tue 1 Dec). Resets at 2026-12-01T12:00:45.000Z.`;
+    const out = await turn(r, 3, [`⚠ ${rate}`]);
+    expect(JSON.parse(out[0]!).error.message).toBe(rate);
+    await settle();
+    expect(calls[0]![1]).toEqual({ action: "snooze", snoozedUntil: "2026-12-01T12:00:45.000Z" });
+  });
+
+  test("without the option (every other agent) the same output passes unchanged", async () => {
+    const { r, calls } = setup({ limitInMessage: false });
+    const out = await turn(r, 3, [`⚠ ${LIMIT}`]);
+    expect(out).toEqual([endTurn(3)]);
+    await settle();
+    expect(calls).toEqual([]);
+  });
+
+  test("limitTextAtEnd needs the gateway sentence and its reset on the last line", () => {
+    expect(limitTextAtEnd(`\n⚠ ${LIMIT}\n`)).toBe(LIMIT);
+    expect(limitTextAtEnd(LIMIT)).toBe(LIMIT);
+    expect(limitTextAtEnd(`${LIMIT} and more`)).toBeUndefined();
+    expect(limitTextAtEnd("You've hit your head. Resets at 2026-12-01T16:03:50.000Z.")).toBeUndefined();
+    expect(limitTextAtEnd("⚠ You have exhausted your quota on this model.")).toBeUndefined();
+    expect(limitTextAtEnd(undefined)).toBeUndefined();
   });
 });

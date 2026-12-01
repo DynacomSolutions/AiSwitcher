@@ -76,7 +76,7 @@ export interface LimitFailure {
   code?: string;
 }
 
-const USAGE_LIMIT_TEXT = /(?:you['’]ve hit your (?:\d+(?:\.\d+)?[- ]hour|weekly|usage) limit|usage limit (?:reached|exhausted)|subscription (?:usage )?limit (?:reached|exhausted))/i;
+const USAGE_LIMIT_TEXT = /(?:you['’]ve hit your (?:\d+(?:\.\d+)?[- ]hour|weekly|usage|rate) limit|usage limit (?:reached|exhausted)|subscription (?:usage )?limit (?:reached|exhausted))/i;
 /** T3 Code maps this ACP error code to a usage limit. */
 export const USAGE_LIMIT_RPC_CODE = "-32003";
 
@@ -117,6 +117,16 @@ function findString(data: Json, key: string): string | undefined {
   for (const v of Object.values(data)) {
     const nested = str(obj(v)?.[key]);
     if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
+
+/** The first value (any type, not null) stored under `key` in `data` or in one object nested directly in it. */
+function findValue(data: Json, key: string): unknown {
+  if (data[key] !== undefined && data[key] !== null) return data[key];
+  for (const v of Object.values(data)) {
+    const nested = obj(v)?.[key];
+    if (nested !== undefined && nested !== null) return nested;
   }
   return undefined;
 }
@@ -291,11 +301,12 @@ export class LimitSnoozer {
       const runAtMs = reset.getTime() + RESUME_DELAY_MS;
       const data = await this.caller.call(endpoint, "schedule_task", { prompt: RESUME_PROMPT, schedule: { type: "once", runAt: new Date(runAtMs).toISOString() }, bindToCurrentThread: true, title: "Resume after usage limit" });
       const taskId = findString(data, "scheduledTaskId");
-      // T3's own recovery never resumes a subagent (it would wake the parent): the snooze stays, the resume goes.
+      // A provider-native subagent (made by the agent itself) is never resumed here: it would wake the parent. A child that a
+      // person or a coordinator started (`delegate_task`, `delegatedFrom`) is a thread of its own: its resume goes to the child.
       const threadId = findString(data, "boundThreadId") ?? findString(data, "threadId");
-      if (taskId !== undefined && threadId !== undefined && (await this.isSubagent(endpoint, threadId).catch(() => false))) {
+      if (taskId !== undefined && threadId !== undefined && (await this.isNativeSubagent(endpoint, threadId).catch(() => false))) {
         await this.caller.call(endpoint, "delete_scheduled_task", { scheduledTaskId: taskId });
-        this.opts.log?.(`acp-relay: thread snoozed until ${reset.toISOString()}; no resume for a subagent thread`);
+        this.opts.log?.(`acp-relay: thread snoozed until ${reset.toISOString()}; no resume for a provider-native subagent thread`);
         return;
       }
       if (taskId !== undefined && registerResume) this.scheduled.set(sessionId, { taskId, runAtMs, endpoint, key });
@@ -305,9 +316,12 @@ export class LimitSnoozer {
     }
   }
 
-  private async isSubagent(endpoint: McpEndpoint, threadId: string): Promise<boolean> {
+  /** A subagent that the provider made itself: `relationshipToParent` subagent, made by the provider, and not delegated. */
+  private async isNativeSubagent(endpoint: McpEndpoint, threadId: string): Promise<boolean> {
     const data = await this.caller.call(endpoint, "t3_thread_read", { threadId, limit: 1, runLimit: 1, maxCharsPerItem: 1 });
-    return findString(data, "relationshipToParent") === "subagent";
+    if (findString(data, "relationshipToParent") !== "subagent") return false;
+    if (findValue(data, "delegatedFrom") !== undefined) return false;
+    return findString(data, "creationSource") === "provider";
   }
 }
 

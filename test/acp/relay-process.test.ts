@@ -511,7 +511,7 @@ describe("in-turn limit watch (end to end)", () => {
       async call(_e, tool, args) {
         calls.push([tool, args]);
         if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "task-1", boundThreadId: "thread-1" } };
-        if (tool === "t3_thread_read") return { thread: { relationshipToParent: subagent ? "subagent" : null } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: subagent ? "subagent" : null, creationSource: subagent ? "provider" : "web" } };
         return {};
       },
     };
@@ -539,7 +539,7 @@ describe("in-turn limit watch (end to end)", () => {
     expect(await a.exit).toBe(0);
   }, 30_000);
 
-  test("a subagent thread snoozes without a resume", async () => {
+  test("a provider-native subagent thread snoozes without a resume", async () => {
     const { calls, limit } = snoozer(true);
     const a = await start("inturn-sub", { limit, inTurnWatchMs: 40 });
     newSession(a);
