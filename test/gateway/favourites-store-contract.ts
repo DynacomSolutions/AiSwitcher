@@ -3,7 +3,7 @@ import { MAX_FAVOURITES, type FavChange } from "../../src/browser/chat-protocol.
 import { effectiveAt, type FavouriteStore } from "../../src/gateway/chat/favourites-store.ts";
 
 const NOW = 1_800_000_000_000;
-const key = (model: string, identity = "work", provider: "claude" | "codex" = "claude") => ({ provider, identity, model });
+const key = (model: string, identity = "work", provider: FavChange["provider"] = "claude") => ({ provider, identity, model });
 const add = (model: string, at?: number, identity = "work"): FavChange => ({ ...key(model, identity), op: "add", ...(at !== undefined ? { at } : {}) });
 const remove = (model: string, at?: number): FavChange => ({ ...key(model), op: "remove", ...(at !== undefined ? { at } : {}) });
 const models = async (s: FavouriteStore): Promise<string[]> => (await s.list()).items.map((i) => `${i.identity}/${i.model}`);
@@ -96,8 +96,8 @@ export function favouriteStoreContract(make: () => Promise<FavouriteStore>): voi
 
   test("the same model name under another identity or provider is another star", async () => {
     const s = await make();
-    await s.apply([add("m1", NOW - 3), add("m1", NOW - 2, "home"), { ...key("m1", "work", "codex"), op: "add", at: NOW - 1 }], "x", NOW);
-    expect((await s.list()).items).toHaveLength(3);
+    await s.apply([add("m1", NOW - 3), add("m1", NOW - 2, "home"), { ...key("m1", "work", "gemini"), op: "add", at: NOW - 1 }], "x", NOW);
+    expect((await s.list()).items.map(({ provider }) => provider)).toEqual(["claude", "claude", "gemini"]);
     await s.apply([remove("m1", NOW)], "x", NOW);
     expect((await s.list()).items).toHaveLength(2);
   });
