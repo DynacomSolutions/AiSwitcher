@@ -103,14 +103,14 @@ export interface GeminiBlocker {
 export function geminiMemberAvailability(holds: GeminiBlocker[], usage: PoolUsage | undefined, reserve: number, now: number): GeminiBlocker | undefined {
   const blockers = [...holds];
   if (usage && !usage.stale && usage.status !== "unavailable") {
-    const reported = Math.max(0, ...holds.filter((hold) => hold.kind === "quota").map((hold) => hold.at ?? 0));
+    let hasReserveWindow = false;
     for (const window of usage.windows ?? []) {
       if (!(window.utilization >= reserve)) continue;
+      hasReserveWindow = true;
       const reset = parseReset(window.resetsAt);
-      const at = reset !== undefined && reset * 1000 > now ? reset * 1000 : reported;
-      blockers.push({ kind: "quota", ...(at > now ? { at } : {}) });
+      blockers.push({ kind: "quota", ...(reset !== undefined && reset * 1000 > now ? { at: reset * 1000 } : {}) });
     }
-    if ((usage.maxUtilization ?? -Infinity) >= reserve && !blockers.some((blocker) => blocker.kind === "quota")) blockers.push({ kind: "quota" });
+    if (!hasReserveWindow && (usage.maxUtilization ?? -Infinity) >= reserve) blockers.push({ kind: "quota" });
   }
   return blockers.reduce<GeminiBlocker | undefined>((latest, blocker) => {
     if (!latest || blocker.at === undefined) return blocker;
