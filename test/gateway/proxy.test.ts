@@ -3496,3 +3496,106 @@ describe("ledger metadata: TTFB, stop reason and tool calls", () => {
     expect(r[0]!.stopReason).toBeUndefined();
   });
 });
+
+// The short-hold branch of `outOfCapacity`: a pool whose members are only briefly (burst) held. In practice a member gets a
+// burst hold from a Claude model-scoped 429 with no model to scope it to (the other burst holds belong to Gemini, which is
+// answered earlier, and to credential failures, which are not burst holds). A usage-limit body on Codex or Kimi is a proven
+// quota refusal, a long hold, never a burst hold, so those pools cannot reach the branch over HTTP.
+describe("short-hold answers of a pool (no custom hold text, no fabricated usage limit)", () => {
+  const scoped429 = (): Response => new Response('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}', {
+    status: 429,
+    headers: {
+      "content-type": "application/json",
+      "retry-after": "30",
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-7d-status": "allowed",
+      "anthropic-ratelimit-unified-7d_oi-status": "rejected",
+    },
+  });
+  const claudePool = async () => {
+    const clock = { ms: NOW.getTime() };
+    deps.now = () => new Date(clock.ms);
+    deps.sleep = async () => {}; // a fixed clock: the short-hold wait gives up at its cap and the refusal reaches the client
+    deps.poolMembers = async () => ["a", "b"];
+    usage.a = live(10);
+    usage.b = live(20);
+    const gw = createGatewayApp(deps);
+    const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
+    const run = async () => {
+      const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+      return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers });
+    };
+    return { clock, run, who: () => seen.map((x) => x.headers.get("authorization")) };
+  };
+  const expectGenericRate = (res: Response, text: string, startMs: number) => {
+    expect(res.status).toBe(429);
+    expect(text).toContain("You've hit your rate limit");
+    const reset = /Resets at (\d{4}-\d{2}-\d{2}T[\d:.]+Z)\./.exec(text);
+    expect(reset).not.toBeNull();
+    // The real end of the 30 s hold (its retry-after), not a window reset.
+    expect(Date.parse(reset![1]!)).toBe(startMs + 30_000);
+    expect(res.headers.get("retry-after")).toBe("30");
+    // Nothing is fabricated: no unified usage headers, no five_hour claim, no custom "held" text.
+    expect(res.headers.get("anthropic-ratelimit-unified-status")).toBeNull();
+    expect(res.headers.get("anthropic-ratelimit-unified-5h-utilization")).toBeNull();
+    expect(res.headers.get("anthropic-ratelimit-unified-representative-claim")).toBeNull();
+    expect(text).not.toContain("five_hour");
+    expect(text).not.toContain("held");
+  };
+
+  test("Claude pool, every member answered a burst 429 in this request (after upstream): generic rate answer with the hold reset", async () => {
+    const { clock, run, who } = await claudePool();
+    handler = scoped429;
+    const startMs = clock.ms;
+    const res = await run();
+    const text = await res.text();
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]); // upstream was reached
+    expectGenericRate(res, text, startMs);
+  });
+
+  test("Claude pool, every member still burst-held (before upstream): generic rate answer with the hold reset", async () => {
+    const { clock, run, who } = await claudePool();
+    handler = scoped429;
+    const startMs = clock.ms;
+    await run();
+    seen.length = 0;
+    const res = await run();
+    const text = await res.text();
+    expect(who()).toEqual([]); // answered before any upstream call
+    expectGenericRate(res, text, startMs);
+  });
+
+  test("Claude pool: the real reset follows the hold as the clock moves", async () => {
+    const { clock, run } = await claudePool();
+    handler = scoped429;
+    await run();
+    clock.ms += 10_000;
+    const startMs = NOW.getTime();
+    const res = await run();
+    const text = await res.text();
+    expect(res.status).toBe(429);
+    expect(Date.parse(/Resets at (\d{4}-\d{2}-\d{2}T[\d:.]+Z)\./.exec(text)![1]!)).toBe(startMs + 30_000);
+    expect(res.headers.get("retry-after")).toBe("20");
+    expect(text).not.toContain("five_hour");
+  });
+
+  for (const [provider, path, body] of [
+    ["codex", "/pool/v1/responses", '{"error":{"type":"rate_limit_exceeded","message":"slow down"}}'],
+    ["kimi", "/pool/v1/chat/completions", '{"error":{"type":"rate_limit_error","message":"busy"}}'],
+  ] as const) {
+    test(`${provider} pool: an ordinary upstream 429 reaches the client unchanged, with no limit answer made up`, async () => {
+      deps.poolMembers = async () => ["a", "b"];
+      usage.a = live(10);
+      usage.b = live(20);
+      const gw = createGatewayApp(deps);
+      const t = await addApp(baseApp({ name: "pool", provider, style: "openai", target: { kind: "pool" } }));
+      handler = () => new Response(body, { status: 429, headers: { "content-type": "application/json", "retry-after": "7", "x-vendor": "kept" } });
+      const res = await gw.request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+      expect(res.status).toBe(429);
+      expect(await res.text()).toBe(body);
+      expect(res.headers.get("retry-after")).toBe("7");
+      expect(res.headers.get("x-vendor")).toBe("kept");
+      expect(res.headers.get("x-codex-primary-used-percent")).toBeNull();
+    });
+  }
+});
