@@ -26,6 +26,7 @@ export const qk = {
   resetLog: (filters: ResetLogFilters) => ["reset-log", filters] as const,
   modelsIndex: ["models-index"] as const,
   modelsDetail: (id: string) => ["models-detail", id] as const,
+  pricing: ["pricing"] as const,
   sessions: (cwd: string) => ["sessions", cwd] as const,
   sessionTree: (tool: string, identity: string, days: number, active: boolean) =>
     ["sessions", "tree", tool, identity, days, active] as const,
@@ -391,5 +392,15 @@ export function useModelsDetailQuery(id: string) {
     queryFn: ({ signal }) => api.getModelsDetail(id, signal),
     staleTime: 0,
     refetchInterval: MODELS_POLL_MS,
+  });
+}
+
+/** Resolved token pricing reference table across all known providers and models. */
+export function usePricingQuery() {
+  return useQuery({
+    queryKey: qk.pricing,
+    queryFn: ({ signal }) => api.getPricing(signal),
+    refetchInterval: 300_000,
+    placeholderData: keepPreviousData,
   });
 }

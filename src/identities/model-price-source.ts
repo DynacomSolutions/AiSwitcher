@@ -117,6 +117,13 @@ export class ModelPriceSource {
     return p ? { usdPer1mInput: p[0], usdPer1mOutput: p[1], usdPer1mCacheRead: p[2], usdPer1mCacheWrite: p[3] } : undefined;
   }
 
+  /** Read-only snapshot of the loaded LiteLLM price table and its fetch timestamp (0 when not fetched). */
+  snapshot(): { fetchedAt: number; prices: Readonly<Record<string, readonly [number, number, number, number]>> } {
+    this.load();
+    if (this.background) this.refreshIfStale();
+    return { fetchedAt: this.fetchedAt, prices: this.prices };
+  }
+
   /** Starts a background refresh when the list is older than a day (and no recent attempt failed). Never throws. */
   refreshIfStale(): void {
     this.load();

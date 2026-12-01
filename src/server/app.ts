@@ -36,6 +36,7 @@ import * as gatewayApps from "./gateway-apps.ts";
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
 import { registerGatewayModels, type GatewayModelsDeps } from "./gateway-models.ts";
+import { extractCatalogueObservedModels, extractUsageObservedModels, registerPricingRoutes, type ObservedModel, type PricingRouteDeps } from "./pricing.ts";
 import { registerGatewayResetLog, type GatewayResetLogDeps } from "./gateway-reset-log.ts";
 import { registerTranscriptRoutes, type TranscriptRoutesDeps } from "./transcripts/routes.ts";
 import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult } from "./gateway-identities.ts";
@@ -119,6 +120,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayResetLog?: GatewayResetLogDeps;
   /** Test seam for GET /api/models; defaults to the gateway admin API. */
   gatewayModels?: GatewayModelsDeps;
+  /** Test seam for GET /api/pricing; defaults to modelPriceSource plus recent live usage and models catalogue. */
+  pricing?: PricingRouteDeps;
   /** The transcript archive routes (`/api/transcripts/*`); default: the AIS_TRANSCRIPT_* environment. */
   transcripts?: TranscriptRoutesDeps;
   /** Test seam for the gateway usage merge on GET /api/usage; defaults to the gateway admin API. */
@@ -523,7 +526,26 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
   registerGatewayResetLog(app, deps.gatewayResetLog);
   registerTranscriptRoutes(app, deps.transcripts);
-  registerGatewayModels(app, deps.gatewayModels);
+  let latestCatalogueModels: ObservedModel[] = [];
+  registerGatewayModels(app, {
+    ...deps.gatewayModels,
+    onReport: (report) => {
+      latestCatalogueModels = extractCatalogueObservedModels(report);
+      deps.gatewayModels?.onReport?.(report);
+    },
+  });
+  registerPricingRoutes(app, {
+    ...deps.pricing,
+    liveUsageModels:
+      deps.pricing?.liveUsageModels ??
+      (async () => {
+        const view = await (deps.gatewayModelUsage ?? (() => loadGatewayModelUsage(GATEWAY_USAGE_WINDOW_DAYS, { zone: usageBucketZone(), timeoutMs: 5_000 })))().catch(
+          () => undefined,
+        );
+        return extractUsageObservedModels(view);
+      }),
+    liveCatalogueModels: deps.pricing?.liveCatalogueModels ?? (async () => latestCatalogueModels),
+  });
   registerGatewayPoolReset(app, deps.gatewayAutoReset, (status) => {
     resetChanged();
     if (status === "confirmed") void deps.resetExpiryPush?.tickPools?.();

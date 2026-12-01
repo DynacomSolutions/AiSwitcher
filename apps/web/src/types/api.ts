@@ -1320,3 +1320,27 @@ export interface ArchiveTranscriptResponse {
   transcript: Transcript | { raw: string[]; session: { id: string; tool: string; identity: string }; truncated: boolean };
   archive: { node: string; generation: number; bytes: number; parts: number; windowStart: number; windowed: boolean; lastShippedAt: string | null; ledger: ArchiveLedger | null };
 }
+
+export type PricingSource = "litellm" | "fallback" | "alias" | "unpriced";
+
+export interface PricingModelRow {
+  model: string;
+  provider: string;
+  inputPer1M: number | null;
+  outputPer1M: number | null;
+  cacheReadPer1M: number | null;
+  cacheWritePer1M: number | null;
+  source: PricingSource;
+  resolvedTo?: string;
+}
+
+export interface PricingResponse {
+  fetchedAt: string | null;
+  litellmUrl: string;
+  litellmCount: number;
+  fallbackCount: number;
+  aliasCount: number;
+  unpricedCount: number;
+  providers: string[];
+  models: PricingModelRow[];
+}

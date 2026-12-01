@@ -15,6 +15,7 @@ import { LogsIndexRedirect, ResetLogPage } from "@/pages/logs";
 import { ModelsPage } from "@/pages/models";
 import { NotFoundPage } from "@/pages/not-found";
 import { PermissionsPage } from "@/pages/permissions";
+import { PricingPage } from "@/pages/pricing";
 import { SessionsPage } from "@/pages/sessions";
 import { UsagePage } from "@/pages/usage";
 
@@ -30,6 +31,7 @@ export function AppRoutes() {
         <Route path="limits/pools/:tool/:pool" element={<PoolLimitsPage />} />
         <Route path="limits/:tab?" element={<LimitsPage />} />
         <Route path="models/:id?" element={<ModelsPage />} />
+        <Route path="pricing" element={<PricingPage />} />
         <Route path="logs" element={<LogsIndexRedirect />} />
         <Route path="logs/resets" element={<ResetLogPage />} />
         <Route path="usage/:tab?" element={<UsagePage />} />
