@@ -145,9 +145,18 @@ export async function runMcpConfig(foldersArg: string[], flags: ParsedArgs["flag
           continue;
         }
       }
-      const entry = remove ? undefined : client.render({ gateway: gateway ?? "", ais, dir, tokenFile, tokenFileExplicit: explicitToken !== undefined, ...(token ? { token } : {}) });
+      // A client that loads the token file with its config (OpenCode) can fail to start on a missing file. No file, no entry: a warning, and an
+      // entry of ours from an earlier run is removed, because it would point at the missing file. `--check` only reports.
+      let removing = remove;
+      if (client.tokenFileLoadedAtConfig && !remove && !(await readTokenText(tokenFile))) {
+        d.out(`${dir}  warning: no token file at ${tokenFile}, so no ais-browser entry for ${client.id}${check ? "" : " (an earlier entry of ours is removed)"}`);
+        ok = false;
+        if (check) continue;
+        removing = true;
+      }
+      const entry = removing ? undefined : client.render({ gateway: gateway ?? "", ais, dir, tokenFile, tokenFileExplicit: explicitToken !== undefined, ...(token ? { token } : {}) });
       for (const target of client.targets(dir, d.home(), pod)) {
-        if (!(await writeTarget(target, entry, client, { check, remove }, d.out))) ok = false;
+        if (!(await writeTarget(target, entry, client, { check, remove: removing }, d.out))) ok = false;
       }
     }
   }

@@ -65,7 +65,15 @@ const SINCE_OPTIONS: { value: SinceDays; label: string }[] = [
   { value: 0, label: "All time" },
 ];
 
-const CHART_PALETTE = ["#8b5cf6", "#22d3ee", "#f59e0b", "#34d399", "#f472b6", "#94a3b8"];
+const CHART_PALETTE = ["#8b5cf6", "#22d3ee", "#f59e0b", "#34d399", "#f472b6", "#94a3b8", "#ef4444", "#3b82f6", "#a3e635", "#14b8a6", "#d946ef", "#fb923c"];
+
+/** Colour of the provider at `index` (biggest first). The palette comes first; any
+ * further provider gets a golden-angle hue, so no two providers share a colour. */
+function chartColour(index: number): string {
+  if (index < CHART_PALETTE.length) return CHART_PALETTE[index]!;
+  const step = index - CHART_PALETTE.length;
+  return `hsl(${Math.round((step * 137.508 + 20) % 360)} ${62 + (step % 3) * 8}% ${48 + (step % 2) * 10}%)`;
+}
 
 function uniqueSorted(values: Iterable<string>): string[] {
   return [...new Set(values)].sort((a, b) => a.localeCompare(b));
@@ -220,19 +228,15 @@ function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; provide
     window.addEventListener("scroll", hide, { capture: true, passive: true });
     return () => window.removeEventListener("scroll", hide, { capture: true });
   }, [hover]);
-  const keys = useMemo(
-    () => [...providers, ...(buckets.some((b) => (b.other as number) > 0) ? ["other"] : [])],
-    [buckets, providers],
-  );
   const tickValues = useMemo(() => {
     if (buckets.length <= 12) return buckets.map((b) => b.date);
     const step = Math.ceil(buckets.length / 12);
     return buckets.filter((_, i) => i % step === 0).map((b) => b.date);
   }, [buckets]);
-  const colourOf = (key: string) => CHART_PALETTE[keys.indexOf(key) % CHART_PALETTE.length];
+  const colourOf = (key: string) => chartColour(providers.indexOf(key));
 
   const rows = hover
-    ? keys.map((key) => ({ key, value: Number(hover.datum.data[key] ?? 0) })).filter((row) => row.value > 0)
+    ? providers.map((key) => ({ key, value: Number(hover.datum.data[key] ?? 0) })).filter((row) => row.value > 0)
     : [];
   const total = rows.reduce((sum, row) => sum + row.value, 0);
 
@@ -240,7 +244,7 @@ function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; provide
     <div className="h-72 w-full">
       <ResponsiveBar
         data={buckets}
-        keys={keys}
+        keys={providers}
         indexBy="date"
         margin={{ top: 8, right: 8, bottom: 52, left: 56 }}
         padding={0.2}
@@ -452,7 +456,7 @@ export function UsagePage() {
   const tokenBuckets = useMemo(() => buildBuckets(filtered, granularity, since), [filtered, granularity, since]);
   const costBuckets = useMemo(() => buildBuckets(filtered, granularity, since, Date.now(), "cost"), [filtered, granularity, since]);
   const buckets = metric === "cost" ? costBuckets : tokenBuckets;
-  const bucketProviders = useMemo(() => providersByTokens(filtered, since, Date.now(), metric).slice(0, 5), [filtered, since, metric]);
+  const bucketProviders = useMemo(() => providersByTokens(filtered, since, Date.now(), metric), [filtered, since, metric]);
 
   // Every figure below follows the selected period. "All time" leaves the
   // reports untouched, so it matches the CLI's TOTAL row exactly.

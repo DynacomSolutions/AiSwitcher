@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
-import { buildCodexGatewayAuth, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
+import { buildCodexGatewayAuth, codexGatewayHomeProblem, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { acpRelayPaths, isGeneratedZcode } from "../../identities/t3-acp-relay.ts";
@@ -224,10 +224,9 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     return { ...existing, driver: "codex", ...lead(existing, p), config: { ...cfg, binaryPath: c.bin("codex"), homePath: home } };
   });
   if (c.check) {
-    // A dry run still reports a changed login: auth.json must hold the placeholder login of the current token.
     try {
       const have = await readCodexGatewayHomeApp(home);
-      if ((await fileText(join(home, "auth.json"))) !== buildCodexGatewayAuth(have.app, token)) changed = true;
+      if (await codexGatewayHomeProblem(home) || (await fileText(join(home, "auth.json"))) !== buildCodexGatewayAuth(have.app, token)) changed = true;
     } catch {
       changed = true;
     }
@@ -242,8 +241,8 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     const auth = join(home, "auth.json");
     // Rewrites config.toml and auth.json from the app token; both writes are idempotent.
     const before = await fileText(auth);
-    await configureCodexGatewayHome(home, token);
-    if ((await fileText(auth)) !== before) changed = true;
+    const { configChanged } = await configureCodexGatewayHome(home, token);
+    if (configChanged || (await fileText(auth)) !== before) changed = true;
   }
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
 }

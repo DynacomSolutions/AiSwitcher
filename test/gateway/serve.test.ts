@@ -335,6 +335,29 @@ describe("serve lifecycle", () => {
       expect(g.connectPort).toBe(6001);
     });
 
+    test("the refused CONNECT counter is present at 0 for every reason once a proxy is configured and counts what the proxy reports", async () => {
+      let report: ((label: string) => void) | undefined;
+      const g = await bootConnect({
+        startConnectProxy: (async (o: { onRefusal?: (label: string) => void }) => {
+          report = o.onRefusal;
+          return fakeProxy;
+        }) as never,
+      });
+      await waitFor(() => report !== undefined);
+      const before = await metricsOf(g);
+      for (const reason of ["private", "node", "bad-host", "agy-allowlist", "no-deny-list"]) expect(before).toContain(`ais_gateway_connect_refused_total{reason="${reason}"} 0\n`);
+      expect(before).toContain("# TYPE ais_gateway_connect_refused_total counter");
+      report!("private");
+      report!("private");
+      report!("no-deny-list");
+      report!("made-up");
+      const after = await metricsOf(g);
+      expect(after).toContain('ais_gateway_connect_refused_total{reason="private"} 2\n');
+      expect(after).toContain('ais_gateway_connect_refused_total{reason="no-deny-list"} 1\n');
+      expect(after).toContain('ais_gateway_connect_refused_total{reason="other"} 1\n');
+      expect(after).toContain('ais_gateway_connect_refused_total{reason="node"} 0\n');
+    });
+
     test("without a CONNECT proxy configured nothing changes: /readyz and /healthz answer 200 and the gauge is absent", async () => {
       const g = await boot();
       await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
@@ -342,6 +365,7 @@ describe("serve lifecycle", () => {
       expect(await status(`${base(g)}/healthz`)).toBe(200);
       const m = await metricsOf(g);
       expect(m).not.toContain("ais_gateway_connect_proxy_up ");
+      expect(m).not.toContain("ais_gateway_connect_refused_total");
       expect(m).toContain("ais_gateway_connect_proxy_start_failures_total 0\n");
     });
   });

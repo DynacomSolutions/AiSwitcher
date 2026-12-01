@@ -4,6 +4,7 @@ import { readdir } from "node:fs/promises";
 import { isDataError } from "../../src/gateway/ledger-buffer.ts";
 import { checkCodexRedemptionFence, PgPoolResetJournal, poolWindowKey } from "../../src/gateway/pool-reset.ts";
 import { PgResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
+import { PgHoldShare } from "../../src/gateway/hold-share.ts";
 import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
@@ -442,6 +443,46 @@ if (!url && process.env.CI && !optOut) {
         await migrate(url as string);
         const r = await sql`SELECT to_regclass('gateway_usage_15m') AS r`;
         expect(r[0].r).toBe("gateway_usage_15m");
+      } finally {
+        await sql.close();
+      }
+    });
+  });
+
+  describe("shared provider holds", () => {
+    test("a hold is listed with its remaining time until it ends, replaced by a new write, and removed for every reader", async () => {
+      await fresh();
+      const sql = new SQL(url as string);
+      try {
+        const share = new PgHoldShare(sql);
+        const key = "gemini\u0000member-a\u0000model\u0000Gemini";
+        await share.put("gemini", { key, kind: "quota", reason: "QUOTA_EXHAUSTED", family: "Gemini" }, 3_600_000);
+        await share.put("codex", { key: "codex\u0000other", kind: "rate", reason: "RESOURCE_EXHAUSTED" }, 30_000);
+        const listed = await share.list("gemini");
+        expect(listed).toHaveLength(1);
+        expect(listed[0]).toMatchObject({ key, kind: "quota", reason: "QUOTA_EXHAUSTED", family: "Gemini" });
+        expect(listed[0]!.remainingMs).toBeGreaterThan(3_500_000);
+        expect(listed[0]!.remainingMs).toBeLessThanOrEqual(3_600_000);
+        // A later write at the same key replaces it (a false quota answer shortens the hold).
+        await share.put("gemini", { key, kind: "rate", reason: "false_429", family: "Gemini" }, 60_000);
+        const replaced = await share.list("gemini");
+        expect(replaced).toHaveLength(1);
+        expect(replaced[0]).toMatchObject({ kind: "rate", reason: "false_429" });
+        expect(replaced[0]!.remainingMs).toBeLessThanOrEqual(60_000);
+        await share.remove("gemini", key);
+        expect(await share.list("gemini")).toEqual([]);
+        // A shorter rate hold never shortens a longer quota hold at the same key; a false 429 does; a longer one extends it.
+        await share.put("gemini", { key, kind: "quota", reason: "QUOTA_EXHAUSTED", family: "Gemini" }, 3_600_000);
+        await share.put("gemini", { key, kind: "rate", reason: "RESOURCE_EXHAUSTED", family: "Gemini" }, 30_000);
+        const kept = await share.list("gemini");
+        expect(kept[0]).toMatchObject({ kind: "quota", reason: "QUOTA_EXHAUSTED" });
+        expect(kept[0]!.remainingMs).toBeGreaterThan(3_500_000);
+        await share.put("gemini", { key, kind: "rate", reason: "false_429", family: "Gemini" }, 60_000);
+        expect((await share.list("gemini"))[0]).toMatchObject({ kind: "rate", reason: "false_429" });
+        await share.remove("gemini", key);
+        // An ended hold is not listed.
+        await share.put("gemini", { key, kind: "rate", reason: "RESOURCE_EXHAUSTED" }, 0);
+        expect(await share.list("gemini")).toEqual([]);
       } finally {
         await sql.close();
       }

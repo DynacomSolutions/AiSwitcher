@@ -101,7 +101,8 @@ export function providersByTokens(results: UsageResult[], since: SinceDays, nowM
 }
 
 /** Per-bucket totals of the metric (tokens by default, or estimated cost)
- * stacked by the five biggest providers, the rest in "other". Buckets are
+ * stacked by provider: one key per real provider, no top-N cut and no
+ * "other" key. Buckets are
  * padded with zeros between the first and last active bucket, and a partial
  * first or last week or month is included in full for the days inside the
  * period. */
@@ -126,7 +127,6 @@ export function buildBuckets(
   }
   if (totals.size === 0) return [];
   const keys = [...totals.keys()].sort();
-  const top = new Set(providersByTokens(results, since, nowMs, metric).slice(0, 5));
 
   const dense: string[] = [];
   const cursor = parseDay(keys[0]!);
@@ -139,14 +139,7 @@ export function buildBuckets(
 
   return dense.map((date) => {
     const bucket: Bucket = { date };
-    let covered = 0;
-    for (const [provider, series] of perProvider) {
-      if (!top.has(provider)) continue;
-      const value = series.get(date) ?? 0;
-      bucket[provider] = value;
-      covered += value;
-    }
-    bucket.other = Math.max(0, (totals.get(date) ?? 0) - covered);
+    for (const [provider, series] of perProvider) bucket[provider] = series.get(date) ?? 0;
     return bucket;
   });
 }

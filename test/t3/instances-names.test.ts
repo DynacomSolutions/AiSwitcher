@@ -63,6 +63,22 @@ beforeEach(async () => {
 afterEach(() => rm(home, { recursive: true, force: true }));
 
 describe("pool display names", () => {
+  test("a pod sync repairs the Apps setting of an existing gateway home", async () => {
+    const pod = { flavour: "pod", binaryDir: "/opt/agents" } as const;
+    await run(pod);
+    const configPath = join(home, ".t3", "gateway", "codex-pool", "config.toml");
+    const config = await readFile(configPath, "utf8");
+    expect(config).toContain("apps = false");
+    const old = config.replace("apps = false", "apps = true");
+    await writeFile(configPath, old);
+
+    expect((await run({ ...pod, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    expect(await readFile(configPath, "utf8")).toBe(old);
+    expect((await run(pod)).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    expect(await readFile(configPath, "utf8")).toBe(config);
+    expect((await run(pod)).find((i) => i.id === "codex-pool")?.status).toBe("current");
+  });
+
   test("a new pool instance gets a leading star, a pin does not", async () => {
     const items = await run();
     expect(items.filter((i) => i.status === "failed")).toEqual([]);

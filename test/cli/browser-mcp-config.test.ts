@@ -44,7 +44,7 @@ test("grok: config.toml block with bearer_token_file, idempotent, check, remove"
 });
 
 test("opencode: mcp.servers entry in opencode.json keeps the other keys", async () => {
-  const d = folder("oc-a", { "opencode.json": '{"model":"m"}' });
+  const d = folder("oc-a", { "opencode.json": '{"model":"m"}', "ais-browser-token": `${TOKEN}\n` });
   const out: string[] = [];
   expect(await runMcpConfig([d], { tool: "opencode" }, deps(out))).toBe(true);
   const json = JSON.parse(read(join(d, "opencode.json")));
@@ -52,6 +52,34 @@ test("opencode: mcp.servers entry in opencode.json keeps the other keys", async 
   expect(json.mcp.servers["ais-browser"]).toEqual({ type: "remote", url: `${GW}/browser/mcp`, headers: { Authorization: `Bearer {file:${join(d, "ais-browser-token")}}` } });
   expect(await runMcpConfig([d], { tool: "opencode", remove: true }, deps(out))).toBe(true);
   expect(JSON.parse(read(join(d, "opencode.json")))).toEqual({ model: "m" });
+});
+
+test("opencode: a missing or empty token file gives no entry and a warning, and an earlier entry of ours is removed", async () => {
+  const d = folder("oc-notoken", { "opencode.json": '{"model":"m"}' });
+  const out: string[] = [];
+  // No token file: nothing is written, a warning names the path, the result is false (the pod init then only warns).
+  expect(await runMcpConfig([d], { tool: "opencode" }, deps(out))).toBe(false);
+  expect(read(join(d, "opencode.json"))).toBe('{"model":"m"}');
+  expect(out.join("\n")).toContain(`warning: no token file at ${join(d, "ais-browser-token")}`);
+  // With a token file the entry is written.
+  writeFileSync(join(d, "ais-browser-token"), `${TOKEN}\n`);
+  expect(await runMcpConfig([d], { tool: "opencode" }, deps(out))).toBe(true);
+  expect(JSON.parse(read(join(d, "opencode.json"))).mcp.servers["ais-browser"].url).toBe(`${GW}/browser/mcp`);
+  // The file goes away (an empty file counts as missing): `--check` reports only, a write removes the entry that would now fail OpenCode.
+  writeFileSync(join(d, "ais-browser-token"), "\n");
+  const withEntry = read(join(d, "opencode.json"));
+  expect(await runMcpConfig([d], { tool: "opencode", check: true }, deps(out))).toBe(false);
+  expect(read(join(d, "opencode.json"))).toBe(withEntry);
+  expect(await runMcpConfig([d], { tool: "opencode" }, deps(out))).toBe(false);
+  expect(JSON.parse(read(join(d, "opencode.json")))).toEqual({ model: "m" });
+  // A foreign entry of the same name is never removed.
+  const own = folder("oc-notoken-own", { "opencode.json": '{"mcp":{"servers":{"ais-browser":{"type":"remote","url":"https://other.example.test/mcp"}}}}' });
+  const before = read(join(own, "opencode.json"));
+  expect(await runMcpConfig([own], { tool: "opencode" }, deps(out))).toBe(false);
+  expect(read(join(own, "opencode.json"))).toBe(before);
+  // Clients that read the file themselves later are not affected.
+  const g = folder("grok-notoken", { "config.toml": "" });
+  expect(await runMcpConfig([g], { tool: "grok" }, deps(out))).toBe(true);
 });
 
 test("kimi and zai: mcp.json and crush.json", async () => {
@@ -105,16 +133,16 @@ test("--pod: creates the folder, uses AIS_BROWSER_AGENT_TOKEN_FILE, writes both 
 
 test("a foreign ais-browser entry, a symlinked file and a non-JSON file are skipped and left as they are", async () => {
   const out: string[] = [];
-  const own = folder("oc-own", { "opencode.json": '{"mcp":{"servers":{"ais-browser":{"type":"remote","url":"https://other.example.test/mcp"}}}}' });
+  const own = folder("oc-own", { "opencode.json": '{"mcp":{"servers":{"ais-browser":{"type":"remote","url":"https://other.example.test/mcp"}}}}', "ais-browser-token": `${TOKEN}\n` });
   const before = read(join(own, "opencode.json"));
   expect(await runMcpConfig([own], { tool: "opencode" }, deps(out))).toBe(false);
   expect(read(join(own, "opencode.json"))).toBe(before);
-  const link = folder("oc-link");
+  const link = folder("oc-link", { "ais-browser-token": `${TOKEN}\n` });
   writeFileSync(join(root, "real.json"), "{}");
   symlinkSync(join(root, "real.json"), join(link, "opencode.json"));
   expect(await runMcpConfig([link], { tool: "opencode" }, deps(out))).toBe(false);
   expect(read(join(root, "real.json"))).toBe("{}");
-  const bad = folder("oc-bad", { "opencode.json": "{ // comment\n}" });
+  const bad = folder("oc-bad", { "opencode.json": "{ // comment\n}", "ais-browser-token": `${TOKEN}\n` });
   expect(await runMcpConfig([bad], { tool: "opencode" }, deps(out))).toBe(false);
   expect(read(join(bad, "opencode.json"))).toBe("{ // comment\n}");
   const tomlOwn = folder("grok-own", { "config.toml": '[mcp_servers.ais-browser]\ncommand = "x"\n' });

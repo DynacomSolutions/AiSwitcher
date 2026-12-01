@@ -54,9 +54,9 @@ export class ChatHub {
   private readonly catalogReqs = new Map<string, ChatProvider | undefined>();
   private catalog: ChatCatalogProvider[] | undefined;
   /** The starred models the panel shows. */
-  private favs: FavKey[] = [];
+  private favs: FavKey<ChatProvider>[] = [];
   /** The list the gateway reported last. A star in `favs` that is not here was made while offline. */
-  private favsSynced: FavKey[] = [];
+  private favsSynced: FavKey<ChatProvider>[] = [];
   /** The store epoch of `favsSynced`. A list with another epoch means the gateway lost its data. Undefined until a gateway has named one. */
   private favsEpoch: string | undefined;
   /** The list version of the last gateway list. A restore from a backup keeps the epoch, so the version going backwards is the sign of it. */
@@ -226,7 +226,7 @@ export class ChatHub {
    * every local star goes up, and nothing is dropped or removed because the new list lacks it.
    * A restore from a backup keeps the epoch, so a list version below the last one seen is a reset too, like on the host.
    */
-  private onFavourites(items: FavKey[], epoch?: string, refused: FavRefusal[] = [], seq?: number): void {
+  private onFavourites(items: FavKey<ChatProvider>[], epoch?: string, refused: FavRefusal<ChatProvider>[] = [], seq?: number): void {
     const gateway = new Set(items.map(favId));
     let shown = items;
     const reset = (epoch !== undefined && this.favsEpoch !== undefined && epoch !== this.favsEpoch) || (seq !== undefined && this.favsSeq !== undefined && seq < this.favsSeq);
@@ -238,7 +238,7 @@ export class ChatHub {
       const clickAt = (f: FavKey, op: Click["op"]): number => { const c = this.favsClicks.get(favId(f)); return c?.op === op ? c.at : now; };
       const localOnly = this.favs.filter(f => !gateway.has(favId(f)) && !known.has(favId(f)));
       const takenAway = (reset ? [] : this.favsSynced).filter(f => !mine.has(favId(f)) && gateway.has(favId(f)));
-      const changes: FavChange[] = [...localOnly.map(f => ({ ...f, op: "add" as const, at: clickAt(f, "add") })), ...takenAway.map(f => ({ ...f, op: "remove" as const, at: clickAt(f, "remove") }))].slice(0, MAX_FAVOURITES);
+      const changes: FavChange<ChatProvider>[] = [...localOnly.map(f => ({ ...f, op: "add" as const, at: clickAt(f, "add") })), ...takenAway.map(f => ({ ...f, op: "remove" as const, at: clickAt(f, "remove") }))].slice(0, MAX_FAVOURITES);
       if (changes.length > 0) this.d.send({ t: "chat.fav.set", changes });
       const gone = new Set(takenAway.map(favId));
       shown = [...items.filter(f => !gone.has(favId(f))), ...localOnly].slice(-MAX_FAVOURITES);
@@ -259,8 +259,8 @@ export class ChatHub {
   }
 
   private favourite(c: Extract<ChatPanelCommand, { type: "ais-chat-favourite" }>): ChatCommandResult {
-    const f: FavKey = { provider: c.provider, identity: c.identity, model: c.model };
-    const change: FavChange = { ...f, op: c.op, at: this.d.now() };
+    const f: FavKey<ChatProvider> = { provider: c.provider, identity: c.identity, model: c.model };
+    const change: FavChange<ChatProvider> = { ...f, op: c.op, at: this.d.now() };
     if (!parseChatFromExt({ t: "chat.fav.set", changes: [change] })) return this.fail("The favourite is not valid.");
     const id = favId(f);
     this.favsNotice = undefined;
@@ -463,9 +463,9 @@ function cleanClicks(v: unknown): Map<string, Click> {
 }
 
 /** The valid stars of a stored list, without duplicates. */
-function cleanFavs(v: unknown): FavKey[] {
+function cleanFavs(v: unknown): FavKey<ChatProvider>[] {
   if (!Array.isArray(v)) return [];
-  const out: FavKey[] = [];
+  const out: FavKey<ChatProvider>[] = [];
   const seen = new Set<string>();
   for (const raw of v) {
     const f = raw as Partial<FavKey> | null;

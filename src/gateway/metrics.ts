@@ -1,4 +1,5 @@
 import { BROWSER_ERROR_CODES, BROWSER_TOOLS } from "../browser/protocol.ts";
+import { CONNECT_REFUSAL_LABELS } from "./connect-guard.ts";
 
 /** Fixed label sets of ais_gateway_browser_mcp_requests_total. */
 export const MCP_METHOD_LABELS = ["initialize", "ping", "tools/list", "tools/call", "notification", "delete", "get", "other"] as const;
@@ -46,6 +47,10 @@ export interface GatewayMetrics {
   failover(app: string, reason: string): void;
   /** A safety check could not run and the request was let through (for example the daily cap while the database is down). */
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void;
+  /** A Gemini 429 from the provider. `kind` is `quota` or `rate`; `model` is a model of the pool list, else "other". */
+  geminiRefusal?(app: string, model: string, kind: "quota" | "rate"): void;
+  /** A call to the shared hold table failed and the replica kept its own holds. `op` is `put`, `remove` or `list`. */
+  holdShareError?(op: "put" | "remove" | "list"): void;
   /** One browser tool call: `outcome` is "ok" or a browser error code. Tool is from a fixed set. */
   browserCall(tool: string, outcome: string, seconds: number): void;
   /** One request to the browser MCP endpoint. Both labels come from fixed sets (see MCP_METHOD_LABELS and MCP_OUTCOME_LABELS). */
@@ -191,6 +196,7 @@ const LAG_BUCKETS = [1, 5, 15, 30, 60, 120, 300, 900, 3600, 21600, 86400];
 export class PrometheusMetrics implements GatewayMetrics {
   private readonly requests = new Counter("ais_gateway_requests_total", "Proxied requests by outcome.");
   private readonly tokens = new Counter("ais_gateway_tokens_total", "Tokens used by proxied requests.");
+  private readonly connectRefused = new Counter("ais_gateway_connect_refused_total", "CONNECT requests the proxy refused, by reason (private, node, bad-host, agy-allowlist, agy-blocked, no-deny-list, unresolved, other).");
   private readonly toolCalls = new Counter("ais_gateway_tool_calls_total", "Tool calls the model made in answers, by provider and model.");
   private readonly toolErrors = new Counter("ais_gateway_tool_errors_total", "Tool results flagged as errors in requests, by provider and model.");
   private readonly ttfb = new Map<string, { l: Record<string, string>; h: Histogram }>();
@@ -219,6 +225,8 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly rejections = new Counter("ais_gateway_rejections_total", "Requests rejected before reaching a provider.");
   private readonly failovers = new Counter("ais_gateway_failovers_total", "Requests retried on another pool member.");
   private readonly failOpens = new Counter("ais_gateway_fail_open_total", "Safety checks skipped so the request could proceed.");
+  private readonly geminiRefusals = new Counter("ais_gateway_gemini_refusals_total", "Gemini 429 answers from the provider, by app, requested model and kind (quota or rate).");
+  private readonly holdShareErrors = new Counter("ais_gateway_hold_share_errors_total", "Shared provider hold table calls that failed; the replica kept its own holds.");
   private readonly mediaRemovals = new Counter("ais_gateway_media_removed_total", "Media parts replaced by a text note because the provider refused the file they name.");
   private readonly unreadable = new Counter("ais_gateway_credential_unreadable_total", "Credential reads that failed at warm-up, per app identity.");
   private readonly streamErrors = new Counter("ais_gateway_stream_errors_total", "Error events inside a response that began with HTTP 200, by app, provider, event and error type.");
@@ -339,6 +347,18 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   failOpen(app: string, reason: "cap_check_failed" | "side_count_failed"): void {
     this.failOpens.inc({ app, reason });
+  }
+
+  geminiRefusal(app: string, model: string, kind: "quota" | "rate"): void {
+    this.geminiRefusals.inc({ app, model, kind });
+  }
+
+  holdShareError(op: "put" | "remove" | "list"): void {
+    this.holdShareErrors.inc({ op });
+  }
+  /** One refused CONNECT. `reason` is a CONNECT_REFUSAL_LABELS value; anything else counts as "other". */
+  connectRefusal(reason: string): void {
+    this.connectRefused.inc({ reason: (CONNECT_REFUSAL_LABELS as readonly string[]).includes(reason) ? reason : "other" });
   }
   /** `event` and `errorType` come from the provider; both are cut to a safe label, and past 40 distinct error types the rest count as "other". */
   streamError(e: { app: string; provider: string; event: string; errorType?: string | undefined }): void {
@@ -533,7 +553,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
     for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge]) out.push(...g.render());
@@ -564,6 +584,11 @@ export class PrometheusMetrics implements GatewayMetrics {
     if (cp.configured) {
       out.push("# HELP ais_gateway_connect_proxy_up 1 while the CONNECT proxy listens, 0 while it is configured but not listening (absent when not configured).", "# TYPE ais_gateway_connect_proxy_up gauge", `ais_gateway_connect_proxy_up ${cp.up ? 1 : 0}`);
       out.push("# HELP ais_gateway_connect_proxy_down_seconds Seconds the configured CONNECT proxy has not been listening (0 while it listens).", "# TYPE ais_gateway_connect_proxy_down_seconds gauge", `ais_gateway_connect_proxy_down_seconds ${cp.downSeconds}`);
+    }
+    if (cp.configured) {
+      // Every reason is present at 0 from the start, so a rate() or increase() alert sees the series before the first refusal.
+      for (const reason of CONNECT_REFUSAL_LABELS) this.connectRefused.inc({ reason }, 0);
+      out.push(...this.connectRefused.render());
     }
     out.push("# HELP ais_gateway_connect_proxy_start_failures_total Failed attempts to start the CONNECT proxy listener.", "# TYPE ais_gateway_connect_proxy_start_failures_total counter", `ais_gateway_connect_proxy_start_failures_total ${cp.failures}`);
     const uw = this.usageWarmup();

@@ -1698,6 +1698,61 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     expect(r.state.holdsOf("a", r.clock)).toMatchObject([{ kind: "quota", family: "Gemini" }]);
   });
 
+  describe("a per-model quota refusal (1 Dec 2026)", () => {
+    const stamp = new Date(T0 + 7 * 60_000).toISOString();
+    const perModel = (model: string) => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model, quotaResetTimeStamp: stamp })]);
+    const under: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 57, resetsAt: new Date(T0 + 7_200_000).toISOString(), model: "Gemini" }, { label: "seven-day", utilization: 42, resetsAt: new Date(T0 + 86_400_000).toISOString(), model: "Gemini" }] };
+
+    test("Google's own reset time (quotaResetTimeStamp) is the reset of the hold", () => {
+      const body = enc.encode(errBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: "gemini-lite-synthetic", quotaResetTimeStamp: stamp })]));
+      expect(classifyGeminiError(429, body, T0)).toEqual({ kind: "quota", resetAtSec: (T0 + 7 * 60_000) / 1000 });
+    });
+
+    test("the hold stands for that model only, to Google's reset; the client's answer says a per-model rate limit with that time", async () => {
+      const r = await rig((c) => (modelOf(c) === "gemini-lite-synthetic" ? perModel("gemini-lite-synthetic") : ok("other model")), { members: ["a"], readingFor: () => under });
+      r.readings.set("a", under);
+      const first = await r.call("gemini-lite-synthetic");
+      expect(first.status).toBe(429);
+      await Bun.sleep(20);
+      // No false-429 downgrade: the aggregate reading (57%) cannot overrule a refusal that names its model.
+      expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "quota", until: T0 + 7 * 60_000, reason: "QUOTA_EXHAUSTED", family: "gemini-lite-synthetic" }]);
+      const message = ((await first.json()) as { error: { message: string } }).error.message;
+      expect(message).toStartWith("You've hit your rate limit (");
+      expect(message).toEndWith(`Resets at ${stamp}.`);
+      // A later call for the same model is answered by the gateway with the same reset (never the 5-hour window's).
+      r.clock = T0 + 60_000;
+      const again = await r.call("gemini-lite-synthetic");
+      expect(again.status).toBe(429);
+      expect(((await again.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${stamp}.`);
+      expect(r.calls).toHaveLength(1);
+      // Another model of the same member is still served.
+      const other = await r.call("gemini-4-neon");
+      expect(other.status).toBe(200);
+      expect(await answerBody(other)).toBe("other model");
+      // After Google's reset the model goes to the member again.
+      r.clock = T0 + 8 * 60_000;
+      await r.call("gemini-lite-synthetic");
+      expect(r.calls.map(modelOf)).toEqual(["gemini-lite-synthetic", "gemini-4-neon", "gemini-lite-synthetic"]);
+    });
+
+    test("a short rate hold also gives its own reset, not the 5-hour window's", async () => {
+      const r = await rig((c) => (modelOf(c) === "gemini-lite-synthetic" ? limitBody(429, "RESOURCE_EXHAUSTED", [RETRY("20s")]) : ok("x")), { members: ["a"] });
+      r.readings.set("a", under);
+      const first = await r.call("gemini-lite-synthetic");
+      expect(((await first.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${new Date(T0 + 20_000).toISOString()}.`);
+    });
+
+    test("a member truly over its window reserve gives the window reset", async () => {
+      const windowReset = new Date(T0 + 7_200_000).toISOString();
+      const over: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 100, resetsAt: windowReset, model: "Gemini" }] };
+      const r = await rig(() => ok("never"), { members: ["a"] });
+      r.readings.set("a", over);
+      const res = await r.call("gemini-lite-synthetic");
+      expect(res.status).toBe(429);
+      expect(((await res.json()) as { error: { message: string } }).error.message).toEndWith(`Resets at ${windowReset}.`);
+    });
+  });
+
   test("holds and the credit line name the replica that saw them", () => {
     const state = new GeminiState("pod-synthetic-1");
     state.setHold("a", { kind: "quota", until: T0 + 1000, reason: "QUOTA_EXHAUSTED", family: "Third-party" });

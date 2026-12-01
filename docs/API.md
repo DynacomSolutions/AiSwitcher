@@ -146,7 +146,7 @@ session, and it can hold a user name or id, which the console shows as it is.
   `accounts` (each account of the session with `turns`, token counts and `firstSeen`/`lastSeen`; empty for an agent with no session id).
   It is the list behind `total` and `groups`. `route` is `pool` when the gateway app serves a pool (then `pool` is the NAME OF THE AIS POOL, never the app name: the app is
   the separate `app` field, and a Claude app and a Codex app that serve pools of one name give one `pool` value; the app target holds no pool
-  name, so the console reads it from the pool registry of the provider, and several pools of one provider give their names joined with `, `;
+  name, so the console reads it from the pool registry of the provider;
   `pool` is `null` while `route` is `pool` when that name is unknown; when the provider has several live pools, the pool whose allowed members include `identity` is
   the `pool`, and the live pool names joined with `, ` are used only when no single pool holds that account, or for an idle pod row, which has no account), `pin` when the app is pinned to one login (`pool` is null: a direct agent), and
   `unknown` when the app list (admin `GET /apps`) cannot be read or does not hold the app. An unknown route is never shown as direct.

@@ -33,6 +33,7 @@ import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" }
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
 import transcriptEncryption0026 from "./migrations/0026_transcript_encryption.sql" with { type: "text" };
 import browserAgentProvider0027 from "./migrations/0027_browser_agent_provider.sql" with { type: "text" };
+import providerHolds0028 from "./migrations/0028_provider_holds.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -66,6 +67,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0025_transcripts", sql: transcripts0025 },
   { version: "0026_transcript_encryption", sql: transcriptEncryption0026 },
   { version: "0027_browser_agent_provider", sql: browserAgentProvider0027 },
+  { version: "0028_provider_holds", sql: providerHolds0028 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

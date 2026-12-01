@@ -81,6 +81,8 @@ export interface FileClient {
   targets(dir: string, home: string, pod: boolean): string[];
   /** The client has no file or env source for a token: the entry holds the token text (a 0600 file, pod use). */
   needsToken?: true;
+  /** The client loads the token file when it reads its config, so a missing file can stop the client (OpenCode `{file:...}`). The command then writes no entry. */
+  tokenFileLoadedAtConfig?: true;
   /** Folder-name prefix inside the T3 gateway folder whose folders hold this client's files (`t3-codex-`). Undefined: none. */
   t3Prefix?: string;
   render(i: RenderInput): FileEntry;
@@ -146,6 +148,7 @@ const opencode: FileClient = {
   jsonPath: ["mcp", "servers", SERVER_NAME],
   t3Prefix: "t3-opencode-",
   targets: (dir) => [join(dir, "opencode.json")],
+  tokenFileLoadedAtConfig: true,
   render: (i) => ({ format: "json", path: opencode.jsonPath!, value: { type: "remote", url: gatewayUrl(i.gateway), headers: { Authorization: bearerFile(i) } } }),
 };
 
