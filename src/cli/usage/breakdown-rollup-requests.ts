@@ -45,19 +45,23 @@ export function requestBreakdownRollupFromPartition(partitionKey: string, root?:
   return requestBreakdownRollup(match[1]!, match[2]!, root);
 }
 
-/** Collector side: returns the marked identities and clears the markers first, so a change that lands
- * while a refresh runs leaves a new marker behind. */
-export function takeBreakdownRollupRequests(root: string = breakdownRollupRoot()): BreakdownRollupRequest[] {
+/** Collector side: the marked identities. Markers stay until `clearBreakdownRollupRequest` says the target finished,
+ * so a child that dies or stops part way does not lose a request. */
+export function readBreakdownRollupRequests(root: string = breakdownRollupRoot()): BreakdownRollupRequest[] {
   const directory = requestsDir(root);
   let names: string[];
   try { names = readdirSync(directory).filter((name) => /^[a-f0-9]{64}\.json$/u.test(name)); } catch { return []; }
-  const taken: BreakdownRollupRequest[] = [];
+  const found: BreakdownRollupRequest[] = [];
   for (const name of names) {
     const path = join(directory, name);
     let value: Partial<BreakdownRollupRequest> | undefined;
     try { value = JSON.parse(readFileSync(path, "utf8")) as Partial<BreakdownRollupRequest>; } catch { value = undefined; }
-    try { unlinkSync(path); } catch { /* another collector took it */ }
-    if (typeof value?.tool === "string" && typeof value.identity === "string") taken.push({ tool: value.tool, identity: value.identity });
+    if (typeof value?.tool === "string" && typeof value.identity === "string") found.push({ tool: value.tool, identity: value.identity });
+    else { try { unlinkSync(path); } catch { /* damaged marker already gone */ } }
   }
-  return taken;
+  return found;
+}
+
+export function clearBreakdownRollupRequest(tool: string, identity: string, root: string = breakdownRollupRoot()): void {
+  try { unlinkSync(join(requestsDir(root), `${requestId(tool, identity)}.json`)); } catch { /* none */ }
 }

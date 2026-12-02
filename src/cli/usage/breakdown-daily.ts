@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isRetired } from "../../identities/retired.ts";
 import { isSwapPool } from "../../identities/swap-pool.ts";
@@ -18,14 +18,19 @@ import {
   type UsageLot,
 } from "./breakdown.ts";
 import { sourceFingerprint } from "./breakdown-projection-cache.ts";
-import { breakdownRollupKey, breakdownRollupRoot, takeBreakdownRollupRequests } from "./breakdown-rollup-requests.ts";
+import { breakdownRollupKey, breakdownRollupRoot, clearBreakdownRollupRequest, readBreakdownRollupRequests } from "./breakdown-rollup-requests.ts";
 import {
   ROLLUP_SCHEMA_VERSION,
+  RollupCache,
+  acquireRollupLock,
   atomicWriteJson,
-  breakdownRollupPartsPath,
+  breakdownRollupLockPath,
+  breakdownRollupManifestPath,
   breakdownRollupPath,
+  breakdownRollupShardDir,
   fileRev,
   hasRollupReader,
+  readBreakdownRollup,
   readRollupProgress,
   readRollupStatus,
   removeStaleRollupTemporaries,
@@ -44,19 +49,26 @@ export { hasRollupReader, ROLLUP_SCHEMA_VERSION };
 /**
  * Daily rollup of the per-tool-call breakdown.
  *
- * Three files per target (see breakdown-rollup-store.ts):
- *   - `<key>.parts.json`: the day cells of EACH source file, with the file's fingerprint. Only the collector reads it.
- *   - `<key>.manifest.json`: the fingerprint of every source file plus the zone and flags. Small. An unchanged tick reads
+ * Files per target (see breakdown-rollup-store.ts):
+ *   - `<key>.d/<xx>.json`: one of 256 SHARDS (first two hex digits of the source key). It holds the day cells of its source files with a
+ *     fingerprint each. Only the collector reads it, and only the shards that hold a changed file are read and rewritten.
+ *   - `<key>.d/<xx>.sub.json`: the pre-summed subtotal of that shard, with a revision.
+ *   - `<key>.manifest.json`: the fingerprint of every source file (current and retained) plus zone and flags. An unchanged tick reads
  *     only this file and stats the sources.
- *   - `<key>.json`: the served rollup, the sum of the parts.
- * A change in one source file re-reads and re-parses that file only (its events come from the projection cache when its
- * fingerprint matches, else from the source). Cells of every other file come from the parts file. A new file is parsed,
- * a removed file leaves the sum. The rollup is written first, then the parts, then the manifest, so a crash between the
- * writes only costs a recompute from the parts.
+ *   - `<key>.json`: the served rollup. It holds the revision of each shard subtotal it contains. An update takes the served rollup,
+ *     subtracts the old subtotal of each changed shard and adds the new one, so it never reads the other shards. If a revision does not
+ *     match (a crash between writes, a resumed run) the rollup is rebuilt from all subtotals, one shard at a time.
+ * Write order: shard, subtotal, rollup, manifest. A crash costs a rebuild, never a wrong sum.
+ *
+ * A source file that no longer exists is RETAINED: its cells stay in the rollup and are never re-read. Claude deletes old transcripts
+ * (`cleanupPeriodDays`) and Breakdown defaults to all time, so history must not shrink (the same idea as the retained sessions of the
+ * usage snapshot, `retained-sessions.ts`). A source that is REPLACED (same path, new content) updates its cells. A file that moved
+ * (same device, inode, size and mtime under a new path) replaces its retained entry instead of counting twice. After a zone change the
+ * retained cells keep the day keys of their old zone: their events are gone.
  *
  * DAY KEYS follow the usage snapshot rule: the day is cut in the zone Tokscale buckets in (`scanner.bucketTimezone` of
- * the isolated native config, when chrono-tz parses it), otherwise in the machine's local zone. A zone change discards the
- * parts and rebuilds them from the projection cache.
+ * the isolated native config, when chrono-tz parses it), otherwise in the machine's local zone. A zone change re-cuts every current
+ * file from the projection cache.
  *
  * THE ATTRIBUTION RULE is the one in `breakdown.ts` (the same walk, through `AttributionSink`). Cost is priced when a
  * rollup is assembled, per (day, kind, name, model) cell, so it stays an ESTIMATE at chat list rates.
@@ -134,26 +146,30 @@ export function dailyCellsFromEvents(tool: RollupTool, events: readonly unknown[
   return sink.result();
 }
 
-/* ---------------------------------- parts ---------------------------------- */
+/* ---------------------------------- shards ---------------------------------- */
 
 const STRIDE = 9;
 
-/** Per-file cells, flat. `c` holds STRIDE numbers per cell: day, kind, name, model as indexes into `strings`
+/** Per-file cells, flat. `c` holds STRIDE numbers per cell: day, kind, name, model as indexes into the shard's `strings`
  * (day -1 is an undated event), then calls, input, output, cacheRead, cacheWrite. */
-interface PartsFile {
+interface ShardFile {
   fp: string;
   c: number[];
   /** The cells may be older than the file: it changed during both reads, or could not be read. */
   m?: 1;
 }
 
-interface RollupParts {
+interface Shard {
   schemaVersion: typeof ROLLUP_SCHEMA_VERSION;
-  zone: string;
-  /** Strings the files used when the table was last compacted. Dead strings are cleared once the table outgrows this. */
-  live?: number;
   strings: string[];
-  files: Record<string, PartsFile>;
+  files: Record<string, ShardFile>;
+}
+
+interface ShardSub {
+  schemaVersion: typeof ROLLUP_SCHEMA_VERSION;
+  rev: string;
+  strings: string[];
+  c: number[];
 }
 
 interface RollupManifest {
@@ -161,97 +177,101 @@ interface RollupManifest {
   zone: string;
   kind: RollupTargetKind;
   retired: boolean;
-  behind: number;
+  /** Keys of files whose cells may be older than the file. */
+  moving: string[];
+  /** Source key -> fingerprint, for the current files and the retained ones. */
   files: Record<string, string>;
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
+const shardOf = (key: string): string => key.slice(0, 2);
 
 function readJson<T>(path: string): T | undefined {
   try { return JSON.parse(readFileSync(path, "utf8")) as T; } catch { return undefined; }
 }
 
-function readParts(path: string, zone: string): RollupParts | undefined {
-  const value = readJson<Partial<RollupParts>>(path);
-  if (!value || value.schemaVersion !== ROLLUP_SCHEMA_VERSION || value.zone !== zone || !Array.isArray(value.strings) ||
-      !value.files || typeof value.files !== "object") return undefined;
-  for (const file of Object.values(value.files)) {
-    if (!file || typeof file.fp !== "string" || !Array.isArray(file.c) || file.c.length % STRIDE !== 0) return undefined;
+function readShard(path: string): Shard {
+  const value = readJson<Partial<Shard>>(path);
+  if (value && value.schemaVersion === ROLLUP_SCHEMA_VERSION && Array.isArray(value.strings) && value.files && typeof value.files === "object") {
+    let ok = true;
+    for (const file of Object.values(value.files)) if (!file || typeof file.fp !== "string" || !Array.isArray(file.c) || file.c.length % STRIDE !== 0) ok = false;
+    if (ok) return value as Shard;
   }
-  return value as RollupParts;
+  return { schemaVersion: ROLLUP_SCHEMA_VERSION, strings: [], files: {} };
+}
+
+function readSub(path: string): ShardSub | undefined {
+  const value = readJson<Partial<ShardSub>>(path);
+  if (!value || value.schemaVersion !== ROLLUP_SCHEMA_VERSION || typeof value.rev !== "string" || !Array.isArray(value.strings) ||
+      !Array.isArray(value.c) || value.c.length % STRIDE !== 0) return undefined;
+  return value as ShardSub;
 }
 
 function readManifest(path: string): RollupManifest | undefined {
   const value = readJson<Partial<RollupManifest>>(path);
   if (!value || value.schemaVersion !== ROLLUP_SCHEMA_VERSION || typeof value.zone !== "string" || !value.files ||
-      typeof value.files !== "object" || typeof value.behind !== "number") return undefined;
+      typeof value.files !== "object" || !Array.isArray(value.moving)) return undefined;
   return value as RollupManifest;
 }
 
-function encodeCells(cells: DailyCell[], strings: string[], index: Map<string, number>): number[] {
+function encodeCells(cells: readonly DailyCell[], strings: string[], index: Map<string, number>): number[] {
   const at = (value: string): number => {
     let found = index.get(value);
     if (found === undefined) { found = strings.length; strings.push(value); index.set(value, found); }
     return found;
   };
   const out: number[] = [];
-  for (const [day, kind, name, model, ...numbers] of cells) {
-    out.push(day === null ? -1 : at(day), at(kind), at(name), at(model), ...numbers);
+  for (const [day, kind, name, model, ...numbers] of cells) out.push(day === null ? -1 : at(day), at(kind), at(name), at(model), ...numbers);
+  return out;
+}
+
+function decodeCells(strings: readonly string[], c: readonly number[]): DailyCell[] {
+  const out: DailyCell[] = [];
+  for (let i = 0; i < c.length; i += STRIDE) {
+    out.push([c[i]! < 0 ? null : strings[c[i]!]!, strings[c[i + 1]!]!, strings[c[i + 2]!]!, strings[c[i + 3]!]!, c[i + 4]!, c[i + 5]!, c[i + 6]!, c[i + 7]!, c[i + 8]!]);
   }
   return out;
 }
 
-/** Rebuilds the string table from the strings the files still use, so removed files do not leave strings behind. */
-function compactParts(parts: RollupParts): RollupParts {
+const cellKey = (cell: DailyCell): string => `${cell[0] ?? ""}\u0000${cell[1]}\u0000${cell[2]}\u0000${cell[3]}`;
+
+/** Adds `cells` times `sign` into `into`. A cell that reaches zero is dropped. */
+function addCells(into: Map<string, DailyCell>, cells: readonly DailyCell[], sign: 1 | -1): void {
+  for (const cell of cells) {
+    const key = cellKey(cell);
+    let sum = into.get(key);
+    if (!sum) into.set(key, (sum = [cell[0], cell[1], cell[2], cell[3], 0, 0, 0, 0, 0]));
+    for (let n = 4; n < STRIDE; n++) (sum[n] as number) += sign * (cell[n] as number);
+    if (sum[4] === 0 && sum[5] === 0 && sum[6] === 0 && sum[7] === 0 && sum[8] === 0) into.delete(key);
+  }
+}
+
+/** Rewrites a shard with a fresh string table, so replaced files leave no strings behind. */
+function compactShard(shard: Shard): Shard {
   const strings: string[] = [];
   const index = new Map<string, number>();
-  const remap = (old: number): number => {
-    const value = parts.strings[old]!;
-    let found = index.get(value);
-    if (found === undefined) { found = strings.length; strings.push(value); index.set(value, found); }
-    return found;
-  };
-  const files: Record<string, PartsFile> = {};
-  for (const [key, file] of Object.entries(parts.files)) {
-    const c = file.c.slice();
-    for (let i = 0; i < c.length; i += STRIDE) {
-      if (c[i]! >= 0) c[i] = remap(c[i]!);
-      c[i + 1] = remap(c[i + 1]!);
-      c[i + 2] = remap(c[i + 2]!);
-      c[i + 3] = remap(c[i + 3]!);
-    }
-    files[key] = { fp: file.fp, c, ...(file.m ? { m: 1 as const } : {}) };
+  const files: Record<string, ShardFile> = {};
+  for (const [key, file] of Object.entries(shard.files)) {
+    files[key] = { fp: file.fp, c: encodeCells(decodeCells(shard.strings, file.c), strings, index), ...(file.m ? { m: 1 as const } : {}) };
   }
-  return { schemaVersion: ROLLUP_SCHEMA_VERSION, zone: parts.zone, live: strings.length, strings, files };
+  return { schemaVersion: ROLLUP_SCHEMA_VERSION, strings, files };
 }
 
-/** Compacting remaps every cell, so it runs only when the dead strings could matter. */
-function compactIfNeeded(parts: RollupParts, filesRemoved: boolean): RollupParts {
-  const live = parts.live ?? 0;
-  if (parts.live !== undefined && parts.strings.length <= live * 1.5 + 256 && !filesRemoved) return parts;
-  return compactParts(parts);
-}
-
-/** Sums the cells of every file by (day, kind, name, model). */
-function sumParts(parts: RollupParts): DailyCell[] {
-  const strings = parts.strings;
-  const size = strings.length + 1;
-  // Four indexes fit one safe integer while the table has up to about 8000 strings; a bigger table uses text keys.
-  const numeric = size <= 8000;
-  const sums = new Map<number | string, DailyCell>();
-  for (const file of Object.values(parts.files)) {
-    const c = file.c;
-    for (let i = 0; i < c.length; i += STRIDE) {
-      const key = numeric ? (((c[i]! + 1) * size + c[i + 1]!) * size + c[i + 2]!) * size + c[i + 3]! : `${c[i]},${c[i + 1]},${c[i + 2]},${c[i + 3]}`;
-      let sum = sums.get(key);
-      if (!sum) {
-        sum = [c[i]! < 0 ? null : strings[c[i]!]!, strings[c[i + 1]!]!, strings[c[i + 2]!]!, strings[c[i + 3]!]!, 0, 0, 0, 0, 0];
-        sums.set(key, sum);
-      }
-      for (let n = 4; n < STRIDE; n++) (sum[n] as number) += c[i + n]!;
-    }
-  }
+function sumShard(shard: Shard): DailyCell[] {
+  const sums = new Map<string, DailyCell>();
+  for (const file of Object.values(shard.files)) addCells(sums, decodeCells(shard.strings, file.c), 1);
   return [...sums.values()];
+}
+
+function rollupCells(rollup: BreakdownRollup): Map<string, DailyCell> {
+  const out = new Map<string, DailyCell>();
+  const { dict, cols } = rollup;
+  for (let i = 0; i < cols.day.length; i++) {
+    const cell: DailyCell = [cols.day[i]! < 0 ? null : dict.days[cols.day[i]!]!, dict.kinds[cols.kind[i]!]!, dict.names[cols.name[i]!]!, dict.models[cols.model[i]!]!,
+      cols.calls[i]!, cols.input[i]!, cols.output[i]!, cols.cacheRead[i]!, cols.cacheWrite[i]!];
+    out.set(cellKey(cell), cell);
+  }
+  return out;
 }
 
 /* --------------------------------- rollup --------------------------------- */
@@ -263,6 +283,8 @@ function buildRollup(
   zone: string,
   now: Date,
   filesRead: number,
+  filesRetained: number,
+  shards: Record<string, string>,
   summed: DailyCell[],
 ): BreakdownRollup {
   const cells = summed.sort((a, b) =>
@@ -305,6 +327,8 @@ function buildRollup(
     zone,
     generatedAt: now.toISOString(),
     filesRead,
+    ...(filesRetained > 0 ? { filesRetained } : {}),
+    shards,
     ...(isRetired(identity) ? { retired: true as const } : {}),
     dict: { days, kinds, names, models },
     cols,
@@ -319,9 +343,15 @@ export interface RollupDeps extends BreakdownDeps {
   zone?: string;
   /** Epoch ms after which a refresh stops starting new work. At least one changed file is always processed. */
   deadline?: number;
+  /** Resident set size in bytes. Test seam; defaults to the process's. */
+  rss?: () => number;
+  /** Stop between files when the resident set passes this. Default `AIS_BREAKDOWN_ROLLUP_RSS_MB` or 1 GiB. */
+  maxRssBytes?: number;
+  /** Called once, right before the target does any work (the collector writes its attempt mark here). */
+  onWork?: () => void;
 }
 
-export type RollupRefreshOutcome = "updated" | "unchanged" | "failed" | "partial" | "unavailable";
+export type RollupRefreshOutcome = "updated" | "unchanged" | "failed" | "partial" | "unavailable" | "locked";
 
 export interface RollupRefreshResult {
   outcome: RollupRefreshOutcome;
@@ -329,12 +359,25 @@ export interface RollupRefreshResult {
   behind: number;
 }
 
+/** The scan child stops cleanly between files above this resident set and resumes on the next tick. 1 GiB: the sharded update of a
+ * 10,000 file identity peaks far below it (see the benchmark in docs/agents/usage-tokscale.md), so only a runaway reaches it. */
+export function breakdownRollupMaxRssBytes(): number {
+  const raw = Number.parseInt(process.env.AIS_BREAKDOWN_ROLLUP_RSS_MB ?? "", 10);
+  return (Number.isFinite(raw) && raw > 0 ? raw : 1024) * 1024 * 1024;
+}
+
 const isMissingFile = (error: unknown): boolean => !!error && typeof error === "object" && (error as NodeJS.ErrnoException).code === "ENOENT";
 
+/** First four parts of a real stat fingerprint (device, inode, size, mtime). Undefined for any other fingerprint form. */
+function moveKeyOf(fp: string): string | undefined {
+  const parts = fp.split(":");
+  return parts.length >= 5 ? parts.slice(0, 4).join(":") : undefined;
+}
+
 /**
- * Brings one target's rollup up to date. Only changed, new and removed files cost work: their cells come from the
- * projection cache or the source, every other file's cells come from the parts file, and an unchanged target reads
- * only its manifest. A failed listing keeps the last good rollup.
+ * Brings one target's rollup up to date. Only changed and new files cost work: their events come from the projection cache or the
+ * source, and only the shards that hold them are read and rewritten. Removed files are retained. An unchanged target reads only its
+ * manifest. A failed listing keeps the last good rollup. One collector per target (a lock file): a busy target answers `locked`.
  */
 export async function refreshIdentityRollup(
   tool: ToolConfig["toolName"],
@@ -347,8 +390,8 @@ export async function refreshIdentityRollup(
   const kind: RollupTargetKind = isSwapPool(identity) ? "pool" : "identity";
   const retired = isRetired(identity);
   const rollupPath = breakdownRollupPath(root, tool, identity.name, identity.configDir);
-  const partsPath = breakdownRollupPartsPath(root, tool, identity.name, identity.configDir);
-  const manifestPath = join(root, `${breakdownRollupKey(tool, identity.name, identity.configDir)}.manifest.json`);
+  const manifestPath = breakdownRollupManifestPath(root, tool, identity.name, identity.configDir);
+  const shardDir = breakdownRollupShardDir(root, tool, identity.name, identity.configDir);
 
   const listed = listSourceFiles(tool, identity, new Date(0), deps);
   if (listed.sourceFailure) return { outcome: "failed", behind: 0 };
@@ -366,74 +409,134 @@ export async function refreshIdentityRollup(
   }
 
   const manifest = readManifest(manifestPath);
-  if (manifest && manifest.zone === zone && manifest.kind === kind && manifest.retired === retired && manifest.behind === 0 &&
-      unstatable.length === 0 && fileRev(rollupPath) !== undefined && sameFingerprints(manifest.files, current)) {
-    return { outcome: "unchanged", behind: 0 };
-  }
+  const zoneSame = manifest?.zone === zone;
+  const upToDate = manifest !== undefined && zoneSame && manifest.kind === kind && manifest.retired === retired && manifest.moving.length === 0 &&
+    unstatable.length === 0 && fileRev(rollupPath) !== undefined &&
+    [...current].every(([key, value]) => manifest.files[key] === value.fp);
+  if (upToDate) return { outcome: "unchanged", behind: 0 };
 
-  const loaded = readParts(partsPath, zone);
-  const parts: RollupParts = loaded ?? { schemaVersion: ROLLUP_SCHEMA_VERSION, zone, strings: [], files: {} };
-  const index = new Map(parts.strings.map((value, i) => [value, i]));
-  const filesBefore = Object.keys(parts.files).length;
-  for (const key of Object.keys(parts.files)) {
-    if (!current.has(key) && !unstatable.includes(key)) delete parts.files[key];
-  }
-
-  const changed = [...current.entries()].filter(([key, now]) => {
-    const prev = parts.files[key];
-    return !prev || prev.fp !== now.fp || prev.m === 1;
-  });
-  let processed = 0;
-  let partial = false;
-  for (const [key, now] of changed) {
-    if (processed > 0 && deps.deadline !== undefined && Date.now() > deps.deadline) { partial = true; break; }
-    processed++;
-    const projected = await projectSourceFile(tool, identity, now.file, deps, true);
-    const prev = parts.files[key];
-    if (projected.sourceError) {
-      // Keep the last cells of a file that cannot be read, and say they are behind.
-      if (prev) parts.files[key] = { ...prev, m: 1 };
-      else delete parts.files[key];
-      continue;
-    }
-    parts.files[key] = {
-      fp: now.fp,
-      c: encodeCells(dailyCellsFromEvents(tool, projected.events, zone), parts.strings, index),
-      ...(projected.moving ? { m: 1 as const } : {}),
-    };
-  }
-  for (const key of unstatable) if (parts.files[key]) parts.files[key]!.m = 1;
-
-  const removedFiles = Object.keys(parts.files).length < filesBefore;
-  const compact = compactIfNeeded(parts, removedFiles);
+  const lock = acquireRollupLock(breakdownRollupLockPath(root, tool, identity.name, identity.configDir));
+  if (!lock) return { outcome: "locked", behind: 0 };
   try {
-    if (partial) {
-      // Progress only: the served rollup stays at its last complete state.
-      atomicWriteJson(partsPath, compact);
-      return { outcome: "partial", behind: 0 };
+    deps.onWork?.();
+    mkdirSync(shardDir, { recursive: true, mode: 0o700 });
+    const known = manifest?.files ?? {};
+    const retainedFps = new Map<string, string>();
+    for (const [key, fp] of Object.entries(known)) {
+      const moveKey = moveKeyOf(fp);
+      if (!current.has(key) && !unstatable.includes(key) && moveKey) retainedFps.set(moveKey, key);
     }
-    const behind = Object.values(compact.files).filter((file) => file.m === 1).length +
-      changed.filter(([key]) => !compact.files[key]).length;
-    atomicWriteJson(rollupPath, buildRollup(tool, identity, kind, zone, deps.now?.() ?? new Date(), current.size, sumParts(compact)));
-    atomicWriteJson(partsPath, compact);
-    atomicWriteJson(manifestPath, {
-      schemaVersion: ROLLUP_SCHEMA_VERSION,
-      zone,
-      kind,
-      retired,
-      behind,
-      files: Object.fromEntries([...current.entries()].map(([key, value]) => [key, value.fp])),
-    } satisfies RollupManifest);
-    return { outcome: "updated", behind };
+
+    // Work per shard: the files to parse and the retained entries a moved file replaces.
+    const work = new Map<string, { parse: Array<[string, { file: string; fp: string }]>; drop: string[] }>();
+    const slot = (key: string) => { let w = work.get(shardOf(key)); if (!w) work.set(shardOf(key), (w = { parse: [], drop: [] })); return w; };
+    for (const [key, now] of current) {
+      if (zoneSame && known[key] === now.fp && !manifest!.moving.includes(key)) continue;
+      slot(key).parse.push([key, now]);
+      const moved = !known[key] ? moveKeyOf(now.fp) : undefined;
+      const old = moved ? retainedFps.get(moved) : undefined;
+      if (old) { slot(old).drop.push(old); retainedFps.delete(moved!); }
+    }
+
+    const existing = readBreakdownRollup(rollupPath, new RollupCache(0))?.rollup;
+    let delta: Map<string, DailyCell> | undefined = existing && existing.zone === zone && zoneSame && existing.shards ? rollupCells(existing) : undefined;
+    const revs: Record<string, string> = { ...(existing?.shards ?? {}) };
+    const moving = new Set<string>();
+    for (const key of unstatable) moving.add(key);
+
+    const rss = deps.rss ?? (() => process.memoryUsage.rss());
+    const maxRss = deps.maxRssBytes ?? breakdownRollupMaxRssBytes();
+    let processed = 0;
+    let partial = false;
+    const overBudget = (): boolean => {
+      if (processed === 0) return false;
+      if (deps.deadline !== undefined && Date.now() > deps.deadline) return true;
+      if (rss() > maxRss) {
+        try { Bun.gc(true); } catch { /* no gc hook */ }
+        return rss() > maxRss;
+      }
+      return false;
+    };
+
+    for (const [id, { parse, drop }] of [...work.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const shardPath = join(shardDir, `${id}.json`);
+      const subPath = join(shardDir, `${id}.sub.json`);
+      const shard = readShard(shardPath);
+      const oldSub = readSub(subPath);
+      let oldCells: DailyCell[] = [];
+      if (delta) {
+        // The subtotal on disk must be the one the rollup holds. If not, rebuild from every subtotal at the end.
+        if (oldSub && revs[id] === oldSub.rev) oldCells = decodeCells(oldSub.strings, oldSub.c);
+        else if (oldSub || revs[id] !== undefined) delta = undefined;
+      }
+      for (const key of drop) delete shard.files[key];
+      const index = new Map(shard.strings.map((value, i) => [value, i]));
+      let changed = drop.length > 0;
+      for (const [key, now] of parse) {
+        if (overBudget()) { partial = true; break; }
+        processed++;
+        lock.touch();
+        const prev = shard.files[key];
+        if (prev && prev.fp === now.fp && !prev.m && zoneSame) continue; // a resumed or healed run: already parsed
+        const projected = await projectSourceFile(tool, identity, now.file, deps, true);
+        changed = true;
+        if (projected.sourceError) {
+          // Keep the last cells of a file that cannot be read, and say they are behind.
+          if (prev) { shard.files[key] = { ...prev, m: 1 }; moving.add(key); }
+          continue;
+        }
+        shard.files[key] = { fp: now.fp, c: encodeCells(dailyCellsFromEvents(tool, projected.events, zone), shard.strings, index), ...(projected.moving ? { m: 1 as const } : {}) };
+        if (projected.moving) moving.add(key);
+      }
+      if (changed || partial) {
+        const compact = compactShard(shard);
+        const sums = sumShard(compact);
+        const subStrings: string[] = [];
+        const rev = randomUUID();
+        atomicWriteJson(shardPath, compact);
+        atomicWriteJson(subPath, { schemaVersion: ROLLUP_SCHEMA_VERSION, rev, strings: subStrings, c: encodeCells(sums, subStrings, new Map()) } satisfies ShardSub);
+        if (delta) { addCells(delta, oldCells, -1); addCells(delta, sums, 1); }
+        revs[id] = rev;
+      }
+      if (partial) break;
+    }
+    // Files that were moving before and were not parsed again this run still count as behind.
+    for (const key of manifest?.moving ?? []) if (current.has(key) && !work.get(shardOf(key))?.parse.some(([k]) => k === key)) moving.add(key);
+    if (partial) return { outcome: "partial", behind: 0 };
+
+    // The served rollup: the incremental sum, or a rebuild from every shard subtotal (one at a time).
+    let summed: DailyCell[];
+    if (delta) {
+      summed = [...delta.values()];
+    } else {
+      const all = new Map<string, DailyCell>();
+      for (const key of Object.keys(revs)) delete revs[key];
+      let names: string[] = [];
+      try { names = readdirSync(shardDir).filter((name) => /^[a-f0-9]{2}\.sub\.json$/u.test(name)); } catch { /* none */ }
+      for (const name of names) {
+        const sub = readSub(join(shardDir, name));
+        if (!sub) continue;
+        addCells(all, decodeCells(sub.strings, sub.c), 1);
+        revs[name.slice(0, 2)] = sub.rev;
+      }
+      summed = [...all.values()];
+    }
+    const files: Record<string, string> = { ...known };
+    for (const [key, value] of current) files[key] = value.fp;
+    for (const key of drop_keys(work)) delete files[key];
+    const retainedCount = Object.keys(files).filter((key) => !current.has(key)).length;
+    atomicWriteJson(rollupPath, buildRollup(tool, identity, kind, zone, deps.now?.() ?? new Date(), current.size, retainedCount, revs, summed));
+    atomicWriteJson(manifestPath, { schemaVersion: ROLLUP_SCHEMA_VERSION, zone, kind, retired, moving: [...moving], files } satisfies RollupManifest);
+    return { outcome: "updated", behind: moving.size };
   } catch {
     return { outcome: "failed", behind: 0 };
+  } finally {
+    lock.release();
   }
 }
 
-function sameFingerprints(stored: Record<string, string>, current: Map<string, { fp: string }>): boolean {
-  if (Object.keys(stored).length !== current.size) return false;
-  for (const [key, value] of current) if (stored[key] !== value.fp) return false;
-  return true;
+function drop_keys(work: Map<string, { drop: string[] }>): string[] {
+  return [...work.values()].flatMap((w) => w.drop);
 }
 
 /* -------------------------------- collector -------------------------------- */
@@ -442,7 +545,8 @@ export interface RollupRefreshSummary {
   updated: number;
   unchanged: number;
   failed: number;
-  /** Targets left for the next tick because the time budget ended or a target stopped part way. */
+  /** Targets left for the next tick: the time or memory budget ended, a target stopped part way, another collector held it,
+   * or its last attempt died and it is held back. */
   deferred: number;
 }
 
@@ -462,6 +566,11 @@ export interface RollupCollectorDeps extends RollupDeps {
 /** Retired targets are checked again after this long. Their files rarely change. */
 export const RETIRED_RECHECK_MS = 3_600_000;
 
+/** A target whose attempt did not finish (a child killed mid-target) is held back this long after the first strike, then 4 times
+ * longer for each further strike, up to a cap. Other targets run meanwhile. */
+export const ROLLUP_HOLD_BASE_MS = 5 * 60_000;
+export const ROLLUP_HOLD_MAX_MS = 6 * 3_600_000;
+
 export function breakdownRollupBudgetMs(): number {
   const raw = Number.parseInt(process.env.AIS_BREAKDOWN_ROLLUP_BUDGET_MS ?? "", 10);
   return Number.isFinite(raw) && raw > 0 ? raw : 45_000;
@@ -469,9 +578,11 @@ export function breakdownRollupBudgetMs(): number {
 
 /**
  * Collector entry. It runs in the scan child process (never in the server's event loop), one target at a time, inside a time
- * budget. Order: targets named by source-dirty markers, active targets with no rollup, the other active targets (least
- * recently checked first), retired targets with no rollup, then retired targets that are due. An unfinished target resumes
- * on the next call from its parts file. Retired targets are not live probes: only their local files are read.
+ * budget and a memory ceiling. Order: active targets named by source-dirty markers, active targets with no rollup, the other active
+ * targets (least recently checked first), then retired targets (no rollup first, then those that are due; a request marker does not
+ * move a retired target up). An unfinished target resumes on the next call from its shards. A target whose last attempt did not finish
+ * (the child was killed) gets a strike and is held back, so the others still run. Request markers go only when their target finished.
+ * Retired targets are not live probes: only their local files are read.
  */
 export async function refreshBreakdownRollups(deps: RollupCollectorDeps = {}): Promise<RollupRefreshSummary> {
   const root = deps.rollupRoot ?? breakdownRollupRoot();
@@ -479,61 +590,91 @@ export async function refreshBreakdownRollups(deps: RollupCollectorDeps = {}): P
   const started = clock();
   const deadline = started + (deps.budgetMs ?? breakdownRollupBudgetMs());
   removeStaleRollupTemporaries(root);
-  const requested = new Set(takeBreakdownRollupRequests(root).map((request) => `${request.tool}\u0000${request.identity}`));
+  const requested = new Set(readBreakdownRollupRequests(root).map((request) => `${request.tool}\u0000${request.identity}`));
   const targets = (await (deps.targets ?? (() => collectTargets({}, undefined, { includePools: true })))())
     .filter((target) => hasRollupReader(target.toolName));
   const progress = readRollupProgress(root);
   const status = structuredClone(readRollupStatus(root).entries) as Record<string, RollupStatusEntry>;
+  const now = (): string => new Date(clock()).toISOString();
+
+  // An attempt mark that is still there means the previous child died before it finished that target.
+  if (progress.attempt) {
+    const key = progress.attempt.key;
+    const strikes = (progress.strikes[key] ?? 0) + 1;
+    progress.strikes[key] = strikes;
+    progress.holdUntil[key] = started + Math.min(ROLLUP_HOLD_MAX_MS, ROLLUP_HOLD_BASE_MS * 4 ** (strikes - 1));
+    const entry = status[key] ?? {};
+    entry.failedSince ??= now();
+    status[key] = entry;
+    delete progress.attempt;
+  }
 
   const keyOf = (target: RollupCollectorTarget): string => breakdownRollupKey(target.toolName, target.identity.name, target.identity.configDir);
   const exists = (target: RollupCollectorTarget): boolean => fileRev(breakdownRollupPath(root, target.toolName, target.identity.name, target.identity.configDir)) !== undefined;
   const ranked = targets.flatMap((target) => {
     const key = keyOf(target);
+    if ((progress.holdUntil[key] ?? 0) > started) return [];
     const asked = requested.has(`${target.toolName}\u0000${target.identity.name}`);
-    const checked = progress[key] ?? 0;
+    const checked = progress.checked[key] ?? 0;
     const has = exists(target);
     if (isRetired(target.identity)) {
-      if (has && !asked && started - checked < RETIRED_RECHECK_MS) return [];
-      return [{ target, key, checked, rank: asked ? 0 : has ? 4 : 3 }];
+      if (has && started - checked < RETIRED_RECHECK_MS) return [];
+      return [{ target, key, checked, asked, rank: has ? 4 : 3 }];
     }
-    return [{ target, key, checked, rank: asked ? 0 : has ? 2 : 1 }];
+    return [{ target, key, checked, asked, rank: asked ? 0 : has ? 2 : 1 }];
   }).sort((a, b) => a.rank - b.rank || a.checked - b.checked);
+  const heldBack = targets.filter((target) => (progress.holdUntil[keyOf(target)] ?? 0) > started).length;
 
-  const summary: RollupRefreshSummary = { updated: 0, unchanged: 0, failed: 0, deferred: 0 };
-  const now = (): string => new Date(clock()).toISOString();
+  const summary: RollupRefreshSummary = { updated: 0, unchanged: 0, failed: 0, deferred: heldBack };
+  const save = (): void => {
+    try { writeRollupProgress(root, progress); } catch { /* the next call rebuilds it */ }
+  };
   let index = 0;
   try {
     for (; index < ranked.length; index++) {
-      const { target, key } = ranked[index]!;
-      if (index > 0 && clock() > deadline) break;
+      const { target, key, asked } = ranked[index]!;
+      if (index > 0 && (clock() > deadline || (deps.rss ?? (() => process.memoryUsage.rss()))() > (deps.maxRssBytes ?? breakdownRollupMaxRssBytes()))) break;
       let result: RollupRefreshResult;
       try {
-        result = await refreshIdentityRollup(target.toolName, target.identity, { ...deps, rollupRoot: root, deadline });
+        result = await refreshIdentityRollup(target.toolName, target.identity, {
+          ...deps,
+          rollupRoot: root,
+          deadline,
+          onWork: () => { progress.attempt = { key, at: clock() }; save(); },
+        });
       } catch {
         result = { outcome: "failed", behind: 0 };
       }
-      if (result.outcome === "partial") { summary.deferred++; index++; break; }
-      progress[key] = clock();
+      const worked = (progress as { attempt?: { key: string } }).attempt?.key === key;
+      delete progress.attempt;
+      if (result.outcome === "partial") { summary.deferred++; index++; save(); break; }
+      if (result.outcome === "locked") { summary.deferred++; continue; }
+      progress.checked[key] = clock();
       const entry = status[key] ?? {};
       if (result.outcome === "failed") {
         summary.failed++;
         entry.failedSince ??= now();
       } else {
         if (result.outcome === "updated") summary.updated++;
-        else if (result.outcome === "unchanged") summary.unchanged++;
+        else summary.unchanged++;
         delete entry.failedSince;
+        delete progress.strikes[key];
+        delete progress.holdUntil[key];
         if (result.behind > 0) { entry.behind = result.behind; entry.behindSince ??= now(); }
         else { delete entry.behind; delete entry.behindSince; }
+        if (asked) clearBreakdownRollupRequest(target.toolName, target.identity.name, root);
       }
       status[key] = entry;
+      if (worked) save();
     }
   } finally {
     summary.deferred += Math.max(0, ranked.length - index);
     // A target that left the registry loses its bookkeeping. Its files stay: they are history.
     const live = new Set(targets.map(keyOf));
-    for (const key of Object.keys(progress)) if (!live.has(key)) delete progress[key];
-    for (const key of Object.keys(status)) if (!live.has(key)) delete status[key];
-    try { writeRollupProgress(root, progress); } catch { /* the next call rebuilds it */ }
+    for (const map of [progress.checked, progress.strikes, progress.holdUntil, status] as Array<Record<string, unknown>>) {
+      for (const key of Object.keys(map)) if (!live.has(key)) delete map[key];
+    }
+    save();
     try { writeRollupStatus(root, { schemaVersion: 1, entries: status }); } catch { /* readers fall back to rollup presence */ }
   }
   return summary;

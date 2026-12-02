@@ -4,14 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectIdentityBreakdown, type BreakdownCategory, type BreakdownDeps } from "../../../src/cli/usage/breakdown.ts";
 import { dayKeyFormatter, refreshBreakdownRollups, refreshIdentityRollup, type RollupCollectorTarget } from "../../../src/cli/usage/breakdown-daily.ts";
-import { requestBreakdownRollupFromPartition, takeBreakdownRollupRequests } from "../../../src/cli/usage/breakdown-rollup-requests.ts";
+import { breakdownRollupKey, clearBreakdownRollupRequest, readBreakdownRollupRequests, requestBreakdownRollupFromPartition } from "../../../src/cli/usage/breakdown-rollup-requests.ts";
 import {
-  breakdownRollupPartsPath,
+  acquireRollupLock,
+  breakdownRollupLockPath,
   breakdownRollupPath,
+  breakdownRollupShardDir,
   clearBreakdownRollupCache,
   readBreakdownRollup,
+  readRollupProgress,
   readRollupStatus,
   removeStaleRollupTemporaries,
+  resetRollupWriteStats,
+  rollupWriteStats,
+  writeRollupProgress,
 } from "../../../src/cli/usage/breakdown-rollup-store.ts";
 import type { Identity } from "../../../src/identities/types.ts";
 
@@ -220,23 +226,35 @@ describe("an update costs only the files that changed", () => {
     expect(count.cache).toEqual([added]);
   });
 
-  test("a deleted source file leaves the rollup with no read at all", async () => {
+  test("a deleted source file keeps its contribution and is never re-read; a replaced one updates", async () => {
     const dir = scratch();
     const files = claudeFiles();
     const count = fresh();
     const deps = { ...sourceDeps(files, count, dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
     await refreshIdentityRollup("claude", identity(), deps);
+    const before = rollupCells(join(dir, "rollup"), "claude", identity()).out;
     delete files[FILE_B];
     count.source.length = 0; count.cache.length = 0;
-    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    // Nothing else changed: the removal alone is not work.
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("unchanged");
     expect(count.source).toEqual([]);
     expect(count.cache).toEqual([]);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out).toEqual(before);
+
+    // The next real change rebuilds the served rollup and still holds the removed file's cells.
+    files[FILE_A] = { ...files[FILE_A]!, fingerprint: "a2", lines: [...files[FILE_A]!.lines, claudeLine({ at: at(0, 10), input: 7, output: 3, id: "m9" })] };
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    expect(count.source).toEqual([FILE_A]);
     const { rollup, out } = rollupCells(join(dir, "rollup"), "claude", identity());
     expect(rollup.filesRead).toBe(1);
-    expect(out.has("web/WebFetch")).toBe(false);
-    expect(out.get("conversation/conversation")!.input).toBe(100 + 10 + 200);
-    // The parts file does not keep the deleted file's strings.
-    expect(readFileSync(breakdownRollupPartsPath(join(dir, "rollup"), "claude", "fixture", CONFIG), "utf8")).not.toContain("WebFetch");
+    expect(rollup.filesRetained).toBe(1);
+    expect(out.get("web/WebFetch")!.calls).toBe(1);
+    expect(out.get("conversation/conversation")!.input).toBe(100 + 10 + 200 + 5 + 1_000 + 7);
+
+    // A replaced source (same path, new content) replaces its own cells only.
+    files[FILE_A] = { ...files[FILE_A]!, fingerprint: "a3", lines: [claudeLine({ at: at(3), input: 1, output: 0, id: "n1" })] };
+    await refreshIdentityRollup("claude", identity(), deps);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(1 + 5 + 1_000);
   });
 
   test("a zone change rebuilds the day keys from the projection cache without reading a source file", async () => {
@@ -250,21 +268,51 @@ describe("an update costs only the files that changed", () => {
     expect(readBreakdownRollup(breakdownRollupPath(join(dir, "rollup"), "claude", "fixture", CONFIG))!.rollup.zone).toBe("Pacific/Kiritimati");
   });
 
-  test("a damaged parts file is rebuilt from the projection cache, reading a source only for a changed file", async () => {
+  test("a damaged shard or a subtotal that the rollup does not hold is healed by a rebuild from the other subtotals", async () => {
     const dir = scratch();
     const files = claudeFiles();
     const count = fresh();
     const deps = { ...sourceDeps(files, count, dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
     await refreshIdentityRollup("claude", identity(), deps);
-    writeFileSync(breakdownRollupPartsPath(join(dir, "rollup"), "claude", "fixture", CONFIG), "{ not json");
-    // The manifest is healthy, so an unchanged tick does not need the parts file at all.
+    const shardDir = breakdownRollupShardDir(join(dir, "rollup"), "claude", "fixture", CONFIG);
+    // Remove a subtotal so the revision the rollup holds is gone, then change a file of that shard.
+    const shardId = readdirSync(shardDir).find((name) => /^[a-f0-9]{2}\.json$/u.test(name))!.slice(0, 2);
+    writeFileSync(join(shardDir, `${shardId}.sub.json`), "{ not json");
+    // An unchanged tick does not need any shard.
     expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("unchanged");
-    files[FILE_B]!.fingerprint = "b2";
-    count.source.length = 0; count.cache.length = 0;
+    for (const path of [FILE_A, FILE_B]) files[path]!.fingerprint = `${files[path]!.fingerprint}x`;
     expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
-    expect(count.source).toEqual([FILE_B]);
-    expect(count.cache.length).toBe(2);
     expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(100 + 10 + 200 + 5 + 1_000);
+  });
+
+  test("a one-file change on a big identity rewrites one shard, its subtotal, the rollup and the manifest, not the other shards", async () => {
+    const dir = scratch();
+    const files: Record<string, FakeFile> = {};
+    for (let i = 0; i < 300; i++) {
+      files[`${CONFIG}/projects/p/f${i}.jsonl`] = { mtimeMs: NOW_MS, fingerprint: `f${i}`, lines: [claudeLine({ at: at(i % 20), input: 10, output: 5, tools: ["Bash"], id: `m${i}` })] };
+    }
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    resetRollupWriteStats();
+    await refreshIdentityRollup("claude", identity(), deps);
+    const coldFiles = rollupWriteStats.files;
+    expect(coldFiles).toBeGreaterThan(100); // many shards on the first build
+
+    const one = `${CONFIG}/projects/p/f7.jsonl`;
+    files[one] = { ...files[one]!, fingerprint: "f7-new", lines: [...files[one]!.lines, claudeLine({ at: at(1), input: 3, output: 0, id: "extra" })] };
+    resetRollupWriteStats();
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    const names = rollupWriteStats.paths.map((path) => path.slice(path.lastIndexOf("/") + 1));
+    expect(rollupWriteStats.files).toBe(4);
+    expect(names.filter((name) => /^[a-f0-9]{2}\.json$/u.test(name)).length).toBe(1);
+    expect(names.filter((name) => /^[a-f0-9]{2}\.sub\.json$/u.test(name)).length).toBe(1);
+    expect(names.some((name) => name.endsWith(".manifest.json"))).toBe(true);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(300 * 10 + 3);
+
+    // The incremental rollup equals a full rebuild from every subtotal.
+    const incremental = rollupCells(join(dir, "rollup"), "claude", identity()).out;
+    rmSync(breakdownRollupPath(join(dir, "rollup"), "claude", "fixture", CONFIG));
+    await refreshIdentityRollup("claude", identity(), deps);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out).toEqual(incremental);
   });
 
   test("a deadline in the past still makes progress and resumes without redoing it", async () => {
@@ -371,31 +419,155 @@ describe("collector", () => {
     expect(readdirSync(join(dir, "rollup")).filter((n) => /^[a-f0-9]{64}\.json$/u.test(n)).length).toBe(names.length);
   });
 
-  test("targets are refreshed one at a time, never overlapping, even when there are many", async () => {
+  test("the collector holds one target at a time: a second collector on the same home skips a target that the first is working on", async () => {
     const dir = scratch();
-    const names = ["a", "b", "c", "d", "e", "f"];
+    const names = ["a", "b", "c"];
+    const root = join(dir, "rollup");
     const base = sourceDeps(treeFor(names), fresh(), dir);
-    let inFlight = 0;
-    let peak = 0;
-    const deps = {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    let blockedOnce = false;
+    const slow = {
       ...base,
       readLines: async function* (path: string) {
-        inFlight++;
-        peak = Math.max(peak, inFlight);
-        try {
-          await Bun.sleep(3);
-          yield* base.readLines!(path);
-        } finally {
-          inFlight--;
-        }
+        if (!blockedOnce && path.includes("config-b/")) { blockedOnce = true; entered(); await gate; }
+        yield* base.readLines!(path);
       },
-      rollupRoot: join(dir, "rollup"),
+      rollupRoot: root,
       zone: "UTC",
       targets: async () => names.map((name) => target(name)),
     };
+    const first = refreshBreakdownRollups(slow);
+    await inside;
+    // The first collector is inside target b (a is done, c is waiting). A second collector may take c but must skip b.
+    const second = await refreshBreakdownRollups({ ...slow, readLines: base.readLines });
+    expect(second.deferred).toBeGreaterThanOrEqual(1);
+    release();
+    const done = await first;
+    expect(done.updated + done.unchanged).toBeGreaterThanOrEqual(2);
+    const third = await refreshBreakdownRollups({ ...slow, readLines: base.readLines });
+    expect(third.failed).toBe(0);
+    expect(readdirSync(root).filter((n) => /^[a-f0-9]{64}\.json$/u.test(n)).length).toBe(names.length);
+  });
+
+  test("a child killed mid-target leaves an attempt mark: the target gets a strike and is held back while the others run", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files = treeFor(["a", "b", "poison"]);
+    const poisonTarget = target("poison");
+    const poisonKey = breakdownRollupKey("claude", "poison", poisonTarget.identity.configDir);
+    // What a SIGKILLed child leaves: the attempt mark, written before the work started.
+    mkdirSync(root, { recursive: true });
+    writeRollupProgress(root, { checked: {}, strikes: {}, holdUntil: {}, attempt: { key: poisonKey, at: 1 } });
+    const order: string[] = [];
+    const base = sourceDeps(files, fresh(), dir);
+    const deps = {
+      ...base,
+      readdir: (path: string) => { const m = /config-(a|b|poison)\/projects$/u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); return base.readdir!(path); },
+      rollupRoot: root,
+      zone: "UTC",
+      targets: async () => [poisonTarget, target("a"), target("b")],
+    };
     const summary = await refreshBreakdownRollups(deps);
-    expect(summary.updated).toBe(names.length);
-    expect(peak).toBe(1);
+    expect(order.sort()).toEqual(["a", "b"]);
+    expect(summary.updated).toBe(2);
+    expect(summary.deferred).toBe(1);
+    const progress = readRollupProgress(root);
+    expect(progress.attempt).toBeUndefined();
+    expect(progress.strikes[poisonKey]).toBe(1);
+    expect(progress.holdUntil[poisonKey]).toBeGreaterThan(Date.now());
+    expect(readRollupStatus(root).entries[poisonKey]!.failedSince).toBeDefined();
+    // Held, not forgotten: a later tick past the hold tries it again and a success clears the strike.
+    const later = await refreshBreakdownRollups({ ...deps, clock: () => progress.holdUntil[poisonKey]! + 1 });
+    expect(later.updated).toBe(1);
+    expect(readRollupProgress(root).strikes[poisonKey]).toBeUndefined();
+    expect(readRollupStatus(root).entries[poisonKey]).toBeUndefined();
+  });
+
+  test("a real child killed with SIGKILL in the middle of a target does not block the next collector run", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const config = join(dir, "kill-config");
+    mkdirSync(join(config, "projects", "p"), { recursive: true });
+    writeFileSync(join(config, "projects", "p", "a.jsonl"), `${claudeLine({ at: at(2), input: 5, output: 0, id: "k1" })}\n`);
+    const child = Bun.spawn(["bun", "run", join(import.meta.dir, "../../support/rollup-child.ts"), root, config, join(dir, "cache")], { stdout: "pipe", stderr: "pipe" });
+    const started = Date.now();
+    while (!existsSync(join(root, "progress.json")) && Date.now() - started < 20_000) await Bun.sleep(50);
+    const progressText = existsSync(join(root, "progress.json")) ? readFileSync(join(root, "progress.json"), "utf8") : "";
+    expect(progressText).toContain("attempt");
+    child.kill("SIGKILL");
+    await child.exited;
+    const killedKey = breakdownRollupKey("claude", "killed", config);
+    expect(readRollupProgress(root).attempt?.key).toBe(killedKey);
+    // The next run strikes it, holds it back and still builds the healthy target.
+    const healthy = join(dir, "healthy-config");
+    mkdirSync(join(healthy, "projects", "p"), { recursive: true });
+    writeFileSync(join(healthy, "projects", "p", "h.jsonl"), `${claudeLine({ at: at(2), input: 6, output: 0, id: "h1" })}\n`);
+    const summary = await refreshBreakdownRollups({
+      rollupRoot: root, zone: "UTC", projectionCacheDir: join(dir, "cache2"),
+      targets: async () => [
+        { toolName: "claude", identity: identity("killed", config) },
+        { toolName: "claude", identity: identity("healthy", healthy) },
+      ],
+    });
+    expect(summary.updated).toBe(1);
+    expect(readRollupProgress(root).strikes[killedKey]).toBe(1);
+    // The dead child's lock is stale (its pid is gone), so it never blocks a later run.
+    expect(acquireRollupLock(breakdownRollupLockPath(root, "claude", "killed", config))).toBeDefined();
+  });
+
+  test("the child stops cleanly between files above the memory ceiling and resumes on the next call", async () => {
+    const dir = scratch();
+    const files: Record<string, FakeFile> = {};
+    for (let i = 0; i < 6; i++) files[`${CONFIG}/projects/p/f${i}.jsonl`] = { mtimeMs: NOW_MS, fingerprint: `f${i}`, lines: [claudeLine({ at: at(2), input: 10, output: 0, id: `m${i}` })] };
+    const count = fresh();
+    const deps = { ...sourceDeps(files, count, dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    const first = await refreshIdentityRollup("claude", identity(), { ...deps, rss: () => 10_000, maxRssBytes: 1 });
+    expect(first.outcome).toBe("partial");
+    expect(count.source.length).toBe(1);
+    const second = await refreshIdentityRollup("claude", identity(), deps);
+    expect(second.outcome).toBe("updated");
+    expect(count.source.length).toBe(6);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(60);
+  });
+
+  test("a retired target that a series request asked for does not build before active targets", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files = treeFor(["a", "old", "b"]);
+    const old = target("old", { retired: true });
+    const order: string[] = [];
+    const base = sourceDeps(files, fresh(), dir);
+    requestBreakdownRollupFromPartition("target:claude:old", root);
+    requestBreakdownRollupFromPartition("target:claude:b", root);
+    const deps = {
+      ...base,
+      readdir: (path: string) => { const m = /config-(a|old|b)\/projects$/u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); return base.readdir!(path); },
+      rollupRoot: root,
+      zone: "UTC",
+      targets: async () => [old, target("a"), target("b")],
+    };
+    await refreshBreakdownRollups(deps);
+    expect(order).toEqual(["b", "a", "old"]);
+  });
+
+  test("a request marker is deleted only when its target finished", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files = treeFor(["a", "b"]);
+    requestBreakdownRollupFromPartition("target:claude:a", root);
+    requestBreakdownRollupFromPartition("target:claude:b", root);
+    const base = sourceDeps(files, fresh(), dir);
+    // The first target finishes, then the time budget ends: the second marker must stay.
+    let now = 1_000;
+    const deps = { ...base, readdir: (path: string) => { now += 100; return base.readdir!(path); }, rollupRoot: root, zone: "UTC", budgetMs: 150, clock: () => now, targets: async () => [target("a"), target("b")] };
+    const summary = await refreshBreakdownRollups(deps);
+    expect(summary.updated).toBe(1);
+    expect(readBreakdownRollupRequests(root).length).toBe(1);
+    await refreshBreakdownRollups({ ...deps, budgetMs: 100_000 });
+    expect(readBreakdownRollupRequests(root)).toEqual([]);
   });
 
   test("a pool folder is its own target, a retired identity is built once at the lowest priority", async () => {
@@ -470,8 +642,10 @@ describe("collector", () => {
     expect(requestBreakdownRollupFromPartition("target:claude:alice", root)).toBe(true);
     expect(requestBreakdownRollupFromPartition("target:claude:alice", root)).toBe(false);
     expect(requestBreakdownRollupFromPartition("special:opencode-default", root)).toBe(false);
-    expect(takeBreakdownRollupRequests(root)).toEqual([{ tool: "claude", identity: "alice" }]);
-    expect(takeBreakdownRollupRequests(root)).toEqual([]);
+    expect(readBreakdownRollupRequests(root)).toEqual([{ tool: "claude", identity: "alice" }]);
+    expect(readBreakdownRollupRequests(root)).toEqual([{ tool: "claude", identity: "alice" }]);
+    clearBreakdownRollupRequest("claude", "alice", root);
+    expect(readBreakdownRollupRequests(root)).toEqual([]);
   });
 
   test("temporary files left by an interrupted write go after an hour, and only the ones this code names", async () => {
@@ -481,7 +655,8 @@ describe("collector", () => {
     const key = "a".repeat(64);
     const uuid = "123e4567-e89b-12d3-a456-426614174000";
     const mine = join(root, `${key}.json.4242.${uuid}.tmp`);
-    const young = join(root, `${key}.parts.json.4242.${uuid}.tmp`);
+    mkdirSync(join(root, `${key}.d`), { recursive: true });
+    const young = join(root, `${key}.d`, `ab.sub.json.4242.${uuid}.tmp`);
     const foreign = join(root, "unrelated.tmp");
     for (const path of [mine, young, foreign]) writeFileSync(path, "x");
     const old = new Date(Date.now() - 2 * 3_600_000);
@@ -543,7 +718,7 @@ describe("real stat fingerprints", () => {
     expect(t.input()).toBe(0);
   });
 
-  test("a renamed file is one removal and one addition", async () => {
+  test("a moved file (same inode, size and mtime) replaces its retained entry and is not counted twice", async () => {
     const t = realTree();
     await refreshIdentityRollup("claude", t.id, t.deps);
     t.count.source.length = 0;
@@ -552,17 +727,53 @@ describe("real stat fingerprints", () => {
     expect((await refreshIdentityRollup("claude", t.id, t.deps)).outcome).toBe("updated");
     expect(t.count.source).toEqual([moved]);
     expect(t.input()).toBe(111);
+    expect(readBreakdownRollup(breakdownRollupPath(t.deps.rollupRoot!, "claude", t.id.name, t.id.configDir))!.rollup.filesRetained).toBeUndefined();
   });
 
   test("two refreshes at once leave one valid rollup equal to a full rescan", async () => {
     const t = realTree();
     for (let i = 0; i < 5; i++) appendFileSync(t.file, `${claudeLine({ at: at(1), input: 1, output: 1, id: `c${i}` })}\n`);
     const results = await Promise.all([refreshIdentityRollup("claude", t.id, t.deps), refreshIdentityRollup("claude", t.id, t.deps), refreshIdentityRollup("claude", t.id, t.deps)]);
-    expect(results.every((result) => result.outcome !== "failed")).toBe(true);
+    // One collector works; the others see the lock and leave the target alone.
+    expect(results.map((result) => result.outcome).sort()).toEqual(["locked", "locked", "updated"]);
     expect(t.input()).toBe(116);
     appendFileSync(t.file, `${claudeLine({ at: at(0, 9), input: 4, output: 0, id: "c9" })}\n`);
-    await Promise.all([refreshIdentityRollup("claude", t.id, t.deps), refreshIdentityRollup("claude", t.id, t.deps)]);
+    const again = await Promise.all([refreshIdentityRollup("claude", t.id, t.deps), refreshIdentityRollup("claude", t.id, t.deps)]);
+    expect(again.map((result) => result.outcome).sort()).toEqual(["locked", "updated"]);
     expect(t.input()).toBe(120);
     expect((await refreshIdentityRollup("claude", t.id, t.deps)).outcome).toBe("unchanged");
+  });
+});
+
+describe("per-target lock", () => {
+  test("a live owner that touches its lock keeps it; a lock with a dead owner or past the stale time is replaced; the owner is never signalled", () => {
+    const dir = scratch();
+    const path = join(dir, "t.lock");
+    const first = acquireRollupLock(path)!;
+    expect(first).toBeDefined();
+    expect(acquireRollupLock(path)).toBeUndefined();
+    first.release();
+    expect(existsSync(path)).toBe(false);
+
+    // Dead owner (a pid that cannot exist).
+    writeFileSync(path, "4194999:abc");
+    const takenOver = acquireRollupLock(path);
+    expect(takenOver).toBeDefined();
+    takenOver!.release();
+
+    // Live owner (this process) that stopped touching it long ago.
+    writeFileSync(path, `${process.pid}:old`);
+    const old = new Date(Date.now() - 3_600_000);
+    utimesSync(path, old, old);
+    expect(acquireRollupLock(path, 15 * 60_000)).toBeDefined();
+    // Our own process is still running: nothing was signalled.
+    expect(process.kill(process.pid, 0)).toBe(true);
+  });
+
+  test("two lock attempts at once give the lock to exactly one", () => {
+    const dir = scratch();
+    const path = join(dir, "race.lock");
+    const results = [acquireRollupLock(path), acquireRollupLock(path), acquireRollupLock(path)];
+    expect(results.filter((lock) => lock !== undefined).length).toBe(1);
   });
 });
