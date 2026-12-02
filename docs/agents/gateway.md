@@ -205,13 +205,18 @@ replica sets them every 60 s from the shared usage readings, with the other gate
 ## Consumer (app group, migration 0029)
 
 A gateway app is one key. The `consumer` field joins the keys of one consumer: `agents-claude`, `agents-codex` and
-`agents-gemini` have consumer `agents`; `t3-claude-<identity>` has consumer `t3`. `consumerOf(name, provider)` in
-`src/gateway/types.ts` derives it: the name without the first `-<provider>` part and all that follows. A name with no
-provider part is its own consumer. Migration `0029_app_consumer.sql` adds a nullable column and backfills it with the
-same rule in SQL. A null value reads as `consumerOf(...)` (`appConsumer`), so old rows and a replica that is not yet
+`agents-gemini` have consumer `agents`; `t3-claude-<identity>` has consumer `t3`. `consumerOf(name)` in
+`src/gateway/types.ts` derives it: the name without the first `-<provider>` part and all that follows. `<provider>` is ANY
+known provider name (`CONSUMER_PROVIDER_NAMES`: the gateway providers and the removed `ali`), with optional digits, and
+it must end the name or be followed by `-`. So `e2e-claude2` gives `e2e`, `headlamp-agent-codex2` gives `headlamp-agent`
+and `t3-claude-kimi-<x>` gives `t3`. A match at the start of the name is skipped. A name with no provider part is its own
+consumer. Migration `0029_app_consumer.sql` adds a nullable column and backfills it with the first rule (the key's own
+provider, no digits). Migration `0030_app_consumer_numbered.sql` moves only the rows whose stored value equals the 0029
+result to the new rule's result, so a consumer set by hand stays. It holds the provider list inline: a test fails when the
+SQL list and `CONSUMER_PROVIDER_NAMES` differ. A new provider needs a new migration that repeats the move. A null value reads as `consumerOf(...)` (`appConsumer`), so old rows and a replica that is not yet
 migrated still work.
 
-- Admin: `GET /apps` returns `consumer`. `PUT /apps/<name>` accepts an optional `consumer` (1 to 64 characters,
+- Admin: `GET /apps` returns `consumer`, `defaultConsumer` (the rule's result for the key name, whatever is stored) and, on a pool key, `pool`. A pool target stores no name: a pool key follows the live pool of its provider, so `pool` is `<provider>-pool`. `PUT /apps/<name>` accepts an optional `consumer` (1 to 64 characters,
   `[a-z0-9][a-z0-9-]*`). A PUT without it keeps the stored value. `GET /usage` rows carry `consumer`.
 - CLI: `ais gateway app add|update --consumer=<group>`. `GatewayAppsEnsurer` sets `agents` for pool apps and `t3` for pin
   apps of new apps (names in `src/t3/instances/plan.ts`). It still never changes an existing app.

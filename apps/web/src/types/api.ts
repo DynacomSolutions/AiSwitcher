@@ -590,6 +590,10 @@ export interface GatewayAppDto {
   state: "active" | "revoked";
   /** The app group of this key. */
   consumer: string;
+  /** What `consumer` is when none is stored: the rule's result for this key name. */
+  defaultConsumer: string;
+  /** The pool a pool key targets (`<provider>-pool`); absent on a pinned key. */
+  pool?: string;
   createdAt?: string;
   lastUsedAt?: string;
   tokens: GatewayAppTokenDto[];

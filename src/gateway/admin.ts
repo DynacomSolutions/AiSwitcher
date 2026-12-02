@@ -17,7 +17,7 @@ import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
-import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
+import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, poolNameOf, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -175,7 +175,8 @@ export const POOL_LIST_REFUSED = "pool apps follow the live pool; member lists a
 async function appView(store: GatewayStore, app: GatewayApp) {
   // An old stored row may still hold a member list: it is ignored, so it is not shown either.
   const target = app.target.kind === "pool" ? { kind: "pool" as const } : app.target;
-  return { ...app, consumer: appConsumer(app), target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
+  // A pool target stores no name: the pool of an app is the live pool of its provider, labelled `<provider>-pool` (see `poolNameOf`).
+  return { ...app, consumer: appConsumer(app), defaultConsumer: consumerOf(app.name), ...(app.target.kind === "pool" ? { pool: poolNameOf(app.provider) } : {}), target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -727,7 +728,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
       ...parsed,
       name,
       state: "active",
-      // No consumer in the body keeps the stored one; a new app without one reads as consumerOf(name, provider).
+      // No consumer in the body keeps the stored one; a new app without one reads as consumerOf(name).
       ...(parsed.consumer === undefined && existing?.consumer !== undefined ? { consumer: existing.consumer } : {}),
       createdAt: existing?.createdAt ?? deps.now().toISOString(),
       ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),

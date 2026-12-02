@@ -2,7 +2,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { Admin, RevokedAppError, RotateDeliveryError, rotateApp, type GatewayCliDeps } from "../cli/gateway/apps.ts";
 import { runKubectl } from "../cli/gateway/kube-secret.ts";
 import { DEFAULT_RESERVE_PERCENT } from "../gateway/select.ts";
-import { CONSUMER_PATTERN, consumerOf } from "../gateway/types.ts";
+import { CONSUMER_PATTERN, consumerOf, poolNameOf } from "../gateway/types.ts";
 import { mapGatewayUsage } from "../gateway/usage-view.ts";
 import { HttpError } from "./types.ts";
 
@@ -36,6 +36,10 @@ export interface GatewayAppDto {
   state: "active" | "revoked";
   /** The app group of this key (stored, else derived from the name). */
   consumer: string;
+  /** What `consumer` is when none is stored: the rule's result for this key name. The edit form shows it as a placeholder. */
+  defaultConsumer: string;
+  /** The pool a pool key targets (`<provider>-pool`); absent on a pinned key. */
+  pool?: string;
   createdAt?: string;
   lastUsedAt?: string;
   tokens: GatewayAppTokenDto[];
@@ -174,7 +178,9 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
     ...(reservePercent !== undefined ? { reservePercent } : {}),
     effectiveReservePercent: reservePercent ?? DEFAULT_RESERVE_PERCENT,
     state: r.state === "revoked" ? "revoked" : "active",
-    consumer: strOf(r.consumer) ?? consumerOf(r.name, strOf(r.provider) ?? ""),
+    consumer: strOf(r.consumer) ?? consumerOf(r.name),
+    defaultConsumer: consumerOf(r.name),
+    ...(target.kind === "pool" ? { pool: strOf(r.pool) ?? poolNameOf(strOf(r.provider) ?? "") } : {}),
     ...(strOf(r.createdAt) ? { createdAt: strOf(r.createdAt)! } : {}),
     ...(strOf(r.lastUsedAt) ? { lastUsedAt: strOf(r.lastUsedAt)! } : {}),
     tokens,

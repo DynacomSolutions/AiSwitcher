@@ -70,6 +70,24 @@ describe("loadGatewayApps", () => {
     expect(calls.every((c) => c.auth === `Bearer ${ADMIN.token}`)).toBe(true);
   });
 
+  test("maps defaultConsumer and the pool name: a pool key names its pool, a pin does not", async () => {
+    const apps = [
+      { ...APPS[0], name: "e2e-claude2", provider: "claude", target: { kind: "pool" }, consumer: "custom" },
+      { ...APPS[1], name: "t3-claude-kimi-synthetic-id", provider: "kimi", target: { kind: "pin", identity: "synthetic-id" } },
+    ];
+    const { doFetch } = fakeAdmin({
+      "GET /apps": () => Response.json({ apps }),
+      "GET /usage?days=1": () => usage(1, {}),
+      "GET /usage?days=7": () => usage(7, {}),
+    });
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    const [pool, pin] = view.apps;
+    expect(pool).toMatchObject({ consumer: "custom", defaultConsumer: "e2e", pool: "claude-pool" });
+    expect(pin).toMatchObject({ consumer: "t3", defaultConsumer: "t3" });
+    expect("pool" in pin!).toBe(false);
+    expect(JSON.stringify(view.apps)).not.toMatch(/token":/i);
+  });
+
   test("groups keys by consumer: derived when absent, stored when present, usage summed over known figures", async () => {
     const apps = [
       { ...APPS[0], name: "agents-claude", consumer: "agents", lastUsedAt: "2026-11-03T00:00:00.000Z" },
