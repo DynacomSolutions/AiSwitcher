@@ -22,28 +22,11 @@ import { gatePluginArgs } from "./plugin-gating.ts";
 import { poolLaunchCheck } from "../identities/pool/launch.ts";
 import { adapterFor } from "../identities/pool/registry.ts";
 import { runLaunchGate } from "../spend/gate.ts";
-import type { HerdrChatTool } from "./herdr-chat-source.ts";
-import { promptFromCliArgs } from "./herdr-tab-title.ts";
 import { consumeOfflineWarned, shimOfflineNotice } from "./connectivity.ts";
 import { launchWithSession, runSessionSidecar, takeSidecarSpec } from "./session-sidecar.ts";
-import { isAisLive, noteLiveFeatureDisabled } from "./live-mode.ts";
 import { addClaudeAccountPreload, CLAUDE_ACCOUNT_PRELOAD_MARKER, installClaudeAccountPreload } from "../identities/claude-account-preload.ts";
 import { isGatewayAccessToken, storedAccessToken } from "../identities/claude-gateway-entry.ts";
 import { CLAUDE_PROXY_ENV_KEYS } from "../identities/claude-usage-proxy.ts";
-
-export function herdrTitleForLaunch(
-  tool: string,
-  parentSession: boolean,
-  inheritedOwner: string | undefined,
-  liveImage: boolean,
-  note: (line: string) => void = console.error,
-): HerdrChatTool | undefined {
-  const chatTitleTools: HerdrChatTool[] = ["claude", "codex", "grok", "kimi", "zai", "opencode"];
-  const chatTitleTool = chatTitleTools.find((candidate) => candidate === tool);
-  if (liveImage && !parentSession && chatTitleTool) noteLiveFeatureDisabled("herdr tab titles", note);
-  if (parentSession || (inheritedOwner && inheritedOwner !== String(process.pid)) || liveImage) return undefined;
-  return chatTitleTool;
-}
 
 export async function runWrapper(
   cfg: ToolConfig,
@@ -193,18 +176,8 @@ export async function runWrapper(
     const launchArgs = cfg.toolName === "codex"
       ? codexSubcommandConfigArgs([...memoryProjection.argv])
       : [...gatePluginArgs(cfg.toolName, memoryProjection.argv, process.cwd())];
-    const inheritedTitleOwner = process.env.AIS_HERDR_TITLE_OWNER_PID;
-    const liveImage = isAisLive();
-    const chatTitleTool = herdrTitleForLaunch(cfg.toolName, Boolean(parentSession), inheritedTitleOwner, liveImage);
-    // The real tool takes over this PID (execve). A nested launch used to hand
-    // its child the wrapper's PID, i.e. "someone else"; keep that meaning by
-    // naming the parent, or pi's extension would see its own PID and claim the
-    // tab titles.
-    const titleOwnerPid = process.env.AIS_HERDR_TITLE_OWNER_PID
-      ?? (parentSession ? String(process.ppid) : cfg.toolName !== "pi" ? String(process.pid) : undefined);
-    const initialPrompt = promptFromCliArgs(cfg.toolName, parsed.cleanedArgv);
     // The real agent replaces this process (execve), so in-session work (sync
-    // watcher, Herdr tab titles, post-exit sync) lives in a detached sidecar;
+    // watcher, post-exit sync) lives in a detached sidecar;
     // see launchWithSession(). Nothing in the automatic SSH path is awaited by
     // agent startup. Only reached with an exit code when execve was unavailable.
     const exitCode = await launchWithSession(
@@ -216,9 +189,6 @@ export async function runWrapper(
         configDirValue: resolved.configDirValue,
         cwd: process.cwd(),
         syncAtLaunch: !parentSession,
-        ...(chatTitleTool
-          ? { title: { tool: chatTitleTool, ...(initialPrompt !== undefined ? { initialPrompt } : {}) } }
-          : {}),
       },
       {
         path: realBinary,
@@ -239,7 +209,6 @@ export async function runWrapper(
           ...(cfg.toolName === "codex" ? await codexLocalGatewayEnv(resolved.configDirValue) : {}),
           ...(cfg.toolName === "kimi" ? await kimiBrowserEnv(resolved.configDirValue) : {}),
           ...claudeAccountPreloadEnv,
-          ...(titleOwnerPid !== undefined ? { AIS_HERDR_TITLE_OWNER_PID: titleOwnerPid } : {}),
           ...(activeIdentity !== undefined ? { [IDENTITY_SESSION_MARKER]: activeIdentity } : {}),
         },
       },
