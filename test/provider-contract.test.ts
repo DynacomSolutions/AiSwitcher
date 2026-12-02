@@ -314,4 +314,14 @@ describe("provider contract", () => {
     const committed = JSON.parse(readFileSync(join(ROOT, "src/cli/cli-pins.json"), "utf8")) as CliPinsFile;
     expect(committed).toEqual(buildPins());
   });
+
+  test("every t3 CLI in PROVIDER_CLIS defines a non-empty podArgs.version", () => {
+    for (const [provider, clis] of Object.entries(PROVIDER_CLIS)) {
+      for (const cli of clis) {
+        if (!cli.roles.includes("t3")) continue;
+        expect(typeof cli.podArgs.version, `${provider}/${cli.binary} podArgs.version`).toBe("string");
+        expect(cli.podArgs.version!.trim().length, `${provider}/${cli.binary} podArgs.version`).toBeGreaterThan(0);
+      }
+    }
+  });
 });
