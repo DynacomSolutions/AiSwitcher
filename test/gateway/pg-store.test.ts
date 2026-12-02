@@ -966,7 +966,16 @@ if (!url && process.env.CI && !optOut) {
       const b = new PgGatewayStore(url as string);
       stores.push(b);
       await a.appendUsage(seed());
-      await Promise.all([a.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 }), b.rollupToolsDaily("UTC", { now: NOW, maxChunks: 20 })]);
+      // The lock lets one runner write at a time, so a concurrent runner may be skipped. Each runner repeats until it has finished its zone.
+      const finish = async (store: PgGatewayStore, zone: string): Promise<void> => {
+        for (let i = 0; i < 50; i += 1) {
+          const r = await store.rollupToolsDaily(zone, { now: NOW, maxChunks: 20 });
+          if (!r.skipped && !r.behind) return;
+          await Bun.sleep(20);
+        }
+        throw new Error(`rollup for ${zone} did not finish`);
+      };
+      await Promise.all([finish(a, ZONE), finish(b, "UTC")]);
       const sql = new SQL(url as string);
       try {
         const want = seed().reduce((n, r) => n + r.inputTokens, 0);
