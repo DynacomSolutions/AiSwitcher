@@ -805,7 +805,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const apps = (await read.listApps()).filter((a) => (appFilter === undefined || a.name === appFilter) && (providerFilter === undefined || a.provider === providerFilter));
     // One grouped ledger read for every app (was one SUM per app in parallel, which took seconds with ~60 apps).
     const totals = await store.usageTotalsSince(since);
-    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0 }));
+    // The newest ledger row of each app in the window. `lastUsedAt` is absent when the app has no row in the window.
+    const lasts = await store.lastUsedSince(since);
+    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0, ...(lasts.has(a.name) ? { lastUsedAt: lasts.get(a.name)! } : {}) }));
     return c.json({ usage });
   });
 

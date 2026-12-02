@@ -176,6 +176,10 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     const totals = await s.usageTotalsSince(new Date("2026-11-02T00:00:00.000Z"));
     expect(Object.fromEntries(totals)).toEqual({ a: 39, b: 198 });
     expect((await s.usageTotalsSince(new Date("2027-01-01T00:00:00.000Z"))).size).toBe(0);
+    const lasts = await s.lastUsedSince(new Date("2026-11-02T00:00:00.000Z"));
+    expect(lasts.get("a")).toBe("2026-11-02T02:00:00.000Z");
+    expect(lasts.has("nobody")).toBe(false);
+    expect((await s.lastUsedSince(new Date("2027-01-01T00:00:00.000Z"))).size).toBe(0);
   });
 
   test("usageByIdentity totals per provider and identity inside the window", async () => {
