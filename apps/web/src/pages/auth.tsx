@@ -211,7 +211,7 @@ function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: () => v
             {flow.error ? (
               <p className="break-words rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive" role="alert">
                 {flow.error}
-                {flow.errorCode ? <span className="ml-1 font-mono text-[11px] opacity-70">({flow.errorCode})</span> : null}
+                {flow.errorCode ? <span className="ml-1 font-mono text-caption opacity-70">({flow.errorCode})</span> : null}
               </p>
             ) : null}
           </div>
@@ -359,7 +359,7 @@ function FixActions({ entry, onFlow, showRefresh }: { entry: AuthEntry; onFlow: 
 function Cell({ label, className, children }: { label: string; className?: string; children: ReactNode }) {
   return (
     <div data-slot="auth-cell" className={cn("min-w-0 space-y-0.5", className)}>
-      <span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground @[60rem]:sr-only">{label}</span>
+      <span className="block text-caption font-medium uppercase tracking-wide text-muted-foreground @[60rem]:sr-only">{label}</span>
       <div className="min-w-0 space-y-1 text-xs">{children}</div>
     </div>
   );
@@ -369,7 +369,7 @@ function Cell({ label, className, children }: { label: string; className?: strin
 function SubValue({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-      <span className="text-[11px] text-muted-foreground @[60rem]:sr-only">{label}</span>
+      <span className="text-caption text-muted-foreground @[60rem]:sr-only">{label}</span>
       {children}
     </div>
   );
@@ -411,7 +411,7 @@ function AuthRowView({ row, onFlow }: { row: AuthListRow; onFlow: (flowId: strin
         <AuthStateBadge state={row.state} />
         <SubValue label="Kind">
           {row.kind ? (
-            <Badge variant="outline" className="font-mono text-[10px]">
+            <Badge variant="outline" className="font-mono text-caption">
               {row.kind}
             </Badge>
           ) : (
@@ -568,7 +568,7 @@ function AuthList({ onFlow }: { onFlow: (flowId: string) => void }) {
         <EmptyState title="No matches" description="No credential matches these filters." />
       ) : (
         <div className="@container overflow-hidden rounded-xl border">
-          <div aria-hidden data-slot="auth-head" className={cn("hidden border-b bg-muted/40 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground @[60rem]:grid @[60rem]:gap-x-3", GRID)}>
+          <div aria-hidden data-slot="auth-head" className={cn("hidden border-b bg-muted/40 px-3 py-2 text-caption font-medium uppercase tracking-wide text-muted-foreground @[60rem]:grid @[60rem]:gap-x-3", GRID)}>
             <span>Identity</span>
             <span>Auth state, kind</span>
             <span>Expires</span>

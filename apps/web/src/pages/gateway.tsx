@@ -334,23 +334,23 @@ export function GatewayPage() {
                     <TableRow key={app.name}>
                       <TableCell>
                         <div className="font-mono text-xs">{app.name}</div>
-                        <div className="text-[11px] text-muted-foreground">
+                        <div className="text-caption text-muted-foreground">
                           ns <span className="font-mono">{app.namespace}</span>
                           {app.owner ? ` · ${app.owner}` : ""}
                         </div>
                       </TableCell>
                       <TableCell>
                         <ProviderLabel provider={app.provider} />
-                        <div className="text-[11px] text-muted-foreground">{app.style}</div>
+                        <div className="text-caption text-muted-foreground">{app.style}</div>
                       </TableCell>
                       <TableCell className="max-w-56 whitespace-normal">
                         <TargetCell app={app} />
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {app.effectiveReservePercent}%
-                        {app.reservePercent === undefined ? <div className="text-[11px] text-muted-foreground">default</div> : null}
+                        {app.reservePercent === undefined ? <div className="text-caption text-muted-foreground">default</div> : null}
                       </TableCell>
-                      <TableCell className="max-w-48 whitespace-normal font-mono text-[11px]">
+                      <TableCell className="max-w-48 whitespace-normal font-mono text-caption">
                         {app.models && app.models.length > 0 ? app.models.join(", ") : <span className="font-sans text-muted-foreground">any</span>}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{app.dailyTokens !== undefined ? formatTokens(app.dailyTokens) : <span className="text-muted-foreground">none</span>}</TableCell>
@@ -362,7 +362,7 @@ export function GatewayPage() {
                         ) : (
                           <ul className="space-y-0.5">
                             {app.tokens.map((t) => (
-                              <li key={t.prefix} className="flex items-center gap-1.5 text-[11px]">
+                              <li key={t.prefix} className="flex items-center gap-1.5 text-caption">
                                 <KeyRound className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                                 <span className="font-mono">{t.prefix}…</span>
                                 {t.createdAt ? <RelativeTime iso={t.createdAt} className="text-muted-foreground" /> : null}

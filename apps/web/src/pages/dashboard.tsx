@@ -1,4 +1,3 @@
-import type * as React from "react";
 
 import { IdentityChip, ToolBadge } from "@/components/badges";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
@@ -22,32 +21,11 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { StatCard } from "@/components/data/stat-card";
 import { GlobalUsageCards } from "@/components/usage-counter";
 import { useHerdrBridgeQuery, useProcessesQuery, useSpendGuardQuery, useStatusQuery } from "@/hooks/queries";
 import { clampPercent, durationSince, formatMoney, formatUptime } from "@/lib/format";
 import type { HerdrBridgeResponse, SpendGuardAccountState, SpendGuardKillRecord } from "@/types/api";
-
-function SummaryCard({
-  title,
-  value,
-  hint,
-}: {
-  title: string;
-  value: React.ReactNode;
-  hint?: string;
-}) {
-  return (
-    <Card className="gap-3 py-4">
-      <CardHeader>
-        <CardDescription>{title}</CardDescription>
-        <CardTitle className="text-2xl tabular-nums">{value}</CardTitle>
-      </CardHeader>
-      {hint ? (
-        <CardContent className="break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">{hint}</CardContent>
-      ) : null}
-    </Card>
-  );
-}
 
 /** The count of running agents: the gateway's live sessions, grouped per app and provider. An unreadable gateway is an error, never 0. */
 function GatewayAgentsCard({ query }: { query: ReturnType<typeof useProcessesQuery> }) {
@@ -407,22 +385,22 @@ export function DashboardPage() {
       {!data ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="h-28 animate-pulse rounded-xl bg-muted" />
+            <StatCard.Skeleton key={i} />
           ))}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          <SummaryCard title="Version" value={data.version} hint={`home ${data.home}`} />
-          <SummaryCard title="Uptime" value={formatUptime(data.uptimeS)} />
-          <SummaryCard
-            title="Registries"
+          <StatCard label="Version" value={data.version} sub={`home ${data.home}`} />
+          <StatCard label="Uptime" value={formatUptime(data.uptimeS)} />
+          <StatCard
+            label="Registries"
             value={`${registriesOk}/${tools.length}`}
-            hint="identity registries present"
+            sub="identity registries present"
           />
-          <SummaryCard
-            title="Binaries"
+          <StatCard
+            label="Binaries"
             value={`${binariesFound}/${tools.length}`}
-            hint="real CLIs resolved on PATH"
+            sub="real CLIs resolved on PATH"
           />
         </div>
       )}

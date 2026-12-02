@@ -1,3 +1,4 @@
+import { ShareBar } from "@/components/data/share-bar";
 import type * as React from "react";
 import { useMemo, useState } from "react";
 
@@ -20,18 +21,6 @@ const COPY: Record<ProjectGrouping, { title: string; noun: string; head: string 
   repo: { title: "By repository", noun: "repository", head: "Repository" },
   org: { title: "By GitHub org", noun: "remote owner", head: "Org" },
 };
-
-function ShareBar({ share }: { share: number }) {
-  const pct = Math.round(share * 100);
-  return (
-    <span className="flex items-center gap-2">
-      <span className="h-1.5 w-20 overflow-hidden rounded-full bg-muted">
-        <span className="block h-full rounded-full bg-violet-500" style={{ width: `${pct}%` }} />
-      </span>
-      <span className="w-9 text-right text-xs tabular-nums text-muted-foreground">{pct}%</span>
-    </span>
-  );
-}
 
 /** Per project / repository / GitHub org usage from the native usage store. */
 export function UsageProjects({
