@@ -14,7 +14,6 @@ import type {
   FileTreeResponse,
   HerdrBridgeResponse,
   LimitsResponse,
-  LocalModelsResponse,
   LoginFlow,
   LoginFlowsResponse,
   LoginStartResult,
@@ -143,7 +142,6 @@ export const api = {
 
   getPermissions: (refresh = false) => request<PermissionsDto>(refresh ? "/api/permissions?refresh=1" : "/api/permissions"),
 
-  getLocalModels: () => request<LocalModelsResponse>("/api/local-models"),
 
   getPricing: (signal?: AbortSignal) => request<PricingResponse>("/api/pricing", { signal }),
 

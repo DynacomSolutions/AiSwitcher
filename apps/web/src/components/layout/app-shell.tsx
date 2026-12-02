@@ -2,7 +2,6 @@ import {
   ArrowLeftRight,
   BarChart3,
   Boxes,
-  Cpu,
   DollarSign,
   FolderOpen,
   Globe,
@@ -31,7 +30,6 @@ import { cn } from "@/lib/utils";
 const NAV_ITEMS = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/identities", label: "Identities", icon: IdCard, end: false },
-  { to: "/local-models", label: "Local Models", icon: Cpu, end: false },
   { to: "/models", label: "Models", icon: Boxes, end: false },
   { to: "/pricing", label: "Pricing", icon: DollarSign, end: false },
   { to: "/logs", label: "Logs", icon: ScrollText, end: false },

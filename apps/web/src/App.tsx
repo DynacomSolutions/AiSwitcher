@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/app-shell";
 import { LegacyRedirect } from "@/features/accounts/legacy-redirect";
@@ -16,7 +16,6 @@ const DashboardPage = named(() => import("@/pages/dashboard"), "DashboardPage");
 const FilesPage = named(() => import("@/pages/files"), "FilesPage");
 const GatewayPage = named(() => import("@/pages/gateway"), "GatewayPage");
 const IdentitiesPage = named(() => import("@/pages/identities"), "IdentitiesPage");
-const LocalModelsPage = named(() => import("@/pages/local-models"), "LocalModelsPage");
 const LogsIndexRedirect = named(() => import("@/pages/logs"), "LogsIndexRedirect");
 const ResetLogPage = named(() => import("@/pages/logs"), "ResetLogPage");
 const ModelsPage = named(() => import("@/pages/models"), "ModelsPage");
@@ -47,8 +46,7 @@ export function AppRoutes() {
         <Route path="identities/*" element={page(<IdentitiesPage />)} />
         <Route path="limits/*" element={<LegacyRedirect />} />
         <Route path="auth" element={<LegacyRedirect />} />
-        <Route path="local-models" element={page(<LocalModelsPage />)} />
-        <Route path="local-models/:name" element={page(<LocalModelsPage />)} />
+        <Route path="local-models/*" element={<Navigate to="/" replace />} />
         <Route path="models/:id?" element={page(<ModelsPage />)} />
         <Route path="pricing" element={page(<PricingPage />)} />
         <Route path="logs" element={page(<LogsIndexRedirect />)} />

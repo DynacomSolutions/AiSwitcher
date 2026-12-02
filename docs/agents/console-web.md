@@ -245,3 +245,5 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
     `/limits/<upstream provider>` (`anthropic`, `openai`, ...) to `/identities?provider=<tool>`; `/limits/pools/<tool>/<pool>` to
     `/identities/pools/<tool>/<pool>` keeping `reset`. The server still sends push links as `/limits` and `/limits/pools/...`; the redirect
     opens them. `poolApiPath` in `lib/api.ts` is the server route of the pool review, not a page.
+
+- Local Models (owner decision, 2 Dec 2026): the web console has no Local Models page. `/local-models` and `/local-models/*` redirect (replace) to `/`. The CLI (`ais local`) and the TUI keep it, so `GET /api/local-models` stays (TUI only).
