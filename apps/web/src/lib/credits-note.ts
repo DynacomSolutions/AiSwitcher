@@ -10,3 +10,14 @@ export function creditsNote(extra: ExtraUsageInfo | undefined): string | undefin
   if (!extra.available) return "Credits: none left";
   return "Credits: available (not used: the gateway stops at 100%)";
 }
+
+/** True when a pool provider writes automatic reset logs. */
+export function hasResetLog(provider: string): boolean {
+  return provider === "claude" || provider === "codex";
+}
+
+/** Extra-usage line for a pool member: Codex uses its credits note, other providers render their label. */
+export function poolMemberExtraNote(provider: string, extra: ExtraUsageInfo | undefined): string | undefined {
+  if (!extra) return undefined;
+  return provider === "codex" ? creditsNote(extra) : extra.label;
+}

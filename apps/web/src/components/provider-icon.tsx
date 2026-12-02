@@ -12,6 +12,10 @@ import {
   type SimpleIcon,
 } from "simple-icons";
 
+import { PROVIDER_MONOGRAMS, resolveProviderEntry, TOOL_PROVIDER } from "../lib/provider-icon";
+
+export { TOOL_PROVIDER };
+
 /** Vendored from simple-icons@11.14.0 (CC-0). Upstream removed OpenAI in
  * later releases; the knot path is stable and small, so it lives here. */
 const OPENAI_PATH =
@@ -27,9 +31,9 @@ interface IconEntry {
 }
 
 const PROVIDER_ICONS: Record<string, IconEntry> = {
+  ...PROVIDER_MONOGRAMS,
   anthropic: { icon: siAnthropic, color: "#d97757" },
   openai: { path: OPENAI_PATH, color: "#74aa9c" },
-  xai: { monogram: "X", color: "#e4e4e7" },
   kimi: { icon: siMoonshotai, color: "#7dd3fc" },
   moonshot: { icon: siMoonshotai, color: "#7dd3fc" },
   zai: { icon: siZdotai, color: "#a78bfa" },
@@ -41,37 +45,12 @@ const PROVIDER_ICONS: Record<string, IconEntry> = {
   perplexity: { icon: siPerplexity, color: "#1fb8cd" },
   openrouter: { icon: siOpenrouter, color: "#93c5fd" },
   ollama: { icon: siOllama, color: "#e4e4e7" },
-  // No libre mark exists for these tools: monogram chip, like xAI.
-  pi: { monogram: "π", color: "#f472b6" },
-  opencode: { monogram: "O", color: "#2dd4bf" },
-  subq: { monogram: "S", color: "#fb923c" },
-  bedrock: { monogram: "B", color: "#ff9900" },
-};
-
-/** Tool name (as the console and the CLI use it) to the provider whose mark it
- * carries. Tools not listed here resolve by their own name. */
-export const TOOL_PROVIDER: Record<string, string> = {
-  claude: "anthropic",
-  codex: "openai",
-  grok: "xai",
-  kimi: "kimi",
-  zai: "zai",
-  zcode: "zai",
-  pi: "pi",
-  opencode: "opencode",
 };
 
 const MONOGRAM_COLOR = "#a1a1aa";
 
 function entryFor(provider: string): { key: string; entry: IconEntry | undefined } {
-  const raw = provider.trim().toLowerCase();
-  const key = TOOL_PROVIDER[raw] ?? raw;
-  const entry = PROVIDER_ICONS[key];
-  if (entry) return { key, entry };
-  // Model-flavoured provider strings ("anthropic/claude-...", "openai/gpt-...")
-  // still resolve by prefix so unrelocated aliases keep their mark.
-  const prefix = Object.keys(PROVIDER_ICONS).find((known) => key.startsWith(`${known}/`) || key.startsWith(`${known}-`));
-  return { key, entry: prefix ? PROVIDER_ICONS[prefix] : undefined };
+  return resolveProviderEntry(provider, PROVIDER_ICONS);
 }
 
 export function ProviderIcon({ provider, size = 14, className }: { provider: string; size?: number; className?: string }) {

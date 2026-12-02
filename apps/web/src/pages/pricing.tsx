@@ -243,7 +243,7 @@ export function PricingPage() {
               onClick={() => updateQuery({ provider: [], unpriced: false })}
             >
               All
-              <span className="ml-1 opacity-70 tabular-nums">{data.models.length}</span>
+              <span className="ml-1 opacity-70 tabular-nums">{baseRows.length}</span>
             </Button>
             {baseProviders.map((provider) => {
               const active = query.provider.includes(provider);
