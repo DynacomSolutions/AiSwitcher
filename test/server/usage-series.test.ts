@@ -35,6 +35,8 @@ const gatewayDaily: ModelDailyUsageRow[] = [
   // A refusal row: no tokens, no cost, no model. It builds nothing.
   day("2026-11-19", "codex", "c1", null, 0, 0, { app: "agents-codex", consumer: "agents", estCostUsd: 0 }),
   // The gateway answered without picking an account.
+  // Every request for a model id that does not exist failed: requests only, no tokens, no cost. It is not a used model.
+  day("2026-11-19", "claude", "m1", "SYNTHETIC_FIXTURE-no-such-model", 0, 0, { app: "t3-claude-m1", consumer: "t3", estCostUsd: 0, requests: 4 }),
   day("2026-11-19", "claude", "-", "sonnet-x", 3, 1, { app: "agents-claude", consumer: "agents" }),
 ];
 const view: GatewayModelUsageView = { configured: true, rows: total(gatewayDaily), daily: gatewayDaily, dailyZone: "UTC" };
@@ -112,6 +114,14 @@ test("no junk model id is in the model dictionary except the marked label, and i
   expect(totalsOf(rows.filter((r) => r.model === NO_MODEL_LABEL && r.identity === "m1")).tokens).toBe(12);
 });
 
+test("a model id that only failed requests named has no dictionary entry, no row and no legend entry", async () => {
+  const { cube } = await build();
+  const res = sliceUsageSeries(cube);
+  expect(res.dict.model.some((m) => m.includes("no-such-model"))).toBe(false);
+  const rows = decodeUsageSeries(res).rows;
+  expect(modelOptions(rows).some((m) => m.includes("no-such-model"))).toBe(false);
+});
+
 test("no usage counts twice across the gateway and the host", async () => {
   const { cube } = await build();
   const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.provider === "anthropic" && r.identity === "m1");
@@ -152,7 +162,7 @@ test("an admin without per-app day rows leaves app null and says so", async () =
   expect(decodeUsageSeries(res).rows.every((r) => r.app === null && r.consumer === null)).toBe(true);
 });
 
-test("failures are error rows, never zeros", () => {
+test("failures are error rows, never zeros; a source with no per-day split is a notice", () => {
   const payload = { results: [
     { provider: "openai", identity: { name: "x1" }, error: "tokscale exited with code 2" },
     { provider: "kimi", identity: { name: "k1" }, pending: true },
@@ -164,7 +174,10 @@ test("failures are error rows, never zeros", () => {
     "gateway::gateway per-day usage un",
     "host:openai:tokscale exited with cod",
     "host:kimi:usage scan pending",
-    "host:xai:no per-day split for thi",
+  ]);
+  // A source with no per-day split is a design limit: its own kind, never an error.
+  expect(res.notices).toEqual([
+    { kind: "no-day-split", source: "host", provider: "xai", identity: "g1", message: "no per-day split for this source; its usage is not in the day series" },
   ]);
   expect(res.rows).toBe(1);
   expect(decodeUsageSeries(res).rows[0]).toMatchObject({ provider: "zai", model: null, source: "host", input: 1, cacheWrite: 4, messages: 1, cost: 0.5 });

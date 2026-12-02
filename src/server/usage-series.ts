@@ -40,6 +40,18 @@ export interface UsageSeriesError {
   message: string;
 }
 
+/**
+ * A fact about a source that is not a failure. `no-day-split`: the source has totals but no per-day split (a design limit),
+ * so its usage is in `/api/usage` and not in the day series.
+ */
+export interface UsageSeriesNotice {
+  kind: "no-day-split";
+  source: "gateway" | "host";
+  provider: string;
+  identity: string;
+  message: string;
+}
+
 export interface UsageSeriesSegment {
   /** First and last bucket start in this segment ("YYYY-MM-DD"). */
   from: string;
@@ -100,7 +112,10 @@ export interface UsageSeriesResponse {
   rows: number;
   dict: UsageSeriesDict;
   columns: UsageSeriesColumns;
+  /** Real failures only: a failed read or a scan still pending. Never a source with no per-day split. */
   errors: UsageSeriesError[];
+  /** Sources that are not in the day series by design (see {@link UsageSeriesNotice}). Not errors. */
+  notices: UsageSeriesNotice[];
 }
 
 /** One cube row with name indexes, the shape the builder works on. */
@@ -133,6 +148,7 @@ export interface UsageSeriesCube {
   dict: Omit<UsageSeriesDict, "day">;
   rows: Row[];
   errors: UsageSeriesError[];
+  notices: UsageSeriesNotice[];
   segments: UsageSeriesSegment[];
 }
 
@@ -207,6 +223,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
   const sources = new Dict<"gateway" | "host">();
   const costKinds = new Dict<"estimate" | "real">();
   const errors: UsageSeriesError[] = [];
+  const notices: UsageSeriesNotice[] = [];
   const out: Row[] = [];
   const estimate = costKinds.id("estimate");
   const gatewayId = sources.id("gateway");
@@ -245,7 +262,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     const totals = raw.dailyTotals;
     const hasTokens = num(raw.report?.totalInput) + num(raw.report?.totalOutput) + num(raw.report?.totalCacheRead) + num(raw.report?.totalCacheWrite) > 0;
     if (!totals || Object.keys(totals).length === 0) {
-      if (hasTokens) errors.push({ source: "host", provider, identity: name, message: "no per-day split for this source; its usage is not in the day series" });
+      if (hasTokens) notices.push({ kind: "no-day-split", source: "host", provider, identity: name, message: "no per-day split for this source; its usage is not in the day series" });
       continue;
     }
     const pool = pools.id(poolOf(input.pools, provider, name));
@@ -318,6 +335,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     dict: { provider: providers.list, identity: identities.list, pool: pools.list, app: apps.list, consumer: consumers.list, model: models.list, source: sources.list, costKind: costKinds.list },
     rows: finalRows,
     errors,
+    notices,
     segments,
   };
 }
@@ -362,6 +380,7 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     dict: { day: days, ...cube.dict },
     columns,
     errors: cube.errors,
+    notices: cube.notices,
   };
 }
 
