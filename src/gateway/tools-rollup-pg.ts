@@ -143,18 +143,22 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
   });
 }
 
-/** Marks the zone complete and removes the zones nobody writes any more. Until it runs, the old zone stays served. */
-async function completeZone(sql: SQL, zone: string, statementMs: number, lockMs: number): Promise<void> {
-  await sql.begin(async (tx) => {
+/**
+ * Marks the zone complete and removes the zones nobody writes any more. Until it runs, the old zone stays served.
+ * False when another replica held the rollup lock: the zone is then NOT complete and the caller must say so, so it tries again.
+ */
+async function completeZone(sql: SQL, zone: string, statementMs: number, lockMs: number): Promise<boolean> {
+  return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${TOOLS_ROLLUP_LOCK_KEY}) AS got`;
-    if (got[0]?.got !== true) return;
+    if (got[0]?.got !== true) return false;
     await tx`UPDATE gateway_usage_tools_state SET complete = true WHERE zone = ${zone}`;
     // Another zone goes only when nobody has written it for an hour. A replica of the old zone (a rolling deploy) keeps its rows
     // until it stops, so two replicas with different zones never delete each other's rows in a loop.
     await tx`DELETE FROM gateway_usage_tools_daily d WHERE d.zone <> ${zone} AND NOT EXISTS (SELECT 1 FROM gateway_usage_tools_state s WHERE s.zone = d.zone AND s.updated_at > now() - interval '1 hour')`;
     await tx`DELETE FROM gateway_usage_tools_state WHERE zone <> ${zone} AND updated_at <= now() - interval '1 hour'`;
+    return true;
   });
 }
 
@@ -193,7 +197,8 @@ export async function rollupToolsDaily(sql: SQL, opts: RollupToolsOptions): Prom
     chunks += 1;
     cursor = next;
   }
-  await completeZone(sql, zone, statementMs, lockMs);
+  // A lock held by another replica leaves the zone incomplete. Report it as skipped, never as finished.
+  if (!(await completeZone(sql, zone, statementMs, lockMs))) return { chunks, rolledThrough: end, behind: false, skipped: true };
   return { chunks, rolledThrough: end, behind: false, skipped: false };
 }
 
