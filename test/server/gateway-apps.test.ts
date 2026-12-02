@@ -50,6 +50,36 @@ function fakeAdmin(handlers: Record<string, (body: unknown) => Response | Promis
 
 const usage = (days: number, tokens: Record<string, number>) => Response.json({ usage: Object.entries(tokens).map(([app, t]) => ({ app, provider: "claude", days, tokens: t })) });
 
+describe("last use of an app", () => {
+  test("the ledger's newest row from the 7-day read gives each key and consumer a last use; no row means none", async () => {
+    const { doFetch } = fakeAdmin({
+      "GET /apps": () => Response.json({ apps: APPS }),
+      "GET /usage?days=1": () => usage(1, {}),
+      "GET /usage?days=7": () => Response.json({ usage: [
+        { app: "billing", provider: "claude", days: 7, tokens: 70, lastUsedAt: "2026-11-20T10:00:00.000Z" },
+        { app: "reports", provider: "codex", days: 7, tokens: 0 },
+      ] }),
+    });
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    const by = new Map(view.apps.map((a) => [a.name, a]));
+    expect(by.get("billing")!.lastUsedAt).toBe("2026-11-20T10:00:00.000Z");
+    expect(by.get("reports")!.lastUsedAt).toBeUndefined();
+    const billingConsumer = view.consumers.find((c) => c.keys.includes("billing"))!;
+    expect(billingConsumer.lastUsedAt).toBe("2026-11-20T10:00:00.000Z");
+  });
+
+  test("a stored last use that is newer than the ledger wins", async () => {
+    const stored = APPS.map((a) => (a.name === "billing" ? { ...a, lastUsedAt: "2026-11-25T00:00:00.000Z" } : a));
+    const { doFetch } = fakeAdmin({
+      "GET /apps": () => Response.json({ apps: stored }),
+      "GET /usage?days=1": () => usage(1, {}),
+      "GET /usage?days=7": () => Response.json({ usage: [{ app: "billing", provider: "claude", days: 7, tokens: 1, lastUsedAt: "2026-11-20T10:00:00.000Z" }] }),
+    });
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    expect(view.apps.find((a) => a.name === "billing")!.lastUsedAt).toBe("2026-11-25T00:00:00.000Z");
+  });
+});
+
 describe("loadGatewayApps", () => {
   test("lists every app with effective reserve, newest token first and 1/7-day usage", async () => {
     const { doFetch, calls } = fakeAdmin({

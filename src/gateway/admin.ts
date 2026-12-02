@@ -4,6 +4,7 @@ import { AppRevokedError, revokedMessage, type GatewayStore } from "./store.ts";
 import { registerBrowserAdmin } from "./browser/admin.ts";
 import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
+import { T3_QUOTA_PATH, registerT3QuotaAdmin } from "./admin-t3-quota.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
 import { registerSessionsRestore, type SessionsRestoreDeps } from "./admin-sessions-restore.ts";
@@ -59,6 +60,8 @@ export interface AdminDeps {
   readStore?: GatewayStore;
   adminToken: string;
   now(): Date;
+  /** The IANA zone the daily tool rollup cuts its days in (default UTC). Must equal the zone the console reads the usage cube in. */
+  toolsZone?: string;
   /** Most sessions `GET /usage/sessions` lists (default 1000). Tests lower it. */
   maxSessionRows?: number;
   overlapMs?: number;
@@ -155,7 +158,10 @@ export interface LimitHoldRow {
   replica?: string;
 }
 
-type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+/** An identity that `GET /limits` reads, with its pool membership. */
+type LimitIdentity = { provider: GatewayProvider; identity: string; poolMember: boolean };
+
+export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -370,8 +376,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
   };
   // The t3-instances token opens GET /apps (reduced view) and POST /apps/:name/instance-token and nothing else.
   const instancesBearer = deps.instances && deps.adminToken ? instancesToken(deps.adminToken) : undefined;
-  const instancesRoute = (c: { req: { path: string; method: string } }): "list" | "token" | undefined => {
+  const instancesRoute = (c: { req: { path: string; method: string } }): "list" | "token" | "quota" | undefined => {
     if (c.req.path === "/apps" && c.req.method === "GET") return "list";
+    if (c.req.path === T3_QUOTA_PATH && c.req.method === "GET") return "quota";
     if (c.req.method === "POST" && /^\/apps\/[^/]+\/instance-token$/.test(c.req.path)) return "token";
     return undefined;
   };
@@ -408,52 +415,18 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json({ logins: await deps.renewal() });
   });
 
-  // Live subscription windows of every managed identity, from the same cached usage source the proxy selects on.
-  // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.
-  hono.get("/limits", async (c) => {
-    if (!deps.usageFor) return err(404, "limits data is not available");
-    const wantBody = c.req.query("body") === "1";
-    const providerFilter = c.req.query("provider");
-    if (providerFilter !== undefined && !PROVIDERS.includes(providerFilter as GatewayProvider)) return err(400, "unknown provider");
-    const identityFilter = c.req.query("identity");
+  /** The identities that `GET /limits` reads: every managed identity of the provider (or of every provider) with its pool membership. */
+  async function limitIdentities(providerFilter: GatewayProvider | undefined, identityFilter: string | undefined): Promise<LimitIdentity[]> {
     const apps = await read.listApps();
     const providers = LIMITS_PROVIDERS.filter((provider) => providerFilter === undefined || provider === providerFilter);
     const namesByProvider = await Promise.all(providers.map(async (provider) => ({ provider, ...(await limitsIdentitiesWithMembers(deps, apps, provider)) })));
-    const answerStarted = Date.now();
-    const budgetMs = deps.freshBudgetMs ?? FRESH_BUDGET_MS;
-    const identities = namesByProvider.flatMap(({ provider, names, members }) => names
+    return namesByProvider.flatMap(({ provider, names, members }) => names
       .filter((identity) => identityFilter === undefined || identity === identityFilter)
       .map((identity) => ({ provider, identity, poolMember: members.has(identity) })));
-    // A manual refresh (`fresh=1`) reads the provider again for every matching identity, past the 45 second caches. It needs a
-    // provider, and an identity when one is named must be managed. Each read is bounded, and a failed read never fails the answer:
-    // the row then carries the failure text.
-    if (c.req.query("fresh") === "1") {
-      if (providerFilter === undefined || !deps.refreshUsageFor || (identityFilter !== undefined && identities.length === 0)) {
-        return err(400, "fresh limits reads require a provider, and an identity when one is named must be managed");
-      }
-      let nextFresh = 0;
-      const freshWorkers = Array.from({ length: Math.min(FRESH_PARALLEL, identities.length) }, async () => {
-        while (nextFresh < identities.length) {
-          const { provider, identity } = identities[nextFresh++]!;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          // The read decides whether it ran: a read in flight is joined and a young reading stands, so a burst of clicks is one read.
-          const ran = await Promise.race([
-            deps.refreshUsageFor!(provider, identity).then((r) => r !== false, () => true),
-            new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), deps.freshReadMs ?? FRESH_READ_MS); }),
-          ]);
-          if (timer) clearTimeout(timer);
-          // The reset credits are asked again only after a real read. A failed credit read keeps the last known credits.
-          if (ran && provider === "codex") await deps.refreshResetCreditsFor?.(identity).catch(() => undefined);
-        }
-      });
-      // The answer never waits past the budget: a slow read goes on in the background, and its identity keeps its cached row.
-      let budgetTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        Promise.all(freshWorkers),
-        new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, budgetMs); }),
-      ]);
-      if (budgetTimer) clearTimeout(budgetTimer);
-    }
+  }
+
+  /** One row per identity that has a figure, a reset, or a reason to show no figure (the cached reading, never a fresh read). */
+  async function readLimitRows(identities: readonly LimitIdentity[], wantBody: boolean, budgetMs: number, answerStarted: number): Promise<AdminLimitRow[]> {
     const limits = new Array<AdminLimitRow>();
     let next = 0;
     const workers = Array.from({ length: Math.min(64, identities.length) }, async () => {
@@ -490,7 +463,58 @@ export function createAdminApp(deps: AdminDeps): Hono {
       }
     });
     await Promise.all(workers);
-    return c.json({ limits: limits.filter((row): row is AdminLimitRow => row !== undefined) });
+    return limits.filter((row): row is AdminLimitRow => row !== undefined);
+  }
+
+  // Live subscription windows of every managed identity, from the same cached usage source the proxy selects on.
+  // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.
+  hono.get("/limits", async (c) => {
+    if (!deps.usageFor) return err(404, "limits data is not available");
+    const wantBody = c.req.query("body") === "1";
+    const providerFilter = c.req.query("provider");
+    if (providerFilter !== undefined && !PROVIDERS.includes(providerFilter as GatewayProvider)) return err(400, "unknown provider");
+    const identityFilter = c.req.query("identity");
+    const answerStarted = Date.now();
+    const budgetMs = deps.freshBudgetMs ?? FRESH_BUDGET_MS;
+    const identities = await limitIdentities(providerFilter as GatewayProvider | undefined, identityFilter);
+    // A manual refresh (`fresh=1`) reads the provider again for every matching identity, past the 45 second caches. It needs a
+    // provider, and an identity when one is named must be managed. Each read is bounded, and a failed read never fails the answer:
+    // the row then carries the failure text.
+    if (c.req.query("fresh") === "1") {
+      if (providerFilter === undefined || !deps.refreshUsageFor || (identityFilter !== undefined && identities.length === 0)) {
+        return err(400, "fresh limits reads require a provider, and an identity when one is named must be managed");
+      }
+      let nextFresh = 0;
+      const freshWorkers = Array.from({ length: Math.min(FRESH_PARALLEL, identities.length) }, async () => {
+        while (nextFresh < identities.length) {
+          const { provider, identity } = identities[nextFresh++]!;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          // The read decides whether it ran: a read in flight is joined and a young reading stands, so a burst of clicks is one read.
+          const ran = await Promise.race([
+            deps.refreshUsageFor!(provider, identity).then((r) => r !== false, () => true),
+            new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), deps.freshReadMs ?? FRESH_READ_MS); }),
+          ]);
+          if (timer) clearTimeout(timer);
+          // The reset credits are asked again only after a real read. A failed credit read keeps the last known credits.
+          if (ran && provider === "codex") await deps.refreshResetCreditsFor?.(identity).catch(() => undefined);
+        }
+      });
+      // The answer never waits past the budget: a slow read goes on in the background, and its identity keeps its cached row.
+      let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all(freshWorkers),
+        new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, budgetMs); }),
+      ]);
+      if (budgetTimer) clearTimeout(budgetTimer);
+    }
+    return c.json({ limits: await readLimitRows(identities, wantBody, budgetMs, answerStarted) });
+  });
+
+  // The T3 Code Usage -> Limits page reads this (an `http` usage limit source): the Gemini windows in T3's own quota shape.
+  registerT3QuotaAdmin(hono, {
+    enabled: () => deps.usageFor !== undefined,
+    rows: async (provider) => readLimitRows(await limitIdentities(provider, undefined), false, deps.freshBudgetMs ?? FRESH_BUDGET_MS, Date.now()),
+    err,
   });
 
   /** The pools of one provider with their setting, last claim, and the last claim a pool made on each member. */
@@ -805,7 +829,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const apps = (await read.listApps()).filter((a) => (appFilter === undefined || a.name === appFilter) && (providerFilter === undefined || a.provider === providerFilter));
     // One grouped ledger read for every app (was one SUM per app in parallel, which took seconds with ~60 apps).
     const totals = await store.usageTotalsSince(since);
-    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0 }));
+    // The newest ledger row of each app in the window. `lastUsedAt` is absent when the app has no row in the window.
+    const lasts = await store.lastUsedSince(since);
+    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0, ...(lasts.has(a.name) ? { lastUsedAt: lasts.get(a.name)! } : {}) }));
     return c.json({ usage });
   });
 
@@ -877,6 +903,47 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
     const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) })) : found;
     return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
+  });
+
+  // Daily tool rollup built by the gateway pod from the ledger (tools-rollup-pg.ts). One row per day, app, provider, identity, model, kind
+  // and name, in the rollup zone. ESTIMATES: the ledger keeps distinct tool names per request, so per-name calls are a lower bound.
+  // `from` and `to` are inclusive days (YYYY-MM-DD in the rollup zone); filters: app, provider, identity. 503 until the rollup has run once.
+  hono.get("/usage/tools/daily", async (c) => {
+    const day = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return validDay(v) ? v : null;
+    };
+    const from = day("from");
+    const to = day("to");
+    if (from === null) return err(400, "from must be YYYY-MM-DD");
+    if (to === null) return err(400, "to must be YYYY-MM-DD");
+    if (from !== undefined && to !== undefined && from > to) return err(400, "from is after to");
+    const provider = c.req.query("provider");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    const text = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return v !== "" && v.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(v) ? v : null;
+    };
+    const appName = text("app");
+    const identity = text("identity");
+    if (appName === null) return err(400, "app must be 1 to 256 characters with no control character");
+    if (identity === null) return err(400, "identity must be 1 to 256 characters with no control character");
+    // Apps are summed unless `by=app` (as GET /usage/models/daily): a smaller answer for a page that needs no app.
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "app") return err(400, "by must be app");
+    const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "app" ? { byApp: true } : {}) }, deps.toolsZone ?? "UTC");
+    if (!view) return err(503, "the tool rollup has not run yet");
+    return c.json({ ...view, ...(by === "app" ? { by: "app" } : {}), estimate: true });
+  });
+
+  // The cheap part of the rollup answer (one row read): zone, rolledThrough, toolDataFrom, backfilled, updatedAt. The console polls this
+  // and reads the rows only when the revision, or its own query, changed.
+  hono.get("/usage/tools/revision", async (c) => {
+    const rev = await store.usageToolsRevision(deps.toolsZone ?? "UTC");
+    if (!rev) return err(503, "the tool rollup has not run yet");
+    return c.json(rev);
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

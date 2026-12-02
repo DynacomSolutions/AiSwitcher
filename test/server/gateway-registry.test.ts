@@ -259,7 +259,6 @@ describe("identity CRUD in gateway mode", () => {
     expect((await call(app, "DELETE", "/api/identities/claude/ghost")).status).toBe(404);
     expect((await call(app, "POST", "/api/identities/claude/ghost/retire")).status).toBe(404);
     expect((await call(app, "POST", "/api/identities/nope", { name: "a", label: "A", configDir: "/a" })).status).toBe(404);
-    expect((await call(app, "POST", "/api/identities/gemini", { name: "a", label: "A", configDir: "/a" })).status).toBe(404);
     // A tool with no row cannot be edited, only created.
     expect((await call(app, "PATCH", "/api/identities/grok/x", { label: "x" })).status).toBe(404);
     expect(m.puts).toHaveLength(0);
@@ -321,6 +320,130 @@ describe("pools in gateway mode", () => {
     const res = await call(app, "POST", "/api/gateway/identities/grok", { name: "g1", label: "G1" });
     expect(res.status).toBe(201);
     expect(m.puts).toEqual([{ path: ".grok/identities.json", account: null, kind: "registry", expectedVersion: null, ok: true }]);
+  });
+});
+
+describe("retiring an identity removes its credentials from the store", () => {
+  const MEMBER = ".ais/gateway-members/claude/c1";
+  const loginText = JSON.stringify({ claudeAiOauth: { accessToken: "a-SYNTHETIC_FIXTURE", refreshToken: "r-SYNTHETIC_FIXTURE", expiresAt: 1 } });
+  let saved: string | undefined;
+  beforeEach(() => {
+    saved = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+  });
+  afterEach(() => {
+    if (saved !== undefined) process.env.AIS_GATEWAY_MEMBERS_DIR = saved;
+  });
+
+  const seeded = () =>
+    memStore({
+      ".claude/identities.json": { content: registry([{ name: "c1", label: "C1", configDir: "/profiles/u/.claude/identities/c1" }, { name: "c2", label: "C2", configDir: "/profiles/u/.claude/identities/c2" }]) },
+      [`${MEMBER}/.credentials.json`]: { content: loginText, kind: "login", account: "claude/c1" },
+      [`${MEMBER}/.claude.json`]: { content: JSON.stringify({ oauthAccount: { emailAddress: "x" } }), kind: "login", account: "claude/c1" },
+      ".ais/gateway-members/claude/c2/.credentials.json": { content: loginText, kind: "login", account: "claude/c2" },
+    });
+  const usableLogins = (m: ReturnType<typeof memStore>, account: string) => [...m.rows].filter(([, r]) => r.kind === "login" && r.account === account);
+
+  test("retire tombstones every login row of the account; unretire restores the entry and never a credential", async () => {
+    const m = seeded();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    expect(usableLogins(m, "claude/c1")).toHaveLength(2);
+
+    const res = await call(app, "POST", "/api/identities/claude/c1/retire");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { purge: { removed: string[]; warnings: string[] } };
+    expect(body.purge.removed.sort()).toEqual([`${MEMBER}/.claude.json`, `${MEMBER}/.credentials.json`]);
+    // No usable login of c1 stays, and no token text stays in any row of c1.
+    expect(usableLogins(m, "claude/c1")).toEqual([]);
+    for (const path of [`${MEMBER}/.credentials.json`, `${MEMBER}/.claude.json`]) {
+      expect(m.rows.get(path)!.kind).toBe("marker");
+      expect(m.text(path)).not.toContain("SYNTHETIC_FIXTURE");
+    }
+    // The revoked marker row is written beside the account's files.
+    expect(m.rows.get(`${MEMBER}/login-revoked.json`)).toMatchObject({ kind: "marker", account: "claude/c1" });
+    // Another identity's login is untouched.
+    expect(usableLogins(m, "claude/c2")).toHaveLength(1);
+    expect(m.text(".ais/gateway-members/claude/c2/.credentials.json")).toBe(loginText);
+
+    expect((await call(app, "POST", "/api/identities/claude/c1/unretire")).status).toBe(200);
+    expect(m.json(".claude/identities.json").identities.find((i) => i.name === "c1")).not.toHaveProperty("retired");
+    expect(usableLogins(m, "claude/c1")).toEqual([]);
+    expect(m.text(`${MEMBER}/.credentials.json`)).not.toContain("SYNTHETIC_FIXTURE");
+  });
+
+  test("a retire that lost a login row race to a rewrite still tombstones it, and a second retire finishes a failed purge", async () => {
+    const m = seeded();
+    const first = await createApp({ ...base, gatewayRegistry: { store: m.store } }).request("/api/identities/claude/c1/retire", { method: "POST", headers: mutating });
+    expect(first.status).toBe(200);
+    // A login row written back after the retirement (a stale replica) is removed by retiring again.
+    m.rows.set(`${MEMBER}/.credentials.json`, { content: Buffer.from(loginText), account: "claude/c1", kind: "login", version: 99 });
+    const again = await createApp({ ...base, gatewayRegistry: { store: m.store } }).request("/api/identities/claude/c1/retire", { method: "POST", headers: mutating });
+    expect(again.status).toBe(200);
+    expect(usableLogins(m, "claude/c1")).toEqual([]);
+  });
+
+  test("a zai key row loses its key on retire", async () => {
+    const dir = join(homedir(), ".zai", "identities", "z1");
+    const m = memStore({
+      ".zai/identities.json": { content: registry([{ name: "z1", label: "Z1", configDir: dir }]) },
+      ".zai/identities/z1/crush.json": { content: JSON.stringify({ providers: { zai: { api_key: SYNTHETIC_KEY, name: "z" } } }), kind: "login", account: "zai/z1" },
+    });
+    const res = await call(createApp({ ...base, gatewayRegistry: { store: m.store } }), "POST", "/api/identities/zai/z1/retire");
+    expect(res.status).toBe(200);
+    expect(m.text(".zai/identities/z1/crush.json")).not.toContain(SYNTHETIC_KEY);
+  });
+
+  test("a store failure during the purge is an error, not a silent success", async () => {
+    const m = seeded();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    const real = m.store.put;
+    m.store.put = async (path, content, opts) => {
+      if (opts.kind === "marker" || path.endsWith(".credentials.json")) throw new Error("gateway store API unreachable (TimeoutError)");
+      return real(path, content, opts);
+    };
+    const res = await call(app, "POST", "/api/identities/claude/c1/retire");
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    expect(((await res.json()) as { error: string }).error).toContain("credentials could not all be removed");
+  });
+});
+
+describe("Gemini accounts go through the same registry path", () => {
+  const GEM = ".ais/gemini/identities.json";
+
+  test("create, update, retire, unretire and delete write the derived Gemini row by compare-and-swap", async () => {
+    const m = memStore();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    let res = await call(app, "POST", "/api/identities/gemini", { name: "gem-a", label: "Gem A" });
+    expect(res.status).toBe(200);
+    expect(m.puts.at(-1)).toMatchObject({ path: GEM, kind: "derived", expectedVersion: null, ok: true });
+    expect(m.json(GEM).identities.find((i) => i.name === "gem-a")).toMatchObject({ label: "Gem A", configDir: "~/.ais/gateway-members/gemini/gem-a" });
+    expect((await call(app, "PATCH", "/api/identities/gemini/gem-a", { label: "Gem A2" })).status).toBe(200);
+    expect(m.json(GEM).identities.find((i) => i.name === "gem-a")).toMatchObject({ label: "Gem A2" });
+    expect((await call(app, "POST", "/api/identities/gemini/gem-a/retire")).status).toBe(200);
+    expect(m.json(GEM).identities.find((i) => i.name === "gem-a")).toMatchObject({ retired: true });
+    expect((await call(app, "POST", "/api/identities/gemini/gem-a/unretire")).status).toBe(200);
+    expect(m.json(GEM).identities.find((i) => i.name === "gem-a")).not.toHaveProperty("retired");
+    expect((await call(app, "DELETE", "/api/identities/gemini/gem-a")).status).toBe(200);
+    expect(m.json(GEM).identities.map((i) => i.name)).toEqual([]);
+    // The registry row is derived; the retirement also wrote its login-revoked marker row beside the account (a marker, never a login).
+    for (const p of m.puts) expect(p.path === GEM ? p.kind : "derived").toBe("derived");
+    expect(m.puts.filter((p) => p.path !== GEM).every((p) => p.kind === "marker")).toBe(true);
+  });
+
+  test("the gateway add route keeps gemini, and migrateGeminiRegistry still reaches the row through the shared path", async () => {
+    const { GATEWAY_IDENTITY_TOOLS } = await import("../../src/server/gateway-identities.ts");
+    expect([...GATEWAY_IDENTITY_TOOLS]).toContain("gemini");
+    const { migrateGeminiRegistry } = await import("../../src/server/gemini-registry-migrate.ts");
+    const m = memStore({ ["gemini/gem-m/oauth_creds.json"]: { content: "{}", kind: "login", account: "gemini/gem-m" } });
+    const root = await mkdtemp(join(tmpdir(), "ais-gw-gem-"));
+    try {
+      const out = await migrateGeminiRegistry({ store: m.store, root, legacyPaths: [join(root, "absent.json")] });
+      expect(out.added).toEqual(["gem-m"]);
+      expect(m.json(GEM).identities.map((i) => i.name)).toEqual(["gem-m"]);
+      expect(m.rows.get(GEM)!.kind).toBe("derived");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -420,7 +543,7 @@ describe("credentials in gateway mode", () => {
     expect(existsSync(join(dir, "auth.json"))).toBe(false);
   });
 
-  test("a store that refuses the sign-in leaves the files and reports an error outcome", async () => {
+  test("a store that refuses the sign-in reports an error outcome and still clears the scratch files", async () => {
     const m = memStore();
     m.failNextPuts(() => {
       throw new Error("gateway store API unreachable (TimeoutError)");
@@ -431,7 +554,8 @@ describe("credentials in gateway mode", () => {
     const out = await gatewayAdoptLogin("kimi", "k1", dir, { store: m.store });
     expect(out.outcome).toBe("error");
     expect(out.message).not.toContain("a-SYNTHETIC_FIXTURE");
-    expect(existsSync(join(dir, "credentials", "kimi-code.json"))).toBe(true);
+    // A failed push never leaves a credential on the pod: the scratch folder is cleared in a finally block.
+    expect(existsSync(join(dir, "credentials", "kimi-code.json"))).toBe(false);
     const none = await gatewayAdoptLogin("grok", "g2", join(homedir(), ".grok", "identities", "g2"), { store: memStore().store });
     expect(none.outcome).toBe("error");
   });
@@ -546,11 +670,33 @@ describe("local mode is unchanged", () => {
       expect(m.puts).toHaveLength(0);
       // The app with the mode forced off never opens the store.
       const app = createApp({ ...base, gatewayRegistry: { store: m.store, enabled: false } });
-      expect((await call(app, "POST", "/api/identities/gemini", { name: "a", label: "A", configDir: "/a" })).status).toBe(404);
-      expect((await call(app, "POST", "/api/auth/kimi-refresh", { identity: "k1" })).status).not.toBe(409);
+        expect((await call(app, "POST", "/api/auth/kimi-refresh", { identity: "k1" })).status).not.toBe(409);
       expect(m.puts).toHaveLength(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("gateway mode never signs in to this pod's disk", () => {
+  test("POST /api/auth/login for a tool with no managed flow is refused, never a terminal login", async () => {
+    const m = memStore({ ".opencode/identities.json": { content: registry([{ name: "o1", label: "O1", configDir: join(homedir(), ".opencode", "identities", "o1") }]) } });
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    const res = await call(app, "POST", "/api/auth/login", { tool: "opencode", identity: "o1" });
+    expect(res.status).toBe(501);
+    expect(((await res.json()) as { error: string }).error).toContain("never signs in to a file on this pod");
+    expect(m.puts).toHaveLength(0);
+  });
+
+  test("the refusal of a console refresh tells the truth for a tool the gateway does not renew", async () => {
+    const m = memStore();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store }, authRefresh: { refreshNow: async () => true, status: () => [] } as never });
+    const renewed = await call(app, "POST", "/api/auth/refresh", { tool: "claude", identity: "c1" });
+    expect(((await renewed.json()) as { error: string }).error).toContain("the gateway renews this login");
+    const other = await call(app, "POST", "/api/auth/refresh", { tool: "pi", identity: "p1" });
+    expect(other.status).toBe(409);
+    const text = ((await other.json()) as { error: string }).error;
+    expect(text).not.toContain("the gateway renews this login");
+    expect(text).toContain("does not renew a pi login");
   });
 });

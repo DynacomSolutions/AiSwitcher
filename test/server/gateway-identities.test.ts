@@ -162,8 +162,8 @@ describe("addGatewayIdentity", () => {
     expect((await failure(add(store, "claude", { name: "ok", label: "" }))).status).toBe(400);
     expect((await failure(add(store, "claude", { name: "ok", label: "x", description: 5 }))).status).toBe(400);
     expect((await failure(add(store, "claude", "nope"))).status).toBe(400);
-    // Gemini has no registry row, and a tool the console does not know is no registry either.
-    expect((await failure(add(store, "gemini", { name: "ok", label: "x" }))).status).toBe(400);
+    // A tool the console does not know is no registry. Gemini is supported (its own derived registry row), but not with a pool.
+    expect((await failure(add(store, "gemini", { name: "ok", label: "x", pool: "agent-pool" }))).status).toBe(400);
     expect((await failure(add(store, "nope", { name: "ok", label: "x" }))).status).toBe(400);
     expect(listed).toBe(0);
     expect(puts).toHaveLength(0);

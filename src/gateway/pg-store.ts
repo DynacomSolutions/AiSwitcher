@@ -4,8 +4,9 @@ import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
-import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
+import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
 import { planRollupRange, rollupAggregateSql, rollupSource } from "./usage-rollup.ts";
 import init0001 from "./migrations/0001_init.sql" with { type: "text" };
 import browser0002 from "./migrations/0002_browser.sql" with { type: "text" };
@@ -29,6 +30,7 @@ import codexPoolResetAccount0019 from "./migrations/0019_codex_pool_reset_accoun
 import codexResetFence0020 from "./migrations/0020_codex_reset_fence.sql" with { type: "text" };
 import codexResetPending0021 from "./migrations/0021_codex_reset_pending.sql" with { type: "text" };
 import autoResetEveryPool0022 from "./migrations/0022_auto_reset_every_pool.sql" with { type: "text" };
+import usageToolsDaily0033 from "./migrations/0033_usage_tools_daily.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -77,6 +79,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0030_app_consumer_numbered", sql: appConsumerNumbered0030 },
   { version: "0031_device_pairing", sql: devicePairing0031 },
   { version: "0032_device_tokens", sql: deviceTokens0032 },
+  { version: "0033_usage_tools_daily", sql: usageToolsDaily0033 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -597,6 +600,12 @@ export class PgGatewayStore implements GatewayStore {
     return new Map(rows.map((r: { app: unknown; total: unknown }) => [String(r.app), Number(r.total ?? 0)]));
   }
 
+  async lastUsedSince(since: Date): Promise<Map<string, string>> {
+    const rows = await this.sql`
+      SELECT app, max(ts) AS last FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz GROUP BY app`;
+    return new Map(rows.map((r: { app: unknown; last: unknown }) => [String(r.app), new Date(r.last as string | Date).toISOString()]));
+  }
+
   bumpSideCount(app: string, day: string, signal?: AbortSignal): Promise<number> {
     return bumpSideCountOn(this.sql as unknown as SqlTag, app, day, signal);
   }
@@ -896,6 +905,18 @@ export class PgGatewayStore implements GatewayStore {
     } catch {
       return false;
     }
+  }
+
+  rollupToolsDaily(zone: string, opts: RollupToolsArgs = {}): Promise<RollupToolsResult> {
+    return rollupToolsDaily(this.sql, { zone, ...opts });
+  }
+
+  usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows?: number): Promise<ToolsDailyView | undefined> {
+    return readToolsDaily(this.sql, filter, zone, maxRows);
+  }
+
+  usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {
+    return readToolsRevision(this.sql, zone);
   }
 
   private dailyRows(rows: Record<string, unknown>[], byApp = false): ModelDailyUsageRow[] {

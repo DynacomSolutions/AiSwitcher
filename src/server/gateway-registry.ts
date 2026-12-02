@@ -16,12 +16,16 @@ import { HttpHomeStore, StoreApiError } from "../gateway/home-store-http.ts";
 import type { HomeFileMeta, HomeStoreClient } from "../gateway/home-store.ts";
 import { hostStoreConfig } from "../gateway/host-sync.ts";
 import { InvalidIdentitiesFileError } from "../identities/errors.ts";
+import { isMemberStoreTool, memberDir } from "../identities/gateway-members.ts";
 import { expandPath, translateHostPath } from "../identities/match.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, parseIdentitiesFile } from "../identities/store.ts";
-import type { IdentitiesFile, Identity } from "../identities/types.ts";
+import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
+import { isRefreshableLogin } from "../gateway/home-mirror.ts";
+import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
 import { zaiAuthContent } from "../identities/zai-auth.ts";
 import { CliUsageError } from "../cli/errors.ts";
+import { aisGeminiRegistryPath } from "../shared/ais-home.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { checkUpdateBody, GATEWAY_ONLY_READERS, listRegistries, registryDtoOf, updateInputOf, type CreateBody, type UpdateBody } from "./registries.ts";
 import { HttpError, type RegistriesDto, type RegistryDto } from "./types.ts";
@@ -43,14 +47,23 @@ import { HttpError, type RegistriesDto, type RegistryDto } from "./types.ts";
  */
 
 /**
- * Every tool whose registry row the console may edit in gateway mode: all the wrapped tools. Gemini is deliberately absent: it has no
- * registry of its own (its logins belong to a name that another registry holds, src/gateway/credentials.ts `loadRegistryFor`), so a
- * gemini registry row would be one nothing reads. Its sign-in is a credential write and goes to the store (src/server/gemini-login.ts).
+ * Every wrapped tool: each has a tool registry row (kind `registry`) in the store that the console edits in gateway mode. This is the
+ * list the Identities page reads from the store (`listGatewayRegistries`).
  */
 export const GATEWAY_REGISTRY_TOOLS = ["claude", "codex", "grok", "kimi", "zai", "pi", "opencode"] as const;
 export type GatewayRegistryTool = (typeof GATEWAY_REGISTRY_TOOLS)[number];
 
+/**
+ * Every tool whose registry row the console may edit: the wrapped tools, and Gemini. Gemini has no wrapped tool, so it keeps its own
+ * small account registry (`aisGeminiRegistryPath`, src/identities/gemini-registry.ts) as a `derived` store row: the console writes it
+ * with compare-and-swap and a host mirror never does. Its Identities page entry stays a read-only registry listing
+ * (src/server/registries.ts `GATEWAY_ONLY_READERS`), so `listGatewayRegistries` does not read it through this module.
+ */
+export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini"] as const;
+export type GatewayEditableTool = (typeof GATEWAY_EDITABLE_TOOLS)[number];
+
 export const isGatewayRegistryTool = (tool: string): tool is GatewayRegistryTool => (GATEWAY_REGISTRY_TOOLS as readonly string[]).includes(tool);
+export const isGatewayEditableTool = (tool: string): tool is GatewayEditableTool => (GATEWAY_EDITABLE_TOOLS as readonly string[]).includes(tool);
 
 export interface GatewayRegistryDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath" | "fetch"> {
   /** Tests: a store client instead of the one made from the admin address and the store key. An injected store means gateway mode. */
@@ -113,20 +126,26 @@ export function storeFailure(e: unknown): HttpError {
   return new HttpError(502, message.includes("unreachable") ? "gateway admin unreachable" : "gateway store failed");
 }
 
-/** The home-relative store path of a tool's registry, as the host mirror writes it (`.claude/identities.json`). */
-export function registryStorePath(tool: GatewayRegistryTool): string {
-  // Every registry sits directly under HOME in its tool's dot folder.
+/** The home-relative store path of a tool's registry, as the host mirror writes it (`.claude/identities.json`). Gemini: `.ais/gemini/identities.json`. */
+export function registryStorePath(tool: GatewayEditableTool): string {
+  // Gemini's path is home-relative as the import keys the row (an empty home gives `.ais/gemini/identities.json`).
+  if (tool === "gemini") return aisGeminiRegistryPath("");
+  // Every other registry sits directly under HOME in its tool's dot folder.
   return `${basename(dirname(TOOL_CONFIGS[tool].identitiesJsonPath))}/identities.json`;
 }
 
+const escapeRegExp = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** A matcher for the row of a tool's registry among the store rows (the host home prefix may differ between writers). */
-const registryRowPattern = (tool: GatewayRegistryTool): RegExp => {
-  const dir = basename(dirname(registryStorePath(tool)));
-  return new RegExp(`(^|/)${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/identities\\.json$`);
-};
+const registryRowPattern = (tool: GatewayEditableTool): RegExp => new RegExp(`(^|/)${escapeRegExp(registryStorePath(tool))}$`);
+
+/** The row kind of a tool's registry: Gemini's is `derived` (a host mirror never writes it), every other is `registry`. */
+const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" ? "derived" : "registry");
 
 /** The default folder of an identity that has no sample to copy: where the tool keeps its identities on a host. */
-export function defaultIdentityFolder(tool: GatewayRegistryTool, name: string): string {
+export function defaultIdentityFolder(tool: GatewayEditableTool, name: string): string {
+  // A folder name only: Gemini keeps its grant in the member store, and the console reads that folder, never this value.
+  if (tool === "gemini") return `~/.ais/gateway-members/gemini/${name}`;
   return join(dirname(TOOL_CONFIGS[tool].identitiesJsonPath), "identities", name);
 }
 
@@ -148,12 +167,12 @@ interface RegistryRead {
 }
 
 /** Reads the tool's registry row. A missing row is an empty registry when `create` is set, else 404. */
-async function readRegistry(store: Store, tool: GatewayRegistryTool, create: boolean): Promise<RegistryRead> {
+async function readRegistry(store: Store, tool: GatewayEditableTool, create: boolean): Promise<RegistryRead> {
   const pattern = registryRowPattern(tool);
   let metas: HomeFileMeta[];
   let row: Awaited<ReturnType<Store["get"]>>[number] | undefined;
   try {
-    metas = (await store.list(0)).filter((m) => m.kind === "registry" && pattern.test(m.path));
+    metas = (await store.list(0)).filter((m) => m.kind === registryKind(tool) && pattern.test(m.path));
     if (metas.length > 1) throw new HttpError(409, `ambiguous ${tool} registry`);
     if (metas[0]) {
       row = (await store.get([metas[0].path]))[0];
@@ -200,7 +219,7 @@ export interface RegistryEdit<R> {
  * that changes nothing writes nothing. A write that lost the race is a 409 ("try again"); a store failure is a 502. Nothing is
  * written to a file.
  */
-export async function editGatewayRegistry<R>(tool: GatewayRegistryTool, deps: GatewayRegistryDeps, mutate: (file: IdentitiesFile, read: RegistryRead) => R, opts: { create?: boolean } = {}): Promise<RegistryEdit<R>> {
+export async function editGatewayRegistry<R>(tool: GatewayEditableTool, deps: GatewayRegistryDeps, mutate: (file: IdentitiesFile, read: RegistryRead) => R, opts: { create?: boolean } = {}): Promise<RegistryEdit<R>> {
   return withGatewayStore(deps, async (store) => {
     const read = await readRegistry(store, tool, opts.create ?? false);
     const before = JSON.stringify(read.file);
@@ -215,7 +234,7 @@ export async function editGatewayRegistry<R>(tool: GatewayRegistryTool, deps: Ga
     if (read.version !== null && JSON.stringify(read.file) === before) return { result, file: read.file, path: read.path, version: read.version, changed: false };
     let put: Awaited<ReturnType<Store["put"]>>;
     try {
-      put = await store.put(read.path, Buffer.from(`${JSON.stringify(read.file, null, 2)}\n`), { account: read.account, kind: "registry", expectedVersion: read.version });
+      put = await store.put(read.path, Buffer.from(`${JSON.stringify(read.file, null, 2)}\n`), { account: read.account, kind: registryKind(tool), expectedVersion: read.version });
     } catch (e) {
       throw storeFailure(e);
     }
@@ -224,15 +243,15 @@ export async function editGatewayRegistry<R>(tool: GatewayRegistryTool, deps: Ga
   });
 }
 
-const dtoOf = (tool: GatewayRegistryTool, edit: RegistryEdit<unknown>): RegistryDto => {
+const dtoOf = (tool: GatewayEditableTool, edit: RegistryEdit<unknown>): RegistryDto => {
   const dto = registryDtoOf(tool, edit.path, edit.file);
   // A folder on another machine: this console cannot check it, and a false "missing" would only mislead.
   for (const identity of dto.identities) identity.configDirExists = true;
   return dto;
 };
 
-function requireTool(tool: string): GatewayRegistryTool {
-  if (!isGatewayRegistryTool(tool)) throw new HttpError(404, `unknown tool "${tool}"`);
+function requireTool(tool: string): GatewayEditableTool {
+  if (!isGatewayEditableTool(tool)) throw new HttpError(404, `unknown tool "${tool}"`);
   return tool;
 }
 
@@ -244,7 +263,7 @@ function absoluteConfigDir(raw: string): string {
 }
 
 /** The identity a login or key write is for: found in the store registry, not retired, not a pool. 404 / 409 as the local path says. */
-export async function gatewayRegistryIdentity(toolRaw: string, identityName: string, deps: GatewayRegistryDeps): Promise<{ tool: GatewayRegistryTool; identity: Identity }> {
+export async function gatewayRegistryIdentity(toolRaw: string, identityName: string, deps: GatewayRegistryDeps): Promise<{ tool: GatewayEditableTool; identity: Identity }> {
   const tool = requireTool(toolRaw);
   return withGatewayStore(deps, async (store) => {
     const { file } = await readRegistry(store, tool, false);
@@ -306,16 +325,131 @@ export async function gatewayDeleteIdentity(toolRaw: string, name: string, deps:
   return dtoOf(tool, await editGatewayRegistry(tool, deps, (file) => deleteIdentity(file, name)));
 }
 
-/** What a retirement left to do. In gateway mode the console deletes no login row: see the warning text. */
+/** What a retirement removed from the store and what it could not. Row paths and tool names only, never values. */
 export interface GatewayPurgeReport {
   removed: string[];
   warnings: string[];
 }
 
+/** The content a credential row keeps after a retirement: no token, no key, nothing a gateway or a replica could use. */
+const REVOKED_ROW = "{}\n";
+
 /**
- * Retires an identity in the store registry. A retired identity keeps its entry (name and aliases stay taken) and is excluded from
- * every selection and live-probe path, so the gateway stops using its login. The console has no store API to delete a login row, so
- * the report says that the row stays; nothing is purged from this pod's disk, because nothing was ever stored there.
+ * Writes one row by compare-and-swap, re-reading the version when another writer won the race. `next` gets the current row (or
+ * undefined) and returns what to write, or undefined to leave the row as it is. True when a row was written.
+ */
+async function casRow(
+  store: Store,
+  path: string,
+  account: string,
+  next: (row: Awaited<ReturnType<Store["get"]>>[number] | undefined) => { content: string; kind: "login" | "marker" } | undefined,
+): Promise<boolean> {
+  for (let i = 0; i < ATTEMPTS; i++) {
+    const row = (await store.get([path]))[0];
+    const out = next(row);
+    if (!out) return false;
+    const put = await store.put(path, Buffer.from(out.content), { account, kind: out.kind, expectedVersion: row ? row.version : null });
+    if (put.ok) return true;
+  }
+  throw new HttpError(409, "a credential row changed during the retirement; try again");
+}
+
+/** `providers.<provider>.api_key` removed from a crush.json text; undefined when the text holds no such key (or is not JSON). */
+function stripApiKey(text: string, provider: string): string | undefined {
+  try {
+    const json = JSON.parse(text) as Record<string, unknown>;
+    const providers = json.providers as Record<string, unknown> | undefined;
+    const entry = providers?.[provider];
+    if (!entry || typeof entry !== "object" || !("api_key" in entry)) return undefined;
+    const { api_key: _removed, ...rest } = entry as Record<string, unknown>;
+    return `${JSON.stringify({ ...json, providers: { ...providers, [provider]: rest } }, null, 2)}\n`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `provider` removed from a pi auth.json text; undefined when the text holds no such entry (or is not JSON). */
+function stripPiProvider(text: string, provider: string): string | undefined {
+  try {
+    const json = JSON.parse(text) as Record<string, unknown>;
+    if (!json || typeof json !== "object" || !(provider in json)) return undefined;
+    const { [provider]: _removed, ...rest } = json;
+    return `${JSON.stringify(rest, null, 2)}\n`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Removes the credentials of a retired identity from the store (hard rule: a retired identity loses its credentials, and `unretire`
+ * never restores them). The store client has no delete, and the gateway refuses to blank a `login` row, so each login row of the
+ * account (`<tool>/<identity>`) is overwritten with an empty tombstone and its kind becomes `marker`: no token stays in the database,
+ * the row no longer counts as a login of the account, and a later `unretire` finds nothing to bring back. A zai key and the copy a
+ * same-named pi identity holds are stripped entry by entry, as the local purge does. A `login-revoked.json` marker row records it.
+ */
+async function purgeGatewayCredentials(tool: GatewayEditableTool, identity: Identity, deps: GatewayRegistryDeps, now: Date): Promise<GatewayPurgeReport> {
+  const report: GatewayPurgeReport = { removed: [], warnings: [] };
+  const account = `${tool}/${identity.name}`;
+  await withGatewayStore(deps, async (store) => {
+    try {
+      const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.account === account);
+      for (const meta of metas) {
+        const crush = tool === "zai" && basename(meta.path) === "crush.json";
+        const done = await casRow(store, meta.path, account, (row) => {
+          // A row that is gone, or no longer a login, has nothing left to remove.
+          if (!row || row.kind !== "login") return undefined;
+          if (crush) {
+            const next = stripApiKey(row.content.toString("utf8"), "zai");
+            if (next !== undefined) return { content: next, kind: "login" };
+          }
+          return { content: REVOKED_ROW, kind: "marker" };
+        });
+        if (done) report.removed.push(meta.path);
+      }
+      const piProvider = PI_PROVIDER_FOR_TOOL[tool as ToolConfig["toolName"]];
+      if (piProvider && tool !== "pi") {
+        try {
+          const pi = await readRegistry(store, "pi", false);
+          const twin = findIdentityByNameOrAlias(pi.file.identities, identity.name);
+          if (twin) {
+            const path = credentialRowPath(twin.configDir, "auth.json");
+            const piAccount = `pi/${twin.name}`;
+            const done = await casRow(store, path, piAccount, (row) => {
+              const text = row?.content.toString("utf8");
+              const next = text === undefined ? undefined : stripPiProvider(text, piProvider);
+              if (!row || text === undefined || next === undefined) return undefined;
+              // The gateway refuses a login write that stops being refreshable: the last refreshable entry goes as a tombstone row.
+              const stays = !isRefreshableLogin(text) || isRefreshableLogin(next);
+              return stays ? { content: next, kind: "login" } : { content: REVOKED_ROW, kind: "marker" };
+            });
+            if (done) report.removed.push(`${path} (${piProvider})`);
+          }
+        } catch (e) {
+          if (e instanceof HttpError && e.status === 409) throw e;
+          report.warnings.push(`The copy of the ${tool} login in a same-named pi identity could not be checked in the store; remove it there if it exists.`);
+        }
+      }
+      try {
+        // Where the gateway keeps the account's files: the member store for claude and codex, the identity folder for the rest.
+        const path = isMemberStoreTool(tool) ? credentialRowPath(memberDir(tool, identity.name), "login-revoked.json") : credentialRowPath(identity.configDir, "login-revoked.json");
+        await casRow(store, path, account, () => ({ content: `${JSON.stringify({ at: now.toISOString(), code: "retired", fingerprint: "" })}\n`, kind: "marker" }));
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 409) throw e;
+        report.warnings.push("The retirement marker row could not be written to the store; the credentials are removed all the same.");
+      }
+    } catch (e) {
+      const why = e instanceof HttpError ? e.message : storeFailure(e).message;
+      throw new HttpError(e instanceof HttpError && e.status < 500 ? e.status : 502, `identity "${identity.name}" is retired, but its credentials could not all be removed from the gateway store (${why}); retire it again to finish`);
+    }
+  });
+  return report;
+}
+
+/**
+ * Retires an identity in the store registry and removes its credentials from the store. A retired identity keeps its entry (name and
+ * aliases stay taken) and is excluded from every selection and live-probe path. Its login rows are tombstoned (see
+ * `purgeGatewayCredentials`), so `unretire` never restores a usable credential. Retiring an identity that is already retired runs the
+ * purge again: that finishes a retirement whose first purge failed. Nothing is purged from this pod's disk, because nothing was stored there.
  */
 export async function gatewayRetireIdentity(toolRaw: string, name: string, deps: GatewayRegistryDeps = {}, now: () => Date = () => new Date()): Promise<RegistryDto & { purge: GatewayPurgeReport }> {
   const tool = requireTool(toolRaw);
@@ -323,7 +457,8 @@ export async function gatewayRetireIdentity(toolRaw: string, name: string, deps:
     if (!findIdentityByNameOrAlias(file.identities, name)) throw new HttpError(404, `no identity named "${name}"`);
     return retireIdentity(file, name, now());
   });
-  return { ...dtoOf(tool, edit), purge: { removed: [], warnings: ["Gateway mode: the identity is retired in the gateway store and no longer used. Its stored login row stays in the store until it is removed there."] } };
+  const purge = edit.result.swapPool ? { removed: [], warnings: [] } : await purgeGatewayCredentials(tool, edit.result, deps, now());
+  return { ...dtoOf(tool, edit), purge };
 }
 
 export async function gatewayUnretireIdentity(toolRaw: string, name: string, deps: GatewayRegistryDeps = {}, now: () => Date = () => new Date()): Promise<RegistryDto> {
@@ -444,7 +579,10 @@ export async function gatewayWriteZaiKey(identityName: string, apiKey: string, d
 /** The tools whose logins the gateway renews itself. A console in gateway mode never refreshes them: a second refresher would fork the rotating refresh token. */
 export const GATEWAY_RENEWED_TOOLS: ReadonlySet<string> = new Set(["claude", "codex", "grok", "kimi"]);
 
-/** Throws the 409 that a manual refresh of a gateway-renewed login gets in gateway mode. Nothing was written. */
+/** Throws the 409 that a manual refresh gets in gateway mode. The text says whether the gateway renews this tool's login. Nothing was written. */
 export function refuseConsoleRefresh(tool: string, identity: string): never {
-  throw new HttpError(409, `${tool} identity "${identity}": the gateway renews this login from the credential store. The console does not refresh it, so no second copy of the refresh token is written to this pod. Check the renewal state on the Identities page.`);
+  if (GATEWAY_RENEWED_TOOLS.has(tool)) {
+    throw new HttpError(409, `${tool} identity "${identity}": the gateway renews this login from the credential store. The console does not refresh it, so no second copy of the refresh token is written to this pod. Check the renewal state on the Identities page.`);
+  }
+  throw new HttpError(409, `${tool} identity "${identity}": the gateway does not renew a ${tool} login, and the console writes nothing to this pod's disk in gateway mode, so it does not refresh one either. Sign in again to replace the login in the credential store.`);
 }

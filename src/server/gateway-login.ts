@@ -14,8 +14,8 @@ import { HttpError } from "./types.ts";
  * Gateway mode, console sign-ins (src/server/login-flows.ts). The real CLI of a tool signs in and writes its login into a folder:
  * that folder is scratch on a console pod. When the sign-in finishes, every credential file goes into the PostgreSQL store (one row
  * per file, compare-and-swap) and only then is the scratch copy removed, so the store is the only copy. A store that did not take
- * the login leaves the files where they are and the flow ends with an "error" outcome: nothing is reported as saved that only the
- * pod's disk holds.
+ * the login still clears the scratch files (a `finally` block) and the flow ends with an "error" outcome: nothing is reported as saved,
+ * and no credential stays on the pod's disk, whether the push worked or not.
  *
  * Row paths: the gateway reads a claude or codex login from its member store (`<ais home>/gateway-members/<tool>/<identity>/`, the
  * same rows `pushFirstLogin` writes) and every other tool's login from the identity folder.
@@ -32,7 +32,7 @@ export async function gatewayResolveLoginIdentity(toolName: ToolConfig["toolName
   };
 }
 
-const fail = (why: string): AdoptResult => ({ outcome: "error", message: `signed in, but the gateway store did not take the new login: ${why}. The login is still in the console's scratch folder, so the sign-in can be repeated` });
+const fail = (why: string): AdoptResult => ({ outcome: "error", message: `signed in, but the gateway store did not take the new login: ${why}. The console's scratch folder was cleared, so nothing is kept on this pod: sign in again` });
 
 /** The credential files of a finished sign-in: `[absolute path in the folder, store row path]`. */
 function loginFiles(toolName: ToolConfig["toolName"], identityName: string, configDir: string): Array<{ abs: string; row: string }> {
@@ -62,6 +62,26 @@ export async function gatewayAdoptLogin(toolName: ToolConfig["toolName"], identi
   } catch (e) {
     return fail(e instanceof HttpError ? e.message : "the store row path could not be formed");
   }
+  // The scratch files go in every case: after a push the store is the only copy, and after a failed push no credential stays on the pod.
+  const stuck = new Set<string>();
+  const sweep = async (): Promise<void> => {
+    for (const f of files) await rm(f.abs, { force: true }).catch(() => stuck.add(f.abs));
+  };
+  try {
+    return await adoptFromScratch(toolName, identityName, files, deps, sweep, stuck);
+  } finally {
+    await sweep();
+  }
+}
+
+async function adoptFromScratch(
+  toolName: ToolConfig["toolName"],
+  identityName: string,
+  files: Array<{ abs: string; row: string }>,
+  deps: GatewayRegistryDeps,
+  sweep: () => Promise<void>,
+  stuck: Set<string>,
+): Promise<AdoptResult> {
   const contents = new Map<string, string>();
   for (const f of files) {
     const text = await Bun.file(f.abs).text().catch(() => undefined);
@@ -100,10 +120,9 @@ export async function gatewayAdoptLogin(toolName: ToolConfig["toolName"], identi
     return fail(e instanceof HttpError ? e.message : storeFailure(e).message);
   }
   // The store holds the login: the scratch copy goes, so nothing but the database keeps it.
-  const stuck: string[] = [];
-  for (const f of present) await rm(f.abs, { force: true }).catch(() => stuck.push(f.abs));
+  await sweep();
   return {
     outcome: "adopted",
-    message: `${identityName} signed in; the gateway store holds the login${stuck.length > 0 ? ` (${stuck.length} scratch file${stuck.length === 1 ? "" : "s"} could not be removed from the console's disk)` : ""}`,
+    message: `${identityName} signed in; the gateway store holds the login${stuck.size > 0 ? ` (${stuck.size} scratch file${stuck.size === 1 ? "" : "s"} could not be removed from the console's disk)` : ""}`,
   };
 }

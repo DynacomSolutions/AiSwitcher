@@ -250,6 +250,28 @@ describe("both sides moved", () => {
     expect(poolOf(await read(home, REG)).sort()).toEqual(["alpha", "consoled", "hosted"]);
   });
 
+  test("both sides moved after a console retire and edit: the merged registry keeps the console's retirement and label, on the store and on the host", async () => {
+    const { home, store } = await inStep();
+    const at = 1_700_000_000_000;
+    const file = (alpha: Record<string, unknown>, extra: string[]) =>
+      `${JSON.stringify({ version: 1, identities: [ident("pool-main", { addedAt: at }), { ...ident("alpha", { addedAt: at }), ...alpha }, ...extra.map((n) => ident(n, { addedAt: at + 1 }))] }, null, 2)}\n`;
+    // The console retires alpha and relabels it; the host (never saw that) adds a new identity of its own.
+    store.seed(REG, file({ label: "Console label", retired: true, retiredAt: "2026-12-02T00:00:00.000Z" }, []), null, "registry");
+    await put(home, REG, file({}, ["hosted"]));
+    await run(home, store);
+    await sync(home, store);
+    for (const text of [store.text(REG), await read(home, REG)]) {
+      const alpha = (JSON.parse(text) as { identities: Array<{ name: string; label: string; retired?: boolean }> }).identities.find((i) => i.name === "alpha")!;
+      expect(alpha.retired).toBe(true);
+      expect(alpha.label).toBe("Console label");
+      expect(namesOf(text)).toContain("hosted");
+    }
+    // A further pass changes nothing: the retirement stays.
+    await sync(home, store);
+    await run(home, store);
+    expect((JSON.parse(store.text(REG)) as { identities: Array<{ name: string; retired?: boolean }> }).identities.find((i) => i.name === "alpha")!.retired).toBe(true);
+  });
+
   test("with no record, a host file that holds nothing new is not pushed: the row is written to it", async () => {
     const home = await tmp();
     const store = new FakeStore();
@@ -274,15 +296,43 @@ describe("both sides moved", () => {
 });
 
 describe("mergeRegistries", () => {
-  test("the host entry wins on a name, the pool accounts are joined (host order first), other keys take the host value", () => {
+  test("the store entry wins on a name, the pool accounts are joined (host order first), other keys take the store value", () => {
     const host = JSON.stringify({ version: 1, identities: [ident("p", { label: "host label", swapPool: { accounts: ["b", "a"], active: "b" } }), ident("b"), ident("a")], extra: "host" });
     const store = JSON.stringify({ version: 1, identities: [ident("p", { label: "store label", swapPool: { accounts: ["a", "c"], active: "a" } }), ident("c")], extra: "store", chromeProfileOverrides: [] });
     const merged = JSON.parse(mergeRegistries(host, store)!.toString()) as { identities: Array<{ name: string; label: string; swapPool?: { accounts: string[]; active: string } }>; extra: string; chromeProfileOverrides: unknown[] };
     expect(merged.identities.map((i) => i.name)).toEqual(["p", "b", "a", "c"]);
-    expect(merged.identities[0]!.label).toBe("host label");
-    expect(merged.identities[0]!.swapPool).toEqual({ accounts: ["b", "a", "c"], active: "b" });
-    expect(merged.extra).toBe("host");
+    expect(merged.identities[0]!.label).toBe("store label");
+    expect(merged.identities[0]!.swapPool).toEqual({ accounts: ["b", "a", "c"], active: "a" });
+    expect(merged.extra).toBe("store");
     expect(merged.chromeProfileOverrides).toEqual([]);
+  });
+
+  test("both sides moved: a console retire, label and directory edit beat the stale host entry, and a retired identity stays retired", () => {
+    const at = 1_700_000_000_000;
+    const base = { addedAt: at };
+    // The host never saw the console edits (same addedAt) and changed something else: a new identity and a label on another one.
+    const host = JSON.stringify({ version: 1, identities: [ident("p", { ...base, swapPool: { accounts: ["a", "b"], active: "a" } }), ident("a", { ...base, label: "host label" }), ident("b", { ...base }), ident("host-new", { addedAt: at + 5 })] });
+    const store = JSON.stringify({
+      version: 1,
+      identities: [
+        ident("p", { ...base, swapPool: { accounts: ["a", "b"], active: "b" } }),
+        ident("a", { ...base, label: "console label", directories: ["~/work/a"], aliases: ["al"] }),
+        ident("b", { ...base, retired: true, retiredAt: "2026-12-02T00:00:00.000Z" }),
+      ],
+    });
+    const merged = JSON.parse(mergeRegistries(host, store)!.toString()) as { identities: Array<{ name: string; label: string; retired?: boolean; retiredAt?: string; directories?: string[]; aliases?: string[]; swapPool?: { active: string } }> };
+    const by = (n: string) => merged.identities.find((i) => i.name === n)!;
+    expect(by("b").retired).toBe(true);
+    expect(by("b").retiredAt).toBe("2026-12-02T00:00:00.000Z");
+    expect(by("a").label).toBe("console label");
+    expect(by("a").directories).toEqual(["~/work/a"]);
+    expect(by("a").aliases).toEqual(["al"]);
+    expect(by("p").swapPool!.active).toBe("b");
+    // The host's own new identity is kept: neither side loses an identity.
+    expect(by("host-new")).toBeDefined();
+    // A host entry that re-created the name later (newer addedAt) is a new creation and still wins.
+    const recreated = mergeRegistries(JSON.stringify({ version: 1, identities: [ident("b", { addedAt: at + 10 })] }), store)!.toString();
+    expect((JSON.parse(recreated) as { identities: Array<{ name: string; retired?: boolean }> }).identities.find((i) => i.name === "b")!.retired).toBeUndefined();
   });
 
   test("a side that is not a registry gives no merge", () => {

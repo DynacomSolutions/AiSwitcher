@@ -1,11 +1,13 @@
 import { isValidIdentityKey } from "../identities/match.ts";
+import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { markAdded } from "../identities/tombstones.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isBedrockIdentity } from "../identities/aws-profile.ts";
 import type { Identity } from "../identities/types.ts";
-import { defaultIdentityFolder, editGatewayRegistry, GATEWAY_REGISTRY_TOOLS, isGatewayRegistryTool, type GatewayRegistryDeps, type GatewayRegistryTool } from "./gateway-registry.ts";
+import { defaultIdentityFolder, editGatewayRegistry, GATEWAY_EDITABLE_TOOLS, isGatewayEditableTool, storeFailure, type GatewayEditableTool, type GatewayRegistryDeps, type GatewayRegistryTool } from "./gateway-registry.ts";
+import { migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -16,14 +18,17 @@ import { HttpError } from "./types.ts";
  */
 
 /**
- * Every wrapped tool: adding a login slot writes the tool's registry row in the store (the row is created when the store has none
- * for the tool yet, so the first identity of a tool in a fresh database needs no host). Gemini is deliberately absent: it has no
- * registry. Its login belongs to an account name that another registry holds, and the Auth page signs it in (POST /api/auth/login
- * with tool "gemini"), which writes its login row to the store. The Identities page lists gemini as a read-only registry
- * (src/server/registries.ts `GATEWAY_ONLY_READERS`).
+ * Every tool the console adds a login slot for: adding writes the tool's registry row in the store (the row is created when the store
+ * has none for the tool yet, so the first identity of a tool in a fresh database needs no host). Claude, codex and the other wrapped
+ * tools have a tool registry. Gemini has no wrapped tool, so it has its own small account registry (`aisGeminiRegistryPath`,
+ * src/identities/gemini-registry.ts), a `derived` store row that the same compare-and-swap path edits. An added Gemini name is then
+ * eligible, and the Auth page signs it in (POST /api/auth/login with tool "gemini"), which stores the grant and makes the account a
+ * member of the derived `agent-pool`. The Identities page lists gemini as a read-only registry (src/server/registries.ts
+ * `GATEWAY_ONLY_READERS`).
  */
-export const GATEWAY_IDENTITY_TOOLS = GATEWAY_REGISTRY_TOOLS;
-export type GatewayIdentityTool = GatewayRegistryTool;
+export const GATEWAY_IDENTITY_TOOLS = GATEWAY_EDITABLE_TOOLS;
+export type GatewayIdentityTool = GatewayEditableTool;
+type WrappedGatewayTool = GatewayRegistryTool;
 
 export interface GatewayIdentityInput {
   name: string;
@@ -47,7 +52,7 @@ export type GatewayIdentitiesDeps = GatewayRegistryDeps;
 const LABEL_MAX = 80;
 const DESCRIPTION_MAX = 200;
 
-const isTool = isGatewayRegistryTool;
+const isTool = isGatewayEditableTool;
 
 /** Validates the request body. Throws HttpError 400 with a short reason. */
 export function parseGatewayIdentityInput(raw: unknown): GatewayIdentityInput {
@@ -86,7 +91,8 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
 }
 
 export async function addGatewayPoolMember(tool: string, poolName: string, identityName: string, deps: GatewayIdentitiesDeps = {}) {
-  if (!isTool(tool) || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
+  // Gemini has one derived pool (`agent-pool`) that no registry stores: a member joins it by signing in.
+  if (!isTool(tool) || tool === "gemini" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
   const edit = await editGatewayRegistry(tool, deps, (file) => {
     const identities = file.identities as Identity[];
     const pool = identities.find((entry) => entry.name === poolName);
@@ -111,8 +117,9 @@ export async function addGatewayPoolMember(tool: string, poolName: string, ident
  */
 export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: GatewayIdentitiesDeps = {}): Promise<GatewayIdentityAddResult> {
   if (!isTool(toolRaw)) throw new HttpError(400, `identities can be added for ${GATEWAY_IDENTITY_TOOLS.join(", ")} only`);
-  const tool = toolRaw;
   const input = parseGatewayIdentityInput(raw);
+  if (toolRaw === "gemini") return addGeminiAccount(input, deps);
+  const tool: WrappedGatewayTool = toolRaw;
   const edit = await editGatewayRegistry(
     tool,
     deps,
@@ -146,6 +153,42 @@ export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: Ga
       identities.push(entry);
       if (pool && !pool.swapPool!.accounts.includes(input.name)) pool.swapPool!.accounts.push(input.name);
       return { tool, identity: entry, ...(pool ? { pool: pool.name } : {}) };
+    },
+    { create: true },
+  );
+  return { ...edit.result, registryVersion: edit.version };
+}
+
+/**
+ * Adds a Gemini (Google One AI) account to the Gemini account registry. The account joins the derived `agent-pool` after its first
+ * sign-in, so a pool name is refused, and so are `agent-pool` itself and any taken name or alias. The entry holds no credential.
+ */
+async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
+  // The check order is cheap first: a refused name never touches the store.
+  if (input.pool) throw new HttpError(400, `Gemini has one pool, "${GEMINI_POOL_NAME}": an account joins it when it signs in, so no pool can be named`);
+  if (input.name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; an account cannot use it`);
+  // Accounts that already hold a login join the registry first, so the new row never hides a current pool member.
+  // A failed migration refuses the add: the new row must never replace or drop an existing member.
+  try {
+    await migrateGeminiRegistry(deps);
+  } catch (e) {
+    throw storeFailure(e);
+  }
+  const edit = await editGatewayRegistry(
+    "gemini",
+    deps,
+    (file) => {
+      const identities = file.identities as Identity[];
+      if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a Gemini account name or alias`);
+      const entry: Identity = {
+        name: input.name,
+        label: input.label,
+        ...(input.description ? { description: input.description } : {}),
+        configDir: defaultIdentityFolder("gemini", input.name),
+      };
+      markAdded(file as { deleted?: Array<{ name: string; at: number }> }, entry);
+      identities.push(entry);
+      return { tool: "gemini" as const, identity: entry };
     },
     { create: true },
   );

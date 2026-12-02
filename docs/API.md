@@ -62,7 +62,7 @@ The server caches expensive reads.
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
-| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (rollup file reads only) |
+| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway) |
 
 ## Endpoints
 
@@ -440,8 +440,10 @@ The list holds one registry per wrapped tool, then one per gateway-only provider
 config, today `gemini`). A gateway-only registry has `"readOnly": true`, a `path` of the gateway member store folder and one identity
 per stored login (`configDir` is its member folder), then the derived pool `agent-pool` (an identity with `swapPool: {"accounts": [...]}`
 that lists the logins the gateway pool app `agents-gemini` offers; `configDir` is the registry `path`; it is not stored and holds no
-credential). No mutation below applies to it: the routes answer 404 for tool `gemini`.
-Sign-in is `POST /api/auth/login` with tool `gemini`.
+credential). No mutation below applies to it: the routes answer 404 for tool `gemini`. Gemini accounts are added in the Gemini account registry instead (see "Gemini accounts" under "Gateway identities").
+A registry account with no login
+is listed too (its `configDir` is the member folder it will use). Sign-in is `POST /api/auth/login` with tool `gemini`, for a
+name in that registry only.
 
 Mutations (all return the updated registry entry; body is JSON):
 
@@ -863,7 +865,7 @@ name that exists, active or revoked, and changes nothing. The same run happens a
 `PUT /api/gateway/pools/:tool/:pool/members/:member` adds an existing Claude or Codex identity by canonical name. It uses the console mutation guard and a version-checked registry write. Repeating it returns `changed: false` without a write. It neither creates a login nor changes the active account. A missing pool or member returns 404; retired, nested, Bedrock or disallowed members and concurrent edits return 409.
 
 `POST /api/gateway/identities/:tool` adds a login slot (an identity) for tool
-`claude` or `codex` through the gateway credential store. Body `{ name, label,
+`claude`, `codex` or `gemini` through the gateway credential store (for `gemini` see "Gemini accounts" below). Body `{ name, label,
 description?, pool? }`. `name` is a slug (lowercase letters, digits, single
 hyphens) that no identity name or alias uses. `description` (for example an
 email) stays in the store. `pool` names an existing swap pool of the tool: the
@@ -883,6 +885,21 @@ Answers 201 `{ tool, identity, pool?, registryVersion }`. Errors: 400 bad body
 or name, 404 no such pool or no registry in the store, 409 name taken or the
 row changed during the write (retry), 502 gateway store failed, 503 gateway
 admin or store key missing.
+
+#### Gemini accounts
+
+A Gemini (Google One AI, Antigravity) account is a name in the Gemini account registry. The registry is one row of the gateway
+credential store (path `.ais/gemini/identities.json`, kind `derived`). The console writes it over the gateway admin API with a version
+check. It is never a host file: a host mirror does not write it, and the host import does not carry it. Replica pods write the row into their own
+home, so the gateway and the console judge eligibility from the same list.
+
+- `POST /api/gateway/identities/gemini`, body `{ name, label, description? }`. The first call makes the row. Names that already hold a
+  login join the row first (migration, idempotent), so no pool member drops out. `name` follows the rule above. `agent-pool` (the name
+  of the derived pool) and a name or alias that the registry holds are refused, and so is a `pool` field: the account joins the
+  `agent-pool` when it signs in. Answers 201 `{ tool: "gemini", identity, registryVersion }`. The entry holds no credential.
+  Errors: 400 bad body, name, `agent-pool` or `pool`; 409 name taken or the row changed during the write (retry); 502, 503 as above.
+- Then `POST /api/auth/login` with tool `gemini` and the name starts the Google sign-in. After it the account is a member of the
+  `agent-pool`. `GET /api/auth` lists the account with state `missing` until it has a login.
 
 ### Models
 
@@ -1111,6 +1128,17 @@ codex produce rows; other tools return `unavailable` with a reason.
 ### Usage breakdown series
 
 `GET /api/usage/breakdown/series?identity=&pool=&tool=&from=&to=&detail=&group=`
+
+**Source.** With a gateway admin configured (the cluster console), the answer comes from the gateway ledger, rolled up by the
+gateway pod (`"source": "gateway-ledger"`). No host collector and no file is read. Without a gateway (a plain host install) the
+collector's rollup files answer, as described below (`"source": "transcripts"`). Both sources use the same keys. In ledger mode:
+there is no `building` state (every identity is `ready`) and `complete` is true only when the rollup is rolled through today in its zone (else a note says it is catching up).
+A failed admin read answers 502, never a partial answer; a gateway without the tool route answers 503 "gateway not yet updated". `zone` is the zone of the gateway rollup (`AIS_USAGE_DAY_ZONE` on the gateway pods, default UTC). Set it equal to the zone
+of the usage cube. `toolDataFrom` is the first day with tool data (migration 0023 and later). Earlier days count under kind
+`conversation` only. `attribution` and `notes` state the ledger limit: the ledger keeps the exact number of tool calls and the
+DISTINCT tool names of each request, so per-name call counts are a lower bound. The total of tool calls is exact. The `identity` and
+`pool` filters select ledger accounts (a pool selects its live members); `tool` is a provider name such as `claude` or `codex`.
+The `usage-breakdown` topic carries the rollup revision in this mode.
 
 Day rows of the same per-tool-call breakdown, for charts. It reads only the
 collector's daily rollup files (`<cache>/usage/breakdown-daily/<key>.json`,
@@ -1542,6 +1570,35 @@ decrypts, and checks the plain length and hash before it decodes a line. A part 
 Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
 object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
 
+### Daily tool rollup (gateway admin API)
+
+`GET /usage/tools/daily?from=&to=&app=&provider=&identity=` on the gateway admin API (same bearer token as its siblings). It reads
+the daily tool rollup that the gateway pod keeps in the database (`gateway_usage_tools_daily`). The console reads it for
+`GET /api/usage/breakdown/series`.
+
+- `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone. A bad day or `from` after `to` answers 400. No bound reads all days.
+- `provider` must be a known provider (400 otherwise). `app` and `identity` are 1 to 256 characters with no control character.
+- `by=app` keeps the apps apart. Without it apps are summed and each row has `app: ""`. Any other `by` is a 400.
+- 503 until the rollup has run once. Rows are capped at 200,000: the NEWEST days are kept, `truncated` is true and `truncatedBefore` names the oldest kept day.
+- The answer also carries `backfilled` (a full pass reached today for the served zone) and `updatedAt`. While a new day zone is built, the old complete zone is served.
+
+`GET /usage/tools/revision` answers `{ zone, rolledThrough, toolDataFrom, backfilled, updatedAt }` from one row (same token, 503 before the first run).
+
+```jsonc
+{ "estimate": true, "zone": "UTC", "rolledThrough": "2026-12-03", "toolDataFrom": "2026-11-02", "backfilled": true, "updatedAt": "2026-12-02T10:00:00.000Z", "truncated": false, "truncatedBefore": null,
+  "rows": [ { "day": "2026-12-02", "app": "web", "provider": "claude", "identity": "example", "model": "claude-sonnet-5",
+              "kind": "tool", "name": "Bash", "requests": 4, "toolCalls": 4, "toolErrors": 0,
+              "inputTokens": 0, "outputTokens": 40, "cacheReadTokens": 0, "cacheWriteTokens": 0, "estCostUsd": 0.0006 } ] }
+```
+
+`kind` is `conversation` (name empty), `tool`, `mcp`, `edit` or `web`. The ledger holds one row per request with the exact number of
+tool calls and the DISTINCT tool names, not one entry per call. So the rule is applied as far as the ledger allows: prompt tokens stay on
+`conversation`, and the output of a request with tool calls splits evenly over its distinct names. A call count per name is a lower
+bound; the total of `toolCalls` over all rows is exact. `(unnamed)` holds calls with no stored name, and `(unattributed)` holds calls
+beyond the distinct names plus the `tool_result` errors. `requests` counts a request once on `conversation` and once on each of
+its names, so it does not add up across kinds. `estCostUsd` is an ESTIMATE: the group cost less the list-rate cost of the
+output moved to tool rows. Days before `toolDataFrom` have no tool columns and count under `conversation` only.
+
 ### Session ingest (gateway admin API)
 
 The shipper of `backup-client` sends the index rows of the session transcripts it stored as part objects. These routes
@@ -1729,7 +1786,7 @@ works on a headless machine. Per tool:
   `precondition_failed`, `project_missing`, `exchange_failed`, `unreachable`,
   `store_failed`. Start answers 503 when the OAuth client is not configured
   (`AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET`), 404 for
-  an identity that is in no registry, and 409 for a retired identity, a swap
+  a name that is not in the Gemini account registry, and 409 for a retired account, a swap
   pool, or a flow that already runs for the identity. A completed flow sets
   `gateway.outcome` "adopted" (the store holds the login) or "error" (signed in
   but the store push failed; `note` says why). `GET /api/auth` adds one row per

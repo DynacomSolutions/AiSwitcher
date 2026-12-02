@@ -74,8 +74,10 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 
 /**
  * Merges a host registry and a store registry per identity name. An identity on one side only is kept. An identity on both
- * sides takes the host entry, with the union of the two swapPool `accounts` lists (host order first). Other top-level keys
- * take the host value. Tombstones (`deleted`, identities/tombstones.ts) of both sides apply: an identity a tombstone covers is
+ * sides takes the STORE entry (the console writes it, and a console edit such as retire, label, alias, directory or
+ * `swapPool.active` must never be undone by a stale host file), with the union of the two swapPool `accounts` lists (host
+ * order first). The host entry wins only when the host re-created the name later (a newer `addedAt`). Other top-level keys
+ * take the store value. Tombstones (`deleted`, identities/tombstones.ts) of both sides apply: an identity a tombstone covers is
  * dropped from the result, whichever side lists it, unless the entry was added after the delete. A tombstone stays for 90 days, and as long as
  * the store registry lists its name. Undefined when either text is not a registry object with an `identities` array.
  */
@@ -110,15 +112,16 @@ export function mergeRegistries(host: string, store: string, opts: { baseNames?:
     }
     seen.add(i.name);
     const other = theirs.get(i.name);
-    // The newer add wins when the two sides hold different creations of one name.
-    const entry = other && (addedAtOf(other) ?? 0) > (addedAtOf(i) ?? 0) ? other : i;
+    // The store (console) entry wins, so a console edit or retirement is never reverted. Only a strictly newer host creation of the name wins.
+    const entry = other && (addedAtOf(other) ?? 0) >= (addedAtOf(i) ?? 0) ? other : i;
     // An older host (no addedAt) that re-added a name its base did not list made a new entry: the tombstone does not cover it.
     const readded = entry === i && addedAtOf(i) === undefined && baseNames !== undefined && !baseNames.has(i.name);
     if (!readded && covered(entry)) continue;
     const pool = entry.swapPool;
-    const otherPool = (entry === i ? other : i)?.swapPool;
-    if (isObject(pool) && Array.isArray(pool.accounts) && isObject(otherPool) && Array.isArray(otherPool.accounts)) {
-      const accounts = [...new Set([...(pool.accounts as unknown[]), ...(otherPool.accounts as unknown[])])];
+    const hostPool = i.swapPool;
+    const storePool = other?.swapPool;
+    if (isObject(pool) && isObject(hostPool) && Array.isArray(hostPool.accounts) && isObject(storePool) && Array.isArray(storePool.accounts)) {
+      const accounts = [...new Set([...(hostPool.accounts as unknown[]), ...(storePool.accounts as unknown[])])];
       identities.push({ ...entry, swapPool: { ...pool, accounts } });
     } else identities.push(entry);
   }
@@ -127,7 +130,7 @@ export function mergeRegistries(host: string, store: string, opts: { baseNames?:
   const { deleted: _sd, ...storeRest } = s;
   const now = opts.now ?? Date.now();
   const keep = [...tombs.values()].filter((t) => theirs.has(t.name) || (t.at > 0 && now - t.at < TOMBSTONE_KEEP_MS));
-  return Buffer.from(`${JSON.stringify({ ...storeRest, ...hostRest, identities, ...(keep.length > 0 ? { deleted: keep } : {}) }, null, 2)}\n`);
+  return Buffer.from(`${JSON.stringify({ ...hostRest, ...storeRest, identities, ...(keep.length > 0 ? { deleted: keep } : {}) }, null, 2)}\n`);
 }
 
 const namesOf = (list: unknown[]): Set<string> => new Set(list.flatMap((i) => (isObject(i) && typeof i.name === "string" ? [i.name] : [])));

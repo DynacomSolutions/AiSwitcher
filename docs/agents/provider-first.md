@@ -244,10 +244,9 @@ and omission of empty sources unless explicitly requested.
   already differs, no request is sent. The gateway keep-alive (`src/gateway/gemini-renewal.ts`, leader only, every 5 minutes,
   metric `ais_gateway_keepalive_total{provider="gemini"}`, outcomes renewed, fresh, dead, blocked, failed) renews tokens with
   less than 10 minutes left. It skips retired identities and pools (no call, no counter): `src/identities/gemini-eligibility.ts`
-  follows the per-registry retirement of every other provider, so a name is usable when at least one registry holds it live, and
-  refused when every registry that holds it has it retired or as a pool. A name in no registry was deleted (every gateway replica
-  imports all registries), so it is skipped too while at least one registry file exists; with no registry file at all nothing is
-  skipped for being unknown. An error in the check skips the renewal. The pass stops between identities on a drain or when the leader lock is lost, and `stop()` awaits it
+  applies the rule of every other provider to one registry, the Gemini account registry (a store row, see gateway.md): a name is usable
+  when that registry holds it live, and refused when it holds it retired. A name that the registry does not hold was deleted, so it is
+  skipped too while the registry file exists; with no registry file at all nothing is skipped for being unknown. An error in the check skips the renewal. The pass stops between identities on a drain or when the leader lock is lost, and `stop()` awaits it
   before the store hook and the mirror close. Under the lock, a lock lost before the token request refuses the refresh, and a lock
   lost during it never overwrites a newer file unless the answer rotated the refresh token.
 - Blocked account: a 403 TOS_VIOLATION or 412 at sign-in or at refresh writes `login-blocked.json` (`at`, `code`, `httpStatus`,

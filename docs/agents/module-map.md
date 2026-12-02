@@ -26,7 +26,8 @@ src/
                              exchange/refresh, loadCodeAssist (fetch injectable; no client secret in the repo)
     gemini-grant.ts         the stored gemini grant (`<member store>/gemini/<identity>/antigravity.json`),
                              ensureFreshGeminiGrant (lock, 401 rule, invalid_grant and blocked markers); see provider-first.md
-    gemini-eligibility.ts   which names may hold a gemini login (live in a registry; retired or pool excluded)
+    gemini-eligibility.ts   which names may hold a gemini login (live in the Gemini account registry; retired or unknown excluded)
+    gemini-registry.ts      reads the Gemini account registry (a store row that replicas write to `.ais/gemini/identities.json`)
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
     tool-configs.ts          CLAUDE_CONFIG/CODEX_CONFIG/GROK_CONFIG/KIMI_CONFIG/ZAI_CONFIG/
                              PI_CONFIG, the one source of truth for each tool's
@@ -164,8 +165,10 @@ src/
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
                           `agy` arguments of its two forms (gateway, google), environment names,
                           login file path and placeholder login text of the gemini instances; Gemini has
-                          one T3 form, the `-acp` entry, and the sync removes the retired native one).
-                          See gateway.md, "Gemini" and "Gemini has one T3 form"
+                          one T3 form, the `-acp` entry, and the sync removes the retired native one),
+                          quota-source.ts (the T3 `http` usage limit source for the Gemini Limits tab; the
+                          route it reads is src/gateway/admin-t3-quota.ts).
+                          See gateway.md, "Gemini", "Gemini has one T3 form" and "T3 Limits tab for Gemini"
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;
@@ -262,6 +265,8 @@ src/
                             daily keep-alive; claude: 1h window, no keep-alive), loud failures with escalation, skip/revoked
                             state persisted under the console state dir, and
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
+    gateway-identities.ts  adds a login slot (claude, codex) or a Gemini account to a store registry row (compare-and-swap)
+    gemini-registry-migrate.ts  migrateGeminiRegistry: names that hold a login join the store-held Gemini registry (idempotent)
     gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
                             paste-back flow (PKCE, single use, 15 min), stores the grant
                             and pushes it to the credential store; Identities page rows
@@ -393,6 +398,9 @@ src/
       breakdown-series.ts       reader behind GET /api/usage/breakdown/series: selection (identity,
                                pool, tool), range, columnar answer, row cap and grain, ETag, console topic
                                revision; reads rollup files only, never scans
+      (ledger source of the series, no collector: src/gateway/tools-rollup.ts attribution of ledger rows to tools,
+                               tools-rollup-pg.ts pod-side daily rollup + reader, migration 0033_usage_tools_daily.sql,
+                               src/server/gateway-tools.ts admin loader, src/server/breakdown-ledger.ts series builder)
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked

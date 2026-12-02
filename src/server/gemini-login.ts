@@ -8,6 +8,7 @@ import { pushLoginFile, type OwnerPushOptions } from "../gateway/owner-store-pus
 import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
+import { listGeminiRegistered, type GeminiRegisteredAccount } from "../identities/gemini-registry.ts";
 import { clearGeminiRevoked, geminiBlockedMarker, geminiBlockedPath, geminiFingerprint, geminiGrantPath, geminiLoginStatus, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, parseGeminiGrant, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant } from "../identities/gemini-grant.ts";
 import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchAccountEmail, GEMINI_CLIENT_ID_ENV, GEMINI_CLIENT_SECRET_ENV, generatePkce, GeminiLoginError, isGoogleBlock, loadCodeAssist, loadGeminiClient, parsePastedCode, type FetchLike, type GeminiClient, type Pkce } from "../identities/gemini-oauth.ts";
 import { gatewayModeActive, putGatewayCredential, readGatewayRow, type GatewayRegistryDeps } from "./gateway-registry.ts";
@@ -35,6 +36,8 @@ export interface GeminiLoginDeps {
   loadClient?: () => Promise<GeminiClient>;
   /** Member store root (default: the process's). */
   root?: string;
+  /** The accounts of the Gemini account registry (the Console's "Add account"). Default: the registry file. They are listed before their first sign-in. */
+  registered?: () => Promise<GeminiRegisteredAccount[]>;
   /** Names of the identities a login may be stored for, canonicalised. Default: every non-retired, non-pool identity of every registry. */
   resolveIdentity?: (name: string) => Promise<string>;
   /** True when a stored login must not be listed (its identity is retired or a pool). Default: the registries (isGeminiIdentityExcluded). */
@@ -66,9 +69,8 @@ interface FlowRecord {
 }
 
 /**
- * Default identity resolution: the name or alias in any registry. Retirement is per registry, like every other provider:
- * a name that is live in at least one registry is usable, one that is retired (or only a pool) in every registry that holds it is
- * refused (gemini-eligibility.ts).
+ * Default identity resolution: the name or alias in the Gemini account registry (the accounts that the Console added, a store row).
+ * A name that the registry holds live is usable. A retired one is refused, and so is a name the registry does not hold (gemini-eligibility.ts).
  */
 export async function resolveGeminiIdentity(name: string): Promise<string> {
   if (name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; a login cannot use it`);
@@ -193,7 +195,8 @@ export class GeminiLoginManager {
   }
 
   /**
-   * Auth page rows: one per stored Google One AI login (and per identity Google blocked, even with no login stored). Retired
+   * Auth page rows: one per stored Google One AI login (and per identity Google blocked, even with no login stored), then one
+   * "missing" row for each account of the Gemini account registry that has neither, so its card offers the sign-in. Retired
    * identities and pools are not listed. The status comes from THIS process's member-store copy, which the gateway writes after each
    * renewal: it is as current as the store sync that brings the copy here (docs/agents/console-web.md). A dead, blocked or
    * past-expiry login reads "expired" with the reason and offers the sign-in again.
@@ -224,7 +227,14 @@ export class GeminiLoginManager {
       }
       entries.push({ toolName: "gemini", identity, kind: "oauth", state, detail, fixable: ["login"], expiresAt: status.expiresAt });
     }
-    return entries;
+    const shown = new Set(entries.map((e) => e.identity));
+    const seen = new Set(names);
+    for (const account of await (this.deps.registered ?? (() => listGeminiRegistered()))().catch(() => [])) {
+      if (shown.has(account.name) || seen.has(account.name) || !isGeminiIdentityName(account.name)) continue;
+      if (await excluded(account.name).catch(() => false)) continue;
+      entries.push({ toolName: "gemini", identity: account.name, kind: "oauth", state: "missing", detail: "no Google One AI login yet: sign in to add it to the agent-pool", fixable: ["login"] });
+    }
+    return entries.sort((a, b) => a.identity.localeCompare(b.identity));
   }
 
   private async complete(record: FlowRecord, code: string): Promise<void> {
