@@ -416,10 +416,11 @@ export function SessionsPage() {
             allLabel={windowReason ? "Not used" : `Last ${SESSION_DEFAULT_DAYS} days`}
           />
         </span>
-        <span className="ml-auto min-h-5 text-meta text-muted-foreground tabular-nums" aria-live="polite">
-          {sourceCountText(gatewaySource, localSource)}
-        </span>
       </FilterBar>
+      {/* Its own line, wrapping, with reserved height: readable in full on a phone and no shift when it fills. */}
+      <p data-slot="source-count" className="-mt-3 min-h-10 text-meta text-muted-foreground tabular-nums md:min-h-5" aria-live="polite">
+        {sourceCountText(gatewaySource, localSource)}
+      </p>
 
       <GatewaySessionsCard query={gatewayQuery} rows={gatewayRows} days={days} activeOnly={!showAll} onOpenArchive={openArchive} />
 

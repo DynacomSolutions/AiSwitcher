@@ -167,7 +167,7 @@ afterAll(async () => {
 }, 60_000);
 
 const cls = () => page.eval<number>("window.__cls ?? 0");
-const countText = () => page.eval<string>("document.querySelector('main [role=group][aria-label=Filters] [aria-live=polite]')?.textContent ?? ''");
+const countText = () => page.eval<string>("document.querySelector('main [data-slot=source-count]')?.textContent ?? ''");
 const gatewayRows = () => page.eval<number>("document.querySelectorAll('main table tbody tr').length");
 const windowButton = () => page.eval<{ disabled: boolean; title: string; text: string }>(`(() => { const b = [...document.querySelectorAll('main [role=group][aria-label=Filters] button')].find(x => x.textContent.trim().startsWith('Window')); return { disabled: b.disabled || b.getAttribute('aria-disabled') === 'true', title: b.closest('[data-window-reason]').getAttribute('title') ?? '', text: b.textContent.trim() }; })()`);
 
@@ -183,6 +183,10 @@ describe("Sessions page", () => {
       await waitFor("the host read", 15_000, async () => (await countText()).includes("This node"));
       expect(await countText()).toBe("Gateway: 3 sessions, 2 active \u00b7 This node: no local transcripts");
       await sleep(500);
+      const box = await page.eval<{ left: number; right: number; vw: number; sw: number; cw: number }>(`(() => { const el = document.querySelector('main [data-slot=source-count]'); const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, vw: document.documentElement.clientWidth, sw: el.scrollWidth, cw: el.clientWidth }; })()`);
+      expect(box.left).toBeGreaterThanOrEqual(0);
+      expect(box.right).toBeLessThanOrEqual(box.vw);
+      expect(box.sw).toBeLessThanOrEqual(box.cw);
       expect(await cls()).toBeLessThan(0.1);
       // The table says once what the Transcript column cannot show.
       expect(await mainText()).toContain("The gateway ledger does not say which node");
