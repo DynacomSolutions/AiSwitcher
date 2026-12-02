@@ -66,8 +66,8 @@ export interface GatewayStore {
   usageByIdentity(since: Date, until?: Date): Promise<IdentityUsageRow[]>;
   /** Ledger totals per provider, identity, app and model for rows at or after `since` (before `until` when given). */
   usageByModel(since: Date, until?: Date): Promise<ModelUsageRow[]>;
-  /** Ledger totals per day (bucketed in the IANA zone `tz`), provider, identity and model; apps are summed. Same window as usageByModel. */
-  usageByModelDaily(since: Date, until: Date | undefined, tz: string): Promise<ModelDailyUsageRow[]>;
+  /** Ledger totals per day (bucketed in the IANA zone `tz`), provider, identity and model; apps are summed, or kept apart when `byApp` is true. Same window as usageByModel. */
+  usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp?: boolean): Promise<ModelDailyUsageRow[]>;
   /**
    * Imports history rows. A row with the same key (source, generation, provider, identity, day, model) is replaced
    * exactly, so importing one generation again is idempotent. A new generation adds rows. Nothing is ever deleted.
@@ -364,7 +364,7 @@ export class MemoryGatewayStore implements GatewayStore {
     return [...by.values()];
   }
 
-  async usageByModelDaily(since: Date, until: Date | undefined, tz: string): Promise<ModelDailyUsageRow[]> {
+  async usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp = false): Promise<ModelDailyUsageRow[]> {
     const from = since.getTime();
     const to = until?.getTime() ?? Infinity;
     const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
@@ -374,10 +374,10 @@ export class MemoryGatewayStore implements GatewayStore {
       if (t < from || t >= to) continue;
       const model = r.model ?? null;
       const day = dayOf.format(new Date(t));
-      const key = `${day}\u0000${r.provider}\u0000${r.identity}\u0000${model ?? ""}`;
+      const key = `${day}\u0000${r.provider}\u0000${r.identity}\u0000${byApp ? r.app : ""}\u0000${model ?? ""}`;
       let a = by.get(key);
       if (!a) {
-        a = { day, provider: r.provider, identity: r.identity, model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0 };
+        a = { day, provider: r.provider, identity: r.identity, ...(byApp ? { app: r.app } : {}), model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0 };
         by.set(key, a);
       }
       a.inputTokens += r.inputTokens;
@@ -392,7 +392,7 @@ export class MemoryGatewayStore implements GatewayStore {
         a.unpricedRequests += priced.unpriced;
       }
     }
-    return [...by.values()].sort((x, y) => x.day.localeCompare(y.day) || x.provider.localeCompare(y.provider) || x.identity.localeCompare(y.identity) || (x.model === null ? 1 : 0) - (y.model === null ? 1 : 0) || (x.model ?? "").localeCompare(y.model ?? ""));
+    return [...by.values()].sort((x, y) => x.day.localeCompare(y.day) || x.provider.localeCompare(y.provider) || x.identity.localeCompare(y.identity) || (x.app ?? "").localeCompare(y.app ?? "") || (x.model === null ? 1 : 0) - (y.model === null ? 1 : 0) || (x.model ?? "").localeCompare(y.model ?? ""));
   }
 
   private history = new Map<string, UsageHistoryStored>();

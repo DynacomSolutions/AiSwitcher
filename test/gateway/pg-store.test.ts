@@ -402,6 +402,7 @@ if (!url && process.env.CI && !optOut) {
         expectSameRows(await rollup.usageByModel(r.since, r.until), await raw.usageByModel(r.since, r.until), `${label} / model`);
         for (const tz of zones) {
           expectSameRows(await rollup.usageByModelDaily(r.since, r.until, tz), await raw.usageByModelDaily(r.since, r.until, tz), `${label} / daily ${tz}`);
+          expectSameRows(await rollup.usageByModelDaily(r.since, r.until, tz, true), await raw.usageByModelDaily(r.since, r.until, tz, true), `${label} / daily by app ${tz}`);
         }
       }
     }

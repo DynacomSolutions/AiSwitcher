@@ -165,6 +165,8 @@ export function mapGatewayModelDaily(json: unknown): ModelDailyUsageRow[] {
       day: r.day,
       provider: r.provider,
       identity: r.identity,
+      ...(typeof r.app === "string" ? { app: r.app } : {}),
+      ...(typeof r.consumer === "string" && r.consumer !== "" ? { consumer: r.consumer } : {}),
       model: typeof r.model === "string" && r.model !== "" ? r.model : null,
       inputTokens: n(r.inputTokens),
       outputTokens: n(r.outputTokens),
@@ -182,6 +184,8 @@ export interface LoadGatewayModelUsageDeps extends LoadGatewayUsageDeps {
   /** IANA zone the per-day rows are bucketed in; the same zone the host usage view buckets in. Default UTC. */
   zone?: string;
   now?: () => Date;
+  /** Ask the daily route for rows per app (`by=app`). An older admin ignores it and sends rows with apps summed. Default false. */
+  byApp?: boolean;
 }
 
 export interface GatewayRecentUsageView {
@@ -456,7 +460,7 @@ export async function loadGatewayModelUsage(days: number, deps: LoadGatewayModel
   try {
     const [res, dailyRes] = await Promise.all([
       get(`/usage/models?since=${since}`),
-      get(`/usage/models/daily?since=${since}&tz=${encodeURIComponent(zone)}`).catch(() => undefined),
+      get(`/usage/models/daily?since=${since}&tz=${encodeURIComponent(zone)}${deps.byApp ? "&by=app" : ""}`).catch(() => undefined),
     ]);
     if (!res.ok) return { configured: true, rows: [], error: res.status === 404 ? "gateway admin has no per-model usage yet (older version)" : `admin answered ${res.status}` };
     const rows = mapGatewayModelUsage(await res.json());
