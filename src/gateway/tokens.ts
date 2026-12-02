@@ -21,9 +21,19 @@ export function sameHash(storedHex: string, secret: string): boolean {
 export const INSTANCE_PREFIX_MARK = "z";
 export const isInstancePrefix = (prefix: string): boolean => prefix.startsWith(INSTANCE_PREFIX_MARK);
 
-export function generateToken(): { token: string; prefix: string; hash: string } {
+/**
+ * The first letter of the prefix of every device-minted app token (`POST /api/device/apps/:app/token`). They all expire, so the
+ * route prunes the expired ones and caps the live ones; the mark finds them without a scan of the app's own tokens. Tokens from
+ * generateToken() without a mark never start with it (a token made before this mark existed may, by chance: it is never pruned
+ * until it has expired).
+ */
+export const DEVICE_PREFIX_MARK = "y";
+export const isDevicePrefix = (prefix: string): boolean => prefix.startsWith(DEVICE_PREFIX_MARK);
+
+export function generateToken(mark?: string): { token: string; prefix: string; hash: string } {
   const p = crypto.getRandomValues(new Uint8Array(PREFIX_LEN));
-  while (BASE32[p[0]! % 32] === INSTANCE_PREFIX_MARK) p[0] = crypto.getRandomValues(new Uint8Array(1))[0]!;
+  while (BASE32[p[0]! % 32] === INSTANCE_PREFIX_MARK || BASE32[p[0]! % 32] === DEVICE_PREFIX_MARK) p[0] = crypto.getRandomValues(new Uint8Array(1))[0]!;
+  if (mark !== undefined) p[0] = BASE32.indexOf(mark);
   const prefix = Array.from(p, (b) => BASE32[b % 32]).join("");
   const secret = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
   return { token: `${TOKEN_HEAD}${prefix}_${secret}`, prefix, hash: hashSecret(secret) };

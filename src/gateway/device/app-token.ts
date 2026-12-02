@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { clientIp, PairRateLimiter } from "../pair-common.ts";
-import { generateToken, parseToken, sameHash } from "../tokens.ts";
+import { DEVICE_PREFIX_MARK, generateToken, isDevicePrefix, parseToken, sameHash } from "../tokens.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { GatewayStore } from "../store.ts";
 import { DEVICE_APP_TOKEN_TTL_MS, type DeviceBinding } from "./types.ts";
@@ -12,6 +12,8 @@ export interface DeviceTokenDeps {
 }
 
 export const APP_TOKEN_LIMIT = 60;
+/** The most live device-minted tokens one app holds. More are refused, so the token scan of the proxy path stays bounded. */
+export const MAX_DEVICE_TOKENS_PER_APP = 500;
 
 /**
  * The active device behind a bearer device token, or undefined. Every failure looks the same: an unknown prefix, a wrong
@@ -56,7 +58,14 @@ export function createDeviceTokenRoutes(deps: DeviceTokenDeps): Hono {
       return c.json({ error: "app is not active" }, 404);
     }
     const now = deps.now();
-    const t = generateToken();
+    // Expired device tokens go first, so rows do not pile up and the proxy token check never scans an unbounded list.
+    await deps.store.pruneMarkedTokens(name, DEVICE_PREFIX_MARK, now.toISOString());
+    const live = (await deps.store.tokensFor(name)).filter((r) => isDevicePrefix(r.prefix) && r.expiresAt !== undefined).length;
+    if (live >= MAX_DEVICE_TOKENS_PER_APP) {
+      deps.metrics?.devicePair?.("app_token", "rate_limited");
+      return c.json({ error: "too many live device tokens for this app; try again later" }, 429, { "retry-after": "60" });
+    }
+    const t = generateToken(DEVICE_PREFIX_MARK);
     const expiresAt = new Date(now.getTime() + DEVICE_APP_TOKEN_TTL_MS).toISOString();
     await deps.store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: now.toISOString(), expiresAt });
     await deps.store.touchDeviceBinding(device.name, now.toISOString());

@@ -93,6 +93,20 @@ function ackTag(ackKey: Uint8Array, nonce: string, epk: string): string {
   return toBase64Url(createHmac("sha256", ackKey).update(`ack|v1|${nonce}|${epk}`).digest());
 }
 
+/**
+ * True when `devicePub` is a usable X25519 device key: 32 bytes and not a low-order point. A trial DH with a throwaway key must
+ * give a non-zero shared secret. Call it BEFORE a binding is made, so a failed seal cannot leave an orphaned active binding.
+ */
+export function validDevicePub(devicePub: string): boolean {
+  try {
+    const device = publicKeyFromRaw(keyBytes(devicePub));
+    const shared = diffieHellman({ privateKey: generateKeyPair().priv, publicKey: device });
+    return shared.some((b) => b !== 0);
+  } catch {
+    return false;
+  }
+}
+
 export interface SealResult {
   sealed: SealedGrant;
   /** The acknowledgement the sender expects back from the device. */
@@ -156,6 +170,15 @@ export function sameAck(expected: string, given: string): boolean {
 export function sasCode(mode: PairMode, devicePub: string, context: string): string {
   const h = createHash("sha256").update(`ais-pair-sas-v1|${mode}|${devicePub}|${context}`).digest();
   return String(h.readUInt32BE(0) % 1_000_000).padStart(6, "0");
+}
+
+/**
+ * The LAN verification code. It binds the device key, the nonce AND the sender ephemeral key of the grant, so a person who compares
+ * it on both sides also confirms that the key that sealed the grant is the one the console used. The device can compute it only
+ * after it received the grant (the epk comes with it); the console gets it from the push answer.
+ */
+export function lanSasCode(devicePub: string, nonce: string, epk: string): string {
+  return sasCode("lan", devicePub, `${nonce}|${epk}`);
 }
 
 /** True when a typed code equals the SAS (spaces and one hyphen in the middle allowed). */

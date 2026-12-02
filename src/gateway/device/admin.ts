@@ -1,5 +1,5 @@
 import type { Hono } from "hono";
-import { sasCode, sasMatches, sealGrant, type SealedGrant } from "../../pair/crypto.ts";
+import { lanSasCode, sasCode, sasMatches, sealGrant, validDevicePub, type SealedGrant } from "../../pair/crypto.ts";
 import { pushToDevice } from "../../pair/lan-push.ts";
 import { checkLanTarget, lanPolicyFromEnv, type LanPolicy } from "../../pair/lan-target.ts";
 import { decodePayload, payloadLive, validGatewayUrl } from "../../pair/payload.ts";
@@ -73,10 +73,12 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     // The prefix finds the row, so it must be unique among devices (a clash has odds of about one in 10^12).
     while (await store.deviceBindingByPrefix(t.prefix)) t = generateToken();
     let name = "";
-    for (let i = 0; i < 5; i++) {
-      name = `${slug(label)}-${Buffer.from(crypto.getRandomValues(new Uint8Array(3))).toString("hex")}`;
-      if (!(await store.getDeviceBinding(name))) break;
+    for (let i = 0; i < 5 && name === ""; i++) {
+      const candidate = `${slug(label)}-${Buffer.from(crypto.getRandomValues(new Uint8Array(3))).toString("hex")}`;
+      if (!(await store.getDeviceBinding(candidate))) name = candidate;
     }
+    // Never reuse a taken name: the store inserts plainly and a clash must never overwrite another device.
+    if (name === "") throw new Error("could not find a free device name");
     const binding: DeviceBinding = { name, label, tokenPrefix: t.prefix, tokenHash: t.hash, apps, state: "active", createdAt: deps.now().toISOString() };
     await store.putDeviceBinding(binding);
     return { binding, token: t.token };
@@ -115,6 +117,12 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
       deps.metrics?.devicePair?.("approval", "bad_request");
       return err(400, "no gateway URL is set: send gateway or set the gateway pairing URL");
     }
+    // Checked before the binding exists: a key that cannot seal must not leave an active binding behind.
+    if (!validDevicePub(pairing.devicePub)) {
+      await store.deleteDevicePairing(id);
+      deps.metrics?.devicePair?.("approval", "bad_request");
+      return err(400, "the device key is not usable; start again on the device");
+    }
     const { binding, token } = await mint(pairing.label, apps);
     const { sealed } = sealGrant({ mode: "remote", nonce: pairing.nonce, devicePub: pairing.devicePub, plaintext: grantBytes(proxyUrl, token, binding.name) });
     if (!(await store.approveDevicePairing(id, binding.name, JSON.stringify(sealed), deps.now()))) {
@@ -127,7 +135,7 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     return c.json({ device: binding.name, apps });
   });
 
-  /** What a console shows before it pushes: the code to compare with the device, and whether the target would be accepted. */
+  /** What a console shows before it pushes: whether the target would be accepted. */
   hono.post("/pair/lan/preview", async (c) => {
     const b = await body(c.req.raw);
     if (b instanceof Response) return b;
@@ -136,7 +144,8 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     const p = decoded.payload;
     if (p.m !== "lan") return err(400, "not a LAN pairing QR");
     if (!payloadLive(p, deps.now().getTime())) return err(410, "pairing QR expired");
-    return c.json({ sas: sasCode("lan", p.pub, p.nonce), accepted: checkLanTarget(p.ips, p.port, (deps.lanPolicy ?? lanPolicyFromEnv)()).ok });
+    // No code here: the LAN code binds the sender key of the grant, which exists only at the push.
+    return c.json({ accepted: checkLanTarget(p.ips, p.port, (deps.lanPolicy ?? lanPolicyFromEnv)()).ok });
   });
 
   hono.post("/pair/lan/push", async (c) => {
@@ -161,10 +170,10 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
       deps.metrics?.devicePair?.("lan_push", "expired");
       return err(410, "pairing QR expired or too long-lived");
     }
-    // Optional on the wire: a console that compared the code with the device sends it, and a wrong one stops the push.
-    if (b.sas !== undefined && (typeof b.sas !== "string" || !sasMatches(sasCode("lan", p.pub, p.nonce), b.sas))) {
-      deps.metrics?.devicePair?.("lan_push", "sas_mismatch");
-      return err(403, "verification code does not match");
+    // The code binds the sender key made during this push, so it cannot be known before it. A client that still sends one is refused.
+    if (b.sas !== undefined) {
+      deps.metrics?.devicePair?.("lan_push", "bad_request");
+      return err(400, "sas is not accepted: the code is returned after the push, compare it with the device then");
     }
     const policy = (deps.lanPolicy ?? lanPolicyFromEnv)();
     // The reason stays out of the answer: it could say which ranges the operator denies.
@@ -182,6 +191,10 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
       deps.metrics?.devicePair?.("lan_push", "bad_request");
       return err(400, "no gateway URL is set: send gateway or set the gateway pairing URL");
     }
+    if (!validDevicePub(p.pub)) {
+      deps.metrics?.devicePair?.("lan_push", "bad_request");
+      return err(400, "the device key is not usable");
+    }
     const label = typeof b.label === "string" && b.label.trim() !== "" && b.label.length <= 80 ? b.label.trim() : "lan-device";
     const { binding, token } = await mint(label, apps);
     const { sealed, expectedAck } = sealGrant({ mode: "lan", nonce: p.nonce, devicePub: p.pub, plaintext: grantBytes(proxyUrl, token, binding.name) });
@@ -193,7 +206,8 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
       return err(502, "device unreachable");
     }
     deps.metrics?.devicePair?.("lan_push", "ok");
-    return c.json({ device: binding.name, apps });
+    // The code to compare with the one the device shows after it opened the grant. A mismatch means: revoke this device.
+    return c.json({ device: binding.name, apps, sas: lanSasCode(p.pub, p.nonce, sealed.epk) });
   });
 
   hono.get("/devices", async (c) => c.json({ devices: (await store.listDeviceBindings()).map(view) }));

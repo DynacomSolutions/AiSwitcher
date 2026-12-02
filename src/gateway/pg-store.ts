@@ -1044,14 +1044,12 @@ export class PgGatewayStore implements GatewayStore {
       UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND provider = ${provider} AND revoked_at IS NULL`;
   }
 
+  /** A plain insert: a name that exists fails (unique violation) and never overwrites another device's token hash. */
   async putDeviceBinding(b: DeviceBinding): Promise<void> {
     await this.sql`
       INSERT INTO device_bindings (name, label, token_prefix, token_hash, apps, state, created_at, last_seen_at)
       VALUES (${b.name}, ${b.label}, ${b.tokenPrefix}, ${b.tokenHash}, ${JSON.stringify(b.apps)}::jsonb, ${b.state},
-              ${b.createdAt}::timestamptz, ${b.lastSeenAt ?? null}::timestamptz)
-      ON CONFLICT (name) DO UPDATE SET
-        label = EXCLUDED.label, token_prefix = EXCLUDED.token_prefix, token_hash = EXCLUDED.token_hash, apps = EXCLUDED.apps,
-        state = EXCLUDED.state, created_at = EXCLUDED.created_at, last_seen_at = EXCLUDED.last_seen_at`;
+              ${b.createdAt}::timestamptz, ${b.lastSeenAt ?? null}::timestamptz)`;
   }
 
   async getDeviceBinding(name: string): Promise<DeviceBinding | undefined> {

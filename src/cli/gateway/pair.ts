@@ -2,7 +2,7 @@ import http from "node:http";
 import net from "node:net";
 import { boolFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
-import { openGrant, generateKeyPair, keyText, newNonce, PairCryptoError, sasCode, type DeviceKeyPair, type SealedGrant } from "../../pair/crypto.ts";
+import { openGrant, generateKeyPair, keyText, newNonce, lanSasCode, PairCryptoError, sasCode, type DeviceKeyPair, type SealedGrant } from "../../pair/crypto.ts";
 import { LAN_PUSH_PATH, PAIR_CGNAT_ENV, pickLanAddresses } from "../../pair/lan-target.ts";
 import { encodePayload, LAN_PORT_MAX, LAN_PORT_MIN, validGatewayUrl } from "../../pair/payload.ts";
 import { parseToken } from "../../gateway/tokens.ts";
@@ -149,9 +149,9 @@ function parseGrant(plaintext: Uint8Array): Grant {
   return { gateway: g.gateway, token: g.token, device: g.device };
 }
 
-function showQr(deps: PairCliDeps, qr: string, sas: string, invert: boolean, lines: string[]): void {
+function showQr(deps: PairCliDeps, qr: string, sas: string | undefined, invert: boolean, lines: string[]): void {
   deps.out(renderQr(qr, { invert }));
-  deps.out(`Verification code: ${sas}`);
+  if (sas !== undefined) deps.out(`Verification code: ${sas}`);
   for (const l of lines) deps.out(l);
 }
 
@@ -211,8 +211,8 @@ export async function pairLan(label: string, port: number, timeoutS: number, inv
   const keys = generateKeyPair();
   const pub = keyText(keys.pub);
   const nonce = newNonce();
-  let received: ((g: Grant | Error) => void) | undefined;
-  const done = new Promise<Grant | Error>((resolve) => (received = resolve));
+  let received: ((g: { grant: Grant; epk: string } | Error) => void) | undefined;
+  const done = new Promise<{ grant: Grant; epk: string } | Error>((resolve) => (received = resolve));
   let used = false;
   const handler: PushHandler = (bodyText) => {
     if (used) return { status: 409, body: { ok: false } };
@@ -227,7 +227,7 @@ export async function pairLan(label: string, port: number, timeoutS: number, inv
       const opened = openGrant({ mode: "lan", nonce, device: keys, sealed: body.sealed });
       const grant = parseGrant(opened.plaintext);
       used = true;
-      received?.(grant);
+      received?.({ grant, epk: body.sealed.epk });
       return { status: 200, body: { ok: true, ack: opened.ack } };
     } catch {
       // A bad or foreign push does not end the wait: only a grant that opens counts.
@@ -239,19 +239,21 @@ export async function pairLan(label: string, port: number, timeoutS: number, inv
     if (listener.ips.length === 0) throw new Error("could not listen on any LAN address");
     const expMs = deps.now() + timeoutS * 1000;
     const qr = encodePayload({ m: "lan", ips: listener.ips, port: listener.port, pub, nonce, exp: Math.floor(expMs / 1000) });
-    const sas = sasCode("lan", pub, nonce);
-    showQr(deps, qr, sas, invert, [`Listening on ${listener.ips.length} LAN address${listener.ips.length === 1 ? "" : "es"}, port ${listener.port}.`, "Scan the code with the console, or paste the text below there, and compare the verification code.", qr, "Waiting for the console (Ctrl-C to cancel)..."]);
+    // The LAN code binds the sender key of the grant, so it can be shown only after the grant arrived.
+    showQr(deps, qr, undefined, invert, [`Listening on ${listener.ips.length} LAN address${listener.ips.length === 1 ? "" : "es"}, port ${listener.port}.`, "Scan the code with the console, or paste the text below there, and push the grant. The verification code appears here after the push.", qr, "Waiting for the console (Ctrl-C to cancel)..."]);
     const timer = new Promise<Error>((resolve) => {
       const t = setTimeout(() => resolve(new Error("timed out waiting for the console")), Math.max(0, expMs - deps.now()));
       t.unref?.();
     });
     const got = await Promise.race([done, timer]);
     if (got instanceof Error) throw got;
-    if (!(await deps.confirm(`Does the console show the verification code ${sas}? Press Enter to save, or type n to refuse:`))) {
-      deps.out(`Refused. Nothing was saved. Revoke the device ${got.device} in the console.`);
+    const sas = lanSasCode(pub, nonce, got.epk);
+    deps.out(`Verification code: ${sas}`);
+    if (!(await deps.confirm(`Does the console show the same verification code ${sas} after the push? Press Enter to save, or type n to refuse:`))) {
+      deps.out(`Refused. Nothing was saved. Revoke the device ${got.grant.device} in the console.`);
       throw new Error("pairing refused");
     }
-    await finish(deps, got);
+    await finish(deps, got.grant);
   } finally {
     await listener.close();
   }

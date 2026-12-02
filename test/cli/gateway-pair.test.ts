@@ -9,7 +9,7 @@ import { renderQr } from "../../src/cli/gateway/qr-terminal.ts";
 import { listenOnAddresses, pairLan, pairRemote, runGatewayPairCommand, type PairCliDeps, type PushHandler } from "../../src/cli/gateway/pair.ts";
 import { runGatewayCommand } from "../../src/cli/gateway/dispatch.ts";
 import { CliUsageError } from "../../src/cli/errors.ts";
-import { generateKeyPair, keyText, newNonce, sealGrant, sasCode } from "../../src/pair/crypto.ts";
+import { generateKeyPair, keyText, lanSasCode, newNonce, sealGrant, sasCode } from "../../src/pair/crypto.ts";
 import { decodePayload, type LanPairPayload, type RemotePairPayload } from "../../src/pair/payload.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 import { helpText } from "../../src/cli/help.ts";
@@ -164,7 +164,7 @@ describe("ais gateway pair: LAN mode", () => {
       plaintext: new TextEncoder().encode(JSON.stringify({ v: 1, gateway: GATEWAY_URL, token, device: "lan-box-abc123" })),
     });
     const answer = handler(JSON.stringify({ v: 1, nonce: nonceOverride ?? p.nonce, sealed }));
-    return { answer, expectedAck, token, payload: p };
+    return { answer, expectedAck, token, payload: p, sealed };
   }
 
   test("listens on the LAN addresses only, shows QR and code, saves after Enter, acknowledges with the HMAC", async () => {
@@ -189,11 +189,15 @@ describe("ais gateway pair: LAN mode", () => {
     const p = (decodePayload(qrText()) as { payload: LanPairPayload }).payload;
     expect(p.ips).toEqual([ip(10, 0, 0, 5)]);
     expect(p.port).toBe(40555);
-    expect(codeShown()).toBe(sasCode("lan", p.pub, p.nonce));
+    // The code binds the sender key of the grant, so none is shown before the push.
+    expect(lines.join("\n")).not.toContain("Verification code");
     result = consolePush(captured!.handler);
     expect(result.answer.status).toBe(200);
     expect((result.answer.body as { ok: boolean; ack: string }).ack).toBe(result.expectedAck);
     await running;
+    // The code comes from the epk of the received grant, and a grant sealed under another key gives another code.
+    expect(codeShown()).toBe(lanSasCode(p.pub, p.nonce, result.sealed.epk));
+    expect(codeShown()).not.toBe(lanSasCode(p.pub, p.nonce, keyText(generateKeyPair().pub)));
     expect(confirmed[0]).toContain(codeShown());
     const secrets = saved();
     expect(secrets.AIS_GATEWAY_DEVICE_TOKEN).toBe(result.token);

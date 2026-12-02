@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { BodyTooLarge, clientIp, PairRateLimiter, readJson } from "../pair-common.ts";
+import { validDevicePub } from "../../pair/crypto.ts";
 import { fromBase64Url, KEY_TEXT_LENGTH, NONCE_TEXT_LENGTH } from "../../pair/payload.ts";
 import { hashSecret, sameHash } from "../tokens.ts";
 import type { GatewayMetrics } from "../metrics.ts";
@@ -52,6 +53,7 @@ export function createDevicePairRoutes(deps: DevicePairDeps): Hono {
     };
     if (typeof label !== "string" || label.trim() === "" || label.length > MAX_LABEL) return bad(`label is required (1 to ${MAX_LABEL} characters)`);
     if (typeof pub !== "string" || pub.length !== KEY_TEXT_LENGTH || fromBase64Url(pub)?.length !== 32) return bad("pub must be a 32-byte key in base64url");
+    if (!validDevicePub(pub)) return bad("pub must be a usable X25519 public key (not a low-order point)");
     if (typeof nonce !== "string" || nonce.length !== NONCE_TEXT_LENGTH || fromBase64Url(nonce)?.length !== 16) return bad("nonce must be 16 bytes in base64url");
     await deps.store.deleteExpiredDevicePairings(deps.now());
     const now = deps.now();

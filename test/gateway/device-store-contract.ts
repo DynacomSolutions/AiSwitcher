@@ -37,6 +37,14 @@ export function deviceStoreContract(make: () => Promise<GatewayStore>): void {
     expect((await s.listDeviceBindings()).map((b) => b.name)).toEqual(["another-ffffff", "laptop-0a1b2c"]);
   });
 
+  test("a second binding with the same name is refused and the first one stays whole", async () => {
+    const s = await make();
+    await s.putDeviceBinding(binding);
+    await expect(s.putDeviceBinding({ ...binding, tokenPrefix: "ijklmnop", tokenHash: "ef".repeat(32), apps: ["other"] })).rejects.toThrow();
+    expect(await s.getDeviceBinding(binding.name)).toEqual(binding);
+    expect(await s.deviceBindingByPrefix("ijklmnop")).toBeUndefined();
+  });
+
   test("touch records the last seen time and revoke is final for the state", async () => {
     const s = await make();
     await s.putDeviceBinding(binding);

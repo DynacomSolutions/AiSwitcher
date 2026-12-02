@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { decodePayload, encodePayload, fromBase64Url, MAX_QR_BYTES, PAIR_SCHEME, toBase64Url, type LanPairPayload, type RemotePairPayload } from "../src/pair/payload.ts";
-import { generateKeyPair, keyPairFromPrivate, keyText, newNonce, openGrant, PairCryptoError, sameAck, sasCode, sasMatches, sealGrant } from "../src/pair/crypto.ts";
+import { generateKeyPair, keyPairFromPrivate, keyText, newNonce, openGrant, lanSasCode, PairCryptoError, sameAck, sasCode, validDevicePub, sasMatches, sealGrant } from "../src/pair/crypto.ts";
 
 /** An IPv4 text built from numbers, so the source holds no address literal (the identifier guard). */
 const ip = (...parts: number[]): string => parts.join(".");
+/** An IPv6 text built from hextets, for the same reason. */
+const ip6 = (...hextets: string[]): string => hextets.join(":");
 
 const lanPayload = (over: Partial<LanPairPayload> = {}): LanPairPayload => ({
   m: "lan",
@@ -38,7 +40,7 @@ describe("pairing payload", () => {
   });
 
   test("a LAN payload with four addresses, IPv6 included, still fits in 512 bytes", () => {
-    const v6 = "fd12:3456:789a:bcde:f012:3456:789a:bcde";
+    const v6 = ip6("fd12", "3456", "789a", "bcde", "f012", "3456", "789a", "bcde");
     const text = encodePayload(lanPayload({ ips: [v6, v6.replace("bcde:f012", "bcde:f013"), ip(192, 168, 100, 200), ip(172, 16, 100, 200)] }));
     expect(enc.encode(text).length).toBeLessThanOrEqual(MAX_QR_BYTES);
   });
@@ -138,6 +140,28 @@ describe("verification code", () => {
     expect(sasCode("remote", pub, nonce)).not.toBe(code);
     expect(sasCode("lan", keyText(generateKeyPair().pub), nonce)).not.toBe(code);
     expect(sasCode("lan", pub, newNonce())).not.toBe(code);
+  });
+
+  test("the LAN code binds the sender ephemeral key: another epk gives another code", () => {
+    const dev = generateKeyPair();
+    const pub = keyText(dev.pub);
+    const nonce = newNonce();
+    const a = sealGrant({ mode: "lan", nonce, devicePub: pub, plaintext: new Uint8Array([1]) }).sealed;
+    const b = sealGrant({ mode: "lan", nonce, devicePub: pub, plaintext: new Uint8Array([1]) }).sealed;
+    expect(a.epk).not.toBe(b.epk);
+    expect(lanSasCode(pub, nonce, a.epk)).toMatch(/^[0-9]{6}$/);
+    expect(lanSasCode(pub, nonce, a.epk)).toBe(lanSasCode(pub, nonce, a.epk));
+    expect(lanSasCode(pub, nonce, a.epk)).not.toBe(lanSasCode(pub, nonce, b.epk));
+    expect(lanSasCode(pub, nonce, a.epk)).toBe(sasCode("lan", pub, `${nonce}|${a.epk}`));
+  });
+
+  test("a device key check refuses all-zero and low-order points and accepts a real key", () => {
+    expect(validDevicePub(keyText(generateKeyPair().pub))).toBe(true);
+    expect(validDevicePub(keyText(new Uint8Array(32)))).toBe(false);
+    const one = new Uint8Array(32);
+    one[0] = 1;
+    expect(validDevicePub(keyText(one))).toBe(false);
+    expect(validDevicePub("short")).toBe(false);
   });
 
   test("a typed code matches with spaces or one hyphen, and wrong shapes never match", () => {

@@ -4,8 +4,9 @@ import { createGatewayApp } from "../../src/gateway/app.ts";
 import { DEVICE_APP_TOKEN_TTL_MS, DEVICE_PAIRING_TTL_MS } from "../../src/gateway/device/types.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { verifyToken } from "../../src/gateway/tokens.ts";
-import { generateKeyPair, keyText, newNonce, openGrant, sasCode, type DeviceKeyPair, type SealedGrant } from "../../src/pair/crypto.ts";
+import { generateToken, verifyToken } from "../../src/gateway/tokens.ts";
+import { MAX_DEVICE_TOKENS_PER_APP } from "../../src/gateway/device/app-token.ts";
+import { generateKeyPair, keyText, lanSasCode, newNonce, openGrant, sasCode, type DeviceKeyPair, type SealedGrant } from "../../src/pair/crypto.ts";
 import type { LanPolicy } from "../../src/pair/lan-target.ts";
 import { encodePayload } from "../../src/pair/payload.ts";
 
@@ -240,6 +241,23 @@ describe("device app tokens", () => {
     expect((await mint(grant.token, "app-a")).status).toBe(401);
   });
 
+  test("minted tokens carry the device mark, expired ones are pruned and the live count is capped", async () => {
+    const { grant } = await approvedGrant(await start(), ["app-a"]);
+    const first = ((await (await mint(grant.token, "app-a")).json()) as { token: string }).token;
+    expect(first.startsWith("aisg_y")).toBe(true);
+    // 24 hours and a second later the first token is expired; the next mint removes its row.
+    nowMs += DEVICE_APP_TOKEN_TTL_MS + 1000;
+    expect((await mint(grant.token, "app-a")).status).toBe(200);
+    expect((await store.tokensFor("app-a")).filter((t) => t.prefix.startsWith("y"))).toHaveLength(1);
+    // A full app refuses more, and a refusal is counted as rate_limited.
+    for (let i = 0; i < MAX_DEVICE_TOKENS_PER_APP; i++) await store.addToken({ app: "app-a", prefix: `y${String(i).padStart(7, "a")}`, hash: "00".repeat(32), createdAt: now().toISOString(), expiresAt: new Date(nowMs + 3600_000).toISOString() });
+    expect((await mint(grant.token, "app-a")).status).toBe(429);
+  });
+
+  test("tokens made without a mark never start with a reserved mark", () => {
+    for (let i = 0; i < 2000; i++) expect(generateToken().prefix).not.toMatch(/^[yz]/);
+  });
+
   test("a revoked app gets no token", async () => {
     const { grant } = await approvedGrant(await start(), ["app-a"]);
     await store.revokeApp("app-a");
@@ -250,6 +268,32 @@ describe("device app tokens", () => {
     const { grant } = await approvedGrant(await start(), ["app-a"]);
     const minted = ((await (await mint(grant.token, "app-a")).json()) as { token: string }).token;
     expect((await mint(minted, "app-a")).status).toBe(401);
+  });
+});
+
+describe("device key check", () => {
+  const lowOrder = keyText(new Uint8Array(32));
+
+  test("start refuses an all-zero key", async () => {
+    expect((await post("/api/pair/start", { label: "x", pub: lowOrder, nonce: newNonce() })).status).toBe(400);
+  });
+
+  test("approve of a stored session with an unusable key makes no binding and ends the session", async () => {
+    const id = "S".repeat(32);
+    await store.putDevicePairing({ id, label: "x", devicePub: lowOrder, nonce: newNonce(), createdAt: now().toISOString(), expiresAt: new Date(nowMs + 60_000).toISOString(), pollSecretHash: "00".repeat(32) });
+    const sas = sasCode("remote", lowOrder, `${id}|${(await store.getDevicePairing(id))!.nonce}`);
+    expect((await admPost(`/pair/sessions/${id}/approve`, { apps: ["app-a"], sas, gateway: GATEWAY_URL })).status).toBe(400);
+    expect(await store.listDeviceBindings()).toEqual([]);
+    expect(await store.getDevicePairing(id)).toBeUndefined();
+  });
+
+  test("a LAN push to an unusable key makes no binding and dials nothing", async () => {
+    let dialled = 0;
+    pushFetch = async () => (dialled++, Response.json({ ok: true }));
+    const qr = encodePayload({ m: "lan", ips: [ip(10, 0, 0, 5)], port: 40123, pub: lowOrder, nonce: newNonce(), exp: Math.floor(nowMs / 1000) + 300 });
+    expect((await admPost("/pair/lan/push", { qr, apps: ["app-a"] })).status).toBe(400);
+    expect(dialled).toBe(0);
+    expect(await store.listDeviceBindings()).toEqual([]);
   });
 });
 
@@ -278,20 +322,24 @@ describe("admin: LAN push", () => {
     return { qr, keys, nonce, pub };
   }
   /** A device that opens the grant and acknowledges, like the CLI listener. */
-  const goodDevice = (c: ReturnType<typeof lanQr>, sink: { grant?: { token: string; gateway: string } } = {}) => async (_url: string, init: RequestInit) => {
+  const goodDevice = (c: ReturnType<typeof lanQr>, sink: { grant?: { token: string; gateway: string }; epk?: string } = {}) => async (_url: string, init: RequestInit) => {
     const body = JSON.parse(init.body as string) as { nonce: string; sealed: SealedGrant };
     const opened = openGrant({ mode: "lan", nonce: body.nonce, device: c.keys, sealed: body.sealed });
+    sink.epk = body.sealed.epk;
     sink.grant = JSON.parse(new TextDecoder().decode(opened.plaintext)) as { token: string; gateway: string };
     return Response.json({ ok: true, ack: opened.ack });
   };
 
   test("pushes the sealed grant to the device and keeps the binding", async () => {
     const c = lanQr();
-    const sink: { grant?: { token: string; gateway: string } } = {};
+    const sink: { grant?: { token: string; gateway: string }; epk?: string } = {};
     pushFetch = goodDevice(c, sink);
-    const res = await admPost("/pair/lan/push", { qr: c.qr, apps: ["app-a"], sas: sasCode("lan", c.pub, c.nonce), label: "Phone" });
+    const res = await admPost("/pair/lan/push", { qr: c.qr, apps: ["app-a"], label: "Phone" });
     expect(res.status).toBe(200);
-    const { device } = (await res.json()) as { device: string };
+    const { device, sas } = (await res.json()) as { device: string; sas: string };
+    // The code is bound to the epk of the grant the device received, and another epk gives another code.
+    expect(sas).toBe(lanSasCode(c.pub, c.nonce, sink.epk!));
+    expect(sas).not.toBe(lanSasCode(c.pub, c.nonce, keyText(generateKeyPair().pub)));
     expect(device.startsWith("phone-")).toBe(true);
     expect(sink.grant?.gateway).toBe(GATEWAY_URL);
     const stored = await store.getDeviceBinding(device);
@@ -329,11 +377,11 @@ describe("admin: LAN push", () => {
     expect((await admPost("/pair/lan/push", { qr: lanQr().qr, apps: ["app-a"] })).status).toBe(400);
   });
 
-  test("an expired QR, a QR that lives too long, a wrong code and a bad QR are refused", async () => {
+  test("an expired QR, a QR that lives too long, a pre-push code and a bad QR are refused", async () => {
     pushFetch = async () => Response.json({ ok: true });
     expect((await admPost("/pair/lan/push", { qr: lanQr({ exp: Math.floor(nowMs / 1000) - 1 }).qr, apps: ["app-a"] })).status).toBe(410);
     expect((await admPost("/pair/lan/push", { qr: lanQr({ exp: Math.floor(nowMs / 1000) + 3600 }).qr, apps: ["app-a"] })).status).toBe(410);
-    expect((await admPost("/pair/lan/push", { qr: lanQr().qr, apps: ["app-a"], sas: "000000" })).status).toBe(403);
+    expect((await admPost("/pair/lan/push", { qr: lanQr().qr, apps: ["app-a"], sas: "000000" })).status).toBe(400);
     expect((await admPost("/pair/lan/push", { qr: "ais-pair:1:garbage", apps: ["app-a"] })).status).toBe(400);
     // Every call counts against the limit of 5 a minute, refused ones too.
     nowMs += 61_000;
@@ -355,10 +403,10 @@ describe("admin: LAN push", () => {
     expect((await admPost("/pair/lan/push", { qr: lanQr({ exp: expSeconds() }).qr, apps: ["app-a"] })).status).toBe(502);
   });
 
-  test("the preview shows the code and whether the target would be accepted, and dials nothing", async () => {
+  test("the preview shows whether the target would be accepted, and dials nothing", async () => {
     const c = lanQr();
     const res = await admPost("/pair/lan/preview", { qr: c.qr });
-    expect(await res.json()).toEqual({ sas: sasCode("lan", c.pub, c.nonce), accepted: true });
+    expect(await res.json()).toEqual({ accepted: true });
     const bad = await admPost("/pair/lan/preview", { qr: lanQr({ ips: [ip(8, 8, 8, 8)] }).qr });
     expect(((await bad.json()) as { accepted: boolean }).accepted).toBe(false);
   });

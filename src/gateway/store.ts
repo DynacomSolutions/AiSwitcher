@@ -520,7 +520,9 @@ export class MemoryGatewayStore implements GatewayStore {
     }
   }
 
+  /** Insert only: a name that exists throws and never overwrites another device's token hash. */
   async putDeviceBinding(b: DeviceBinding): Promise<void> {
+    if (this.deviceBindings.has(b.name)) throw new Error(`device binding "${b.name}" already exists`);
     this.deviceBindings.set(b.name, { ...b, apps: [...b.apps] });
   }
 
