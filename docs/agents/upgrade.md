@@ -52,7 +52,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 92
   the version is STILL short afterwards the row fails with "grok still
   reports X ... channel latest is Y". With the channel unreachable the row
   degrades to before/after version evidence ("already X" for an unchanged
-  readable version) instead of a fabricated success.
+  readable version, mirroring herdr) instead of a fabricated success.
   The Antigravity CLI `agy` (runs the T3 Gemini entries, see gateway.md "Gemini") has no npm package and no
   shim. `ais upgrade` installs it only when a gemini T3 instance exists (`presence`). The installer is `agy-tarball`
   (`src/cli/upgrade-agy.ts`): a PINNED release tarball (version, build id and SHA-256 in the source), never "latest". The archive
