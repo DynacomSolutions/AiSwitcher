@@ -27,6 +27,7 @@ import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { classifyGeminiIdentity, type GeminiEligibility } from "../identities/gemini-eligibility.ts";
 import { listGeminiRegistered } from "../identities/gemini-registry.ts";
 import { memberDir, memberStoreRoot } from "../identities/gateway-members.ts";
+import { SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
 import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
 
@@ -95,6 +96,12 @@ export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
     }
     return { path: join(root, "gemini"), file: { ...stored, identities }, poolMembers: await geminiPoolMemberNames(root).catch(() => undefined) };
   },
+  // SubQ: the accounts of the SubQ registry (a store row, mirrored into this process's home), each with its key folder. A retired entry
+  // stays listed as retired. There is no derived pool: SubQ has no swap pools.
+  subq: async () => {
+    const root = memberStoreRoot();
+    return { path: join(root, SUBQ_PROVIDER), file: await loadRegistryFor(SUBQ_PROVIDER, root) };
+  },
 };
 
 /** The providers of the gateway list that have no tool config, in gateway order. */
@@ -109,7 +116,9 @@ export type ExclusionReader = (provider: GatewayOnlyProvider, name: string) => P
  * The reason for a Gemini exclusion, from the same registry rule the exclusion used. A read that fails, or an answer that now says
  * "live" (the exclusion came from an earlier failed read), is "unreadable": it must never show as a retirement.
  */
-export const exclusionReaderOver = (classify: (name: string) => Promise<GeminiEligibility>): ExclusionReader => async (_provider, name) => {
+export const exclusionReaderOver = (classify: (name: string) => Promise<GeminiEligibility>): ExclusionReader => async (provider, name) => {
+  // SubQ lists an entry as excluded only when the registry retired it.
+  if (provider === SUBQ_PROVIDER) return "retired";
   try {
     const v = await classify(name);
     return v.verdict === "retired" ? "retired" : v.verdict === "pool" ? "pool" : v.verdict === "unknown" ? "unknown" : "unreadable";

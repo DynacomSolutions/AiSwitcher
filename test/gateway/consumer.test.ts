@@ -44,11 +44,15 @@ describe("consumerOf", () => {
   test("never returns an empty string", () => {
     for (const n of ["-claude", "claude", "a", "a-claude"]) expect(consumerOf(n).length).toBeGreaterThan(0);
   });
-  test("migration 0030 lists the same provider names as consumerOf", () => {
-    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0030_app_consumer_numbered.sql", import.meta.url), "utf8");
+  test("the newest consumer migration lists the same provider names as consumerOf", () => {
+    // 0030 froze the list of its day; each later provider adds a migration that regroups with the full list. The newest one must match.
+    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0034_app_consumer_subq.sql", import.meta.url), "utf8");
     const lists = [...sqlText.matchAll(/-\(\?:([a-z|]+)\)\[0-9\]\*/g)].map((m) => m[1]!.split("|").sort());
-    expect(lists.length).toBe(2);
-    for (const l of lists) expect(l).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
+    // SET and IS DISTINCT use the new list; the WHERE equality uses the list that 0030 wrote.
+    expect(lists.length).toBe(3);
+    expect(lists[0]).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
+    expect(lists[2]).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
+    expect(lists[1]).toEqual([...CONSUMER_PROVIDER_NAMES].filter((n) => n !== "subq").sort());
   });
 
   test("appConsumer prefers the stored value and falls back to the derived one", () => {

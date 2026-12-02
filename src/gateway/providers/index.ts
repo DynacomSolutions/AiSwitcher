@@ -6,6 +6,7 @@ import { grokAdapter } from "./grok.ts";
 import { kimiAdapter } from "./kimi.ts";
 import { opencodeAdapter } from "./opencode.ts";
 import type { ProviderAdapter } from "./shared.ts";
+import { subqAdapter } from "./subq.ts";
 import { zaiAdapter } from "./zai.ts";
 
 export type { PreparedRequest, ProviderAdapter, ProviderCredential, RequestRefusal, UsageStyle } from "./shared.ts";
@@ -18,6 +19,7 @@ const ADAPTERS: Record<GatewayProvider, ProviderAdapter> = {
   zai: zaiAdapter,
   opencode: opencodeAdapter,
   gemini: geminiAdapter,
+  subq: subqAdapter,
 };
 
 export function adapterFor(provider: GatewayProvider): ProviderAdapter {

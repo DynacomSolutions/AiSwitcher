@@ -125,6 +125,19 @@
         }
       }
     ],
+    "subq": [
+      {
+        "binary": "opencode",
+        "roles": [
+          "wrapper"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@opencode/cli"
+        },
+        "podArgs": {}
+      }
+    ],
     "gemini": [
       {
         "binary": "agy",

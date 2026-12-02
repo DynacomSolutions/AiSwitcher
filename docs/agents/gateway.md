@@ -395,9 +395,42 @@ back; meeting it is the app's job.
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
   not one of them.
 
+- **subq** (openai style only): SubQ, a static API key (3 Dec 2026). See "SubQ (API key)" below.
 - **gemini** (gemini style only): the Google One AI Ultra subscription through the Antigravity route. See "Gemini
   (Google One AI Ultra, Antigravity)" below. Risk: this route is the owner's choice and is against Google's terms
   (29 Nov 2026).
+
+### SubQ (API key)
+
+SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, no CLI of its own, no swap pools.
+
+- **Upstream.** One base, `https://api.subq.ai/v1` (`src/gateway/providers/subq.ts`, allowlisted as `api.subq.ai` in `scripts/identifier-allowlist.ts`).
+  The gateway forwards `POST /chat/completions` (streamed SSE or not), `POST /responses`, `GET /models` (a side route, `routes.ts`)
+  and `POST /systemone` (Snap decisions) as the client sent them. The credential is `Authorization: Bearer <key>`. The client's own
+  credential headers are stripped (`BASE_STRIP_HEADERS`). The body is never changed: SubQ Savant takes `temperature` omitted or `1`, and
+  the gateway adds none. A 401 from SubQ passes to the client (`refreshable: false`, so `NotRefreshableError`: replace the key).
+- **App.** `ais gateway app add <name> --provider=subq (--identity=<name> | --pool)`. The style is `openai` and is filled in. A pool app
+  uses every non-retired SubQ login (there are no swap pools, so `appPoolMemberNames` keeps every real login). There are no automatic apps
+  (`ensureGatewayApps` does not name subq: an allowlist row in `test/provider-contract.test.ts`).
+- **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
+  `/systemone`) as `openai-chat`. For a streamed Chat Completions call the client must ask for usage (`stream_options.include_usage`, see
+  "Per-provider notes"). Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
+  `subq-savant-1.4` and `subq-savant-latest` input 0.10, cache read 0.01, output 0.50; `subq-snap-1.2` and `subq-snap-latest` input 0.04, output 0.
+  Snap publishes no cache rate, so a Snap cache read bills at the input rate. An unknown SubQ model is unpriced (never a made-up price).
+- **Consumer migration.** `0034_app_consumer_subq` regroups app consumers with `subq` in the provider list (same rule as 0030 and
+  `consumerOf`); `test/gateway/consumer.test.ts` keeps the newest consumer migration equal to `CONSUMER_PROVIDER_NAMES`. A later provider adds the next migration.
+- **Accounts, DB-first, zero host files.** A SubQ account is an entry of the SubQ registry, the `derived` store row `.ais/subq/identities.json`
+  (like the Gemini registry: `aisSubqRegistryPath`, `GATEWAY_EDITABLE_TOOLS`). Its key is the `login` row
+  `.ais/gateway-members/subq/<identity>/api-key.json` (account `subq/<identity>`, body `{"apiKey": "..."}`, `src/identities/subq-key.ts`). A replica
+  materialises the rows into its home; `loadRegistryFor("subq")` lists the registry entries with their member-store key folder and
+  `readCredential` reads the key from it. The console adds the account (`POST /api/gateway/identities/subq`), sets the key
+  (`POST /api/auth/subq-key`, write-only) and retires it (`gatewayRetireIdentity` tombstones the key row, so no key stays in the database).
+  See `docs/API.md`, "SubQ accounts", and `console-web.md`.
+- **CLI.** SubQ ships none: its docs configure OpenCode and VS Code with a custom OpenAI-compatible endpoint. `PROVIDER_CLIS.subq` lists `opencode`
+  (the `opencode` shim and `ais upgrade opencode` carry it; no pod launches it for SubQ). There is no T3 driver, no browser client and no limits
+  endpoint: each is a dated allowlist row in `test/provider-contract.test.ts` (3 Dec 2026).
+- **Tests.** `test/gateway/subq.test.ts` (adapter, key store, credential loader, pricing), `test/gateway/subq-proxy.test.ts` (the proxy: URL, key
+  header, untouched body, ledger row and cost), `test/server/subq-gateway.test.ts` (create, set key, retire, unretire, delete; write-only key).
 
 ### Gemini (Google One AI Ultra, Antigravity)
 

@@ -8,7 +8,7 @@ import { adapterFor } from "../../src/gateway/providers/index.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 
 const FIXTURES = join(import.meta.dir, "..", "fixtures", "gateway");
-const cache = new CredentialCache({ resolveConfigDir: async (provider, identity) => (provider === "gemini" ? join(FIXTURES, "gemini", "gemini", identity) : join(FIXTURES, provider)) });
+const cache = new CredentialCache({ resolveConfigDir: async (provider, identity) => (provider === "gemini" ? join(FIXTURES, "gemini", "gemini", identity) : provider === "subq" ? join(FIXTURES, "subq", "subq", identity) : join(FIXTURES, provider)) });
 // Gemini members live at <root>/gemini/<identity>/antigravity.json (the console sign-in's store), so its fixture root is fixtures/gateway/gemini.
 
 // Registries point at empty temp files so the cache never reads the real home directory.
@@ -38,6 +38,7 @@ describe("provider adapters", () => {
       opencode: { authorization: "Bearer SYNTHETIC_FIXTURE-opencode-key-0001" },
       // Gemini is a pass-through: the adapter sets the member's token and nothing else (the client's own headers go on).
       gemini: { authorization: "Bearer SYNTHETIC_FIXTURE-gemini-access-0001" },
+      subq: { authorization: "Bearer SYNTHETIC_FIXTURE-subq-key-0001" },
     };
     for (const provider of Object.keys(expected) as GatewayProvider[]) {
       const cred = await cache.get(provider, "id1");
@@ -46,7 +47,7 @@ describe("provider adapters", () => {
   });
 
   test("gateway token headers are stripped", () => {
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq"] as const) {
       const strip = adapterFor(provider).stripRequestHeaders;
       expect(strip).toContain("authorization");
       expect(strip).toContain("x-api-key");
@@ -66,7 +67,7 @@ describe("provider adapters", () => {
     const headers = new Headers({
       Authorization: "x", "X-Api-Key": "x", "API-Key": "x", "X-Goog-Api-Key": "x", Cookie: "x", "Proxy-Authorization": "x", "Content-Type": "application/json",
     });
-    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const) {
+    for (const provider of ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "subq"] as const) {
       const copy = new Headers(headers);
       for (const name of adapterFor(provider).stripRequestHeaders) copy.delete(name);
       expect([...copy.keys()]).toEqual(["content-type"]);
@@ -82,6 +83,7 @@ describe("provider adapters", () => {
     expect(adapterFor("kimi").upstreamBase("openai")).toBe("https://api.kimi.com/coding/v1");
     expect(adapterFor("opencode").upstreamBase("openai")).toBe("https://opencode.ai/zen/go/v1");
     expect(adapterFor("gemini").upstreamBase("gemini")).toBe("https://daily-cloudcode-pa.googleapis.com");
+    expect(adapterFor("subq").upstreamBase("openai")).toBe("https://api.subq.ai/v1");
   });
 
   test("unsupported provider and style pairs throw a clear error", () => {
@@ -98,5 +100,11 @@ describe("provider adapters", () => {
     expect(adapterFor("codex").usageStyle("openai")).toBe("openai-responses");
     expect(adapterFor("zai").usageStyle("anthropic")).toBe("anthropic");
     expect(adapterFor("zai").usageStyle("openai")).toBe("openai-chat");
+    // SubQ: a static key, no refresh; `/responses` answers in the Responses shape, every other path in the Chat Completions shape.
+    expect(adapterFor("subq").refreshable).toBe(false);
+    expect(adapterFor("subq").usageStyle("openai", "/v1/responses")).toBe("openai-responses");
+    expect(adapterFor("subq").usageStyle("openai", "/chat/completions")).toBe("openai-chat");
+    expect(adapterFor("subq").usageStyle("openai", "/systemone")).toBe("openai-chat");
+    expect(adapterFor("subq").usageStyle("openai")).toBe("openai-chat");
   });
 });

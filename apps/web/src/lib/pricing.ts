@@ -46,6 +46,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
   gemini: "Gemini",
+  subq: "SubQ",
   grok: "Grok",
   kimi: "Kimi",
   zai: "Z.AI",

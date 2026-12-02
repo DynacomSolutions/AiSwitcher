@@ -437,7 +437,7 @@ highlight source for `aistui --overview`; at most one pane carries it.
 ```
 
 The list holds one registry per wrapped tool, then one per gateway-only provider (a provider in `GATEWAY_PROVIDERS` with no tool
-config, today `gemini`). A gateway-only registry has `"readOnly": true`, a `path` of the gateway member store folder and one identity
+config, today `gemini` and `subq`). A gateway-only registry has `"readOnly": true`, a `path` of the gateway member store folder and one identity
 per stored login (`configDir` is its member folder), then the derived pool `agent-pool` (an identity with `swapPool: {"accounts": [...]}`
 that lists the logins the gateway pool app `agents-gemini` offers; `configDir` is the registry `path`; it is not stored and holds no
 credential). No mutation below applies to it: the routes answer 404 for tool `gemini`. Gemini accounts are added in the Gemini account registry instead (see "Gemini accounts" under "Gateway identities").
@@ -865,7 +865,7 @@ name that exists, active or revoked, and changes nothing. The same run happens a
 `PUT /api/gateway/pools/:tool/:pool/members/:member` adds an existing Claude or Codex identity by canonical name. It uses the console mutation guard and a version-checked registry write. Repeating it returns `changed: false` without a write. It neither creates a login nor changes the active account. A missing pool or member returns 404; retired, nested, Bedrock or disallowed members and concurrent edits return 409.
 
 `POST /api/gateway/identities/:tool` adds a login slot (an identity) for tool
-`claude`, `codex` or `gemini` through the gateway credential store (for `gemini` see "Gemini accounts" below). Body `{ name, label,
+`claude`, `codex`, `gemini` or `subq` through the gateway credential store (for `gemini` see "Gemini accounts" and for `subq` see "SubQ accounts" below). Body `{ name, label,
 description?, pool? }`. `name` is a slug (lowercase letters, digits, single
 hyphens) that no identity name or alias uses. `description` (for example an
 email) stays in the store. `pool` names an existing swap pool of the tool: the
@@ -901,6 +901,26 @@ home, so the gateway and the console judge eligibility from the same list.
 - Then `POST /api/auth/login` with tool `gemini` and the name starts the Google sign-in. After it the account is a member of the
   `agent-pool`. `GET /api/auth` lists the account with state `missing` until it has a login.
 
+#### SubQ accounts
+
+SubQ (`subq`) is a gateway-only API-key provider: no CLI, no OAuth, no swap pool. A SubQ account is a name in the SubQ account registry,
+one row of the gateway credential store (path `.ais/subq/identities.json`, kind `derived`), edited by compare-and-swap like the Gemini
+registry. Its API key is a second row: `.ais/gateway-members/subq/<identity>/api-key.json` (kind `login`, account `subq/<identity>`, body
+`{"apiKey": "..."}`). The store encrypts both. Nothing is written to a file in gateway mode.
+
+- `POST /api/gateway/identities/subq`, body `{ name, label, description? }`. Answers 201 `{ tool: "subq", identity, registryVersion }`. The
+  entry holds no key. A `pool` field is refused with 400 (SubQ has no swap pools). 409 for a taken name or alias.
+- `POST /api/auth/subq-key`, body `{ identity, apiKey }`. Write-only: the answer is `{ "ok": true }` and never holds the key. The key is
+  trimmed and stored as the login row above. Errors: 400 empty key or missing identity, 404 unknown identity, 409 retired identity, a pool
+  or a console that is not in gateway mode, 502 the store refused the write (the key is then not kept anywhere).
+- `GET /api/auth` lists one row per live identity with `toolName: "subq"`, `kind: "apikey"`, `fixable: ["subq-key"]` and state `missing`
+  (no key yet) or `ok` (the `detail` holds a 12 character fingerprint of the key, never the key). Retired identities are not listed.
+- `POST /api/identities/subq/:name/retire` tombstones the key row (`kind: "marker"`, body `{}`) and writes a `login-revoked.json` marker,
+  so no key text stays in the database. `unretire` does not bring the key back.
+- The gateway app of a SubQ account uses style `openai` and forwards `POST /chat/completions`, `POST /responses`, `GET /models` and
+  `POST /systemone` to `https://api.subq.ai/v1` with `Authorization: Bearer <key>`. The body is never changed (SubQ Savant takes
+  `temperature` omitted or `1`: the gateway adds none).
+
 ### Models
 
 `GET /api/models` and `GET /api/models/{id}` show, for every identity and pool, the models the provider offers for the login (provider list),
@@ -911,7 +931,7 @@ After 60 seconds the provider reads that are not done show a `timeout` stage and
 Without a gateway admin, both routes answer `{ "configured": false }`.
 
 `id` is `<provider>.<identity>` for an identity and `pool.<provider>` for the pool of a provider that has a pool app. An identity key has no dot.
-A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `opencode`, `gemini`.
+A bad `id` answers 400, an unknown one 404. `provider` on the index is one of `claude`, `codex`, `kimi`, `grok`, `zai`, `opencode`, `gemini`, `subq`.
 
 The index answers `{ configured, generatedAt, rows: [{ id, provider, kind, name, members?, upstreamOk, upstreamCount, upstreamFailedStage?, apps, mismatches }] }`.
 `mismatches` counts the apps whose list differs or fails (a revoked app is not counted). It counts a failed provider read once when the entry has no app to compare.
@@ -1746,6 +1766,7 @@ Actions (all POST, JSON bodies):
 | Route | Body | Effect |
 |---|---|---|
 | `POST /api/auth/zai-key` | `{ tool: "zai", identity, apiKey }` | writes crush.json provider entry |
+| `POST /api/auth/subq-key` | `{ identity, apiKey }` | gateway mode only: stores the SubQ key as an encrypted store row; write-only, never echoed (see "SubQ accounts") |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
 | `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |

@@ -53,6 +53,7 @@ import type {
   PricingResponse,
   UsageResponse,
   UsageSeriesResponse,
+  GatewayOnlyTool,
 } from "@/types/api";
 
 const TOKEN_STORAGE_KEY = "ais_console_token";
@@ -149,7 +150,7 @@ export const api = {
   getIdentities: () => request<RegistriesResponse>("/api/identities"),
   createIdentity: (tool: ToolName, body: CreateIdentityBody) =>
     request<unknown>(`/api/identities/${tool}`, { method: "POST", body }),
-  addGatewayIdentity: (tool: ToolName | "gemini", body: AddGatewayIdentityBody) =>
+  addGatewayIdentity: (tool: ToolName | GatewayOnlyTool, body: AddGatewayIdentityBody) =>
     request<AddGatewayIdentityResponse>(`/api/gateway/identities/${encodeURIComponent(tool)}`, { method: "POST", body }),
   patchIdentity: (tool: ToolName, name: string, body: PatchIdentityBody) =>
     request<unknown>(`/api/identities/${encodeURIComponent(tool)}/${encodeURIComponent(name)}`, {
@@ -321,6 +322,9 @@ export const api = {
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/cancel`, { method: "POST", body: {} }),
   setZaiKey: (tool: "zai", identity: string, apiKey: string) =>
     request<unknown>("/api/auth/zai-key", { method: "POST", body: { tool, identity, apiKey } }),
+  /** Write-only: the server stores the key encrypted in the gateway store and never returns it. */
+  setSubqKey: (identity: string, apiKey: string) =>
+    request<unknown>("/api/auth/subq-key", { method: "POST", body: { identity, apiKey } }),
 
   getFileRoots: () => request<{ roots: FileRoot[] }>("/api/files/roots"),
   getFileTree: (root: string, path?: string) =>
