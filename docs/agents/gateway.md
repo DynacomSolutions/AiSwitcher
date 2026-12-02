@@ -216,7 +216,7 @@ result to the new rule's result, so a consumer set by hand stays. It holds the p
 SQL list and `CONSUMER_PROVIDER_NAMES` differ. A new provider needs a new migration that repeats the move. A null value reads as `consumerOf(...)` (`appConsumer`), so old rows and a replica that is not yet
 migrated still work.
 
-- Admin: `GET /apps` returns `consumer`, `defaultConsumer` (the rule's result for the key name, whatever is stored) and, on a pool key, `pool`. A pool target stores no name: a pool key follows the live pool of its provider, so `pool` is `<provider>-pool`. `PUT /apps/<name>` accepts an optional `consumer` (1 to 64 characters,
+- Admin: `GET /apps` returns `consumer`, `defaultConsumer` (the rule's result for the key name, whatever is stored). A pool target stores no name: a pool key follows the live pools of its provider, so the admin row has no pool name. The console (`GET /api/gateway/apps`) adds `pool` from `loadPoolsByProvider`, the source of `GET /api/pools/usage` (for example `agent-pool`), only when the provider has exactly one live pool. `PUT /apps/<name>` accepts an optional `consumer` (1 to 64 characters,
   `[a-z0-9][a-z0-9-]*`). A PUT without it keeps the stored value. `GET /usage` rows carry `consumer`.
 - CLI: `ais gateway app add|update --consumer=<group>`. `GatewayAppsEnsurer` sets `agents` for pool apps and `t3` for pin
   apps of new apps (names in `src/t3/instances/plan.ts`). It still never changes an existing app.

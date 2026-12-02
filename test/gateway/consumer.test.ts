@@ -4,7 +4,7 @@ import { createAdminApp } from "../../src/gateway/admin.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { CONSUMER_PROVIDER_NAMES, appConsumer, consumerOf, poolNameOf } from "../../src/gateway/types.ts";
+import { CONSUMER_PROVIDER_NAMES, appConsumer, consumerOf } from "../../src/gateway/types.ts";
 
 describe("consumerOf", () => {
   test("drops the first -<provider> part and all that follows", () => {
@@ -40,9 +40,6 @@ describe("consumerOf", () => {
     expect(consumerOf("t3-codex-opencode")).toBe("t3");
     expect(consumerOf("t3-opencode-synthetic-id")).toBe("t3");
     expect(consumerOf("t3-ali-synthetic-id")).toBe("t3");
-  });
-  test("poolNameOf labels the provider's pool", () => {
-    expect(poolNameOf("claude")).toBe("claude-pool");
   });
   test("never returns an empty string", () => {
     for (const n of ["-claude", "claude", "a", "a-claude"]) expect(consumerOf(n).length).toBeGreaterThan(0);
@@ -116,14 +113,15 @@ describe("admin consumer field", () => {
     for (const bad of ["", "UPPER", "-lead", "a".repeat(65), "has space", 5]) expect((await put("zz-claude", { consumer: bad })).status).toBe(400);
     expect((await put("zz-claude", { consumer: "a".repeat(64) })).status).toBe(201);
   });
-  test("GET /apps carries defaultConsumer and the pool name of a pool key, not of a pin", async () => {
+  test("GET /apps carries defaultConsumer and no pool name (the admin cannot know it)", async () => {
     await put("e2e-claude2");
     await put("t3-claude-kimi-synthetic-id", { provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "synthetic-id" } });
     const list = (await (await call("/apps")).json()) as { apps: { name: string; defaultConsumer: string; pool?: string }[] };
-    expect(list.apps.find((a) => a.name === "e2e-claude2")).toMatchObject({ defaultConsumer: "e2e", pool: "claude-pool" });
+    expect(list.apps.find((a) => a.name === "e2e-claude2")).toMatchObject({ defaultConsumer: "e2e" });
     const pin = list.apps.find((a) => a.name === "t3-claude-kimi-synthetic-id")!;
     expect(pin.defaultConsumer).toBe("t3");
     expect("pool" in pin).toBe(false);
+    expect("pool" in list.apps[0]!).toBe(false);
   });
   test("defaultConsumer ignores a stored consumer", async () => {
     await put("agents-claude", { consumer: "team-a" });

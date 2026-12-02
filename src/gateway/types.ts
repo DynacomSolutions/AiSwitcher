@@ -45,14 +45,6 @@ export function consumerOf(name: string): string {
   return PROVIDER_PART.exec(name)?.[1] ?? name;
 }
 
-/**
- * The name of the pool a pool key targets. The stored target holds no name: a pool app follows the live pool of its provider,
- * so the label is `<provider>-pool` (the same form as the `claude-pool` and `codex-pool` T3 instances).
- */
-export function poolNameOf(provider: string): string {
-  return `${provider}-pool`;
-}
-
 /** The stored consumer, or the derived one for a row written before the field existed. */
 export function appConsumer(app: Pick<GatewayApp, "name" | "provider" | "consumer">): string {
   return app.consumer && app.consumer.length > 0 ? app.consumer : consumerOf(app.name);

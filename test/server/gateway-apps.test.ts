@@ -80,12 +80,21 @@ describe("loadGatewayApps", () => {
       "GET /usage?days=1": () => usage(1, {}),
       "GET /usage?days=7": () => usage(7, {}),
     });
-    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    const pools = async () => new Map([["claude", [{ name: "agent-pool", members: ["a"] }]], ["kimi", [{ name: "x", members: [] }, { name: "y", members: [] }]]]);
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch, pools });
     const [pool, pin] = view.apps;
-    expect(pool).toMatchObject({ consumer: "custom", defaultConsumer: "e2e", pool: "claude-pool" });
+    expect(pool).toMatchObject({ consumer: "custom", defaultConsumer: "e2e", pool: "agent-pool" });
     expect(pin).toMatchObject({ consumer: "t3", defaultConsumer: "t3" });
     expect("pool" in pin!).toBe(false);
     expect(JSON.stringify(view.apps)).not.toMatch(/token":/i);
+  });
+
+  test("pool is absent when the provider has no pool or more than one", async () => {
+    const apps = [{ ...APPS[0], name: "a-kimi", provider: "kimi", target: { kind: "pool" } }, { ...APPS[0], name: "b-zai", provider: "zai", target: { kind: "pool" } }];
+    const { doFetch } = fakeAdmin({ "GET /apps": () => Response.json({ apps }), "GET /usage?days=1": () => usage(1, {}), "GET /usage?days=7": () => usage(7, {}) });
+    const pools = async () => new Map([["kimi", [{ name: "x", members: [] }, { name: "y", members: [] }]]]);
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch, pools });
+    for (const a of view.apps) expect("pool" in a).toBe(false);
   });
 
   test("groups keys by consumer: derived when absent, stored when present, usage summed over known figures", async () => {
