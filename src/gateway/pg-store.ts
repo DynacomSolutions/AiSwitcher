@@ -34,6 +34,7 @@ import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "te
 import transcriptEncryption0026 from "./migrations/0026_transcript_encryption.sql" with { type: "text" };
 import browserAgentProvider0027 from "./migrations/0027_browser_agent_provider.sql" with { type: "text" };
 import providerHolds0028 from "./migrations/0028_provider_holds.sql" with { type: "text" };
+import appConsumer0029 from "./migrations/0029_app_consumer.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -68,6 +69,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0026_transcript_encryption", sql: transcriptEncryption0026 },
   { version: "0027_browser_agent_provider", sql: browserAgentProvider0027 },
   { version: "0028_provider_holds", sql: providerHolds0028 },
+  { version: "0029_app_consumer", sql: appConsumer0029 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -186,6 +188,7 @@ function toApp(r: Row): GatewayApp {
     state: r.state,
     createdAt: iso(r.created_at),
   };
+  if (r.consumer !== null && r.consumer !== undefined) app.consumer = r.consumer;
   if (r.models !== null) app.models = json(r.models) as string[];
   if (r.daily_tokens !== null) app.dailyTokens = Number(r.daily_tokens);
   if (r.reserve_percent !== null) app.reservePercent = Number(r.reserve_percent);
@@ -306,16 +309,16 @@ export class PgGatewayStore implements GatewayStore {
     // The WHERE keeps a revoked row untouched: a revoked app is final, whatever a stale replica sends.
     const rows = await this.sql`
       INSERT INTO gateway_apps
-        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, created_at, last_used_at)
+        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, created_at, last_used_at)
       VALUES
         (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
-         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state},
+         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null},
          ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
       ON CONFLICT (name) DO UPDATE SET
         owner = EXCLUDED.owner, namespace = EXCLUDED.namespace, provider = EXCLUDED.provider,
         style = EXCLUDED.style, target = EXCLUDED.target, models = EXCLUDED.models,
         daily_tokens = EXCLUDED.daily_tokens, reserve_percent = EXCLUDED.reserve_percent,
-        state = EXCLUDED.state, created_at = EXCLUDED.created_at, last_used_at = EXCLUDED.last_used_at
+        state = EXCLUDED.state, consumer = COALESCE(EXCLUDED.consumer, gateway_apps.consumer), created_at = EXCLUDED.created_at, last_used_at = EXCLUDED.last_used_at
       WHERE gateway_apps.state <> 'revoked'
       RETURNING name`;
     if (rows.length === 0) throw new AppRevokedError(a.name);
@@ -327,10 +330,10 @@ export class PgGatewayStore implements GatewayStore {
     // DO NOTHING: of two replicas that insert the same name at once, exactly one row is written and one caller sees true.
     const rows = await this.sql`
       INSERT INTO gateway_apps
-        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, created_at, last_used_at)
+        (name, owner, namespace, provider, style, target, models, daily_tokens, reserve_percent, state, consumer, created_at, last_used_at)
       VALUES
         (${a.name}, ${a.owner}, ${a.namespace}, ${a.provider}, ${a.style}, ${JSON.stringify(a.target)}::jsonb,
-         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state},
+         ${models}::jsonb, ${a.dailyTokens ?? null}, ${a.reservePercent ?? null}, ${a.state}, ${a.consumer ?? null},
          ${a.createdAt}::timestamptz, ${a.lastUsedAt ?? null}::timestamptz)
       ON CONFLICT (name) DO NOTHING
       RETURNING name`;
