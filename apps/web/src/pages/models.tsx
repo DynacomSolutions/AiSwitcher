@@ -1,14 +1,16 @@
 import { ArrowLeft } from "lucide-react";
-import { useEffect } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import type * as React from "react";
+import { Link, useParams } from "react-router-dom";
 
 import { ToolBadge } from "@/components/badges";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { DataTable, FilterBar, MultiSelect } from "@/components/data";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useUrlState } from "@/lib/url-state";
 import { useModelsDetailQuery, useModelsIndexQuery } from "@/hooks/queries";
 import {
   filterApps,
@@ -19,20 +21,17 @@ import {
   MODELS_PROVIDER_LABELS,
   MODELS_PROVIDERS,
   modelsPath,
-  needsCanonicalModelsSearch,
-  readModelsFilters,
+  MODELS_SCHEMA,
+  type ModelsFilters,
+  modelsLinkSearch,
   appColumnNotes,
   STAGE_FAILED_LABELS,
   failureCause,
   STAGE_LABELS,
   unavailableNote,
   VERDICT_LABELS,
-  withModelsFilter,
 } from "@/lib/models-check";
 import type { ModelsCheckApp, ModelsCheckEntry, ModelsList, ModelsStage } from "@/types/api";
-
-// An app may be named "all", so the "no filter" item uses a value that no app name can have.
-const ALL = "__all__";
 
 /** `/models` lists every identity and pool. `/models/:id` opens one. The filters live in the query string and replace history. */
 export function ModelsPage() {
@@ -40,15 +39,12 @@ export function ModelsPage() {
   return id ? <ModelsDetail id={id} /> : <ModelsIndex />;
 }
 
+const PROVIDER_OPTIONS = MODELS_PROVIDERS.map((p) => ({ value: p, label: MODELS_PROVIDER_LABELS[p] }));
+
 function useFilters() {
-  const [params, setParams] = useSearchParams();
-  const filters = readModelsFilters(params);
-  // An old or hand-made address is rewritten once, in place, so that the URL alone gives the view.
-  useEffect(() => {
-    if (needsCanonicalModelsSearch(params)) setParams(withModelsFilter(params, "diff", filters.diff), { replace: true });
-  }, [params, setParams, filters.diff]);
-  const set = (key: "provider" | "diff" | "app", value: string | boolean) => setParams(withModelsFilter(params, key, value), { replace: true });
-  const clear = () => setParams(new URLSearchParams(), { replace: true });
+  const [filters, update] = useUrlState(MODELS_SCHEMA);
+  const set = (patch: Partial<ModelsFilters>) => update(patch);
+  const clear = () => update({ provider: [], diff: false, app: [] });
   return { filters, set, clear };
 }
 
@@ -58,6 +54,16 @@ function DiffToggle({ checked, onChange }: { checked: boolean; onChange: (v: boo
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="size-4 accent-current" />
       Only mismatches
     </label>
+  );
+}
+
+function ModelsFilterBar({ filters, set, clear, children }: { filters: ModelsFilters; set: (p: Partial<ModelsFilters>) => void; clear: () => void; children: React.ReactNode }) {
+  const active = filters.provider.length + filters.app.length + (filters.diff ? 1 : 0);
+  return (
+    <FilterBar activeCount={active} onClear={clear}>
+      {children}
+      <DiffToggle checked={filters.diff} onChange={(v) => set({ diff: v })} />
+    </FilterBar>
   );
 }
 
@@ -78,29 +84,14 @@ function ModelsIndex() {
         <EmptyState title="The model check is unavailable" description="This console has no gateway admin address, so it cannot read the app model lists." />
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-3">
-            <Select value={filters.provider || ALL} onValueChange={(v) => set("provider", v === ALL ? "" : v)}>
-              <SelectTrigger className="w-40" aria-label="Provider">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL}>All providers</SelectItem>
-                {MODELS_PROVIDERS.map((p) => (
-                  <SelectItem key={p} value={p}>
-                    {MODELS_PROVIDER_LABELS[p]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <DiffToggle checked={filters.diff} onChange={(v) => set("diff", v)} />
-            {hasModelsFilters(filters) ? (
-              <Button variant="outline" size="sm" onClick={clear}>
-                Clear filters
-              </Button>
-            ) : null}
-          </div>
+          <ModelsFilterBar filters={filters} set={set} clear={clear}>
+            <MultiSelect label="Provider" options={PROVIDER_OPTIONS} selected={filters.provider} onChange={(v) => set({ provider: v })} allLabel="All providers" />
+          </ModelsFilterBar>
           {query.isPending ? (
-            <p className="text-sm text-muted-foreground">Reading the model lists. This can take up to a minute.</p>
+            <div>
+              <DataTable.Skeleton rows={5} columns={5} />
+              <p className="mt-3 text-meta text-muted-foreground">Reading the model lists. This can take up to a minute.</p>
+            </div>
           ) : !data ? null : rows.length === 0 ? (
             <EmptyState title="Nothing to show" description={hasModelsFilters(filters) ? "No identity or pool matches the filters." : "The gateway lists no identity or pool."} />
           ) : (
@@ -122,7 +113,7 @@ function ModelsIndex() {
                         <ToolBadge tool={r.provider} />
                       </TableCell>
                       <TableCell>
-                        <Link className="font-medium underline-offset-4 hover:underline" to={{ pathname: modelsPath(r.id), search: filters.diff ? "?diff=1" : "" }}>
+                        <Link className="font-medium underline-offset-4 hover:underline" to={{ pathname: modelsPath(r.id), search: modelsLinkSearch(filters) }}>
                           {r.kind === "pool" ? `${r.provider} pool` : r.name}
                         </Link>
                         {r.kind === "pool" ? <span className="ml-2 text-xs text-muted-foreground">{r.members?.length ?? 0} members</span> : null}
@@ -242,7 +233,7 @@ function ModelsDetail({ id }: { id: string }) {
     <div className="space-y-4">
       <div>
         <Button asChild variant="ghost" size="sm" className="-ml-2">
-          <Link to={{ pathname: MODELS_PATH, search: filters.diff ? "?diff=1" : "" }}>
+          <Link to={{ pathname: MODELS_PATH, search: modelsLinkSearch(filters) }}>
             <ArrowLeft aria-hidden className="size-4" /> All identities and pools
           </Link>
         </Button>
@@ -256,7 +247,15 @@ function ModelsDetail({ id }: { id: string }) {
       {query.data && !query.data.configured ? (
         <EmptyState title="The model check is unavailable" description="This console has no gateway admin address, so it cannot read the app model lists." />
       ) : null}
-      {query.isPending ? <p className="text-sm text-muted-foreground">Reading the model lists.</p> : null}
+      <ModelsFilterBar filters={filters} set={set} clear={clear}>
+        <MultiSelect label="App" options={(entry?.apps ?? []).map((a) => ({ value: a.app, label: a.app }))} selected={filters.app} onChange={(v) => set({ app: v })} allLabel="All apps" />
+      </ModelsFilterBar>
+      {query.isPending ? (
+        <div className="space-y-4" aria-hidden>
+          <Skeleton className="h-56 w-full" />
+          <Skeleton className="h-72 w-full" />
+        </div>
+      ) : null}
       {entry ? (
         <>
           <Card className="gap-3 py-4">
@@ -272,27 +271,6 @@ function ModelsDetail({ id }: { id: string }) {
               <ModelList title="Provider" models={entry.upstream.models} unavailable={unavailableNote(entry.upstream)} />
             </CardContent>
           </Card>
-          <div className="flex flex-wrap items-center gap-3">
-            <Select value={filters.app || ALL} onValueChange={(v) => set("app", v === ALL ? "" : v)}>
-              <SelectTrigger className="w-64" aria-label="App">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL}>All apps</SelectItem>
-                {entry.apps.map((a) => (
-                  <SelectItem key={a.app} value={a.app}>
-                    {a.app}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <DiffToggle checked={filters.diff} onChange={(v) => set("diff", v)} />
-            {hasModelsFilters(filters) ? (
-              <Button variant="outline" size="sm" onClick={clear}>
-                Clear filters
-              </Button>
-            ) : null}
-          </div>
           {entry.apps.length === 0 ? (
             <EmptyState title="No gateway app" description="No gateway app is bound to this login or pool." />
           ) : apps.length === 0 ? (
