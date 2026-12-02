@@ -103,9 +103,9 @@ if (!url && process.env.CI && !optOut) {
     expect(await s.agentTokenByPrefix("oldp0027")).toBeDefined();
   });
 
-  test("migration 0029 backfills the consumer like consumerOf and keeps a stored one", async () => {
+  test("migration 0029 backfills the consumer like consumerOf, keeps a stored one and is safe to run twice", async () => {
     await fresh();
-    const cases: [string, string][] = [["agents-claude", "claude"], ["agents-codex", "codex"], ["t3-claude-synthetic-id", "claude"], ["t3-codex-claude", "codex"], ["solo", "claude"], ["claude-pool", "claude"], ["x-claudette", "claude"]];
+    const cases: [string, string][] = [["agents-claude", "claude"], ["agents-codex", "codex"], ["t3-claude-synthetic-id", "claude"], ["t3-codex-claude", "codex"], ["solo", "claude"], ["claude-pool", "claude"], ["x-claudette", "claude"], ["a-claude-claude", "claude"], ["x-claudette-claude", "claude"], ["a--claude", "claude"], ["-claude-claude", "claude"]];
     const sql = new SQL(url);
     try {
       await sql`ALTER TABLE gateway_apps DROP COLUMN consumer`;
@@ -117,12 +117,21 @@ if (!url && process.env.CI && !optOut) {
       await sql.close();
     }
     await migrate(url);
+    // A preset value, then the migration again with the column in place: the IF NOT EXISTS and WHERE consumer IS NULL guards run.
+    const sql2 = new SQL(url);
+    try {
+      await sql2`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('preset-claude', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'custom', now())`;
+      await sql2`DELETE FROM schema_migrations WHERE version = '0029_app_consumer'`;
+    } finally {
+      await sql2.close();
+    }
     await migrate(url);
     const s = new PgGatewayStore(url);
     stores.push(s);
     for (const [name, provider] of cases) {
       expect((await s.getApp(name))?.consumer).toBe(consumerOf(name, provider));
     }
+    expect((await s.getApp("preset-claude"))?.consumer).toBe("custom");
   });
 
   test("pool reset journal blocks duplicate attempts and verifies a later usage reading once", async () => {

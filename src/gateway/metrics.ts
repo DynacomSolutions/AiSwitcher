@@ -232,7 +232,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly loginRevokedGauge = new Gauge("ais_gateway_login_revoked", "1 while the stored login is diagnosed dead (only a new login helps), else 0.");
   private readonly poolHolds = new Counter("ais_gateway_pool_holds_total", "Requests held open for a full pool, by app and event (held, served, failed, timeout, drained, cancelled).");
   /** App hierarchy for dashboard joins. Labels app (the key), consumer (the app group), provider and target (`pool` or `pin`; never the pinned identity). */
-  private readonly appInfo = new ReplacingGauge("ais_gateway_app_info", "Active gateway apps (keys) with their consumer, provider and target kind (pool or pin). Always 1. Join with * on(app) group_left(consumer).");
+  private readonly appInfo = new ReplacingGauge("ais_gateway_app_info", "Active gateway apps (keys) with their consumer, provider and target kind (pool or pin). Always 1. Every replica exports every app: join with * on(app) group_left(consumer) group by (app, consumer) (ais_gateway_app_info).");
   private readonly poolHeadroomGauge = new Gauge("ais_gateway_pool_members_with_headroom", "Pool members whose weekly use is below the threshold percent, by provider. Members without a reading are not counted.");
   private readonly poolReadingsGauge = new Gauge("ais_gateway_pool_members_with_reading", "Pool members with a weekly usage reading, by provider.");
   private readonly rejections = new Counter("ais_gateway_rejections_total", "Requests rejected before reaching a provider.");

@@ -831,11 +831,11 @@ never listed: the gateway stores only prefixes and hashes.
 
 `consumers[]` groups the keys: `{ name, keys[], providers[], usage1d, usage7d, lastUsedAt? }`, most used first (7 days),
 then by name. Usage is the sum of the known key figures. It is null only when every key figure is null (the usage read
-failed). `lastUsedAt` is the newest key use.
+failed). Revoked keys are listed and count, because the admin `/usage` lists revoked apps: their tokens and `lastUsedAt` are in the sums. `lastUsedAt` is the newest key use.
 
 `PUT /api/gateway/apps/:name` body `{ reservePercent?, models?, dailyTokens?, consumer? }`
 (`consumer`: 1 to 64 characters, `[a-z0-9][a-z0-9-]*`) merges over the current app like `ais gateway app update`; `null` (or an empty
-`models` list) clears a field. Answers the updated app.
+`models` list) clears a field. `consumer` cannot be cleared, only replaced: `consumer: null` answers 400. Answers the updated app.
 
 `POST /api/gateway/apps/:name/rotate` runs the CLI's rotate path (kube Secret
 `ais-gateway-<app>`, `~/.secrets`, registered Codex homes) and answers

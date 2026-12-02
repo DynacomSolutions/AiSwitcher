@@ -215,10 +215,10 @@ migrated still work.
   `[a-z0-9][a-z0-9-]*`). A PUT without it keeps the stored value. `GET /usage` rows carry `consumer`.
 - CLI: `ais gateway app add|update --consumer=<group>`. `GatewayAppsEnsurer` sets `agents` for pool apps and `t3` for pin
   apps of new apps (names in `src/t3/instances/plan.ts`). It still never changes an existing app.
-- Console: `GET /api/gateway/apps` adds `consumers[]` (usage is the sum of known key figures, null only when all are null).
+- Console: `GET /api/gateway/apps` adds `consumers[]` (usage is the sum of known key figures, null only when all are null). Revoked keys count: the admin `/usage` lists revoked apps, so their tokens and `lastUsedAt` are in the sums.
 - Metrics: `ais_gateway_app_info{app,consumer,provider,target} 1` for each active app (`target` is `pool` or `pin`, never an
   identity name). The `app` label of every other series still means the key. Dashboards join with
-  `* on(app) group_left(consumer)`. A revoked or removed app drops its series at the next 60 s gauge tick.
+  `* on(app) group_left(consumer) group by (app, consumer) (ais_gateway_app_info)`. Every replica exports the series for every app, so the `group by` is needed to avoid a duplicate match group. After a consumer change, two series can exist for up to 60 s. A revoked or removed app drops its series at the next 60 s gauge tick.
 - Widget panel `gateway-usage`: each row adds the optional `group` (the consumer). The row label stays the key.
 
 ## Add, update, rotate and revoke

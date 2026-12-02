@@ -21,6 +21,13 @@ describe("consumerOf", () => {
   test("skips a lookalike part and finds the real one", () => {
     expect(consumerOf("x-claudette-claude", "claude")).toBe("x-claudette");
   });
+  test("repeated provider, double hyphen and a leading part (parity with the SQL backfill)", () => {
+    expect(consumerOf("a-claude-claude", "claude")).toBe("a");
+    expect(consumerOf("a--claude", "claude")).toBe("a-");
+    expect(consumerOf("-claude-claude", "claude")).toBe("-claude");
+    expect(consumerOf("-claude", "claude")).toBe("-claude");
+    expect(consumerOf("-claude-x", "claude")).toBe("-claude-x");
+  });
   test("never returns an empty string", () => {
     for (const n of ["-claude", "claude", "a", "a-claude"]) expect(consumerOf(n, "claude").length).toBeGreaterThan(0);
   });

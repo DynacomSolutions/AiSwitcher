@@ -46,7 +46,7 @@ export interface GatewayAppDto {
 
 /**
  * One consumer (app group) with its keys. Usage is the sum of the keys' known figures; it is null only when every key's figure is null
- * (the usage read failed). `lastUsedAt` is the newest key use, absent when no key was used. Revoked keys are listed but add no usage.
+ * (the usage read failed). `lastUsedAt` is the newest key use, absent when no key was used. Revoked keys are listed and count: the admin `/usage` lists revoked apps, so their tokens and `lastUsedAt` are in the consumer sums.
  */
 export interface GatewayConsumerDto {
   name: string;

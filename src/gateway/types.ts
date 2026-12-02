@@ -35,7 +35,12 @@ export function consumerOf(name: string, provider: string): string {
   let from = 0;
   for (;;) {
     const at = name.indexOf(marker, from);
-    if (at <= 0) return name;
+    if (at < 0) return name;
+    // A match at index 0 would leave an empty consumer: the SQL backfill (`.+?`) searches further, so this does too.
+    if (at === 0) {
+      from = 1;
+      continue;
+    }
     const end = at + marker.length;
     if (end === name.length || name[end] === "-") return name.slice(0, at);
     from = at + 1;
