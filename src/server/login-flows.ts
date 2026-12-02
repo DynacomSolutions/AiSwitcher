@@ -16,6 +16,8 @@ import { LOCAL_GATEWAY_ROUTES } from "../gateway/local-routes.ts";
 import { pushFirstLogin, type OwnerPushOptions } from "../gateway/owner-store-push.ts";
 import { hasMemberCopy, isMemberStoreTool, memberDir, memberLoginFile, memberStoreRoot } from "../identities/gateway-members.ts";
 import { classifyLogin, isPureGatewayEntry, refreshOf } from "../identities/gateway-routed.ts";
+import { gatewayAdoptLogin, gatewayResolveLoginIdentity } from "./gateway-login.ts";
+import { gatewayModeActive, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { HttpError, type LoginFlowDto, type LoginFlowStatus } from "./types.ts";
 
 /**
@@ -301,6 +303,12 @@ async function adoptFirstLogin(toolName: "claude" | "codex", identityName: strin
 }
 
 export interface LoginFlowManagerDeps {
+  /**
+   * Gateway mode (src/server/gateway-registry.ts): the identity comes from the store registry and the finished sign-in goes into the
+   * PostgreSQL store (src/server/gateway-login.ts), never to a host file. Absent: the process settings decide (the gateway admin address,
+   * token and store key). `adoptLogin` and `resolveIdentity`, when given, win.
+   */
+  gatewayStore?: GatewayRegistryDeps;
   /** Hands a finished sign-in on a routed identity to the gateway (injectable; default adoptLoginIntoGateway). Resolves to the outcome, or undefined when there was nothing to hand over. */
   adoptLogin?: (toolName: ToolConfig["toolName"], identityName: string, configDir: string, gatewayKey?: string) => Promise<AdoptResult | undefined>;
   /** Called after a sign-in finished and the gateway took the login (the gateway apps trigger). Must not throw; the flow does not wait for it. */
@@ -412,7 +420,14 @@ export class LoginFlowManager {
     this.onSignedIn = deps.onSignedIn;
     this.scriptBin = deps.scriptBin ?? Bun.which("script") ?? undefined;
     this.now = deps.now ?? Date.now;
-    this.resolveIdentity = deps.resolveIdentity ?? defaultResolveIdentity;
+    const gw = deps.gatewayStore ?? {};
+    this.resolveIdentity =
+      deps.resolveIdentity ??
+      (async (toolName, identityName) => {
+        if (!(await gatewayModeActive(gw))) return defaultResolveIdentity(toolName, identityName);
+        const found = await gatewayResolveLoginIdentity(toolName, identityName, gw);
+        return { cfg: requireTool(toolName), ...found };
+      });
     this.fingerprint =
       deps.fingerprint ??
       (async (paths) => {
@@ -429,7 +444,6 @@ export class LoginFlowManager {
         return parts.length > 0 ? parts.join("|") : undefined;
       });
     this.credentialPaths = deps.credentialPaths ?? credentialPathsForTool;
-    this.resolveIdentity = deps.resolveIdentity ?? defaultResolveIdentity;
     this.resolveBin =
       deps.resolveBin ??
       ((name) => {
@@ -439,7 +453,9 @@ export class LoginFlowManager {
           return undefined;
         }
       });
-    this.adoptLogin = deps.adoptLogin ?? ((tool, name, dir, key) => adoptLoginIntoGateway(tool, name, dir, {}, key));
+    this.adoptLogin =
+      deps.adoptLogin ??
+      (async (tool, name, dir, key) => ((await gatewayModeActive(gw)) ? gatewayAdoptLogin(tool, name, dir, gw) : adoptLoginIntoGateway(tool, name, dir, {}, key)));
     this.httpFetch = deps.fetch ?? ((url, init) => fetch(url, init));
     this.flowTimeoutMs = deps.flowTimeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS;
     this.pollIntervalMs = deps.pollIntervalMs ?? 1_500;

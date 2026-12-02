@@ -1,14 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { readFile } from "node:fs/promises";
+import { relative, sep } from "node:path";
+import { refreshFingerprints } from "../gateway/home-mirror.ts";
 import { recordLoginReplaced, replacedMarkerPath } from "../gateway/login-replaced.ts";
 import { pushLoginFile, type OwnerPushOptions } from "../gateway/owner-store-push.ts";
 import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import { listGeminiRegistered, type GeminiRegisteredAccount } from "../identities/gemini-registry.ts";
-import { clearGeminiRevoked, geminiFingerprint, geminiGrantPath, geminiLoginStatus, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant } from "../identities/gemini-grant.ts";
+import { clearGeminiRevoked, geminiBlockedMarker, geminiBlockedPath, geminiFingerprint, geminiGrantPath, geminiLoginStatus, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, parseGeminiGrant, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant } from "../identities/gemini-grant.ts";
 import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchAccountEmail, GEMINI_CLIENT_ID_ENV, GEMINI_CLIENT_SECRET_ENV, generatePkce, GeminiLoginError, isGoogleBlock, loadCodeAssist, loadGeminiClient, parsePastedCode, type FetchLike, type GeminiClient, type Pkce } from "../identities/gemini-oauth.ts";
+import { gatewayModeActive, putGatewayCredential, readGatewayRow, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { HttpError, type AuthEntryDto, type LoginFlowDto, type LoginFlowStatus } from "./types.ts";
 
 /**
@@ -42,6 +45,12 @@ export interface GeminiLoginDeps {
   /** Hands a written file to the credential store (default pushLoginFile): the grant (kind login) or a marker beside it (kind marker). */
   persist?: (identity: string, path: string, kind: "login" | "marker") => Promise<{ ok: boolean; note: string }>;
   persistOptions?: Pick<OwnerPushOptions, "store" | "config" | "env" | "secretsPath" | "home">;
+  /**
+   * Gateway mode (src/server/gateway-registry.ts): the grant and its markers go straight into the PostgreSQL store, and the previous
+   * grant is read from the store. Nothing is written to this process's disk, and a store that does not take a row fails the sign-in
+   * loudly. Absent: the process settings decide. `persist`, when given, selects the file path instead (tests of the file path).
+   */
+  gatewayStore?: GatewayRegistryDeps;
   pkce?: () => Pkce;
   /** Called after a sign-in that the gateway store took (the gateway apps trigger). Must not throw; the flow does not wait for it. */
   onSignedIn?: (provider: string, identity: string) => void;
@@ -233,6 +242,7 @@ export class GeminiLoginManager {
     const identity = record.dto.identity;
     const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now };
     const root = this.deps.root ?? memberStoreRoot();
+    if (!this.deps.persist && (await gatewayModeActive(this.deps.gatewayStore ?? {}))) return this.completeInStore(record, code, root);
     const persist = this.deps.persist ?? ((id, p, kind) => pushLoginFile(`${GEMINI_PROVIDER}/${id}`, p, { root, ...(this.deps.persistOptions ?? {}), home: this.deps.persistOptions?.home ?? homedir() }, kind));
     const push = (path: string, kind: "login" | "marker") => persist(identity, path, kind).catch(() => ({ ok: false, note: "the store push failed" }));
     const tokens = await exchangeAuthorizationCode(client, code, record.verifier, net);
@@ -283,6 +293,89 @@ export class GeminiLoginManager {
     record.dto.gateway = pushed.ok
       ? { outcome: "adopted", message: `${identity} signed in with Google One AI (login ${fp}); the gateway store holds the login`, ...(change ? { accountChange: change } : {}) }
       : { outcome: "error", message: `signed in (login ${fp}), but the gateway store did not take it: ${pushed.note}` };
+    if (!pushed.ok) record.dto.note = record.dto.gateway.message;
+    this.end(record, "completed");
+    if (pushed.ok) this.signedIn(identity);
+  }
+
+  /**
+   * Gateway mode: the same sign-in as `complete`, with the rows written straight to the store. Row paths are the ones the gateway's
+   * member store uses (HOME-relative), so every replica reads the login the way it reads any other.
+   */
+  private async completeInStore(record: FlowRecord, code: string, root: string): Promise<void> {
+    const gw = this.deps.gatewayStore ?? {};
+    const client = await (this.deps.loadClient ?? (() => loadGeminiClient()))();
+    const identity = record.dto.identity;
+    const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now };
+    const account = `${GEMINI_PROVIDER}/${identity}`;
+    const rowOf = (abs: string): string => {
+      const rel = relative(this.deps.persistOptions?.home ?? homedir(), abs);
+      if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) throw new GeminiLoginError("store_failed", "signed in, but the store row path cannot be formed (the member store is outside HOME)");
+      return rel.split(sep).join("/");
+    };
+    const tokens = await exchangeAuthorizationCode(client, code, record.verifier, net);
+    if (!tokens.refreshToken) throw new GeminiLoginError("no_refresh_token", "Google returned no refresh token; remove this app's access in the Google account permissions page and sign in again");
+    let info;
+    try {
+      info = await loadCodeAssist(tokens.accessToken, this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {});
+    } catch (err) {
+      // Google blocked the account: the marker goes to the store (beside any older login) so the keep-alive stops calling Google.
+      if (isGoogleBlock(err)) {
+        const marker = `${JSON.stringify(geminiBlockedMarker(err, () => new Date(this.now())))}\n`;
+        await putGatewayCredential(GEMINI_PROVIDER, identity, rowOf(geminiBlockedPath(identity, root)), gw, () => marker, "marker").catch(() => undefined);
+      }
+      throw err;
+    }
+    const email = await fetchAccountEmail(tokens.accessToken, this.deps.fetchImpl);
+    const grantRow = rowOf(geminiGrantPath(identity, root));
+    let previousText: string | undefined;
+    try {
+      previousText = await readGatewayRow(grantRow, gw);
+    } catch (e) {
+      throw new GeminiLoginError("store_failed", `signed in, but the gateway store could not be read (${e instanceof HttpError ? e.message : "store failed"}); nothing was saved`);
+    }
+    const previous = previousText === undefined ? undefined : parseGeminiGrant(previousText);
+    const grant: GeminiGrant = {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
+      projectId: info.projectId,
+      ...(info.tier ? { tier: info.tier } : {}),
+      ...(email ? { email } : {}),
+      mintedAt: this.now(),
+    };
+    const replaced = previousText !== undefined && previous !== undefined && previous.refreshToken !== tokens.refreshToken;
+    let pushed: { ok: boolean; note: string } = { ok: true, note: "" };
+    try {
+      if (replaced) {
+        // The marker goes first, so the guard is in the store before the new login lands.
+        await putGatewayCredential(
+          GEMINI_PROVIDER,
+          identity,
+          rowOf(replacedMarkerPath(GEMINI_PROVIDER, identity, root)),
+          gw,
+          (current) => {
+            let earlier: string[] = [];
+            try {
+              const m = current ? (JSON.parse(current) as { fingerprints?: unknown }) : undefined;
+              if (Array.isArray(m?.fingerprints)) earlier = m.fingerprints.filter((f): f is string => typeof f === "string");
+            } catch {
+              // An unreadable marker is replaced.
+            }
+            return `${JSON.stringify({ at: new Date(this.now()).toISOString(), fingerprints: [...new Set([...earlier, ...refreshFingerprints(previousText!)])] })}\n`;
+          },
+          "marker",
+        );
+      }
+      await putGatewayCredential(GEMINI_PROVIDER, identity, grantRow, gw, () => `${JSON.stringify(grant, null, 2)}\n`);
+    } catch (e) {
+      pushed = { ok: false, note: e instanceof HttpError ? e.message : "the store push failed" };
+    }
+    const fp = geminiFingerprint(tokens.refreshToken);
+    const change = previous && previous.email && email && previous.email !== email ? { from: previous.email, to: email } : undefined;
+    record.dto.gateway = pushed.ok
+      ? { outcome: "adopted", message: `${identity} signed in with Google One AI (login ${fp}); the gateway store holds the login`, ...(change ? { accountChange: change } : {}) }
+      : { outcome: "error", message: `signed in (login ${fp}), but the gateway store did not take it: ${pushed.note}. Nothing was saved; sign in again` };
     if (!pushed.ok) record.dto.note = record.dto.gateway.message;
     this.end(record, "completed");
     if (pushed.ok) this.signedIn(identity);

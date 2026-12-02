@@ -562,15 +562,21 @@ export async function startLogin(
   toolName: ToolConfig["toolName"],
   identityName: string,
   flows?: LoginFlowManagerLike,
+  opts: { terminalHandoff?: boolean } = {},
 ): Promise<LoginStartResultDto> {
+  // Gateway mode passes `terminalHandoff: false`: a terminal login writes this pod's disk and never reaches the store, so it is refused.
+  const handoff = opts.terminalHandoff ?? true;
   if (flows && LOGIN_FLOW_SPECS[toolName]) {
     try {
       const flow = await flows.start(toolName, identityName);
       return { kind: "managed", flow };
     } catch (err) {
       if (!(err instanceof HttpError) || err.status !== 503) throw err;
-      // No PTY support on this host: fall through to the terminal handoff.
+      // No PTY support on this host: fall through to the terminal handoff (never in gateway mode).
     }
+  }
+  if (!handoff) {
+    throw new HttpError(501, `${toolName} has no console sign-in that saves to the gateway store here. The console never signs in to a file on this pod, so nothing was started`);
   }
   const terminal = await spawnLogin(toolName, identityName);
   return { kind: "terminal", ...terminal };

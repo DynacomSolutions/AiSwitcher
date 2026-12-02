@@ -4,7 +4,7 @@ import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { parseTombstones, markAdded } from "../identities/tombstones.ts";
 import type { Identity } from "../identities/types.ts";
 import { HttpError } from "./types.ts";
-import { editRegistry, openStore, type GatewayIdentitiesDeps } from "./gateway-identities.ts";
+import { editGatewayRegistry, withGatewayStore, type GatewayRegistryDeps } from "./gateway-registry.ts";
 
 /**
  * Moves the names that already hold a Google One AI login into the Gemini account registry (store row, compare-and-swap).
@@ -15,7 +15,7 @@ import { editRegistry, openStore, type GatewayIdentitiesDeps } from "./gateway-i
  * so migration never makes an excluded login live. A name that a tombstone covers is skipped (an owner delete is final).
  * Idempotent: a name that the registry already holds is never touched, and a run with nothing to add writes nothing.
  */
-export interface GeminiMigrationDeps extends GatewayIdentitiesDeps {
+export interface GeminiMigrationDeps extends GatewayRegistryDeps {
   /** Member store root (default: the process's). */
   root?: string;
   /** The registry files that judged Gemini names before the registry existed (default: every wrapped tool's). */
@@ -27,20 +27,16 @@ export interface GeminiMigrationDeps extends GatewayIdentitiesDeps {
  * a mirror that can be empty or behind, so the store is the source of truth. A console with no gateway admin has no store: only then is the
  * answer empty. Any other store failure throws, so the caller never acts on a partial list.
  */
-async function storeGeminiLogins(deps: GatewayIdentitiesDeps): Promise<string[]> {
-  let opened: Awaited<ReturnType<typeof openStore>>;
+async function storeGeminiLogins(deps: GatewayRegistryDeps): Promise<string[]> {
   try {
-    opened = await openStore("gemini", deps);
+    return await withGatewayStore(deps, async (store) => {
+      const rows = await store.list(0);
+      const names = rows.filter((r) => r.kind === "login" && r.account?.startsWith("gemini/")).map((r) => r.account!.slice("gemini/".length));
+      return names.filter(isGeminiIdentityName);
+    });
   } catch (e) {
     if (e instanceof HttpError && e.status === 503) return [];
     throw e;
-  }
-  try {
-    const rows = await opened.store.list(0);
-    const names = rows.filter((r) => r.kind === "login" && r.account?.startsWith("gemini/")).map((r) => r.account!.slice("gemini/".length));
-    return names.filter(isGeminiIdentityName);
-  } finally {
-    if (opened.own) await opened.store.close().catch(() => undefined);
   }
 }
 
@@ -51,7 +47,7 @@ export async function migrateGeminiRegistry(deps: GeminiMigrationDeps = {}): Pro
   const legacy = deps.legacyPaths ?? legacyGeminiRegistryPaths();
   const verdicts = new Map<string, boolean>();
   for (const name of names) verdicts.set(name, await isGeminiIdentityExcluded(name, legacy).catch(() => true));
-  const out = await editRegistry("gemini", deps, (file) => {
+  const out = await editGatewayRegistry("gemini", deps, (file) => {
     const identities = file.identities as Identity[];
     const tombstoned = new Set(parseTombstones(file.deleted).map((t) => t.name));
     const added: string[] = [];
@@ -69,7 +65,7 @@ export async function migrateGeminiRegistry(deps: GeminiMigrationDeps = {}): Pro
       identities.push(entry);
       (excluded ? retired : added).push(name);
     }
-    return { changed: added.length + retired.length > 0, result: { added, retired } };
-  });
-  return { added: out.added, retired: out.retired };
+    return { added, retired };
+  }, { create: true });
+  return out.result;
 }

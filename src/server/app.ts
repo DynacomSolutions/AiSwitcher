@@ -42,6 +42,20 @@ import { extractCatalogueObservedModels, extractUsageObservedModels, registerPri
 import { registerGatewayResetLog, type GatewayResetLogDeps } from "./gateway-reset-log.ts";
 import { registerTranscriptRoutes, type TranscriptRoutesDeps } from "./transcripts/routes.ts";
 import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult } from "./gateway-identities.ts";
+import {
+  gatewayCreateIdentity,
+  gatewayDeleteIdentity,
+  gatewayModeActive,
+  gatewayMutateAlias,
+  gatewayMutateDirectory,
+  gatewayRetireIdentity,
+  gatewayUnretireIdentity,
+  gatewayUpdateIdentity,
+  gatewayWriteZaiKey,
+  listGatewayRegistries,
+  refuseConsoleRefresh,
+  type GatewayRegistryDeps,
+} from "./gateway-registry.ts";
 import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
@@ -144,6 +158,12 @@ export interface ConsoleAppDeps extends GuardDeps {
   /** Test seam for POST /api/gateway/identities/:tool; defaults to the gateway credential store over the admin API. */
   gatewayIdentityAdd?: (tool: string, body: unknown) => Promise<GatewayIdentityAddResult>;
   gatewayPoolMemberAdd?: typeof addGatewayPoolMember;
+  /**
+   * Gateway mode (docs/agents/console-web.md, "Gateway mode"): with the gateway admin address, admin token and store key (or an injected
+   * store) every identity, pool and credential mutation goes to the PostgreSQL store and nothing is written to this process's disk.
+   * Tests inject a store here, or `{ enabled: false }` to force the local files.
+   */
+  gatewayRegistry?: GatewayRegistryDeps;
   /** Creates the gateway identity and pool apps (POST /api/gateway/apps/ensure, and after a pool member is added). Absent: the route answers 503. */
   gatewayEnsure?: GatewayEnsureLike;
   /** Test seam for the gateway renewal state on GET /api/auth/refresh; defaults to the gateway admin API. */
@@ -294,6 +314,10 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
 
 export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
+  // Gateway mode: PostgreSQL is the only store for identities, pools and credentials (see gateway-registry.ts). Decided per request,
+  // so the settings are read where they live and a console started before them still switches on.
+  const gw: GatewayRegistryDeps = deps.gatewayRegistry ?? {};
+  const gatewayMode = (): Promise<boolean> => gatewayModeActive(gw);
 
   app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + renderSnapshots(readSnapshots(favouritesStateDir())), 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
 
@@ -404,45 +428,62 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   /* ------------------------------- identities ------------------------------ */
 
-  app.get("/api/identities", async (c) => c.json(await (deps.registries ?? (() => listRegistries()))()));
+  app.get("/api/identities", async (c) => c.json(await (deps.registries ?? (async () => ((await gatewayMode()) ? listGatewayRegistries(gw) : listRegistries())))()));
   // Adds a login slot through the gateway store (never a host file); the Auth page's Login button signs it in.
   app.post("/api/gateway/identities/:tool", async (c) =>
-    c.json(await (deps.gatewayIdentityAdd ?? ((t, b) => addGatewayIdentity(t, b)))(decodeSegment(c.req.param("tool")), await c.req.json().catch(() => undefined)), 201),
+    c.json(await (deps.gatewayIdentityAdd ?? ((t, b) => addGatewayIdentity(t, b, gw)))(decodeSegment(c.req.param("tool")), await c.req.json().catch(() => undefined)), 201),
   );
   app.put("/api/gateway/pools/:tool/:pool/members/:member", async (c) => {
     const tool = decodeSegment(c.req.param("tool"));
-    const added = await (deps.gatewayPoolMemberAdd ?? addGatewayPoolMember)(tool, decodeSegment(c.req.param("pool")), decodeSegment(c.req.param("member")));
+    const added = await (deps.gatewayPoolMemberAdd ?? ((t, p, m) => addGatewayPoolMember(t, p, m, gw)))(tool, decodeSegment(c.req.param("pool")), decodeSegment(c.req.param("member")));
     // A new pool member can make the pool app due. The app list shows a failure; the request does not fail for it.
     deps.gatewayEnsure?.trigger({ provider: tool });
     return c.json(added);
   });
-  app.post("/api/identities/:tool", async (c) => c.json(await createIdentityInRegistry(c.req.param("tool"), await c.req.json())));
-  app.patch("/api/identities/:tool/:name", async (c) =>
-    c.json(await updateIdentityInRegistry(c.req.param("tool"), decodeSegment(c.req.param("name")), await c.req.json())),
-  );
-  app.delete("/api/identities/:tool/:name", async (c) =>
-    c.json(await deleteIdentityFromRegistry(c.req.param("tool"), decodeSegment(c.req.param("name")))),
-  );
+  // The registry mutations below: in gateway mode each one edits the registry row in the PostgreSQL store (compare-and-swap) and
+  // never calls saveIdentitiesFile; without gateway mode they edit the local registry file, as before.
+  app.post("/api/identities/:tool", async (c) => {
+    const tool = c.req.param("tool");
+    const body = await c.req.json();
+    return c.json((await gatewayMode()) ? await gatewayCreateIdentity(tool, body, gw) : await createIdentityInRegistry(tool, body));
+  });
+  app.patch("/api/identities/:tool/:name", async (c) => {
+    const tool = c.req.param("tool");
+    const name = decodeSegment(c.req.param("name"));
+    const body = await c.req.json();
+    return c.json((await gatewayMode()) ? await gatewayUpdateIdentity(tool, name, body, gw) : await updateIdentityInRegistry(tool, name, body));
+  });
+  app.delete("/api/identities/:tool/:name", async (c) => {
+    const tool = c.req.param("tool");
+    const name = decodeSegment(c.req.param("name"));
+    return c.json((await gatewayMode()) ? await gatewayDeleteIdentity(tool, name, gw) : await deleteIdentityFromRegistry(tool, name));
+  });
 
-  app.post("/api/identities/:tool/:name/retire", async (c) =>
-    c.json(await retireIdentityInRegistry(c.req.param("tool"), decodeSegment(c.req.param("name")))),
-  );
-  app.post("/api/identities/:tool/:name/unretire", async (c) =>
-    c.json(await unretireIdentityInRegistry(c.req.param("tool"), decodeSegment(c.req.param("name")))),
-  );
+  app.post("/api/identities/:tool/:name/retire", async (c) => {
+    const tool = c.req.param("tool");
+    const name = decodeSegment(c.req.param("name"));
+    return c.json((await gatewayMode()) ? await gatewayRetireIdentity(tool, name, gw) : await retireIdentityInRegistry(tool, name));
+  });
+  app.post("/api/identities/:tool/:name/unretire", async (c) => {
+    const tool = c.req.param("tool");
+    const name = decodeSegment(c.req.param("name"));
+    return c.json((await gatewayMode()) ? await gatewayUnretireIdentity(tool, name, gw) : await unretireIdentityInRegistry(tool, name));
+  });
 
   for (const method of ["post", "delete"] as const) {
     app[method]("/api/identities/:tool/:name/directories", async (c) => {
       const body = await c.req.json();
-      return c.json(
-        await mutateDirectory(c.req.param("tool"), decodeSegment(c.req.param("name")), requireString(body.pattern, "pattern"), method === "post"),
-      );
+      const tool = c.req.param("tool");
+      const name = decodeSegment(c.req.param("name"));
+      const pattern = requireString(body.pattern, "pattern");
+      return c.json((await gatewayMode()) ? await gatewayMutateDirectory(tool, name, pattern, method === "post", gw) : await mutateDirectory(tool, name, pattern, method === "post"));
     });
     app[method]("/api/identities/:tool/:name/aliases", async (c) => {
       const body = await c.req.json();
-      return c.json(
-        await mutateAlias(c.req.param("tool"), decodeSegment(c.req.param("name")), requireString(body.alias, "alias"), method === "post"),
-      );
+      const tool = c.req.param("tool");
+      const name = decodeSegment(c.req.param("name"));
+      const alias = requireString(body.alias, "alias");
+      return c.json((await gatewayMode()) ? await gatewayMutateAlias(tool, name, alias, method === "post", gw) : await mutateAlias(tool, name, alias, method === "post"));
     });
   }
 
@@ -801,12 +842,18 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.post("/api/auth/zai-key", async (c) => {
     const body = await c.req.json();
     const tool = requireOneOf(body.tool, ["zai"] as const, "tool");
-    return c.json(await authApi.writeProviderKey(tool, requireString(body.identity, "identity"), String(body.apiKey ?? "")));
+    const identity = requireString(body.identity, "identity");
+    // Gateway mode: the key becomes a row of the PostgreSQL store; a store that fails is an error, never a key left on this disk.
+    if (await gatewayMode()) return c.json(await gatewayWriteZaiKey(identity, String(body.apiKey ?? ""), gw));
+    return c.json(await authApi.writeProviderKey(tool, identity, String(body.apiKey ?? "")));
   });
 
   app.post("/api/auth/kimi-refresh", async (c) => {
     const body = await c.req.json();
-    return c.json(await authApi.refreshKimiToken(requireString(body.identity, "identity")));
+    const identity = requireString(body.identity, "identity");
+    // The refresh rotates the token and would write the new one to this disk. In gateway mode the gateway renews it from the store.
+    if (await gatewayMode()) refuseConsoleRefresh("kimi", identity);
+    return c.json(await authApi.refreshKimiToken(identity));
   });
 
   // Login flows: starts the real CLI's own login with piped stdio (or a
@@ -822,7 +869,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     }
     if (!(toolName in TOOL_CONFIGS)) throw new HttpError(404, `unknown tool "${toolName}"`);
     return c.json(
-      await authApi.startLogin(toolName as ToolConfig["toolName"], requireString(body.identity, "identity"), deps.loginFlows),
+      await authApi.startLogin(toolName as ToolConfig["toolName"], requireString(body.identity, "identity"), deps.loginFlows, { terminalHandoff: !(await gatewayMode()) }),
     );
   });
 
@@ -862,6 +909,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (!deps.authRefresh) return c.json({ error: "refresh scheduler not running" }, 503);
     const body = await c.req.json();
     const tool = requireString(body.tool, "tool");
+    // A refresh writes the new grant to this disk (and forks a rotating refresh token). In gateway mode the gateway renews from the store.
+    if (await gatewayMode()) refuseConsoleRefresh(tool, requireString(body.identity, "identity"));
     const ok = await deps.authRefresh.refreshNow(tool, requireString(body.identity, "identity"));
     const status = deps.authRefresh.status().find((entry) => entry.tool === tool && entry.identity === body.identity);
     return c.json({ ok, status });

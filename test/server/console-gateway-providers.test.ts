@@ -15,7 +15,8 @@ import type { ToolConfig } from "../../src/identities/types.ts";
 
 const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
 const headers = { Host: "127.0.0.1:47129" };
-const appWith = (extra: Partial<ConsoleAppDeps>) => createApp({ ...base, ...extra });
+// `enabled: false`: these tests must never reach a gateway, whatever the machine's settings hold.
+const appWith = (extra: Partial<ConsoleAppDeps>) => createApp({ ...base, gatewayRegistry: { enabled: false }, ...extra });
 
 let root: string;
 let previousRoot: string | undefined;
