@@ -133,7 +133,7 @@ export function daemonSpawnArgs(inner: string[], setsidBin: string | undefined, 
     "--serve-internal",
     `--port=${port}`,
     // Only present for an IMPLICIT spawn (ensureConsoleRunning's caller
-    // opted in, e.g. `ais herdr` - see its doc comment). Absent means the
+    // opted in - see ensureConsoleRunning). Absent means the
     // daemon runs forever, same as every explicit `ais web start`.
     ...(idleShutdownMs !== undefined ? [`--idle-shutdown-ms=${idleShutdownMs}`] : []),
   ];
@@ -179,7 +179,7 @@ export interface EnsureConsoleRunningOptions {
  * contract that keeps "server should never be down while a frontend is
  * open" true: no frontend may launch without it. `ais web start`/`open`
  * and `ais tui` never pass idleShutdownMs, so a daemon they spawn still
- * runs forever, exactly as before; only a caller like `ais herdr`, whose
+ * runs forever, exactly as before; only a caller whose
  * need for the console is incidental to its own job, opts a fresh spawn
  * into self-shutdown. */
 export async function ensureConsoleRunning(portFlag?: number, opts: EnsureConsoleRunningOptions = {}): Promise<number> {

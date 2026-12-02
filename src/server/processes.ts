@@ -42,7 +42,7 @@ const AGENT_BINARIES = new Set(["claude", "codex", "grok", "kimi", "zai", "pi", 
 /** Every per-identity config-dir env var any tool wrapper sets (envVarName
  * plus each extraEnvVarNames entry). The spend guard reads these from a
  * process's /proc/<pid>/environ to confirm a marked session's tool
- * config dir, same detection shape as herdr's own environ matching. */
+ * config dir. */
 const IDENTITY_ENV_VARS: ReadonlySet<string> = new Set(
   Object.values(TOOL_CONFIGS).flatMap((cfg) => [
     cfg.envVarName,
@@ -96,17 +96,17 @@ interface RawProc {
  * has no marker; identity attribution simply stays null then. */
 /** The identity-bearing slice of one process's environment: the wrapper's
  * session marker (identity name + wrapped flag) and any recognised
- * per-identity config-dir env vars. Pure over the raw environ text so the
- * herdr bridge can attribute pane pids with exactly the same rules. */
+ * per-identity config-dir env vars. Pure over the raw environ text so
+ * callers can attribute pids with exactly the same rules. */
 export interface EnvironAttribution {
   identity: string | null;
   wrapped: boolean;
   identityEnv: Record<string, string>;
 }
 
-/** Pure environ-text parser (the same shape the herdr detection uses):
+/** Pure environ-text parser:
  * NUL-separated KEY=VALUE entries. A marker with an empty value still means
- * wrapped, with identity null. Exported for tests and the herdr bridge. */
+ * wrapped, with identity null. Exported for tests. */
 export function parseIdentityEnviron(text: string): EnvironAttribution {
   let identity: string | null = null;
   let wrapped = false;

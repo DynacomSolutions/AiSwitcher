@@ -50,8 +50,7 @@ export type { SpendGuardConfig, SpendGuardMode };
  *
  * Kill targeting is deliberately narrow, on a shared production machine:
  * candidates come exclusively from the /proc scanner's AGENT_BINARIES set
- * AND carry the wrapper's IDENTITY_SESSION_MARKER env var (the same
- * environ-matching shape the herdr detection uses). herdr processes, this
+ * AND carry the wrapper's IDENTITY_SESSION_MARKER env var. This
  * daemon, chrome-mcp instances, aistui, and any process without the marker
  * can never appear as candidates, independent of what is running. Every
  * kill is logged loudly (what/why/pid/identity/account) and kept in the

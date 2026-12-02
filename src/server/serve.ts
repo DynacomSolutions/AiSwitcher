@@ -7,7 +7,6 @@ import { createApp, createWidgetService } from "./app.ts";
 import { parseWidgetsLinkBase, parseWidgetsPort, widgetsListenerFetch } from "./widgets.ts";
 import { AuthRefreshScheduler, parseRefreshIntervalMs } from "./auth-refresh.ts";
 import { loadSpendGuardConfig, SpendGuardScheduler } from "./spend-guard.ts";
-import { loadHerdrBridgeConfig, HerdrBridgeScheduler } from "./herdr-bridge.ts";
 import { PoolSwapScheduler } from "../identities/pool/scheduler.ts";
 import { allAdapters } from "../identities/pool/registry.ts";
 import { LoginFlowManager } from "./login-flows.ts";
@@ -36,8 +35,7 @@ export interface ServeOptions {
    * `ais web stop`" — unchanged, explicit-daemon behaviour. Only a caller
    * that spawns the daemon IMPLICITLY on someone's behalf (see
    * cli/web.ts's ensureConsoleRunning) should ever pass this: it is what
-   * keeps a console daemon spawned as a side effect (e.g. `ais herdr`'s
-   * overview panel) from outliving the session that incidentally needed
+   * keeps a console daemon spawned as a side effect (e.g. a TUI launch) from outliving the session that incidentally needed
    * it, without the client having to track/kill a pid it may not even be
    * the sole user of (another consumer's own request resets the timer). */
   idleShutdownMs?: number;
@@ -105,23 +103,6 @@ export function parseAllowedHosts(raw: string | undefined): ReadonlySet<string> 
   );
 }
 
-export function shouldStartHerdrBridge(env: NodeJS.ProcessEnv = process.env): boolean {
-  return !isAisLive(env) && env.AIS_HERDR_BRIDGE !== "0";
-}
-
-export async function startHerdrBridgeIfAllowed(
-  env: NodeJS.ProcessEnv,
-  create: () => Promise<{ start: () => void }>,
-  note: (line: string) => void = console.error,
-): Promise<boolean> {
-  if (!shouldStartHerdrBridge(env)) {
-    if (isAisLive(env)) noteLiveFeatureDisabled("herdr report-metadata bridge", note);
-    return false;
-  }
-  (await create()).start();
-  return true;
-}
-
 export function assertConsoleUserAllowed(
   env: NodeJS.ProcessEnv = process.env,
   username?: () => string,
@@ -179,17 +160,6 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     spendGuard.start();
   }
 
-  // Daemon-side herdr metadata bridge: per-pane AIS limit tokens for
-  // herdr's sidebar, via `herdr pane report-metadata --token $ais_*=...`
-  // (CALL only; never signals or restarts any herdr process). Interval and
-  // categories come from the machine-local herdr-bridge.json;
-  // AIS_HERDR_BRIDGE=0 opts the daemon out entirely.
-  let herdrBridge: HerdrBridgeScheduler | undefined;
-  await startHerdrBridgeIfAllowed(process.env, async () => {
-    herdrBridge = new HerdrBridgeScheduler({ config: await loadHerdrBridgeConfig() });
-    return herdrBridge;
-  });
-
   // Daemon-side swap pools: automatic limit-triggered credential swap for
   // pools with auto on, over every tool with a registered pool adapter.
   // AIS_CLAUDE_SWAP=0 (claude) or AIS_POOL_SWAP_<TOOL>=0 opts that tool out
@@ -228,7 +198,6 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     allowedHosts: parseAllowedHosts(process.env.AIS_WEB_ALLOWED_HOSTS),
     authRefresh: scheduler,
     ...(spendGuard ? { spendGuard } : {}),
-    ...(herdrBridge ? { herdrBridge } : {}),
     ...(claudeSwap ? { claudeSwap } : {}),
     ...(resetExpiryPush ? { resetExpiryPush } : {}),
     loginFlows,
@@ -245,8 +214,8 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   const lifecycle = new ServerLifecycle();
 
   // Tracks the last time ANY request hit this daemon, for idleShutdownMs
-  // below. Every request counts, from every consumer (WebUI, TUI, herdr's
-  // overview panel, another herdr session sharing this same daemon) - the
+  // below. Every request counts, from every consumer (WebUI, TUI, another
+  // client sharing this same daemon) - the
   // point is "is anything still using this console", not "did the caller
   // that spawned it exit".
   let lastActivityMs = Date.now();
@@ -337,7 +306,6 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       consoleEvents.abort();
       scheduler.stop();
       spendGuard?.stop();
-      herdrBridge?.stop();
       claudeSwap?.stop();
       resetExpiryPush?.stop();
       loginFlows.stop();
@@ -365,7 +333,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     }
   }
 
-  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); herdrBridge?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); geminiLogins.stop(); void widgetsServer?.stop(true); server.stop(true); } };
+  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); geminiLogins.stop(); void widgetsServer?.stop(true); server.stop(true); } };
 }
 
 /** Starts the widgets-only listener when AIS_WIDGETS_PORT is valid. A bad value logs an error and starts nothing; the main server is not affected. */
