@@ -1,6 +1,10 @@
 // Pure grouping, filtering and sorting for the Gateway page. No react import: root tests load this file.
 import { enumField, listField, textField } from "../../lib/url-state-core";
+import { accountPath, poolPath } from "../accounts/paths";
 import type { GatewayAppDto, GatewayConsumerDto } from "../../types/api";
+
+/** The console page. It must not sit under `/gateway`: the LLM gateway proxy owns that prefix on the production host. */
+export const GATEWAY_PATH = "/gateway-apps";
 
 export const GATEWAY_SORTS = ["usage7d", "usage1d", "name", "last-used", "keys"] as const;
 export type GatewaySort = (typeof GATEWAY_SORTS)[number];
@@ -131,10 +135,10 @@ export function providerOptions(apps: readonly GatewayAppDto[]): { value: string
   return [...new Set(apps.map((a) => a.provider))].sort().map((p) => ({ value: p, label: p }));
 }
 
-/** The Identities page link of a key target. A pool key names no pool, so it links to the provider's pools. */
+/** The Identities page link of a key target: a pinned key opens its account, a pool key opens its pool. Without a known pool it links to the provider filter. */
 export function targetHref(app: GatewayAppDto): string {
-  const provider = encodeURIComponent(app.provider);
-  return app.target.kind === "pin" ? `/identities/${provider}/${encodeURIComponent(app.target.identity)}` : `/identities?provider=${provider}`;
+  if (app.target.kind === "pin") return accountPath(app.provider, app.target.identity);
+  return app.pool ? poolPath(app.provider, app.pool) : `/identities?provider=${encodeURIComponent(app.provider)}`;
 }
 
 export const CONSUMER_PATTERN = /^[a-z0-9][a-z0-9-]*$/;

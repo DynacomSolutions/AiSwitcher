@@ -603,7 +603,7 @@ export const PANELS: readonly PanelDefinition[] = [
   panel("limits", "Limits", "5-hour and weekly usage windows per provider and identity", "/limits", 300, (s) => limitsPanel(s)),
   panel("identities", "Identities", "Login state of each identity", "/auth", 300, (s, now) => identitiesPanel(s, now)),
   panel("agents", "Agents", "Agent sessions running now", "/dashboard", 60, (s, now) => agentsPanel(s, now)),
-  panel("gateway-usage", "Gateway usage", "Gateway tokens per app and provider over 7 days", "/gateway", 300, (s) => gatewayUsagePanel(s)),
+  panel("gateway-usage", "Gateway usage", "Gateway tokens per app and provider over 7 days", "/gateway-apps", 300, (s) => gatewayUsagePanel(s)),
   panel("claude-swap", "Claude swap", "Claude swap pool members and their usage", "/limits", 300, (s) => claudeSwapPanel(s)),
   panel("spend-guard", "Spend guard", "Cloud budget use per account", "", 300, (s) => spendGuardPanel(s)),
 ];

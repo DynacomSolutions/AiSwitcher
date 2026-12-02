@@ -36,7 +36,7 @@ const NAV_ITEMS = [
   { to: "/usage", label: "Usage", icon: BarChart3, end: false },
   { to: "/breakdown", label: "Breakdown", icon: PieChart, end: false },
   { to: "/sessions", label: "Sessions", icon: History, end: false },
-  { to: "/gateway", label: "Gateway", icon: Network, end: false },
+  { to: "/gateway-apps", label: "Gateway", icon: Network, end: false },
   { to: "/browsers", label: "Browsers", icon: Globe, end: false },
   { to: "/permissions", label: "Permissions", icon: ListTree, end: false },
   { to: "/files", label: "Files", icon: FolderOpen, end: false },
