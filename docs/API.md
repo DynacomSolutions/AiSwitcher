@@ -1310,8 +1310,10 @@ Active and historical agent sessions from the gateway session ledger (admin
 transcript of an agent that runs in another pod, so the ledger is the list. `days` is the
 lookback (default 7, clamped to 1 to 30). `active=1` keeps the sessions with a request in
 the agent window (`rule`, 10 minutes, the same window as the running-agent count). The list holds sessions with an id only. An agent with no session id is in the running-agent count of `/api/processes` and not in this list.
-`provider` filters by provider; `identity` matches the account that served the latest
-request or any account that served the session.
+`provider` and `identity` take comma lists (`provider=claude,codex`,
+`identity=claude.alice,bob`). A session matches when its provider is in the list and the account that
+served its latest request, or any account that served it, is in the list. An entry of `identity` is a bare
+account name or a tree token `<provider>.<name>`. One value is a list of one, so old addresses still work.
 
 ```jsonc
 {
@@ -1344,7 +1346,9 @@ console does not serve it in this release. Every row has `transcript` with `stat
 `not-served`, `node` (the node when the ledger names one, else `null`) and `note`, exactly
 `transcript on node <node>: not served yet` (`unknown node` when `node` is `null`). The gateway
 admin does not report a node today; the console reads an optional `node` string on a session
-when the admin sends one.
+when the admin sends one. The WebUI does not print this note on every row: it joins each row to
+`GET /api/transcripts/sessions` by session id and shows a link to the archived copy, or says once above
+the table why no transcript can be read.
 
 ### Session trees
 
