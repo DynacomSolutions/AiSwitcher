@@ -8,9 +8,10 @@
 // Asserts, for every route of apps/web/src/App.tsx at 360x740 and 390x844:
 //   document.documentElement.scrollWidth <= clientWidth (no horizontal page overflow);
 // and that on a narrow screen the menu button opens the navigation, Escape closes it, and following a link closes it.
-// With a stubbed limits answer it also asserts on /limits at each width and at 1280x900: no reset line or badge clips
-// text, no box cuts a countdown off, each countdown is in one piece inside its card, no line starts with the separator,
-// and the plan badge stays clear of the status badge. The reset lines are found by their text, not by the markup.
+// With a stubbed limits answer it also asserts on the Identities page (`/identities?provider=<tool>` and `?view=pools`,
+// where /limits and /auth now redirect) at each width and at 1280x900: no reset line or badge clips text, no box cuts a
+// countdown off, each countdown is in one piece inside its card, no line starts with the separator, and the plan badge
+// stays clear of the status badge. The reset lines are found by their text, not by the markup.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -32,6 +33,9 @@ const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 const ROUTES = [
   "/", "/identities", "/local-models", "/local-models/example", "/limits", "/usage", "/usage/gateway", "/gateway", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
   "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
+  // The merged page: the other views, a detail page on a phone, and the old addresses (they redirect).
+  "/identities?view=identity", "/identities?view=pools", "/identities/claude/claude-name-1-verylongunbrokentokenverylongunbrokentokenverylongunbrokentokenverylong",
+  "/limits/anthropic", "/limits/pools/claude/example?reset=1",
 ];
 const VIEWPORTS = [{ width: 360, height: 740 }, { width: 390, height: 844 }];
 const LONG = "VeryLongUnbrokenTokenVeryLongUnbrokenTokenVeryLongUnbrokenTokenVeryLong";
@@ -161,7 +165,7 @@ const SYNTHETIC_LIMITS: LimitsResponse = {
 const SYNTHETIC_POOLS: PoolsUsageResponse = {
   todayKey: "2026-11-25",
   weekStartKey: "2026-11-19",
-  pools: [{ tool: "claude", name: "SYNTHETIC_FIXTURE-pool", active: "SYNTHETIC_FIXTURE-long-plan", members: SYNTHETIC_LIMITS.results.map((r) => ({ name: r.identity.name, allowed: true })) }],
+  pools: [{ tool: "claude", name: "SYNTHETIC_FIXTURE-pool", active: "SYNTHETIC_FIXTURE-long-plan", members: SYNTHETIC_LIMITS.results.filter((r) => r.toolName === "claude").map((r) => ({ name: r.identity.name, allowed: true })) }],
   gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } },
 };
 const POOL_RESETS = SYNTHETIC_LIMITS.results.filter((r) => r.windows.length > 0).map((r) => r.windows.reduce((worst, w) => (w.usedPercent > worst.usedPercent ? w : worst)).resetsAtMs!);
@@ -454,7 +458,7 @@ async function open(route: string): Promise<void> {
 // The countdown text can change while the page renders. Each accepted instant gives one accepted text.
 const COUNTDOWN_INSTANTS = [0, -20_000, -40_000, 5_000];
 
-/** Opens a limits route with the synthetic data and asserts the rules of the Limits cards at one viewport. */
+/** Opens an Identities route with the synthetic data and asserts the rules of the limit cards at one viewport. */
 async function checkLimitsCards(
   width: number,
   height: number,
@@ -496,8 +500,8 @@ async function checkLimitsCards(
     expect(m.poolLines, detail).toBe(counts.poolLines);
     if (evidence) {
       await mkdir(evidence, { recursive: true });
-      const name = route === "/limits" ? "overview" : route.slice("/limits/".length);
-      await writeFile(join(evidence, `${width}-limits-${name}.png`), await page.screenshot());
+      const name = route.replace(/^\/identities\??/, "").replaceAll(/[^a-z0-9]+/gi, "-") || "default";
+      await writeFile(join(evidence, `${width}-identities-${name}.png`), await page.screenshot());
     }
   } finally {
     await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
@@ -619,13 +623,13 @@ for (const vp of VIEWPORTS) {
 
     // Identity cards: three lines on the card with the long plan, one line on the card with the short plan.
     // The rule of the separator needs a line that wraps. At 360 px a reset line is too long for the card.
-    test("/limits/anthropic keeps each reset countdown in full", async () => {
-      await checkLimitsCards(vp.width, vp.height, "/limits/anthropic", { lines: 4, notes: 1, plans: 2, poolLines: 0, wrappedAtLeast: vp.width === 360 ? 1 : 0 });
+    test("/identities?provider=claude keeps each reset countdown in full", async () => {
+      await checkLimitsCards(vp.width, vp.height, "/identities?provider=claude", { lines: 4, notes: 1, plans: 2, poolLines: 0, wrappedAtLeast: vp.width === 360 ? 1 : 0 });
     }, 40_000);
 
     test("Anthropic and OpenAI reset controls match at this mobile width", async () => {
-      const anthropic = await captureResetCard(vp.width, vp.height, "anthropic", "SYNTHETIC_FIXTURE-long-plan");
-      const openai = await captureResetCard(vp.width, vp.height, "openai", "SYNTHETIC_FIXTURE-codex-credit");
+      const anthropic = await captureResetCard(vp.width, vp.height, "claude", "SYNTHETIC_FIXTURE-long-plan");
+      const openai = await captureResetCard(vp.width, vp.height, "codex", "SYNTHETIC_FIXTURE-codex-credit");
       expect(anthropic.heading).toBe("Reset credits (2)");
       expect(openai.heading).toBe("Reset credits (2)");
       expect(openai.headingStyle).toBe(anthropic.headingStyle);
@@ -633,13 +637,13 @@ for (const vp of VIEWPORTS) {
       expect(openai.expiryRows).toBe(2);
     }, 40_000);
 
-    test("/limits/openai shows Codex reset availability, expiry, and known zero", async () => {
+    test("/identities?provider=codex shows Codex reset availability, expiry, and known zero", async () => {
       await setViewport(vp.width, vp.height);
       const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
         source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         await waitFor("Codex manual reset states", 10_000, async () => page.eval<boolean>(`(() => {
           const text = document.querySelector('main')?.innerText ?? '';
           return text.includes('Reset credits') && text.includes('2 available') && text.includes('No reset credits available');
@@ -665,10 +669,10 @@ for (const vp of VIEWPORTS) {
         ]);
         if (evidence) {
           await mkdir(evidence, { recursive: true });
-          await writeFile(join(evidence, `${vp.width}-limits-codex-resets.png`), await page.screenshot());
+          await writeFile(join(evidence, `${vp.width}-identities-codex-resets.png`), await page.screenshot());
           await page.eval(`window.scrollTo(0, document.documentElement.scrollHeight)`);
           await sleep(200);
-          await writeFile(join(evidence, `${vp.width}-limits-codex-resets-zero.png`), await page.screenshot());
+          await writeFile(join(evidence, `${vp.width}-identities-codex-resets-zero.png`), await page.screenshot());
         }
       } finally {
         await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
@@ -681,7 +685,7 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
         await waitFor("eligible Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`document.querySelector(${JSON.stringify(resetButton)}).scrollIntoView({ block: 'center' })`);
@@ -720,7 +724,7 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`window.__aisCodexResetResult = 'reset'; window.__aisCodexReconciliation = {
@@ -750,7 +754,7 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         const older = { ...SYNTHETIC_LIMITS, results: SYNTHETIC_LIMITS.results.map((row) => row.toolName === "codex" && row.identity.name === "SYNTHETIC_FIXTURE-codex-credit" ? { ...row, capturedAt: "2026-11-26T09:00:00.000Z", windows: [{ label: "Week", category: "week", usedPercent: 100 }] } : row) };
@@ -775,7 +779,7 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         const stale = { ...SYNTHETIC_LIMITS, results: [SYNTHETIC_LIMITS.results.find((row) => row.toolName === "codex" && row.identity.name === "SYNTHETIC_FIXTURE-codex-credit")!].map((row) => ({ ...row, capturedAt: "2026-11-26T10:00:01.000Z", manualReset: { ...row.manualReset, availableCount: 1 } })) };
@@ -801,7 +805,7 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`window.__aisCodexResetResult = 'reset'; window.__aisCodexReconciliation = { status: 'pending' }; document.querySelector(${JSON.stringify(resetButton)}).click()`);
@@ -826,7 +830,7 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/limits/openai");
+        await open("/identities?provider=codex");
         await page.eval(`window.__aisCodexResetStatus = 409`);
         const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
         await waitFor("eligible Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
@@ -843,13 +847,15 @@ for (const vp of VIEWPORTS) {
     }, 40_000);
 
     // Pool cards: one reset line for each member of the pool.
-    test("/limits keeps each pool reset countdown in full", async () => {
-      await checkLimitsCards(vp.width, vp.height, "/limits", { lines: 0, notes: 0, plans: 0, poolLines: 2, wrappedAtLeast: 0 });
+    test("/identities?view=pools keeps each pool reset countdown in full", async () => {
+      await checkLimitsCards(vp.width, vp.height, "/identities?view=pools", { lines: 0, notes: 0, plans: 0, poolLines: 2, wrappedAtLeast: 0 });
     }, 40_000);
 
     test("the New identity dialog fits the viewport", async () => {
       await setViewport(vp.width, vp.height);
       await open("/identities");
+      // The button is off until the registries have loaded.
+      await waitFor("the New identity button", 8_000, () => page.eval<boolean>(`[...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'New identity' && !b.disabled)`));
       await page.eval(`[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'New identity').click()`);
       await waitFor("dialog", 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=dialog]')`));
       await sleep(400); // open animation
@@ -874,7 +880,8 @@ for (const vp of VIEWPORTS) {
 
       await page.eval(`${q(button)}.click()`);
       await waitFor("nav dialog", 5_000, () => page.eval<boolean>(`!!${q('[role=dialog] nav[aria-label=Main]')}`));
-      expect(await page.eval<number>(`document.querySelectorAll('[role=dialog] nav a').length`)).toBe(15);
+      // Limits and Auth are gone from the navigation: their content is on the Identities page.
+      expect(await page.eval<number>(`document.querySelectorAll('[role=dialog] nav a').length`)).toBe(13);
       expect(await page.eval<string>(`${q(button)}.getAttribute('aria-expanded')`)).toBe("true");
 
       await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
@@ -884,9 +891,9 @@ for (const vp of VIEWPORTS) {
 
       await page.eval(`${q(button)}.click()`);
       await waitFor("nav reopened", 5_000, () => page.eval<boolean>(`!!${q('[role=dialog] nav[aria-label=Main]')}`));
-      await page.eval(`[...document.querySelectorAll('[role=dialog] nav a')].find(a => a.textContent.trim() === 'Limits').click()`);
+      await page.eval(`[...document.querySelectorAll('[role=dialog] nav a')].find(a => a.textContent.trim() === 'Identities').click()`);
       await waitFor("nav closed by navigation", 5_000, () => page.eval<boolean>(`!${q("[role=dialog]")}`));
-      expect(await page.eval<string>(`location.pathname`)).toBe("/limits");
+      expect(await page.eval<string>(`location.pathname`)).toBe("/identities");
       if (evidence) {
         await page.eval(`${q(button)}.click()`);
         await sleep(400);
@@ -903,13 +910,13 @@ function scrollToResetCard(identity: string): boolean {
   return true;
 }
 
-async function captureResetCard(width: number, height: number, provider: "anthropic" | "openai", identity: string) {
+async function captureResetCard(width: number, height: number, provider: "claude" | "codex", identity: string) {
   await setViewport(width, height);
   const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
     source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
   });
   try {
-    await open(`/limits/${provider}`);
+    await open(`/identities?provider=${provider}`);
     await waitFor(`${provider} reset card`, 8_000, () => page.eval<boolean>(`(${scrollToResetCard.toString()})(${JSON.stringify(identity)})`));
     if (evidence) {
       await mkdir(evidence, { recursive: true });
@@ -946,8 +953,8 @@ async function captureResetCard(width: number, height: number, provider: "anthro
 // The desktop grid. The countdown was cut off here, and a long plan badge covered the status badge.
 describe("1280x900", () => {
   test("Anthropic and OpenAI reset controls match on desktop", async () => {
-    const anthropic = await captureResetCard(1280, 900, "anthropic", "SYNTHETIC_FIXTURE-long-plan");
-    const openai = await captureResetCard(1280, 900, "openai", "SYNTHETIC_FIXTURE-codex-credit");
+    const anthropic = await captureResetCard(1280, 900, "claude", "SYNTHETIC_FIXTURE-long-plan");
+    const openai = await captureResetCard(1280, 900, "codex", "SYNTHETIC_FIXTURE-codex-credit");
     expect(openai.headingStyle).toBe(anthropic.headingStyle);
     expect(openai.actionClass).toBe(anthropic.actionClass);
     expect(openai.confirmationOrder).toEqual(["Cancel", "Confirm use reset"]);
@@ -958,8 +965,8 @@ describe("1280x900", () => {
   }, 40_000);
 
   // Each card of the grid is narrow, so every reset line wraps here.
-  test("/limits/anthropic keeps each reset countdown in full", async () => {
-    await checkLimitsCards(1280, 900, "/limits/anthropic", { lines: 4, notes: 1, plans: 2, poolLines: 0, wrappedAtLeast: 1 });
+  test("/identities?provider=claude keeps each reset countdown in full", async () => {
+    await checkLimitsCards(1280, 900, "/identities?provider=claude", { lines: 4, notes: 1, plans: 2, poolLines: 0, wrappedAtLeast: 1 });
   }, 40_000);
 
   test("Codex reset control renders beside credits on desktop", async () => {
@@ -968,7 +975,7 @@ describe("1280x900", () => {
       source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
     });
     try {
-      await open("/limits/openai");
+      await open("/identities?provider=codex");
       const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
       await waitFor("eligible desktop Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
       expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label^="Use reset on"]').length`)).toBe(2);
@@ -990,18 +997,20 @@ describe("1280x900", () => {
     }
   }, 40_000);
 
-  test("OpenAI limits refresh per card and per tab, and a cached card keeps its reset button and shows why", async () => {
+  test("Codex limits refresh per card and per provider, and a cached card keeps its reset button and shows why", async () => {
     await setViewport(1280, 900);
     const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
       source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
     });
     try {
-      await open("/limits/openai");
+      await open("/identities?provider=codex");
       const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
       await waitFor("OpenAI cards", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
-      const cards = await page.eval<number>(`document.querySelectorAll('main [data-slot="card"]').length`);
+      // Each synthetic account has one card with one refresh button. The registry accounts of the daemon have cards too.
+      const cards = await page.eval<number>(`[...document.querySelectorAll('main [data-slot="card"][data-key^="codex/SYNTHETIC_FIXTURE-"]')].filter(card => card.querySelectorAll('button[aria-label^="Refresh SYNTHETIC_FIXTURE-"]').length === 1).length`);
+      expect(cards).toBeGreaterThanOrEqual(8);
       expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label^="Refresh SYNTHETIC_FIXTURE-"]').length`)).toBe(cards);
-      expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label="Refresh all openai limits"]').length`)).toBe(1);
+      expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label="Refresh all codex limits"]').length`)).toBe(1);
       // The refresh answers a cached reading with the reason, as the gateway does when the provider read fails: the last known reset
       // credits come back marked stale (`{ availableCount, stale: true }`), never absent. The reset button stays.
       const row = SYNTHETIC_LIMITS.results.find((r) => r.toolName === "codex" && r.identity.name === "SYNTHETIC_FIXTURE-codex-credit")!;
@@ -1012,19 +1021,19 @@ describe("1280x900", () => {
       expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`)).toBe(true);
       expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('Cached')`)).toBe(true);
       // The tab button asks once for the whole tool.
-      await page.eval(`window.__aisLimitsCalls.length = 0; document.querySelector('main button[aria-label="Refresh all openai limits"]').click()`);
+      await page.eval(`window.__aisLimitsCalls.length = 0; document.querySelector('main button[aria-label="Refresh all codex limits"]').click()`);
       await waitFor("the tab refresh request", 8_000, () => page.eval<boolean>(`window.__aisLimitsCalls.some(q => q.includes('refresh=1') && q.includes('tool=codex') && !q.includes('identity='))`));
       if (evidence) {
         await mkdir(evidence, { recursive: true });
-        await writeFile(join(evidence, "1280-limits-openai-refresh.png"), await page.screenshot());
+        await writeFile(join(evidence, "1280-identities-codex-refresh.png"), await page.screenshot());
       }
     } finally {
       await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
     }
   }, 40_000);
 
-  test("/limits keeps each pool reset countdown in full", async () => {
-    await checkLimitsCards(1280, 900, "/limits", { lines: 0, notes: 0, plans: 0, poolLines: 2, wrappedAtLeast: 0 });
+  test("/identities?view=pools keeps each pool reset countdown in full", async () => {
+    await checkLimitsCards(1280, 900, "/identities?view=pools", { lines: 0, notes: 0, plans: 0, poolLines: 2, wrappedAtLeast: 0 });
   }, 40_000);
 });
 
@@ -1107,22 +1116,24 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     };
     try {
       // An account card shows the last claim that its pool made. It has no on or off control.
-      await open("/limits/openai");
+      await open("/identities?provider=codex");
       await waitForText("Last automatic reset: unknown");
       await waitForText("Last automatic reset: None");
       expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(anyIdentityControl)})`)).toBe(false);
+      expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=card] button[aria-label*="automatic resets for"]')`)).toBe(false);
+      expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=pool-group] ${selector("codex", codexPool)}')`)).toBe(true);
       expect(await page.eval<string>(`document.querySelector('main').innerText`)).toContain("Credit expiry");
       expect(await page.eval<boolean>(`!!document.querySelector('button[aria-label="Use reset on ${positive}"]')`)).toBe(true);
       await checkWidth();
       await capture("codex-account", `[data-slot=card] [title="${unknown}"]`);
 
-      await open("/limits/anthropic");
+      await open("/identities?provider=claude");
       await waitForText("Last automatic reset: reset");
-      expect(await page.eval<boolean>(`!!document.querySelector('button[aria-label*="automatic resets for"]')`)).toBe(false);
+      expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=card] button[aria-label*="automatic resets for"]')`)).toBe(false);
       await checkWidth();
 
       // A provider without a reset API says so. It has no toggle.
-      await open("/limits/kimi");
+      await open("/identities?provider=kimi");
       await waitFor("not supported note", 8_000, () => page.eval<boolean>(`!!document.querySelector('[data-testid="auto-reset-unsupported-kimi"]')`));
       expect(await page.eval<boolean>(`!!document.querySelector('button[aria-label*="automatic resets for"]')`)).toBe(false);
       expect(await page.eval<string>(`document.querySelector('[data-testid="auto-reset-unsupported-kimi"]').innerText`)).toContain("not supported");
@@ -1130,7 +1141,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       await capture("kimi-unsupported", '[data-testid="auto-reset-unsupported-kimi"]');
 
       // Pools carry the control. Every supported provider has one.
-      await open("/limits");
+      await open("/identities?view=pools");
       await waitForButton(selector("codex", codexPool));
       await waitForButton(selector("codex", limitPoolOnly));
       await waitForButton(selector("claude", claudePool, false));
@@ -1242,6 +1253,10 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
         "/api/pools/usage": { ...SYNTHETIC_POOLS, pools: [] },
         "/api/limits/auto-reset": settings,
         "/api/usage": usage,
+        // The Identities page also reads the registries and the login state. They stay the same during the test.
+        "/api/identities": { registries: [{ toolName: "codex", path: "synthetic", identities: [{ ...identity, configDirExists: true, effectiveColour: "#22c55e" }] }] },
+        "/api/auth": { entries: [] },
+        "/api/auth/refresh": { results: [], rows: [], gateway: { state: "ok" } },
         "/api/status": { ok: true, version: "fixture", aisHome: "synthetic" },
       })})`,
     });
@@ -1254,7 +1269,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       row.windows[0].usedPercent = ${value};
       row.manualReset.availableCount = ${credits};
     })()`);
-    const measure = () => page.eval<number[][]>(`[...document.querySelectorAll('header, main h1, main nav, main [data-slot="card"]')].map((node) => {
+    const measure = () => page.eval<number[][]>(`[...document.querySelectorAll('header, main h1, main [role=radiogroup], main [data-slot="card"]')].map((node) => {
       const { x, y, width, height } = node.getBoundingClientRect();
       return [x, y, width, height];
     })`);
@@ -1270,7 +1285,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       await writeFile(join(evidence, `sse-${viewport.width}-${label}.png`), await page.screenshot());
     };
     try {
-      await open("/limits/openai");
+      await open("/identities?provider=codex");
       await waitText("Reset credits (2)");
       await waitText("Last automatic reset: pending");
       await page.eval("document.fonts.ready.then(() => true)");
@@ -1336,18 +1351,19 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       ]);
       await capture("after");
 
-      await page.eval(`document.querySelector('main a[href="/limits"]').click()`);
+      // The Pools view of the same page: its pool card carries the setting and the last claim.
+      await page.eval(`[...document.querySelectorAll('main [role=radio]')].find(r => r.textContent.trim() === 'Pools').click()`);
       await waitText("Last claim: reset");
       await waitText("Automatic reset on");
       await page.eval(`(() => {
-        const link = document.querySelector('main a[href="/limits/pools/codex/${pool}"]');
+        const link = document.querySelector('main a[href*="/identities/pools/codex/${pool}"]');
         window.__aisLivePoolCard = link.closest('[data-slot=card]');
         const rule = window.__aisLive.answers['/api/limits/auto-reset'].providers[0].pools[0];
         rule.enabled = false;
         window.__aisLive.send('change', ['auto-reset']);
       })()`);
       await waitText("Automatic reset off");
-      expect(await page.eval<boolean>(`window.__aisLivePoolCard === document.querySelector('main a[href="/limits/pools/codex/${pool}"]').closest('[data-slot=card]')`)).toBe(true);
+      expect(await page.eval<boolean>(`window.__aisLivePoolCard === document.querySelector('main a[href*="/identities/pools/codex/${pool}"]').closest('[data-slot=card]')`)).toBe(true);
       await waitFor("initial usage figure", 5_000, () => page.eval<boolean>(`
         Array.from(document.querySelectorAll('main [data-slot=card-title]')).some(node => node.textContent === '30')
       `));
