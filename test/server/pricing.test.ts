@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import {
   buildPricingResponse,
+  extractUsageObservedModels,
   inferPricingProvider,
   normalisePricingProvider,
   type PricingResponse,
@@ -204,5 +205,27 @@ describe("GET /api/pricing", () => {
     const opencodeGlm = res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.3-flash");
     expect(zaiGlm?.inputPer1M).toBe(0.075);
     expect(opencodeGlm?.inputPer1M).toBe(0.15);
+  });
+});
+
+describe("used models from the gateway ledger", () => {
+  const row = (provider: string, model: string | null, over: Record<string, number> = {}) => ({
+    provider, identity: "m1", app: "web", model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 3, ...over,
+  });
+  test("a model id with requests and no tokens and no cost is not a used model", () => {
+    const view = {
+      configured: true,
+      rows: [
+        row("kimi", "SYNTHETIC_FIXTURE-no-such-model"),
+        row("claude", "synthetic-fixture-model-b"),
+        row("claude", "sonnet-x", { inputTokens: 5 }),
+        row("claude", "sonnet-x"),
+        row("codex", "gpt-x", { estCostUsd: 0.5 }),
+      ],
+    };
+    expect(extractUsageObservedModels(view as never)).toEqual([
+      { provider: "claude", model: "sonnet-x" },
+      { provider: "codex", model: "gpt-x" },
+    ]);
   });
 });

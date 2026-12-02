@@ -486,7 +486,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   cost builds nothing when it has no model or belongs to the no-account
   identity. The test runs on the sum of a provider, identity and model bucket
   over all apps and days, so a ledger row and its per-day rows fall together.
-  Only the retired `ali` name is hidden; `alibaba` through a live tool stays. A named model with no tokens on a real account stays. (3) A group
+  Only the retired `ali` name is hidden; `alibaba` through a live tool stays. A named model with no tokens and no cost builds nothing either (every request for a model id that does not exist fails, so it has requests only). It is not a used model on Pricing and has no usage row, legend entry or model row on Usage. Its tokens are none, so no total changes. (3) A group
   with no entries makes no row. Request counts of refusals belong on the agents
   and sessions views (board row 463), never in the usage table.
 
