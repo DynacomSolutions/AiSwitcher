@@ -154,6 +154,10 @@ Console, reporting and credentials:
   subcommand; unscoped passthrough must merge identities, not inject nothing;
   breakdown attribution rule is fixed (prompt tokens on conversation, output split
   evenly over a turn's tool calls) and always labelled an estimate.
+- AWS Bedrock (`bedrock`, gateway-only, DB-first): the API key and region are one store row per identity
+  (`.ais/gateway-members/bedrock/<identity>/api-key.json`), write-only via `POST /api/auth/bedrock-key`, never on a host disk. The
+  upstream host is built only from the stored region after the strict check `BEDROCK_REGION`; never accept a host from a client or a file
+  (`docs/agents/gateway.md`, "bedrock").
 - One credential per (identity, provider): OAuth copies are views of one logical
   token (freshest wins); pi sync is ADD-ONLY for existing entries; a pool
   identity's refresh token must never fork. The pi single instance never copies

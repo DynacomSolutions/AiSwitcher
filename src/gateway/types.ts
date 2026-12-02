@@ -4,7 +4,7 @@ import { REMOVED_PROVIDERS } from "../shared/removed-providers.ts";
  * Every provider the gateway serves: the one runtime list. Console pages and APIs that list providers derive from it, so a new
  * provider shows up everywhere at once. Add a provider here and the compiler lists every table that must answer for it.
  */
-export const GATEWAY_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const;
+export const GATEWAY_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "bedrock"] as const;
 export type GatewayProvider = (typeof GATEWAY_PROVIDERS)[number];
 
 /** Kimi and Z.AI choose one style; the other providers have a fixed style. */

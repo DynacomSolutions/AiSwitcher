@@ -138,6 +138,11 @@ export interface BedrockModelPrice {
 export const AWS_BEDROCK_MODEL_PRICES: Record<string, BedrockModelPrice> = {
   "openai.gpt-6-astra": { usdPer1mInput: 11, usdPer1mOutput: 55, usdPer1mCacheRead: 1.1, usdPer1mCacheWrite: 13.75 },
   "openai.gpt-5.6-luna": { usdPer1mInput: 0.22, usdPer1mOutput: 1.32, usdPer1mCacheRead: 0.022, usdPer1mCacheWrite: 0.275 },
+  // Amazon Ergo (Amazon's own model, not "Ergon"). The base id and the global inference profile are priced at the base rate. The `us.`
+  // profile has its own row: it costs 10% more, so it must be looked up by its full id before the region prefix is stripped.
+  "amazon.ergo-1.0": { usdPer1mInput: 1, usdPer1mOutput: 3, usdPer1mCacheRead: 0.03, usdPer1mCacheWrite: 1.25 },
+  "global.amazon.ergo-1.0": { usdPer1mInput: 1, usdPer1mOutput: 3, usdPer1mCacheRead: 0.03, usdPer1mCacheWrite: 1.25 },
+  "us.amazon.ergo-1.0": { usdPer1mInput: 1.1, usdPer1mOutput: 3.3, usdPer1mCacheRead: 0.033, usdPer1mCacheWrite: 1.375 },
 };
 
 /** Bedrock model ids arrive with inference-profile region prefixes
@@ -159,7 +164,9 @@ export function estimateBedrockTokenCost(
   cacheReadTokens: number,
   cacheWriteTokens: number,
 ): number | undefined {
+  // The full id first: a region profile may have its own rate (`us.amazon.ergo-1.0`). Then the id without its region prefix.
   const price =
+    AWS_BEDROCK_MODEL_PRICES[model.trim().toLowerCase()] ??
     AWS_BEDROCK_MODEL_PRICES[normaliseBedrockModelId(model)] ??
     AWS_BEDROCK_MODEL_PRICES[normaliseBedrockModelId(model).replace(/^(openai|anthropic|meta|amazon)\./, "")];
   if (!price) return undefined;

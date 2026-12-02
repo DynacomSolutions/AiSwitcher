@@ -1,5 +1,5 @@
 import "../identities/model-price-source.ts";
-import { estimateChatModelTokenCost, estimateDetailedModelTokenCost } from "../identities/model-pricing.ts";
+import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost } from "../identities/model-pricing.ts";
 import type { UsageStyle } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 import { redactText, summariseErrorJson, type UpstreamErrorSummary } from "./upstream-error.ts";
@@ -92,6 +92,8 @@ function num(v: unknown): number | undefined {
  * the bytes (callers pass the same chunk on), never throws, and holds at most
  * one partial SSE event or a capped JSON body.
  */
+/** How much of the end of a binary Bedrock stream is kept to find its usage. */
+const FRAME_TAIL_BYTES = 64 * 1024;
 const SSE_FIELDS = ["event:", "data:", "id:", "retry:"];
 
 export class UsageTap {
@@ -123,14 +125,23 @@ export class UsageTap {
   private readonly toolNames: string[] = [];
   private readonly toolKeys = new Set<string>();
 
+  // Bedrock native streams (ConverseStream) are AWS binary event frames, not SSE. Only the tail is kept: the usage sits in the last event.
+  private readonly framed: boolean;
+  private frameTail = "";
+
   constructor(private readonly style: UsageStyle, contentType: string) {
     const ct = contentType.toLowerCase();
+    this.framed = style === "bedrock" && ct.includes("eventstream");
     this.sse = ct.includes("text/event-stream");
-    this.sniffing = !this.sse && !ct.includes("json");
+    this.sniffing = !this.framed && !this.sse && !ct.includes("json");
   }
 
   write(chunk: Uint8Array): void {
     try {
+      if (this.framed) {
+        this.frameTail = (this.frameTail + Buffer.from(chunk).toString("latin1")).slice(-FRAME_TAIL_BYTES);
+        return;
+      }
       if (this.sniffing) {
         const rest = this.sniff(chunk);
         if (rest === undefined) return; // Still undecided: the prefix is held.
@@ -199,7 +210,9 @@ export class UsageTap {
 
   result(): UsageCounts {
     try {
-      if (this.sse) {
+      if (this.framed) {
+        this.readFrames();
+      } else if (this.sse) {
         this.feedText(this.decoder.decode());
         this.endLine();
         this.dispatch();
@@ -220,6 +233,17 @@ export class UsageTap {
       this.bad = true; // Malformed body: keep whatever was parsed so far.
     }
     return { ...this.counts };
+  }
+
+  /** Reads the last `usage` object and the stop reason out of the tail of a binary event stream (the frame payloads are plain JSON text). */
+  private readFrames(): void {
+    const tail = this.frameTail;
+    this.frameTail = "";
+    if (tail === "") return;
+    const usage = [...tail.matchAll(/"usage"\s*:\s*(\{[^{}]*\})/g)].at(-1)?.[1];
+    if (usage) this.applyBedrock({ usage: JSON.parse(usage) });
+    const stop = [...tail.matchAll(/"stopReason"\s*:\s*"([A-Za-z_]{1,40})"/g)].at(-1)?.[1];
+    if (stop) this.noteStop(stop);
   }
 
   private writeJson(chunk: Uint8Array): void {
@@ -326,7 +350,31 @@ export class UsageTap {
     if (this.style === "anthropic") this.applyAnthropic(root);
     else if (this.style === "openai-responses") this.applyResponses(root);
     else if (this.style === "gemini") this.applyGemini(root);
+    else if (this.style === "bedrock") this.applyBedrock(root);
     else this.applyChat(root);
+  }
+
+  /**
+   * Bedrock native runtime. Converse answers `{ usage: { inputTokens, outputTokens, cacheReadInputTokens, cacheWriteInputTokens }, stopReason }`
+   * (inputTokens excludes the cached tokens). InvokeModel of an Anthropic model answers the Anthropic Messages body, and an OpenAI-shaped
+   * body is read as Chat Completions. Tool use is read as the block name only.
+   */
+  private applyBedrock(root: Obj): void {
+    const u = root.usage;
+    if (isObj(u) && num(u.inputTokens) === undefined && num(u.outputTokens) === undefined) {
+      if (num(u.prompt_tokens) !== undefined) return this.applyChat(root);
+      return this.applyAnthropic(root);
+    }
+    if (!isObj(u)) return root.type === undefined && Array.isArray(root.choices) ? this.applyChat(root) : this.applyAnthropic(root);
+    this.noteStop(root.stopReason);
+    const message = isObj(root.output) && isObj(root.output.message) ? root.output.message : undefined;
+    if (Array.isArray(message?.content)) for (const b of message.content) if (isObj(b) && isObj(b.toolUse)) this.noteTool(b.toolUse.name, `b:${text(b.toolUse.toolUseId) ?? this.toolCalls}`);
+    const c = this.counts;
+    this.found = true;
+    c.inputTokens = num(u.inputTokens) ?? 0;
+    c.outputTokens = num(u.outputTokens) ?? 0;
+    c.cacheReadTokens = num(u.cacheReadInputTokens) ?? 0;
+    c.cacheWriteTokens = num(u.cacheWriteInputTokens) ?? 0;
   }
 
   /**
@@ -519,6 +567,11 @@ export function estimateCost(provider: GatewayProvider, c: UsageCounts): number 
   if (!c.model) return undefined;
   if (provider === "zai") {
     return estimateDetailedModelTokenCost("zai", c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+  }
+  if (provider === "bedrock") {
+    // Bedrock on-demand rates (the full id first, so a regional profile keeps its own rate); a model that the table lacks falls back to the chat list.
+    const priced = estimateBedrockTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+    if (priced !== undefined) return priced;
   }
   return estimateChatModelTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
 }

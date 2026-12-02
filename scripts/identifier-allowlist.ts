@@ -46,6 +46,8 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "x.ai", reason: "xAI (Grok) OAuth and installer domains (src/cli/upgrade.ts, oauth-refresh.ts)" },
   { domain: "grok.com", reason: "Grok CLI chat proxy upstream (src/gateway/providers/grok.ts)" },
   { domain: "z.ai", reason: "Zai provider API and docs (src/identities/zai-auth.ts, src/cli/limits/zai-limits.ts); the pinned ZCode release deb on the vendor CDN cdn-zcode.z.ai (src/cli/upgrade-zcode.ts)" },
+  { domain: "api.aws", reason: "AWS Bedrock Mantle OpenAI-compatible endpoint bedrock-mantle.<region>.api.aws, built from the stored AWS region of a Bedrock API key (src/gateway/providers/bedrock.ts, test/gateway/bedrock.test.ts)" },
+  { domain: "amazonaws.com", reason: "AWS Bedrock Runtime native endpoint bedrock-runtime.<region>.amazonaws.com, built from the stored AWS region of a Bedrock API key (src/gateway/providers/bedrock.ts, test/gateway/bedrock.test.ts)" },
   { domain: "opencode.ai", reason: "OpenCode provider usage API (src/cli/limits/opencode-limits.ts)" },
   { domain: "models.dev", reason: "public model pricing/catalogue data source (src/identities/model-pricing.ts)" },
   { domain: "no-color.org", reason: "NO_COLOR convention this CLI implements, cited in a comment (src/cli/colors.ts)" },

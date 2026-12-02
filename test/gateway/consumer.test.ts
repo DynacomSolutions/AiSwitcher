@@ -48,7 +48,11 @@ describe("consumerOf", () => {
     const sqlText = readFileSync(new URL("../../src/gateway/migrations/0030_app_consumer_numbered.sql", import.meta.url), "utf8");
     const lists = [...sqlText.matchAll(/-\(\?:([a-z|]+)\)\[0-9\]\*/g)].map((m) => m[1]!.split("|").sort());
     expect(lists.length).toBe(2);
-    for (const l of lists) expect(l).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
+    // The migration is a one-time backfill of keys that existed when it ran. A provider added later (bedrock) has no old keys to regroup, so
+    // it need not be in the SQL; every provider the SQL names must still be one that consumerOf knows.
+    const AFTER_MIGRATION = ["bedrock"];
+    for (const l of lists) expect(l).toEqual([...CONSUMER_PROVIDER_NAMES].filter((n) => !AFTER_MIGRATION.includes(n)).sort());
+    expect(CONSUMER_PROVIDER_NAMES).toContain("bedrock");
   });
 
   test("appConsumer prefers the stored value and falls back to the derived one", () => {

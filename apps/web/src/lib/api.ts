@@ -149,7 +149,7 @@ export const api = {
   getIdentities: () => request<RegistriesResponse>("/api/identities"),
   createIdentity: (tool: ToolName, body: CreateIdentityBody) =>
     request<unknown>(`/api/identities/${tool}`, { method: "POST", body }),
-  addGatewayIdentity: (tool: ToolName | "gemini", body: AddGatewayIdentityBody) =>
+  addGatewayIdentity: (tool: ToolName | "gemini" | "bedrock", body: AddGatewayIdentityBody) =>
     request<AddGatewayIdentityResponse>(`/api/gateway/identities/${encodeURIComponent(tool)}`, { method: "POST", body }),
   patchIdentity: (tool: ToolName, name: string, body: PatchIdentityBody) =>
     request<unknown>(`/api/identities/${encodeURIComponent(tool)}/${encodeURIComponent(name)}`, {
@@ -319,6 +319,9 @@ export const api = {
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/submit`, { method: "POST", body: { code } }),
   cancelLoginFlow: (flowId: string) =>
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/cancel`, { method: "POST", body: {} }),
+  /** Write-only: the key is never returned. The server checks the region (an AWS region id such as us-east-1). */
+  setBedrockKey: (identity: string, apiKey: string, region: string) =>
+    request<{ ok: true; fingerprint: string; region: string }>("/api/auth/bedrock-key", { method: "POST", body: { identity, apiKey, region } }),
   setZaiKey: (tool: "zai", identity: string, apiKey: string) =>
     request<unknown>("/api/auth/zai-key", { method: "POST", body: { tool, identity, apiKey } }),
 

@@ -199,6 +199,8 @@ export const BROWSER_CLIENTS: Record<BrowserTool, BrowserClient[]> = {
   zai: [crush, { kind: "relay", id: "zcode", provider: "zai", agentIds: ["zcode"] }, { kind: "relay", id: "glm-acp-agent", provider: "zai", agentIds: ["glm-acp-agent"] }],
   opencode: [opencode],
   gemini: [agy],
+  // No client of its own: a Bedrock app serves the models of AWS. The browser MCP endpoint belongs to the coding agents above.
+  bedrock: [],
 };
 
 export const fileClients = (tool: BrowserTool): FileClient[] => BROWSER_CLIENTS[tool].filter((c): c is FileClient => c.kind === "file");

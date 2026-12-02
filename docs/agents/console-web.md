@@ -180,6 +180,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   - Host sync never fights these rows. A registry row the console wrote alone is taken by a host whose file did not move since it was last in step (`home-mirror.ts` `reconcileRegistry`); a stale host file never overwrites it (it merges per identity name, so neither side loses an identity, and for an identity on both sides the STORE entry wins, so a console retire, label, alias, directory or `swapPool.active` edit is never undone; only a strictly newer host `addedAt` re-creation wins), and a row never waits for a host heartbeat. Deletes use tombstones (`deleted`), and a re-add newer than the tombstone wins (`registry-sync.ts`). Do not add a path that pushes a whole host registry over a store row.
   - Known limit: the real CLI of a sign-in writes its folder on the console pod before the push. The folder is scratch and goes after the push, successful or not. A CLI-free sign-in (Google One AI) writes no file at all.
 
+- AWS Bedrock (gateway provider `bedrock`, 3 Dec 2026): a gateway-only provider built like Gemini, DB-first with zero host files. The Add
+  identity dialog offers `bedrock` (no pool field). `POST /api/gateway/identities/bedrock` writes the `derived` registry row
+  `.ais/bedrock/identities.json`. The Identities page lists it as an editable store registry (`listGatewayRegistries`), so retire, unretire
+  and delete work, and retire tombstones the key row. `GET /api/auth` adds one `apikey` row per account (`missing` or `ok`; the detail names the
+  region and a key fingerprint, never the key; fix `bedrock-key`). The account card then shows "Set Bedrock API key" (`BedrockKeyDialog`: key and
+  AWS region, the region checked in the browser and again on the server), which calls `POST /api/auth/bedrock-key`. The key is write-only and
+  is never put on this pod's disk: without the gateway store the route answers 503. See gateway.md, "bedrock".
 - Google One AI (Antigravity) sign-in (`src/server/gemini-login.ts`, `src/identities/gemini-oauth.ts`, `gemini-grant.ts`,
   `src/gateway/gemini-renewal.ts`): the gateway provider "gemini" has no CLI, so the console runs the OAuth code flow
   itself. Thomas chose this route against Google's terms (29 Nov 2026); the console says so beside the button. It reuses the

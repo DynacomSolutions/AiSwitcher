@@ -531,11 +531,11 @@ export function AddGatewayIdentityDialog({
   onClose,
 }: {
   registries: readonly RegistryDto[];
-  initialTool: ToolName | "gemini";
+  initialTool: ToolName | "gemini" | "bedrock";
   onClose: () => void;
 }) {
   // Claude, codex and gemini reach this dialog. A gemini account joins the derived agent-pool when it signs in, so it has no pool field.
-  const [tool, setTool] = useState<ToolName | "gemini">(initialTool);
+  const [tool, setTool] = useState<ToolName | "gemini" | "bedrock">(initialTool);
   const registry = registries.find((r) => r.toolName === tool) ?? registries[0]!;
   const navigate = useNavigate();
   const invalidate = useInvalidateIdentities();
@@ -549,14 +549,17 @@ export function AddGatewayIdentityDialog({
 
   const input = { name, label, description, pool };
   const gemini = tool === "gemini";
+  // Bedrock has no swap pools either: the account joins the gateway pool once its API key is set.
+  const bedrock = tool === "bedrock";
+  const noPool = gemini || bedrock;
   const problem = addIdentityProblem(
-    { ...input, pool: gemini ? "" : pool },
+    { ...input, pool: noPool ? "" : pool },
     registry.identities.map((i) => i.name),
     tool,
   );
 
   const mutation = useMutation({
-    mutationFn: () => api.addGatewayIdentity(tool, addIdentityBody({ ...input, pool: gemini ? "" : pool })),
+    mutationFn: () => api.addGatewayIdentity(tool, addIdentityBody({ ...input, pool: noPool ? "" : pool })),
     onSuccess: (result) => {
       invalidate();
       // The console picks the new entry up from the gateway store a few seconds later; look again then.
@@ -578,7 +581,7 @@ export function AddGatewayIdentityDialog({
                 <span className="font-mono text-xs">
                   {tool}/{added}
                 </span>{" "}
-                is in the gateway store. It has no login yet. Open its card and press Log in.
+                is in the gateway store. It has no login yet. Open its card and press {bedrock ? "Set Bedrock API key" : "Log in"}.
                 {gemini ? " After the Google sign-in it joins the agent-pool." : ""}
               </DialogDescription>
             </DialogHeader>
@@ -599,7 +602,7 @@ export function AddGatewayIdentityDialog({
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>{gemini ? "Add Gemini account" : `Add ${tool} identity`}</DialogTitle>
+              <DialogTitle>{gemini ? "Add Gemini account" : bedrock ? "Add Bedrock account" : `Add ${tool} identity`}</DialogTitle>
               <DialogDescription>
                 Adds a login slot to the gateway store. No file on this host changes. Sign it in
                 afterwards with Log in on its card.
@@ -661,9 +664,9 @@ export function AddGatewayIdentityDialog({
                 />
                 <p className="text-xs text-muted-foreground">Stored in the gateway store only.</p>
               </div>
-              {gemini ? (
+              {noPool ? (
                 <p className="text-xs text-muted-foreground sm:col-span-2">
-                  The account joins the agent-pool when it signs in with Google One AI.
+                  {bedrock ? "Set the Bedrock API key and AWS region on the account card after adding it." : "The account joins the agent-pool when it signs in with Google One AI."}
                 </p>
               ) : (
               <div className="space-y-2 sm:col-span-2">

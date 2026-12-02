@@ -1746,6 +1746,7 @@ Actions (all POST, JSON bodies):
 | Route | Body | Effect |
 |---|---|---|
 | `POST /api/auth/zai-key` | `{ tool: "zai", identity, apiKey }` | writes crush.json provider entry |
+| `POST /api/auth/bedrock-key` | `{ identity, apiKey, region }` | gateway mode only (503 without the store): saves the AWS Bedrock API key and region of a bedrock identity as the store row `.ais/gateway-members/bedrock/<identity>/api-key.json` (kind `login`, compare-and-swap). The region must match `^[a-z]{2}-[a-z0-9-]+-\d$` (400 otherwise), because the gateway builds the upstream host from it. The key is write-only: the answer is `{ ok, fingerprint, region }` and never holds the key. A retired identity is a 409, an unknown one a 404 |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
 | `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |

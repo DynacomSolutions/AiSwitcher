@@ -12,6 +12,7 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { readOpencodeAuth, readOpencodeV2Credentials } from "../cli/limits/opencode-limits.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
+import { BEDROCK_KEY_FILE, BEDROCK_PROVIDER, listBedrockIdentities, parseBedrockKey } from "../identities/bedrock-key.ts";
 import { isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import {
   GEMINI_BLOCKED_FILE,
@@ -111,6 +112,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `opencode --identity=${identity}, then sign in when it asks`;
     case "gemini":
       return `sign in to Google again on the console Auth page (Google One AI login for "${identity}")`;
+    case "bedrock":
+      return `set the Bedrock API key and region of "${identity}" again on the console Auth page`;
   }
 }
 
@@ -135,7 +138,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "bedrock">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -153,6 +156,11 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
  * them (one source: the folders the login writes). It holds no swap pool and no alias.
  */
 export async function loadRegistryFor(provider: GatewayProvider, root: string = memberStoreRoot(), registryPaths?: readonly string[]): Promise<IdentitiesFile> {
+  if (provider === BEDROCK_PROVIDER) {
+    // Bedrock has no CLI either: the members are the folders that hold a usable key (a retired identity's key row is a tombstone, so it is not listed).
+    const names = await listBedrockIdentities(root);
+    return { version: 1, identities: names.map((name): Identity => ({ name, label: name, configDir: memberDir(BEDROCK_PROVIDER, name, root) })) };
+  }
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const names = await listGeminiIdentities(root);
   const identities = await Promise.all(
@@ -229,6 +237,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
     return [join(base, "opencode.db"), join(base, "opencode.db-wal"), join(base, "auth.json"), join(base, "ais-gateway-key.json")];
   }
   if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE), join(dir, GEMINI_BLOCKED_FILE)];
+  if (provider === "bedrock") return [join(dir, BEDROCK_KEY_FILE)];
   return [primaryFile(provider, dir)];
 }
 
@@ -262,6 +271,8 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
       return join(dir, "data", "opencode", "auth.json");
     case "gemini":
       return join(dir, GEMINI_GRANT_FILE);
+    case "bedrock":
+      return join(dir, BEDROCK_KEY_FILE);
   }
 }
 
@@ -304,6 +315,12 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
     case "gemini": {
       const grant = await readGeminiGrant(identity, geminiRoot(id));
       return grant ? geminiCred(id, grant) : undefined;
+    }
+    case "bedrock": {
+      // The folder is `<member store>/bedrock/<identity>`: its key file holds the API key and the region of the key. The region is
+      // checked by the reader (an invalid one is no credential), so the adapter never builds a host from an unchecked value.
+      const key = parseBedrockKey(await readFile(join(dir, BEDROCK_KEY_FILE), "utf8").catch(() => ""));
+      return key ? { identity, accessToken: key.apiKey, region: key.region } : undefined;
     }
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;

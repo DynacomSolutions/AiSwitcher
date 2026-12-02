@@ -125,6 +125,21 @@
         }
       }
     ],
+    "bedrock": [
+      {
+        "binary": "claude",
+        "roles": [
+          "wrapper"
+        ],
+        "pin": {
+          "kind": "latest",
+          "source": "npm:@anthropic-ai/claude-code"
+        },
+        "podArgs": {
+          "version": "CLAUDE_CODE_VERSION"
+        }
+      }
+    ],
     "gemini": [
       {
         "binary": "agy",

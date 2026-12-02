@@ -39,7 +39,7 @@ const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits",
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
-const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini" };
+const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", bedrock: "openai" };
 
 interface Allowed {
   provider: string;
@@ -52,6 +52,20 @@ const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
   // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
   ...(["kimi", "grok", "zai", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
+  // AWS Bedrock (3 Dec 2026): the first slice is the gateway adapter, the store-held key and the Console key dialog. These gaps are the follow-ups.
+  ...(["apps-ensure", "t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
+    provider: "bedrock",
+    cap,
+    date: "2026-12-03",
+    reason: {
+      "apps-ensure": "no automatic apps yet: a Bedrock app is made by hand with ais gateway app",
+      t3: "no T3 instance kind runs a Bedrock app yet (Claude Code with CLAUDE_CODE_USE_BEDROCK is the planned one)",
+      limits: "Bedrock quotas are AWS service quotas: no per-key usage window to read",
+      "page-limits": "Bedrock quotas are AWS service quotas: no per-key usage window to read",
+      "agent-pool": "no pool adapter yet: a pool app uses every Bedrock account that holds a key",
+      browser: "no browser MCP client of its own: Bedrock serves models, and the coding agents carry the browser endpoint",
+    }[cap],
+  })),
 ];
 
 interface Cell {
@@ -110,6 +124,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
     case "auth": {
       if (p in LOGIN_FLOW_SPECS) return yes("console login spec");
       if (p === "gemini") return has("src/server/gemini-login.ts", "class") && has("src/server/app.ts", 'toolName === "gemini"') ? yes("console sign-in (gemini-login)") : no("no console sign-in");
+      if (p === "bedrock") return has("src/server/gateway-registry.ts", "gatewayWriteBedrockKey") && has("src/server/app.ts", "/api/auth/bedrock-key") ? yes("key and region setup (bedrock-key)") : no("no key setup");
       if (p === "zai") return has("src/identities/zai-auth.ts", "writeZaiAuthFile") ? yes("key setup (zai-auth)") : no("no key setup");
       if (p === "opencode") return has("src/server/auth.ts", 'credentialPathsForTool("opencode"') && has("src/server/login-specs.ts", "opencode's login prompts") ? yes("terminal handoff, documented") : no("no documented setup");
       return no("no login spec and no key setup");
@@ -183,7 +198,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return namedOrNoList("src/gateway/admin-sessions.ts", p) ? yes("generic over the session rows") : no("a provider list without it");
     case "page-auth": {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
-      return wrapped || has("apps/web/src/features/accounts/account-actions.tsx", `useStartLogin("${p}"`) ? yes("Auth page row") : no("no Auth page row");
+      return wrapped || has("apps/web/src/features/accounts/account-actions.tsx", `useStartLogin("${p}"`) || (p === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog")) ? yes("Auth page row") : no("no Auth page row");
     }
     case "browser":
       return browserCell(p, BROWSER_CLIENTS[p], p in BROWSER_REGISTRIES);
@@ -249,7 +264,7 @@ describe("provider contract", () => {
   });
 
   test("no provider has a T3 gap", () => {
-    expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok).map(() => r.p))).toEqual([]);
+    expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok && !allowedFor(r.p, "t3")).map(() => r.p))).toEqual([]);
   });
 
   test("a provider with no CLI support fails the cli capability", () => {
@@ -282,7 +297,7 @@ describe("provider contract", () => {
 
   test("every T3 kind of every provider is covered, and Gemini has one kind", () => {
     expect(t3KindsOf("gemini")).toEqual(["acp-gemini"]);
-    for (const p of PROVIDERS) expect(t3KindsOf(p).length).toBeGreaterThan(0);
+    for (const p of PROVIDERS.filter((q) => !allowedFor(q, "t3"))) expect(t3KindsOf(p).length).toBeGreaterThan(0);
   });
 
   test("cli-pins.json equals the pins of the registry", () => {

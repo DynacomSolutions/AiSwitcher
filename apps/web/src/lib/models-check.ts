@@ -7,7 +7,7 @@ export const MODELS_PATH = "/models";
 /** The detail page of one identity or pool. The id is `<provider>.<identity>` or `pool.<provider>`. */
 export const modelsPath = (id: string): string => `${MODELS_PATH}/${encodeURIComponent(id)}`;
 
-export const MODELS_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini"] as const;
+export const MODELS_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "opencode", "gemini", "bedrock"] as const;
 export const MODELS_PROVIDER_LABELS: Record<(typeof MODELS_PROVIDERS)[number], string> = {
   claude: "Claude",
   codex: "Codex",
@@ -16,6 +16,7 @@ export const MODELS_PROVIDER_LABELS: Record<(typeof MODELS_PROVIDERS)[number], s
   zai: "Z.AI",
   opencode: "OpenCode",
   gemini: "Gemini",
+  bedrock: "AWS Bedrock",
 };
 
 /** Everything the Models page keeps in the query string. Providers and apps are lists. An old single value still reads. */

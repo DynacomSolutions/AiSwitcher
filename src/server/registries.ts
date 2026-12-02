@@ -95,6 +95,12 @@ export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
     }
     return { path: join(root, "gemini"), file: { ...stored, identities }, poolMembers: await geminiPoolMemberNames(root).catch(() => undefined) };
   },
+  // Bedrock: outside gateway mode this console holds no Bedrock account (they live in the gateway store only), so the read-only row shows the
+  // logins that this process's member store holds. In gateway mode the Identities page reads the store registry row instead (gateway-registry.ts).
+  bedrock: async () => {
+    const root = memberStoreRoot();
+    return { path: join(root, "bedrock"), file: await loadRegistryFor("bedrock", root) };
+  },
 };
 
 /** The providers of the gateway list that have no tool config, in gateway order. */

@@ -184,6 +184,10 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
       // that OpenAI-style apps read every day). An Anthropic-style app asks the same list: the credential is the same bearer key, and
       // both answers are `{data: [{id, ...}]}`. Inference calls still follow the app style only.
       return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/models${id}`, side: true, models };
+    case "bedrock":
+      // One list for both styles, like Z.ai: the Mantle list. The URL is a shape only: the adapter's `listRequest` asks the host of each
+      // member's own region (the host never comes from the client or from the app).
+      return { kind: "upstream", url: `${adapterFor("bedrock").upstreamBase("openai")}/models${id}`, side: true, models };
     case "grok":
     case "opencode": {
       const base = adapterFor(provider).upstreamBase(style);

@@ -27,6 +27,8 @@ src/
     gemini-grant.ts         the stored gemini grant (`<member store>/gemini/<identity>/antigravity.json`),
                              ensureFreshGeminiGrant (lock, 401 rule, invalid_grant and blocked markers); see provider-first.md
     gemini-eligibility.ts   which names may hold a gemini login (live in the Gemini account registry; retired or unknown excluded)
+    bedrock-key.ts          the stored AWS Bedrock login (`<member store>/bedrock/<identity>/api-key.json` = `{ apiKey, region }`), the strict
+                             region check `BEDROCK_REGION`, key/identity validation, fingerprint; see gateway.md "bedrock"
     gemini-registry.ts      reads the Gemini account registry (a store row that replicas write to `.ais/gemini/identities.json`)
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
     tool-configs.ts          CLAUDE_CONFIG/CODEX_CONFIG/GROK_CONFIG/KIMI_CONFIG/ZAI_CONFIG/
@@ -265,7 +267,7 @@ src/
                             daily keep-alive; claude: 1h window, no keep-alive), loud failures with escalation, skip/revoked
                             state persisted under the console state dir, and
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
-    gateway-identities.ts  adds a login slot (claude, codex) or a Gemini account to a store registry row (compare-and-swap)
+    gateway-identities.ts  adds a login slot (claude, codex), a Gemini account or a Bedrock account (derived registry row `.ais/bedrock/identities.json`; its key and region: `gatewayWriteBedrockKey`, `gatewayBedrockAuthEntries` in gateway-registry.ts) to a store registry row (compare-and-swap)
     gemini-registry-migrate.ts  migrateGeminiRegistry: names that hold a login join the store-held Gemini registry (idempotent)
     gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
                             paste-back flow (PKCE, single use, 15 min), stores the grant
@@ -320,6 +322,8 @@ src/
                              provider list against the list of each app, with the result of each
                              stage; reuses models-union.ts and routes.ts), admin route
                              `GET /models-check`, console page apps/web/src/pages/models.tsx
+                           AWS Bedrock: src/gateway/providers/bedrock.ts (Mantle for openai style, the native
+                             runtime for anthropic style; host built from the credential's validated region; Bearer key)
                            Gemini (Google One AI Ultra, Antigravity): src/gateway/providers/gemini.ts
                              (adapter of the pass-through: the member's token and project, nothing else),
                              gemini-wire.ts (Code Assist path logic, the one body change, read-only answer

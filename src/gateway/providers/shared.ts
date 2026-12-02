@@ -1,6 +1,6 @@
 import type { ApiStyle, GatewayProvider } from "../types.ts";
 
-export type UsageStyle = "anthropic" | "openai-responses" | "openai-chat" | "gemini";
+export type UsageStyle = "anthropic" | "openai-responses" | "openai-chat" | "gemini" | "bedrock";
 
 /** Resolved upstream credential. Never serialised, logged or put in errors. */
 export interface ProviderCredential {
@@ -10,6 +10,8 @@ export interface ProviderCredential {
   expiresAtMs?: number;
   /** Gemini: the Cloud Code project the grant belongs to. Every upstream call carries it. */
   projectId?: string;
+  /** Bedrock: the AWS region the API key belongs to (validated against BEDROCK_REGION). The upstream host is built from it and from nothing else. */
+  region?: string;
 }
 
 /** A client request adapted for the provider (Gemini: the same call, with the serving member's project in the body). */
@@ -62,7 +64,7 @@ export interface ProviderAdapter {
    * Adapts a client call before it goes out (Gemini: the URL of the host the client named, and the serving member's project in the
    * body). Undefined: the path is not one the provider serves. Only called for a buffered body.
    */
-  prepare?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; publicModel?: string; /** The client's request headers. */ headers?: Headers }): PreparedRequest | RequestRefusal | undefined;
+  prepare?(input: { cred: ProviderCredential; /** The style of the app (Bedrock: openai is Mantle, anthropic is the native runtime). */ style?: ApiStyle; method: string; rest: string; search: string; body: Uint8Array | undefined; publicModel?: string; /** The client's request headers. */ headers?: Headers }): PreparedRequest | RequestRefusal | undefined;
   /**
    * `prepare` for a streamed body (one over the replay cap). Absent: a streamed body for this provider is refused with 413. The body
    * is read once and never held: the rewrite and its checks run as the bytes pass, with memory that does not grow with the body.

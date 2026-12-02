@@ -92,7 +92,7 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
 
 export async function addGatewayPoolMember(tool: string, poolName: string, identityName: string, deps: GatewayIdentitiesDeps = {}) {
   // Gemini has one derived pool (`agent-pool`) that no registry stores: a member joins it by signing in.
-  if (!isTool(tool) || tool === "gemini" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
+  if (!isTool(tool) || tool === "gemini" || tool === "bedrock" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
   const edit = await editGatewayRegistry(tool, deps, (file) => {
     const identities = file.identities as Identity[];
     const pool = identities.find((entry) => entry.name === poolName);
@@ -119,6 +119,7 @@ export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: Ga
   if (!isTool(toolRaw)) throw new HttpError(400, `identities can be added for ${GATEWAY_IDENTITY_TOOLS.join(", ")} only`);
   const input = parseGatewayIdentityInput(raw);
   if (toolRaw === "gemini") return addGeminiAccount(input, deps);
+  if (toolRaw === "bedrock") return addBedrockAccount(input, deps);
   const tool: WrappedGatewayTool = toolRaw;
   const edit = await editGatewayRegistry(
     tool,
@@ -189,6 +190,34 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
       markAdded(file as { deleted?: Array<{ name: string; at: number }> }, entry);
       identities.push(entry);
       return { tool: "gemini" as const, identity: entry };
+    },
+    { create: true },
+  );
+  return { ...edit.result, registryVersion: edit.version };
+}
+
+/**
+ * Adds an AWS Bedrock account to the Bedrock account registry (a `derived` store row, `.ais/bedrock/identities.json`). The entry holds no
+ * key: the API key and region are set afterwards (POST /api/auth/bedrock-key), and the account joins the Bedrock pool of the gateway once
+ * its key row exists. Bedrock has no swap pool, so a pool name is refused, and so is a taken name or alias.
+ */
+async function addBedrockAccount(input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
+  if (input.pool) throw new HttpError(400, "Bedrock has no swap pools: an account joins the gateway pool when its API key is set, so no pool can be named");
+  const edit = await editGatewayRegistry(
+    "bedrock",
+    deps,
+    (file) => {
+      const identities = file.identities as Identity[];
+      if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a Bedrock account name or alias`);
+      const entry: Identity = {
+        name: input.name,
+        label: input.label,
+        ...(input.description ? { description: input.description } : {}),
+        configDir: defaultIdentityFolder("bedrock", input.name),
+      };
+      markAdded(file as { deleted?: Array<{ name: string; at: number }> }, entry);
+      identities.push(entry);
+      return { tool: "bedrock" as const, identity: entry };
     },
     { create: true },
   );

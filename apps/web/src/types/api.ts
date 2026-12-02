@@ -289,7 +289,7 @@ export interface RetireResultDto extends RegistryDto {
 
 export interface RegistryDto {
   /** `gemini` is a gateway-only provider: no wrapper, so its row is read-only. */
-  toolName: ToolName | "gemini";
+  toolName: ToolName | "gemini" | "bedrock";
   /** True when the identities come from the gateway member store and wrapper actions do not apply. */
   readOnly?: true;
   path: string;
@@ -310,7 +310,7 @@ export interface AddGatewayIdentityBody {
 }
 
 export interface AddGatewayIdentityResponse {
-  tool: "claude" | "codex" | "gemini";
+  tool: "claude" | "codex" | "gemini" | "bedrock";
   identity: { name: string; label: string; description?: string; configDir: string };
   pool?: string;
   registryVersion: number;
@@ -451,7 +451,7 @@ export interface LimitHold {
 
 export interface ToolLimitResult {
   /** `gemini` (Google One AI Ultra) has no wrapper: its rows come from the gateway only. */
-  toolName: ToolName | "gemini";
+  toolName: ToolName | "gemini" | "bedrock";
   /** The upstream provider these windows belong to — the grouping key for
    * provider-first views. A multi-provider client (pi, opencode) answers for
    * several providers from one identity, one result per provider. */
@@ -990,7 +990,7 @@ export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | 
 
 export interface AuthEntry {
   /** "gemini" is the Google One AI (Antigravity) login of an identity. */
-  toolName: ToolName | "gemini";
+  toolName: ToolName | "gemini" | "bedrock";
   identity: string;
   kind: AuthKind;
   state: AuthState;
@@ -1021,7 +1021,7 @@ export type LoginFlowStatus =
 
 export interface LoginFlow {
   flowId: string;
-  toolName: ToolName | "gemini";
+  toolName: ToolName | "gemini" | "bedrock";
   identity: string;
   status: LoginFlowStatus;
   mode: "pty" | "pipes" | "oauth";

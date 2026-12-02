@@ -390,6 +390,34 @@ back; meeting it is the app's job.
   `console-web.md`, Running agents). That count reads MODEL requests only. An account call (usage, limits, billing, profile),
   a model list and a served pool answer write a ledger row with no model and no tokens. A dashboard probe is such a row, so it
   is no agent. A row with a model or any token is a model request.
+- **bedrock** (anthropic or openai, AWS Bedrock; `src/gateway/providers/bedrock.ts`, added 3 Dec 2026): a gateway-only provider, DB-first, with
+  no host file. The credential is a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) sent as `Authorization: Bearer <key>` (a static key,
+  `refreshable: false`) and the AWS region it belongs to. One provider serves both endpoints, picked by the style of the app:
+  - `openai`: the Mantle endpoint `https://bedrock-mantle.<region>.api.aws/v1` (`/chat/completions`, `/responses`, `/completions`,
+    `/embeddings`, `/models`). A leading `/v1` of the client path is dropped, so no `/v1/v1` is sent. Usage is read as Chat Completions.
+  - `anthropic`: the native runtime `https://bedrock-runtime.<region>.amazonaws.com` (`/model/<id>/converse`, `converse-stream`, `invoke`,
+    `invoke-with-response-stream`). Claude Code uses it with `CLAUDE_CODE_USE_BEDROCK=1` and `ANTHROPIC_BEDROCK_BASE_URL` set to the app URL, and an
+    AWS SDK with an endpoint override. The model comes from the path (`bedrockModelFromPath`). Usage style `bedrock` reads a Converse body
+    (`usage.inputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens`), an Anthropic body (InvokeModel) and the metadata frame at the end of
+    a ConverseStream (binary event frames: only the last 64 KiB is scanned). The `invoke-with-response-stream` frames hold base64 chunks, so a
+    streamed InvokeModel records no usage (status `none`).
+  - The host comes from the credential's region and from nothing else. `prepare()` builds it after the region matches
+    `/^[a-z]{2}-[a-z0-9-]+-\d$/` (`BEDROCK_REGION`, `src/identities/bedrock-key.ts`): a stored value with a dot, slash, `@`, colon, space or
+    newline is refused with 502 `invalid_region`, never turned into a URL, and the key reader treats such a file as no login. The static
+    `upstreamBase()` is a shape only (`<region>` placeholder). A path outside the style's surface is `path_denied`. A SigV4 client's
+    `x-amz-*` signature headers and the session token are stripped: only the Bearer key goes upstream.
+  - Model list: both styles read the Mantle list (`GET /models`), asked at the region of each member (`listRequest`), like Z.ai.
+  - Credential: `<member store>/bedrock/<identity>/api-key.json` = `{ apiKey, region }`. In gateway mode it is the store row
+    `.ais/gateway-members/bedrock/<identity>/api-key.json` (kind `login`, account `bedrock/<identity>`). The account registry is the `derived`
+    row `.ais/bedrock/identities.json` (same pattern as Gemini; the console writes it by compare-and-swap, a host never does). The Console
+    adds an account (`POST /api/gateway/identities/bedrock`) and sets its key (`POST /api/auth/bedrock-key`). Retiring tombstones the key row.
+  - Pricing: `AWS_BEDROCK_MODEL_PRICES` in `src/identities/model-pricing.ts` (the gateway estimate asks it first for provider `bedrock`).
+    Amazon Ergo (`amazon.ergo-1.0`, not "Ergon") is priced at input 1.00, output 3.00, cache read 0.03, cache write 1.25 USD per million
+    tokens, also as `global.amazon.ergo-1.0`. The `us.amazon.ergo-1.0` profile has its own row (1.10, 3.30, 0.033, 1.375). The lookup takes
+    the full id first, so a regional profile keeps its own rate before the region prefix is stripped.
+  - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): automatic apps, a T3 instance kind, limits and a pool adapter.
+    Bedrock quotas are AWS service quotas, so there is no per-key window to read. A pool app uses every Bedrock account that holds a key.
+  - Limit: a body over the replay cap is refused with 413 (the adapter has `prepare` and no `prepareStream`).
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is

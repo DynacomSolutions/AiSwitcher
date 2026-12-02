@@ -1822,7 +1822,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (adapter.prepare && route === undefined) {
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
       // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
-      const input = { cred, method: req.method, rest, search: url.search, headers: req.headers, ...(publicModel ? { publicModel } : {}) };
+      const input = { cred, style, method: req.method, rest, search: url.search, headers: req.headers, ...(publicModel ? { publicModel } : {}) };
       const prepared = body.kind === "stream" && adapter.prepareStream ? adapter.prepareStream({ ...input, body: body.stream, ...(geminiKnown ? { known: geminiKnown } : {}), onModel: (m) => { model = m; } }) : adapter.prepare({ ...input, body: body.kind === "buffered" ? body.bytes : undefined });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
@@ -1833,7 +1833,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if ("fault" in prepared) streamFault = prepared.fault;
       target = prepared.url;
-      init.body = prepared.body;
+      // A GET or HEAD carries no body (an empty one would make fetch refuse the call).
+      if (!(prepared.body instanceof Uint8Array && prepared.body.length === 0 && (req.method === "GET" || req.method === "HEAD"))) init.body = prepared.body;
+      else delete init.body;
       if ("fault" in prepared) init.duplex = "half";
       if (prepared.ownHeaders) {
         // Only the adapter's own headers go: the client's headers (SDK metadata, a billing project) stay here.

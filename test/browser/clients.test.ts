@@ -13,7 +13,8 @@ const client = (id: string): FileClient => {
 
 test("every gateway provider has a client list, and every client has a kind", () => {
   for (const p of GATEWAY_PROVIDERS) {
-    expect(BROWSER_CLIENTS[p].length).toBeGreaterThan(0);
+    // Bedrock serves models only and has no browser client yet (a dated allowlist entry in test/provider-contract.test.ts).
+    if (p !== "bedrock") expect(BROWSER_CLIENTS[p].length).toBeGreaterThan(0);
     for (const c of BROWSER_CLIENTS[p]) expect(c.provider).toBe(p);
   }
 });
