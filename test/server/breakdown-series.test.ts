@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { refreshIdentityRollup, type RollupDeps } from "../../src/cli/usage/breakdown-daily.ts";
 import { breakdownRollupKey, readBreakdownRollupRequests } from "../../src/cli/usage/breakdown-rollup-requests.ts";
 import { RollupCache, clearBreakdownRollupCache, writeRollupStatus } from "../../src/cli/usage/breakdown-rollup-store.ts";
-import { clearBreakdownSeriesCache, readBreakdownSeries, breakdownSeriesRevision, type BreakdownSeriesDeps } from "../../src/cli/usage/breakdown-series.ts";
+import { clearBreakdownSeriesCache, estimateBodyBytes, readBreakdownSeries, breakdownSeriesRevision, type BreakdownSeriesDeps } from "../../src/cli/usage/breakdown-series.ts";
 import { createApp } from "../../src/server/app.ts";
 import type { Identity } from "../../src/identities/types.ts";
 
@@ -251,35 +251,46 @@ describe("breakdown series reader", () => {
     expect(breakdownSeriesRevision(root).revision).not.toBe(one.revision);
   });
 
-  test("a repeat query over a rollup that is too big for the cache reuses the built answer and does not read the files again", async () => {
+  test("a built answer is kept inside the cache bound: a repeat reuses it, and one that does not fit is not kept", async () => {
     const root = scratch();
     await buildAll(root, scratch());
-    const tiny = new RollupCache(1);
-    const first = await readBreakdownSeries({}, { root, registries, cache: tiny });
-    const second = await readBreakdownSeries({}, { root, registries, cache: tiny });
+    const roomy = new RollupCache(1 << 30);
+    const first = await readBreakdownSeries({}, { root, registries, cache: roomy });
+    const second = await readBreakdownSeries({}, { root, registries, cache: roomy });
     expect(second.body).toBe(first.body);
+    expect(roomy.bytes).toBeGreaterThanOrEqual(estimateBodyBytes(first.body!));
+
+    const tiny = new RollupCache(1);
+    const a = await readBreakdownSeries({}, { root, registries, cache: tiny });
+    const b = await readBreakdownSeries({}, { root, registries, cache: tiny });
+    expect(b.body).not.toBe(a.body);
+    expect(b.body).toEqual(a.body);
     expect(tiny.size).toBe(0);
+    expect(tiny.bytes).toBe(0);
   });
 
-  test("the parsed-rollup cache stays inside its byte bound and evicts the least recently used", async () => {
+  test("a pass that needs more parsed rollups than the cache holds reads them without caching, and the bound holds", async () => {
     const root = scratch();
     await buildAll(root, scratch());
-    const cache = new RollupCache(1);
-    const deps = { root, registries, cache };
-    await readBreakdownSeries({}, deps);
-    expect(cache.size).toBe(0);
-    expect(cache.bytes).toBe(0);
-    // Room for roughly two of the five rollups.
     const probe = new RollupCache(1 << 30);
-    clearBreakdownSeriesCache();
-    await readBreakdownSeries({}, { root, registries, cache: probe });
-    const sizes = probe.bytes / probe.size;
-    const bounded = new RollupCache(Math.floor(sizes * 2.5));
-    clearBreakdownSeriesCache();
-    await readBreakdownSeries({}, { root, registries, cache: bounded });
-    expect(bounded.size).toBeLessThanOrEqual(3);
-    expect(bounded.bytes).toBeLessThanOrEqual(bounded.maxBytes);
-    expect(bounded.size).toBeGreaterThan(0);
+    const full = await readBreakdownSeries({}, { root, registries, cache: probe });
+    const bodyBytes = estimateBodyBytes(full.body!);
+    const filesBytes = probe.bytes - bodyBytes;
+    expect(filesBytes).toBeGreaterThan(0);
+
+    // Less room than the pass needs: no rollup is stored (no thrash), only the answer may be, and the bound holds.
+    const small = new RollupCache(filesBytes - 1);
+    const answer = await readBreakdownSeries({}, { root, registries, cache: small });
+    expect(answer.body).toEqual(full.body);
+    expect(small.size).toBeLessThanOrEqual(1); // the answer only, and only when it fits
+    expect(small.bytes).toBeLessThanOrEqual(small.maxBytes);
+
+    // Room for the whole pass: rollups and answer are kept; a later query evicts the least recently used and stays inside the bound.
+    const exact = new RollupCache(filesBytes + bodyBytes);
+    await readBreakdownSeries({}, { root, registries, cache: exact });
+    expect(exact.size).toBe(6);
+    await readBreakdownSeries({ identity: ["alpha"] }, { root, registries, cache: exact });
+    expect(exact.bytes).toBeLessThanOrEqual(exact.maxBytes);
   });
 });
 

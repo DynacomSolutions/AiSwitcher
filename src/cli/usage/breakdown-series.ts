@@ -10,11 +10,13 @@ import {
   breakdownRollupPath,
   fileRev,
   hasRollupReader,
+  PARSED_HEAP_FACTOR,
   readBreakdownRollup,
+  RollupCache,
+  rollupReadCache,
   readRollupStatus,
   rollupStatusRev,
   type BreakdownRollup,
-  type RollupCache,
   type RollupStatus,
   type RollupTargetKind,
   type RollupTool,
@@ -294,9 +296,11 @@ export interface BreakdownSeriesRead {
   body?: BreakdownSeriesResponse;
 }
 
-/** The last few answers by ETag. A repeat of any of them costs no read and no parse, also when its rollup is too big for the rollup cache. */
-const BUILT_KEEP = 8;
-const builtBodies = new Map<string, BreakdownSeriesResponse>();
+/** Rough heap size of a built answer: its columns (8 bytes a value, 10 columns) and its dictionaries. Counted in the cache bound. */
+export function estimateBodyBytes(body: BreakdownSeriesResponse): number {
+  const text = (list: string[]): number => list.reduce((sum, value) => sum + value.length * 2 + 16, 0);
+  return body.rows * 80 + text(body.days) + text(body.names) + text(body.models) + text(body.kinds) + body.identities.length * 400 + 2_000;
+}
 
 /** Reads the rollups of the selected identities. `ifNoneMatch` skips the build when nothing changed. */
 export async function readBreakdownSeries(
@@ -311,24 +315,21 @@ export async function readBreakdownSeries(
   const resolved = selected.map((item) => resolve(item, root));
   const etag = etagOf(root, maxRows, query, resolved);
   if (ifNoneMatch !== undefined && ifNoneMatch.split(",").some((candidate) => candidate.trim().replace(/^W\//u, "") === etag)) return { etag };
-  const kept = builtBodies.get(etag);
-  if (kept) {
-    builtBodies.delete(etag);
-    builtBodies.set(etag, kept);
-    return { etag, body: kept };
-  }
-  const body = build(query, resolved, deps, maxRows, readRollupStatus(root));
-  builtBodies.set(etag, body);
-  for (const oldest of builtBodies.keys()) {
-    if (builtBodies.size <= BUILT_KEEP) break;
-    builtBodies.delete(oldest);
-  }
+  const cache = deps.cache ?? rollupReadCache;
+  const kept = cache.getBody<BreakdownSeriesResponse>(etag);
+  if (kept) return { etag, body: kept };
+  // One pass that needs more parsed rollups than the cache holds would only evict what it just stored: read them without caching.
+  const needed = resolved.reduce((sum, item) => sum + Number((item.rev ?? "").split(":")[1] ?? 0) * PARSED_HEAP_FACTOR, 0);
+  const reader = needed > cache.maxBytes ? new RollupCache(0) : cache;
+  const body = build(query, resolved, { ...deps, cache: reader }, maxRows, readRollupStatus(root));
+  // An answer that does not fit the bound is not kept.
+  cache.setBody(etag, estimateBodyBytes(body), body);
   return { etag, body };
 }
 
 /** For tests. */
 export function clearBreakdownSeriesCache(): void {
-  builtBodies.clear();
+  rollupReadCache.clear();
 }
 
 function weekStart(day: string): string {
