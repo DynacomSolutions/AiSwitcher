@@ -45,6 +45,12 @@ import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import type { GatewayAppDto, GatewayAppPatch, GatewayRotateResult } from "@/types/api";
 
+/** A time when the ledger has one. Without one the text says what the source knows: no use in 7 days, or unknown. It never says "never". */
+function lastUseCell(lastUsedAt: string | undefined, usage7d: number | null) {
+  if (lastUsedAt) return <RelativeTime iso={lastUsedAt} />;
+  return <span className="text-muted-foreground">{usage7d === 0 ? "None in 7 days" : "Unknown"}</span>;
+}
+
 function usage(value: number | null): string {
   return value === null ? "-" : formatTokens(value);
 }
@@ -414,7 +420,7 @@ const APP_COLUMNS: DataColumn<AppRow>[] = [
     key: "last",
     header: "Last use",
     className: "w-32",
-    cell: (r) => (r.lastUsedAt ? <RelativeTime iso={r.lastUsedAt} /> : <span className="text-muted-foreground">never</span>),
+    cell: (r) => lastUseCell(r.lastUsedAt, r.usage7d),
   },
 ];
 

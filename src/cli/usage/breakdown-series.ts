@@ -116,6 +116,10 @@ export interface BreakdownSeriesColumns {
 export interface BreakdownSeriesResponse {
   /** Always true: every figure is an estimate. */
   estimate: true;
+  /** Where the rows come from: `gateway-ledger` (the gateway's daily tool rollup, built in the pod) or `transcripts` (the host collector's files). */
+  source: "gateway-ledger" | "transcripts";
+  /** Ledger source only: the first day with tool data (migration 0023 and later). Earlier days count under kind `conversation` only. Null when the ledger holds none. */
+  toolDataFrom?: string | null;
   label: string;
   attribution: string;
   generatedAt?: string;
@@ -141,7 +145,7 @@ export interface BreakdownSeriesResponse {
 }
 
 export type SeriesGrain = "day" | "week" | "month";
-const GRAINS: readonly SeriesGrain[] = ["day", "week", "month"];
+export const GRAINS: readonly SeriesGrain[] = ["day", "week", "month"];
 
 /** Rows of one answer. Past this the grain coarsens, then rows are dropped (flagged `truncated`). */
 export const MAX_SERIES_ROWS = 100_000;
@@ -338,7 +342,7 @@ function weekStart(day: string): string {
   return date.toISOString().slice(0, 10);
 }
 
-function bucketOf(day: string, grain: SeriesGrain): string {
+export function bucketOf(day: string, grain: SeriesGrain): string {
   return grain === "day" ? day : grain === "week" ? weekStart(day) : `${day.slice(0, 7)}-01`;
 }
 
@@ -491,6 +495,7 @@ function build(query: BreakdownSeriesQuery, resolved: Resolved[], deps: Breakdow
   const zones = [...new Set(loaded.map(({ rollup }) => rollup.zone))];
   return {
     estimate: true,
+    source: "transcripts",
     label: BREAKDOWN_SERIES_LABEL,
     attribution: BREAKDOWN_SERIES_ATTRIBUTION,
     ...(newest ? { generatedAt: newest } : {}),

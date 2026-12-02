@@ -2370,6 +2370,32 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
   apart: each row adds `app` and `consumer` (the stored app group, else `consumerOf`). Any other `by` is a 400. The console reads
   `by=app` for the usage day cube (`GET /api/usage/series`). An older admin ignores `by`, and the cube then has no app. The rollup
   and raw reads must return equal rows for `by=app` too (`test/gateway/pg-store.test.ts`, which needs a test database).
+- Daily tool rollup (2026-12-02, owner decision: the gateway never depends on a host usage tracker; the pod rolls up the raw numbers).
+  Migration `0033_usage_tools_daily` adds two plain tables, both keyed by ZONE: `gateway_usage_tools_daily` (key: zone, day, app, provider,
+  identity, model, kind, name) and `gateway_usage_tools_state` (zone, `rolled_through`, `tool_data_from`, `complete`, `updated_at`). It is not a
+  continuous aggregate because it expands the distinct tool names of each request. `src/gateway/tools-rollup-pg.ts` recomputes whole days from
+  `gateway_usage` and replaces their rows in one transaction. Scheduling: `serve.ts` runs `rollupToolsDaily` on the LEADER (`PgLeader`) every
+  5 minutes (first run 20 s after start; hooks `toolsRollupMs`, `toolsRollupFirstMs`, `toolsRollupCatchUpMs`). A normal tick reruns today and
+  yesterday; every 12th tick (hourly) reruns the last 3 days, so a replayed late row shows within the hour. Each chunk takes
+  `pg_try_advisory_xact_lock`, `SET LOCAL statement_timeout` (60 s) and `lock_timeout` (5 s), so a second replica, a leader change or a retry
+  skips or repeats the same rows and never doubles one, and a slow read ends the call instead of holding the pool. Catch-up: the first run
+  starts at the first ledger day; each call does at most 2 chunks of 7 days and, while behind, the leader calls again after 30 s. That is about
+  28 days of history a minute if a chunk takes a few seconds (not measured on live data): 90 days in about 3 minutes, 365 days in about
+  13 minutes. A late row older than the trailing window needs `rollupToolsDaily(zone, { from })` (no route yet).
+  Day zone: `AIS_USAGE_DAY_ZONE` on the gateway pods (default UTC); it must equal the zone of the usage cube (`usageBucketZone()` in the console), and
+  the console adds a note to the series when they differ. A changed zone is built NEXT to the old one: reads serve the configured zone once it is
+  `complete`, else the newest complete zone, so history never looks empty. When the new zone is complete the zones that nobody has written for an
+  hour are deleted, so a rolling deploy with two zones does not delete in a loop. Failed requests (status not `ok`) count no request, call or
+  error (the rule of `usageBySession`) but keep their tokens and cost on `conversation`, as the existing usage rollup does, so day totals equal
+  `/usage/models/daily`. Attribution is in `src/gateway/tools-rollup.ts` and reuses `classifyToolCall` from `src/cli/usage/breakdown.ts`. The
+  ledger keeps distinct names per request, so per-name call counts are a lower bound and the call total is exact. The cost of the tool rows
+  is capped at the ledger cost of their group (shares scale down), so the cost over all rows equals the ledger. Requests of one shape (day,
+  status, key, model, call count, names) are split together, so remainder tokens fall on the group. Admin reads: `GET /usage/tools/daily`
+  (apps summed unless `by=app`; the newest days are kept when rows pass 200,000, with `truncatedBefore`) and `GET /usage/tools/revision`
+  (one row: zone, `rolledThrough`, `toolDataFrom`, `backfilled`, `updatedAt`); see `docs/API.md`. The memory store computes the same rows on
+  read (contract test in `test/gateway/store-contract.ts`); the Postgres tests (rollup = raw sums, idempotent re-run, catch-up, late rows, lock
+  held by another replica, zone swap, truncation order, failed requests, DST day) are in `test/gateway/pg-store.test.ts` and need
+  `AIS_GATEWAY_TEST_DATABASE_URL`. Cluster config owed (not in this repo): set `AIS_USAGE_DAY_ZONE` on the gateway pods to the console's usage zone.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.

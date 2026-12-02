@@ -395,6 +395,9 @@ src/
       breakdown-series.ts       reader behind GET /api/usage/breakdown/series: selection (identity,
                                pool, tool), range, columnar answer, row cap and grain, ETag, console topic
                                revision; reads rollup files only, never scans
+      (ledger source of the series, no collector: src/gateway/tools-rollup.ts attribution of ledger rows to tools,
+                               tools-rollup-pg.ts pod-side daily rollup + reader, migration 0033_usage_tools_daily.sql,
+                               src/server/gateway-tools.ts admin loader, src/server/breakdown-ledger.ts series builder)
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked

@@ -209,6 +209,17 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
   `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
 
+- Breakdown series from the ledger (2026-12-02): with a gateway admin configured, `GET /api/usage/breakdown/series` is built from the
+  gateway's daily tool rollup (`src/server/breakdown-ledger.ts`, loaders `src/server/gateway-tools.ts`), not from rollup files. The
+  response has the same keys plus `source: "gateway-ledger"` and `toolDataFrom`; there is no `building` state. `complete` is true only when
+  the rollup is rolled through today in its zone; otherwise a note says it is catching up. A failed admin read is a 502; a gateway that has no
+  tool route yet is a 503 "gateway not yet updated"; a pool list that cannot load is a 502. The `usage-breakdown` topic reads only the cheap
+  revision (`GET /usage/tools/revision`, 60 s). The route builds its ETag from that revision, the query, the console zone and the pool members,
+  answers 304 without reading rows, and on a change reads only the requested day range with apps summed (`GET /usage/tools/daily`), keeping
+  up to 16 built answers by ETag. A rollup zone that differs from `usageBucketZone()` adds a note that names `AIS_USAGE_DAY_ZONE`. Without a
+  gateway the file path above is unchanged (`source: "transcripts"`). The collector code stays for host installs. Contract: `docs/API.md`;
+  tests: `test/server/breakdown-ledger.test.ts`.
+
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider
   with no tool config (`GATEWAY_ONLY_READERS` in `src/server/registries.ts`, today gemini, read from the member store through

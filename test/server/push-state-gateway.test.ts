@@ -44,7 +44,9 @@ beforeEach(() => {
 });
 afterEach(() => {
   setPushStateStore(undefined);
-  process.env = { ...saved };
+  // Restore in place. Replacing `process.env` with a plain object detaches Bun's TZ hook, so later `withTz` calls do nothing.
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  Object.assign(process.env, saved);
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
