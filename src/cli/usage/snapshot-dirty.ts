@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync,
 import { join } from "node:path";
 import { aisCacheDir } from "../../shared/ais-home.ts";
 import { requestKnownUsageBreakdownsRefresh } from "./breakdown-snapshot.ts";
+import { requestBreakdownRollupFromPartition } from "./breakdown-rollup-requests.ts";
 
 const dirtyDir = join(aisCacheDir(), "usage", "dirty");
 const EXT = ".json";
@@ -35,6 +36,8 @@ export function markUsageSnapshotDirty(partitionKey: string, path = dirtyDir): v
     // collector remains the sole owner of source scans.
     if (path === dirtyDir) {
       try { requestKnownUsageBreakdownsRefresh(); } catch { /* usage dirty state remains authoritative */ }
+      // The daily rollup of the changed identity goes to the front of the collector's next refresh.
+      try { requestBreakdownRollupFromPartition(partitionKey); } catch { /* the collector refreshes every rollup on its tick */ }
     }
   } catch (error) {
     try { unlinkSync(temporary); } catch { /* no temporary file remains */ }

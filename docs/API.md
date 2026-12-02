@@ -62,6 +62,7 @@ The server caches expensive reads.
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
+| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (rollup file reads only) |
 
 ## Endpoints
 
@@ -70,14 +71,14 @@ The server caches expensive reads.
 `GET /api/events` uses the same authentication as the JSON API. It returns `text/event-stream`.
 
 - `ready` opens the stream. `heartbeat` confirms that the connection is active every 15 seconds.
-- `change` carries a JSON array of topics. Topics are `limits`, `usage`, `pools-usage`, `gateway-usage`, `usage-projects`, and `auto-reset`.
+- `change` carries a JSON array of topics. Topics are `limits`, `usage`, `usage-series`, `pools-usage`, `gateway-usage`, `usage-projects`, `usage-breakdown`, and `auto-reset`. `usage-breakdown` changes when the collector rewrites a daily breakdown rollup: revalidate `GET /api/usage/breakdown/series`.
 - `rollover` ends the response after approximately 25 seconds, before the 30-second public ingress timeout.
 - The WebUI opens one stream per tab. It keeps the last results visible during a reconnect and refreshes active queries once when the stream resumes.
 - Scoped limit rechecks after a manual Codex reset continue until reconciliation ends.
 
 The observer shares the same reads as the default JSON routes across all streams. It keeps the same cache and observation schedule when a stream rolls over.
 The observer checks reset rules and automatic claims every 10 seconds, limits every 45 seconds, and aggregate usage every 60 seconds.
-It checks project usage every 120 seconds. Pending usage snapshots use shorter intervals.
+It checks project usage every 120 seconds and the breakdown rollup files (stat only) every 20 seconds. Pending usage snapshots use shorter intervals.
 
 ### Status
 
@@ -1106,6 +1107,127 @@ example a removed task worktree): such a row takes `repo`/`org` with
 `inferred: true` only when exactly one repo resolved in the same run has
 the folder's name. `unknown` means the session recorded no cwd. Clients group `projects` by `path`, `repo` or `org`. Only claude and
 codex produce rows; other tools return `unavailable` with a reason.
+
+### Usage breakdown series
+
+`GET /api/usage/breakdown/series?identity=&pool=&tool=&from=&to=&detail=&group=`
+
+Day rows of the same per-tool-call breakdown, for charts. It reads only the
+collector's daily rollup files (`<cache>/usage/breakdown-daily/<key>.json`,
+one per identity or pool folder). A request never scans or parses a
+transcript. The old endpoint above keeps its window and per-project rows;
+this one has no 365 day cap.
+
+Query (all optional):
+
+- `identity`: `<tool>.<name>` (the provider spellings `anthropic` and `openai`
+  also work) or a bare name or alias. Repeat the key or use a comma list. It
+  selects accounts only.
+- `pool`: a swap pool, spelled like `identity`. It selects the pool's own
+  folder AND the members' own folders.
+- `tool`: `claude` or `codex`. Other tools have no per-call local data.
+- `from`, `to`: inclusive `YYYY-MM-DD` days in the day zone below. Absent
+  means no bound, so no `from` and no `to` is all time.
+- `detail=1`: one row per MCP tool instead of one row per MCP server.
+- `group`: comma list of `identity`, `name`, `model`. The default keeps all
+  three. Rows always carry `day` and `kind`. A dropped dimension merges rows
+  and its column and dictionary are absent. `group=` (empty) keeps day and kind only.
+
+With no `identity` and no `pool`, the answer covers every claude and codex
+account, every pool folder and every retired identity (their local history
+stays). An unknown identity, an unknown pool, a bad day or `from` after `to`
+answers 400.
+
+Pooled sessions are written to the pool's own folder. They are counted on the
+pool target (`kind: "pool"`) and are never split per member: the answer says so
+in `notes`. Rows name their target through the `identity` column (index into
+`identities`), so a page can show the pool target under the pool.
+
+```jsonc
+{
+  "estimate": true,                     // always: every figure is an estimate
+  "label": "ESTIMATES from local session logs. ...",
+  "attribution": "Prompt-side tokens ... Output tokens split evenly ...",
+  "generatedAt": "...",                 // newest rollup in the answer
+  "zone": "Asia/Bangkok",               // day zone; absent when rollups disagree during a zone change
+  "range": { "from": null, "to": null },
+  "identities": [
+    { "id": "claude.example", "tool": "claude", "identity": "example",
+      "kind": "identity",               // identity | pool
+      "members": ["..."],               // pool only
+      "state": "ready",                 // ready | stale | building | missing
+      "generatedAt": "...", "filesRead": 41,
+      "filesRetained": 3,               // source files that are gone but still count (see below)
+      "retired": true,                  // only for a retired identity
+      "staleSince": "...", "filesBehind": 2,   // stale only
+      "failedSince": "...",             // missing only
+      "unpricedModels": []              // tokens with no list price are not in costUsd
+    }
+  ],
+  "days": ["2026-01-02", "..."],        // ascending; the first day of each week or month when grain is coarser
+  "kinds": ["conversation", "edit", "mcp", "tool", "web"],
+  "names": ["conversation", "Bash", "mcp:chrome-devtools"],
+  "models": ["(no model reported)", "claude-sonnet-5"],
+  "columns": {                          // columnar: row i is column[i] of every array
+    "day": [0, 0, 1],                   // index into days; -1 = undated event (all-time answers only)
+    "kind": [0, 3, 0],                  // index into kinds
+    "name": [0, 1, 0],                  // index into names (when group keeps name)
+    "model": [1, 1, 1],                 // index into models (when group keeps model)
+    "calls": [2, 1, 3],
+    "input": [0, 0, 0], "output": [0, 0, 0], "cacheRead": [0, 0, 0], "cacheWrite": [0, 0, 0],
+    "costUsd": [0.12, 0.03, 0.2]        // ESTIMATE in USD at chat list rates
+  },                                    // "identity" (index into identities) appears when group keeps identity
+  "rows": 3,
+  "totals": { "calls": 6, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "costUsd": 0.35 },
+  "grain": "day",                       // day | week | month
+  "truncated": false,
+  "complete": true,                     // false while any identity is not ready
+  "notes": ["Pooled sessions are written to the pool folder and counted on the pool. ..."]
+}
+```
+
+States: `ready` has a current rollup. `stale` has a rollup that may lag: a
+source file changed during both reads, a source file was unreadable, or the
+last refresh failed (`staleSince`, `filesBehind`). The rows of a stale target
+are still the last good sums. `building` has no rollup yet: the request leaves
+one coalesced marker for the collector. Retired targets are built too, at the
+lowest priority, and only read again when their files change. `missing` has no
+rollup and its build failed (`failedSince`).
+
+Recorded usage is never lost: a source transcript that no longer exists (Claude
+deletes old ones after `cleanupPeriodDays`) KEEPS its contribution to the rollup
+and is never read again (`filesRetained`). A source that is replaced (same path,
+new content) updates its own cells. A file that moved to a new path with the same
+device, inode, size and mtime replaces its retained entry. So an all-time answer
+never shrinks. After a zone change the retained cells keep the day keys of the
+old zone, because their events are gone.
+
+Size cap: an answer holds at most 100,000 rows. Past that the days coarsen to
+weeks (Monday start), then months (`grain`, `days` then hold the first day of each
+bucket). A week or month bucket can start before `from`: it holds only the days
+inside the range, but its label is the first day of the bucket. If
+months still pass the cap, the most expensive rows are kept and `truncated` is
+true. `totals` always cover everything in range.
+
+The answer carries an `ETag` and `Cache-Control: no-cache`. A matching
+`If-None-Match` answers 304 without building the body. The `usage-breakdown`
+event (see Console events) tells the page when to revalidate. The ETag follows
+every selected rollup file (inode, size and times), the status file, the query
+and the row cap.
+
+Day keys use the usage snapshot's zone rule: the zone Tokscale buckets in (its
+`scanner.bucketTimezone`, when Tokscale accepts it), otherwise the host's local
+zone. A zone change rebuilds the rollups from the projection cache. The
+attribution rule is the one of the endpoint above, and `kind` and `name` follow
+its rows (`mcp:<server>` for a server, the raw `mcp__<server>__<tool>` name
+with `detail=1`). One difference from the old endpoint, for Codex only: when a
+turn's call falls inside the old endpoint's window edge but its token event does
+not (or the reverse), the old endpoint gives that output to the conversation
+row, while the rollup, which has no window, always gives it to the tool. Over
+all time the two agree. A rollup counts the files that exist: a deleted
+transcript leaves the rollup at the next collector refresh. Cost is priced when
+the collector assembles a rollup, so a pricing change shows after the next
+change in that target's files.
 
 ### Usage per project
 

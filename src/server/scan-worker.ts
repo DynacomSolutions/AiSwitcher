@@ -1,5 +1,6 @@
 import { limitsEnvelope, PollCache, usageEnvelope, breakdownEnvelope, flagsFor } from "./expensive.ts";
 import { refreshUsageSnapshot } from "../cli/usage/snapshot.ts";
+import { refreshBreakdownRollups } from "../cli/usage/breakdown-daily.ts";
 import { HttpError } from "./types.ts";
 import { collectResumeTargets, runResumeQuery } from "../cli/resume/collect.ts";
 import { CliUsageError } from "../cli/errors.ts";
@@ -51,7 +52,7 @@ const treeCache = new PollCache(15_000);
 // lines within one poll interval (the reads themselves stream to EOF).
 const transcriptCache = new PollCache(4_000);
 
-export type ScanKind = "usage" | "usageSnapshotRefresh" | "limits" | "sessions" | "breakdown" | "tree" | "transcript";
+export type ScanKind = "usage" | "usageSnapshotRefresh" | "breakdownRollups" | "limits" | "sessions" | "breakdown" | "tree" | "transcript";
 
 export interface ScanRequest {
   kind: ScanKind;
@@ -61,6 +62,8 @@ export interface ScanRequest {
   maxAgeS?: number;
   /** Limits only: a manual refresh reads again whatever the cache holds. The 5 second floor of `maxAgeS` stays for every other caller. */
   noCache?: boolean;
+  /** Breakdown rollups: time budget of one run in ms. */
+  budgetMs?: number;
   /** Breakdown and tree: lookback window in days. */
   days?: number;
   /** Tree and sessions: only sessions whose transcript changed within
@@ -99,6 +102,9 @@ export async function runScan<T>(req: ScanRequest): Promise<ScanResult<T>> {
         break;
       case "usageSnapshotRefresh":
         payload = await refreshUsageSnapshot();
+        break;
+      case "breakdownRollups":
+        payload = await refreshBreakdownRollups(typeof req.budgetMs === "number" && req.budgetMs > 0 ? { budgetMs: req.budgetMs } : {});
         break;
       case "limits":
         payload = await limitsEnvelope(cache, req.tool, req.identity, req.maxAgeS ?? 45, req.noCache === true);

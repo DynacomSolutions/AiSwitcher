@@ -40,6 +40,7 @@ test("the observer shares reads, ignores transport timestamps and sends changed 
     "usage-series": unchanged,
     "gateway-usage": unchanged,
     "usage-projects": unchanged,
+    "usage-breakdown": unchanged,
     "auto-reset": { load: () => ({ lastClaim: { status: claim } }), intervalMs: 1_000 },
   }, stop.signal);
   const app = new Hono().get("/events", (c) => events.stream(c));
@@ -179,6 +180,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     "usage-series": source,
     "gateway-usage": source,
     "usage-projects": source,
+    "usage-breakdown": source,
     "auto-reset": source,
   });
   const app = new Hono().get("/events", (c) => events.stream(c));
@@ -187,7 +189,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     expect(await readFrame(initial)).toBe("event: ready\ndata: {}\n\n");
     const firstPass = await events.read("limits");
     expect(firstPass).toMatchObject({});
-    expect(calls).toBe(7);
+    expect(calls).toBe(8);
     time += 25_000;
     expect(await readFrame(initial)).toBe("event: rollover\ndata: {}\n\n");
     expect((await initial.read()).done).toBe(true);
@@ -196,7 +198,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     try {
       expect(await readFrame(next)).toBe("event: ready\ndata: {}\n\n");
       expect(await events.read("limits")).toMatchObject({ cached: true });
-      expect(calls).toBe(7);
+      expect(calls).toBe(8);
     } finally {
       await next.cancel();
     }
@@ -217,6 +219,7 @@ test("a mutation during a read shares one replacement and no caller receives the
     "usage-series": unchanged,
     "gateway-usage": unchanged,
     "usage-projects": unchanged,
+    "usage-breakdown": unchanged,
     "auto-reset": unchanged,
   });
   const before = events.read("limits");

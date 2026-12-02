@@ -8,6 +8,9 @@ import {
   terminateScanProcess,
   usageSnapshotRefreshTimeoutMs,
   waitForUsageSnapshotJobs,
+  breakdownRollupTimeoutMs,
+  runBreakdownRollupTick,
+  withLowPriority,
 } from "../../src/server/workers.ts";
 
 /**
@@ -227,6 +230,72 @@ describe("ConcurrencyLimiter", () => {
     await expect(limiter.run(async () => "also should not run")).rejects.toThrow("scan worker is stopping");
     finish();
     await active;
+  });
+});
+
+describe("breakdown rollup child", () => {
+  const gate = () => {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => { release = resolve; });
+    return { promise, release };
+  };
+
+  test("nice and ionice go in front of the command, each only when its binary exists", () => {
+    const both = withLowPriority(["setsid", "ais"], (name) => `/usr/bin/${name}`);
+    expect(both).toEqual(["/usr/bin/ionice", "-c3", "-t", "/usr/bin/nice", "-n", "19", "setsid", "ais"]);
+    expect(withLowPriority(["ais"], (name) => (name === "nice" ? "/usr/bin/nice" : null))).toEqual(["/usr/bin/nice", "-n", "19", "ais"]);
+    expect(withLowPriority(["ais"], () => null)).toEqual(["ais"]);
+    // ionice alone, with -t so a refused I/O class (a container without the right) does not stop the rollup.
+    expect(withLowPriority(["ais"], (name) => (name === "ionice" ? "/usr/bin/ionice" : null))).toEqual(["/usr/bin/ionice", "-c3", "-t", "ais"]);
+  });
+
+  test("the shared limiter keeps its plain FIFO behaviour: a held slot delays every later job in order", async () => {
+    const limiter = new ConcurrencyLimiter(1);
+    const order: string[] = [];
+    const hold = gate();
+    const running = limiter.run(async () => { await hold.promise; });
+    const next = ["limits", "usage", "sessions"].map((name) => limiter.run(async () => { order.push(name); }));
+    await Bun.sleep(3);
+    expect(order).toEqual([]);
+    hold.release();
+    await Promise.all([running, ...next]);
+    expect(order).toEqual(["limits", "usage", "sessions"]);
+  });
+
+  test("the tick asks for one background child (own slot) with a budget and a hard deadline", async () => {
+    const calls: Array<{ kind: string; params: unknown; timeout: number; options: unknown }> = [];
+    await runBreakdownRollupTick((async (kind: string, params: unknown, timeout: number, options?: unknown) => {
+      calls.push({ kind, params, timeout, options });
+      return { ok: true };
+    }) as never);
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.kind).toBe("breakdownRollups");
+    expect(calls[0]!.options).toEqual({ background: true });
+    expect(calls[0]!.timeout).toBe(breakdownRollupTimeoutMs());
+    expect((calls[0]!.params as { budgetMs: number }).budgetMs).toBeLessThan(calls[0]!.timeout);
+  });
+
+  test("a rollup tick in flight is not started twice and does not hold the source or drain schedule", async () => {
+    const jobs: { source?: Promise<void>; breakdown?: Promise<unknown>; rollups?: Promise<unknown> } = {};
+    const hold = gate();
+    let rollupStarts = 0;
+    let sourceStarts = 0;
+    const schedule = () => scheduleUsageSnapshotJobs(jobs,
+      async () => { sourceStarts++; },
+      async () => 0,
+      async () => { rollupStarts++; await hold.promise; });
+    schedule();
+    await Bun.sleep(2);
+    schedule();
+    await Bun.sleep(2);
+    expect(rollupStarts).toBe(1);
+    expect(sourceStarts).toBe(2);
+    hold.release();
+    await waitForUsageSnapshotJobs(jobs);
+    expect(jobs.rollups).toBeUndefined();
+    schedule();
+    await waitForUsageSnapshotJobs(jobs);
+    expect(rollupStarts).toBe(2);
   });
 });
 
