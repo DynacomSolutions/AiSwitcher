@@ -145,6 +145,13 @@ export function appLeftOut(rows: readonly CubeRow[], filter: CubeFilter): number
   return totalsOf(filterCube(rows, { ...filter, apps: undefined }).filter((r) => r.app === null)).tokens;
 }
 
+/** Tokens that an active date-range filter leaves out because the row has no date (legacy host snapshot). Null when no date range is active or none are left out. */
+export function undatedLeftOut(rows: readonly CubeRow[], filter: CubeFilter): number | null {
+  if (filter.from === undefined && filter.to === undefined) return null;
+  const tokens = totalsOf(filterCube(rows, { ...filter, from: undefined, to: undefined }).filter((r) => r.day === null)).tokens;
+  return tokens > 0 ? tokens : null;
+}
+
 export interface ChartBucket {
   key: string;
   /** Value per series key. */
@@ -179,6 +186,7 @@ export function buildChartData(rows: readonly CubeRow[], by: BucketGranularity, 
   const coarse = new Set<string>();
   const totals = new Map<string, number>();
   for (const r of rows) {
+    if (r.day === null) continue;
     const value = metric === "cost" ? (r.costKind === "real" ? 0 : r.cost) : r.input + r.output + r.cacheRead + r.cacheWrite;
     if (!Number.isFinite(value) || value === 0) continue;
     const key = bucketStart(r.day, by);
@@ -232,6 +240,7 @@ export interface UsageView {
   models: ModelRow[];
   modelLeftOut: number | null;
   appLeftOut: number | null;
+  undatedLeftOut: number | null;
   noModelLabel: string;
 }
 
@@ -246,6 +255,7 @@ export function buildUsageView(cube: DecodedCube, state: UsageState, tree: Accou
     models: modelRows(rows, cube.noModelLabel),
     modelLeftOut: modelLeftOut(cube.rows, filter),
     appLeftOut: appLeftOut(cube.rows, filter),
+    undatedLeftOut: undatedLeftOut(cube.rows, filter),
     noModelLabel: cube.noModelLabel,
   };
 }

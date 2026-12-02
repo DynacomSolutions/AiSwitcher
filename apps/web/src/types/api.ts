@@ -1450,7 +1450,7 @@ export interface UsageSeriesResponse {
   gatewayAppGrain: boolean;
   segments: UsageSeriesSegment[];
   rows: number;
-  /** Each name column holds an index into its list. -1 means null (pool, app, consumer, model). */
+  /** Each name column holds an index into its list. -1 means null (day, pool, app, consumer, model). */
   dict: {
     day: string[];
     provider: string[];
