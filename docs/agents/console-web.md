@@ -200,10 +200,30 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `ready|stale|building|missing`; `status.json` in the rollup folder carries stale and failed marks. Answers are capped at
   100,000 rows (coarser grain, then `truncated`). The answer has an `ETag` and honours `If-None-Match`. The `usage-breakdown`
   console topic (file stats only, 20 s) fires when a rollup or the status file is rewritten, so the page revalidates the series
-  instead of polling. The rollup refresh runs in its own background scan child (own slot outside the shared limiter, nice and ionice), not in this process. The series request itself reads rollup files synchronously in this process (measured in `usage-tokscale.md`: 21 ms for a 10,000 file identity, about 0.5 s for 20 identities cold); repeats are served from a small cache by ETag. Sources that no longer exist keep their contribution, so all time never shrinks. The web page still reads the
-  old endpoint until the redesign page change lands; `apps/web/src/types/api.ts` only mirrors the new response type. Tests of
+  instead of polling. The rollup refresh runs in its own background scan child (own slot outside the shared limiter, nice and ionice), not in this process. The series request itself reads rollup files synchronously in this process (measured in `usage-tokscale.md`: 21 ms for a 10,000 file identity, about 0.5 s for 20 identities cold); repeats are served from a small cache by ETag. Sources that no longer exist keep their contribution, so all time never shrinks. The Breakdown page reads this endpoint (next entry); the old `GET /api/usage/breakdown` stays for the CLI. Tests of
   this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
   `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
+
+- Breakdown page on the daily rollup (2 Dec 2026, redesign phase 4): `pages/breakdown.tsx` reads `GET /api/usage/breakdown/series` through
+  `useBreakdownSeriesQuery`: ONE read per server filter set (identity set, pool set, tool, `from`), SWR with `keepPreviousData`, no polling.
+  The SSE topic `usage-breakdown` invalidates the key prefix `breakdown-series` (the only topic that matches by prefix, because the key
+  carries its filter set). The page asks for `group=name` (the identity and model columns are not needed). Kind, bucketing, metric and the
+  top consumers ranking run on the client (`lib/breakdown-view.ts`, pure, tests in `test/web/breakdown-view.test.ts`), so a kind, metric or
+  granularity change makes no request. Defaults: period "All time" and nothing selected, which means all accounts, pools and retired
+  identities. Filters (`useUrlState(BREAKDOWN_SCHEMA)`, query string, history replace, defaults removed): `tool`, `kind`, `identity`, `pool`
+  (tree tokens; a pool tick is its members), `since`, `g`, `metric` (cost, tokens, calls) and the chart range `from`, `to`. The tab is the path
+  segment `/breakdown/:tab?` (overview, consumers). The identity tree only offers claude and codex (`breakdownTree`); the period "Last N
+  days" becomes the server `from`. Old links `?days=N` and `?identity=<name>` or `<tool>:<name>` are rewritten once to the new keys
+  (`mapLegacyBreakdownParams`, history replace; a bare name waits for the tree and is dropped when unknown). The chart is the shared
+  `TimeSeriesChart`, stacked by kind (chat, mcp, edit, web, tool). The server grain can be coarser than day (size cap): the page then
+  disables the finer granularity buttons. Rows with no date (all time only) count in the cards and table, not in the chart, and a note says so.
+  Honest states live in one reserved note slot (`seriesStatus`, `statusText`): `building` (first rollup, with the accounts already known),
+  `stale` with `filesBehind`, `failedSince`, `filesRetained`, and the server notes. A first build with no rows shows "Building the first
+  rollup", never "No usage" and never a zero. The summary cards keep the "estimate" label and the first card holds the period total with a
+  `SegmentBar` share by kind. The page drops, against the old endpoint: the per-project rows (the rollup has none), `lastUsedAt` per
+  row, `filesRead` and the 7/30/90 day cap. The old `getBreakdown` web call is gone; the server route stays for the CLI.
+  `useUrlState` now reads the latest query string from a ref, not the render copy, so a chart timer or two quick clicks cannot write over a newer query.
+  E2E: `apps/web/test/breakdown.e2e.ts` (also in `test:e2e:web`).
 
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider

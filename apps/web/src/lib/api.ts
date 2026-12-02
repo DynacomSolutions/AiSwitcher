@@ -4,7 +4,7 @@ import type {
   AuthEntry,
   AuthRefreshResponse,
   AuthResponse,
-  BreakdownResponse,
+  BreakdownSeriesResponse,
   UsageProjectsResponse,
   AddGatewayIdentityBody,
   AddGatewayIdentityResponse,
@@ -254,12 +254,8 @@ export const api = {
   revokeBrowser: (name: string) =>
     request<{ ok: true }>(`/api/browsers/${encodeURIComponent(name)}/revoke`, { method: "POST" }),
 
-  getBreakdown: (identity?: string, tool?: string, days?: number) =>
-    request<BreakdownResponse>(withParams("/api/usage/breakdown", {
-      identity,
-      tool,
-      days: days !== undefined ? String(days) : undefined,
-    })),
+  getBreakdownSeries: (params: Record<string, string>, signal?: AbortSignal) =>
+    request<BreakdownSeriesResponse>(withParams("/api/usage/breakdown/series", params), { signal }),
 
   getUsageProjects: (signal?: AbortSignal) => request<UsageProjectsResponse>("/api/usage/projects", { signal }),
 
