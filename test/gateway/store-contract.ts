@@ -289,6 +289,39 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect((await s.usageBySession(since, new Date("2026-11-02T04:00:00.000Z"), { includeFailedOnly: true })).map((r) => [r.identity, r.failedRequests, r.lastTs])).toEqual([["m1", 0, "2026-11-02T01:00:00.000Z"], ["m2", 1, "2026-11-02T02:00:00.000Z"], ["m1", 1, "2026-11-02T03:00:00.000Z"]]);
   });
 
+  test("the daily tool rollup attributes a request with 3 names, keeps null tool columns under conversation and rolls up idempotently", async () => {
+    const s = await makeStore();
+    const zone = "Asia/Bangkok";
+    const now = new Date("2026-11-04T05:00:00.000Z");
+    await s.appendUsage([
+      // 18:00 UTC is already 2026-11-03 in Bangkok. Prompt 100 + 20 + 5; output 10 splits 4 3 3 over three names.
+      { ...row("a", "2026-11-02T18:00:00.000Z", 100, 10), identity: "m1", model: "ma", cacheReadTokens: 20, cacheWriteTokens: 5, estCostUsd: 1, toolCalls: 3, toolNames: ["Edit", "Bash", "mcp__srv__lookup"], toolErrors: 1 },
+      // Before migration 0023: no tool columns, so conversation only.
+      { ...row("a", "2026-11-02T05:00:00.000Z", 7, 8), identity: "m1", model: "ma", estCostUsd: 0.5 },
+      // A tool-free request after 0023 (0 calls).
+      { ...row("b", "2026-11-03T02:00:00.000Z", 3, 4), identity: "m1", model: "ma", estCostUsd: 0.25, toolCalls: 0 },
+    ]);
+    await s.rollupToolsDaily(zone, { now });
+    await s.rollupToolsDaily(zone, { now });
+    const view = (await s.usageToolsDaily({}, zone))!;
+    expect(view.zone).toBe(zone);
+    expect(view.toolDataFrom).toBe("2026-11-03");
+    const text = (d: string) => view.rows.filter((r) => r.day === d).map((r) => `${r.app}/${r.kind}/${r.name}/in${r.inputTokens}/out${r.outputTokens}/calls${r.toolCalls}/err${r.toolErrors}`).sort();
+    expect(text("2026-11-02")).toEqual(["a/conversation//in7/out8/calls0/err0"]);
+    expect(text("2026-11-03")).toEqual([
+      "a/conversation//in100/out0/calls0/err0",
+      "a/edit/Edit/in0/out3/calls1/err0",
+      "a/mcp/mcp__srv__lookup/in0/out3/calls1/err0",
+      "a/tool/(unattributed)/in0/out0/calls0/err1",
+      "a/tool/Bash/in0/out4/calls1/err0",
+      "b/conversation//in3/out4/calls0/err0",
+    ].sort());
+    const sumOf = (k: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "toolCalls") => view.rows.reduce((n, r) => n + r[k], 0);
+    expect([sumOf("inputTokens"), sumOf("outputTokens"), sumOf("cacheReadTokens"), sumOf("cacheWriteTokens"), sumOf("toolCalls")]).toEqual([110, 22, 20, 5, 3]);
+    expect((await s.usageToolsDaily({ identity: "nobody" }, zone))!.rows).toEqual([]);
+    expect((await s.usageToolsDaily({ from: "2026-11-03", app: "b" }, zone))!.rows.map((r) => r.app)).toEqual(["b"]);
+  });
+
   test("usageByModelDaily buckets per day in the zone, sums apps, prices null costs and bounds the window", async () => {
     const s = await makeStore();
     await s.appendUsage([

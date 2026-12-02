@@ -9,7 +9,7 @@ import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { consumerOf } from "../../src/gateway/types.ts";
+import { consumerOf, type UsageRow } from "../../src/gateway/types.ts";
 import { generateToken, verifyToken } from "../../src/gateway/tokens.ts";
 import { browserStoreContract } from "./browser-store-contract.ts";
 import { storeContract } from "./store-contract.ts";
@@ -78,6 +78,8 @@ if (!url && process.env.CI && !optOut) {
       await sql`DROP TABLE IF EXISTS gateway_refresh_journal CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_history CASCADE`;
       await sql`DROP TABLE IF EXISTS usage_readings CASCADE`;
+      await sql`DROP TABLE IF EXISTS gateway_usage_tools_daily CASCADE`;
+      await sql`DROP TABLE IF EXISTS gateway_usage_tools_state CASCADE`;
       // The continuous aggregate depends on the hypertable, so it goes first.
       await sql`DROP MATERIALIZED VIEW IF EXISTS gateway_usage_15m CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage CASCADE`;
@@ -789,6 +791,110 @@ if (!url && process.env.CI && !optOut) {
       } finally {
         cache.stop();
       }
+    });
+  });
+
+  describe("daily tool rollup", () => {
+    const ZONE = "Asia/Bangkok";
+    const NOW = new Date("2026-11-20T05:00:00.000Z");
+    const base = { cacheReadTokens: 0, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false, provider: "claude" as const };
+    const at = (daysAgo: number, hour = 3) => new Date(Date.UTC(2026, 10, 20 - daysAgo, hour)).toISOString();
+    const seed = (): UsageRow[] => {
+      const rows: UsageRow[] = [];
+      for (let d = 0; d < 20; d += 1) {
+        // Before the tool columns: a plain row, no tool fields.
+        if (d >= 15) rows.push({ ...base, ts: at(d), app: "web", identity: "m1", model: "ma", inputTokens: 10 + d, outputTokens: 5, cacheReadTokens: 2, estCostUsd: 0.1 });
+        else {
+          rows.push({ ...base, ts: at(d), app: "web", identity: "m1", model: "ma", inputTokens: 10 + d, outputTokens: 10, cacheReadTokens: 3, cacheWriteTokens: 1, estCostUsd: 0.2, toolCalls: 3, toolNames: ["Edit", "Bash", "mcp__srv__lookup"], toolErrors: d % 2 });
+          rows.push({ ...base, ts: at(d, 8), app: "other", identity: "m2", model: null as unknown as undefined, inputTokens: 4, outputTokens: 6, toolCalls: 0 });
+          rows.push({ ...base, ts: at(d, 9), app: "web", identity: "m1", model: "ma", inputTokens: 1, outputTokens: 9, toolCalls: 4, toolNames: ["Bash"] });
+        }
+      }
+      return rows;
+    };
+    const norm = (rows: unknown[]) => JSON.stringify((rows as Array<Record<string, unknown>>).map((r) => JSON.stringify({ ...r, estCostUsd: Math.round(Number(r.estCostUsd) * 1e6) / 1e6 })).sort());
+
+    test("the rollup equals the raw sums, matches the memory store and is idempotent", async () => {
+      const s = await fresh();
+      const rows = seed();
+      await s.appendUsage(rows);
+      expect((await s.rollupToolsDaily(ZONE, { now: NOW })).skipped).toBe(false);
+      const first = (await s.usageToolsDaily({}, ZONE))!;
+      await s.rollupToolsDaily(ZONE, { now: NOW });
+      const second = (await s.usageToolsDaily({}, ZONE))!;
+      expect(norm(second.rows)).toBe(norm(first.rows));
+      const sum = (k: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "toolCalls" | "toolErrors") => first.rows.reduce((n, r) => n + r[k], 0);
+      const raw = (f: (r: UsageRow) => number) => rows.reduce((n, r) => n + f(r), 0);
+      expect(sum("inputTokens")).toBe(raw((r) => r.inputTokens));
+      expect(sum("outputTokens")).toBe(raw((r) => r.outputTokens));
+      expect(sum("cacheReadTokens")).toBe(raw((r) => r.cacheReadTokens));
+      expect(sum("cacheWriteTokens")).toBe(raw((r) => r.cacheWriteTokens));
+      expect(sum("toolCalls")).toBe(raw((r) => r.toolCalls ?? 0));
+      expect(sum("toolErrors")).toBe(raw((r) => r.toolErrors ?? 0));
+      // Rows from before the tool columns (the oldest 5 days) are conversation only.
+      expect(first.rows.filter((r) => r.day <= "2026-11-05").every((r) => r.kind === "conversation")).toBe(true);
+      expect(first.toolDataFrom).toBe("2026-11-06");
+      // A request with 3 names: day 2026-11-20 holds Bash 4 + 2 (shared with the one-name request), Edit 3, lookup 3 of 10 output tokens.
+      const today = first.rows.filter((r) => r.day === "2026-11-20" && r.app === "web");
+      const out = (name: string) => today.find((r) => r.name === name)?.outputTokens;
+      expect([out("Edit"), out("mcp__srv__lookup"), out("Bash")]).toEqual([3, 3, 4 + 9]);
+      const memory = new MemoryGatewayStore();
+      await memory.appendUsage(rows);
+      expect(norm((await memory.usageToolsDaily({}, ZONE))!.rows)).toBe(norm(first.rows));
+    });
+
+    test("catch-up after downtime continues from the stored position and ends in the same rows", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      const partial = await s.rollupToolsDaily(ZONE, { now: NOW, chunkDays: 7, maxChunks: 1 });
+      expect(partial).toMatchObject({ chunks: 1, behind: true });
+      const half = (await s.usageToolsDaily({}, ZONE))!;
+      expect(half.rolledThrough < "2026-11-21").toBe(true);
+      let guard = 0;
+      while ((await s.rollupToolsDaily(ZONE, { now: NOW, chunkDays: 7, maxChunks: 1 })).behind && guard++ < 10) { /* keep going */ }
+      const full = (await s.usageToolsDaily({}, ZONE))!;
+      expect(full.rolledThrough).toBe("2026-11-21");
+      const once = await fresh();
+      await once.appendUsage(seed());
+      await once.rollupToolsDaily(ZONE, { now: NOW });
+      expect(norm(full.rows)).toBe(norm((await once.usageToolsDaily({}, ZONE))!.rows));
+    });
+
+    test("a late row in the trailing days shows after the next run, and the repair option reaches older days", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      await s.rollupToolsDaily(ZONE, { now: NOW });
+      const before = (await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0);
+      await s.appendUsage([{ ...base, ts: at(1), app: "web", identity: "m1", model: "ma", inputTokens: 1000, outputTokens: 0, toolCalls: 0 }]);
+      await s.rollupToolsDaily(ZONE, { now: NOW });
+      expect((await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(before + 1000);
+      await s.appendUsage([{ ...base, ts: at(12), app: "web", identity: "m1", model: "ma", inputTokens: 500, outputTokens: 0, toolCalls: 0 }]);
+      await s.rollupToolsDaily(ZONE, { now: NOW });
+      expect((await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(before + 1000);
+      await s.rollupToolsDaily(ZONE, { now: NOW, from: "2026-11-01" });
+      expect((await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(before + 1500);
+    });
+
+    test("two replicas at once never double a row, and a changed zone rebuilds", async () => {
+      const a = await fresh();
+      const b = new PgGatewayStore(url as string);
+      stores.push(b);
+      await a.appendUsage(seed());
+      await Promise.all([a.rollupToolsDaily(ZONE, { now: NOW }), b.rollupToolsDaily(ZONE, { now: NOW })]);
+      await a.rollupToolsDaily(ZONE, { now: NOW });
+      const rows = (await a.usageToolsDaily({}, ZONE))!.rows;
+      expect(rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(seed().reduce((n, r) => n + r.inputTokens, 0));
+      const utc = await a.rollupToolsDaily("UTC", { now: NOW });
+      expect(utc.skipped).toBe(false);
+      const view = (await a.usageToolsDaily({}, "UTC"))!;
+      expect(view.zone).toBe("UTC");
+      expect(view.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(seed().reduce((n, r) => n + r.inputTokens, 0));
+    });
+
+    test("an empty ledger rolls up nothing and the read answers undefined", async () => {
+      const s = await fresh();
+      expect(await s.rollupToolsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 0, rolledThrough: null });
+      expect(await s.usageToolsDaily({}, ZONE)).toBeUndefined();
     });
   });
 

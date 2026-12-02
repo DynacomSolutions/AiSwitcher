@@ -58,6 +58,8 @@ export interface AdminDeps {
   readStore?: GatewayStore;
   adminToken: string;
   now(): Date;
+  /** The IANA zone the daily tool rollup cuts its days in (default UTC). Must equal the zone the console reads the usage cube in. */
+  toolsZone?: string;
   /** Most sessions `GET /usage/sessions` lists (default 1000). Tests lower it. */
   maxSessionRows?: number;
   overlapMs?: number;
@@ -870,6 +872,36 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
     const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) })) : found;
     return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
+  });
+
+  // Daily tool rollup built by the gateway pod from the ledger (tools-rollup-pg.ts). One row per day, app, provider, identity, model, kind
+  // and name, in the rollup zone. ESTIMATES: the ledger keeps distinct tool names per request, so per-name calls are a lower bound.
+  // `from` and `to` are inclusive days (YYYY-MM-DD in the rollup zone); filters: app, provider, identity. 503 until the rollup has run once.
+  hono.get("/usage/tools/daily", async (c) => {
+    const day = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return validDay(v) ? v : null;
+    };
+    const from = day("from");
+    const to = day("to");
+    if (from === null) return err(400, "from must be YYYY-MM-DD");
+    if (to === null) return err(400, "to must be YYYY-MM-DD");
+    if (from !== undefined && to !== undefined && from > to) return err(400, "from is after to");
+    const provider = c.req.query("provider");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    const text = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return v !== "" && v.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(v) ? v : null;
+    };
+    const appName = text("app");
+    const identity = text("identity");
+    if (appName === null) return err(400, "app must be 1 to 256 characters with no control character");
+    if (identity === null) return err(400, "identity must be 1 to 256 characters with no control character");
+    const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}) }, deps.toolsZone ?? "UTC");
+    if (!view) return err(503, "the tool rollup has not run yet");
+    return c.json({ ...view, estimate: true });
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

@@ -14,6 +14,7 @@ import { HomeMirror } from "./home-mirror.ts";
 import { importHome, STORE_META_PATH } from "./home-import.ts";
 import { PgHomeStore } from "./home-store.ts";
 import { PgLeader } from "./pg-leader.ts";
+import { usageDayZoneFromEnv } from "./tools-rollup.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
@@ -212,6 +213,9 @@ export interface GatewayHooks {
   pingMs?: number;
   /** How often every replica re-reads its logins for the expiry, lifetime and revoked gauges (default 60 s). */
   gaugeMs?: number;
+  /** Interval of the daily tool rollup tick (default 5 minutes) and the delay of its first run (default 20 s). */
+  toolsRollupMs?: number;
+  toolsRollupFirstMs?: number;
   /** Credential store follow interval (default 5 s). */
   storePollMs?: number;
   /** Leader election interval (default 10 s). */
@@ -1358,8 +1362,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // The renewal list must not look complete when a registry could not be read: the strict list throws, and the admin route answers 503.
   const renewalAccounts = hooks.keepAliveAccounts ?? ((tool: string) => listGatewayManagedAccountsStrict(undefined, tool));
   const modelsCheckCache = createModelsCheckCache();
+  const toolsZone = usageDayZoneFromEnv(process.env);
   const admin = createAdminApp({
     store,
+    toolsZone,
     autoReset: autoResetConfig,
     resetLog: resetLogger,
     resetLogStore,
@@ -2067,6 +2073,24 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     const bindings = (await store.listBrowserBindings()).filter((b) => b.state === "active").map((b) => ({ name: b.name, since: Date.parse(b.createdAt) })).filter((b) => !Number.isNaN(b.since));
     await chat?.broker.retryStaleChats(bindings);
   };
+  // Daily tool rollup: the leader recomputes the last days from the ledger every 5 minutes and catches up after downtime.
+  // Every call is idempotent and takes a database lock, so a second replica or a leader change never doubles a row.
+  let toolsRollupRunning = false;
+  const toolsRollupTick = async (): Promise<void> => {
+    if (toolsRollupRunning || draining || !warmed || (leader && !leader.isLeader())) return;
+    toolsRollupRunning = true;
+    try {
+      await store.rollupToolsDaily(toolsZone);
+    } catch (err) {
+      console.warn(`gateway: tool rollup failed, the next tick retries (${describe(err)})`);
+    } finally {
+      toolsRollupRunning = false;
+    }
+  };
+  const toolsRollupTimer = setInterval(() => void toolsRollupTick(), hooks.toolsRollupMs ?? 300_000);
+  toolsRollupTimer.unref?.();
+  setTimeout(() => void toolsRollupTick(), hooks.toolsRollupFirstMs ?? 20_000).unref?.();
+
   const pruneTimer = setInterval(() => {
     if (!warmed || draining) return;
     pruneJournal();
@@ -2105,6 +2129,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       clearInterval(geminiKeepAliveTimer);
       clearInterval(gaugeTimer);
       clearInterval(pruneTimer);
+      clearInterval(toolsRollupTimer);
       clearInterval(pingTimer);
       clearTimeout(connectTimer);
       await connectAttempt?.catch(() => undefined);
