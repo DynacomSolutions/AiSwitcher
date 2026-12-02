@@ -314,6 +314,22 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(utc.reduce((n, r) => n + r.inputTokens, 0)).toBe(total);
   });
 
+  test("usageByModelDaily byApp keeps apps apart, sums to the default read and leaves the default rows without an app", async () => {
+    const s = await makeStore();
+    await s.appendUsage([
+      { ...row("a", "2026-11-02T01:00:00.000Z", 10, 20), identity: "m1", model: "ma", estCostUsd: 0.5 },
+      { ...row("b", "2026-11-02T03:00:00.000Z", 3, 4), identity: "m1", model: "ma", estCostUsd: 0.25 },
+      { ...row("b", "2026-11-02T04:00:00.000Z", 1, 1), identity: "m1", estCostUsd: 0.1 },
+    ]);
+    const since = new Date("2026-11-02T00:00:00.000Z");
+    const summed = await s.usageByModelDaily(since, undefined, "UTC");
+    const byApp = await s.usageByModelDaily(since, undefined, "UTC", true);
+    expect(summed.every((r) => r.app === undefined)).toBe(true);
+    expect(byApp.map((r) => `${r.app}/${r.model}/${r.inputTokens}`)).toEqual(["a/ma/10", "b/ma/3", "b/null/1"]);
+    const sumOf = (rows: typeof summed, k: "inputTokens" | "outputTokens" | "estCostUsd" | "requests") => rows.reduce((n, r) => n + r[k], 0);
+    for (const k of ["inputTokens", "outputTokens", "estCostUsd", "requests"] as const) expect(sumOf(byApp, k)).toBeCloseTo(sumOf(summed, k), 9);
+  });
+
   test("usage history: a generation replaces itself exactly, a new generation adds rows and becomes latest, nothing is deleted", async () => {
     const s = await makeStore();
     const G1 = "2026-11-18T10:00:00.000Z";

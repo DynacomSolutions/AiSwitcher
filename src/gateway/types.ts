@@ -180,12 +180,16 @@ export interface SessionUsageTotals {
   all: SessionUsageTotal;
 }
 
-/** Ledger totals for one day, provider, identity and model (the admin `GET /usage/models/daily` row). Apps are summed. */
+/** Ledger totals for one day, provider, identity and model (the admin `GET /usage/models/daily` row). Apps are summed unless the read asks `by=app`. */
 export interface ModelDailyUsageRow {
   /** Calendar day "YYYY-MM-DD" in the zone the request named. */
   day: string;
   provider: string;
   identity: string;
+  /** The gateway key. Set only on a `by=app` read; absent when apps are summed. */
+  app?: string;
+  /** The app group of the key. Set by the admin route on a `by=app` read only. */
+  consumer?: string;
   model: string | null;
   inputTokens: number;
   outputTokens: number;
