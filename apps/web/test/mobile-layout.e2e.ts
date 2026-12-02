@@ -1456,7 +1456,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       expect(await measure()).toEqual(before);
       const metrics = await page.eval<{ scrollWidth: number; clientWidth: number }>(MEASURE);
       expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
-      expect(await page.eval<boolean>("window.__aisLiveCard === document.querySelector('main [data-slot=card]')")).toBe(true);
+      expect(await page.eval<boolean>(`window.__aisLiveCard === document.querySelector('main [data-key="codex/fixture-codex"][data-slot="card"]')`)).toBe(true);
     };
     const capture = async (label: string) => {
       if (!evidence) return;
@@ -1465,11 +1465,12 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     };
     try {
       await open("/identities?provider=codex");
+      await waitText("Reset and pool notifications");
       await waitText("Reset credits: 2 Full");
       await waitText("70%");
       await page.eval("document.fonts.ready.then(() => true)");
       const before = await measure();
-      expect(before).toHaveLength(4);
+      expect(before).toHaveLength(5);
       console.log(`Console limits at ${viewport.width}px: ${JSON.stringify(before)}`);
       if (liveBaseline) {
         expect(await page.eval("window.__aisLive.calls['/api/events'] ?? 0")).toBe(0);
@@ -1479,7 +1480,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
 
       await waitCalls("/api/events", 1);
       expect(await page.eval(`!!document.querySelector(${JSON.stringify(help)})`)).toBe(true);
-      await page.eval("window.__aisLiveCard = document.querySelector('main [data-slot=card]'); window.__aisLive.ready()");
+      await page.eval(`window.__aisLiveCard = document.querySelector('main [data-key="codex/fixture-codex"][data-slot="card"]'); window.__aisLive.ready()`);
       await waitFor("live connection", 5_000, () => page.eval<boolean>(`!document.querySelector(${JSON.stringify(help)})`));
 
       await setQuota(50, 1, "2026-11-27T08:05:00.000Z");
