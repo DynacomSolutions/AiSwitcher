@@ -57,6 +57,7 @@ import {
   gatewayWriteSubqKey,
   gatewayWriteZaiKey,
   listGatewayRegistries,
+  loadGatewayPoolRefs,
   refuseConsoleRefresh,
   type GatewayRegistryDeps,
 } from "./gateway-registry.ts";
@@ -65,7 +66,7 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
-import { loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
+import { loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
 import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favourites/metrics.ts";
@@ -302,6 +303,7 @@ async function loadUsageSeriesCube(deps: ConsoleAppDeps): Promise<UsageSeriesCub
 export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): WidgetService {
   // A gateway read that failed (for example a timeout) leaves the host rows only. Such a panel is kept for a short time.
   let limitsDegraded = false;
+  const gw: GatewayRegistryDeps = deps.gatewayRegistry ?? {};
   return new WidgetService({
     limits: () => loadLimitsPayload(deps, {}, 45, (view) => void (limitsDegraded = view === undefined || view.error !== undefined)),
     limitsDegraded: () => limitsDegraded,
@@ -312,6 +314,10 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
       const pools = [...(await (deps.poolKeys ?? registryPoolKeys)())].filter((k) => k.startsWith("claude/")).map((k) => k.slice("claude/".length));
       if (pools.length === 0) return undefined;
       return Promise.all(pools.map(async (pool) => ({ pool, rows: (await poolStatus({}, pool, { usage: true })).rows })));
+    },
+    pools: async () => {
+      if (deps.poolsUsage) return (await deps.poolsUsage()).pools;
+      return (await gatewayModeActive(gw)) ? loadGatewayPoolRefs(gw) : loadPoolRefs();
     },
     ...(deps.spendGuard ? { spendGuard: () => deps.spendGuard!.status() } : {}),
   }, () => new Date(), linkBase);
