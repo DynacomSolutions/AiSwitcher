@@ -65,7 +65,7 @@ function ExpandableText({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="text-[11px] text-muted-foreground underline-offset-2 hover:underline"
+          className="text-caption text-muted-foreground underline-offset-2 hover:underline"
         >
           {expanded ? "Show less" : "Show more"}
         </button>
@@ -82,9 +82,9 @@ function ToolCard({ turn }: { turn: TranscriptTurn }) {
     <div className="mr-auto w-[92%] rounded-lg border bg-card/60 py-1.5">
       <div className="flex items-center gap-1.5 px-2.5 pb-1">
         <Wrench aria-hidden className="size-3 text-muted-foreground" />
-        <span className="font-mono text-[11px] font-medium">{turn.toolName ?? "tool"}</span>
+        <span className="font-mono text-caption font-medium">{turn.toolName ?? "tool"}</span>
         {running ? <Loader2 aria-hidden className="size-3 animate-spin text-muted-foreground" /> : null}
-        <span className="ml-auto flex items-center gap-2 text-[10px] text-muted-foreground">
+        <span className="ml-auto flex items-center gap-2 text-caption text-muted-foreground">
           {turn.tokens !== undefined ? <span className="tabular-nums">{formatTokens(turn.tokens)} tok</span> : null}
           <TurnTime atMs={turn.atMs} />
         </span>
@@ -93,7 +93,7 @@ function ToolCard({ turn }: { turn: TranscriptTurn }) {
         <div className="px-2.5">
           <pre
             className={cn(
-              "overflow-hidden font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap text-muted-foreground",
+              "overflow-hidden font-mono text-caption leading-relaxed break-all whitespace-pre-wrap text-muted-foreground",
               !showArgs && longArgs && "max-h-10 [mask-image:linear-gradient(to_bottom,black_60%,transparent)]",
             )}
           >
@@ -103,7 +103,7 @@ function ToolCard({ turn }: { turn: TranscriptTurn }) {
             <button
               type="button"
               onClick={() => setShowArgs((v) => !v)}
-              className="text-[10px] text-muted-foreground underline-offset-2 hover:underline"
+              className="text-caption text-muted-foreground underline-offset-2 hover:underline"
             >
               {showArgs ? "Hide input" : "Full input"}
             </button>
@@ -112,7 +112,7 @@ function ToolCard({ turn }: { turn: TranscriptTurn }) {
       ) : null}
       {running ? null : (
         <div className="px-2.5 pt-1">
-          <ExpandableText text={turn.text} clampLines={6} className="font-mono text-[11px] leading-relaxed" />
+          <ExpandableText text={turn.text} clampLines={6} className="font-mono text-caption leading-relaxed" />
         </div>
       )}
     </div>
@@ -126,7 +126,7 @@ function Turn({ turn }: { turn: TranscriptTurn }) {
         <div className="max-w-[85%] break-words rounded-2xl rounded-br-sm bg-primary px-3.5 py-2 text-sm text-primary-foreground">
           <ExpandableText text={turn.text} clampLines={10} />
         </div>
-        <div className="mt-0.5 flex items-center gap-2 px-1 text-[10px] text-muted-foreground">
+        <div className="mt-0.5 flex items-center gap-2 px-1 text-caption text-muted-foreground">
           {turn.tokens !== undefined ? <span className="tabular-nums">{formatTokens(turn.tokens)} tok</span> : null}
           <TurnTime atMs={turn.atMs} />
         </div>
@@ -139,7 +139,7 @@ function Turn({ turn }: { turn: TranscriptTurn }) {
         <div className="max-w-[85%] break-words rounded-2xl rounded-bl-sm bg-muted px-3.5 py-2 text-sm">
           <ExpandableText text={turn.text} clampLines={12} />
         </div>
-        <div className="mt-0.5 flex items-center gap-2 px-1 text-[10px] text-muted-foreground">
+        <div className="mt-0.5 flex items-center gap-2 px-1 text-caption text-muted-foreground">
           {turn.tokens !== undefined ? <span className="tabular-nums">{formatTokens(turn.tokens)} tok</span> : null}
           <TurnTime atMs={turn.atMs} />
         </div>
@@ -282,7 +282,7 @@ export function SessionChat({
             </Button>
           </div>
           {transcript?.session.cwd ? (
-            <p className="truncate font-mono text-[11px] text-muted-foreground" title={transcript.session.cwd}>
+            <p className="truncate font-mono text-caption text-muted-foreground" title={transcript.session.cwd}>
               {transcript.session.cwd}
             </p>
           ) : null}

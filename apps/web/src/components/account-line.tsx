@@ -15,14 +15,14 @@ export function AccountLine({ account }: { account?: AccountInfo }) {
           {name}
         </span>
         {account.source === "gateway-member" ? (
-          <Badge variant="outline" className="text-[10px]">
+          <Badge variant="outline" className="text-caption">
             via gateway
           </Badge>
         ) : null}
       </div>
       {account.organization ? <div className="truncate text-muted-foreground">{account.organization}</div> : null}
       {account.logins && account.logins.length > 0 ? (
-        <div className="space-y-0.5 text-[11px] text-muted-foreground">
+        <div className="space-y-0.5 text-caption text-muted-foreground">
           {account.logins.map((l) => (
             <div key={l.provider} className="break-all">
               <ProviderLabel provider={l.provider} size={11} className="align-middle" />: {l.email ?? l.label ?? l.accountId ?? "-"}

@@ -121,7 +121,7 @@ function TopBar() {
         </div>
         <span className="truncate text-sm font-semibold tracking-tight">AIS Console</span>
         {status.data?.version ? (
-          <Badge variant="outline" className="hidden font-mono text-[10px] sm:inline-flex">
+          <Badge variant="outline" className="hidden font-mono text-caption sm:inline-flex">
             v{status.data.version}
           </Badge>
         ) : null}

@@ -792,7 +792,7 @@ function RegistryTable({ registry, authFor }: { registry: RegistryDto; authFor: 
                   ) : (
                     <div className="flex flex-wrap gap-1">
                       {(identity.aliases ?? []).map((alias) => (
-                        <Badge key={alias} variant="secondary" className="font-mono text-[10px]">
+                        <Badge key={alias} variant="secondary" className="font-mono text-caption">
                           {alias}
                         </Badge>
                       ))}
