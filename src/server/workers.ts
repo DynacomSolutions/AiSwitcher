@@ -20,6 +20,7 @@ import {
 import { defaultOpencodeProfileDbPath } from "../cli/usage/opencode-usage.ts";
 import { requestStaleUsageBreakdowns, refreshQueuedUsageBreakdowns } from "../cli/usage/breakdown-snapshot.ts";
 import { runBreakdownQuery } from "../cli/usage/breakdown.ts";
+import { breakdownRollupBudgetMs } from "../cli/usage/breakdown-daily.ts";
 
 /** Child-process runner for expensive scans. Every scan executes in a fresh
  * `ais __scan_worker` child (same entrypoint trick as the web daemon:
@@ -205,6 +206,20 @@ export async function runUsageSnapshotRefreshCycle(
 export interface UsageSnapshotScheduledJobs {
   source?: Promise<void>;
   breakdown?: Promise<unknown>;
+  /** The daily breakdown rollup job: one child process per tick at most, at low priority. */
+  rollups?: Promise<unknown>;
+}
+
+/** Hard ceiling of one rollup child: its own time budget, then room to finish the file it is on. */
+export function breakdownRollupTimeoutMs(): number {
+  return breakdownRollupBudgetMs() + 3 * 60_000;
+}
+
+/** One rollup run in a scan child at low priority. A failed or killed run leaves the rollups as they were. The next
+ * tick resumes, because the child saves per-file progress. */
+export async function runBreakdownRollupTick(run: typeof runScanIsolated): Promise<void> {
+  const result = await run("breakdownRollups", { budgetMs: breakdownRollupBudgetMs() }, breakdownRollupTimeoutMs(), { low: true });
+  if (!result.ok) console.warn("Breakdown rollup run did not complete", { status: result.status });
 }
 
 /** Start at most one source cycle and one drain. The drain waits for the
@@ -214,6 +229,7 @@ export function scheduleUsageSnapshotJobs(
   jobs: UsageSnapshotScheduledJobs,
   startSource: () => Promise<void>,
   startBreakdown: () => Promise<unknown>,
+  startRollups?: () => Promise<unknown>,
 ): void {
   if (!jobs.source) {
     let source!: Promise<void>;
@@ -233,10 +249,20 @@ export function scheduleUsageSnapshotJobs(
       });
     jobs.breakdown = breakdown;
   }
+  if (startRollups && !jobs.rollups) {
+    let rollups!: Promise<unknown>;
+    rollups = Promise.resolve()
+      .then(startRollups)
+      .catch(() => 0)
+      .finally(() => {
+        if (jobs.rollups === rollups) jobs.rollups = undefined;
+      });
+    jobs.rollups = rollups;
+  }
 }
 
 export async function waitForUsageSnapshotJobs(jobs: UsageSnapshotScheduledJobs): Promise<void> {
-  await Promise.allSettled([jobs.source, jobs.breakdown].filter((job): job is Promise<unknown> => job !== undefined));
+  await Promise.allSettled([jobs.source, jobs.breakdown, jobs.rollups].filter((job): job is Promise<unknown> => job !== undefined));
 }
 
 let warmed = false;
@@ -315,9 +341,8 @@ function scheduleUsageSnapshotRefresh(run: typeof runScanIsolated): void {
     () => runUsageSnapshotRefreshCycle(
       () => run("usageSnapshotRefresh", {}, usageSnapshotRefreshTimeoutMs()),
     ),
-    () => refreshQueuedUsageBreakdowns(
-        (query) => scanWorkerLimiter.run(() => runBreakdownQuery(query)),
-    ),
+    () => refreshQueuedUsageBreakdowns((query) => scanWorkerLimiter.run(() => runBreakdownQuery(query))),
+    () => runBreakdownRollupTick(run),
   );
 }
 
@@ -379,11 +404,12 @@ export async function runScanIsolated<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
+  options: { low?: boolean } = {},
 ): Promise<ScanResult<T>> {
   if (isCachedScanKind(kind)) {
     return cachedScan<T>(kind, params, timeoutMs);
   }
-  return spawnScanWorker<T>(kind, params, timeoutMs);
+  return spawnScanWorker<T>(kind, params, timeoutMs, options.low === true);
 }
 
 /** Caps how many async jobs run at once; extra callers queue FIFO for a
@@ -394,11 +420,13 @@ export class ConcurrencyLimiter {
   private active = 0;
   private stopped = false;
   private readonly queue: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+  /** Background jobs: they start only when no normal job waits, unless they have waited `agingMs`. */
+  private readonly lowQueue: Array<{ resolve: () => void; reject: (error: Error) => void; since: number }> = [];
 
-  constructor(private readonly limit: number) {}
+  constructor(private readonly limit: number, private readonly agingMs = LOW_PRIORITY_AGING_MS) {}
 
-  async run<T>(job: () => Promise<T>): Promise<T> {
-    await this.acquire();
+  async run<T>(job: () => Promise<T>, options: { low?: boolean } = {}): Promise<T> {
+    await this.acquire(options.low === true);
     scanMetric("active");
     try {
       return await job();
@@ -407,7 +435,7 @@ export class ConcurrencyLimiter {
     }
   }
 
-  private acquire(): Promise<void> {
+  private acquire(low: boolean): Promise<void> {
     if (this.stopped) return Promise.reject(new Error("scan worker is stopping"));
     if (this.active < this.limit) {
       this.active++;
@@ -415,11 +443,13 @@ export class ConcurrencyLimiter {
     }
     scanMetric("queued");
     return new Promise((resolve, reject) => {
-      this.queue.push({ resolve: () => {
+      const entry = { resolve: () => {
         scanMetric("queued", -1);
         this.active++;
         resolve();
-      }, reject });
+      }, reject };
+      if (low) this.lowQueue.push({ ...entry, since: Date.now() });
+      else this.queue.push(entry);
     });
   }
 
@@ -427,7 +457,7 @@ export class ConcurrencyLimiter {
     if (this.stopped) return;
     this.stopped = true;
     const error = new Error("scan worker is stopping");
-    for (const queued of this.queue.splice(0)) {
+    for (const queued of [...this.queue.splice(0), ...this.lowQueue.splice(0)]) {
       scanMetric("queued", -1);
       queued.reject(error);
     }
@@ -436,10 +466,15 @@ export class ConcurrencyLimiter {
   private release(): void {
     this.active--;
     scanMetric("active", -1);
-    const next = this.stopped ? undefined : this.queue.shift();
+    if (this.stopped) return;
+    const aged = this.lowQueue[0] !== undefined && Date.now() - this.lowQueue[0].since >= this.agingMs;
+    const next = aged ? this.lowQueue.shift() : this.queue.shift() ?? this.lowQueue.shift();
     if (next) next.resolve();
   }
 }
+
+/** A background job that waited this long goes before normal jobs, so it cannot starve. */
+const LOW_PRIORITY_AGING_MS = 10 * 60_000;
 
 /** Bounds how many `__scan_worker` children can run at once. Without this,
  * a burst of cache-missing requests (several identities/tools, several
@@ -530,8 +565,9 @@ async function spawnScanWorker<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
+  low = false,
 ): Promise<ScanResult<T>> {
-  return scanWorkerLimiter.run(() => spawnScanWorkerNow<T>(kind, params, timeoutMs));
+  return scanWorkerLimiter.run(() => spawnScanWorkerNow<T>(kind, params, timeoutMs), { low });
 }
 
 async function spawnScanWorkerNow<T>(

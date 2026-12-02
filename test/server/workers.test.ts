@@ -8,6 +8,8 @@ import {
   terminateScanProcess,
   usageSnapshotRefreshTimeoutMs,
   waitForUsageSnapshotJobs,
+  breakdownRollupTimeoutMs,
+  runBreakdownRollupTick,
 } from "../../src/server/workers.ts";
 
 /**
@@ -227,6 +229,90 @@ describe("ConcurrencyLimiter", () => {
     await expect(limiter.run(async () => "also should not run")).rejects.toThrow("scan worker is stopping");
     finish();
     await active;
+  });
+});
+
+describe("breakdown rollup priority", () => {
+  const gate = () => {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => { release = resolve; });
+    return { promise, release };
+  };
+
+  test("a slow rollup job delays a queued limits job by at most the one job that is running", async () => {
+    const limiter = new ConcurrencyLimiter(1);
+    const order: string[] = [];
+    const first = gate();
+    const running = limiter.run(async () => { order.push("rollup-1"); await first.promise; }, { low: true });
+    // Many more rollup jobs queue first, then a limits job and a usage job.
+    const queuedRollups = [2, 3, 4].map((n) => limiter.run(async () => { order.push(`rollup-${n}`); }, { low: true }));
+    const limits = limiter.run(async () => { order.push("limits"); });
+    const usage = limiter.run(async () => { order.push("usage"); });
+    await Bun.sleep(5);
+    expect(order).toEqual(["rollup-1"]);
+    first.release();
+    await Promise.all([running, limits, usage, ...queuedRollups]);
+    expect(order).toEqual(["rollup-1", "limits", "usage", "rollup-2", "rollup-3", "rollup-4"]);
+  });
+
+  test("a rollup job that waited past the aging time goes first, so it cannot starve", async () => {
+    const limiter = new ConcurrencyLimiter(1, 0);
+    const order: string[] = [];
+    const hold = gate();
+    const running = limiter.run(async () => { await hold.promise; });
+    const rollup = limiter.run(async () => { order.push("rollup"); }, { low: true });
+    const limits = limiter.run(async () => { order.push("limits"); });
+    await Bun.sleep(2);
+    hold.release();
+    await Promise.all([running, rollup, limits]);
+    expect(order).toEqual(["rollup", "limits"]);
+  });
+
+  test("stop rejects queued rollup jobs too", async () => {
+    const limiter = new ConcurrencyLimiter(1);
+    const hold = gate();
+    const running = limiter.run(async () => { await hold.promise; });
+    const queued = limiter.run(async () => "no", { low: true });
+    limiter.stop();
+    await expect(queued).rejects.toThrow("scan worker is stopping");
+    hold.release();
+    await running;
+  });
+
+  test("the tick asks for one low-priority child with a budget and a hard deadline", async () => {
+    const calls: Array<{ kind: string; params: unknown; timeout: number; options: unknown }> = [];
+    await runBreakdownRollupTick((async (kind: string, params: unknown, timeout: number, options?: unknown) => {
+      calls.push({ kind, params, timeout, options });
+      return { ok: true };
+    }) as never);
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.kind).toBe("breakdownRollups");
+    expect(calls[0]!.options).toEqual({ low: true });
+    expect(calls[0]!.timeout).toBe(breakdownRollupTimeoutMs());
+    expect((calls[0]!.params as { budgetMs: number }).budgetMs).toBeLessThan(calls[0]!.timeout);
+  });
+
+  test("a rollup tick in flight is not started twice and does not hold the source or drain schedule", async () => {
+    const jobs: { source?: Promise<void>; breakdown?: Promise<unknown>; rollups?: Promise<unknown> } = {};
+    const hold = gate();
+    let rollupStarts = 0;
+    let sourceStarts = 0;
+    const schedule = () => scheduleUsageSnapshotJobs(jobs,
+      async () => { sourceStarts++; },
+      async () => 0,
+      async () => { rollupStarts++; await hold.promise; });
+    schedule();
+    await Bun.sleep(2);
+    schedule();
+    await Bun.sleep(2);
+    expect(rollupStarts).toBe(1);
+    expect(sourceStarts).toBe(2);
+    hold.release();
+    await waitForUsageSnapshotJobs(jobs);
+    expect(jobs.rollups).toBeUndefined();
+    schedule();
+    await waitForUsageSnapshotJobs(jobs);
+    expect(rollupStarts).toBe(2);
   });
 });
 
