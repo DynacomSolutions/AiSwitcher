@@ -469,7 +469,7 @@ pub async fn run(mut terminal: DefaultTerminal, argv: &[String]) -> Result<()> {
     };
     let client =
         Arc::new(ConsoleClient::new(settings.clone()).context("failed to build HTTP client")?);
-    let mut poller = spawn_poller(Arc::clone(&client), &env);
+    let mut poller = spawn_poller(Arc::clone(&client));
     let mut overview = OverviewApp::new(&settings, env);
 
     // Panic safety: restore the mirrored terminal modes even if a bug
