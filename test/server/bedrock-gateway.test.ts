@@ -97,13 +97,19 @@ describe("add a Bedrock account", () => {
     expect(m.puts).toHaveLength(0);
   });
 
-  test("bedrock is an editable and an addable gateway tool, kept in a derived store row (the console lists it through the gateway-only reader, like subq)", async () => {
+  test("bedrock is an editable and an addable gateway tool, kept in a derived store row and read directly from the store by listGatewayRegistries", async () => {
     expect((GATEWAY_EDITABLE_TOOLS as readonly string[]).includes("bedrock")).toBe(true);
     expect((GATEWAY_IDENTITY_TOOLS as readonly string[]).includes("bedrock")).toBe(true);
     const { m } = await withIdentity();
-    // The store listing holds the wrapped tools only: a Bedrock account never shows twice.
     const listed = await listGatewayRegistries({ store: m.store });
-    expect(listed.registries.filter((r) => r.toolName === "bedrock").length).toBeLessThanOrEqual(1);
+    const bedrockRegs = listed.registries.filter((r) => r.toolName === "bedrock");
+    expect(bedrockRegs).toHaveLength(1);
+    expect(bedrockRegs[0]).toMatchObject({
+      toolName: "bedrock",
+      readOnly: true,
+      path: REGISTRY_ROW,
+      identities: [{ name: "acct-a", label: "Account A", configDirExists: true }],
+    });
   });
 });
 
