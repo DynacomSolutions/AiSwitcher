@@ -100,7 +100,14 @@ export function levelModelId(model: string, body: Uint8Array | undefined, known:
   const root = obj(parsed);
   const config = obj(root?.generationConfig) ?? obj(root?.generation_config);
   const thinking = obj(config?.thinkingConfig) ?? obj(config?.thinking_config);
-  const level = thinking?.thinkingLevel ?? thinking?.thinking_level;
+  return pickLevelModel(model, thinking?.thinkingLevel ?? thinking?.thinking_level, known);
+}
+
+/**
+ * The listed id for a model and a thinking level: `<model>-<level>` when the list holds it, else the model. Shared by `levelModelId` (a
+ * parsed body) and the streaming rewrite (a level it read while the body passed), so both pick the same id.
+ */
+export function pickLevelModel(model: string, level: unknown, known: ReadonlySet<string>): string {
   if (typeof level !== "string" || !/^[A-Za-z]{1,20}$/.test(level)) return model;
   const id = `${model}-${level.toLowerCase()}`;
   return known.has(id) ? id : model;
@@ -208,6 +215,15 @@ export function namesStoredResource(req: Json, depth = 0): Stored | undefined {
 /** The bytes of a public generate envelope before the client's request object: `{"project":..,"requestId":..,"model":..,"request":`. */
 export function generateEnvelopeHead(model: string, project: string, requestId: string = newRequestId()): string {
   const head = JSON.stringify({ project, requestId, model });
+  return `${head.slice(0, -1)},"request":`;
+}
+
+/**
+ * The bytes of a streamed public generate envelope before the client's request object: `{"project":..,"requestId":..,"request":`.
+ * The `model` member is written after the request (`,"model":..}`) because the thinking level that picks it is in the request body.
+ */
+export function generateEnvelopeStart(project: string, requestId: string = newRequestId()): string {
+  const head = JSON.stringify({ project, requestId });
   return `${head.slice(0, -1)},"request":`;
 }
 

@@ -1814,7 +1814,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
       // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
       const input = { cred, method: req.method, rest, search: url.search, headers: req.headers, ...(publicModel ? { publicModel } : {}) };
-      const prepared = body.kind === "stream" && adapter.prepareStream ? adapter.prepareStream({ ...input, body: body.stream }) : adapter.prepare({ ...input, body: body.kind === "buffered" ? body.bytes : undefined });
+      const prepared = body.kind === "stream" && adapter.prepareStream ? adapter.prepareStream({ ...input, body: body.stream, ...(geminiKnown ? { known: geminiKnown } : {}), onModel: (m) => { model = m; } }) : adapter.prepare({ ...input, body: body.kind === "buffered" ? body.bytes : undefined });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) {
