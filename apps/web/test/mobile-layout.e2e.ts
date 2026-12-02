@@ -503,7 +503,7 @@ function compactCheck(prefix: string): { cards: number; windows: number; summari
     }
     // The detail of the old card is gone from the list.
     const t = card.innerText;
-    for (const gone of ["Last renewal", "Next renewal", "Renewed by", "Detail and last error", "Last automatic reset", "Captured"]) {
+    for (const gone of ["Last renewal", "Next renewal", "Renewed by", "Detail and last error", "Captured"]) {
       if (t.includes(gone)) problems.push(`the list card still shows "${gone}"`);
     }
   }
@@ -1118,7 +1118,9 @@ describe("1280x900", () => {
       const m = await page.eval<ReturnType<typeof compactCheck>>(`(${compactCheck.toString()})("claude/SYNTHETIC_FIXTURE-")`);
       expect(m.problems, JSON.stringify({ ...m, text: undefined })).toEqual([]);
       expect(m.windows).toBe(4);
-      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toBe("Reset credits: 1 Full, 1 Fable only");
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toContain("Reset credits (2)");
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toMatch(/expires|expired/);
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toContain("Use reset");
       expect(m.summaries["claude/SYNTHETIC_FIXTURE-short-plan"]).toBeNull();
       if (evidence) {
         await mkdir(evidence, { recursive: true });
@@ -1283,14 +1285,17 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       await writeFile(join(evidence, `${viewport.width}-auto-reset-${label}-verified.png`), await page.screenshot());
     };
     try {
-      // The list no longer shows the last claim: it moved to the detail of an account, and only an account that has one shows it.
+      // Only an account whose pool made a claim shows it on its compact card. Accounts without one stay clean.
       await open("/identities?provider=codex");
       await waitForButton(selector("codex", codexPool));
-      expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('Last automatic reset')`)).toBe(false);
+      expect(await page.eval<boolean>(`document.querySelector('main [data-key="codex/${unknown}"]')?.innerText.includes('Last automatic reset: unknown') ?? false`)).toBe(true);
+      for (const name of [stale, zero, positive]) {
+        expect(await page.eval<boolean>(`document.querySelector('main [data-key="codex/${name}"]')?.innerText.includes('Last automatic reset') ?? false`), name).toBe(false);
+      }
       expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(anyIdentityControl)})`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=card] button[aria-label*="automatic resets for"]')`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=pool-group] ${selector("codex", codexPool)}')`)).toBe(true);
-      expect(await page.eval<boolean>(`!!document.querySelector('main button[aria-label="Use reset on ${positive}"]')`)).toBe(false);
+      expect(await page.eval<boolean>(`!!document.querySelector('main button[aria-label="Use reset on ${positive}"]')`)).toBe(true);
       await checkWidth();
 
       // An account whose pool made a claim shows it on its detail. It has no on or off control.
@@ -1466,7 +1471,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     };
     try {
       await open("/identities?provider=codex");
-      await waitText("Reset credits: 2 Full");
+      await waitText("Reset credits (2)");
       await waitText("70%");
       await page.eval("document.fonts.ready.then(() => true)");
       const before = await measure();
@@ -1492,7 +1497,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
         window.__aisLive.send('change', ['limits', 'auto-reset']);
       })()`);
       await waitText("50%");
-      await waitText("Reset credits: 1 Full");
+      await waitText("Reset credits (1)");
       expect(await page.eval("window.__aisLive.calls['/api/limits']")).toBe(2);
       expect(await page.eval("window.__aisLive.calls['/api/limits/auto-reset']")).toBe(2);
       expect(await page.eval("window.__aisLive.calls['/api/pools/usage']")).toBe(1);

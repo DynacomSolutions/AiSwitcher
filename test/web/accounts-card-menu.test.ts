@@ -45,23 +45,72 @@ describe("AccountMenu", () => {
     for (const provider of ["claude", "codex", "subq", "bedrock", "gemini"]) {
       expect(menuSource).not.toContain(`"${provider}"`);
     }
-    expect(menuSource).toContain("if (!wrapped) return null;");
+  });
+
+  test("allows gateway-only accounts with an identity row to Edit, Retire/Unretire, and Delete while gating wrapped-only items", () => {
+    expect(menuSource).toContain("if (!identity) return null;");
+    expect(menuSource).not.toContain("if (!wrapped) return null;");
+    expect(menuSource).toContain("Edit details");
+    expect(menuSource).toContain("Retire identity...");
+    expect(menuSource).toContain("Unretire");
+    expect(menuSource).toContain("Delete identity...");
+    // Wrapped-only items are gated inside `{wrapped ? (...) : null}`.
+    const wrappedBlockStart = menuSource.indexOf("{wrapped ? (");
+    const wrappedBlockEnd = menuSource.indexOf(") : null}", wrappedBlockStart);
+    expect(wrappedBlockStart).toBeGreaterThan(-1);
+    expect(wrappedBlockEnd).toBeGreaterThan(wrappedBlockStart);
+    const wrappedBlock = menuSource.slice(wrappedBlockStart, wrappedBlockEnd);
+    expect(wrappedBlock).toContain("Directory patterns...");
+    expect(wrappedBlock).toContain("Aliases...");
+  });
+
+  test("LoginActions does not slice away secondary fix actions", () => {
+    const loginStart = actionsSource.indexOf("export function LoginActions");
+    const loginSource = loginStart >= 0 && menuStart > loginStart ? actionsSource.slice(loginStart, menuStart) : "";
+    expect(loginSource).not.toContain("actions.slice(0, 1)");
+    expect(loginSource).toContain("actions.map(");
   });
 });
 
-describe("Compact AccountCard reset credits", () => {
+describe("Compact AccountCard reset credits and alerts", () => {
   const cardSource = readWeb("features/accounts/account-card.tsx");
   const creditsSource = readWeb("features/accounts/reset-credits.tsx");
+  const extrasStart = cardSource.indexOf("function CompactRowExtras");
   const compactStart = cardSource.indexOf("function CompactLimits");
   const compactEnd = cardSource.indexOf("function CompactSkeleton");
-  const compactSource = compactStart >= 0 && compactEnd > compactStart ? cardSource.slice(compactStart, compactEnd) : "";
+  const compactSource = extrasStart >= 0 && compactEnd > extrasStart ? cardSource.slice(extrasStart, compactEnd) : "";
+  const accountCardStart = cardSource.indexOf("export function AccountCard(");
+  const accountCardEnd = cardSource.indexOf("function AccountCardSkeleton");
+  const accountCardSource = accountCardStart >= 0 && accountCardEnd > accountCardStart ? cardSource.slice(accountCardStart, accountCardEnd) : "";
 
-  test("CompactLimits renders ResetCreditsDetail after a Separator and not reset-credit-summary", () => {
+  test("ResetLogLink is gated to claude and codex accounts only", () => {
+    expect(accountCardSource).toContain('account.provider === "claude" || account.provider === "codex" ? <ResetLogLink identity={account.name} /> : null');
+  });
+
+  test("CompactLimits renders ResetCreditsDetail, overage, holds, notes, extraUsage, cached error, and lastClaim when present", () => {
+    expect(compactStart).toBeGreaterThan(extrasStart);
     expect(compactSource).toContain("lines.credits.length > 0");
     expect(compactSource).toContain("<Separator />");
     expect(compactSource).toContain("<ResetCreditsDetail account={account} />");
+    expect(compactSource).toContain("<OverageBlock overage={overage} />");
+    expect(compactSource).toContain("<HoldList holds={holds} />");
+    expect(compactSource).toContain('data-slot="limits-note"');
+    expect(compactSource).toContain("creditsNote(codexExtra)");
+    expect(compactSource).toContain("geminiExtra.label");
+    expect(compactSource).toContain('result.status === "cached" && result.error');
+    expect(compactSource).toContain("<AutoResetMemberClaim claim={lines.lastClaim} />");
     expect(compactSource).not.toContain("reset-credit-summary");
     expect(compactSource).not.toContain("lines.compact");
+  });
+
+  test("compact AccountCard shows AccountWarnings, auth.error, and healthy API key actions", () => {
+    expect(accountCardSource).toContain("<AccountWarnings account={account.accountInfo} />");
+    expect(accountCardSource).toContain('data-slot="auth-error"');
+    expect(accountCardSource).toContain('supportsFix(authEntry, "subq-key")');
+    expect(accountCardSource).toContain('supportsFix(authEntry, "zai-key")');
+    expect(accountCardSource).toContain('supportsFix(authEntry, "bedrock-key")');
+    expect(accountCardSource).toContain("account.attention || hasApiKeyAction");
+    expect(accountCardSource).not.toContain("<LoginActions account={account} primary />");
   });
 
   test("renders no reset block when an account has no reset credits", () => {

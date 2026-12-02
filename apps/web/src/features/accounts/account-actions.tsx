@@ -43,7 +43,7 @@ function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) 
  * The login actions of one account: Log in, Refresh token, Set API key and the host renewal. They stay visible on the card
  * because a login that needs a fix needs an obvious button. A retired account offers none.
  */
-export function LoginActions({ account, primary = false }: { account: Account; primary?: boolean }) {
+export function LoginActions({ account, align = "start" }: { account: Account; align?: "start" | "end" }) {
   const qc = useQueryClient();
   const entry = account.auth?.entry ?? null;
   const row = account.auth;
@@ -72,7 +72,6 @@ export function LoginActions({ account, primary = false }: { account: Account; p
   const running = row?.renewal?.host?.running ?? false;
 
   if (account.retired || (!entry && !row?.canRefreshHere)) return null;
-  // The first action is the primary one. A compact card shows only it; the detail shows all.
   const actions: { key: string; node: React.ReactNode }[] = [];
   if (entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh")) {
     actions.push({ key: "refresh", node: (
@@ -103,8 +102,8 @@ export function LoginActions({ account, primary = false }: { account: Account; p
   if (actions.length === 0) return null;
   return (
     <>
-      <div data-slot="login-actions" className={primary ? "flex shrink-0 justify-end" : "flex flex-wrap justify-start gap-1.5"}>
-        {(primary ? actions.slice(0, 1) : actions).map((action) => action.node)}
+      <div data-slot="login-actions" className={align === "end" ? "flex flex-wrap justify-end gap-1.5" : "flex flex-wrap justify-start gap-1.5"}>
+        {actions.map((action) => action.node)}
       </div>
       {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
       {bedrockDialog ? <BedrockKeyDialog identity={account.name} onClose={() => setBedrockDialog(false)} /> : null}
@@ -115,14 +114,15 @@ export function LoginActions({ account, primary = false }: { account: Account; p
 
 /**
  * The management menu of one account: edit, directory patterns, aliases, retire and delete.
- * The registry actions need a wrapped registry row; a gateway-only login has none.
+ * Gateway-only accounts (with an identity row) can edit details, retire/unretire and delete;
+ * directory patterns and aliases apply to wrapped tools only.
  */
 export type MenuTarget = Pick<Account, "provider" | "name" | "identity" | "wrapped" | "readOnly">;
 
 export function AccountMenu({ account }: { account: MenuTarget }) {
   const qc = useQueryClient();
   const identity = account.identity;
-  const wrapped = account.wrapped && !account.readOnly && identity !== null;
+  const wrapped = account.wrapped && !account.readOnly;
   const [editing, setEditing] = useState<IdentityRef | null>(null);
   const [managing, setManaging] = useState<{ ref: IdentityRef; kind: "directories" | "aliases" } | null>(null);
   const [deleting, setDeleting] = useState<IdentityRef | null>(null);
@@ -136,7 +136,7 @@ export function AccountMenu({ account }: { account: MenuTarget }) {
     },
     onError: (error) => toast.error("Unretire failed", { description: error.message }),
   });
-  if (!wrapped) return null;
+  if (!identity) return null;
   const ref: IdentityRef = { tool, identity };
 
   return (
@@ -149,8 +149,12 @@ export function AccountMenu({ account }: { account: MenuTarget }) {
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           <DropdownMenuItem onSelect={() => setEditing(ref)}>Edit details</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "directories" })}>Directory patterns...</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "aliases" })}>Aliases...</DropdownMenuItem>
+          {wrapped ? (
+            <>
+              <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "directories" })}>Directory patterns...</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "aliases" })}>Aliases...</DropdownMenuItem>
+            </>
+          ) : null}
           <DropdownMenuSeparator />
           {ref.identity.retired ? (
             <DropdownMenuItem onSelect={() => unretire.mutate(ref.identity)}>Unretire</DropdownMenuItem>
