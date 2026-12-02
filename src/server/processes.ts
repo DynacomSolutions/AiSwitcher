@@ -125,18 +125,6 @@ export function parseIdentityEnviron(text: string): EnvironAttribution {
   return { identity, wrapped, identityEnv };
 }
 
-/** Reads and parses one process's /proc/<pid>/environ. Undefined when the
- * process vanished mid-scan or belongs to another user (unreadable). */
-export async function readProcessEnviron(pid: number): Promise<EnvironAttribution | undefined> {
-  let text: string;
-  try {
-    text = new TextDecoder().decode(await Bun.file(join(PROC, String(pid), "environ")).bytes());
-  } catch {
-    return undefined;
-  }
-  return parseIdentityEnviron(text);
-}
-
 async function inspectPid(pid: number, ticks: number, btime: number | null): Promise<RawProc | undefined> {
   const base = join(PROC, String(pid));
   let command = "";
