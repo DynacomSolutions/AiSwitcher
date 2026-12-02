@@ -34,7 +34,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 
 - **WebUI logins run the real CLIs' own flows with piped stdio (or a
   script PTY), surfaced to a remote browser — never a second auth
-  implementation.** The console's Auth page can start a per-identity login
+  implementation.** The console's Identities page can start a per-identity login
   for claude/codex/grok/kimi (`POST /api/auth/login` -> LoginFlowManager,
   src/server/login-flows.ts). The design constraints, all verified live on
   this machine (2026-09-10): the user's browser is on a DIFFERENT device
@@ -78,6 +78,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   static server marks only Vite's hashed `/assets/` as immutable; every other file (index.html, sw.js, the manifest,
   icons) is `no-cache` so installs pick up new releases. Static files sit outside the `/api` guard, so the browser can
   fetch the manifest and worker without the token.
+- Gateway page (`pages/gateway.tsx`, pure logic in `features/gateway/model.ts`, no react import): level 1 is one row per app (consumer) from `consumers[]`, level 2 is the key list of the open app, at route `/gateway/<app>` (history push). Filters `provider`, `state` (empty means active), `q` and `sort` are URL state (history replace). A key the `consumers` array does not list still shows under its own `consumer`. The key edit form has an "App" field (placeholder is the current app); it can be replaced, never cleared. A pin key links to `/identities/<provider>/<identity>`; a pool key names no pool in the API, so it links to `/identities?provider=<provider>`. "App" is the consumer, "Key" is the API `name`.
 - Reset log: `GET /api/logs/resets` (`src/server/gateway-reset-log.ts`) is a read-only proxy of the gateway `GET /reset-log`. It checks the query with `parseResetLogQuery`, passes only known keys and answers an empty page when no gateway admin is set. The console sends `X-AIS-Actor: console` on reset calls so the gateway row names the console. Contract in `docs/API.md`; design in `docs/agents/gateway.md`.
 - Reset-expiry push (`src/server/reset-expiry-push.ts`, `src/server/web-push.ts`): the worker also handles `push` and
   `notificationclick` (still no Cache API). Web Push is implemented with `node:crypto` only (RFC 8291 aes128gcm, RFC 8292
@@ -89,13 +90,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `unavailable`, missing review or a review that throws) nothing is sent and no episode is saved, so a reset that appears later in
   the same stay above 90% still gets one alert. A "below" or "verified" follow-up exists only for an alerted episode. Trigger: a zai
   pool at 92% pushed an alert whose `?reset=1` link opened "This provider has no supported pool reset credit." The review is asked
-  for every provider, not only codex: the gateway decides. The pool page shows the `Review reset` button and opens the dialog only
+  for every provider, not only codex: the gateway decides. The pool detail (`/identities/pools/<provider>/<pool>`) shows the `Review reset` button and opens the dialog only
   for `available`; `?reset=1` without a reset is removed with history replace and the card says "No reset is available for this
   pool." Loading and error never claim that no reset exists; an error shows `Try again`.
   New episodes carry `alerted: 1`; `loadPoolEpisodes` drops older ones (old code saved every crossing, so a zai pool would get a
   "Pool usage update"). A "not available" review is held 30 minutes per pool in memory (`POOL_REVIEW_RECHECK_MS`; the review
   makes live provider calls); `available` is never held and a failed review is retried on the next tick. The pool page
-  invalidates the review after a confirmed reset and focuses "Back to Limits" when the review button is gone.
+  invalidates the review after a confirmed reset and focuses "Back to Identities" when the review button is gone.
 - Running agents (owner fault 30 Nov): the console pod sees only its own `/proc`, but agent sessions run in other pods. So the count of
   running agents is the gateway session ledger (`src/server/gateway-agents.ts`, admin `GET /usage/sessions`): a session with a request
   in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
@@ -132,7 +133,9 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   with no known name keeps `route: "pool"` and `pool: null` and adds the note `pool name unknown for <app>`; an
   unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
   (`src/gateway/account.ts`), where the row names the app on purpose. Padding rows for a cut session list stop at 200.
-- Usage chart (owner fault 1 Dec): the stacked chart and its tooltip list every real provider by name. `buildBuckets` in `apps/web/src/lib/usage-period.ts` has no top-N cut and no `other` key, and bucket totals equal the sum of the providers. Every provider keeps its own colour (palette, then generated hues). The by-project table keeps its 25-row view with a "Show all" button: it is a table, not a provider bucket.
+- Usage day cube (2 Dec 2026): `GET /api/usage/series` gives rows by day, provider, identity, pool, app, consumer, model and source, so the page can filter exactly on the client (the old model filter kept a whole series when any entry had the model). It shares the `/api/usage` sources and refresh path through the SSE topic `usage-series`, with an `ETag`, `If-None-Match` and gzip. A page uses `apps/web/src/lib/usage-cube.ts` (pure, no React) to decode, filter, bucket and total. It leaves `noModelLabel` out of model filters and never adds `costKind` estimate to real. Contract: docs/API.md "Usage series"; reasons: usage-tokscale.md.
+- Usage page on the day cube (2 Dec 2026, redesign phase 3): `pages/usage.tsx` reads `GET /api/usage/series` through `useUsageSeriesQuery` (SSE topic `usage-series`) and filters and buckets on the client, so a filter change makes no request. Every filter is a multiselect and lives in the URL through `useUrlState(USAGE_SCHEMA)` (`lib/usage-view.ts`): `provider`, `identity`, `pool` (tree tokens, a pool tick is its members), `model`, `app`, `since`, `g`, `metric`, and the chart range `from`, `to`. The tab is a path segment and `PageTabs` keeps the query string on a tab change. The tree tokens use the tool name; `cubeToken` turns them into the cube provider (claude to anthropic, codex to openai). Total card, chart and By model table read the same filtered rows (`buildUsageView`), and the card equals the sum of its four segments (input, cache write, output, cache read). Host rows have model and app null, so an active model or app filter leaves them out and a fixed-height note says how many tokens (`modelLeftOut`, `appLeftOut`). Junk ids and the no-model label are never filter options. Estimate and real cost never share a column: the chart and card use the estimate only, and real spend stays in the Sources tab. The tab list is static (the Gateway tab always shows; an unconfigured gateway gets an empty state). The Projects, Repos and Orgs tabs follow one provider and one identity only; with several selected they show all and say so.
+- `components/charts/TimeSeriesChart.tsx` (generic props: buckets, stacked series, value formatter; the Breakdown page reuses it) with `ChartSkeleton`. The plot scrolls sideways, each bar is at least 14 px (touch) or 8 px (mouse), the y axis is a fixed column outside the scroller, and the chart opens at the newest bucket. Zoom changes the slot width in 1.5x steps: pinch, ctrl and wheel, "+" and "-" buttons. A tap pins the tooltip, a press outside a bar or Escape closes it. X labels thin by width (`thinLabels`) and are never rotated. The visible range goes to `from` and `to` after scrolling settles; the default view (narrowest zoom at the newest bucket) leaves the URL clean. Geometry is pure in `lib/chart-geometry.ts`; tests in `test/web/chart-geometry.test.ts` and `test/web/usage-view.test.ts`.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
   /api/sessions/gateway` (`src/server/gateway-sessions.ts`) lists active and historical sessions from the same gateway ledger.
@@ -147,7 +150,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   headers and is off unless the variable is set. The main-listener routes keep the full console guard. Both listeners share
   one `WidgetService` cache, built in `serve.ts`. A failed build is remembered for up to 60 seconds, and the last good model
   is served while a refresh fails. Panel `link` values are empty unless `AIS_WIDGETS_LINK_BASE` is set. Headlamp cannot resolve
-  console-relative paths. Contract: docs/API.md (Widget panels).
+  console-relative paths. Contract: docs/API.md (Widget panels). The `gateway-usage` rows add the optional `group` (the consumer of the key); the label stays the key and the panel version stays 1.
 
 - Models page (`/models`, `/models/<provider>.<identity>`, `/models/pool.<provider>`; `src/gateway/models-check.ts`,
   `src/server/gateway-models.ts`, `apps/web/src/pages/models.tsx`): for every identity and pool it shows the models the
@@ -168,7 +171,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 - Google One AI (Antigravity) sign-in (`src/server/gemini-login.ts`, `src/identities/gemini-oauth.ts`, `gemini-grant.ts`,
   `src/gateway/gemini-renewal.ts`): the gateway provider "gemini" has no CLI, so the console runs the OAuth code flow
   itself. Thomas chose this route against Google's terms (29 Nov 2026); the console says so beside the button. It reuses the
-  login routes: `POST /api/auth/login {tool:"gemini", identity}`, `/api/auth/flows*` and the Auth page dialog (flow
+  login routes: `POST /api/auth/login {tool:"gemini", identity}`, `/api/auth/flows*` and the login dialog of the Identities page (flow
   `toolName` "gemini", `mode` "oauth", failed flows carry `errorCode`). PKCE S256, redirect
   `http://localhost:51121/oauth-callback`, no listener: the owner pastes the address the browser lands on, or the bare code.
   A bad paste (state mismatch, foreign address) is a 400 and leaves the flow open. The first valid paste claims the flow
@@ -189,6 +192,18 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   the gateway renews. A past-expiry row means: check `AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET` (or
   `~/.ais/config/gemini-oauth.json`) on the GATEWAY pods too, not only on the console host: the keep-alive cannot renew without
   them. Logs, DTOs and errors carry the 16 hex digit refresh-token fingerprint only.
+
+- Breakdown series (2026-12-02): `GET /api/usage/breakdown/series` reads the collector's daily rollup files only
+  (`src/cli/usage/breakdown-series.ts`, contract in `docs/API.md`, "Usage breakdown series"). A request never scans and never
+  parses a transcript. A missing rollup answers `building` and leaves one coalesced marker (`breakdown-rollup-requests.ts`).
+  Targets are accounts, pool folders (pooled sessions are counted on the pool) and retired identities. States are
+  `ready|stale|building|missing`; `status.json` in the rollup folder carries stale and failed marks. Answers are capped at
+  100,000 rows (coarser grain, then `truncated`). The answer has an `ETag` and honours `If-None-Match`. The `usage-breakdown`
+  console topic (file stats only, 20 s) fires when a rollup or the status file is rewritten, so the page revalidates the series
+  instead of polling. The rollup refresh runs in its own background scan child (own slot outside the shared limiter, nice and ionice), not in this process. The series request itself reads rollup files synchronously in this process (measured in `usage-tokscale.md`: 21 ms for a 10,000 file identity, about 0.5 s for 20 identities cold); repeats are served from a small cache by ETag. Sources that no longer exist keep their contribution, so all time never shrinks. The web page still reads the
+  old endpoint until the redesign page change lands; `apps/web/src/types/api.ts` only mirrors the new response type. Tests of
+  this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
+  `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
 
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider
@@ -211,3 +226,39 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 - Any new setting for the console or the gateway comes from the deployment (chart values or a Secret). Never add an `ENV`, a `COPY` of config or a build argument that carries a value to the Dockerfile.
 - When you add a `COPY` line, update the `git archive` list in the workflow and `IMAGE_PREFIXES` in `scripts/ci/affected.ts`. `test/ci/console-image.test.ts` fails until the three agree.
 - Transcript archive (board row 23.451): `GET /api/transcripts/status|sessions|transcript` (`src/server/transcripts/`) read the Postgres index and the object store for every node, joined with the gateway ledger. The Sessions page shows the archive panel under the tree, with "import x of y files" per node until its history is in. No route reads a local folder for it. Settings and contract: `docs/agents/gateway.md` ("Transcript archive") and `docs/API.md`. The deployment sets the `AIS_TRANSCRIPT_*` values on the console; the image holds none.
+
+- **WebUI foundations (`apps/web/src`).** Query defaults are stale-while-revalidate: `staleTime` 30 s, `gcTime` 30 min,
+  refetch on mount and reconnect, held in memory only (no browser storage of API data). SSE-fed and heavy reads set their own
+  `staleTime` (`hooks/queries.ts`) so mounting a page never asks the server more often than the poll. Filters live in the
+  query string through `lib/url-state.ts` (`useUrlState`, history replace, defaults removed, sorted keys, lists as one
+  comma-separated key); content identity stays a path segment. Shared parts live in `components/data/` (`QueryBoundary`,
+  `StatCard`, `ShareBar`, `SegmentBar`, `DataTable`, `FilterBar`, `MultiSelect`, `IdentityTreeSelect`, `PeriodSelect`,
+  `ViewSwitch`); each has a skeleton with the same frame. Account filters use the tokens `identity=<provider>.<name>` and
+  `pool=<provider>.<name>` (`lib/account-tree.ts`; a fully selected pool is one pool token). Pages load with `React.lazy`.
+  The type scale tokens (`text-title`, `text-section`, `text-body`, `text-meta`, `text-caption`; minimum 12 px) live in `index.css`.
+
+- **Identities page (`/identities`, `apps/web/src/features/accounts`, `pages/identities.tsx`).** One page replaced Identities, Limits and
+  Auth (merged 2 Dec 2026): they showed the same (provider, identity) pairs three times. `buildAccountsModel` (`features/accounts/model.ts`,
+  pure, no React) joins the existing reads: `/api/identities`, `/api/auth` with `/api/auth/refresh` (the renewal report), `/api/limits`,
+  `/api/pools/usage`, `/api/limits/auto-reset` and `/api/usage` (7-day tokens of pool members). No server route was added. An account is
+  `<provider>/<identity>` where provider is the tool name; a pool row is a pool, never an account. Every account keeps all its limit rows
+  (a Pi login or a Bedrock budget adds rows of other upstream providers; the row of its own provider heads the card).
+  - Views (`?view=provider|identity|pools`, default `provider`): per provider, each pool is a group box and its member identities are cards
+    inside it (a pooled account is not shown again outside its pool; the others follow as "Direct", retired ones last); per identity, one card
+    per name with a row per provider login; pools, one card per pool with pooled usage, automatic reset and compact member rows (the
+    push toggle and the global usage cards sit above it). The header, view switch and filter bar always render; filters are `provider`,
+    `status`, `q`, `sort` in the query string (history replace; an unknown provider reads as "all" and is corrected with replace).
+  - One `AccountCard` (with `AccountCard.Skeleton` of the same frame) serves all views. Its login part and limits part each have their own
+    loading state, so a slow read holds only its part. Actions: Log in, Refresh token, Set API key and Run host renewal are buttons on the
+    card; edit, directory patterns, aliases, the Google One AI sign-in, retire and delete are in its menu. The dialogs live in
+    `features/accounts/dialogs/`. The provider of a new identity is chosen inside the "New identity" and "Add identity" dialogs.
+  - Detail routes are path segments (history push): `/identities/<provider>/<identity>` and `/identities/pools/<provider>/<pool>`. A wide
+    screen shows a side sheet over the list, a phone shows a page, from the same route (`identities/*` is one route, so the list stays mounted).
+    The pool detail holds the reset review (`?reset=1`).
+  - Old addresses redirect with replace (`legacyRedirect` in `features/accounts/paths.ts`, `LegacyRedirect` in `App.tsx`): `/limits`,
+    `/limits/overview` and `/auth` to `/identities` (the old Auth filters `tool`, `state`, `sort`, `q` map to `provider`, `status`, `sort`, `q`);
+    `/limits/<upstream provider>` (`anthropic`, `openai`, ...) to `/identities?provider=<tool>`; `/limits/pools/<tool>/<pool>` to
+    `/identities/pools/<tool>/<pool>` keeping `reset`. The server still sends push links as `/limits` and `/limits/pools/...`; the redirect
+    opens them. `poolApiPath` in `lib/api.ts` is the server route of the pool review, not a page.
+
+- Local Models (owner decision, 2 Dec 2026): the web console has no Local Models page. `/local-models` and `/local-models/*` redirect (replace) to `/`. The CLI (`ais local`) and the TUI keep it, so `GET /api/local-models` stays (TUI only).

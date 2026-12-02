@@ -80,6 +80,24 @@
 }
 
 @theme inline {
+  /* Type scale (px): page title 20/28, section 16/24, body 14/20, secondary 13/18, caption 12/16. Minimum 12. */
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.75rem;
+  --text-section: 1rem;
+  --text-section--line-height: 1.5rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-meta: 0.8125rem;
+  --text-meta--line-height: 1.125rem;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+
+  /* Spacing: page gap 20, card padding 16 (mobile) / 20 (desktop), grid gap 12. */
+  --spacing-page: 1.25rem;
+  --spacing-card: 1rem;
+  --spacing-card-lg: 1.25rem;
+  --spacing-grid: 0.75rem;
+
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);

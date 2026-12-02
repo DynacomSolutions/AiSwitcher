@@ -79,7 +79,7 @@ tokens cannot be shown: the gateway keeps only prefixes and hashes.
   specific account.
 - `--pool` lets the gateway pick among the provider's swap pool members by headroom. The
   members are the allowed accounts of the provider's swap pools in the registry (the pool
-  `ais swap` and the limits page show), never every login the gateway holds: an account
+  `ais swap` and the Identities page show), never every login the gateway holds: an account
   kept for its own threads (a pinned `t3-claude-<id>` app) stays out unless a swap pool
   lists it. A registry with no swap pool uses every real login that is not retired.
   The app follows the live pool: a new member is used at once. There is no member list, and
@@ -201,6 +201,30 @@ The served answer sends its `request-id` and `anthropic-ratelimit-unified-*` val
 members that have a weekly figure, so a missing reading never counts as headroom. Neither carries a member name. Each
 replica sets them every 60 s from the shared usage readings, with the other gateway gauges, and the cluster's scrape of
 `/metrics` takes them into VictoriaMetrics. The .cluster alert fires when the claude figure is under 2 for 15 minutes.
+
+## Consumer (app group, migration 0029)
+
+A gateway app is one key. The `consumer` field joins the keys of one consumer: `agents-claude`, `agents-codex` and
+`agents-gemini` have consumer `agents`; `t3-claude-<identity>` has consumer `t3`. `consumerOf(name)` in
+`src/gateway/types.ts` derives it: the name without the first `-<provider>` part and all that follows. `<provider>` is ANY
+known provider name (`CONSUMER_PROVIDER_NAMES`: the gateway providers and the removed `ali`), with optional digits, and
+it must end the name or be followed by `-`. So `e2e-claude2` gives `e2e`, `headlamp-agent-codex2` gives `headlamp-agent`
+and `t3-claude-kimi-<x>` gives `t3`. A match at the start of the name is skipped. A name with no provider part is its own
+consumer. Migration `0029_app_consumer.sql` adds a nullable column and backfills it with the first rule (the key's own
+provider, no digits). Migration `0030_app_consumer_numbered.sql` moves only the rows whose stored value equals the 0029
+result to the new rule's result, so a consumer set by hand stays. It holds the provider list inline: a test fails when the
+SQL list and `CONSUMER_PROVIDER_NAMES` differ. A new provider needs a new migration that repeats the move. A null value reads as `consumerOf(...)` (`appConsumer`), so old rows and a replica that is not yet
+migrated still work.
+
+- Admin: `GET /apps` returns `consumer`, `defaultConsumer` (the rule's result for the key name, whatever is stored). A pool target stores no name: a pool key follows the live pools of its provider, so the admin row has no pool name. The console (`GET /api/gateway/apps`) adds `pool` from `loadPoolsByProvider`, the source of `GET /api/pools/usage` (for example `agent-pool`), only when the provider has exactly one live pool. `PUT /apps/<name>` accepts an optional `consumer` (1 to 64 characters,
+  `[a-z0-9][a-z0-9-]*`). A PUT without it keeps the stored value. `GET /usage` rows carry `consumer`.
+- CLI: `ais gateway app add|update --consumer=<group>`. `GatewayAppsEnsurer` sets `agents` for pool apps and `t3` for pin
+  apps of new apps (names in `src/t3/instances/plan.ts`). It still never changes an existing app.
+- Console: `GET /api/gateway/apps` adds `consumers[]` (usage is the sum of known key figures, null only when all are null). Revoked keys count: the admin `/usage` lists revoked apps, so their tokens and `lastUsedAt` are in the sums.
+- Metrics: `ais_gateway_app_info{app,consumer,provider,target} 1` for each active app (`target` is `pool` or `pin`, never an
+  identity name). The `app` label of every other series still means the key. Dashboards join with
+  `* on(app) group_left(consumer) group by (app, consumer) (ais_gateway_app_info)`. Every replica exports the series for every app, so the `group by` is needed to avoid a duplicate match group. After a consumer change, two series can exist for up to 60 s. A revoked or removed app drops its series at the next 60 s gauge tick.
+- Widget panel `gateway-usage`: each row adds the optional `group` (the consumer). The row label stays the key.
 
 ## Add, update, rotate and revoke
 
@@ -660,7 +684,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   claude and codex `refreshIdentityOAuthGrant` path, so a refresh token never forks. The leader keep-alive (`gemini-renewal.ts`) is the
   only other caller. A refresh that fails while the old token still has over 30 seconds left serves the old token. A missing grant
   or `invalid_grant` (`login_dead`, the revoked marker) is `login-dead`: the client gets a 502 that says to sign in again on the
-  console Auth page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, blocked, failed).
+  console Identities page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, blocked, failed).
 - **Google block (hard stop).** A refresh answered 403 TOS_VIOLATION or 412 (`ensureFreshGeminiGrant` writes `login-blocked.json` first), or
   a Code Assist call answered with a suspension (`isGeminiSuspension` on the 403 or 412 body, then `CredentialCache.markBlocked` writes the same
   marker at once), makes the member `login-blocked`: no retry, no refresh, no later upstream call for it, the pool skips it at once
@@ -765,7 +789,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   - *Call headers and refusals.* The summary request sends the CLI `User-Agent`, bearer token, JSON content type and gzip encoding.
     The gateway reads up to 64 KiB from an error body. The public error and `gemini-quota-summary-refused` log use reviewed status
     and reason codes. The `gemini-quota-refused-details` log adds reviewed reason codes and numeric quota durations.
-    A missing scope adds the fixed instruction to sign in again on the console Auth page.
+    A missing scope adds the fixed instruction to sign in again on the console Identities page.
     The account validation error is `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)`.
     Logs and quota errors omit provider text, account IDs and links.
     A client call still receives the original Google response.
@@ -774,7 +798,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Limits page shows two Gemini quota rows per identity in the "google" tab.
+    The console Identities page shows two Gemini quota rows on each gemini card.
     Each available row shows a whole percent and a popover with two decimal places.
     An absent Gemini window shows "Unavailable". Third-party windows stay in the API and CLI.
     The page also shows the credit balance, holds and errors that the gateway reports.
@@ -846,7 +870,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
-    the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
+    the failure text of a failed read; a blocked login also shows on the console Identities page (row 24.422).
 ### Gemini fixed vendor API surface (30 Nov 2026)
 
 Owner decision (30 Nov 2026): Gemini model API calls use the AIS base URL. Everything else goes direct. The pods hold no proxy
@@ -1449,7 +1473,7 @@ ais gateway auto-reset set pool <pool-name> on|off [--provider codex|claude]
 ```
 
 The commands use `AIS_GATEWAY_ADMIN_URL` and `AIS_GATEWAY_ADMIN_TOKEN`. Add `--provider` when two providers use one pool name.
-The console has the control on each pool card of the Limits page. `ais limits` shows the pool settings and the last claims.
+The console has the control on each pool of the Identities page. `ais limits` shows the pool settings and the last claims.
 
 The gateway spends a reset only when all of these are true:
 - The pool setting is on for the provider of the request.
@@ -1919,7 +1943,7 @@ CLIProxyAPI's refresh journal):
   maps both forms onto the row's `plan` display label (`mapGatewayLimitRow`).
   The reads come from the same 45 s cache the proxy selects on: a request never waits on a fresh fetch
   and never refreshes a token. An identity with no reading yet answers `status: "unavailable"` and fills
-  in behind. The console Limits page merges these rows over its host scan (`src/server/gateway-limits.ts`).
+  in behind. The console Identities page merges these rows over its host scan (`src/server/gateway-limits.ts`).
 
 ## Credential store and replicas
 
@@ -2328,6 +2352,10 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
 - Proven on live traffic shape: the Claude Code header and `metadata.user_id.session_id` both equal the id of
   `claude --session-id <id>`; the Codex `session-id` equals the id in the rollout file name. The console reads the
   same id for a running agent (see `docs/API.md`, live processes).
+- Admin `GET /usage/models/daily` sums apps by default (one row per day, provider, identity and model). `by=app` keeps the keys
+  apart: each row adds `app` and `consumer` (the stored app group, else `consumerOf`). Any other `by` is a 400. The console reads
+  `by=app` for the usage day cube (`GET /api/usage/series`). An older admin ignores `by`, and the cube then has no app. The rollup
+  and raw reads must return equal rows for `by=app` too (`test/gateway/pg-store.test.ts`, which needs a test database).
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.

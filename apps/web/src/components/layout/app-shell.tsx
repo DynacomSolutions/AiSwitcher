@@ -2,11 +2,9 @@ import {
   ArrowLeftRight,
   BarChart3,
   Boxes,
-  Cpu,
   DollarSign,
   FolderOpen,
   Globe,
-  Gauge,
   History,
   IdCard,
   LayoutDashboard,
@@ -16,7 +14,6 @@ import {
   PieChart,
   RefreshCw,
   ScrollText,
-  ShieldCheck,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
@@ -33,15 +30,12 @@ import { cn } from "@/lib/utils";
 const NAV_ITEMS = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
   { to: "/identities", label: "Identities", icon: IdCard, end: false },
-  { to: "/local-models", label: "Local Models", icon: Cpu, end: false },
-  { to: "/limits", label: "Limits", icon: Gauge, end: false },
   { to: "/models", label: "Models", icon: Boxes, end: false },
   { to: "/pricing", label: "Pricing", icon: DollarSign, end: false },
   { to: "/logs", label: "Logs", icon: ScrollText, end: false },
   { to: "/usage", label: "Usage", icon: BarChart3, end: false },
   { to: "/breakdown", label: "Breakdown", icon: PieChart, end: false },
   { to: "/sessions", label: "Sessions", icon: History, end: false },
-  { to: "/auth", label: "Auth", icon: ShieldCheck, end: false },
   { to: "/gateway", label: "Gateway", icon: Network, end: false },
   { to: "/browsers", label: "Browsers", icon: Globe, end: false },
   { to: "/permissions", label: "Permissions", icon: ListTree, end: false },
@@ -121,7 +115,7 @@ function TopBar() {
         </div>
         <span className="truncate text-sm font-semibold tracking-tight">AIS Console</span>
         {status.data?.version ? (
-          <Badge variant="outline" className="hidden font-mono text-[10px] sm:inline-flex">
+          <Badge variant="outline" className="hidden font-mono text-caption sm:inline-flex">
             v{status.data.version}
           </Badge>
         ) : null}

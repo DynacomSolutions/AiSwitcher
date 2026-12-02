@@ -126,7 +126,7 @@ export function IdentityColourPicker({
           <RotateCcw aria-hidden />
           Reset to auto
         </Button>
-        <p className="text-center font-mono text-[10px] text-muted-foreground" title={effective}>
+        <p className="text-center font-mono text-caption text-muted-foreground" title={effective}>
           effective {normaliseIdentityColour(effective) ?? effective}
         </p>
       </PopoverContent>

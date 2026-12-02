@@ -37,8 +37,10 @@ test("the observer shares reads, ignores transport timestamps and sends changed 
     limits: { load: limits, intervalMs: 1_000 },
     usage: { load: () => ({ ...usage, generatedAt: new Date(now).toISOString() }), intervalMs: 60_000, pendingIntervalMs: 1_000 },
     "pools-usage": unchanged,
+    "usage-series": unchanged,
     "gateway-usage": unchanged,
     "usage-projects": unchanged,
+    "usage-breakdown": unchanged,
     "auto-reset": { load: () => ({ lastClaim: { status: claim } }), intervalMs: 1_000 },
   }, stop.signal);
   const app = new Hono().get("/events", (c) => events.stream(c));
@@ -175,8 +177,10 @@ test("rollover closes the response body and the next connection reuses reads tha
     limits: source,
     usage: source,
     "pools-usage": source,
+    "usage-series": source,
     "gateway-usage": source,
     "usage-projects": source,
+    "usage-breakdown": source,
     "auto-reset": source,
   });
   const app = new Hono().get("/events", (c) => events.stream(c));
@@ -185,7 +189,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     expect(await readFrame(initial)).toBe("event: ready\ndata: {}\n\n");
     const firstPass = await events.read("limits");
     expect(firstPass).toMatchObject({});
-    expect(calls).toBe(6);
+    expect(calls).toBe(8);
     time += 25_000;
     expect(await readFrame(initial)).toBe("event: rollover\ndata: {}\n\n");
     expect((await initial.read()).done).toBe(true);
@@ -194,7 +198,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     try {
       expect(await readFrame(next)).toBe("event: ready\ndata: {}\n\n");
       expect(await events.read("limits")).toMatchObject({ cached: true });
-      expect(calls).toBe(6);
+      expect(calls).toBe(8);
     } finally {
       await next.cancel();
     }
@@ -212,8 +216,10 @@ test("a mutation during a read shares one replacement and no caller receives the
     limits: { load: () => ++calls === 1 ? previous.promise : { version: 2 }, intervalMs: 45_000 },
     usage: unchanged,
     "pools-usage": unchanged,
+    "usage-series": unchanged,
     "gateway-usage": unchanged,
     "usage-projects": unchanged,
+    "usage-breakdown": unchanged,
     "auto-reset": unchanged,
   });
   const before = events.read("limits");

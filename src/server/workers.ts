@@ -20,6 +20,7 @@ import {
 import { defaultOpencodeProfileDbPath } from "../cli/usage/opencode-usage.ts";
 import { requestStaleUsageBreakdowns, refreshQueuedUsageBreakdowns } from "../cli/usage/breakdown-snapshot.ts";
 import { runBreakdownQuery } from "../cli/usage/breakdown.ts";
+import { breakdownRollupBudgetMs, installRollupTermHandler } from "../cli/usage/breakdown-daily.ts";
 
 /** Child-process runner for expensive scans. Every scan executes in a fresh
  * `ais __scan_worker` child (same entrypoint trick as the web daemon:
@@ -205,6 +206,20 @@ export async function runUsageSnapshotRefreshCycle(
 export interface UsageSnapshotScheduledJobs {
   source?: Promise<void>;
   breakdown?: Promise<unknown>;
+  /** The daily breakdown rollup job: at most one child process, in its own slot at low priority. */
+  rollups?: Promise<unknown>;
+}
+
+/** Hard ceiling of one rollup child: its own time budget, then room to finish the file it is on. */
+export function breakdownRollupTimeoutMs(): number {
+  return breakdownRollupBudgetMs() + 3 * 60_000;
+}
+
+/** One rollup run in its own background scan child (own slot, nice and ionice). A failed or killed run leaves the served rollups as they
+ * were. The next tick resumes, because the child saves its progress per shard and marks the target it was working on. */
+export async function runBreakdownRollupTick(run: typeof runScanIsolated): Promise<void> {
+  const result = await run("breakdownRollups", { budgetMs: breakdownRollupBudgetMs() }, breakdownRollupTimeoutMs(), { background: true });
+  if (!result.ok) console.warn("Breakdown rollup run did not complete", { status: result.status });
 }
 
 /** Start at most one source cycle and one drain. The drain waits for the
@@ -214,6 +229,7 @@ export function scheduleUsageSnapshotJobs(
   jobs: UsageSnapshotScheduledJobs,
   startSource: () => Promise<void>,
   startBreakdown: () => Promise<unknown>,
+  startRollups?: () => Promise<unknown>,
 ): void {
   if (!jobs.source) {
     let source!: Promise<void>;
@@ -233,10 +249,20 @@ export function scheduleUsageSnapshotJobs(
       });
     jobs.breakdown = breakdown;
   }
+  if (startRollups && !jobs.rollups) {
+    let rollups!: Promise<unknown>;
+    rollups = Promise.resolve()
+      .then(startRollups)
+      .catch(() => 0)
+      .finally(() => {
+        if (jobs.rollups === rollups) jobs.rollups = undefined;
+      });
+    jobs.rollups = rollups;
+  }
 }
 
 export async function waitForUsageSnapshotJobs(jobs: UsageSnapshotScheduledJobs): Promise<void> {
-  await Promise.allSettled([jobs.source, jobs.breakdown].filter((job): job is Promise<unknown> => job !== undefined));
+  await Promise.allSettled([jobs.source, jobs.breakdown, jobs.rollups].filter((job): job is Promise<unknown> => job !== undefined));
 }
 
 let warmed = false;
@@ -315,9 +341,8 @@ function scheduleUsageSnapshotRefresh(run: typeof runScanIsolated): void {
     () => runUsageSnapshotRefreshCycle(
       () => run("usageSnapshotRefresh", {}, usageSnapshotRefreshTimeoutMs()),
     ),
-    () => refreshQueuedUsageBreakdowns(
-        (query) => scanWorkerLimiter.run(() => runBreakdownQuery(query)),
-    ),
+    () => refreshQueuedUsageBreakdowns((query) => scanWorkerLimiter.run(() => runBreakdownQuery(query))),
+    () => runBreakdownRollupTick(run),
   );
 }
 
@@ -379,10 +404,13 @@ export async function runScanIsolated<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
+  options: { background?: boolean } = {},
 ): Promise<ScanResult<T>> {
   if (isCachedScanKind(kind)) {
     return cachedScan<T>(kind, params, timeoutMs);
   }
+  // A background child (the breakdown rollup refresh) has its own slot: it never waits for, and never holds, the shared one.
+  if (options.background === true) return spawnBackgroundScanWorker<T>(kind, params, timeoutMs);
   return spawnScanWorker<T>(kind, params, timeoutMs);
 }
 
@@ -459,6 +487,7 @@ const activeScanCleanup = new Map<number, () => Promise<void>>();
 /** Stop accepting queued/future scan work and reap active scan process groups.
  * The daemon calls this after HTTP draining and before it exits. */
 export async function stopScanWorkers(): Promise<void> {
+  scanWorkersStopped = true;
   scanWorkerLimiter.stop();
   await Promise.all([...activeScanCleanup.values()].map((cleanup) => cleanup()));
 }
@@ -534,13 +563,44 @@ async function spawnScanWorker<T>(
   return scanWorkerLimiter.run(() => spawnScanWorkerNow<T>(kind, params, timeoutMs));
 }
 
-async function spawnScanWorkerNow<T>(
+let backgroundScanRunning = false;
+let scanWorkersStopped = false;
+
+/** `nice -n 19` and `ionice -c3` (idle I/O class) in front of a command, each only when its binary exists. A missing one is skipped, never an error. */
+export function withLowPriority(args: string[], which: (name: string) => string | null = Bun.which): string[] {
+  const prefix: string[] = [];
+  const ionice = which("ionice");
+  // -t: go on when the kernel refuses the I/O class (a container without the right). A refused class must not stop the rollup.
+  if (ionice) prefix.push(ionice, "-c3", "-t");
+  const nice = which("nice");
+  if (nice) prefix.push(nice, "-n", "19");
+  return [...prefix, ...args];
+}
+
+/** One background child at a time, outside the shared limiter, at the lowest CPU and I/O priority. A second call while one runs is dropped. */
+async function spawnBackgroundScanWorker<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
 ): Promise<ScanResult<T>> {
+  if (scanWorkersStopped) return { ok: false, error: "scan worker is stopping", status: 503 };
+  if (backgroundScanRunning) return { ok: false, error: `${kind} scan already running`, status: 429 };
+  backgroundScanRunning = true;
+  try {
+    return await spawnScanWorkerNow<T>(kind, params, timeoutMs, true);
+  } finally {
+    backgroundScanRunning = false;
+  }
+}
+
+async function spawnScanWorkerNow<T>(
+  kind: ScanKind,
+  params: Omit<ScanRequest, "kind">,
+  timeoutMs: number,
+  lowPriority = false,
+): Promise<ScanResult<T>> {
   const req: ScanRequest = { kind, ...params, ...(dbProbeSuspended() ? { skipDbProbe: true } : {}) };
-  const args = baseArgs();
+  const args = lowPriority ? withLowPriority(baseArgs()) : baseArgs();
   const isolatedGroup = Bun.which("setsid") !== null;
   let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
@@ -612,6 +672,8 @@ export async function runScanWorkerStdio(): Promise<void> {
     process.stdout.write(`${JSON.stringify({ ok: false, error: "invalid scan request", status: 400 })}\n`);
     return;
   }
+  // A planned stop of the rollup child must not look like a crash: it clears its attempt mark and lock first.
+  if (req.kind === "breakdownRollups") installRollupTermHandler();
   const result = await runScan(req);
   result.readerMetrics = sessionsReaderMetrics.drain();
   if (takeProbeFailed()) result.dbProbeFailed = true;

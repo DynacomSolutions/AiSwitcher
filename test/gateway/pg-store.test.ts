@@ -9,12 +9,25 @@ import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { consumerOf } from "../../src/gateway/types.ts";
 import { generateToken, verifyToken } from "../../src/gateway/tokens.ts";
 import { browserStoreContract } from "./browser-store-contract.ts";
 import { deviceStoreContract } from "./device-store-contract.ts";
 import { storeContract } from "./store-contract.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
+
+/** The 0029 rule: the name up to the first "-<own provider>" part that ends the name or is followed by "-". */
+const old0029 = (name: string, provider: string): string => {
+  let from = 0;
+  for (;;) {
+    const at = name.indexOf(`-${provider}`, from);
+    if (at < 0) return name;
+    const end = at + provider.length + 1;
+    if (at > 0 && (end === name.length || name[end] === "-")) return name.slice(0, at);
+    from = at + 1;
+  }
+};
 
 describe("MemoryGatewayStore contract", () => {
   storeContract(async () => new MemoryGatewayStore());
@@ -101,6 +114,72 @@ if (!url && process.env.CI && !optOut) {
     await s.revokeAgentTokens("old-id", "codex");
     expect(await s.agentTokenByPrefix("newp0027")).toBeUndefined();
     expect(await s.agentTokenByPrefix("oldp0027")).toBeDefined();
+  });
+
+  test("migration 0029 backfills the consumer like consumerOf, keeps a stored one and is safe to run twice", async () => {
+    await fresh();
+    const cases: [string, string][] = [["agents-claude", "claude"], ["agents-codex", "codex"], ["t3-claude-synthetic-id", "claude"], ["t3-codex-claude", "codex"], ["solo", "claude"], ["claude-pool", "claude"], ["x-claudette", "claude"], ["a-claude-claude", "claude"], ["x-claudette-claude", "claude"], ["a--claude", "claude"], ["-claude-claude", "claude"]];
+    const sql = new SQL(url);
+    try {
+      await sql`ALTER TABLE gateway_apps DROP COLUMN consumer`;
+      await sql`DELETE FROM schema_migrations WHERE version = '0029_app_consumer'`;
+      for (const [name, provider] of cases) {
+        await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, created_at) VALUES (${name}, 'o', 'ns', ${provider}, 'anthropic', '{"kind":"pool"}'::jsonb, 'active', now())`;
+      }
+    } finally {
+      await sql.close();
+    }
+    await migrate(url);
+    // A preset value, then the migration again with the column in place: the IF NOT EXISTS and WHERE consumer IS NULL guards run.
+    const sql2 = new SQL(url);
+    try {
+      await sql2`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('preset-claude', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'custom', now())`;
+      await sql2`DELETE FROM schema_migrations WHERE version = '0029_app_consumer'`;
+    } finally {
+      await sql2.close();
+    }
+    await migrate(url);
+    const s = new PgGatewayStore(url);
+    stores.push(s);
+    for (const [name, provider] of cases) {
+      expect((await s.getApp(name))?.consumer).toBe(old0029(name, provider));
+    }
+    expect((await s.getApp("preset-claude"))?.consumer).toBe("custom");
+  });
+
+  test("migration 0030 regroups numbered and cross-provider keys like consumerOf, keeps a hand-set consumer and is safe to run twice", async () => {
+    await fresh();
+    const cases: [string, string][] = [["agents-claude", "claude"], ["e2e-claude2", "claude"], ["headlamp-agent-codex2", "codex"], ["headlamp-agent-grok2", "grok"], ["headlamp-agent-kimi2", "kimi"], ["headlamp-agent-opencode2", "opencode"], ["headlamp-agent-ali2", "zai"], ["t3-claude-kimi-synthetic-id", "kimi"], ["t3-codex-claude", "codex"], ["solo", "claude"], ["claude-pool", "claude"], ["x-claudette", "claude"], ["x-claudette-claude", "claude"], ["a--claude", "claude"], ["-claude-claude", "claude"], ["-claude", "claude"], ["x-claude2b", "claude"], ["a-claude10-b-codex", "codex"]];
+    const sql = new SQL(url);
+    try {
+      await sql`DELETE FROM schema_migrations WHERE version = '0030_app_consumer_numbered'`;
+      for (const [name, provider] of cases) {
+        await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES (${name}, 'o', 'ns', ${provider}, 'anthropic', '{"kind":"pool"}'::jsonb, 'active', ${old0029(name, provider)}, now())`;
+      }
+      // Hand-set consumers must survive, also one named like a numbered key.
+      await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('team-claude2', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'custom', now())`;
+      await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('hand-claude3', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'hand-set', now())`;
+    } finally {
+      await sql.close();
+    }
+    await migrate(url);
+    const check = async (): Promise<void> => {
+      const s = new PgGatewayStore(url);
+      stores.push(s);
+      for (const [name] of cases) expect((await s.getApp(name))?.consumer).toBe(consumerOf(name));
+      expect((await s.getApp("team-claude2"))?.consumer).toBe("custom");
+      // A hand-set value that differs from the old rule's result stays. (A value equal to that result cannot be told from an untouched row, so it moves.)
+      expect((await s.getApp("hand-claude3"))?.consumer).toBe("hand-set");
+    };
+    await check();
+    const sql2 = new SQL(url);
+    try {
+      await sql2`DELETE FROM schema_migrations WHERE version = '0030_app_consumer_numbered'`;
+    } finally {
+      await sql2.close();
+    }
+    await migrate(url);
+    await check();
   });
 
   test("pool reset journal blocks duplicate attempts and verifies a later usage reading once", async () => {
@@ -371,6 +450,7 @@ if (!url && process.env.CI && !optOut) {
         expectSameRows(await rollup.usageByModel(r.since, r.until), await raw.usageByModel(r.since, r.until), `${label} / model`);
         for (const tz of zones) {
           expectSameRows(await rollup.usageByModelDaily(r.since, r.until, tz), await raw.usageByModelDaily(r.since, r.until, tz), `${label} / daily ${tz}`);
+          expectSameRows(await rollup.usageByModelDaily(r.since, r.until, tz, true), await raw.usageByModelDaily(r.since, r.until, tz, true), `${label} / daily by app ${tz}`);
         }
       }
     }

@@ -54,6 +54,7 @@ The server caches expensive reads.
 | `/api/files/*` | on demand |
 | `/api/limits` | 60s for polling clients (server caches 45s) |
 | `/api/usage` | 60s for polling clients (server caches the default read for up to 60s) |
+| `/api/usage/series` | 60s (same cache and refresh path as `/api/usage`, topic `usage-series`; send `If-None-Match`) |
 | `/api/spend-guard`, `/api/herdr-bridge` | 60s |
 | `/api/usage/breakdown` | 300s (server caches 60s; heavy local JSONL scan) |
 | `/api/gateway/usage`, `/api/gateway/apps` | 60s |
@@ -61,6 +62,7 @@ The server caches expensive reads.
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
+| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (rollup file reads only) |
 
 ## Endpoints
 
@@ -69,14 +71,14 @@ The server caches expensive reads.
 `GET /api/events` uses the same authentication as the JSON API. It returns `text/event-stream`.
 
 - `ready` opens the stream. `heartbeat` confirms that the connection is active every 15 seconds.
-- `change` carries a JSON array of topics. Topics are `limits`, `usage`, `pools-usage`, `gateway-usage`, `usage-projects`, and `auto-reset`.
+- `change` carries a JSON array of topics. Topics are `limits`, `usage`, `usage-series`, `pools-usage`, `gateway-usage`, `usage-projects`, `usage-breakdown`, and `auto-reset`. `usage-breakdown` changes when the collector rewrites a daily breakdown rollup: revalidate `GET /api/usage/breakdown/series`.
 - `rollover` ends the response after approximately 25 seconds, before the 30-second public ingress timeout.
 - The WebUI opens one stream per tab. It keeps the last results visible during a reconnect and refreshes active queries once when the stream resumes.
 - Scoped limit rechecks after a manual Codex reset continue until reconciliation ends.
 
 The observer shares the same reads as the default JSON routes across all streams. It keeps the same cache and observation schedule when a stream rolls over.
 The observer checks reset rules and automatic claims every 10 seconds, limits every 45 seconds, and aggregate usage every 60 seconds.
-It checks project usage every 120 seconds. Pending usage snapshots use shorter intervals.
+It checks project usage every 120 seconds and the breakdown rollup files (stat only) every 20 seconds. Pending usage snapshots use shorter intervals.
 
 ### Status
 
@@ -388,9 +390,9 @@ suppresses the metadata writes only. `focused` mirrors herdr's own
 pane-focus flag (threaded from `herdr pane list`) and is the consumer-side
 highlight source for `aistui --overview`; at most one pane carries it.
 
-### Local models
+### Local models (TUI only)
 
-`GET /api/local-models` (read-only; same guard as every `/api` route)
+`GET /api/local-models` (read-only; read by the TUI only, the web console has no page for it; same guard as every `/api` route)
 
 ```jsonc
 {
@@ -610,7 +612,7 @@ needs `tool=claude` (otherwise 400), skips the shared 45 second event cache and 
 answer never carries `providerBody`, and no web page shows it.
 
 A Claude row has `noSessionLimit: true` when the provider body shows no 5-hour window (`five_hour` is null or missing, and `limits[]` has no
-`session` entry). The Limits page then shows a `session (5h)` row with the text "No session limit on this plan" and no percentage. The row
+`session` entry). The Identities page then shows a `session (5h)` row with the text "No session limit on this plan" and no percentage. The row
 adds no entry to `windows[]`. An older gateway sends no body, so the flag is absent.
 
 When the gateway admin API is configured (`AIS_GATEWAY_ADMIN_URL` and
@@ -686,7 +688,7 @@ empty string.
 `GET /api/widgets/<id>` answers one `PanelModel`: `{ version: 1, id, title,
 generatedAt, link, status, summary, stats[], rows[] }`. `status` is `ok`,
 `warn`, `crit` or `unknown`. A `stat` is `{ label, value, status }`. A `row` is
-`{ label, detail, value, fraction?, status, link? }`, where `fraction` is 0 to 1.
+`{ label, detail, value, fraction?, status, link?, group? }`, where `fraction` is 0 to 1. `group` is set on `gateway-usage` rows only: the consumer (app group) of the key. The `label` stays the key name. The field is additive, so the panel version stays 1 and a client that ignores `group` works as before.
 An unknown id gives 404 `{ "error": "unknown panel" }`. A failing backend gives
 502 `{ "error": "<short reason>" }`. The server caches each panel for its
 `refreshSeconds` and runs one build for concurrent requests. Email-shaped and
@@ -795,9 +797,10 @@ The pool must fall below 90% before a new crossing. `AIS_RESET_PUSH=0` also
 turns off these pool alerts.
 
 An alert carries the `Use reset` and `Dismiss` actions. `Dismiss` closes the
-notification. `Use reset` opens `/limits/pools/:tool/:pool?reset=1`.
+notification. `Use reset` opens `/limits/pools/:tool/:pool?reset=1`, which the WebUI redirects to
+`/identities/pools/:tool/:pool?reset=1`.
 A notification tap opens the same review on iOS Home Screen installations.
-The pool page shows the `Review reset` button only when the review says
+The pool detail page shows the `Review reset` button only when the review says
 `available`. `?reset=1` on a pool with no available reset opens no dialog:
 the page removes the parameter (history replace) and shows "No reset is
 available for this pool." After a failed review the page shows the error
@@ -818,20 +821,24 @@ All gateway reads and writes go through the gateway admin API server-side
 (`AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` from `~/.secrets` or the
 environment); the admin token never reaches the page. Reads time out after 15s.
 
-`GET /api/gateway/usage?days=7` answers `{ configured, rows: [{ app, provider,
-days, tokens }], error? }`; `configured: false` means no admin URL and token.
+`GET /api/gateway/usage?days=7` answers `{ configured, rows: [{ app, consumer, provider,
+days, tokens }], error? }` (`app` is the key; `consumer` is its app group); `configured: false` means no admin URL and token.
 
-`GET /api/gateway/apps` answers `{ configured, defaultReservePercent, apps[],
-error?, usageError? }`. Each app: `name, owner, namespace, provider, style,
+`GET /api/gateway/apps` answers `{ configured, defaultReservePercent, apps[], consumers[],
+error?, usageError? }`. Each app is one key: `name, owner, namespace, provider, style, consumer (stored, else derived from the name), defaultConsumer (the rule's result for the name, also when one is stored; the edit form shows it as a placeholder), pool? (pool keys only: the name that `GET /api/pools/usage` gives the pool of the provider, set by the console from the same registries; absent when the provider has no pool or more than one, because the stored target holds no name),
 target ({ kind: "pin", identity } or { kind: "pool" }; a pool app uses every live pool member of its provider), models?,
 dailyTokens?, reservePercent?, effectiveReservePercent, state, createdAt?,
 lastUsedAt?, tokens[] ({ prefix, createdAt, expiresAt? }, newest first),
 usage1d, usage7d` (usage is null when the usage read failed). Full tokens are
 never listed: the gateway stores only prefixes and hashes.
 
-`PUT /api/gateway/apps/:name` body `{ reservePercent?, models?, dailyTokens? }`
-merges over the current app like `ais gateway app update`; `null` (or an empty
-`models` list) clears a field. Answers the updated app.
+`consumers[]` groups the keys: `{ name, keys[], providers[], usage1d, usage7d, lastUsedAt? }`, most used first (7 days),
+then by name. Usage is the sum of the known key figures. It is null only when every key figure is null (the usage read
+failed). Revoked keys are listed and count, because the admin `/usage` lists revoked apps: their tokens and `lastUsedAt` are in the sums. `lastUsedAt` is the newest key use.
+
+`PUT /api/gateway/apps/:name` body `{ reservePercent?, models?, dailyTokens?, consumer? }`
+(`consumer`: 1 to 64 characters, `[a-z0-9][a-z0-9-]*`) merges over the current app like `ais gateway app update`; `null` (or an empty
+`models` list) clears a field. `consumer` cannot be cleared, only replaced: `consumer: null` answers 400. Answers the updated app.
 
 `POST /api/gateway/apps/:name/rotate` runs the CLI's rotate path (kube Secret
 `ais-gateway-<app>`, `~/.secrets`, registered Codex homes) and answers
@@ -868,7 +875,7 @@ The route reads the tool's registry row from the store over the gateway admin
 API (`/store/files`), adds the entry, and writes the row back with the version
 check. It writes no host identity file and no host login file. The gateway and
 console pick the entry up from the store on their own. Sign it in afterwards
-with Login on the Auth page. It needs `AIS_GATEWAY_ADMIN_URL`,
+with Log in on its card of the Identities page. It needs `AIS_GATEWAY_ADMIN_URL`,
 `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` (environment or
 `~/.secrets`).
 
@@ -957,6 +964,76 @@ failed refresh keeps serving the last-good payload and sets `lastError` and
 request waits for the scan, bounded by `AIS_TOKSCALE_TIMEOUT_MS` (default 10
 minutes), so clients should allow at least 11 minutes for that cold request.
 
+### Usage series (day cube)
+
+`GET /api/usage/series?from=&to=`
+
+The day cube for exact client-side filters. One row is one day of one provider,
+identity, pool, app, consumer, model and source. A page filters and buckets the
+rows itself, so a filter change needs no request. Only `from` and `to`
+(`YYYY-MM-DD`, inclusive, both optional) are query keys. A bad day or `from`
+after `to` is a 400. `/api/usage` stays as it is for the CLI-shaped table and
+the TUI.
+
+The cube is built from the same sources and the same merge as `/api/usage`, and
+it uses the same cache and refresh path (SSE topic `usage-series`). A request
+never scans a transcript or reads the ledger. The answer has a strong `ETag`
+that follows the data, not the clock (`generatedAt` is not part of it). A
+matching `If-None-Match` gets a 304 with no body. A client that sends
+`Accept-Encoding: gzip` gets gzip. `Cache-Control` is `private, no-cache`.
+
+```jsonc
+{
+  "generatedAt": "...", "zone": "Asia/Bangkok", "dayRule": "...",
+  "from": "2026-03-02", "to": "2026-12-02",
+  "noModelLabel": "(no model reported)",
+  "modelRule": "...", "appRule": "...", "costRule": "...",
+  "gatewayAppGrain": true,
+  "segments": [{ "from": "2026-03-02", "to": "2026-05-31", "grain": "week" },
+               { "from": "2026-06-01", "to": "2026-12-02", "grain": "day" }],
+  "rows": 3,
+  "dict": { "day": ["2026-12-01"], "provider": ["anthropic"], "identity": ["main"],
+            "pool": ["agent-pool"], "app": ["t3-claude-main"], "consumer": ["t3"],
+            "model": ["sonnet-x"], "source": ["gateway", "host"], "costKind": ["estimate", "real"] },
+  "columns": { "day": [0], "provider": [0], "identity": [0], "pool": [0], "app": [0], "consumer": [0],
+               "model": [0], "source": [0], "costKind": [0],
+               "input": [10], "output": [5], "cacheRead": [0], "cacheWrite": [0],
+               "reasoning": [0], "messages": [1], "cost": [0.02] },
+  "errors": [{ "source": "host", "provider": "openai", "identity": "x", "message": "..." }]
+}
+```
+
+- Columns are arrays of equal length (`rows`). A name column holds an index into
+  its `dict` list. `-1` means null (`pool`, `app`, `consumer`, `model`). The day
+  column indexes `dict.day`, which holds only the days of the answer.
+- Provider and identity follow the provider-first rule (never grouped by tool).
+  `provider` is the canonical usage provider, as in `/api/usage`.
+- Day grain by source. Gateway rows are day x provider x identity x model, and
+  also x app when the admin answers a per-app day read (`gatewayAppGrain` true).
+  Host rows (transcripts and imported host history) are day x provider x
+  identity only: the host has per-model totals but no per-day model split, so
+  host rows keep `model`, `app` and `consumer` null. No split is invented.
+- No usage counts twice. For one provider and identity, a day that has gateway
+  rows takes its rows from the gateway only. Every other day of the `/api/usage`
+  answer is a host row. This is the same cut as the splice that `/api/usage`
+  applies, so the sum of the cube equals the day totals of `/api/usage` for each
+  provider and identity.
+- A placeholder model id (`src/shared/model-id.ts`) never appears in
+  `dict.model`. Its tokens stay in the rows, under `noModelLabel`, which a client
+  leaves out of model filters. A row with no tokens, no cost and no messages is
+  dropped.
+- `costKind` keeps ESTIMATES and REAL spend apart. Every row today is an
+  `estimate`. Provider-reported real spend (`realCost` on `/api/usage`) never
+  enters the cube. A client must not add the two kinds in one column.
+- `zone` is the IANA zone of every day key: the zone the host usage view and the
+  gateway day rows both use. A week-grain row carries the Monday of its week.
+- Size rule. When the all-time cube passes 200,000 rows, rows older than 180 days
+  go out at week grain. `segments` lists each part with its `grain`. A client
+  that buckets by day must treat a week row as one coarse bucket.
+- `errors` holds one row per failed source: a failed per-day gateway read, a
+  host source that failed or is still pending, and a source with no per-day
+  split. A failure is never a zero row.
+
 ### Usage breakdown
 
 `GET /api/usage/breakdown?identity=&tool=&days=30`
@@ -1030,6 +1107,127 @@ example a removed task worktree): such a row takes `repo`/`org` with
 `inferred: true` only when exactly one repo resolved in the same run has
 the folder's name. `unknown` means the session recorded no cwd. Clients group `projects` by `path`, `repo` or `org`. Only claude and
 codex produce rows; other tools return `unavailable` with a reason.
+
+### Usage breakdown series
+
+`GET /api/usage/breakdown/series?identity=&pool=&tool=&from=&to=&detail=&group=`
+
+Day rows of the same per-tool-call breakdown, for charts. It reads only the
+collector's daily rollup files (`<cache>/usage/breakdown-daily/<key>.json`,
+one per identity or pool folder). A request never scans or parses a
+transcript. The old endpoint above keeps its window and per-project rows;
+this one has no 365 day cap.
+
+Query (all optional):
+
+- `identity`: `<tool>.<name>` (the provider spellings `anthropic` and `openai`
+  also work) or a bare name or alias. Repeat the key or use a comma list. It
+  selects accounts only.
+- `pool`: a swap pool, spelled like `identity`. It selects the pool's own
+  folder AND the members' own folders.
+- `tool`: `claude` or `codex`. Other tools have no per-call local data.
+- `from`, `to`: inclusive `YYYY-MM-DD` days in the day zone below. Absent
+  means no bound, so no `from` and no `to` is all time.
+- `detail=1`: one row per MCP tool instead of one row per MCP server.
+- `group`: comma list of `identity`, `name`, `model`. The default keeps all
+  three. Rows always carry `day` and `kind`. A dropped dimension merges rows
+  and its column and dictionary are absent. `group=` (empty) keeps day and kind only.
+
+With no `identity` and no `pool`, the answer covers every claude and codex
+account, every pool folder and every retired identity (their local history
+stays). An unknown identity, an unknown pool, a bad day or `from` after `to`
+answers 400.
+
+Pooled sessions are written to the pool's own folder. They are counted on the
+pool target (`kind: "pool"`) and are never split per member: the answer says so
+in `notes`. Rows name their target through the `identity` column (index into
+`identities`), so a page can show the pool target under the pool.
+
+```jsonc
+{
+  "estimate": true,                     // always: every figure is an estimate
+  "label": "ESTIMATES from local session logs. ...",
+  "attribution": "Prompt-side tokens ... Output tokens split evenly ...",
+  "generatedAt": "...",                 // newest rollup in the answer
+  "zone": "Asia/Bangkok",               // day zone; absent when rollups disagree during a zone change
+  "range": { "from": null, "to": null },
+  "identities": [
+    { "id": "claude.example", "tool": "claude", "identity": "example",
+      "kind": "identity",               // identity | pool
+      "members": ["..."],               // pool only
+      "state": "ready",                 // ready | stale | building | missing
+      "generatedAt": "...", "filesRead": 41,
+      "filesRetained": 3,               // source files that are gone but still count (see below)
+      "retired": true,                  // only for a retired identity
+      "staleSince": "...", "filesBehind": 2,   // stale only
+      "failedSince": "...",             // missing only
+      "unpricedModels": []              // tokens with no list price are not in costUsd
+    }
+  ],
+  "days": ["2026-01-02", "..."],        // ascending; the first day of each week or month when grain is coarser
+  "kinds": ["conversation", "edit", "mcp", "tool", "web"],
+  "names": ["conversation", "Bash", "mcp:chrome-devtools"],
+  "models": ["(no model reported)", "claude-sonnet-5"],
+  "columns": {                          // columnar: row i is column[i] of every array
+    "day": [0, 0, 1],                   // index into days; -1 = undated event (all-time answers only)
+    "kind": [0, 3, 0],                  // index into kinds
+    "name": [0, 1, 0],                  // index into names (when group keeps name)
+    "model": [1, 1, 1],                 // index into models (when group keeps model)
+    "calls": [2, 1, 3],
+    "input": [0, 0, 0], "output": [0, 0, 0], "cacheRead": [0, 0, 0], "cacheWrite": [0, 0, 0],
+    "costUsd": [0.12, 0.03, 0.2]        // ESTIMATE in USD at chat list rates
+  },                                    // "identity" (index into identities) appears when group keeps identity
+  "rows": 3,
+  "totals": { "calls": 6, "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "costUsd": 0.35 },
+  "grain": "day",                       // day | week | month
+  "truncated": false,
+  "complete": true,                     // false while any identity is not ready
+  "notes": ["Pooled sessions are written to the pool folder and counted on the pool. ..."]
+}
+```
+
+States: `ready` has a current rollup. `stale` has a rollup that may lag: a
+source file changed during both reads, a source file was unreadable, or the
+last refresh failed (`staleSince`, `filesBehind`). The rows of a stale target
+are still the last good sums. `building` has no rollup yet: the request leaves
+one coalesced marker for the collector. Retired targets are built too, at the
+lowest priority, and only read again when their files change. `missing` has no
+rollup and its build failed (`failedSince`).
+
+Recorded usage is never lost: a source transcript that no longer exists (Claude
+deletes old ones after `cleanupPeriodDays`) KEEPS its contribution to the rollup
+and is never read again (`filesRetained`). A source that is replaced (same path,
+new content) updates its own cells. A file that moved to a new path with the same
+device, inode, size and mtime replaces its retained entry. So an all-time answer
+never shrinks. After a zone change the retained cells keep the day keys of the
+old zone, because their events are gone.
+
+Size cap: an answer holds at most 100,000 rows. Past that the days coarsen to
+weeks (Monday start), then months (`grain`, `days` then hold the first day of each
+bucket). A week or month bucket can start before `from`: it holds only the days
+inside the range, but its label is the first day of the bucket. If
+months still pass the cap, the most expensive rows are kept and `truncated` is
+true. `totals` always cover everything in range.
+
+The answer carries an `ETag` and `Cache-Control: no-cache`. A matching
+`If-None-Match` answers 304 without building the body. The `usage-breakdown`
+event (see Console events) tells the page when to revalidate. The ETag follows
+every selected rollup file (inode, size and times), the status file, the query
+and the row cap.
+
+Day keys use the usage snapshot's zone rule: the zone Tokscale buckets in (its
+`scanner.bucketTimezone`, when Tokscale accepts it), otherwise the host's local
+zone. A zone change rebuilds the rollups from the projection cache. The
+attribution rule is the one of the endpoint above, and `kind` and `name` follow
+its rows (`mcp:<server>` for a server, the raw `mcp__<server>__<tool>` name
+with `detail=1`). One difference from the old endpoint, for Codex only: when a
+turn's call falls inside the old endpoint's window edge but its token event does
+not (or the reverse), the old endpoint gives that output to the conversation
+row, while the rollup, which has no window, always gives it to the tool. Over
+all time the two agree. A rollup counts the files that exist: a deleted
+transcript leaves the rollup at the next collector refresh. Cost is priced when
+the collector assembles a rollup, so a pricing change shows after the next
+change in that target's files.
 
 ### Usage per project
 
@@ -1650,6 +1848,7 @@ It combines:
   "aliasCount": 8,
   "unpricedCount": 1,
   "providers": ["anthropic", "openai", "gemini", "grok", "kimi", "zai", "opencode", "bedrock"],
+  "usageAvailable": true, // false when no recent live usage was read; then every `used` is false
   "models": [
     {
       "model": "claude-opus-5",
@@ -1658,7 +1857,8 @@ It combines:
       "outputPer1M": 25,
       "cacheReadPer1M": 0.5,
       "cacheWritePer1M": 6.25,
-      "source": "litellm"
+      "source": "litellm",
+      "used": true
     },
     {
       "model": "gemini-pro-orchestrator-neon",
@@ -1668,7 +1868,8 @@ It combines:
       "cacheReadPer1M": 0.15,
       "cacheWritePer1M": 3,
       "source": "alias",
-      "resolvedTo": "gemini-4-neon"
+      "resolvedTo": "gemini-4-neon",
+      "used": false
     },
     {
       "model": "kimi-k9-unpriced",
@@ -1677,8 +1878,17 @@ It combines:
       "outputPer1M": null,
       "cacheReadPer1M": null,
       "cacheWritePer1M": null,
-      "source": "unpriced"
+      "source": "unpriced",
+      "used": false
     }
   ]
 }
 ```
+
+`used` is `true` when the provider and model pair is in recent live usage (the same usage read that adds unpriced models). Placeholder model ids (empty, `unknown`, `<synthetic>`, any id wholly in angle brackets) never appear as rows and never set `used`. `usageAvailable` is `false` when the usage read failed or held no real model. The web page then ignores its "Used models only" filter and shows every row with a short note.
+
+The web page keeps the filter in the URL: absent means "Used models only" is on, `?used=0` means off.
+
+### Placeholder model ids in usage
+
+Usage reports (`/api/usage`, `/api/usage/breakdown`, gateway usage) never list a placeholder model id (`src/shared/model-id.ts`). Tokens and cost on such a row stay in every total. They appear under the fixed model name `(no model reported)`, which the web model filters leave out. A placeholder row with no tokens and no cost is dropped.

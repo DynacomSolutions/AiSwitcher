@@ -147,9 +147,9 @@ describe("admin api", () => {
       { ts: new Date(now.getTime() - 5 * 86400_000).toISOString(), app: "web", provider: "claude", identity: "id1", inputTokens: 100, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false },
     ]);
     const one = (await (await call("/usage?app=web&days=1")).json()) as any;
-    expect(one.usage).toEqual([{ app: "web", provider: "claude", days: 1, tokens: 16 }]);
+    expect(one.usage).toEqual([{ app: "web", consumer: "web", provider: "claude", days: 1, tokens: 16 }]);
     const wide = (await (await call("/usage?days=7&provider=claude")).json()) as any;
-    expect(wide.usage).toEqual([{ app: "web", provider: "claude", days: 7, tokens: 116 }]);
+    expect(wide.usage).toEqual([{ app: "web", consumer: "web", provider: "claude", days: 7, tokens: 116 }]);
     expect((await call("/usage?days=0")).status).toBe(400);
   });
 

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyUsedFilter,
   buildPricingSearch,
+  effectiveUsedOnly,
   filterAndSortPricingRows,
   formatTokenRate,
   hasPricingFilters,
@@ -20,6 +22,7 @@ const SAMPLE_ROWS: PricingModelRow[] = [
     cacheReadPer1M: 0.5,
     cacheWritePer1M: 6.25,
     source: "litellm",
+    used: true,
   },
   {
     model: "gpt-5.6-luna",
@@ -29,6 +32,7 @@ const SAMPLE_ROWS: PricingModelRow[] = [
     cacheReadPer1M: 0.02,
     cacheWritePer1M: 0.25,
     source: "fallback",
+    used: false,
   },
   {
     model: "gemini-pro-orchestrator-neon",
@@ -38,6 +42,7 @@ const SAMPLE_ROWS: PricingModelRow[] = [
     cacheReadPer1M: 0.15,
     cacheWritePer1M: 3,
     source: "alias",
+    used: true,
     resolvedTo: "gemini-4-neon",
   },
   {
@@ -48,6 +53,7 @@ const SAMPLE_ROWS: PricingModelRow[] = [
     cacheReadPer1M: null,
     cacheWritePer1M: null,
     source: "unpriced",
+    used: false,
   },
 ];
 
@@ -58,6 +64,7 @@ describe("pricing URL query state", () => {
       provider: "",
       q: "",
       unpriced: false,
+      usedOnly: true,
       sort: "provider",
       dir: "asc",
     });
@@ -69,21 +76,31 @@ describe("pricing URL query state", () => {
       provider: "anthropic",
       q: "opus",
       unpriced: true,
+      usedOnly: false,
       sort: "outputPer1M",
       dir: "desc",
     });
-    expect(next.toString()).toBe("provider=anthropic&q=opus&unpriced=1&sort=outputPer1M&dir=desc");
+    expect(next.toString()).toBe("provider=anthropic&q=opus&unpriced=1&used=0&sort=outputPer1M&dir=desc");
     expect(readPricingQuery(next)).toEqual({
       provider: "anthropic",
       q: "opus",
       unpriced: true,
+      usedOnly: false,
       sort: "outputPer1M",
       dir: "desc",
     });
   });
 
   test("omits default values when building query string", () => {
-    expect(buildPricingSearch({ provider: "", q: "", unpriced: false, sort: "provider", dir: "asc" }).toString()).toBe("");
+    expect(buildPricingSearch({ provider: "", q: "", unpriced: false, usedOnly: true, sort: "provider", dir: "asc" }).toString()).toBe("");
+  });
+
+  test("used models only is on when absent and off only for used=0", () => {
+    expect(readPricingQuery(new URLSearchParams("")).usedOnly).toBe(true);
+    expect(readPricingQuery(new URLSearchParams("used=1")).usedOnly).toBe(true);
+    expect(readPricingQuery(new URLSearchParams("used=0")).usedOnly).toBe(false);
+    expect(withPricingQuery(new URLSearchParams(), { usedOnly: false }).toString()).toBe("used=0");
+    expect(withPricingQuery(new URLSearchParams("used=0"), { usedOnly: true }).toString()).toBe("");
   });
 });
 
@@ -99,23 +116,23 @@ describe("pricing formatting and sorting", () => {
 
   test("filters by provider, search query, resolved alias target, and unpriced flag", () => {
     expect(
-      filterAndSortPricingRows(SAMPLE_ROWS, { provider: "openai", q: "", unpriced: false, sort: "model", dir: "asc" }).map((r) => r.model),
+      filterAndSortPricingRows(SAMPLE_ROWS, { provider: "openai", q: "", unpriced: false, usedOnly: false, sort: "model", dir: "asc" }).map((r) => r.model),
     ).toEqual(["gpt-5.6-luna"]);
 
     expect(
-      filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "gemini-4-neon", unpriced: false, sort: "model", dir: "asc" }).map((r) => r.model),
+      filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "gemini-4-neon", unpriced: false, usedOnly: false, sort: "model", dir: "asc" }).map((r) => r.model),
     ).toEqual(["gemini-pro-orchestrator-neon"]);
 
     expect(
-      filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "", unpriced: true, sort: "model", dir: "asc" }).map((r) => r.model),
+      filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "", unpriced: true, usedOnly: false, sort: "model", dir: "asc" }).map((r) => r.model),
     ).toEqual(["kimi-k9-unpriced"]);
   });
 
   test("sorts numeric columns with null rates always last", () => {
-    const desc = filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "", unpriced: false, sort: "inputPer1M", dir: "desc" });
+    const desc = filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "", unpriced: false, usedOnly: false, sort: "inputPer1M", dir: "desc" });
     expect(desc.map((r) => r.model)).toEqual(["claude-opus-5", "gemini-pro-orchestrator-neon", "gpt-5.6-luna", "kimi-k9-unpriced"]);
 
-    const asc = filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "", unpriced: false, sort: "inputPer1M", dir: "asc" });
+    const asc = filterAndSortPricingRows(SAMPLE_ROWS, { provider: "", q: "", unpriced: false, usedOnly: false, sort: "inputPer1M", dir: "asc" });
     expect(asc.map((r) => r.model)).toEqual(["gpt-5.6-luna", "gemini-pro-orchestrator-neon", "claude-opus-5", "kimi-k9-unpriced"]);
   });
 
@@ -130,5 +147,25 @@ describe("pricing formatting and sorting", () => {
     expect(providerDisplayLabel("anthropic")).toBe("Anthropic");
     expect(providerDisplayLabel("zai")).toBe("Z.AI");
     expect(providerDisplayLabel("custom")).toBe("Custom");
+  });
+});
+
+describe("pricing used models filter", () => {
+  const base = { provider: "", q: "", unpriced: false, sort: "model", dir: "asc" } as const;
+
+  test("keeps only used rows when on", () => {
+    expect(filterAndSortPricingRows(SAMPLE_ROWS, { ...base, usedOnly: true }).map((r) => r.model)).toEqual([
+      "claude-opus-5",
+      "gemini-pro-orchestrator-neon",
+    ]);
+    expect(filterAndSortPricingRows(SAMPLE_ROWS, { ...base, usedOnly: false })).toHaveLength(4);
+  });
+
+  test("counts follow the filter and it does not apply without usage data", () => {
+    expect(applyUsedFilter(SAMPLE_ROWS, true)).toHaveLength(2);
+    expect(applyUsedFilter(SAMPLE_ROWS, false)).toHaveLength(4);
+    expect(effectiveUsedOnly({ usedOnly: true }, false)).toBe(false);
+    expect(effectiveUsedOnly({ usedOnly: true }, true)).toBe(true);
+    expect(effectiveUsedOnly({ usedOnly: false }, true)).toBe(false);
   });
 });

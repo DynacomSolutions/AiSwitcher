@@ -1,3 +1,4 @@
+import { reportableModelOrLabel } from "../shared/model-id.ts";
 import { canonicalUsageProvider, isRemovedUsageProvider } from "../cli/usage/providers.ts";
 import type { UsageResult } from "../cli/usage/run.ts";
 import type { TokscaleEntry, TokscaleReport } from "../cli/usage/tokscale.ts";
@@ -25,7 +26,7 @@ import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../gateway/
 export const GATEWAY_USAGE_WINDOW_DAYS = 90;
 
 /** Gateway provider (which equals the tool name) to the console's canonical usage provider. */
-const PROVIDER_BY_TOOL: Record<string, string> = {
+export const PROVIDER_BY_TOOL: Record<string, string> = {
   claude: "anthropic",
   codex: "openai",
   grok: "xai",
@@ -34,13 +35,13 @@ const PROVIDER_BY_TOOL: Record<string, string> = {
   opencode: "opencode-go",
 };
 /** The reverse map, to find the registry a gateway-only identity belongs to. */
-const TOOL_BY_PROVIDER: Record<string, string> = Object.fromEntries(Object.entries(PROVIDER_BY_TOOL).map(([tool, provider]) => [provider, tool]));
+export const TOOL_BY_PROVIDER: Record<string, string> = Object.fromEntries(Object.entries(PROVIDER_BY_TOOL).map(([tool, provider]) => [provider, tool]));
 
 /** The gateway's own provider label on host rows; it is a transport, never a usage provider. */
 const GATEWAY_TRANSPORT_PROVIDER = "ais-gateway";
 
 /** The ledger identity for requests the gateway answered without picking a member (for example 429 refusals). */
-const NO_ACCOUNT_LEDGER_IDENTITY = "-";
+export const NO_ACCOUNT_LEDGER_IDENTITY = "-";
 /** The row name that replaces it: one clearly labelled row per provider, with the counts kept. */
 export const GATEWAY_NO_ACCOUNT_NAME = "Gateway (no account)";
 
@@ -57,14 +58,14 @@ export function mergeProviderKey(provider: string): string {
 type UsageFigures = { identity: string; model: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; estCostUsd: number };
 
 /** One bucket: a provider, identity and model over the whole window, across apps and days. */
-const bucketKey = (r: { provider: string; identity: string; model: string | null }): string => `${r.provider}\u0000${r.identity}\u0000${r.model ?? "\u0001"}`;
+export const bucketKey = (r: { provider: string; identity: string; model: string | null }): string => `${r.provider}\u0000${r.identity}\u0000${r.model ?? "\u0001"}`;
 
 /**
  * The buckets (see bucketKey) that report no usage. Rows are summed per bucket first, across apps and days, and
  * isNoUsageRow runs on the sum. A ledger row and a per-day row of one bucket then always fall together, so the report
  * total and the per-day sum stay equal. A bucket that only the per-day rows hold is judged on their sum.
  */
-function noUsageBuckets(rows: Array<UsageFigures & { provider: string }>, daily: Array<UsageFigures & { provider: string }>): Set<string> {
+export function noUsageBuckets(rows: Array<UsageFigures & { provider: string }>, daily: Array<UsageFigures & { provider: string }>): Set<string> {
   const sum = (list: Array<UsageFigures & { provider: string }>): Map<string, UsageFigures> => {
     const out = new Map<string, UsageFigures>();
     for (const r of list) {
@@ -94,7 +95,7 @@ function isNoUsageRow(r: UsageFigures): boolean {
 /**
  * Builds one usage row per provider and identity from the ledger's per-model rows, summing each model
  * across apps. The tool and identity filters apply here, so a filtered read never gains rows outside its
- * filter. A null model becomes an "(unknown)" bucket: its tokens are never dropped. Rows with no usage at all
+ * filter. A null or junk model becomes a "(no model reported)" bucket: its tokens are never dropped. Rows with no usage at all
  * (isNoUsageRow) and rows of a removed provider (isRemovedUsageProvider) build nothing. Returns nothing when
  * the gateway is unconfigured or errored.
  */
@@ -119,7 +120,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
     if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
     const g = groupFor(row.provider, row.identity);
     const provider = g.provider;
-    const model = row.model ?? "(unknown)";
+    const model = reportableModelOrLabel(row.model);
     let e = g.models.get(model);
     if (!e) {
       e = { client: "gateway", model, provider, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 0, cost: 0 };
@@ -553,7 +554,7 @@ export function historyHostRows(view: GatewayUsageHistoryView, filters: { tool?:
     if (isRemovedUsageProvider(r.provider)) continue;
     if (r.source === "host-snapshot-models") {
       const g = groupFor(r);
-      const model = r.model ?? "(unknown)";
+      const model = reportableModelOrLabel(r.model);
       let e = g.entries.get(model);
       if (!e) {
         e = { client: "host", model, provider: g.provider, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 0, cost: 0 };

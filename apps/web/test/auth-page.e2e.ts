@@ -1,13 +1,14 @@
-// End-to-end: the Auth page in the built WebUI, served by a real console daemon and driven in real Chromium over CDP.
+// End-to-end: the login and renewal part of the Identities page (it replaced the Auth page) in the built WebUI, served by a
+// real console daemon and driven in real Chromium over CDP.
 //
 // Not picked up by plain `bun test` (the file name has no .test. part). Run from the repo root with:
 //   (cd apps/web && pnpm install --frozen-lockfile && pnpm build) && bun run test:e2e:web
 // Env: AIS_E2E_CHROMIUM (binary), AIS_E2E_EVIDENCE (dir for screenshots).
 //
-// The auth and renewal answers are synthetic. The page must show ONE list with one row per identity and tool, keep its
-// filter and sort in the URL (history replace), stay inside the page width at 360 px, show a table from a laptop width with
-// nothing spilling into a neighbour cell, keep a tool that only the renewal report knows while that report is slow, and be
-// reachable by keyboard.
+// The auth and renewal answers are synthetic. The page must show ONE card per identity and tool (no second list), keep its
+// filter, sort and view in the URL (history replace), stay inside the page width at 360 px, keep every card line full with
+// nothing spilling into a neighbour cell at every width from a phone to a wide screen, keep a tool that only the renewal
+// report knows while that report is slow, be reachable by keyboard, and open from the old /auth and /limits addresses.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -52,7 +53,17 @@ const AUTH: AuthResponse = {
   ],
 };
 const REFRESH: AuthRefreshResponse = { results: [], rows: RENEWALS, gateway: { state: "ok" } };
-const ANSWERS: Record<string, unknown> = { "/api/auth": AUTH, "/api/auth/refresh": REFRESH };
+// Every read of the page is synthetic. The daemon here has an empty home, and its limits and usage scans can keep it busy for
+// longer than a test waits (it answered nothing for 20 s after the 45 s limits cache ran out), so no test may depend on its speed.
+const ANSWERS: Record<string, unknown> = {
+  "/api/auth": AUTH,
+  "/api/auth/refresh": REFRESH,
+  "/api/identities": { registries: [] },
+  "/api/limits": { results: [], cached: true, fetchedAt: new Date(NOW).toISOString() },
+  "/api/pools/usage": { todayKey: "2026-12-01", weekStartKey: "2026-11-25", pools: [], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } },
+  "/api/limits/auto-reset": { configured: false },
+  "/api/usage": { results: [], generatedAt: new Date(NOW).toISOString(), cached: true },
+};
 /** Identity keys the list must show, one row each. */
 const KEYS = AUTH.entries.map((e) => `${e.toolName}/${e.identity}`);
 
@@ -112,48 +123,56 @@ async function setViewport(width: number, height: number): Promise<void> {
   await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
 }
 
-/** Opens an Auth route and waits for the rows of the list. */
-async function openAuth(search = "", rows = KEYS.length): Promise<void> {
-  await page.send("Page.navigate", { url: `${base}/auth${search}` });
-  await waitFor("auth rows", 20_000, async () => (await page.eval<number>(`document.querySelectorAll('main [data-slot=auth-row]').length`)) === rows);
+/** Opens the Identities page and waits for one card per account. */
+async function openIdentities(search = "", rows = KEYS.length, path = "/identities"): Promise<void> {
+  await page.send("Page.navigate", { url: `${base}${path}${search}` });
+  await waitFor("account cards", 20_000, async () => (await page.eval<number>(`document.querySelectorAll('main [data-slot=card][data-key]').length`)) === rows);
   await sleep(300);
 }
 
-interface Measure { scrollWidth: number; clientWidth: number; offenders: string[]; clipped: string[]; spills: string[]; gaps: string[]; table: boolean; containerRem: number; rowHeights: number[]; rowHeight: number; tables: number; text: string }
+interface Measure { scrollWidth: number; clientWidth: number; offenders: string[]; clipped: string[]; spills: string[]; gaps: string[]; tables: number; text: string }
 
-const rowKeys = () => page.eval<string[]>(`[...document.querySelectorAll('main [data-slot=auth-row]')].map(r => r.getAttribute('data-key'))`);
+const rowKeys = () => page.eval<string[]>(`[...document.querySelectorAll('main [data-slot=card][data-key]')].map(r => r.getAttribute('data-key'))`);
+const search = () => page.eval<string>("location.search");
 
-/** The report of the page: overflow, tables and the text of the retired list parts. */
+/** The report of the page: overflow, and the login part of each card (clipping, spills, empty grid cells). */
 const MEASURE = `(() => {
   const de = document.documentElement;
   const vw = de.clientWidth;
   const offenders = [];
   for (const el of document.querySelectorAll('main *')) {
     const r = el.getBoundingClientRect();
-    if (r.width > 0 && r.right > vw + 1) offenders.push(el.tagName.toLowerCase() + '.' + String(el.className).slice(0, 60) + ' right=' + Math.round(r.right));
+    if (r.width <= 0 || r.right <= vw + 1) continue;
+    // A row of filters scrolls sideways inside its own box. That is not a page overflow.
+    let scrolls = false;
+    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+      const o = getComputedStyle(p).overflowX;
+      if (o === 'auto' || o === 'scroll' || o === 'hidden') { scrolls = true; break; }
+    }
+    if (!scrolls) offenders.push(el.tagName.toLowerCase() + '.' + String(el.className).slice(0, 60) + ' right=' + Math.round(r.right));
   }
-  const clipped = [...document.querySelectorAll('main [data-slot=auth-row] *')].filter(el => {
+  const sections = [...document.querySelectorAll('main [data-slot=login-section]')];
+  const clipped = sections.flatMap(s => [...s.querySelectorAll('*')]).filter(el => {
     const cs = getComputedStyle(el);
     return el.getBoundingClientRect().width > 1 && (cs.overflowX !== 'visible' || el.classList.contains('truncate')) && el.scrollWidth > el.clientWidth + 1;
   }).map(el => el.tagName.toLowerCase() + '.' + String(el.className).slice(0, 60));
   // An element that runs past its own cell covers the text of the next cell. Overflow is visible there, so clipping tests miss it.
   const spills = [];
-  for (const cell of document.querySelectorAll('main [data-slot=auth-cell]')) {
+  for (const cell of document.querySelectorAll('main [data-slot=login-cell]')) {
     const c = cell.getBoundingClientRect();
     for (const el of cell.querySelectorAll('*')) {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && (r.right > c.right + 1 || r.left < c.left - 1)) spills.push(el.tagName.toLowerCase() + '.' + String(el.className).slice(0, 40) + ' by=' + Math.round(Math.max(r.right - c.right, c.left - r.left)));
     }
   }
-  // An empty grid cell leaves a line of a row shorter than the row.
+  // Each line of cells must fill the grid of the login part: an empty grid cell would leave a hole.
   const gaps = [];
-  for (const li of document.querySelectorAll('main [data-slot=auth-row]')) {
-    const cs = getComputedStyle(li);
-    const lr = li.getBoundingClientRect();
-    const left = lr.left + parseFloat(cs.paddingLeft);
-    const right = lr.right - parseFloat(cs.paddingRight);
+  for (const section of sections) {
+    const grid = section.querySelector('div.grid');
+    if (!grid) continue;
+    const g = grid.getBoundingClientRect();
     const lines = new Map();
-    for (const ch of li.children) {
+    for (const ch of grid.children) {
       const r = ch.getBoundingClientRect();
       const k = Math.round(r.y);
       const l = lines.get(k) ?? { l: Infinity, r: -Infinity };
@@ -161,11 +180,9 @@ const MEASURE = `(() => {
       l.r = Math.max(l.r, r.right);
       lines.set(k, l);
     }
-    for (const l of lines.values()) if (l.l > left + 1 || l.r < right - 1) gaps.push(li.getAttribute('data-key'));
+    for (const l of lines.values()) if (l.l > g.left + 1 || l.r < g.right - 1) gaps.push(section.closest('[data-key]')?.getAttribute('data-key'));
   }
-  const head = document.querySelector('main [data-slot=auth-head]');
-  const firstRow = document.querySelector('main [data-slot=auth-row]');
-  return { scrollWidth: de.scrollWidth, clientWidth: vw, offenders: offenders.slice(0, 8), clipped: clipped.slice(0, 8), spills: spills.slice(0, 8), gaps: [...new Set(gaps)].slice(0, 8), table: !!head && getComputedStyle(head).display === 'grid', containerRem: firstRow ? Math.round((firstRow.parentElement.parentElement.clientWidth / 16) * 10) / 10 : 0, rowHeights: [...document.querySelectorAll('main [data-slot=auth-row]')].map(r => Math.round(r.getBoundingClientRect().height)), rowHeight: firstRow ? Math.round(firstRow.getBoundingClientRect().height) : 0, tables: document.querySelectorAll('main table').length, text: document.querySelector('main').innerText };
+  return { scrollWidth: de.scrollWidth, clientWidth: vw, offenders: offenders.slice(0, 8), clipped: clipped.slice(0, 8), spills: spills.slice(0, 8), gaps: [...new Set(gaps)].slice(0, 8), tables: document.querySelectorAll('main table').length, text: document.querySelector('main').innerText };
 })()`;
 
 beforeAll(async () => {
@@ -220,93 +237,98 @@ afterAll(async () => {
   if (runDir) await rm(runDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 }, 60_000);
 
+const WIDTHS = [360, 600, 800, 1000, 1280, 1366, 1440, 1536, 1680, 1920];
+
 for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { width: 1920, height: 1000 }]) {
-  describe(`Auth page at ${vp.width}x${vp.height}`, () => {
-    test("one list holds one row per identity and tool, with every field", async () => {
+  describe(`Identities page at ${vp.width}x${vp.height}`, () => {
+    test("one card holds each identity and tool, with every login field", async () => {
       await setViewport(vp.width, vp.height);
-      await openAuth();
+      await openIdentities();
       expect((await rowKeys()).sort()).toEqual([...KEYS].sort());
       const m = await page.eval<Measure>(MEASURE);
       const detail = JSON.stringify({ ...m, text: undefined });
-      // One list: no separate renewal table, no second card.
+      // One page: no separate renewal table, no second card.
       expect(m.tables, detail).toBe(0);
       expect(m.text).not.toContain("Scheduled credential renewal");
       for (const label of ["Auth state", "Kind", "Expires", "Last renewal", "Next renewal", "Renewed by", "Renewal status", "Detail and last error"]) expect(m.text.toLowerCase(), label).toContain(label.toLowerCase());
       expect(m.text).toContain("refresh_token_invalidated");
       expect(m.text).toContain("Gateway");
-      // The renewal status of each kind of row, and the probe detail of a healthy row.
+      // The renewal status of each kind of card, and the probe detail of a healthy one.
       for (const text of ["Sign-in needed", "Renewing", "Members renewed by the gateway", "token valid", "via gateway: renewed", "oauth", "apikey"]) expect(m.text, text).toContain(text);
-      // The host row offers the real renewal and no weaker refresh. A kimi login without a host renewal keeps "Refresh token", and its tooltip says what it does.
+      // The host card offers the real renewal and no weaker refresh. A kimi login without a host renewal keeps "Refresh token", and its tooltip says what it does.
       expect(await page.eval<number>(`[...document.querySelectorAll('main button')].filter(b => b.textContent.trim() === 'Run host renewal').length`)).toBe(1);
       expect(await page.eval<number>(`[...document.querySelectorAll('main [data-key="kimi/SYNTHETIC_FIXTURE-kimi-host"] button')].filter(b => b.textContent.trim() === 'Refresh token').length`)).toBe(0);
       expect(await page.eval<number>(`[...document.querySelectorAll('main [data-key="kimi/SYNTHETIC_FIXTURE-kimi-plain"] button')].filter(b => b.textContent.trim() === 'Refresh token').length`)).toBe(1);
       expect(await page.eval<string>(`[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'Refresh token').title`)).toContain("only when it has expired");
       expect(await page.eval<number>(`[...document.querySelectorAll('main button')].filter(b => b.textContent.trim() === 'Refresh now').length`)).toBe(0);
       expect(await page.eval<number>(`[...document.querySelectorAll('main button')].filter(b => b.textContent.trim() === 'Log in').length`)).toBeGreaterThanOrEqual(4);
+      // A retired login offers no fix.
+      expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-retired"] [data-slot=login-actions]').length`)).toBe(0);
       expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
       expect(m.offenders, detail).toEqual([]);
       expect(m.clipped, detail).toEqual([]);
       expect(m.spills, detail).toEqual([]);
       expect(m.gaps, detail).toEqual([]);
-      // The table starts at a laptop width. A phone keeps the cards.
-      expect(m.table, detail).toBe(vp.width >= 1280);
       if (evidence) {
         await mkdir(evidence, { recursive: true });
-        await writeFile(join(evidence, `auth-combined-${vp.width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
+        await writeFile(join(evidence, `identities-login-${vp.width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
       }
     }, 60_000);
 
-    test("filter and sort come from the URL and a change replaces history", async () => {
+    test("filter, sort and view come from the URL and a change replaces history", async () => {
       await setViewport(vp.width, vp.height);
       // The URL alone reproduces the view.
-      await openAuth("?state=attention&sort=state", 1);
+      await openIdentities("?status=attention&sort=attention", 1);
       expect(await rowKeys()).toEqual(["codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name"]);
-      await openAuth("?tool=codex&sort=identity&dir=desc", 3);
+      // A card of a provider lists its names in order, and a retired login comes last.
+      await openIdentities("?provider=codex&sort=name", 3);
       expect(await rowKeys()).toEqual([
-        "codex/SYNTHETIC_FIXTURE-retired",
-        "codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name",
         "codex/SYNTHETIC_FIXTURE-codex-healthy",
+        "codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name",
+        "codex/SYNTHETIC_FIXTURE-retired",
       ]);
       // Typing in the filter writes the URL with history replace.
-      await openAuth();
+      await openIdentities();
       const before = await page.eval<number>("history.length");
-      await page.eval(`(() => { const i = document.querySelector('input[aria-label="Filter credentials"]'); i.focus(); })()`);
+      await page.eval(`(() => { const i = document.querySelector('input[aria-label="Filter identities"]'); i.focus(); })()`);
       await page.send("Input.insertText", { text: "kimi-host" });
       await waitFor("filtered list", 5_000, async () => (await rowKeys()).length === 1);
-      expect(await page.eval<string>("location.search")).toBe("?q=kimi-host");
+      expect(await search()).toBe("?q=kimi-host");
       expect(await page.eval<number>("history.length")).toBe(before);
       expect(await rowKeys()).toEqual(["kimi/SYNTHETIC_FIXTURE-kimi-host"]);
     }, 60_000);
 
-    test("the sort direction button writes dir to the URL with history replace", async () => {
+    test("the view switch writes view to the URL with history replace", async () => {
       await setViewport(vp.width, vp.height);
-      await openAuth("?sort=identity");
+      await openIdentities("?sort=attention");
       const before = await page.eval<number>("history.length");
-      const first = (await rowKeys())[0];
-      const click = () => page.eval(`[...document.querySelectorAll('main button')].find(b => /^(Ascending|Descending)$/.test(b.textContent.trim())).click()`);
-      await click();
-      await waitFor("descending URL", 5_000, async () => (await page.eval<string>("location.search")) === "?sort=identity&dir=desc");
-      expect((await rowKeys())[0]).not.toBe(first);
-      expect(await page.eval<string>(`[...document.querySelectorAll('main button')].find(b => /^(Ascending|Descending)$/.test(b.textContent.trim())).textContent.trim()`)).toBe("Descending");
-      await click();
-      await waitFor("ascending URL", 5_000, async () => (await page.eval<string>("location.search")) === "?sort=identity");
-      expect((await rowKeys())[0]).toBe(first);
+      const choose = (name: string) => page.eval(`[...document.querySelectorAll('main [role=radio]')].find(b => b.textContent.trim() === ${JSON.stringify(name)}).click()`);
+      await choose("Per identity");
+      await waitFor("the identity view URL", 5_000, async () => (await search()) === "?sort=attention&view=identity");
+      // One group for each name: the view lists every login once, a row for each provider login.
+      await waitFor("identity groups", 5_000, async () => (await page.eval<number>(`document.querySelectorAll('main [data-slot=identity-groups] > [data-slot=card]').length`)) === KEYS.length);
+      expect(await page.eval<number>(`document.querySelectorAll('main [data-slot=account-row]').length`)).toBe(KEYS.length);
+      await choose("Per provider");
+      await waitFor("the plain provider URL", 5_000, async () => (await search()) === "?sort=attention");
+      expect((await rowKeys()).length).toBe(KEYS.length);
       expect(await page.eval<number>("history.length")).toBe(before);
     }, 60_000);
 
-    test("an unknown tool in the URL shows every tool and the address is corrected with history replace", async () => {
+    test("an unknown provider in the URL shows every provider and the address is corrected with history replace", async () => {
       await setViewport(vp.width, vp.height);
-      await openAuth("?tool=nope&sort=tool");
+      await openIdentities("?provider=nope&sort=attention");
       expect((await rowKeys()).sort()).toEqual([...KEYS].sort());
-      await waitFor("corrected URL", 5_000, async () => (await page.eval<string>("location.search")) === "?sort=tool");
-      expect(await page.eval<string>(`document.querySelector('main').innerText.includes('No matches')`)).toBe(false);
-      expect(await page.eval<string>(`document.querySelector('main [role=combobox][aria-label=Tool]').textContent.trim()`)).toBe("All tools");
+      await waitFor("corrected URL", 5_000, async () => (await search()) === "?sort=attention");
+      expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('No matches')`)).toBe(false);
+      expect(await page.eval<string>(`document.querySelector('main button[aria-label^="Provider:"]').getAttribute('aria-label')`)).toBe("Provider: All providers");
     }, 60_000);
 
     test("every control is reachable with the keyboard and shows its focus", async () => {
       await setViewport(vp.width, vp.height);
-      await openAuth();
-      const total = await page.eval<number>(`document.querySelectorAll('main input, main button:not([disabled]), main [role=combobox]').length`);
+      await openIdentities();
+      // The Tab stops of the page: links, inputs, buttons and selects. A radio that is not the chosen one is reached with the arrow keys.
+      const stops = `main a[href], main input:not([disabled]), main button:not([disabled]):not([tabindex="-1"]), main [role=combobox]:not([disabled])`;
+      const total = await page.eval<number>(`document.querySelectorAll(${JSON.stringify(stops)}).length`);
       expect(total).toBeGreaterThan(8);
       // The Tab order starts at the top of the page, so every focusable element outside main (nav, header) costs one press.
       const outside = await page.eval<number>(`[...document.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [role=combobox], [tabindex]:not([tabindex="-1"])')].filter((el) => !el.closest('main')).length`);
@@ -330,69 +352,99 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
       }
       expect(seen.size, JSON.stringify([...seen])).toBeGreaterThanOrEqual(total);
       expect(unfocused, "controls without a visible focus ring").toEqual([]);
-    }, 90_000);
+    }, 120_000);
   });
 }
 
-// The table must start at a laptop width. The breakpoint is a container width, so the sidebar counts.
-for (const width of [1280, 1366, 1440, 1536, 1680, 1920]) {
-  describe(`Auth table at a ${width} px laptop screen`, () => {
-    test("shows the table, with nothing spilling into a neighbour cell and nothing clipped", async () => {
+// The cards stay whole at every width: nothing runs past the page or into a neighbour cell, and no grid cell is empty.
+for (const width of WIDTHS) {
+  describe(`Identities cards at a ${width} px screen`, () => {
+    test("each login part is full and nothing spills", async () => {
       await setViewport(width, 900);
-      await openAuth();
+      await openIdentities();
       const m = await page.eval<Measure>(MEASURE);
       const detail = JSON.stringify({ ...m, text: undefined });
-      expect(m.table, detail).toBe(true);
       expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
       expect(m.offenders, detail).toEqual([]);
       expect(m.clipped, detail).toEqual([]);
       expect(m.spills, detail).toEqual([]);
       expect(m.gaps, detail).toEqual([]);
-      // A compact row, not a tall card: the middle row is far below the 190 px or more of a card.
-      expect([...m.rowHeights].sort((a, b) => a - b)[Math.floor(m.rowHeights.length / 2)], detail).toBeLessThan(120);
-      // The header and the card label use the same words.
-      expect(await page.eval<boolean>(`[...document.querySelectorAll('main [data-slot=auth-head] span')].some(s => s.textContent === 'Detail and last error')`)).toBe(true);
-      if (evidence && [1280, 1440, 1920].includes(width)) {
+      if (evidence && [360, 1280, 1440, 1920].includes(width)) {
         await mkdir(evidence, { recursive: true });
-        await writeFile(join(evidence, `auth-combined-${width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
+        await writeFile(join(evidence, `identities-cards-${width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
       }
     }, 60_000);
   });
 }
 
-// Below the table width the rows stay cards. Each line of a card must fill the card: an empty grid cell would leave a hole.
-for (const width of [360, 600, 800, 1000]) {
-  describe(`Auth cards at a ${width} px screen`, () => {
-    test("each card line is full and nothing spills", async () => {
-      await setViewport(width, 900);
-      await openAuth();
-      const m = await page.eval<Measure>(MEASURE);
-      const detail = JSON.stringify({ ...m, text: undefined });
-      expect(m.table, detail).toBe(false);
-      expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
-      expect(m.offenders, detail).toEqual([]);
-      expect(m.spills, detail).toEqual([]);
-      expect(m.gaps, detail).toEqual([]);
-    }, 60_000);
-  });
-}
-
-describe("Auth page while the renewal report is slow", () => {
-  test("a tool that only the renewal report knows stays in the URL", async () => {
+describe("Identities page while the renewal report is slow", () => {
+  test("a provider that only the renewal report knows stays in the URL", async () => {
     await setViewport(1280, 900);
     const grok: RenewalRow = gw("grok", "SYNTHETIC_FIXTURE-grok-renewal-only");
     const slow = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", { source: `(${slowRenewalStub.toString()})(${JSON.stringify({ ...REFRESH, rows: [...RENEWALS, grok] })}, 1500)` });
     try {
-      await page.send("Page.navigate", { url: `${base}/auth?tool=grok` });
+      await page.send("Page.navigate", { url: `${base}/identities?provider=grok` });
       // The auth probe answers at once. The renewal report is still 1.5 s away.
       await sleep(700);
-      expect(await page.eval<string>("location.search"), "URL while the renewal report is pending").toBe("?tool=grok");
-      await waitFor("the grok row", 20_000, async () => (await rowKeys()).length === 1);
+      expect(await search(), "URL while the renewal report is pending").toBe("?provider=grok");
+      await waitFor("the grok card", 20_000, async () => (await rowKeys()).length === 1);
       expect(await rowKeys()).toEqual(["grok/SYNTHETIC_FIXTURE-grok-renewal-only"]);
       await sleep(300);
-      expect(await page.eval<string>("location.search"), "URL after both answers").toBe("?tool=grok");
+      expect(await search(), "URL after both answers").toBe("?provider=grok");
     } finally {
       await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: slow.identifier });
     }
+  }, 60_000);
+});
+
+describe("old Auth and Limits addresses", () => {
+  const pathAndSearch = () => page.eval<string>("location.pathname + location.search");
+
+  test("/auth opens Identities, keeps the filters that still mean something and leaves no history entry of its own", async () => {
+    await setViewport(1280, 900);
+    await openIdentities();
+    const direct = await page.eval<number>("history.length");
+    await page.send("Page.navigate", { url: `${base}/auth` });
+    await waitFor("the redirect", 20_000, async () => (await rowKeys()).length === KEYS.length);
+    expect(await pathAndSearch()).toBe("/identities");
+    expect(await page.eval<number>("history.length")).toBe(direct + 1);
+    await page.send("Page.navigate", { url: `${base}/auth?tool=codex&state=attention&sort=identity&dir=desc` });
+    await waitFor("the filtered cards", 20_000, async () => (await rowKeys()).length === 1);
+    expect(await pathAndSearch()).toBe("/identities?provider=codex&sort=name&status=attention");
+    expect(await rowKeys()).toEqual(["codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name"]);
+  }, 60_000);
+
+  test("/limits and /limits/<provider> open Identities for that provider", async () => {
+    await setViewport(1280, 900);
+    await page.send("Page.navigate", { url: `${base}/limits` });
+    await waitFor("the redirect", 20_000, async () => (await rowKeys()).length === KEYS.length);
+    expect(await pathAndSearch()).toBe("/identities");
+    await page.send("Page.navigate", { url: `${base}/limits/openai` });
+    await waitFor("the codex cards", 20_000, async () => (await rowKeys()).length === 3);
+    expect(await pathAndSearch()).toBe("/identities?provider=codex");
+  }, 60_000);
+
+  test("a pool link (a push notification) opens the pool page", async () => {
+    await setViewport(1280, 900);
+    await page.send("Page.navigate", { url: `${base}/limits/pools/codex/SYNTHETIC_FIXTURE-pool?reset=1` });
+    await waitFor("the pool page", 20_000, async () => (await page.eval<string>("location.pathname")) === "/identities/pools/codex/SYNTHETIC_FIXTURE-pool");
+  }, 60_000);
+
+  test("an account opens as a side sheet from its own address, and the sheet closes back to the list", async () => {
+    await setViewport(1280, 900);
+    await openIdentities("", KEYS.length, "/identities/codex/SYNTHETIC_FIXTURE-codex-healthy");
+    await waitFor("the sheet", 10_000, () => page.eval<boolean>(`!!document.querySelector('[data-slot=sheet-content] [data-slot=account-detail]')`));
+    expect(await page.eval<string>(`document.querySelector('[data-slot=sheet-content]').innerText`)).toContain("SYNTHETIC_FIXTURE-codex-healthy");
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor("the list", 10_000, async () => (await pathAndSearch()) === "/identities" && !(await page.eval<boolean>(`!!document.querySelector('[data-slot=sheet-content]')`)));
+  }, 60_000);
+
+  test("on a phone the same address is a page of its own with a way back", async () => {
+    await setViewport(390, 844);
+    await page.send("Page.navigate", { url: `${base}/identities/codex/SYNTHETIC_FIXTURE-codex-healthy` });
+    await waitFor("the detail page", 20_000, () => page.eval<boolean>(`!!document.querySelector('main [data-slot=account-detail]')`));
+    expect(await page.eval<boolean>(`!document.querySelector('[data-slot=sheet-content]')`)).toBe(true);
+    expect(await page.eval<string>(`[...document.querySelectorAll('main a')].find(a => a.textContent.trim() === 'Back to Identities').getAttribute('href')`)).toBe("/identities");
   }, 60_000);
 });

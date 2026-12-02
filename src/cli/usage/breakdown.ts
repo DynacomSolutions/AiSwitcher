@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import "../../identities/model-price-source.ts";
+import { reportableModelOrLabel } from "../../shared/model-id.ts";
 import { estimateChatModelTokenCost } from "../../identities/model-pricing.ts";
 import type { Identity, ToolConfig } from "../../identities/types.ts";
 import { listRecentFiles, type LocalEstimateDeps } from "../../shared/local-spend.ts";
@@ -127,6 +128,8 @@ export interface BreakdownDeps extends LocalEstimateDeps {
   sourceFingerprint?: (path: string) => string;
   /** Counts actual transcript opens in cache regression tests. */
   onSourceFileRead?: (path: string) => void;
+  /** Counts projection cache reads (one per transcript whose cache is consulted) in cache regression tests. */
+  onProjectionCacheRead?: (path: string) => void;
   now?: () => Date;
   /** Test seam: maps a session cwd to its project. Defaults to a pure
    * file-read resolver (no git subprocess), memoised per collection run. */
@@ -403,7 +406,9 @@ interface Bucket {
   byModel: Map<string, ModelTally>;
 }
 
-function tallyOf(bucket: { byModel: Map<string, ModelTally> }, model: string): ModelTally {
+function tallyOf(bucket: { byModel: Map<string, ModelTally> }, rawModel: string): ModelTally {
+  // Junk ids (`<synthetic>`, `unknown`, empty) keep their tokens under one fixed label.
+  const model = reportableModelOrLabel(rawModel);
   let tally = bucket.byModel.get(model);
   if (!tally) bucket.byModel.set(model, (tally = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }));
   return tally;
@@ -415,7 +420,16 @@ interface ProjectBucket {
   byModel: Map<string, ModelTally>;
 }
 
-class BreakdownAccumulator {
+/** What the attribution walk writes to. The query accumulator and the daily
+ * rollup accumulator both implement it, so the rule lives in one place. */
+export interface AttributionSink {
+  addProject(cwd: string | null, model: string, tokens: UsageLot, atMs: number | undefined): void;
+  add(kind: BreakdownKind, name: string, model: string, tokens: UsageLot, atMs: number | undefined, server?: string): void;
+  /** `model` is the model of the turn that made the call; the query accumulator ignores it. */
+  countCall(kind: BreakdownKind, name: string, atMs: number | undefined, server?: string, model?: string): void;
+}
+
+class BreakdownAccumulator implements AttributionSink {
   private buckets = new Map<string, Bucket>();
   private projectBuckets = new Map<string, ProjectBucket>();
 
@@ -497,7 +511,7 @@ class BreakdownAccumulator {
     if (atMs !== undefined && (bucket.lastMs === undefined || atMs > bucket.lastMs)) bucket.lastMs = atMs;
   }
 
-  countCall(kind: BreakdownKind, name: string, atMs: number | undefined, server?: string): void {
+  countCall(kind: BreakdownKind, name: string, atMs: number | undefined, server?: string, _model?: string): void {
     const bucket = this.bucket(kind, name, server);
     bucket.callCount += 1;
     if (atMs !== undefined && (bucket.lastMs === undefined || atMs > bucket.lastMs)) bucket.lastMs = atMs;
@@ -605,7 +619,7 @@ export function splitEvenly(total: number, parts: number): number[] {
 
 /* ------------------------------ streaming --------------------------------- */
 
-async function* streamLines(path: string): AsyncIterable<string> {
+export async function* streamLines(path: string): AsyncIterable<string> {
   const reader = Bun.file(path).stream().getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -630,7 +644,7 @@ async function* streamLines(path: string): AsyncIterable<string> {
   }
 }
 
-interface UsageLot {
+export interface UsageLot {
   input: number;
   output: number;
   cacheRead: number;
@@ -643,7 +657,8 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return Number.isFinite(ms) ? ms : undefined;
 }
 
-type ProjectedFile = { events: unknown[][]; sourceError: boolean };
+/** `moving` is set when the file changed during both reads: the events are the second read and were NOT cached. */
+type ProjectedFile = { events: unknown[][]; sourceError: boolean; moving?: true };
 
 async function projectedFileEvents(
   tool: ToolConfig["toolName"],
@@ -651,6 +666,7 @@ async function projectedFileEvents(
   file: string,
   deps: BreakdownDeps,
   project: (path: string, readLines: NonNullable<BreakdownDeps["readLines"]>) => Promise<unknown[][] | { events: unknown[][]; sourceError: boolean }>,
+  tolerateMoving = false,
 ): Promise<ProjectedFile> {
   // Injected readers remain uncached unless a test explicitly supplies an
   // isolated cache. Production reads always use the durable machine cache.
@@ -673,9 +689,11 @@ async function projectedFileEvents(
   } catch {
     return { events: [], sourceError: true };
   }
+  deps.onProjectionCacheRead?.(file);
   const cached = readBreakdownProjectionCache(cachePath, tool === "claude" ? validClaudeProjection : validCodexProjection);
   if (cached?.fingerprint === before) return { events: cached.events, sourceError: false };
 
+  let lastRead: { events: unknown[][]; sourceError: boolean } | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
     let start: string;
     try {
@@ -683,8 +701,11 @@ async function projectedFileEvents(
       deps.onSourceFileRead?.(file);
       const result = await project(file, deps.readLines ?? streamLines);
       const end = fingerprint(file);
-      if (start !== end) continue;
       const parsed = Array.isArray(result) ? { events: result, sourceError: false } : result;
+      if (start !== end) {
+        lastRead = parsed;
+        continue;
+      }
       if (!parsed.sourceError) {
         try { writeBreakdownProjectionCache(cachePath, end, parsed.events); } catch { /* advisory cache failure */ }
       }
@@ -693,6 +714,9 @@ async function projectedFileEvents(
       return { events: [], sourceError: true };
     }
   }
+  // A live file changed during both reads. Callers that can live with a slightly old read (the daily rollup)
+  // take the second read, uncached; the query path keeps its failure.
+  if (tolerateMoving && lastRead && !lastRead.sourceError) return { ...lastRead, moving: true };
   return { events: [], sourceError: true };
 }
 
@@ -754,83 +778,114 @@ function toolUseNames(content: unknown): string[] {
   return names;
 }
 
+/** One Claude transcript to projection events. */
+export async function projectClaudeFile(path: string, readLines: NonNullable<BreakdownDeps["readLines"]>): Promise<{ events: unknown[][]; sourceError: boolean }> {
+  const events: unknown[][] = [];
+  // Claude writes one line per content block of a message, each repeating
+  // the same usage under the same message.id and requestId. Count each
+  // message once: the last line's usage wins and tool names are unioned.
+  const byMessage = new Map<string, number>();
+  let sourceError = false;
+  try { for await (const line of readLines(path)) {
+    if (!line.includes('"usage"')) continue;
+    let parsed: ClaudeLine;
+    try { parsed = JSON.parse(line) as ClaudeLine; } catch { continue; }
+    const usage = parsed.message?.usage;
+    if (!usage) continue;
+    const messageId = typeof parsed.message?.id === "string" && parsed.message.id.length > 0 ? parsed.message.id : undefined;
+    const dedupeKey = messageId === undefined ? undefined : `${messageId}:${typeof parsed.requestId === "string" ? parsed.requestId : ""}`;
+    const names = toolUseNames(parsed.message?.content);
+    const seenAt = dedupeKey === undefined ? undefined : byMessage.get(dedupeKey);
+    if (seenAt !== undefined) {
+      const earlier = events[seenAt]![6] as string[];
+      events[seenAt] = [
+        parseTimestampMs(parsed.timestamp) ?? null,
+        parsed.message?.model ?? "unknown",
+        usage.input_tokens ?? 0,
+        usage.output_tokens ?? 0,
+        usage.cache_read_input_tokens ?? 0,
+        usage.cache_creation_input_tokens ?? 0,
+        [...earlier, ...names.filter((name) => !earlier.includes(name))],
+        typeof parsed.cwd === "string" && parsed.cwd.length > 0 ? parsed.cwd : (events[seenAt]![7] as string | null),
+      ];
+      continue;
+    }
+    if (dedupeKey !== undefined) byMessage.set(dedupeKey, events.length);
+    events.push([
+      parseTimestampMs(parsed.timestamp) ?? null,
+      parsed.message?.model ?? "unknown",
+      usage.input_tokens ?? 0,
+      usage.output_tokens ?? 0,
+      usage.cache_read_input_tokens ?? 0,
+      usage.cache_creation_input_tokens ?? 0,
+      names,
+      typeof parsed.cwd === "string" && parsed.cwd.length > 0 ? parsed.cwd : null,
+    ]);
+  } } catch { sourceError = true; }
+  return { events, sourceError };
+}
+
+/** THE attribution rule for Claude projection events. `windowStartMs` is -Infinity for an all-time walk. */
+export function attributeClaudeEvents(events: readonly unknown[][], windowStartMs: number, acc: AttributionSink): void {
+  for (const event of events) {
+    const [atValue, modelValue, input, output, cacheRead, cacheWrite, callNames, cwdValue] = event;
+    const atMs = typeof atValue === "number" ? atValue : undefined;
+    if (!shouldIncludeEvent(atValue === null ? null : atMs ?? null, windowStartMs)) continue;
+    const model = typeof modelValue === "string" ? modelValue : "unknown";
+    const names = Array.isArray(callNames) ? callNames.filter((name): name is string => typeof name === "string") : [];
+    acc.addProject(typeof cwdValue === "string" ? cwdValue : null, model, { input: input as number, output: output as number, cacheRead: cacheRead as number, cacheWrite: cacheWrite as number }, atMs);
+    acc.add("conversation", "conversation", model, { input: input as number, output: 0, cacheRead: cacheRead as number, cacheWrite: cacheWrite as number }, atMs);
+    acc.countCall("conversation", "conversation", atMs, undefined, model);
+    if (names.length === 0) {
+      acc.add("conversation", "conversation", model, { input: 0, output: output as number, cacheRead: 0, cacheWrite: 0 }, atMs);
+      continue;
+    }
+    const shares = splitEvenly(output as number, names.length);
+    names.forEach((rawName, i) => {
+      const classified = classifyToolCall(rawName);
+      acc.add(classified.kind, classified.detail, model, { input: 0, output: shares[i] ?? 0, cacheRead: 0, cacheWrite: 0 }, atMs, classified.server);
+      acc.countCall(classified.kind, classified.detail, atMs, classified.server, model);
+    });
+  }
+}
+
+/** The transcript files of one identity that a walk from `windowStart` reads, with the source-failure flag. */
+export function listSourceFiles(
+  tool: "claude" | "codex",
+  identity: Identity,
+  windowStart: Date,
+  deps: BreakdownDeps,
+): { files: string[]; unreadable: boolean; sourceFailure: boolean } {
+  const sourceFailure = { value: false };
+  const root = join(identity.configDir, tool === "claude" ? "projects" : "sessions");
+  const { files, unreadable } = listRecentFiles(root, windowStart, listingDeps(deps, sourceFailure, root), tool === "codex");
+  return { files, unreadable, sourceFailure: sourceFailure.value };
+}
+
+/** Projection events of one transcript, from the durable cache when its fingerprint still matches.
+ * With `tolerateMoving`, a file that changes during both reads answers its second read with `moving: true` (not cached). */
+export function projectSourceFile(
+  tool: "claude" | "codex",
+  identity: Identity,
+  file: string,
+  deps: BreakdownDeps,
+  tolerateMoving = false,
+): Promise<{ events: unknown[][]; sourceError: boolean; moving?: true }> {
+  return projectedFileEvents(tool, identity, file, deps, tool === "claude" ? projectClaudeFile : projectCodexFile, tolerateMoving);
+}
+
 async function collectClaudeBreakdown(
   identity: Identity,
   windowStartMs: number,
   deps: BreakdownDeps,
 ): Promise<{ categories: BreakdownCategory[]; projects: BreakdownProject[]; unpricedModels: string[]; filesRead: number; unreadable: boolean; sourceError: boolean }> {
-  const sourceFailure = { value: false };
-  const root = join(identity.configDir, "projects");
-  const { files, unreadable } = listRecentFiles(root, new Date(windowStartMs), listingDeps(deps, sourceFailure, root), false);
+  const { files, unreadable, sourceFailure } = listSourceFiles("claude", identity, new Date(windowStartMs), deps);
   const acc = new BreakdownAccumulator();
-  let sourceError = sourceFailure.value;
+  let sourceError = sourceFailure;
   for (const file of files) {
-    const projected = await projectedFileEvents("claude", identity, file, deps, async (path, readLines) => {
-      const events: unknown[][] = [];
-      // Claude writes one line per content block of a message, each repeating
-      // the same usage under the same message.id and requestId. Count each
-      // message once: the last line's usage wins and tool names are unioned.
-      const byMessage = new Map<string, number>();
-      let sourceError = false;
-      try { for await (const line of readLines(path)) {
-        if (!line.includes('"usage"')) continue;
-        let parsed: ClaudeLine;
-        try { parsed = JSON.parse(line) as ClaudeLine; } catch { continue; }
-        const usage = parsed.message?.usage;
-        if (!usage) continue;
-        const messageId = typeof parsed.message?.id === "string" && parsed.message.id.length > 0 ? parsed.message.id : undefined;
-        const dedupeKey = messageId === undefined ? undefined : `${messageId}:${typeof parsed.requestId === "string" ? parsed.requestId : ""}`;
-        const names = toolUseNames(parsed.message?.content);
-        const seenAt = dedupeKey === undefined ? undefined : byMessage.get(dedupeKey);
-        if (seenAt !== undefined) {
-          const earlier = events[seenAt]![6] as string[];
-          events[seenAt] = [
-            parseTimestampMs(parsed.timestamp) ?? null,
-            parsed.message?.model ?? "unknown",
-            usage.input_tokens ?? 0,
-            usage.output_tokens ?? 0,
-            usage.cache_read_input_tokens ?? 0,
-            usage.cache_creation_input_tokens ?? 0,
-            [...earlier, ...names.filter((name) => !earlier.includes(name))],
-            typeof parsed.cwd === "string" && parsed.cwd.length > 0 ? parsed.cwd : (events[seenAt]![7] as string | null),
-          ];
-          continue;
-        }
-        if (dedupeKey !== undefined) byMessage.set(dedupeKey, events.length);
-        events.push([
-          parseTimestampMs(parsed.timestamp) ?? null,
-          parsed.message?.model ?? "unknown",
-          usage.input_tokens ?? 0,
-          usage.output_tokens ?? 0,
-          usage.cache_read_input_tokens ?? 0,
-          usage.cache_creation_input_tokens ?? 0,
-          names,
-          typeof parsed.cwd === "string" && parsed.cwd.length > 0 ? parsed.cwd : null,
-        ]);
-      } } catch { sourceError = true; }
-      return { events, sourceError };
-    });
+    const projected = await projectedFileEvents("claude", identity, file, deps, projectClaudeFile);
     sourceError ||= projected.sourceError;
-    for (const event of projected.events) {
-      const [atValue, modelValue, input, output, cacheRead, cacheWrite, callNames, cwdValue] = event;
-      const atMs = typeof atValue === "number" ? atValue : undefined;
-      if (!shouldIncludeEvent(atValue === null ? null : atMs ?? null, windowStartMs)) continue;
-      const model = typeof modelValue === "string" ? modelValue : "unknown";
-      const names = Array.isArray(callNames) ? callNames.filter((name): name is string => typeof name === "string") : [];
-      acc.addProject(typeof cwdValue === "string" ? cwdValue : null, model, { input: input as number, output: output as number, cacheRead: cacheRead as number, cacheWrite: cacheWrite as number }, atMs);
-      acc.add("conversation", "conversation", model, { input: input as number, output: 0, cacheRead: cacheRead as number, cacheWrite: cacheWrite as number }, atMs);
-      acc.countCall("conversation", "conversation", atMs);
-      if (names.length === 0) {
-        acc.add("conversation", "conversation", model, { input: 0, output: output as number, cacheRead: 0, cacheWrite: 0 }, atMs);
-        continue;
-      }
-      const shares = splitEvenly(output as number, names.length);
-      names.forEach((rawName, i) => {
-        const classified = classifyToolCall(rawName);
-        acc.add(classified.kind, classified.detail, model, { input: 0, output: shares[i] ?? 0, cacheRead: 0, cacheWrite: 0 }, atMs, classified.server);
-        acc.countCall(classified.kind, classified.detail, atMs, classified.server);
-      });
-    }
+    attributeClaudeEvents(projected.events, windowStartMs, acc);
   }
   const finished = acc.finish(deps.resolveProject ?? resolveProjectFromFs);
   return { ...finished, filesRead: files.length, unreadable, sourceError };
@@ -874,141 +929,141 @@ interface CodexTurnState {
   pendingOutput: Array<{ model: string; output: number; atMs: number | undefined }>;
 }
 
+/** One Codex rollout to projection events. */
+export async function projectCodexFile(path: string, readLines: NonNullable<BreakdownDeps["readLines"]>): Promise<{ events: unknown[][]; sourceError: boolean }> {
+  const events: unknown[][] = [];
+  let model = "unknown";
+  let lastCwd: string | null = null;
+  let sourceError = false;
+  const noteCwd = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0 || value === lastCwd) return;
+    lastCwd = value;
+    events.push(["p", value]);
+  };
+  try { for await (const line of readLines(path)) {
+    if (
+      !line.includes("token_count") &&
+      !line.includes("turn_context") &&
+      !line.includes("session_meta") &&
+      !line.includes("function_call") &&
+      !line.includes("custom_tool_call") &&
+      !line.includes("local_shell_call")
+    ) continue;
+    let parsed: (CodexTokenCountLine | CodexCallLine) & { type?: string };
+    try { parsed = JSON.parse(line) as (CodexTokenCountLine | CodexCallLine) & { type?: string }; } catch { continue; }
+    const atMs = parseTimestampMs(parsed.timestamp) ?? null;
+    if (parsed.type === "session_meta") {
+      noteCwd((parsed as { payload?: { cwd?: unknown } }).payload?.cwd);
+      continue;
+    }
+    if (parsed.type === "turn_context") {
+      const payload = (parsed as { payload?: { model?: unknown; turn_id?: unknown; cwd?: unknown } }).payload;
+      if (!payload) continue;
+      noteCwd(payload.cwd);
+      const turnKey = typeof payload.turn_id === "string" ? payload.turn_id : String(parsed.timestamp ?? "");
+      if (typeof payload.model === "string") model = payload.model;
+      events.push(["c", turnKey, model]);
+      continue;
+    }
+    if (parsed.type === "response_item") {
+      const payload = (parsed as CodexCallLine).payload;
+      if (!payload) continue;
+      let rawName: string | undefined;
+      if (payload.type === "function_call" || payload.type === "custom_tool_call") {
+        rawName = typeof payload.name === "string" ? payload.name : undefined;
+      } else if (payload.type === "local_shell_call") {
+        rawName = typeof payload.action?.type === "string" ? payload.action.type : "exec";
+      }
+      if (rawName) events.push(["t", atMs, rawName]);
+      continue;
+    }
+    if (parsed.type === "event_msg" && (parsed as CodexTokenCountLine).payload?.type === "token_count") {
+      const usage = (parsed as CodexTokenCountLine).payload?.info?.last_token_usage;
+      if (!usage) continue;
+      const input = usage.input_tokens ?? 0;
+      const cached = Math.min(usage.cached_input_tokens ?? 0, input);
+      const cacheWrite = Math.min(usage.cache_write_input_tokens ?? 0, input - cached);
+      events.push(["u", atMs, model, Math.max(0, input - cached - cacheWrite), cached, cacheWrite, usage.output_tokens ?? 0]);
+    }
+  } } catch { sourceError = true; }
+  return { events, sourceError };
+}
+
+/** THE attribution rule for Codex projection events. `windowStartMs` is -Infinity for an all-time walk. */
+export function attributeCodexEvents(events: readonly unknown[][], windowStartMs: number, acc: AttributionSink): void {
+  let model = "unknown";
+  let cwd: string | null = null;
+  let turn: CodexTurnState | undefined;
+  const flushTurn = (): void => {
+    if (!turn) return;
+    // Rule 2, codex flavour: each buffered output delta splits evenly
+    // across the turn's observed calls; a call-less turn keeps its output.
+    for (const delta of turn.pendingOutput) {
+      if (turn.calls.length === 0) {
+        acc.add("conversation", "conversation", delta.model, { input: 0, output: delta.output, cacheRead: 0, cacheWrite: 0 }, delta.atMs);
+        continue;
+      }
+      const shares = splitEvenly(delta.output, turn.calls.length);
+      turn.calls.forEach((call, i) => {
+        acc.add(call.classified.kind, call.classified.detail, delta.model, { input: 0, output: shares[i] ?? 0, cacheRead: 0, cacheWrite: 0 }, delta.atMs, call.classified.server);
+      });
+    }
+    turn = undefined;
+  };
+
+  for (const event of events) {
+    if (event[0] === "p") {
+      cwd = event[1] as string;
+      continue;
+    }
+    if (event[0] === "c") {
+      const turnKey = event[1] as string;
+      if (!turn || turn.key !== turnKey) {
+        flushTurn();
+        turn = { key: turnKey, calls: [], pendingOutput: [] };
+      }
+      model = event[2] as string;
+      continue;
+    }
+    const atValue = event[1];
+    const atMs = typeof atValue === "number" ? atValue : undefined;
+    if (event[0] === "t") {
+      if (atMs !== undefined && atMs < windowStartMs) continue;
+      turn ??= { key: "", calls: [], pendingOutput: [] };
+      const classified = classifyToolCall(event[2] as string);
+      turn.calls.push({ classified, atMs });
+      acc.countCall(classified.kind, classified.detail, atMs, classified.server, model);
+    } else if (event[0] === "u") {
+      if (atMs !== undefined && atMs < windowStartMs) continue;
+      model = event[2] as string;
+      const input = event[3] as number;
+      const cached = event[4] as number;
+      const cacheWrite = event[5] as number;
+      const output = event[6] as number;
+      acc.addProject(cwd, model, { input, output, cacheRead: cached, cacheWrite }, atMs);
+      // Rule 1: the prompt side is conversation, exactly like Claude.
+      acc.add("conversation", "conversation", model, { input, output: 0, cacheRead: cached, cacheWrite }, atMs);
+      acc.countCall("conversation", "conversation", atMs, undefined, model);
+      turn ??= { key: "", calls: [], pendingOutput: [] };
+      turn.pendingOutput.push({ model, output, atMs });
+    }
+  }
+  flushTurn();
+}
+
 async function collectCodexBreakdown(
   identity: Identity,
   windowStartMs: number,
   deps: BreakdownDeps,
 ): Promise<{ categories: BreakdownCategory[]; projects: BreakdownProject[]; unpricedModels: string[]; filesRead: number; unreadable: boolean; sourceError: boolean }> {
-  const sourceFailure = { value: false };
-  const root = join(identity.configDir, "sessions");
-  const { files, unreadable } = listRecentFiles(root, new Date(windowStartMs), listingDeps(deps, sourceFailure, root), true);
+  const { files, unreadable, sourceFailure } = listSourceFiles("codex", identity, new Date(windowStartMs), deps);
   const acc = new BreakdownAccumulator();
-  let sourceError = sourceFailure.value;
+  let sourceError = sourceFailure;
 
   for (const file of files) {
-    const projected = await projectedFileEvents("codex", identity, file, deps, async (path, readLines) => {
-      const events: unknown[][] = [];
-      let model = "unknown";
-      let lastCwd: string | null = null;
-      let sourceError = false;
-      const noteCwd = (value: unknown): void => {
-        if (typeof value !== "string" || value.length === 0 || value === lastCwd) return;
-        lastCwd = value;
-        events.push(["p", value]);
-      };
-      try { for await (const line of readLines(path)) {
-        if (
-          !line.includes("token_count") &&
-          !line.includes("turn_context") &&
-          !line.includes("session_meta") &&
-          !line.includes("function_call") &&
-          !line.includes("custom_tool_call") &&
-          !line.includes("local_shell_call")
-        ) continue;
-        let parsed: (CodexTokenCountLine | CodexCallLine) & { type?: string };
-        try { parsed = JSON.parse(line) as (CodexTokenCountLine | CodexCallLine) & { type?: string }; } catch { continue; }
-        const atMs = parseTimestampMs(parsed.timestamp) ?? null;
-        if (parsed.type === "session_meta") {
-          noteCwd((parsed as { payload?: { cwd?: unknown } }).payload?.cwd);
-          continue;
-        }
-        if (parsed.type === "turn_context") {
-          const payload = (parsed as { payload?: { model?: unknown; turn_id?: unknown; cwd?: unknown } }).payload;
-          if (!payload) continue;
-          noteCwd(payload.cwd);
-          const turnKey = typeof payload.turn_id === "string" ? payload.turn_id : String(parsed.timestamp ?? "");
-          if (typeof payload.model === "string") model = payload.model;
-          events.push(["c", turnKey, model]);
-          continue;
-        }
-        if (parsed.type === "response_item") {
-          const payload = (parsed as CodexCallLine).payload;
-          if (!payload) continue;
-          let rawName: string | undefined;
-          if (payload.type === "function_call" || payload.type === "custom_tool_call") {
-            rawName = typeof payload.name === "string" ? payload.name : undefined;
-          } else if (payload.type === "local_shell_call") {
-            rawName = typeof payload.action?.type === "string" ? payload.action.type : "exec";
-          }
-          if (rawName) events.push(["t", atMs, rawName]);
-          continue;
-        }
-        if (parsed.type === "event_msg" && (parsed as CodexTokenCountLine).payload?.type === "token_count") {
-          const usage = (parsed as CodexTokenCountLine).payload?.info?.last_token_usage;
-          if (!usage) continue;
-          const input = usage.input_tokens ?? 0;
-          const cached = Math.min(usage.cached_input_tokens ?? 0, input);
-          const cacheWrite = Math.min(usage.cache_write_input_tokens ?? 0, input - cached);
-          events.push(["u", atMs, model, Math.max(0, input - cached - cacheWrite), cached, cacheWrite, usage.output_tokens ?? 0]);
-        }
-      } } catch { sourceError = true; }
-      return { events, sourceError };
-    });
+    const projected = await projectedFileEvents("codex", identity, file, deps, projectCodexFile);
     sourceError ||= projected.sourceError;
-    let model = "unknown";
-    let cwd: string | null = null;
-    let turn: CodexTurnState | undefined;
-    const flushTurn = (): void => {
-      if (!turn) return;
-      // Rule 2, codex flavour: each buffered output delta splits evenly
-      // across the turn's observed calls; a call-less turn keeps its output.
-      for (const delta of turn.pendingOutput) {
-        if (turn.calls.length === 0) {
-          acc.add("conversation", "conversation", delta.model, { input: 0, output: delta.output, cacheRead: 0, cacheWrite: 0 }, delta.atMs);
-          continue;
-        }
-        const shares = splitEvenly(delta.output, turn.calls.length);
-        turn.calls.forEach((call, i) => {
-          acc.add(call.classified.kind, call.classified.detail, delta.model, { input: 0, output: shares[i] ?? 0, cacheRead: 0, cacheWrite: 0 }, delta.atMs, call.classified.server);
-        });
-      }
-      turn = undefined;
-    };
-
-    for (const event of projected.events) {
-      if (event[0] === "p") {
-        cwd = event[1] as string;
-        continue;
-      }
-      if (event[0] === "c") {
-        const turnKey = event[1] as string;
-        if (!turn || turn.key !== turnKey) {
-          flushTurn();
-          turn = { key: turnKey, calls: [], pendingOutput: [] };
-        }
-        model = event[2] as string;
-        continue;
-      }
-      const atValue = event[1];
-      const atMs = typeof atValue === "number" ? atValue : undefined;
-      if (event[0] === "t") {
-        if (atMs !== undefined && atMs < windowStartMs) continue;
-        turn ??= { key: "", calls: [], pendingOutput: [] };
-        const classified = classifyToolCall(event[2] as string);
-        turn.calls.push({ classified, atMs });
-        acc.countCall(classified.kind, classified.detail, atMs, classified.server);
-      } else if (event[0] === "u") {
-        if (atMs !== undefined && atMs < windowStartMs) continue;
-        model = event[2] as string;
-        const input = event[3] as number;
-        const cached = event[4] as number;
-        const cacheWrite = event[5] as number;
-        const output = event[6] as number;
-          acc.addProject(cwd, model, { input, output, cacheRead: cached, cacheWrite }, atMs);
-          // Rule 1: the prompt side is conversation, exactly like Claude.
-          acc.add(
-            "conversation",
-            "conversation",
-            model,
-            { input, output: 0, cacheRead: cached, cacheWrite },
-            atMs,
-          );
-          acc.countCall("conversation", "conversation", atMs);
-          turn ??= { key: "", calls: [], pendingOutput: [] };
-          turn.pendingOutput.push({ model, output, atMs });
-      }
-    }
-    flushTurn();
+    attributeCodexEvents(projected.events, windowStartMs, acc);
   }
 
   const finished = acc.finish(deps.resolveProject ?? resolveProjectFromFs);

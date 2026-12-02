@@ -1,9 +1,11 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
-import type { IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionUsage, UsageHistoryRow } from "./types.ts";
+import { consumerOf, type IdentityUsageRow, type ModelDailyUsageRow, type ModelUsageRow, type SessionUsage, type UsageHistoryRow } from "./types.ts";
 
 /** One row of the admin `GET /usage` answer: an app's tokens over a window. */
 export interface GatewayAppUsage {
   app: string;
+  /** The app group of the key. Derived from the name when an older admin sends none. */
+  consumer: string;
   provider: string;
   days: number;
   tokens: number;
@@ -27,9 +29,11 @@ export function mapGatewayUsage(json: unknown): GatewayAppUsage[] {
     if (!r || typeof r.app !== "string" || r.app === "") continue;
     const tokens = Number(r.tokens ?? 0);
     const days = Number(r.days ?? 0);
+    const provider = typeof r.provider === "string" ? r.provider : "";
     rows.push({
       app: r.app,
-      provider: typeof r.provider === "string" ? r.provider : "",
+      consumer: typeof r.consumer === "string" && r.consumer !== "" ? r.consumer : consumerOf(r.app),
+      provider,
       days: Number.isFinite(days) ? days : 0,
       tokens: Number.isFinite(tokens) && tokens > 0 ? tokens : 0,
     });
@@ -161,6 +165,8 @@ export function mapGatewayModelDaily(json: unknown): ModelDailyUsageRow[] {
       day: r.day,
       provider: r.provider,
       identity: r.identity,
+      ...(typeof r.app === "string" ? { app: r.app } : {}),
+      ...(typeof r.consumer === "string" && r.consumer !== "" ? { consumer: r.consumer } : {}),
       model: typeof r.model === "string" && r.model !== "" ? r.model : null,
       inputTokens: n(r.inputTokens),
       outputTokens: n(r.outputTokens),
@@ -178,6 +184,8 @@ export interface LoadGatewayModelUsageDeps extends LoadGatewayUsageDeps {
   /** IANA zone the per-day rows are bucketed in; the same zone the host usage view buckets in. Default UTC. */
   zone?: string;
   now?: () => Date;
+  /** Ask the daily route for rows per app (`by=app`). An older admin ignores it and sends rows with apps summed. Default false. */
+  byApp?: boolean;
 }
 
 export interface GatewayRecentUsageView {
@@ -452,7 +460,7 @@ export async function loadGatewayModelUsage(days: number, deps: LoadGatewayModel
   try {
     const [res, dailyRes] = await Promise.all([
       get(`/usage/models?since=${since}`),
-      get(`/usage/models/daily?since=${since}&tz=${encodeURIComponent(zone)}`).catch(() => undefined),
+      get(`/usage/models/daily?since=${since}&tz=${encodeURIComponent(zone)}${deps.byApp ? "&by=app" : ""}`).catch(() => undefined),
     ]);
     if (!res.ok) return { configured: true, rows: [], error: res.status === 404 ? "gateway admin has no per-model usage yet (older version)" : `admin answered ${res.status}` };
     const rows = mapGatewayModelUsage(await res.json());

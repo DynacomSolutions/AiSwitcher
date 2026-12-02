@@ -320,8 +320,8 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.usageByModel(since, until);
   }
 
-  usageByModelDaily(since: Date, until: Date | undefined, tz: string): Promise<ModelDailyUsageRow[]> {
-    return this.inner.usageByModelDaily(since, until, tz);
+  usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp?: boolean): Promise<ModelDailyUsageRow[]> {
+    return this.inner.usageByModelDaily(since, until, tz, byApp);
   }
 
   upsertUsageHistory(rows: UsageHistoryRow[]): Promise<void> {

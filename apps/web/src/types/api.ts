@@ -555,6 +555,8 @@ export interface UsageResult {
 
 export interface GatewayAppUsage {
   app: string;
+  /** The app group of the key. */
+  consumer: string;
   provider: string;
   days: number;
   tokens: number;
@@ -586,6 +588,12 @@ export interface GatewayAppDto {
   reservePercent?: number;
   effectiveReservePercent: number;
   state: "active" | "revoked";
+  /** The app group of this key. */
+  consumer: string;
+  /** What `consumer` is when none is stored: the rule's result for this key name. */
+  defaultConsumer: string;
+  /** The pool a pool key targets (`<provider>-pool`); absent on a pinned key. */
+  pool?: string;
   createdAt?: string;
   lastUsedAt?: string;
   tokens: GatewayAppTokenDto[];
@@ -593,9 +601,20 @@ export interface GatewayAppDto {
   usage7d: number | null;
 }
 
+/** One consumer (app group). Usage sums the known key figures; null only when every key's figure is null. */
+export interface GatewayConsumerDto {
+  name: string;
+  keys: string[];
+  providers: string[];
+  usage1d: number | null;
+  usage7d: number | null;
+  lastUsedAt?: string;
+}
+
 export interface GatewayAppsResponse {
   configured: boolean;
   apps: GatewayAppDto[];
+  consumers: GatewayConsumerDto[];
   defaultReservePercent: number;
   error?: string;
   usageError?: string;
@@ -605,6 +624,7 @@ export interface GatewayAppPatch {
   reservePercent?: number | null;
   models?: string[] | null;
   dailyTokens?: number | null;
+  consumer?: string;
 }
 
 export interface GatewayRotateResult {
@@ -747,6 +767,79 @@ export interface BreakdownResponse {
   generatedAt: string;
   /** First scan still running; keep polling. */
   pending?: boolean;
+}
+
+/** GET /api/usage/breakdown/series: day rows of the breakdown from the collector's daily rollups. Every figure is an ESTIMATE. */
+export type BreakdownSeriesState = "ready" | "stale" | "building" | "missing";
+export type BreakdownSeriesGrain = "day" | "week" | "month";
+
+export interface BreakdownSeriesIdentity {
+  /** `<tool>.<name>` */
+  id: string;
+  tool: string;
+  identity: string;
+  /** A pool folder holds pooled sessions. They are counted on the pool, never split per member. */
+  kind: "identity" | "pool";
+  /** Pool only. */
+  members?: string[];
+  state: BreakdownSeriesState;
+  generatedAt?: string;
+  filesRead?: number;
+  /** Source files that no longer exist but still count (their cells are retained). */
+  filesRetained?: number;
+  retired?: true;
+  /** stale only. */
+  staleSince?: string;
+  filesBehind?: number;
+  /** missing only. */
+  failedSince?: string;
+  /** Models with tokens and no list price; their tokens are not in costUsd. */
+  unpricedModels?: string[];
+}
+
+export interface BreakdownSeriesColumns {
+  /** Index into `days`; -1 is an undated event (all-time answers only). */
+  day: number[];
+  /** Index into `kinds`. */
+  kind: number[];
+  /** Index into `identities`; present when `group` keeps identity. */
+  identity?: number[];
+  /** Index into `names`; present when `group` keeps name. */
+  name?: number[];
+  /** Index into `models`; present when `group` keeps model. */
+  model?: number[];
+  calls: number[];
+  input: number[];
+  output: number[];
+  cacheRead: number[];
+  cacheWrite: number[];
+  /** ESTIMATED USD at chat list rates. */
+  costUsd: number[];
+}
+
+export interface BreakdownSeriesResponse {
+  estimate: true;
+  label: string;
+  attribution: string;
+  generatedAt?: string;
+  /** IANA zone the day keys were cut in. */
+  zone?: string;
+  range: { from: string | null; to: string | null };
+  identities: BreakdownSeriesIdentity[];
+  days: string[];
+  kinds: string[];
+  names: string[];
+  models: string[];
+  columns: BreakdownSeriesColumns;
+  rows: number;
+  /** Totals of everything in range, also when rows were dropped. */
+  totals: { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd: number };
+  /** `days` hold the first day of each week or month when the grain is coarser. */
+  grain: BreakdownSeriesGrain;
+  truncated: boolean;
+  /** False while any identity is not ready. */
+  complete: boolean;
+  notes: string[];
 }
 
 /** One row of GET /api/usage/projects: a workspace's usage on one local day for one provider, identity and tool. */
@@ -1109,12 +1202,6 @@ export interface PermissionsDto {
   tools: PermissionToolNode[];
 }
 
-export interface LocalModelsResponse {
-  online: boolean;
-  runner: string | null;
-  models: Array<{ name: string; path: string; sizeBytes: number }>;
-}
-
 /** GET /api/push: the daemon's VAPID public key and reset-expiry reminder state. */
 export interface PushStatusResponse {
   publicKey: string;
@@ -1332,6 +1419,8 @@ export interface PricingModelRow {
   cacheWritePer1M: number | null;
   source: PricingSource;
   resolvedTo?: string;
+  /** True when this provider and model pair is in recent live usage. */
+  used: boolean;
 }
 
 export interface PricingResponse {
@@ -1342,5 +1431,72 @@ export interface PricingResponse {
   aliasCount: number;
   unpricedCount: number;
   providers: string[];
+  /** False when no live usage data was available, so `used` is false on every row. */
+  usageAvailable: boolean;
   models: PricingModelRow[];
+}
+
+/** `GET /api/usage/series`: the usage day cube. Columnar rows with name dictionaries; see docs/API.md. */
+export interface UsageSeriesError {
+  source: "gateway" | "host";
+  provider?: string;
+  identity?: string;
+  message: string;
+}
+
+export interface UsageSeriesSegment {
+  /** First and last bucket start of the segment ("YYYY-MM-DD"). */
+  from: string;
+  to: string;
+  /** `week`: each row of the segment is one Monday-start week. */
+  grain: "day" | "week";
+}
+
+export interface UsageSeriesResponse {
+  generatedAt: string;
+  /** IANA zone of every day key. */
+  zone: string;
+  dayRule: string;
+  from: string | null;
+  to: string | null;
+  /** The fixed model label for usage whose source named no real model. Leave it out of model filters. */
+  noModelLabel: string;
+  modelRule: string;
+  appRule: string;
+  costRule: string;
+  /** False when the gateway day rows carry no app (older admin): app is then null on every row. */
+  gatewayAppGrain: boolean;
+  segments: UsageSeriesSegment[];
+  rows: number;
+  /** Each name column holds an index into its list. -1 means null (pool, app, consumer, model). */
+  dict: {
+    day: string[];
+    provider: string[];
+    identity: string[];
+    pool: string[];
+    app: string[];
+    consumer: string[];
+    model: string[];
+    source: Array<"gateway" | "host">;
+    costKind: Array<"estimate" | "real">;
+  };
+  columns: {
+    day: number[];
+    provider: number[];
+    identity: number[];
+    pool: number[];
+    app: number[];
+    consumer: number[];
+    model: number[];
+    source: number[];
+    costKind: number[];
+    input: number[];
+    output: number[];
+    cacheRead: number[];
+    cacheWrite: number[];
+    reasoning: number[];
+    messages: number[];
+    cost: number[];
+  };
+  errors: UsageSeriesError[];
 }

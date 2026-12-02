@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { authListLoaded, combineAuthRows, readAuthParams, showTokenRefresh, visibleAuthRows, withAuthParam } from "../../apps/web/src/lib/auth-list.ts";
+import { combineAuthRows, showTokenRefresh } from "../../apps/web/src/lib/auth-list.ts";
 import type { AuthEntry, RenewalRow } from "../../apps/web/src/types/api.ts";
 
 const NOW = Date.parse("2026-11-27T06:00:00.000Z");
@@ -80,70 +80,6 @@ describe("renewal information on each row", () => {
     const list = make([entry("codex", "ok-one", { detail: "via gateway: renewed" }), entry("codex", "old", { state: "retired", detail: "retired" })], []);
     expect(list.find((r) => r.key === "codex/ok-one")?.detail).toBe("via gateway: renewed");
     expect(list.find((r) => r.key === "codex/old")?.detail).toBeNull();
-  });
-  test("the text filter finds a status label", () => {
-    expect(keys(visibleAuthRows(rows, readAuthParams(new URLSearchParams("q=sign-in needed"))))).toEqual(["codex/c-dead"]);
-  });
-});
-
-describe("URL state", () => {
-  test("an empty URL reads the defaults", () => {
-    expect(readAuthParams(new URLSearchParams(""))).toEqual({ q: "", tool: "", state: "all", sort: "default", dir: "asc" });
-  });
-  test("an unknown value falls back to the default", () => {
-    expect(readAuthParams(new URLSearchParams("sort=nope&state=weird&dir=sideways"))).toMatchObject({ sort: "default", state: "all", dir: "asc" });
-  });
-  test("an unknown tool reads as all tools once the tools are known", () => {
-    expect(readAuthParams(new URLSearchParams("tool=nope&sort=tool"), ["claude", "codex"])).toMatchObject({ tool: "", sort: "tool" });
-    expect(readAuthParams(new URLSearchParams("tool=codex"), ["claude", "codex"]).tool).toBe("codex");
-    expect(withAuthParam(new URLSearchParams("tool=nope&sort=tool"), "tool", "").toString()).toBe("sort=tool");
-  });
-  test("a default value leaves no key and the other keys stay", () => {
-    const p = withAuthParam(new URLSearchParams("tool=codex&sort=expires&dir=desc"), "sort", "default");
-    expect(p.toString()).toBe("tool=codex");
-    expect(withAuthParam(new URLSearchParams("tool=codex"), "q", "dead").toString()).toBe("tool=codex&q=dead");
-    expect(withAuthParam(new URLSearchParams("state=ok"), "state", "all").toString()).toBe("");
-  });
-});
-
-describe("visibleAuthRows", () => {
-  const view = (q: string) => visibleAuthRows(rows, readAuthParams(new URLSearchParams(q)));
-  test("the default order keeps the list order", () => {
-    expect(keys(view(""))).toEqual(keys(rows));
-  });
-  test("the tool filter and the text filter narrow the list", () => {
-    expect(keys(view("tool=codex"))).toEqual(["codex/b-codex", "codex/c-dead", "codex/e-old"]);
-    expect(keys(view("q=invalidated"))).toEqual(["codex/c-dead"]);
-  });
-  test("the attention filter keeps only what needs a person", () => {
-    // A key with a renewal row but no auth probe has an unknown state: a person should look.
-    expect(keys(view("state=attention"))).toEqual(["codex/c-dead", "grok/f-renewal-only"]);
-    expect(keys(view("state=ok"))).toEqual(["codex/b-codex", "claude/a-claude", "zai/d-key"]);
-  });
-  test("sort by expiry puts the soonest first and a missing expiry last, in both directions", () => {
-    expect(keys(view("sort=expires"))).toEqual(["claude/a-claude", "codex/b-codex", "grok/f-renewal-only", "codex/c-dead", "zai/d-key", "codex/e-old"]);
-    expect(keys(view("sort=expires&dir=desc")).slice(-3)).toEqual(["codex/c-dead", "zai/d-key", "codex/e-old"]);
-  });
-  test("sort by state puts the worst first", () => {
-    expect(keys(view("sort=state"))[0]).toBe("codex/c-dead");
-  });
-});
-
-describe("authListLoaded", () => {
-  test("the list is loaded only when both answers have settled", () => {
-    // The renewal report names tools the auth probe does not list, so one answer alone cannot clear a tool in the URL.
-    expect(authListLoaded(3, false, true)).toBe(false);
-    expect(authListLoaded(3, true, false)).toBe(false);
-    expect(authListLoaded(3, false, false)).toBe(true);
-  });
-  test("an empty list is never loaded, so a failed page keeps its URL", () => {
-    expect(authListLoaded(0, false, false)).toBe(false);
-  });
-  test("a tool known only to the renewal report is not unknown once both answers settled", () => {
-    const list = combineAuthRows(ENTRIES, RENEWALS, NOW);
-    const tools = list.map((r) => r.tool);
-    expect(tools).toContain("grok");
-    expect(readAuthParams(new URLSearchParams("tool=grok"), tools).tool).toBe("grok");
   });
 });
 

@@ -1,47 +1,63 @@
-import { Route, Routes } from "react-router-dom";
+import { lazy, Suspense } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/app-shell";
-import { AuthPage } from "@/pages/auth";
-import { BreakdownPage } from "@/pages/breakdown";
-import { BrowsersPage } from "@/pages/browsers";
-import { DashboardPage } from "@/pages/dashboard";
-import { FilesPage } from "@/pages/files";
-import { GatewayPage } from "@/pages/gateway";
-import { IdentitiesPage } from "@/pages/identities";
-import { PoolLimitsPage } from "@/pages/pool-limits";
-import { LimitsPage } from "@/pages/limits";
-import { LocalModelsPage } from "@/pages/local-models";
-import { LogsIndexRedirect, ResetLogPage } from "@/pages/logs";
-import { ModelsPage } from "@/pages/models";
+import { LegacyRedirect } from "@/features/accounts/legacy-redirect";
 import { NotFoundPage } from "@/pages/not-found";
-import { PermissionsPage } from "@/pages/permissions";
-import { PricingPage } from "@/pages/pricing";
-import { SessionsPage } from "@/pages/sessions";
-import { UsagePage } from "@/pages/usage";
+import { Skeleton } from "@/components/ui/skeleton";
+
+// One chunk per page. The shell and the route skeleton stay in the main bundle.
+const named = <K extends string>(load: () => Promise<Record<K, React.ComponentType>>, key: K) =>
+  lazy(() => load().then((m) => ({ default: m[key] })));
+
+const BreakdownPage = named(() => import("@/pages/breakdown"), "BreakdownPage");
+const BrowsersPage = named(() => import("@/pages/browsers"), "BrowsersPage");
+const DashboardPage = named(() => import("@/pages/dashboard"), "DashboardPage");
+const FilesPage = named(() => import("@/pages/files"), "FilesPage");
+const GatewayPage = named(() => import("@/pages/gateway"), "GatewayPage");
+const IdentitiesPage = named(() => import("@/pages/identities"), "IdentitiesPage");
+const LogsIndexRedirect = named(() => import("@/pages/logs"), "LogsIndexRedirect");
+const ResetLogPage = named(() => import("@/pages/logs"), "ResetLogPage");
+const ModelsPage = named(() => import("@/pages/models"), "ModelsPage");
+const PermissionsPage = named(() => import("@/pages/permissions"), "PermissionsPage");
+const PricingPage = named(() => import("@/pages/pricing"), "PricingPage");
+const SessionsPage = named(() => import("@/pages/sessions"), "SessionsPage");
+const UsagePage = named(() => import("@/pages/usage"), "UsagePage");
+
+/** Keeps the page frame while a page chunk loads: a title line, a filter row and a block. */
+export function RouteSkeleton() {
+  return (
+    <div role="status" aria-label="Loading page" className="flex flex-col gap-page">
+      <Skeleton className="h-7 w-48" />
+      <Skeleton className="h-10 w-full max-w-xl" />
+      <Skeleton className="h-64 w-full" />
+    </div>
+  );
+}
+
+const page = (element: React.ReactNode) => <Suspense fallback={<RouteSkeleton />}>{element}</Suspense>;
 
 export function AppRoutes() {
   return (
     <Routes>
       <Route element={<AppShell />}>
-        <Route index element={<DashboardPage />} />
-        <Route path="dashboard/:tab?" element={<DashboardPage />} />
-        <Route path="identities" element={<IdentitiesPage />} />
-        <Route path="local-models" element={<LocalModelsPage />} />
-        <Route path="local-models/:name" element={<LocalModelsPage />} />
-        <Route path="limits/pools/:tool/:pool" element={<PoolLimitsPage />} />
-        <Route path="limits/:tab?" element={<LimitsPage />} />
-        <Route path="models/:id?" element={<ModelsPage />} />
-        <Route path="pricing" element={<PricingPage />} />
-        <Route path="logs" element={<LogsIndexRedirect />} />
-        <Route path="logs/resets" element={<ResetLogPage />} />
-        <Route path="usage/:tab?" element={<UsagePage />} />
-        <Route path="breakdown/:tab?" element={<BreakdownPage />} />
-        <Route path="sessions" element={<SessionsPage />} />
-        <Route path="auth" element={<AuthPage />} />
-        <Route path="gateway" element={<GatewayPage />} />
-        <Route path="browsers" element={<BrowsersPage />} />
-        <Route path="permissions" element={<PermissionsPage />} />
-        <Route path="files" element={<FilesPage />} />
+        <Route index element={page(<DashboardPage />)} />
+        <Route path="dashboard/:tab?" element={page(<DashboardPage />)} />
+        <Route path="identities/*" element={page(<IdentitiesPage />)} />
+        <Route path="limits/*" element={<LegacyRedirect />} />
+        <Route path="auth" element={<LegacyRedirect />} />
+        <Route path="local-models/*" element={<Navigate to="/" replace />} />
+        <Route path="models/:id?" element={page(<ModelsPage />)} />
+        <Route path="pricing" element={page(<PricingPage />)} />
+        <Route path="logs" element={page(<LogsIndexRedirect />)} />
+        <Route path="logs/resets" element={page(<ResetLogPage />)} />
+        <Route path="usage/:tab?" element={page(<UsagePage />)} />
+        <Route path="breakdown/:tab?" element={page(<BreakdownPage />)} />
+        <Route path="sessions" element={page(<SessionsPage />)} />
+        <Route path="gateway/:app?" element={page(<GatewayPage />)} />
+        <Route path="browsers" element={page(<BrowsersPage />)} />
+        <Route path="permissions" element={page(<PermissionsPage />)} />
+        <Route path="files" element={page(<FilesPage />)} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

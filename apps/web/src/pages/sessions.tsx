@@ -148,18 +148,18 @@ function TreeNodeRows({
               </span>
 
               {node.depth > 0 && node.agentName ? (
-                <Badge variant="muted" className="gap-1 px-1.5 font-mono text-[10px]" title={`Spawned agent: ${node.agentName}`}>
+                <Badge variant="muted" className="gap-1 px-1.5 font-mono text-caption" title={`Spawned agent: ${node.agentName}`}>
                   <Bot aria-hidden className="size-3" />
                   {node.agentName}
                 </Badge>
               ) : null}
               {hasChildren && isCollapsed ? (
-                <Badge variant="secondary" className="px-1.5 text-[10px] tabular-nums" title="Collapsed sub-sessions">
+                <Badge variant="secondary" className="px-1.5 text-caption tabular-nums" title="Collapsed sub-sessions">
                   +{row.children.length}
                 </Badge>
               ) : null}
 
-              <span className="hidden shrink-0 items-center gap-2 text-[11px] text-muted-foreground tabular-nums sm:flex">
+              <span className="hidden shrink-0 items-center gap-2 text-caption text-muted-foreground tabular-nums sm:flex">
                 {node.messageCount !== undefined ? <span>{node.messageCount.toLocaleString()} msgs</span> : null}
                 <span className="hidden md:inline" title={`Started ${node.startedAt}`}>
                   <span className="hidden font-mono lg:inline">{shortId(node.id)} · </span>

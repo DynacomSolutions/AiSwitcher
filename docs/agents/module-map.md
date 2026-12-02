@@ -189,6 +189,9 @@ src/
     app.ts                 Hono app assembly: every /api route, static serving of
                             apps/web/dist (hand-rolled, cwd-independent), uniform HttpError
                             mapping; createApp(deps) is fully injectable for tests
+    usage-series.ts        `GET /api/usage/series`: the usage day cube (rows by day, provider, identity, pool, app,
+                            consumer, model, source) built from the merged `/api/usage` payload and its gateway
+                            view, columnar with dictionaries, ETag and gzip, week grain over 200,000 rows
     gateway-models.ts      `GET /api/models` and `/api/models/:id`: read-only proxy of the gateway
                             `GET /models-check` (index counts and one entry; `configured: false`
                             without a gateway admin)
@@ -261,7 +264,7 @@ src/
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
     gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
                             paste-back flow (PKCE, single use, 15 min), stores the grant
-                            and pushes it to the credential store; Auth page rows
+                            and pushes it to the credential store; Identities page rows
     login-flows.ts         LoginFlowManager: daemon-managed per-identity logins — spawns
                             the REAL CLI's own flow (resolveRealBinary, never the shim)
                             with piped stdio or a script-allocated PTY, surfaces the
@@ -305,7 +308,7 @@ src/
                              guard on top of `classifyAddress()` in gateway/connect-guard.ts, lan-push.ts), gateway side in
                              src/gateway/device/ (pair.ts public start and poll, app-token.ts `POST /api/device/apps/:app/token`,
                              admin.ts approve, LAN push, devices list and revoke, types.ts; shared helpers in gateway/pair-common.ts,
-                             also used by browser/pair.ts), tables in migration 0029_device_pairing, metric
+                             also used by browser/pair.ts), tables in migration 0031_device_pairing, metric
                              `ais_gateway_device_pair_total`, CLI `ais gateway pair` in src/cli/gateway/pair.ts and qr-terminal.ts.
                              See gateway.md, "Device pairing"
                            Model list check: src/gateway/models-check.ts (per identity and pool: the
@@ -377,6 +380,19 @@ src/
                                row, output split evenly across a turn's tool calls) and
                                explicit unavailable results for tools without per-call
                                local data; see the case study below before touching
+      breakdown-daily.ts        sharded per-file daily cells (256 shards + subtotals), manifest and the
+                               per-target rollup under <cache>/usage/breakdown-daily/;
+                               refreshIdentityRollup() re-parses only changed files and rewrites only their
+                               shards; removed sources are retained; refreshBreakdownRollups() is the
+                               collector entry (breakdownRollups scan child: time and memory budget,
+                               attempt mark, strikes, per-target lock); day zone = usageDayZone()
+      breakdown-rollup-store.ts rollup types, atomic writes, temp cleanup, fileRev, byte-bounded RollupCache,
+                               per-target lock, status.json (stale, failed) and progress.json
+      breakdown-rollup-requests.ts  rollup root, key, and coalesced refresh markers (source-dirty
+                               partitions and series reads leave them; the collector takes them)
+      breakdown-series.ts       reader behind GET /api/usage/breakdown/series: selection (identity,
+                               pool, tool), range, columnar answer, row cap and grain, ETag, console topic
+                               revision; reads rollup files only, never scans
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked
@@ -582,6 +598,16 @@ its own (every `ais identities` mutation is I/O glue in `cli/identities/*`
 around `identities/store.ts`'s existing load/save/validate). This keeps the
 resolution engine pure and unit-testable (see `test/`) without any
 process/TTY/filesystem mocking beyond a plain `ResolveDeps` object.
+
+## Console WebUI: Identities page
+
+`apps/web/src/features/accounts` holds the page that replaced Identities, Limits and Auth. `model.ts` (pure join of the reads, pool
+summaries), `view.ts` (filters, sort and grouping per view), `url.ts` (query schema) and `paths.ts` (detail routes, old-address
+redirects) have no React import, so `test/web/accounts-model.test.ts` runs them from the root. `use-accounts.ts` runs the seven reads.
+`account-card.tsx` is the one card for every view, `account-actions.tsx` its buttons and menu, `limit-parts.tsx` and `reset-credits.tsx`
+the limit windows and reset credits, `pool-parts.tsx` and `views.tsx` the pool group, pool card and the three views, `detail.tsx` and
+`detail-sheet.tsx` the detail routes, `refresh-context.tsx` the shared limits refresh state, `legacy-redirect.tsx` the redirect and
+`pool-reset-review.tsx` the pool reset review. `dialogs/` holds the identity, login-flow and reset dialogs. Design: `console-web.md`.
 
 ## Portable host app
 

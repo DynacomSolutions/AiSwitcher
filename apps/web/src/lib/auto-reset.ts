@@ -1,4 +1,4 @@
-import type { AutoResetLastClaim, AutoResetProviderView, AutoResetResponse } from "@/types/api";
+import type { AutoResetLastClaim, AutoResetProviderView, AutoResetResponse } from "../types/api";
 
 /** The automatic reset view of one tool. Undefined while the gateway reports nothing for it. */
 export function autoResetProviderFor(view: AutoResetResponse | undefined, tool: string): AutoResetProviderView | undefined {

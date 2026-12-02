@@ -1,3 +1,5 @@
+import { REMOVED_PROVIDERS } from "../shared/removed-providers.ts";
+
 /**
  * Every provider the gateway serves: the one runtime list. Console pages and APIs that list providers derive from it, so a new
  * provider shows up everywhere at once. Add a provider here and the compiler lists every table that must answer for it.
@@ -19,9 +21,37 @@ export interface GatewayApp {
   dailyTokens?: number;
   reservePercent?: number;
   state: "active" | "revoked";
+  /** The app group this key belongs to. Absent on old rows: read it with `appConsumer`. */
+  consumer?: string;
   createdAt: string;
   lastUsedAt?: string;
 }
+
+/**
+ * Provider names that end the app part of a key name: every gateway provider, plus the removed ones that old stored keys still carry.
+ * Migration 0030 holds the same list in SQL; a test fails when the two differ.
+ */
+export const CONSUMER_PROVIDER_NAMES: readonly string[] = [...GATEWAY_PROVIDERS, ...REMOVED_PROVIDERS];
+
+const PROVIDER_PART = new RegExp(`^(.+?)-(?:${CONSUMER_PROVIDER_NAMES.join("|")})[0-9]*(?:-|$)`);
+
+/**
+ * The consumer (app group) of a key: the name up to the first `-<provider>` part, where the provider is ANY known provider name,
+ * with optional digits, followed by `-` or the end of the name. `agents-claude` gives `agents`; `e2e-claude2` gives `e2e`;
+ * `t3-claude-kimi-x` gives `t3`. A match at index 0 is skipped (it would leave an empty consumer). A name with no provider
+ * part is its own consumer. Never returns an empty string. Migration 0030 applies the same rule in SQL.
+ */
+export function consumerOf(name: string): string {
+  return PROVIDER_PART.exec(name)?.[1] ?? name;
+}
+
+/** The stored consumer, or the derived one for a row written before the field existed. */
+export function appConsumer(app: Pick<GatewayApp, "name" | "provider" | "consumer">): string {
+  return app.consumer && app.consumer.length > 0 ? app.consumer : consumerOf(app.name);
+}
+
+/** A valid stored consumer: 1 to 64 characters, lower case letters, digits and hyphens, starting with a letter or digit. */
+export const CONSUMER_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export interface TokenRecord {
   app: string;
@@ -148,12 +178,16 @@ export interface SessionUsageTotals {
   all: SessionUsageTotal;
 }
 
-/** Ledger totals for one day, provider, identity and model (the admin `GET /usage/models/daily` row). Apps are summed. */
+/** Ledger totals for one day, provider, identity and model (the admin `GET /usage/models/daily` row). Apps are summed unless the read asks `by=app`. */
 export interface ModelDailyUsageRow {
   /** Calendar day "YYYY-MM-DD" in the zone the request named. */
   day: string;
   provider: string;
   identity: string;
+  /** The gateway key. Set only on a `by=app` read; absent when apps are summed. */
+  app?: string;
+  /** The app group of the key. Set by the admin route on a `by=app` read only. */
+  consumer?: string;
   model: string | null;
   inputTokens: number;
   outputTokens: number;

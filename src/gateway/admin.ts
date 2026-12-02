@@ -18,7 +18,7 @@ import { generateToken, INSTANCE_PREFIX_MARK, isDevicePrefix, isInstancePrefix }
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
-import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
+import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -178,7 +178,7 @@ export const POOL_LIST_REFUSED = "pool apps follow the live pool; member lists a
 async function appView(store: GatewayStore, app: GatewayApp) {
   // An old stored row may still hold a member list: it is ignored, so it is not shown either.
   const target = app.target.kind === "pool" ? { kind: "pool" as const } : app.target;
-  return { ...app, target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
+  return { ...app, consumer: appConsumer(app), defaultConsumer: consumerOf(app.name), target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -186,9 +186,9 @@ const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s)
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
 
 /** Validates a PUT body into the mutable fields of an app, or a message naming the problem. */
-function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "provider" | "style" | "target" | "models" | "dailyTokens" | "reservePercent"> | string {
+function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "provider" | "style" | "target" | "models" | "dailyTokens" | "reservePercent" | "consumer"> | string {
   if (!isObj(raw)) return "body must be a JSON object";
-  const { owner, namespace, provider, style, target, models, dailyTokens, reservePercent } = raw;
+  const { owner, namespace, provider, style, target, models, dailyTokens, reservePercent, consumer } = raw;
   if (typeof owner !== "string" || !owner) return "owner is required";
   if (typeof namespace !== "string" || !namespace) return "namespace is required";
   if (!PROVIDERS.includes(provider as GatewayProvider)) return `provider must be one of ${PROVIDERS.join(", ")}`;
@@ -214,6 +214,7 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
   if (models !== undefined && !isStrings(models)) return "models must be a list of names";
   if (dailyTokens !== undefined && !isPosInt(dailyTokens)) return "dailyTokens must be a positive integer";
   if (reservePercent !== undefined && !(typeof reservePercent === "number" && reservePercent >= 1 && reservePercent <= 100)) return "reservePercent must be between 1 and 100";
+  if (consumer !== undefined && !(typeof consumer === "string" && CONSUMER_PATTERN.test(consumer))) return "consumer must be 1 to 64 lowercase letters, digits or -, starting with a letter or digit";
   return {
     owner,
     namespace,
@@ -223,6 +224,7 @@ function parseAppBody(raw: unknown): Pick<GatewayApp, "owner" | "namespace" | "p
     ...(models !== undefined ? { models } : {}),
     ...(dailyTokens !== undefined ? { dailyTokens } : {}),
     ...(reservePercent !== undefined ? { reservePercent } : {}),
+    ...(consumer !== undefined ? { consumer: consumer as string } : {}),
   };
 }
 
@@ -730,6 +732,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
       ...parsed,
       name,
       state: "active",
+      // No consumer in the body keeps the stored one; a new app without one reads as consumerOf(name).
+      ...(parsed.consumer === undefined && existing?.consumer !== undefined ? { consumer: existing.consumer } : {}),
       createdAt: existing?.createdAt ?? deps.now().toISOString(),
       ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
     };
@@ -799,7 +803,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const apps = (await read.listApps()).filter((a) => (appFilter === undefined || a.name === appFilter) && (providerFilter === undefined || a.provider === providerFilter));
     // One grouped ledger read for every app (was one SUM per app in parallel, which took seconds with ~60 apps).
     const totals = await store.usageTotalsSince(since);
-    const usage = apps.map((a) => ({ app: a.name, provider: a.provider, days, tokens: totals.get(a.name) ?? 0 }));
+    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0 }));
     return c.json({ usage });
   });
 
@@ -863,8 +867,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
     const tz = c.req.query("tz") ?? "UTC";
     if (!TOKSCALE_TIME_ZONE_NAMES.has(tz) && tz !== "UTC") return err(400, "tz must be an IANA time zone name");
-    const rows = (await store.usageByModelDaily(win.since, win.until, tz)).filter((r) => provider === undefined || r.provider === provider);
-    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, days: rows });
+    // `by=app` keeps the keys apart (each row names its app and the app group). Without it apps are summed, as before.
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "app") return err(400, "by must be app");
+    const byApp = by === "app";
+    const found = (await store.usageByModelDaily(win.since, win.until, tz, byApp)).filter((r) => provider === undefined || r.provider === provider);
+    const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
+    const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) })) : found;
+    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

@@ -14,7 +14,6 @@ import type {
   FileTreeResponse,
   HerdrBridgeResponse,
   LimitsResponse,
-  LocalModelsResponse,
   LoginFlow,
   LoginFlowsResponse,
   LoginStartResult,
@@ -53,6 +52,7 @@ import type {
   PoolResetReview,
   PricingResponse,
   UsageResponse,
+  UsageSeriesResponse,
 } from "@/types/api";
 
 const TOKEN_STORAGE_KEY = "ais_console_token";
@@ -127,7 +127,8 @@ function withParams(path: string, params: Record<string, string | undefined>): s
   return query.length > 0 ? `${path}?${query}` : path;
 }
 
-export function poolLimitsPath(tool: string, pool: string): string {
+/** The server route of one pool (reset review and confirmation). The page of a pool is `/identities/pools/<provider>/<pool>`. */
+export function poolApiPath(tool: string, pool: string): string {
   return `/limits/pools/${encodeURIComponent(tool)}/${encodeURIComponent(pool)}`;
 }
 
@@ -142,7 +143,6 @@ export const api = {
 
   getPermissions: (refresh = false) => request<PermissionsDto>(refresh ? "/api/permissions?refresh=1" : "/api/permissions"),
 
-  getLocalModels: () => request<LocalModelsResponse>("/api/local-models"),
 
   getPricing: (signal?: AbortSignal) => request<PricingResponse>("/api/pricing", { signal }),
 
@@ -189,9 +189,9 @@ export const api = {
       body: { alias },
     }),
 
-  getPoolResetReview: (tool: string, pool: string) => request<PoolResetReview>(`/api${poolLimitsPath(tool, pool)}`),
+  getPoolResetReview: (tool: string, pool: string) => request<PoolResetReview>(`/api${poolApiPath(tool, pool)}`),
   confirmPoolReset: (tool: string, pool: string, confirmation: PoolResetConfirmation) =>
-    request<PoolResetResult>(`/api${poolLimitsPath(tool, pool)}`, { method: "POST", body: confirmation }),
+    request<PoolResetResult>(`/api${poolApiPath(tool, pool)}`, { method: "POST", body: confirmation }),
   getAutoReset: (signal?: AbortSignal) => request<AutoResetResponse>("/api/limits/auto-reset", { signal }),
   setAutoReset: (provider: AutoResetProvider, pool: string, enabled: boolean) =>
     request<{ provider: string; name: string; enabled: boolean }>(`/api/limits/${provider}/auto-reset/pool`, { method: "PUT", body: { name: pool, enabled } }),
@@ -218,6 +218,8 @@ export const api = {
   getModelsDetail: (id: string, signal?: AbortSignal) => request<ModelsDetailResponse>(`/api/models/${encodeURIComponent(id)}`, { signal }),
 
   getUsage: (signal?: AbortSignal) => request<UsageResponse>("/api/usage", { signal }),
+
+  getUsageSeries: (signal?: AbortSignal) => request<UsageSeriesResponse>("/api/usage/series", { signal }),
 
   getPoolsUsage: (signal?: AbortSignal) => request<PoolsUsageResponse>("/api/pools/usage", { signal }),
 

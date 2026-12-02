@@ -160,6 +160,17 @@ class Gauge {
   }
 }
 
+/** Gauge whose whole series set is replaced by one call, so a series that is no longer given disappears. */
+class ReplacingGauge extends Gauge {
+  private current = new Map<string, { l: Record<string, string>; n: number }>();
+  replace(rows: { l: Record<string, string>; n: number }[]): void {
+    this.current = new Map(rows.map((r) => [JSON.stringify(r.l), r]));
+  }
+  override render(): string[] {
+    return [`# HELP ${this.name} ${this.help}`, `# TYPE ${this.name} gauge`, ...[...this.current.values()].map((v) => `${this.name}${labels(v.l)} ${v.n}`)];
+  }
+}
+
 class Histogram {
   private readonly counts: number[];
   private count = 0;
@@ -196,7 +207,7 @@ const MAX_MODEL_LABELS = 64;
 const LAG_BUCKETS = [1, 5, 15, 30, 60, 120, 300, 900, 3600, 21600, 86400];
 
 /**
- * Prometheus text exposition. Labels are limited to app, provider, identity,
+ * Prometheus text exposition. Labels are limited to app, consumer, provider, target, identity,
  * status, reason, kind and outcome, all drawn from configuration or fixed
  * sets; no token, credential, prompt or body content is ever recorded.
  */
@@ -227,6 +238,8 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly loginLifetime = new Gauge("ais_gateway_login_lifetime_seconds", "Access-token lifetime of the stored login (expiry minus mint time, or the provider default when the mint time is unknown).");
   private readonly loginRevokedGauge = new Gauge("ais_gateway_login_revoked", "1 while the stored login is diagnosed dead (only a new login helps), else 0.");
   private readonly poolHolds = new Counter("ais_gateway_pool_holds_total", "Requests held open for a full pool, by app and event (held, served, failed, timeout, drained, cancelled).");
+  /** App hierarchy for dashboard joins. Labels app (the key), consumer (the app group), provider and target (`pool` or `pin`; never the pinned identity). */
+  private readonly appInfo = new ReplacingGauge("ais_gateway_app_info", "Active gateway apps (keys) with their consumer, provider and target kind (pool or pin). Always 1. Every replica exports every app: join with * on(app) group_left(consumer) group by (app, consumer) (ais_gateway_app_info).");
   private readonly poolHeadroomGauge = new Gauge("ais_gateway_pool_members_with_headroom", "Pool members whose weekly use is below the threshold percent, by provider. Members without a reading are not counted.");
   private readonly poolReadingsGauge = new Gauge("ais_gateway_pool_members_with_reading", "Pool members with a weekly usage reading, by provider.");
   private readonly rejections = new Counter("ais_gateway_rejections_total", "Requests rejected before reaching a provider.");
@@ -564,12 +577,21 @@ export class PrometheusMetrics implements GatewayMetrics {
     }
   }
 
+  /** Replaces the app info series with the given apps. Only active apps count, so a revoked or removed app drops its series. */
+  setApps(apps: { name: string; consumer: string; provider: string; state: string; target: { kind: string } }[]): void {
+    this.appInfo.replace(
+      apps
+        .filter((a) => a.state === "active")
+        .map((a) => ({ l: { app: a.name, consumer: a.consumer, provider: a.provider, target: a.target.kind === "pool" ? "pool" : "pin" }, n: 1 })),
+    );
+  }
+
   render(): string {
     const out: string[] = [];
     for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
-    for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge]) out.push(...g.render());
+    for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());
     out.push("# HELP ais_gateway_upstream_seconds Time from request to completion of the response.", "# TYPE ais_gateway_upstream_seconds histogram");
     BUCKETS.forEach((b, i) => out.push(`ais_gateway_upstream_seconds_bucket{le="${b}"} ${this.bucketCounts[i]}`));
     out.push(`ais_gateway_upstream_seconds_bucket{le="+Inf"} ${this.durationCount}`, `ais_gateway_upstream_seconds_sum ${this.durationSum}`, `ais_gateway_upstream_seconds_count ${this.durationCount}`);

@@ -15,8 +15,8 @@ export const qk = {
   permissions: ["permissions"] as const,
   limits: ["limits"] as const,
   autoReset: ["auto-reset"] as const,
-  localModels: ["local-models"] as const,
   usage: ["usage"] as const,
+  usageSeries: ["usage-series"] as const,
   poolsUsage: ["pools-usage"] as const,
   browsers: ["browsers"] as const,
   gatewayUsage: (days: number) => ["gateway-usage", days] as const,
@@ -98,16 +98,8 @@ export function usePermissionsQuery() {
   });
 }
 
-export function useLocalModelsQuery() {
-  return useQuery({
-    queryKey: qk.localModels,
-    queryFn: api.getLocalModels,
-    refetchInterval: POLL.registry,
-  });
-}
-
 export function useAutoResetQuery() {
-  return useQuery({ queryKey: qk.autoReset, queryFn: ({ signal }) => api.getAutoReset(signal) });
+  return useQuery({ queryKey: qk.autoReset, queryFn: ({ signal }) => api.getAutoReset(signal), staleTime: POLL.slow });
 }
 
 export function useLimitsQuery() {
@@ -131,6 +123,7 @@ export function useLimitsQuery() {
       return reconcileLimits(client.getQueryData<LimitsResponse>(qk.limits), incoming);
     },
     refetchInterval: (query) => limitsRefetchInterval(query.state.data),
+    staleTime: POLL.slow,
   });
 }
 
@@ -177,15 +170,27 @@ export function useRefreshLimits() {
   return { refresh, isRefreshing, anyRefreshing: pending.size > 0 };
 }
 
-export function useUsageQuery() {
+/** `enabled: false` skips the read (the scan is heavy on the server). */
+export function useUsageQuery(enabled = true) {
   return useQuery({
     queryKey: qk.usage,
     queryFn: ({ signal }) => api.getUsage(signal),
+    enabled,
+    staleTime: POLL.slow,
+  });
+}
+
+/** The usage day cube. Pages filter and bucket it themselves, so a filter change makes no request. */
+export function useUsageSeriesQuery() {
+  return useQuery({
+    queryKey: qk.usageSeries,
+    queryFn: ({ signal }) => api.getUsageSeries(signal),
+    staleTime: POLL.slow,
   });
 }
 
 export function usePoolsUsageQuery() {
-  return useQuery({ queryKey: qk.poolsUsage, queryFn: ({ signal }) => api.getPoolsUsage(signal) });
+  return useQuery({ queryKey: qk.poolsUsage, queryFn: ({ signal }) => api.getPoolsUsage(signal), staleTime: POLL.slow });
 }
 
 export function useBrowsersQuery() {
@@ -201,6 +206,7 @@ export function useGatewayUsageQuery(days: number) {
     queryKey: qk.gatewayUsage(days),
     queryFn: ({ signal }) => api.getGatewayUsage(days, signal),
     refetchInterval: days === 7 ? false : POLL.slow,
+    staleTime: POLL.slow,
   });
 }
 
@@ -213,6 +219,8 @@ export function useBreakdownQuery(identity: string, tool: string, days: number) 
     queryFn: () => api.getBreakdown(identity, tool, days),
     enabled: identity !== "" && tool !== "",
     refetchInterval: (q) => (q.state.data?.pending ? 3000 : POLL.breakdown),
+    // Heavy server scan: never ask again on mount within the poll period.
+    staleTime: POLL.breakdown,
     placeholderData: keepPreviousData,
   });
 }
@@ -223,6 +231,7 @@ export function useUsageProjectsQuery(enabled: boolean) {
     queryKey: qk.usageProjects,
     queryFn: ({ signal }) => api.getUsageProjects(signal),
     enabled,
+    staleTime: POLL.slow,
     placeholderData: keepPreviousData,
   });
 }
@@ -339,6 +348,7 @@ export function useFileRootsQuery() {
   return useQuery({
     queryKey: qk.fileRoots,
     queryFn: api.getFileRoots,
+    staleTime: Number.POSITIVE_INFINITY,
   });
 }
 
@@ -347,6 +357,7 @@ export function useFileTreeQuery(root: string, path: string, enabled: boolean) {
     queryKey: qk.fileTree(root, path),
     queryFn: () => api.getFileTree(root, path),
     enabled,
+    staleTime: Number.POSITIVE_INFINITY,
     placeholderData: keepPreviousData,
   });
 }
@@ -356,6 +367,7 @@ export function useFileContentQuery(root: string, path: string | null) {
     queryKey: qk.fileContent(root, path ?? ""),
     queryFn: () => api.getFileContent(root, path as string),
     enabled: root !== "" && path !== null,
+    staleTime: Number.POSITIVE_INFINITY,
   });
 }
 
@@ -401,6 +413,7 @@ export function usePricingQuery() {
     queryKey: qk.pricing,
     queryFn: ({ signal }) => api.getPricing(signal),
     refetchInterval: 300_000,
+    staleTime: 300_000,
     placeholderData: keepPreviousData,
   });
 }

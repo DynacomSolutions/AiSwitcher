@@ -77,7 +77,7 @@ import { MemoryHoldShare, PgHoldShare, type HoldShare } from "./hold-share.ts";
 import { MemoryUsageReadings, PgUsageReadings, type UsageReadings } from "./usage-readings.ts";
 import { createResetLogger, MemoryResetLog, PgResetLog, type ResetLogStore } from "./reset-log.ts";
 import { createCodexResetSource, createUsageSource, fetchCodexResetCredits, fetchGatewayCodexUsage, fetchPoolUsage, withOpencodeUsage, USAGE_READER_PROVIDERS, type FetchUsage } from "./usage-source.ts";
-import type { ApiStyle, GatewayProvider } from "./types.ts";
+import { appConsumer, type ApiStyle, type GatewayProvider } from "./types.ts";
 import type { IdentitiesFile, Identity } from "../identities/types.ts";
 import { readHeartbeat, writeHeartbeat, type GatewayHeartbeat } from "../identities/gateway-heartbeat.ts";
 import { enableMemberStore, hasMemberCopy, isMemberStoreTool, memberDir, memberLoginFile, memberStoreEnabled, setLocalWriteHook } from "../identities/gateway-members.ts";
@@ -1858,6 +1858,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     if (gaugeRunning || draining || !warmed) return;
     gaugeRunning = true;
     try {
+      // The app hierarchy series: a full replace, so a revoked or removed app drops its series.
+      await store.listApps().then((apps) => metrics.setApps(apps.map((a) => ({ name: a.name, consumer: appConsumer(a), provider: a.provider, state: a.state, target: a.target }))), () => undefined);
       await seedFromJournal();
       if (usageGate.isReady()) await poolHeadroomTick().catch(() => undefined); // never before the warm-up: a read would start a fetch of its own
       for (const tool of GATEWAY_REFRESH_TOOLS) {
