@@ -163,9 +163,9 @@ src/
                           and an `aisg_` token), present.ts (is a gemini instance there: decides
                           whether `ais upgrade` installs the Antigravity CLI `agy`), agy.ts (the
                           `agy` arguments of its two forms (gateway, google), environment names,
-                          login file path and placeholder login text of the gemini instances, and the
-                          native `antigravity` switch `AIS_GATEWAY_AGY_NATIVE_BIN`).
-                          See gateway.md, "Gemini" and "Gemini on T3's `antigravity` driver"
+                          login file path and placeholder login text of the gemini instances; Gemini has
+                          one T3 form, the `-acp` entry, and the sync removes the retired native one).
+                          See gateway.md, "Gemini" and "Gemini has one T3 form"
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,
                           inter-process lock, and in-session/final reconciliation;

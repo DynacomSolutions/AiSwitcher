@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 
 
@@ -76,7 +75,7 @@ export function agyAcpAcceptsApp(who: string, app: string): boolean {
     : app === family || app === `${family}-openai` || app === `${family}-anthropic`;
 }
 
-/** T3 0.1.7 gives either explicit false priority. Native defaults to disabled, registry to enabled. */
+/** T3 0.1.7 gives either explicit false priority. The registry form defaults to enabled. */
 export function agyInstanceEnabled(entry: Record<string, unknown>): boolean {
   const raw = entry.config;
   const config = raw !== null && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
@@ -240,60 +239,4 @@ function quoteCloses(value: string, quote: string): boolean {
 
 function hasLineContinuation(value: string): boolean {
   return (value.match(/\\+$/)?.[0].length ?? 0) % 2 === 1;
-}
-
-/**
- * The switch of the native form (T3's own `antigravity` driver), read from the environment of the sync and of the audit. Its value is
- * the absolute path of the adapter that T3 starts as `<path> --uid=`. Not set or empty: the entries of the `-acp` forms stay.
- */
-export const AGY_NATIVE_BIN_ENV = "AIS_GATEWAY_AGY_NATIVE_BIN";
-/** The variable of a native entry that names its gateway app. The adapter reads it. */
-export const AGY_APP_ENV = "AIS_GATEWAY_AGY_APP";
-/** T3 0.1.7 requires this native setting. The stage-2 runtime acknowledges its eager request after private gateway auth. */
-export const AGY_NATIVE_AUTH_METHOD = "oauth-personal";
-export const AGY_NATIVE_DROP_CONFIG = ["apiKey", "gcpProject", "gcpLocation", "customModels", "command", "commandPath", "commandArgs", "source", "agentId", "authMethodId", "distribution"] as const;
-/** The login file T3's usage probe reads. With it, the T3 server calls Google with the token in it. */
-export const AGY_T3_LOGIN_FILE = "acp_token.json";
-
-/** The value of the native switch: undefined when not set or empty, else an absolute path. Anything else throws. */
-export function agyNativeBin(raw: string | undefined): string | undefined {
-  const value = raw?.trim();
-  if (!value) return undefined;
-  if (!isAbsolute(value)) throw new Error(`${AGY_NATIVE_BIN_ENV} must be an absolute path (got a relative value); nothing is changed`);
-  return value;
-}
-
-/** The folder where the T3 server keeps the profile of one `antigravity` instance: `<T3 base dir>/userdata/providers/antigravity/<sha256 hex of the id>/antigravity-acp`. */
-export const t3AntigravityProfileDir = (t3Home: string, instanceId: string): string => join(t3Home, "userdata", "providers", "antigravity", createHash("sha256").update(instanceId).digest("hex"), "antigravity-acp");
-
-/** The file that T3 0.1.7 needs in the folder of the REAL path of the adapter (it passes it as `ANTIGRAVITY_HARNESS_PATH`). */
-export const AGY_HARNESS_FILE = "localharness_external";
-
-/**
- * The check that T3 0.1.7 makes before it starts the adapter: the path resolves (`realpath`), the real file is a file with an
- * execute bit, and an executable file `localharness_external` sits in the folder of the REAL path. Returns undefined when it
- * passes, else one clear reason that names the path and the check that failed. Never throws.
- */
-export async function agyNativeBinProblem(path: string): Promise<string | undefined> {
-  let real: string;
-  try {
-    real = await realpath(path);
-  } catch (e) {
-    return `${AGY_NATIVE_BIN_ENV} ${path} does not resolve (${(e as NodeJS.ErrnoException).code ?? "error"})`;
-  }
-  const exec = async (file: string): Promise<"missing" | "not a file" | "not executable" | undefined> => {
-    try {
-      const info = await stat(file);
-      if (!info.isFile()) return "not a file";
-      return (info.mode & 0o111) === 0 ? "not executable" : undefined;
-    } catch {
-      return "missing";
-    }
-  };
-  const bin = await exec(real);
-  if (bin !== undefined) return `${AGY_NATIVE_BIN_ENV} ${path}: the real file ${real} is ${bin}`;
-  const harness = join(dirname(real), AGY_HARNESS_FILE);
-  const h = await exec(harness);
-  if (h !== undefined) return `${AGY_NATIVE_BIN_ENV} ${path}: ${AGY_HARNESS_FILE} in the folder of the real file is ${h} (${harness})`;
-  return undefined;
 }
