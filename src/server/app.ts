@@ -86,7 +86,7 @@ import {
 import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
-import { createGatewaySessionsSource, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
+import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
 import { buildPermissions } from "./permissions.ts";
@@ -786,13 +786,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // Agent sessions of every node, from the gateway session ledger (active and historical). The console's own folders
   // cannot list them: agent pods write their transcripts on their own nodes.
   app.get("/api/sessions/gateway", async (c) => {
-    const provider = queryValue(c, "provider");
-    const identity = queryValue(c, "identity");
+    const providers = parseQueryList(queryValue(c, "provider"));
+    const identities = parseQueryList(queryValue(c, "identity"));
     return c.json(await (deps.gatewaySessions ?? defaultGatewaySessions)({
       days: numberQuery(c, "days", SESSION_LIST_DEFAULT_DAYS),
       active: queryValue(c, "active") === "1",
-      ...(provider ? { provider } : {}),
-      ...(identity ? { identity } : {}),
+      ...(providers.length > 0 ? { providers } : {}),
+      ...(identities.length > 0 ? { identities } : {}),
     }));
   });
 

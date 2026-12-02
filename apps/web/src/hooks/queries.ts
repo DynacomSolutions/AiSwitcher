@@ -255,9 +255,10 @@ export function useSessionTreeQuery(tool: string, identity: string, days: number
   });
 }
 
-/** Agent sessions of every node from the gateway ledger (active and finished). The server reads the ledger at most every 10 seconds for each day range. */
-export function useGatewaySessionsQuery(provider: string, identity: string, days: number, active: boolean) {
+/** Agent sessions of every node from the gateway ledger (active and finished). The server reads the ledger at most every 10 seconds for each day range. `provider` and `identity` are comma lists. */
+export function useGatewaySessionsQuery(provider: string, identity: string, days: number, active: boolean, enabled = true) {
   return useQuery({
+    enabled,
     queryKey: ["gateway-sessions", provider, identity, days, active] as const,
     queryFn: () =>
       api.getGatewaySessions(

@@ -1,10 +1,10 @@
 import { Bot, ChevronDown, ChevronRight, Circle, ListCollapse, ListTree } from "lucide-react";
 import { useEffect, useMemo } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { IdentityChip, ToolBadge } from "@/components/badges";
-import { GatewaySessionsCard } from "@/components/gateway-sessions-card";
-import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
+import { GATEWAY_MAX_DAYS, GatewaySessionsCard } from "@/components/gateway-sessions-card";
+import { ErrorBanner, PageHeader } from "@/components/page-header";
 import { SessionChat } from "@/components/session-chat";
 import { TranscriptArchivePanel } from "@/components/transcript-archive";
 import { RelativeTime } from "@/components/updated-ago";
@@ -18,11 +18,11 @@ import {
 import { FilterBar, IdentityTreeSelect, MultiSelect, useAccountTree } from "@/components/data";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
-  chatSegment, flipAfterSetAll, isFolded, normaliseSessions, parseChatSegment, SESSION_DAY_OPTIONS, SESSION_DEFAULT_DAYS, type SessionDays, SESSIONS_SCHEMA, sessionMatcher, singleServerValue,
+  archiveParam, chatSegment, flipAfterSetAll, gatewayCount, isFolded, normaliseSessions, parseChatSegment, SESSION_DAY_OPTIONS, SESSION_DEFAULT_DAYS, type SessionDays, SESSIONS_SCHEMA, serverLists, sessionMatcher, singleServerValue, sourceCountText, windowDisabledReason, type ArchiveRef,
 } from "@/lib/sessions-view";
 import { expandSelection } from "@/lib/account-tree";
 import { useUrlState } from "@/lib/url-state";
-import { useIdentitiesQuery, useSessionTreeQuery } from "@/hooks/queries";
+import { useGatewaySessionsQuery, useIdentitiesQuery, useSessionTreeQuery } from "@/hooks/queries";
 import { autoIdentityColour } from "@/lib/colour";
 import { shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -285,6 +285,7 @@ export function SessionsPage() {
   const { chat: chatParam } = useParams<{ chat?: string }>();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const routeLocation = useLocation();
   const [raw, update] = useUrlState(SESSIONS_SCHEMA);
   const state = useMemo(() => normaliseSessions(raw), [raw]);
   const { tree: accounts } = useAccountTree();
@@ -323,17 +324,30 @@ export function SessionsPage() {
   const identity = picked.length === 1 ? picked[0]!.slice(picked[0]!.indexOf(".") + 1) : "";
 
   const treeQuery = useSessionTreeQuery(tool, identity, days, !showAll);
+  // The gateway read takes comma lists, so a choice of several providers or accounts is filtered on the server. A pool
+  // tick needs the account tree to name its members: the read waits for it.
+  const lists = serverLists(state.provider, picked);
+  const gatewayQuery = useGatewaySessionsQuery(lists.provider, lists.identity, Math.min(days, GATEWAY_MAX_DAYS), !showAll, state.pool.length === 0 || accounts !== undefined);
+  const gatewayRows = useMemo(() => gatewayQuery.data?.sessions.filter((s) => match(s.provider, s.identity)), [gatewayQuery.data, match]);
   const identitiesQuery = useIdentitiesQuery();
 
+  const openArchive = (target: ArchiveRef) => {
+    const next = new URLSearchParams(searchParams);
+    next.set("archive", archiveParam(target));
+    navigate({ pathname: routeLocation.pathname, search: `?${next.toString()}` });
+    requestAnimationFrame(() => document.getElementById("transcript-archive")?.scrollIntoView({ block: "start" }));
+  };
   const openChat = (node: SessionTreeNode) => navigate({ pathname: `/sessions/${chatSegment(node.tool, node.identity, node.id)}`, search: searchParams.toString() ? `?${searchParams.toString()}` : "" });
   const closeChat = () => navigate({ pathname: "/sessions", search: searchParams.toString() ? `?${searchParams.toString()}` : "" });
   const flip = useMemo(() => new Set(state.flip), [state.flip]);
   const onFlip = (next: (current: string[]) => string[]) => update((cur) => ({ flip: next(cur.flip) }));
 
   const slices = useMemo(() => (treeQuery.data?.tools ?? []).filter((x) => match(x.tool, x.identity)), [treeQuery.data, match]);
+  // An identity with no local transcript in the window gets no card (a pod has dozens): one line counts them.
+  const quiet = slices.filter((x) => x.nodes.length === 0 && !x.unavailable && !x.error).length;
   const visible = useMemo(
     () =>
-      [...slices].sort((a, b) => {
+      slices.filter((x) => x.nodes.length > 0 || x.unavailable || x.error).sort((a, b) => {
         const aLive = a.nodes.some((n) => n.inProgress) ? 1 : 0;
         const bLive = b.nodes.some((n) => n.inProgress) ? 1 : 0;
         if (aLive !== bLive) return bLive - aLive;
@@ -361,15 +375,20 @@ export function SessionsPage() {
     return [...names].sort();
   }, [effectiveColours, slices]);
 
-  const totalSessions = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.depth === 0).length, 0);
-  const totalLive = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.inProgress).length, 0);
+  const treeSessions = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.depth === 0).length, 0);
+  const treeLive = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.inProgress).length, 0);
+  const gatewaySource = gatewayCount(gatewayRows, gatewayQuery.data?.truncated === true, gatewayQuery.data?.error != null || (gatewayQuery.isError && !gatewayQuery.data));
+  const localSource = treeQuery.data
+    ? { loaded: true, total: treeSessions, live: treeLive }
+    : { loaded: treeQuery.isError, failed: true, total: 0, live: 0 };
+  const windowReason = windowDisabledReason(state.view);
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Sessions"
-        description="Agent sessions of every node from the gateway, then session trees of the transcripts on this node. Click a session to read its chat."
-        updatedAt={treeQuery.dataUpdatedAt}
+        description="Agent sessions of every node from the gateway, then the session trees of transcripts on this node. Click a session to read its chat."
+        updatedAt={gatewayQuery.dataUpdatedAt || treeQuery.dataUpdatedAt}
       />
 
       <FilterBar
@@ -387,64 +406,64 @@ export function SessionsPage() {
         >
           {showAll ? "Show active only" : "Active only"}
         </Button>
-        <MultiSelect
-          label="Window"
-          options={DAY_OPTIONS.map((d) => ({ value: String(d), label: `Last ${d} day${d === 1 ? "" : "s"}` }))}
-          selected={days === SESSION_DEFAULT_DAYS ? [] : [String(days)]}
-          onChange={(v) => update({ days: pickDays(v[v.length - 1]) })}
-          disabled={!showAll}
-          allLabel={`Last ${SESSION_DEFAULT_DAYS} days`}
-        />
-        <span className="ml-auto min-h-5 text-meta text-muted-foreground tabular-nums">
-          {treeQuery.data
-            ? `${totalSessions} session${totalSessions === 1 ? "" : "s"}${totalLive > 0 ? `, ${totalLive} live` : ""} · ${visible.length} identit${visible.length === 1 ? "y" : "ies"}`
-            : ""}
+        <span title={windowReason ?? undefined} data-window-reason={windowReason ? "inactive" : "active"}>
+          <MultiSelect
+            label="Window"
+            options={DAY_OPTIONS.map((d) => ({ value: String(d), label: `Last ${d} day${d === 1 ? "" : "s"}` }))}
+            selected={days === SESSION_DEFAULT_DAYS ? [] : [String(days)]}
+            onChange={(v) => update({ days: pickDays(v[v.length - 1]) })}
+            disabled={windowReason !== null}
+            allLabel={windowReason ? "Not used" : `Last ${SESSION_DEFAULT_DAYS} days`}
+          />
         </span>
       </FilterBar>
+      {/* Its own line, wrapping, with reserved height: readable in full on a phone and no shift when it fills. */}
+      <p data-slot="source-count" className="-mt-3 min-h-10 text-meta text-muted-foreground tabular-nums md:min-h-5" aria-live="polite">
+        {sourceCountText(gatewaySource, localSource)}
+      </p>
 
-      <GatewaySessionsCard
-        provider={tool}
-        identity={identity}
-        days={days}
-        activeOnly={!showAll}
-        match={filtering ? match : undefined}
-      />
+      <GatewaySessionsCard query={gatewayQuery} rows={gatewayRows} days={days} activeOnly={!showAll} onOpenArchive={openArchive} />
 
-      <h2 className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>
+      <div id="transcript-archive">
+        <TranscriptArchivePanel tool={tool} identity={identity} days={days} match={filtering ? match : undefined} />
+      </div>
 
-      {treeQuery.isLoading && !treeQuery.data ? (
-        <div className="space-y-4">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <Skeleton key={i} className="h-48 w-full rounded-xl" />
-          ))}
-        </div>
-      ) : treeQuery.isError && !treeQuery.data ? (
-        <ErrorBanner message={treeQuery.error.message} />
-      ) : visible.length === 0 ? (
-        <EmptyState
-          title="No session activity found"
-          description={
-            showAll
-              ? `No agent sessions recorded in the last ${days} day${days === 1 ? "" : "s"} for this filter; launch an agent or widen the window.`
-              : "No active sessions (transcript changed in the last 15 minutes) for this filter; use the toggle to show all."
-          }
-        />
-      ) : (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-          {visible.map((slice) => (
-            <TreeSection
-              key={`${slice.tool}/${slice.identity}`}
-              slice={slice}
-              colour={colourFor(slice.tool, slice.identity)}
-              onOpen={openChat}
-              flip={flip}
-              onFlip={onFlip}
-            />
-          ))}
-        </div>
-      )}
-
-      <TranscriptArchivePanel tool={tool} identity={identity} days={days} match={filtering ? match : undefined} />
+      <section aria-labelledby="local-trees" className="space-y-3">
+        <h2 id="local-trees" className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>
+        {treeQuery.isPending ? (
+          <Skeleton className="h-14 w-full rounded-xl" aria-busy="true" />
+        ) : treeQuery.isError && !treeQuery.data ? (
+          <ErrorBanner message={treeQuery.error.message} />
+        ) : (
+          <>
+            {visible.length === 0 ? (
+              <p className="flex min-h-14 items-center rounded-xl border border-dashed px-4 text-xs text-muted-foreground">
+                {showAll
+                  ? `No local transcripts in the last ${days} day${days === 1 ? "" : "s"} for this filter.`
+                  : "No local transcripts changed in the last 15 minutes. Agents that run in pods are listed above."}
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                {visible.map((slice) => (
+                  <TreeSection
+                    key={`${slice.tool}/${slice.identity}`}
+                    slice={slice}
+                    colour={colourFor(slice.tool, slice.identity)}
+                    onOpen={openChat}
+                    flip={flip}
+                    onFlip={onFlip}
+                  />
+                ))}
+              </div>
+            )}
+            {quiet > 0 && visible.length > 0 ? (
+              <p className="text-xs text-muted-foreground">
+                {quiet} other identit{quiet === 1 ? "y has" : "ies have"} no local transcript in this window.
+              </p>
+            ) : null}
+          </>
+        )}
+      </section>
 
       {chat ? (
         <SessionChat
