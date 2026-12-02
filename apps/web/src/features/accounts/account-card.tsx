@@ -241,7 +241,6 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
 }) {
   const refresh = useAccountRefresh();
   const result = account.primaryLimit;
-  const supported = account.autoResetSupported;
   const frame = (children: React.ReactNode) => embedded ? (
     <div data-key={account.key} data-slot="account-row" className={cn("space-y-4 py-4 first:pt-0 last:pb-0", account.leftOut && "opacity-70")}>{children}</div>
   ) : (
@@ -249,34 +248,22 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
   );
   return frame(<>
       <CardHeader className={cn("space-y-0", embedded && "px-0")}>
-        {/* A plan badge that leaves less than 4rem for the name goes onto a second line, under the name. */}
         <div className="flex items-start justify-between gap-2">
-          <div className="flex min-w-0 grow flex-wrap items-center gap-2">
-            <div className="flex min-w-0 grow items-center gap-2">
-              {embedded ? null : <ColourDot account={account} />}
-              {embedded ? (
-                <ToolBadge tool={account.provider} />
-              ) : (
-                <>
-                  {nameLink ? (
-                    <Link
-                      to={{ pathname: accountPath(account.provider, account.name), search }}
-                      className={cn("min-w-16 grow font-medium underline-offset-4 hover:underline", supported ? "w-0 break-words" : "w-0 truncate")}
-                      title={account.name}
-                    >
-                      {account.name}
-                    </Link>
-                  ) : (
-                    <span className="w-0 min-w-16 grow break-words font-medium" title={account.name}>{account.name}</span>
-                  )}
-                  <ToolBadge tool={account.provider} />
-                </>
-              )}
-            </div>
-            {result?.plan ? (
-              <Badge variant="secondary" title="Account plan">{result.plan}</Badge>
-            ) : null}
-            {result ? <StatusBadge status={result.status} /> : null}
+          <div className="flex min-w-0 grow items-center gap-2">
+            {embedded ? null : <ColourDot account={account} />}
+            {embedded ? (
+              <ToolBadge tool={account.provider} />
+            ) : nameLink ? (
+              <Link
+                to={{ pathname: accountPath(account.provider, account.name), search }}
+                className="w-0 min-w-16 grow break-words font-medium underline-offset-4 hover:underline"
+                title={account.name}
+              >
+                {account.name}
+              </Link>
+            ) : (
+              <span className="w-0 min-w-16 grow break-words font-medium" title={account.name}>{account.name}</span>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <ResetLogLink identity={account.name} />
@@ -288,12 +275,16 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             <AccountMenu account={account} />
           </div>
         </div>
-        <div className="mt-1 flex min-h-5 flex-wrap items-center gap-1.5">
+        {/* The badges wrap under the name, so a long plan text never shares a line with the buttons. */}
+        <div className="mt-1.5 flex min-h-6 flex-wrap items-center gap-1.5">
+          {embedded ? null : <ToolBadge tool={account.provider} />}
+          {result?.plan ? <Badge variant="secondary" title="Account plan">{result.plan}</Badge> : null}
+          {result ? <StatusBadge status={result.status} /> : null}
           {account.exclusion ? <Badge variant="muted" title={account.exclusion.title}>{account.exclusion.label}</Badge> : null}
           {account.pools.length > 0 ? (
             <Badge variant="secondary" title={`Member of ${account.pools.join(", ")}`}>Pool member</Badge>
           ) : null}
-          {embedded && account.label !== account.name ? <span className="text-caption text-muted-foreground">{account.label}</span> : null}
+          {embedded && account.label !== account.name ? <span className="min-w-0 break-all text-caption text-muted-foreground">{account.label}</span> : null}
         </div>
         {account.accountInfo ? <div className="mt-1"><AccountLine account={account.accountInfo} /></div> : null}
         <CardDescription className="mt-1 text-meta">
@@ -317,7 +308,6 @@ function AccountCardSkeleton() {
           <div className="flex min-w-0 grow items-center gap-2">
             <Skeleton className="size-5 rounded-full" />
             <Skeleton className="h-5 w-32" />
-            <Skeleton className="h-6 w-16" />
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Skeleton className="size-7" />
@@ -325,7 +315,7 @@ function AccountCardSkeleton() {
             <Skeleton className="size-7" />
           </div>
         </div>
-        <div className="mt-1 min-h-5" />
+        <div className="mt-1.5 min-h-6" />
         <Skeleton className="mt-1 h-4 w-40" />
       </CardHeader>
       <CardContent className="space-y-4">

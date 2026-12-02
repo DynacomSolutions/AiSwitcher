@@ -1,10 +1,10 @@
 import { Plus } from "lucide-react";
 import { useRef, useState } from "react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { FilterBar, MultiSelect, ViewSwitch, type MultiOption } from "@/components/data";
 import { useIsNarrow } from "@/components/data/picker-shell";
-import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
+import { EmptyState, PageHeader } from "@/components/page-header";
 import { ResetPushToggle } from "@/components/reset-push-toggle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,7 +13,7 @@ import { GlobalUsageCards } from "@/components/usage-counter";
 import { BackToIdentities, AccountDetail, DetailMissing, DetailSkeleton, PoolDetail } from "@/features/accounts/detail";
 import { CreateIdentityDialog, AddGatewayIdentityDialog } from "@/features/accounts/dialogs/identity-dialogs";
 import { DetailSheet } from "@/features/accounts/detail-sheet";
-import { IDENTITIES_PATH, parseAccountRoute } from "@/features/accounts/paths";
+import { IDENTITIES_PATH, parseAccountRoute, toolForProvider } from "@/features/accounts/paths";
 import { RefreshProvider } from "@/features/accounts/refresh-context";
 import { useAccounts } from "@/features/accounts/use-accounts";
 import {
@@ -23,7 +23,7 @@ import {
 import { activeFilterCount, effectiveProviders } from "@/features/accounts/view";
 import { IdentityView, PoolsView, ProviderView, ViewSkeleton, type ViewProps } from "@/features/accounts/views";
 import { canAddGatewayIdentity } from "@/lib/gateway-identity";
-import { useUrlState } from "@/lib/url-state";
+import { useUrlState, writeUrlState } from "@/lib/url-state";
 import type { ToolName } from "@/types/api";
 
 const VIEW_OPTIONS = ACCOUNT_VIEWS.map((value) => ({ value, label: ACCOUNT_VIEW_LABELS[value] }));
@@ -52,12 +52,18 @@ export function IdentitiesPage() {
   const { model } = data;
   const loading = !data.ready;
   const providerOptions: MultiOption[] = model.providers.map((value) => ({ value, label: value }));
-  const filters = { provider: effectiveProviders(state.provider, model.providers), status: state.status, q: state.q, sort: state.sort };
+  const wanted = [...new Set(state.provider.map(toolForProvider))];
+  const filters = { provider: effectiveProviders(wanted, model.providers), status: state.status, q: state.q, sort: state.sort };
   const activeCount = activeFilterCount(filters);
   const wrappedTools = data.registries.filter((r) => r.readOnly !== true).map((r) => r.toolName as ToolName);
   const gatewayRegistries = data.registries.filter((r) => r.readOnly !== true && canAddGatewayIdentity(r.toolName));
   const firstWrapped = (filters.provider.find((p) => wrappedTools.includes(p as ToolName)) ?? wrappedTools[0] ?? "claude") as ToolName;
   const firstGateway = (filters.provider.find((p) => gatewayRegistries.some((r) => r.toolName === p)) ?? gatewayRegistries[0]?.toolName ?? "claude") as ToolName;
+
+  // An unknown provider in the address (an old link, a hand edit) reads as "all providers". Once every read has answered,
+  // the address is corrected with history replace. Until then a provider that only a slow read names stays in it.
+  const unknownProvider = data.settled && wanted.length > 0 && filters.provider.length !== wanted.length;
+  const correctedSearch = unknownProvider ? writeUrlState(accountsSchema, { ...state, provider: filters.provider }, new URLSearchParams(location.search)).toString() : "";
 
   const sections = { login: data.login, limits: data.limits };
   const view: ViewProps = { model, filters, sections, poolState: data.pool, autoReset: data.autoReset, search };
@@ -72,12 +78,11 @@ export function IdentitiesPage() {
     : route.kind === "account" ? (account ? <AccountDetail account={account} sections={sections} search={search} /> : <DetailMissing what="Identity" search={search} />)
     : pool ? <PoolDetail pool={pool} sections={sections} poolState={data.pool} search={search} backRef={backRef} /> : <DetailMissing what="Pool" search={search} />;
 
+  const empty = model.accounts.length === 0 && model.pools.length === 0;
   const body = loading ? (
     <ViewSkeleton />
-  ) : data.identitiesError ? (
-    <ErrorBanner message={data.identitiesError} />
-  ) : model.accounts.length === 0 && model.pools.length === 0 ? (
-    <EmptyState title="No identities" description="Create an identity first; its login and limits appear here." />
+  ) : empty ? (
+    data.identitiesError ? null : <EmptyState title="No identities" description="Create an identity first; its login and limits appear here." />
   ) : state.view === "identity" ? (
     <IdentityView {...view} />
   ) : state.view === "pools" ? (
@@ -110,6 +115,7 @@ export function IdentitiesPage() {
       {(refresh) => (
         <div className="space-y-5" aria-busy={refresh.anyRefreshing}>
           <p role="status" className="sr-only">{refresh.anyRefreshing ? "Refreshing limits" : ""}</p>
+          {unknownProvider ? <Navigate to={{ pathname: location.pathname, search: correctedSearch ? `?${correctedSearch}` : "" }} replace /> : null}
           <PageHeader
             title="Identities"
             description="Login, limits and renewal of every identity, per provider, per identity or per pool. The server caches upstream fetches for 45 seconds. Refresh reads the provider again."
@@ -148,7 +154,7 @@ export function IdentitiesPage() {
               aria-label="Filter identities"
               className="h-10 w-full min-w-48 max-w-xs text-meta md:h-8"
             />
-            <MultiSelect label="Provider" options={providerOptions} selected={state.provider} onChange={(provider) => setState({ provider })} disabled={loading} allLabel="All providers" />
+            <MultiSelect label="Provider" options={providerOptions} selected={filters.provider} onChange={(provider) => setState({ provider })} disabled={loading} allLabel="All providers" />
             <MultiSelect label="Status" options={STATUS_OPTIONS} selected={state.status} onChange={(status) => setState({ status })} disabled={loading} allLabel="All states" />
             <Select value={state.sort} onValueChange={(sort) => setState({ sort: sort as AccountSort })} disabled={loading}>
               <SelectTrigger className="h-10 w-48 text-meta md:h-8" aria-label="Sort by">
@@ -164,6 +170,10 @@ export function IdentitiesPage() {
             </Select>
           </FilterBar>
 
+          {/* A fixed line, so a failed read never moves the cards. */}
+          <p role="status" className="h-5 truncate text-caption text-destructive" title={data.identitiesError}>
+            {data.identitiesError && !loading ? `The identity registries could not be read. ${data.identitiesError}` : ""}
+          </p>
           {body}
 
           {route.kind !== "list" ? (

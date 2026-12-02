@@ -173,7 +173,7 @@ export function PoolCard({ pool, poolState, search }: { pool: PoolModel; poolSta
         <PoolAutoReset pool={pool} />
         <PoolSummaryBlock pool={pool} state={poolState} />
         <Separator />
-        <PoolMemberRows pool={pool} />
+        <PoolMemberRows pool={pool} state={poolState} />
       </CardContent>
     </Card>
   );

@@ -28,7 +28,7 @@ function haystack(account: Account): string {
   const info = account.accountInfo;
   return [
     account.provider, account.name, account.label, account.state, account.pools.join(" "), info?.email, info?.label, info?.organization,
-    account.auth?.detail, account.auth?.error, account.auth?.kind, account.primaryLimit?.plan,
+    account.auth?.detail, account.auth?.error, account.auth?.kind, account.auth?.status?.label, account.auth?.renewedBy, account.primaryLimit?.plan,
   ].filter(Boolean).join(" ").toLowerCase();
 }
 

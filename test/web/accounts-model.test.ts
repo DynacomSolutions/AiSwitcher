@@ -106,10 +106,15 @@ describe("buildAccountsModel", () => {
     expect(onlyAuth.accounts.map((a) => a.key).sort()).toEqual(["claude/alpha", "claude/beta", "claude/claude-pool", "codex/delta", "zai/only-auth"]);
   });
 
-  test("pool summaries need usage and limits, and then carry the summed figures", () => {
+  test("pool summaries need the limits and carry the summed figures; the tokens wait for the usage read on their own", () => {
     const withUsage = buildAccountsModel(registries, auth, limits, pools, autoReset, { usage: [] });
     expect(withUsage.pools[0]!.summary?.members.map((x) => x.name)).toEqual(["alpha", "beta", "ghost"]);
-    expect(model().pools[0]!.summary).toBeNull();
+    expect(withUsage.pools[0]!.usageReady).toBe(true);
+    // No usage read yet: the windows show, the token figures are marked as not final.
+    expect(model().pools[0]!.summary?.windows.length).toBeGreaterThan(0);
+    expect(model().pools[0]!.usageReady).toBe(false);
+    // No limits read yet: no summary at all.
+    expect(buildAccountsModel(registries, auth, undefined, pools, autoReset).pools[0]!.summary).toBeNull();
   });
 
   test("section state", () => {
@@ -147,6 +152,15 @@ describe("views", () => {
     // A pool name that matches shows all its members.
     const byPool = providerSections(model(), filters({ q: "claude-pool" }));
     expect(byPool[0]!.pools[0]!.members).toHaveLength(3);
+  });
+
+  test("the text filter finds a renewal status label and an error", () => {
+    const withRenewal = buildAccountsModel(registries, auth, limits, pools, autoReset, {
+      renewals: [{ tool: "claude", identity: "beta", renewer: "gateway", note: "", host: null, gateway: { provider: "claude", identity: "beta", lastRefreshAt: null, lastRefreshReplica: null, lastError: { at: "2026-12-01T00:00:00.000Z", code: "refresh_token_invalidated", detail: "x" }, expiresAt: null, nextRefreshAt: null, revoked: true } }],
+    });
+    const hit = (q: string) => providerSections(withRenewal, filters({ q })).flatMap((s) => s.pools.flatMap((p) => p.members)).map((m) => m.name);
+    expect(hit("sign-in needed")).toEqual(["beta"]);
+    expect(hit("invalidated")).toEqual(["beta"]);
   });
 
   test("sorts: attention first, highest use first, soonest reset first (a missing value last)", () => {

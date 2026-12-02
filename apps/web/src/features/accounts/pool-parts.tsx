@@ -83,6 +83,8 @@ export function PoolSummaryBlock({ pool, state }: { pool: PoolModel; state: Sect
   const summary = pool.summary;
   if (!summary) {
     if (state === "error") return <p className="text-meta text-muted-foreground">Pool usage could not be loaded.</p>;
+    // The reads have answered and the pool has no usage row (a pool that only the automatic reset setting names).
+    if (state === "ready") return <p className="text-meta text-muted-foreground" data-slot="pool-summary-none">No usage figures for this pool.</p>;
     return (
       <div className="space-y-2" aria-busy="true" data-slot="pool-summary-loading">
         <div className="grid grid-cols-2 gap-4">
@@ -96,10 +98,17 @@ export function PoolSummaryBlock({ pool, state }: { pool: PoolModel; state: Sect
   const sessionNote = sessionLimitNote(summary);
   return (
     <div className="space-y-4" data-slot="pool-summary">
-      <div className="grid grid-cols-2 gap-4">
-        <TotalBlock title="Today" total={summary.today} />
-        <TotalBlock title="Last 7 days" total={summary.week} />
-      </div>
+      {pool.usageReady ? (
+        <div className="grid grid-cols-2 gap-4">
+          <TotalBlock title="Today" total={summary.today} />
+          <TotalBlock title="Last 7 days" total={summary.week} />
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-4" aria-busy="true" data-slot="pool-usage-loading">
+          <Skeleton className="h-24" />
+          <Skeleton className="h-24" />
+        </div>
+      )}
       {summary.windows.length > 0 || sessionNote ? (
         <div className="space-y-2">
           <div className="text-caption uppercase tracking-wide text-muted-foreground">Pool limit windows (average, worst)</div>
@@ -131,7 +140,7 @@ export function PoolSummaryBlock({ pool, state }: { pool: PoolModel; state: Sect
 }
 
 /** Compact member rows of the Pools view: 7-day tokens, worst window, its reset and the account. */
-export function PoolMemberRows({ pool }: { pool: PoolModel }) {
+export function PoolMemberRows({ pool, state }: { pool: PoolModel; state: SectionState }) {
   const summary = pool.summary;
   if (!summary) {
     return (
@@ -139,12 +148,13 @@ export function PoolMemberRows({ pool }: { pool: PoolModel }) {
         {pool.members.map((m) => (
           <div key={m.key} className="flex items-center justify-between gap-3 text-sm">
             <Link className="min-w-0 truncate underline-offset-4 hover:underline" to={accountPath(m.provider, m.name)} title={m.name}>{m.name}</Link>
-            <Skeleton className="h-4 w-24" />
+            {state === "loading" ? <Skeleton className="h-4 w-24" /> : null}
           </div>
         ))}
       </div>
     );
   }
+  const shown = new Set(pool.members.map((m) => m.name));
   return (
     <div className="space-y-1.5">
       <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-3 text-caption uppercase tracking-wide text-muted-foreground">
@@ -152,7 +162,7 @@ export function PoolMemberRows({ pool }: { pool: PoolModel }) {
         <span>7d tokens</span>
         <span>Worst window</span>
       </div>
-      {summary.members.map((m) => (
+      {summary.members.filter((m) => shown.has(m.name)).map((m) => (
         <div key={m.name} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-baseline gap-x-3 text-sm">
           <span className="flex min-w-0 items-center gap-1.5">
             <Link className="truncate underline-offset-4 hover:underline" to={accountPath(pool.provider, m.name)} title={m.name}>
@@ -162,7 +172,7 @@ export function PoolMemberRows({ pool }: { pool: PoolModel }) {
             </Link>
             <ResetLogLink identity={m.name} className="size-6" />
           </span>
-          <span className="tabular-nums">{memberTokens(m.week)}</span>
+          <span className="tabular-nums">{pool.usageReady ? memberTokens(m.week) : "…"}</span>
           <span className="tabular-nums" title={m.worstLabel ?? m.limitMissing}>
             {m.worstPercent !== undefined ? `${clampPercent(m.worstPercent).toFixed(0)}%` : `n/a: ${m.limitMissing}`}
           </span>

@@ -69,8 +69,10 @@ export interface PoolModel {
   active: string | undefined;
   /** Member accounts, in pool order. A member nobody else names still has an account. */
   members: Account[];
-  /** Summed usage and windows. Null until the usage and limits reads have arrived. */
+  /** Summed usage and windows. Null until the limits and pool reads have arrived. */
   summary: PoolSummary | null;
+  /** The native usage read has answered, so the token figures of the summary are final. The windows need only the limits. */
+  usageReady: boolean;
   /** The automatic reset setting of this pool, or null when the provider has none or the gateway lists none. */
   autoReset: AutoResetPoolStatus | null;
   /** The automatic reset view of the provider: a `supported: false` view carries the reason. */
@@ -93,7 +95,7 @@ export interface AccountsModel {
 export interface AccountsExtra {
   /** The renewal report (`GET /api/auth/refresh`). */
   renewals?: readonly RenewalRow[];
-  /** The native usage reads, for the 7-day tokens of pool members. */
+  /** The native usage reads, for the 7-day tokens of pool members. Undefined while the read is pending: the token figures then show as loading. */
   usage?: readonly UsageResult[];
   nowMs?: number;
 }
@@ -278,8 +280,8 @@ export function buildAccountsModel(
   accounts.sort((a, b) => a.provider.localeCompare(b.provider) || Number(a.retired) - Number(b.retired) || a.name.localeCompare(b.name));
 
   const summaries = new Map<string, PoolSummary>();
-  if (poolsUsage && limits && extra.usage) {
-    for (const summary of summarisePools(poolsUsage.pools, [...extra.usage], [...limits], poolsUsage)) summaries.set(summary.key, summary);
+  if (poolsUsage && limits) {
+    for (const summary of summarisePools(poolsUsage.pools, [...(extra.usage ?? [])], [...limits], poolsUsage)) summaries.set(summary.key, summary);
   }
 
   const pools: PoolModel[] = [];
@@ -301,6 +303,7 @@ export function buildAccountsModel(
       active,
       members,
       summary: summaries.get(key) ?? null,
+      usageReady: extra.usage !== undefined,
       autoReset: setting,
       autoResetView: view,
       attention: members.some((m) => m.attention),
