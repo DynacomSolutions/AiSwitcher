@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import "../../identities/model-price-source.ts";
+import { reportableModelOrLabel } from "../../shared/model-id.ts";
 import { estimateChatModelTokenCost } from "../../identities/model-pricing.ts";
 import type { Identity, ToolConfig } from "../../identities/types.ts";
 import { listRecentFiles, type LocalEstimateDeps } from "../../shared/local-spend.ts";
@@ -403,7 +404,9 @@ interface Bucket {
   byModel: Map<string, ModelTally>;
 }
 
-function tallyOf(bucket: { byModel: Map<string, ModelTally> }, model: string): ModelTally {
+function tallyOf(bucket: { byModel: Map<string, ModelTally> }, rawModel: string): ModelTally {
+  // Junk ids (`<synthetic>`, `unknown`, empty) keep their tokens under one fixed label.
+  const model = reportableModelOrLabel(rawModel);
   let tally = bucket.byModel.get(model);
   if (!tally) bucket.byModel.set(model, (tally = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }));
   return tally;

@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import type { Identity, ToolConfig } from "../../identities/types.ts";
 import { NATIVE_SEGMENT_FORMAT, type SegmentedNativeManifest } from "./native-segments.ts";
 import { canonicalUsageProvider, providerForTool } from "./providers.ts";
+import { foldJunkModels } from "../../shared/model-id.ts";
 import { logUsageSourceFailure, type UsageResult } from "./run.ts";
 import { hourlyEntriesFromNativeMessages, LOCAL_RECOVERY_DAILY_PREFIX, type TokscaleEntry, type TokscaleHourlyEntry, type TokscaleReport } from "./tokscale.ts";
 
@@ -76,7 +77,9 @@ function parseHourly(value: unknown): TokscaleHourlyEntry[] {
 
 function parseEntries(value: unknown): TokscaleEntry[] {
   if (!Array.isArray(value)) throw invalid();
-  return value.map((raw) => {
+  // Folding only rewrites entry model labels. Segment lists and digests are
+  // checked elsewhere (nativeManifestParts), so those integrity checks hold.
+  return foldJunkModels(value.map((raw) => {
     const entry = raw as Record<string, unknown> | null;
     if (!entry || typeof entry !== "object" || typeof entry.model !== "string" || typeof entry.provider !== "string" || typeof entry.client !== "string") throw invalid();
     return {
@@ -84,7 +87,7 @@ function parseEntries(value: unknown): TokscaleEntry[] {
       cacheRead: finite(entry.cacheRead), cacheWrite: finite(entry.cacheWrite), reasoning: finite(entry.reasoning),
       messageCount: finite(entry.messageCount), cost: finite(entry.cost),
     };
-  });
+  }));
 }
 
 /** Split a validated segmented manifest into its parts. A manifest without
@@ -309,7 +312,7 @@ export function reportEntriesFromMessages(messages: readonly Message[], fallback
     entry.messageCount += Math.max(0, typeof message.message_count === "number" && Number.isFinite(message.message_count) ? message.message_count : 1);
     entry.cost += finite(message.cost);
   }
-  return [...entries.values()];
+  return foldJunkModels([...entries.values()]);
 }
 
 /** A retained session built from its messages, with the segment bytes to store. */
