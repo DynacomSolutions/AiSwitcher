@@ -199,6 +199,16 @@ async function tick(label: string, ...entries: string[]): Promise<void> {
   await closePicker();
 }
 
+/**
+ * Toggles entries of one open popup with no wait between the clicks: the second click comes before the page has shown the first.
+ * Both must hold. (`tick` waits for each change, so it cannot see a lost click.)
+ */
+async function tickQuick(label: string, ...entries: string[]): Promise<void> {
+  await openPicker(label);
+  for (const entry of entries) await clickAt(`[...document.querySelectorAll('[role=option],[role=treeitem]')].find(o => o.textContent.trim() === ${JSON.stringify(entry)})`);
+  await closePicker();
+}
+
 async function shot(name: string): Promise<void> {
   if (!evidence) return;
   await mkdir(evidence, { recursive: true });
@@ -457,4 +467,37 @@ describe("Pricing page", () => {
     await open("/pricing?provider=gemini", async () => (await models()).length === 1);
     expect(await models()).toEqual(["m-gem"]);
   }, 90_000);
+});
+
+describe("Two quick changes in a row", () => {
+  const names = async () => (await tableRows()).map((r) => r.match(/c-key-[a-d]/)?.[0] ?? "").filter(Boolean).sort();
+  const cards = () => page.eval<string[]>(`[...document.querySelectorAll('main a[aria-label^="Reset log for "]')].map(a => a.getAttribute('aria-label').slice('Reset log for '.length)).sort()`);
+  const pricingChip = (label: string) => `[...document.querySelectorAll('main [role=group][aria-label="Filter by provider"] button')].find(b => b.textContent.includes(${JSON.stringify(label)}))`;
+
+  test("Pricing: two provider chips clicked with no wait both stay on", async () => {
+    await open("/pricing", async () => (await tableRows()).length === 3);
+    await clickAt(pricingChip("Anthropic"));
+    await clickAt(pricingChip("OpenAI"));
+    await waitFor("both providers", 5_000, async () => (await search()) === "?provider=anthropic%2Copenai");
+    await waitFor("two rows", 5_000, async () => (await tableRows()).length === 2);
+  }, 60_000);
+
+  test("Usage: two models, then two identities in the tree, each pair clicked with no wait", async () => {
+    await open("/usage/models", usageReady);
+    await tickQuick("Model", "m-gamma", "m-alpha");
+    await waitFor("both models", 5_000, async () => (await search()) === "?model=m-alpha%2Cm-gamma");
+    await open("/usage/models", usageReady);
+    await tickQuick("Identity", ALPHA, DELTA);
+    await waitFor("both identities", 5_000, async () => (await search()) === `?identity=${tok("claude", ALPHA)}%2C${tok("claude", DELTA)}`);
+    expect((await modelRows()).sort()).toEqual(["m-alpha", "m-delta"]);
+  }, 60_000);
+
+  test("Identities and Gateway apps: two values of one filter clicked with no wait", async () => {
+    await open("/identities", async () => (await cards()).length === 4);
+    await tickQuick("Status", "Logged in", "Expired");
+    await waitFor("both statuses", 5_000, async () => (await search()) === "?status=expired%2Cok");
+    await open("/gateway-apps", async () => (await names()).length === 3);
+    await tickQuick("Provider", "anthropic", "openai");
+    await waitFor("both providers", 5_000, async () => (await search()) === "?provider=anthropic%2Copenai");
+  }, 60_000);
 });
