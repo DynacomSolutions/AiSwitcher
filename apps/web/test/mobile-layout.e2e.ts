@@ -873,7 +873,7 @@ for (const vp of VIEWPORTS) {
 
       await page.eval(`${q(button)}.click()`);
       await waitFor("nav dialog", 5_000, () => page.eval<boolean>(`!!${q('[role=dialog] nav[aria-label=Main]')}`));
-      expect(await page.eval<number>(`document.querySelectorAll('[role=dialog] nav a').length`)).toBe(15);
+      expect(await page.eval<number>(`document.querySelectorAll('[role=dialog] nav a').length`)).toBe(14);
       expect(await page.eval<string>(`${q(button)}.getAttribute('aria-expanded')`)).toBe("true");
 
       await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
