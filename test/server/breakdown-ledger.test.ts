@@ -142,10 +142,11 @@ describe("ledger series completeness, zone and truncation notes", () => {
     expect(build({}, view).notes.join(" ")).not.toContain("catching up");
   });
 
-  test("a rollup zone that differs from the console zone adds a note that names the env var", () => {
+  test("a rollup zone that differs from the console zone adds a short note with both zones and no operator step", () => {
     const body = build({}, view, { consoleZone: "Asia/Bangkok" });
-    expect(body.notes.join(" ")).toContain("AIS_USAGE_DAY_ZONE=Asia/Bangkok");
-    expect(build({}, view, { consoleZone: "UTC" }).notes.join(" ")).not.toContain("AIS_USAGE_DAY_ZONE");
+    expect(body.notes.join(" ")).toContain("can differ by one day from the console zone (Asia/Bangkok)");
+    expect(body.notes.join(" ")).not.toContain("AIS_USAGE_DAY_ZONE");
+    expect(build({}, view, { consoleZone: "UTC" }).notes.join(" ")).not.toContain("differ by one day");
   });
 
   test("a truncated rollup read says which days are missing", () => {
@@ -225,7 +226,7 @@ describe("GET /api/usage/breakdown/series in ledger mode", () => {
   test("a console zone that differs from the rollup zone is noted in the answer", async () => {
     const { deps } = seams();
     const body = await (await createApp({ ...deps, usageZone: () => "Asia/Bangkok" }).request(route, { headers })).json() as { notes: string[] };
-    expect(body.notes.join(" ")).toContain("AIS_USAGE_DAY_ZONE=Asia/Bangkok");
+    expect(body.notes.join(" ")).toContain("console zone (Asia/Bangkok)");
   });
 
   test("without a gateway the transcript path answers", async () => {

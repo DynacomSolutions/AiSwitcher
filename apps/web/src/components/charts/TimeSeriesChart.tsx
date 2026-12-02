@@ -163,9 +163,19 @@ export function TimeSeriesChart({
   const placed = useRef<{ keys: readonly string[]; width: number } | null>(null);
   const rangeNow = useRef(fromUrl);
   rangeNow.current = fromUrl;
+  // The view follows the newest bucket until the user scrolls or zooms. Late data, a late width or a refetch keep it at the end.
+  const following = useRef(true);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el || width === 0) return;
+    if (anchor.current === null && following.current && !rangeNow.current) {
+      placed.current = { keys, width };
+      el.scrollLeft = plot;
+      const frame = window.requestAnimationFrame(() => {
+        if (following.current && !rangeNow.current) el.scrollLeft = plot;
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
     if (anchor.current !== null) {
       el.scrollLeft = scrollForCentre(anchor.current, slot, width, plot);
       anchor.current = null;
@@ -184,6 +194,8 @@ export function TimeSeriesChart({
     report.current = window.setTimeout(() => {
       const el = scroller.current;
       if (!el || count === 0) return;
+      // A scroll the page made itself (opening at the newest bucket) is not a view the user chose.
+      if (following.current && !rangeNow.current) return;
       // From now on the step is the user's, so a range the URL implies cannot change it.
       setChosen((c) => c ?? step);
       if (isDefaultView(step, el.scrollLeft, el.clientWidth, plot)) return onRangeChange(null);
@@ -197,6 +209,7 @@ export function TimeSeriesChart({
     const el = scroller.current;
     if (!el || next === step) return;
     anchor.current = (el.scrollLeft + el.clientWidth / 2) / slot;
+    following.current = false;
     setChosen(next);
   }, [slot, step]);
   const zoomRef = useRef({ step, zoomTo });
@@ -207,6 +220,7 @@ export function TimeSeriesChart({
     const el = scroller.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      following.current = false;
       if (!e.ctrlKey) return;
       e.preventDefault();
       zoomRef.current.zoomTo(stepZoom(zoomRef.current.step, e.deltaY < 0 ? "in" : "out"));
@@ -223,6 +237,7 @@ export function TimeSeriesChart({
     return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
   };
   const onPointerDown = (e: React.PointerEvent) => {
+    following.current = false;
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.current.size === 2) pinch.current = { distance: distance(), step };
   };

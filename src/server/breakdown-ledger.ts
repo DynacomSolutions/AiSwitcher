@@ -204,7 +204,7 @@ export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: To
   const complete = view.rolledThrough > today;
   const notes = [
     ...(complete ? [] : [`The gateway rollup is still catching up: it is rolled through ${addDays(view.rolledThrough, -1)}, so newer days are missing or partial.`]),
-    ...(deps.consoleZone !== undefined && deps.consoleZone !== view.zone ? [`The gateway rollup cuts days in ${view.zone}, but the console usage views use ${deps.consoleZone}. Day keys can differ by one day. Set AIS_USAGE_DAY_ZONE=${deps.consoleZone} on the gateway pods.`] : []),
+    ...(deps.consoleZone !== undefined && deps.consoleZone !== view.zone ? [`Gateway days are cut in ${view.zone}. They can differ by one day from the console zone (${deps.consoleZone}).`] : []),
     ...(view.truncatedBefore ? [`The rollup had more rows than one read returns: days before ${view.truncatedBefore} are missing. Narrow the range.`] : []),
     "Days before the first day with tool data count under kind conversation only. Per-name call counts are a lower bound.",
     ...(poolsUsed.length > 0 ? ["A pool filter selects the ledger rows of its member accounts."] : []),

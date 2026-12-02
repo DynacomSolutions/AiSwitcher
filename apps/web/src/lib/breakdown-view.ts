@@ -398,8 +398,8 @@ export const sourceLabel = (source: DecodedBreakdown["source"]): string => (sour
 export function sourceNotes(d: Pick<DecodedBreakdown, "source" | "complete" | "toolDataFrom">): string {
   const parts = [`Source: ${sourceLabel(d.source)} (estimates).`];
   if (d.source !== "gateway-ledger") return parts.join(" ");
-  if (!d.complete) parts.push("Rollup is catching up; totals are partial.");
-  parts.push(d.toolDataFrom ? `Tool data exists from ${d.toolDataFrom}; earlier days count under chat only.` : "No tool data in the ledger yet; all figures count under chat.");
-  parts.push("Per-tool call counts are a lower bound in ledger mode.");
+  if (!d.complete) parts.push("Rollup is catching up. Totals are partial.");
+  parts.push(d.toolDataFrom ? `Tool data starts on ${d.toolDataFrom}. Earlier days count as chat.` : "No tool data yet. All figures count as chat.");
+  parts.push("Per-tool call counts are a lower bound.");
   return parts.join(" ");
 }
