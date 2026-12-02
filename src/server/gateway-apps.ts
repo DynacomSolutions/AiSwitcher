@@ -156,7 +156,7 @@ function poolField(list: readonly PoolMembership[] | undefined): { pool?: string
 }
 
 /** Maps one admin app view, or undefined when it is malformed. */
-export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undefined, usage7d: Map<string, number> | undefined, pools?: ReadonlyMap<string, readonly PoolMembership[]>): GatewayAppDto | undefined {
+export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undefined, usage7d: Map<string, number> | undefined, pools?: ReadonlyMap<string, readonly PoolMembership[]>, ledgerLast?: ReadonlyMap<string, string>): GatewayAppDto | undefined {
   const r = raw as Record<string, unknown> | null;
   if (!r || typeof r.name !== "string" || r.name === "") return undefined;
   const t = r.target as Record<string, unknown> | null | undefined;
@@ -191,11 +191,18 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
     defaultConsumer: consumerOf(r.name),
     ...(target.kind === "pool" ? poolField(pools?.get(strOf(r.provider) ?? "")) : {}),
     ...(strOf(r.createdAt) ? { createdAt: strOf(r.createdAt)! } : {}),
-    ...(strOf(r.lastUsedAt) ? { lastUsedAt: strOf(r.lastUsedAt)! } : {}),
+    ...lastUse(strOf(r.lastUsedAt), ledgerLast?.get(r.name)),
     tokens,
     usage1d: usage1d ? (usage1d.get(r.name) ?? 0) : null,
     usage7d: usage7d ? (usage7d.get(r.name) ?? 0) : null,
   };
+}
+
+/** The newer of the stored last use and the ledger's newest row. Nothing when neither is known: the console never invents a time. */
+function lastUse(stored: string | undefined, ledger: string | undefined): { lastUsedAt?: string } {
+  const times = [stored, ledger].filter((v): v is string => v !== undefined && Number.isFinite(Date.parse(v)));
+  const newest = times.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  return newest ? { lastUsedAt: newest } : {};
 }
 
 /** Groups the apps by consumer. See `GatewayConsumerDto` for the usage rule. */
@@ -225,9 +232,13 @@ export async function loadGatewayApps(deps: GatewayAppsDeps = {}): Promise<Gatew
   const base = { defaultReservePercent: DEFAULT_RESERVE_PERCENT };
   if (!(await gatewayAdminConfig(deps))) return { ...base, configured: false, apps: [], consumers: [] };
   const admin = await adminFor(deps);
+  const ledgerLast = new Map<string, string>();
   const usage = async (days: number): Promise<Map<string, number>> => {
     const { json } = await admin.call("GET", `/usage?days=${days}`);
-    return new Map(mapGatewayUsage(json).map((u) => [u.app, u.tokens]));
+    const rows = mapGatewayUsage(json);
+    // The widest read wins: its window holds the newest use that this console can see.
+    if (days >= 7) for (const u of rows) if (u.lastUsedAt) ledgerLast.set(u.app, u.lastUsedAt);
+    return new Map(rows.map((u) => [u.app, u.tokens]));
   };
   const [apps, day, week] = await Promise.allSettled([admin.call("GET", "/apps"), usage(1), usage(7)]);
   if (apps.status === "rejected") return { ...base, configured: true, apps: [], consumers: [], error: adminError(apps.reason).message };
@@ -235,7 +246,7 @@ export async function loadGatewayApps(deps: GatewayAppsDeps = {}): Promise<Gatew
   const w = week.status === "fulfilled" ? week.value : undefined;
   const list = Array.isArray(apps.value.json.apps) ? apps.value.json.apps : [];
   const pools = await (deps.pools ?? (() => loadPoolsByProvider()))().catch(() => undefined);
-  const out = list.flatMap((a) => mapGatewayApp(a, d, w, pools) ?? []);
+  const out = list.flatMap((a) => mapGatewayApp(a, d, w, pools, ledgerLast) ?? []);
   out.sort((a, b) => Number(a.state === "revoked") - Number(b.state === "revoked") || a.name.localeCompare(b.name));
   const failed = [day, week].find((x) => x.status === "rejected") as PromiseRejectedResult | undefined;
   return { ...base, configured: true, apps: out, consumers: groupConsumers(out), ...(failed ? { usageError: adminError(failed.reason).message } : {}) };

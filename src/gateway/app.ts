@@ -6,6 +6,8 @@ import { extractToken } from "./auth.ts";
 import { BodyBudget } from "./body-budget.ts";
 import type { BrowserHub } from "./browser/hub.ts";
 import { createPairRoutes } from "./browser/pair.ts";
+import { createDeviceTokenRoutes } from "./device/app-token.ts";
+import { createDevicePairRoutes } from "./device/pair.ts";
 import type { ChatAuth } from "./browser/chat-auth.ts";
 import { createMcpRoutes } from "./browser/mcp.ts";
 import { createCallRoutes, type CallHub } from "./browser/routing.ts";
@@ -582,6 +584,10 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     hono.route("/browser", createCallRoutes({ ...browserDeps, hub: deps.browserHub }));
     hono.route("/browser", createMcpRoutes({ ...browserDeps, ...chatDeps, hub: deps.browserHub }));
   }
+  // Device pairing (remote mode) and app tokens for paired devices: "api" is not an app name.
+  const deviceDeps = { store: deps.store, now: deps.now, metrics: deps.metrics };
+  hono.route("/api", createDevicePairRoutes(deviceDeps));
+  hono.route("/api", createDeviceTokenRoutes(deviceDeps));
   hono.all("/:app", (c) => handle(c.req.raw));
   hono.all("/:app/*", (c) => handle(c.req.raw));
   return hono;

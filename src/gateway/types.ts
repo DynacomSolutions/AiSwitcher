@@ -60,6 +60,8 @@ export interface TokenRecord {
   createdAt: string;
   /** Set on the previous token when it is rotated. */
   expiresAt?: string;
+  /** The paired device that minted this token (src/gateway/device/app-token.ts). Marks a device token; never inferred from the prefix. */
+  device?: string;
 }
 
 /** Ledger totals for one provider, identity and app over a window (the admin `GET /usage/identities` row). */
@@ -264,4 +266,67 @@ export interface UsageHistoryFilter {
 /** A stored history row, with the time of its latest import. */
 export interface UsageHistoryStored extends UsageHistoryRow {
   importedAt: string;
+}
+
+/**
+ * One row of the daily tool rollup (`GET /usage/tools/daily`): a day, app, provider, identity, model, kind and name.
+ * Kind `conversation` (name "") holds the prompt side of every request, and the output of requests with no tool call.
+ * The other kinds hold the output of requests with tool calls, split evenly over the distinct tool names of each request.
+ * ESTIMATES: the ledger stores distinct names per request, not one entry per call.
+ */
+export interface ToolsDailyRow {
+  /** Calendar day "YYYY-MM-DD" in the rollup zone. */
+  day: string;
+  app: string;
+  provider: string;
+  identity: string;
+  model: string | null;
+  kind: string;
+  /** The raw tool name (an MCP tool keeps its full `mcp__server__tool` name). Empty for `conversation`. */
+  name: string;
+  /** Requests counted on the row. A request with tools counts once on the conversation row and once on each of its names, so do not add this across kinds. */
+  requests: number;
+  /** Named tool calls: a LOWER BOUND per name (one per request naming it). Summed over all rows it equals the exact ledger `tool_calls`. */
+  toolCalls: number;
+  /** `tool_result` errors of the request, on the `(unattributed)` row: the ledger cannot tie an error to a name. */
+  toolErrors: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** ESTIMATED USD: the ledger cost of the group less the list-rate cost of the output moved to tool rows (never below 0). */
+  estCostUsd: number;
+}
+
+export interface ToolsDailyFilter {
+  /** Inclusive "YYYY-MM-DD" days in the rollup zone. */
+  from?: string;
+  to?: string;
+  app?: string;
+  provider?: string;
+  identity?: string;
+  /** Keep the apps apart. Default: apps are summed, so a row has no distinct app and the answer is smaller. */
+  byApp?: boolean;
+}
+
+/** The cheap part of a rollup answer: enough to tell whether anything changed. One row read. */
+export interface ToolsRevision {
+  /** The IANA zone of every day key of the served rollup. */
+  zone: string;
+  /** First day not yet rolled up. Days before it are final apart from late rows. */
+  rolledThrough: string;
+  /** First day that has a request with a tool column (migration 0023 and later), or null when none was seen. Earlier days count as `conversation` only. */
+  toolDataFrom: string | null;
+  /** True once a full pass reached today for this zone (the first backfill, or a rebuild after a zone change, is done). */
+  backfilled: boolean;
+  /** Latest write of the served rollup (ISO instant). */
+  updatedAt: string;
+}
+
+export interface ToolsDailyView extends ToolsRevision {
+  rows: ToolsDailyRow[];
+  /** True when more rows matched than the row cap. The NEWEST days are kept. */
+  truncated: boolean;
+  /** When truncated: the oldest day kept. Days before it are missing. */
+  truncatedBefore: string | null;
 }

@@ -160,10 +160,16 @@ function rewriteOptions(options) {
     socketPath: _socketPath,
     auth: _auth,
     servername: _servername,
+    agent: callerAgent,
     ...preserved
   } = options;
+  // Claude Code passes its https.Agent with every account call. Node throws ERR_INVALID_PROTOCOL when an http: request
+  // carries an https Agent, so an Agent of another protocol than the gateway's is dropped (the gateway call then uses
+  // the default Agent of its own protocol). An Agent of the right protocol, or agent:false, is kept.
+  const keepAgent = callerAgent === undefined || callerAgent === false || callerAgent === null || !callerAgent.protocol || callerAgent.protocol === target.protocol;
   const next = {
     ...preserved,
+    ...(keepAgent && callerAgent !== undefined ? { agent: callerAgent } : {}),
     protocol: target.protocol,
     hostname: target.hostname,
     port: Number(target.port) || (target.protocol === "https:" ? 443 : 80),

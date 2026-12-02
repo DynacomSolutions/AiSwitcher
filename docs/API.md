@@ -62,7 +62,7 @@ The server caches expensive reads.
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
-| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (rollup file reads only) |
+| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway) |
 
 ## Endpoints
 
@@ -1129,6 +1129,17 @@ codex produce rows; other tools return `unavailable` with a reason.
 
 `GET /api/usage/breakdown/series?identity=&pool=&tool=&from=&to=&detail=&group=`
 
+**Source.** With a gateway admin configured (the cluster console), the answer comes from the gateway ledger, rolled up by the
+gateway pod (`"source": "gateway-ledger"`). No host collector and no file is read. Without a gateway (a plain host install) the
+collector's rollup files answer, as described below (`"source": "transcripts"`). Both sources use the same keys. In ledger mode:
+there is no `building` state (every identity is `ready`) and `complete` is true only when the rollup is rolled through today in its zone (else a note says it is catching up).
+A failed admin read answers 502, never a partial answer; a gateway without the tool route answers 503 "gateway not yet updated". `zone` is the zone of the gateway rollup (`AIS_USAGE_DAY_ZONE` on the gateway pods, default UTC). Set it equal to the zone
+of the usage cube. `toolDataFrom` is the first day with tool data (migration 0023 and later). Earlier days count under kind
+`conversation` only. `attribution` and `notes` state the ledger limit: the ledger keeps the exact number of tool calls and the
+DISTINCT tool names of each request, so per-name call counts are a lower bound. The total of tool calls is exact. The `identity` and
+`pool` filters select ledger accounts (a pool selects its live members); `tool` is a provider name such as `claude` or `codex`.
+The `usage-breakdown` topic carries the rollup revision in this mode.
+
 Day rows of the same per-tool-call breakdown, for charts. It reads only the
 collector's daily rollup files (`<cache>/usage/breakdown-daily/<key>.json`,
 one per identity or pool folder). A request never scans or parses a
@@ -1558,6 +1569,35 @@ decrypts, and checks the plain length and hash before it decodes a line. A part 
 
 Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
 object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
+
+### Daily tool rollup (gateway admin API)
+
+`GET /usage/tools/daily?from=&to=&app=&provider=&identity=` on the gateway admin API (same bearer token as its siblings). It reads
+the daily tool rollup that the gateway pod keeps in the database (`gateway_usage_tools_daily`). The console reads it for
+`GET /api/usage/breakdown/series`.
+
+- `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone. A bad day or `from` after `to` answers 400. No bound reads all days.
+- `provider` must be a known provider (400 otherwise). `app` and `identity` are 1 to 256 characters with no control character.
+- `by=app` keeps the apps apart. Without it apps are summed and each row has `app: ""`. Any other `by` is a 400.
+- 503 until the rollup has run once. Rows are capped at 200,000: the NEWEST days are kept, `truncated` is true and `truncatedBefore` names the oldest kept day.
+- The answer also carries `backfilled` (a full pass reached today for the served zone) and `updatedAt`. While a new day zone is built, the old complete zone is served.
+
+`GET /usage/tools/revision` answers `{ zone, rolledThrough, toolDataFrom, backfilled, updatedAt }` from one row (same token, 503 before the first run).
+
+```jsonc
+{ "estimate": true, "zone": "UTC", "rolledThrough": "2026-12-03", "toolDataFrom": "2026-11-02", "backfilled": true, "updatedAt": "2026-12-02T10:00:00.000Z", "truncated": false, "truncatedBefore": null,
+  "rows": [ { "day": "2026-12-02", "app": "web", "provider": "claude", "identity": "example", "model": "claude-sonnet-5",
+              "kind": "tool", "name": "Bash", "requests": 4, "toolCalls": 4, "toolErrors": 0,
+              "inputTokens": 0, "outputTokens": 40, "cacheReadTokens": 0, "cacheWriteTokens": 0, "estCostUsd": 0.0006 } ] }
+```
+
+`kind` is `conversation` (name empty), `tool`, `mcp`, `edit` or `web`. The ledger holds one row per request with the exact number of
+tool calls and the DISTINCT tool names, not one entry per call. So the rule is applied as far as the ledger allows: prompt tokens stay on
+`conversation`, and the output of a request with tool calls splits evenly over its distinct names. A call count per name is a lower
+bound; the total of `toolCalls` over all rows is exact. `(unnamed)` holds calls with no stored name, and `(unattributed)` holds calls
+beyond the distinct names plus the `tool_result` errors. `requests` counts a request once on `conversation` and once on each of
+its names, so it does not add up across kinds. `estCostUsd` is an ESTIMATE: the group cost less the list-rate cost of the
+output moved to tool rows. Days before `toolDataFrom` have no tool columns and count under `conversation` only.
 
 ### Session ingest (gateway admin API)
 

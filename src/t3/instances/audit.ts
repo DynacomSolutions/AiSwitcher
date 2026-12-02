@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
-import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_DISABLED_REASON, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyAcpAcceptsApp, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable, t3AntigravityProfileDir, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
+import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_DISABLED_REASON, AGY_HOST_ACP_PROBLEM, agyAcpAcceptsApp, agyAcpLaunch, agyAppToken, agyInstanceEnabled, isAgyOverrideVariable, isAgyProxyVariable, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
 import { agyProfileReasons, readAgyProfile, type AgyProfile } from "./agy-profile.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
@@ -21,7 +21,6 @@ import { ZCODE_PROVIDER_ID, zcodeProviderFileIssues } from "./zcode.ts";
  * the gateway prefix. Only the keys the sync writes for the instance kind are read (see FILE_SPECS), never a whole copied config.
  * fail: a base URL names another host (or none is found), a key has no gateway prefix, or the instance has no gateway token.
  *   Gemini ACP uses the configured cluster adapter and the exact arguments and endpoint for the planned app.
- *   Native Gemini stores the adapter path and app binding. The runtime supplies the endpoint and login.
  *   Both forms reject proxy variables and credential overrides. Retained Gemini entries outside the plan fail.
  * unverified: the only token evidence is a redacted entry (T3 blanks a sensitive value after it reads it) and `.gateway-token-sha` is
  *   missing or no token is known to compare it with. A redacted entry whose hash differs from the current token is a fail.
@@ -138,8 +137,6 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     { file: "config.toml", read: (ev, t) => { const j = parseToml(t); url(ev, at(j, "providers", "gateway", "base_url")); secret(ev, at(j, "providers", "gateway", "api_key")); } },
     TOKEN_FILE,
   ],
-  // The native form holds no file of its own: the audit reads the T3 profile folder (`auditNative`).
-  antigravity: [],
   "acp-gemini": [],
 };
 
@@ -223,61 +220,14 @@ function geminiAcpReasons(entry: Json, launch: ReturnType<typeof agyAcpLaunch>, 
   return reasons;
 }
 
-/**
- * The login files in the T3 profile folder of a native instance (their paths, never their content). A missing folder holds no login.
- * Any other read error (for example `EACCES` on T3's 0700 folder) is reported, not read as "no login": the audit cannot see inside.
- */
-async function nativeLoginFiles(dir: string): Promise<{ files: string[]; unreadable?: string }> {
-  try {
-    return { files: (await readdir(dir)).filter((n) => n === AGY_T3_LOGIN_FILE || LOGIN_FILE.test(n)).map((n) => join(dir, n)) };
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { files: [] };
-    return { files: [], unreadable: dir };
-  }
-}
-
-/** The verdict for a native entry (T3's `antigravity` driver). Pure: the login files found are an input. */
-export function judgeNative(p: PlannedInstance, entry: Json, nativeBin: string | undefined, loginFiles: readonly string[], more: { unreadable?: string; adapterProblem?: string } = {}): AuditRow {
-  const reasons: string[] = [];
-  if (more.adapterProblem !== undefined) reasons.push(`the adapter does not pass T3's check: ${more.adapterProblem}`);
-  if (more.unreadable !== undefined) reasons.push(`cannot read the T3 profile folder ${more.unreadable}`);
-  const config = obj(entry.config);
-  const driver = typeof entry.driver === "string" ? entry.driver : "unknown";
-  if (driver !== "antigravity") reasons.push(`driver is ${driver}, not antigravity`);
-  if (config?.authMethod !== AGY_NATIVE_AUTH_METHOD) reasons.push(`authMethod is not ${AGY_NATIVE_AUTH_METHOD}`);
-  const bin = config?.binaryPath;
-  if (typeof bin !== "string" || !isAbsolute(bin)) reasons.push("binaryPath is not an absolute path");
-  else if (nativeBin !== undefined && bin !== nativeBin) reasons.push(`binaryPath is not the value of ${AGY_NATIVE_BIN_ENV}`);
-  for (const key of AGY_NATIVE_DROP_CONFIG) {
-    if (config?.[key] !== undefined) reasons.push(`config.${key} is set`);
-  }
-  const envs = environmentOf(entry);
-  const names = envs.map((e) => (typeof e.name === "string" ? e.name : ""));
-  reasons.push(...geminiEnvReasons(envs));
-  const mine = envs.filter((e) => typeof e.name === "string" && e.name.toUpperCase() === AGY_APP_ENV);
-  if (mine.length !== 1) reasons.push(`${AGY_APP_ENV} must be set exactly once (found ${mine.length})`);
-  else if (typeof mine[0]!.value !== "string" || mine[0]!.value.trim() === "") reasons.push(`${AGY_APP_ENV} has no value`);
-  else if (mine[0]!.name !== AGY_APP_ENV || mine[0]!.sensitive === true || mine[0]!.valueRedacted === true || mine[0]!.value !== p.app) reasons.push(`${AGY_APP_ENV} is not the planned app ${p.app}`);
-  const other = names.filter((n) => n !== AGY_APP_ENV && n !== "LANG" && !isAgyProxyVariable(n) && !isAgyOverrideVariable(n));
-  if (other.length > 0) reasons.push(`the entry holds other variables (${[...new Set(other)].join(", ")})`);
-  if (loginFiles.length > 0) reasons.push(`a Google login file exists in the T3 profile folder (T3 would call Google with it): ${loginFiles.join(", ")}`);
-  return { id: p.id, driver, host: "none", tokenSource: "none", fingerprint: "", verdict: reasons.length > 0 ? "fail" : "pass", ...(reasons.length > 0 ? { reason: reasons.join("; ") } : {}) };
-}
-
 /** Validate the same saved or proposed Gemini instance before publish and in standalone audit. */
 export async function auditGeminiEntry(p: PlannedInstance, entry: Json, context: {
-  folder: string; t3Home: string; gatewayRoot: string; options: AgyLaunchOptions;
-  nativeBin?: string; token?: string; profile?: AgyProfile; allowDisabled?: boolean;
+  folder: string; gatewayRoot: string; options: AgyLaunchOptions;
+  token?: string; profile?: AgyProfile; allowDisabled?: boolean;
 }): Promise<AuditRow> {
-  const { folder, t3Home, gatewayRoot, options, nativeBin, token } = context;
+  const { folder, gatewayRoot, options, token } = context;
   const tokenProblem = token ? [] : [`no gateway token for app ${p.app}`];
   if (!context.allowDisabled && !agyInstanceEnabled(entry)) tokenProblem.push(AGY_DISABLED_REASON);
-  if (p.kind === "antigravity") {
-    const login = await nativeLoginFiles(t3AntigravityProfileDir(t3Home, p.id));
-    const row = judgeNative(p, entry, nativeBin, login.files, { ...(login.unreadable ? { unreadable: login.unreadable } : {}) });
-    return withReasons(row, tokenProblem);
-  }
-
   const endpoint = `${gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
   const launch = agyAcpLaunch(options, endpoint, folder);
   const reasons = geminiAcpReasons(entry, launch, endpoint, folder);
@@ -391,14 +341,7 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
   const gatewayHost = hostOf(o.gatewayRoot) ?? "";
   const root = o.gatewayDir ?? join(t3Home, "gateway");
   const rows: AuditRow[] = [];
-  // The native switch, as the sync reads it. A relative value throws, as in the sync.
-  const nativeBin = agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
-  // The same adapter check as the sync. A failed check fails every native entry (the sync made none in that case).
-  const adapterProblem = nativeBin === undefined ? undefined : await agyNativeBinProblem(nativeBin);
-  const plan = planT3Instances(o.apps, { geminiNative: nativeBin !== undefined && adapterProblem === undefined });
-  if (adapterProblem && o.apps.some((app) => app.provider === "gemini")) {
-    rows.push({ id: AGY_NATIVE_BIN_ENV, driver: "none", host: "none", tokenSource: "none", fingerprint: "", verdict: "fail", reason: adapterProblem });
-  }
+  const plan = planT3Instances(o.apps);
   for (const p of plan) {
     const entry = obj(instances[p.id]);
     if (!entry) {
@@ -406,11 +349,11 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       continue;
     }
     const folders = [join(root, p.id)];
-    if (p.kind === "antigravity" || p.kind === "acp-gemini") {
+    if (p.kind === "acp-gemini") {
       const token = await agyAppToken(o, p.app);
       rows.push(await auditGeminiEntry(p, entry, {
-        folder: folders[0]!, t3Home, gatewayRoot: o.gatewayRoot, options: o,
-        ...(nativeBin ? { nativeBin } : {}), ...(token ? { token } : {}),
+        folder: folders[0]!, gatewayRoot: o.gatewayRoot, options: o,
+        ...(token ? { token } : {}),
       }));
       continue;
     }

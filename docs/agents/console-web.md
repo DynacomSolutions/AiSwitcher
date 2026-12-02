@@ -85,6 +85,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   VAPID; a test pins the RFC 8291 Appendix A vector), no web-push dependency. The daemon checks hourly through the shared
   limits scan, only while a subscription exists, and records each grant's sent stage (7d, 3d, 24h) only after a device
   accepted it, so a push service outage retries. Pool rows are skipped. Contract in `docs/API.md` (Push notifications).
+  Gateway mode (owner rule, 2 Dec 2026): when `AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` are in
+  the environment, VAPID keys, subscriptions and the sent-stage and pool-episode state live in the PostgreSQL store (`src/server/push-state.ts`,
+  rows `console/push/*`, kind `derived` so host mirrors never pull them, compare-and-swap retried on 409) and nothing is written to
+  disk. Plain local `ais web` keeps the JSON files. An explicit `pushDir` or `statePath` always means file mode.
 - Pool threshold alerts (owner rule, 30 Nov 2026; `ResetExpiryNotifier.tickPools`, `apps/web/src/lib/pool-reset-view.ts`): a pool
   at 90% or more is alerted ONLY when the gateway review says `available`. For any other answer (`unsupported`, `no_credit`,
   `unavailable`, missing review or a review that throws) nothing is sent and no episode is saved, so a reset that appears later in
@@ -204,6 +208,17 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   old endpoint until the redesign page change lands; `apps/web/src/types/api.ts` only mirrors the new response type. Tests of
   this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
   `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
+
+- Breakdown series from the ledger (2026-12-02): with a gateway admin configured, `GET /api/usage/breakdown/series` is built from the
+  gateway's daily tool rollup (`src/server/breakdown-ledger.ts`, loaders `src/server/gateway-tools.ts`), not from rollup files. The
+  response has the same keys plus `source: "gateway-ledger"` and `toolDataFrom`; there is no `building` state. `complete` is true only when
+  the rollup is rolled through today in its zone; otherwise a note says it is catching up. A failed admin read is a 502; a gateway that has no
+  tool route yet is a 503 "gateway not yet updated"; a pool list that cannot load is a 502. The `usage-breakdown` topic reads only the cheap
+  revision (`GET /usage/tools/revision`, 60 s). The route builds its ETag from that revision, the query, the console zone and the pool members,
+  answers 304 without reading rows, and on a change reads only the requested day range with apps summed (`GET /usage/tools/daily`), keeping
+  up to 16 built answers by ETag. A rollup zone that differs from `usageBucketZone()` adds a note that names `AIS_USAGE_DAY_ZONE`. Without a
+  gateway the file path above is unchanged (`source: "transcripts"`). The collector code stays for host installs. Contract: `docs/API.md`;
+  tests: `test/server/breakdown-ledger.test.ts`.
 
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider

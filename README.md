@@ -353,6 +353,8 @@ src/
 │   └── run-wrapper.ts      wires the above together; shared by all five entrypoints;
 │                          also mirrors ToolConfig.extraEnvVarNames (zai's own
 │                          CRUSH_GLOBAL_DATA, alongside its CRUSH_GLOBAL_CONFIG envVarName)
+├── pair/                 device pairing core: payload.ts (QR text, no Node imports), crypto.ts (X25519,
+│                          HKDF, AES-GCM, verification code), lan-target.ts (reverse-SSRF guard), lan-push.ts
 ├── sync/                 SSH/rsync profile sync: config validation, portable
 │                          registries, newest-file exchange, lock + watcher
 ├── cli/                  the `ais` management CLI — depends on identities/*, never the reverse
@@ -360,6 +362,8 @@ src/
 │   ├── args.ts             minimal argv parser
 │   ├── version.ts help.ts update.ts
 │   ├── sync/               `ais sync list|add|remove|now|dedupe`
+│   ├── gateway/pair.ts     `ais gateway pair`: QR device pairing (LAN push or remote poll), saves the
+│   │                      device token to ~/.secrets; qr-terminal.ts draws the QR with half blocks
 │   ├── identities/         actions.ts (pure mutations) + resolve-tool.ts (--tool resolution)
 │   │                      + dispatch/list/show/create/chrome-overrides.ts (CLI wrappers)
 │   ├── limits/             `ais limits`: live/cached provider quota per identity per PROVIDER —

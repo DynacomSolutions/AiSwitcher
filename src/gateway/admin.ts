@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { AppRevokedError, revokedMessage, type GatewayStore } from "./store.ts";
 import { registerBrowserAdmin } from "./browser/admin.ts";
+import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
@@ -43,7 +44,7 @@ export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", 
 /** Providers with a Gateway usage reader. Other providers must not replace host-derived rows with empty Gateway data. */
 const STYLES: readonly ApiStyle[] = ["anthropic", "openai", "gemini"];
 /** Paths the proxy port answers itself; an app of this name could never be reached. */
-const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser"]);
+const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser", "api", "pair", "device"]);
 /** A DNS-1123 label: the name becomes a URL path segment and may become a Kubernetes label. */
 const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** Providers that speak one API style only; the others (kimi, zai) offer both. */
@@ -58,6 +59,8 @@ export interface AdminDeps {
   readStore?: GatewayStore;
   adminToken: string;
   now(): Date;
+  /** The IANA zone the daily tool rollup cuts its days in (default UTC). Must equal the zone the console reads the usage cube in. */
+  toolsZone?: string;
   /** Most sessions `GET /usage/sessions` lists (default 1000). Tests lower it. */
   maxSessionRows?: number;
   overlapMs?: number;
@@ -74,7 +77,9 @@ export interface AdminDeps {
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
   favourites?(): FavouritesService | undefined;
-  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest">;
+  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair">;
+  /** Device pairing (src/gateway/device/admin.ts): the proxy URL that goes into a grant, the LAN policy and test hooks. Absent fields use the environment. */
+  devicePair?: Pick<DeviceAdminDeps, "proxyUrl" | "lanPolicy" | "fetch">;
   /**
    * The t3-instances scope (instances-token.ts): a derived read-only token that lists apps in a reduced view and hands out one
    * derived app token per active app. `namespaces` limits which apps get a token. Absent: the scope is off. `log` gets one JSON line per token read.
@@ -391,6 +396,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
   hono.onError(() => err(503, "store unavailable"));
   registerBrowserAdmin(hono, { store, now: deps.now, ...(deps.browserHub ? { hub: deps.browserHub } : {}), ...(deps.onBindingRevoked ? { onBindingRevoked: deps.onBindingRevoked } : {}), ...(deps.browserPoolMembers ? { browserPoolMembers: deps.browserPoolMembers } : {}), ...(deps.browserIdentityExists ? { browserIdentityExists: deps.browserIdentityExists } : {}) });
 
+  registerDeviceAdmin(hono, { store, now: deps.now, ...(deps.metrics ? { metrics: deps.metrics } : {}), ...deps.devicePair });
+
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
@@ -672,7 +679,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     await store.pruneMarkedTokens(name, INSTANCE_PREFIX_MARK, deps.now().toISOString());
     const records = await read.tokensFor(name);
     // One token per app, rotation generation and window. An app rotation changes the generation (the number of the app's own tokens) and caps the minted tokens at its overlap.
-    const generation = records.filter((r) => !isInstancePrefix(r.prefix)).length;
+    const generation = records.filter((r) => !isInstancePrefix(r.prefix) && r.device === undefined).length;
     const t = instanceAppToken(deps.adminToken, name, generation, window);
     const found = records.some((r) => r.prefix === t.prefix && r.hash === t.hash);
     if (!found) {
@@ -770,6 +777,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // The store refuses the new token for a revoked app.
     await store.expireTokens(name, previousExpiresAt);
     await store.capMarkedTokens(name, INSTANCE_PREFIX_MARK, previousExpiresAt);
+    // Device-minted tokens end with the overlap too. A paired device keeps its binding and may mint a fresh token afterwards; revoke the device to stop that.
+    await store.capDeviceTokens({ app: name }, previousExpiresAt);
     const t = generateToken();
     try {
       await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: now.toISOString() });
@@ -798,7 +807,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const apps = (await read.listApps()).filter((a) => (appFilter === undefined || a.name === appFilter) && (providerFilter === undefined || a.provider === providerFilter));
     // One grouped ledger read for every app (was one SUM per app in parallel, which took seconds with ~60 apps).
     const totals = await store.usageTotalsSince(since);
-    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0 }));
+    // The newest ledger row of each app in the window. `lastUsedAt` is absent when the app has no row in the window.
+    const lasts = await store.lastUsedSince(since);
+    const usage = apps.map((a) => ({ app: a.name, consumer: appConsumer(a), provider: a.provider, days, tokens: totals.get(a.name) ?? 0, ...(lasts.has(a.name) ? { lastUsedAt: lasts.get(a.name)! } : {}) }));
     return c.json({ usage });
   });
 
@@ -870,6 +881,47 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
     const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) })) : found;
     return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
+  });
+
+  // Daily tool rollup built by the gateway pod from the ledger (tools-rollup-pg.ts). One row per day, app, provider, identity, model, kind
+  // and name, in the rollup zone. ESTIMATES: the ledger keeps distinct tool names per request, so per-name calls are a lower bound.
+  // `from` and `to` are inclusive days (YYYY-MM-DD in the rollup zone); filters: app, provider, identity. 503 until the rollup has run once.
+  hono.get("/usage/tools/daily", async (c) => {
+    const day = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return validDay(v) ? v : null;
+    };
+    const from = day("from");
+    const to = day("to");
+    if (from === null) return err(400, "from must be YYYY-MM-DD");
+    if (to === null) return err(400, "to must be YYYY-MM-DD");
+    if (from !== undefined && to !== undefined && from > to) return err(400, "from is after to");
+    const provider = c.req.query("provider");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    const text = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return v !== "" && v.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(v) ? v : null;
+    };
+    const appName = text("app");
+    const identity = text("identity");
+    if (appName === null) return err(400, "app must be 1 to 256 characters with no control character");
+    if (identity === null) return err(400, "identity must be 1 to 256 characters with no control character");
+    // Apps are summed unless `by=app` (as GET /usage/models/daily): a smaller answer for a page that needs no app.
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "app") return err(400, "by must be app");
+    const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "app" ? { byApp: true } : {}) }, deps.toolsZone ?? "UTC");
+    if (!view) return err(503, "the tool rollup has not run yet");
+    return c.json({ ...view, ...(by === "app" ? { by: "app" } : {}), estimate: true });
+  });
+
+  // The cheap part of the rollup answer (one row read): zone, rolledThrough, toolDataFrom, backfilled, updatedAt. The console polls this
+  // and reads the rows only when the revision, or its own query, changed.
+  hono.get("/usage/tools/revision", async (c) => {
+    const rev = await store.usageToolsRevision(deps.toolsZone ?? "UTC");
+    if (!rev) return err(503, "the tool rollup has not run yet");
+    return c.json(rev);
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

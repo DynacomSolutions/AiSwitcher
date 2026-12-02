@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { trySharedFileLock } from "../shared/file-lock.ts";
 import { acquirePidLock } from "../shared/pid-lock.ts";
+import { pushStateStore, readPushDoc, updatePushDoc, type PushStateStore } from "./push-state.ts";
 import { consoleWebDir } from "./state.ts";
 
 /**
@@ -106,6 +107,26 @@ async function withPushLock<T>(path: string, update: () => Promise<T>): Promise<
 
 let vapidCache: { dir: string; file: VapidFile } | undefined;
 
+/** The store for gateway mode; an explicit `dir` always means file mode. */
+const storeFor = (dir: string | undefined): Promise<PushStateStore | undefined> => (dir === undefined ? pushStateStore() : Promise.resolve(undefined));
+
+function parseVapid(text: string | undefined): VapidFile | undefined {
+  try {
+    const parsed = JSON.parse(text ?? "") as Partial<VapidFile> | null;
+    if (typeof parsed?.publicKey === "string" && parsed.privateJwk && typeof parsed.privateJwk === "object") return parsed as VapidFile;
+  } catch {
+    // Missing or damaged: made again.
+  }
+  return undefined;
+}
+
+function newVapid(): VapidFile {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const jwk = privateKey.export({ format: "jwk" });
+  const publicKey = b64url(Buffer.concat([Buffer.from([4]), fromB64url(jwk.x!), fromB64url(jwk.y!)]));
+  return { publicKey, privateJwk: jwk };
+}
+
 async function readVapid(path: string): Promise<VapidFile | undefined> {
   try {
     const parsed = JSON.parse(await readFile(path, "utf8")) as Partial<VapidFile> | null;
@@ -117,16 +138,26 @@ async function readVapid(path: string): Promise<VapidFile | undefined> {
 }
 
 /** The daemon's VAPID key pair, created on first use. */
-export async function loadVapid(dir: string = pushDir()): Promise<VapidFile> {
+export async function loadVapid(explicitDir?: string): Promise<VapidFile> {
+  const store = await storeFor(explicitDir);
+  if (store) {
+    if (vapidCache?.dir === "gateway") return vapidCache.file;
+    const file = await updatePushDoc(store, "push-vapid.json", (text) => {
+      const existing = parseVapid(text);
+      if (existing) return { result: existing };
+      const created = newVapid();
+      return { next: `${JSON.stringify(created, null, 2)}\n`, result: created };
+    });
+    vapidCache = { dir: "gateway", file };
+    return file;
+  }
+  const dir = explicitDir ?? pushDir();
   if (vapidCache?.dir === dir) return vapidCache.file;
   const path = vapidPath(dir);
   const file = await readVapid(path) ?? await withPushLock(path, async () => {
     const existing = await readVapid(path);
     if (existing) return existing;
-    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    const jwk = privateKey.export({ format: "jwk" });
-    const publicKey = b64url(Buffer.concat([Buffer.from([4]), fromB64url(jwk.x!), fromB64url(jwk.y!)]));
-    const created = { publicKey, privateJwk: jwk };
+    const created = newVapid();
     await writePrivate(path, created);
     return created;
   });
@@ -145,9 +176,20 @@ async function readSubscriptions(path: string): Promise<PushSubscriptionRecord[]
   }
 }
 
-export async function loadSubscriptions(dir: string = pushDir()): Promise<PushSubscriptionRecord[]> {
+function parseSubscriptionList(text: string | undefined): PushSubscriptionRecord[] {
+  if (text === undefined) return [];
+  const parsed = JSON.parse(text) as { subscriptions?: unknown } | null;
+  if (!Array.isArray(parsed?.subscriptions)) throw new Error("Invalid push subscription state.");
+  return (parsed.subscriptions as PushSubscriptionRecord[]).filter((sub) => typeof sub?.endpoint === "string");
+}
+
+const SUBSCRIPTIONS_DOC = "push-subscriptions.json";
+
+export async function loadSubscriptions(dir?: string): Promise<PushSubscriptionRecord[]> {
   try {
-    return await readSubscriptions(subscriptionsPath(dir));
+    const store = await storeFor(dir);
+    if (store) return parseSubscriptionList(await readPushDoc(store, SUBSCRIPTIONS_DOC));
+    return await readSubscriptions(subscriptionsPath(dir ?? pushDir()));
   } catch {
     return [];
   }
@@ -175,10 +217,18 @@ export function parseSubscription(raw: unknown): { endpoint: string; keys: { p25
 export async function addSubscription(
   sub: { endpoint: string; keys: { p256dh: string; auth: string } },
   origin: string | undefined,
-  dir: string = pushDir(),
+  explicitDir?: string,
   now: Date = new Date(),
 ): Promise<number> {
-  const path = subscriptionsPath(dir);
+  const store = await storeFor(explicitDir);
+  if (store) {
+    return updatePushDoc(store, SUBSCRIPTIONS_DOC, (text) => {
+      const list = parseSubscriptionList(text).filter((s) => s.endpoint !== sub.endpoint);
+      list.push({ ...sub, ...(origin ? { origin } : {}), createdAt: now.toISOString() });
+      return { next: `${JSON.stringify({ subscriptions: list }, null, 2)}\n`, result: list.length };
+    });
+  }
+  const path = subscriptionsPath(explicitDir ?? pushDir());
   return withPushLock(path, async () => {
     const list = (await readSubscriptions(path)).filter((s) => s.endpoint !== sub.endpoint);
     list.push({ ...sub, ...(origin ? { origin } : {}), createdAt: now.toISOString() });
@@ -187,8 +237,17 @@ export async function addSubscription(
   });
 }
 
-async function removeSubscriptions(dir: string, shouldRemove: (sub: PushSubscriptionRecord) => boolean): Promise<number> {
-  const path = subscriptionsPath(dir);
+async function removeSubscriptions(explicitDir: string | undefined, shouldRemove: (sub: PushSubscriptionRecord) => boolean): Promise<number> {
+  const store = await storeFor(explicitDir);
+  if (store) {
+    return updatePushDoc(store, SUBSCRIPTIONS_DOC, (text) => {
+      const list = parseSubscriptionList(text);
+      const kept = list.filter((sub) => !shouldRemove(sub));
+      const removed = list.length - kept.length;
+      return removed > 0 ? { next: `${JSON.stringify({ subscriptions: kept }, null, 2)}\n`, result: removed } : { result: 0 };
+    });
+  }
+  const path = subscriptionsPath(explicitDir ?? pushDir());
   return withPushLock(path, async () => {
     const list = await readSubscriptions(path);
     const kept = list.filter((sub) => !shouldRemove(sub));
@@ -198,11 +257,11 @@ async function removeSubscriptions(dir: string, shouldRemove: (sub: PushSubscrip
   });
 }
 
-export async function removeSubscription(endpoint: string, dir: string = pushDir()): Promise<boolean> {
+export async function removeSubscription(endpoint: string, dir?: string): Promise<boolean> {
   return (await removeSubscriptions(dir, (sub) => sub.endpoint === endpoint)) > 0;
 }
 
-export async function hasSubscription(endpoint: string, dir: string = pushDir()): Promise<boolean> {
+export async function hasSubscription(endpoint: string, dir?: string): Promise<boolean> {
   return (await loadSubscriptions(dir)).some((s) => s.endpoint === endpoint);
 }
 
@@ -270,7 +329,7 @@ export interface SendDeps {
 
 /** Sends one message to every subscribed browser; drops subscriptions the push service says are gone. */
 export async function sendToAll(message: PushMessage, deps: SendDeps = {}): Promise<SendResult> {
-  const dir = deps.dir ?? pushDir();
+  const dir = deps.dir;
   const subs = await loadSubscriptions(dir);
   const result: SendResult = { sent: 0, removed: 0, failed: 0 };
   if (subs.length === 0) return result;
