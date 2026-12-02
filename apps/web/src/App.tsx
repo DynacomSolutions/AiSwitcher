@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/app-shell";
 import { LegacyRedirect } from "@/features/accounts/legacy-redirect";
@@ -35,6 +35,13 @@ export function RouteSkeleton() {
   );
 }
 
+/** The old console path. The proxy owns `/gateway/` on the production host, so the page lives at `/gateway-apps`. */
+function GatewayRedirect() {
+  const { app } = useParams<{ app?: string }>();
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: app ? `/gateway-apps/${encodeURIComponent(app)}` : "/gateway-apps", search }} replace />;
+}
+
 const page = (element: React.ReactNode) => <Suspense fallback={<RouteSkeleton />}>{element}</Suspense>;
 
 export function AppRoutes() {
@@ -53,8 +60,10 @@ export function AppRoutes() {
         <Route path="logs/resets" element={page(<ResetLogPage />)} />
         <Route path="usage/:tab?" element={page(<UsagePage />)} />
         <Route path="breakdown/:tab?" element={page(<BreakdownPage />)} />
-        <Route path="sessions" element={page(<SessionsPage />)} />
-        <Route path="gateway/:app?" element={page(<GatewayPage />)} />
+        <Route path="sessions/:chat?" element={page(<SessionsPage />)} />
+        <Route path="gateway-apps/:app?" element={page(<GatewayPage />)} />
+        <Route path="gateway" element={<GatewayRedirect />} />
+        <Route path="gateway/:app" element={<GatewayRedirect />} />
         <Route path="browsers" element={page(<BrowsersPage />)} />
         <Route path="permissions" element={page(<PermissionsPage />)} />
         <Route path="files" element={page(<FilesPage />)} />

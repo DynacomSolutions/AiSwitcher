@@ -142,7 +142,7 @@ function GatewayAppsCard({ data, days }: { data: GatewayUsageResponse; days: num
         <CardTitle className="text-base">Gateway apps</CardTitle>
         <CardDescription>
           Tokens per gateway app over the last {days} days (input, output and cache writes). Manage apps on the{" "}
-          <Link to="/gateway" className="underline underline-offset-2">
+          <Link to="/gateway-apps" className="underline underline-offset-2">
             Gateway
           </Link>{" "}
           page.

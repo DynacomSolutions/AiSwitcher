@@ -150,6 +150,7 @@ describe("widget list", () => {
     const based = new WidgetService(sources(), () => NOW, BASE).list().panels;
     expect(based.find((p) => p.id === "limits")?.link).toBe(`${BASE}/limits`);
     expect(based.find((p) => p.id === "agents")?.link).toBe(`${BASE}/dashboard`);
+    expect(based.find((p) => p.id === "gateway-usage")?.link).toBe(`${BASE}/gateway-apps`);
     expect(based.find((p) => p.id === "spend-guard")?.link).toBe("");
     expect(list.panels.find((p) => p.id === "agents")?.refreshSeconds).toBe(60);
     expect(PANELS.filter((p) => p.id !== "agents").every((p) => p.refreshSeconds === 300)).toBe(true);

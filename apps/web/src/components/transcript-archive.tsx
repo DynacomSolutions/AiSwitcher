@@ -104,7 +104,7 @@ function Viewer({ target, onClose }: { target: Target; onClose: () => void }) {
  * Archive of every node's agent sessions, read from the Postgres index and the object store (never from a local folder),
  * joined with the gateway ledger. Shows "import x of y files" per node until its history is in.
  */
-export function TranscriptArchivePanel({ tool, identity, days }: { tool: string; identity: string; days: number }) {
+export function TranscriptArchivePanel({ tool, identity, days, match }: { tool: string; identity: string; days: number; match?: (provider: string, identity: string) => boolean }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const query = useArchiveSessionsQuery(tool, identity, days);
   const open = parseTarget(searchParams.get(PARAM));
@@ -114,7 +114,7 @@ export function TranscriptArchivePanel({ tool, identity, days }: { tool: string;
     else next.delete(PARAM);
     setSearchParams(next);
   };
-  const rows = useMemo(() => query.data?.sessions ?? [], [query.data]);
+  const rows = useMemo(() => (query.data?.sessions ?? []).filter((s) => !match || match(s.tool, s.identity)), [query.data, match]);
 
   // A server without the archive settings answers 503 on this route: the panel says nothing then.
   if (query.isError && /not configured/.test(query.error.message)) return null;

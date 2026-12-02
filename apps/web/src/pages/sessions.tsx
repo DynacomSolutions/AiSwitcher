@@ -1,12 +1,11 @@
-import { ProviderLabel } from "@/components/provider-icon";
 import { Bot, ChevronDown, ChevronRight, Circle, ListCollapse, ListTree } from "lucide-react";
-import { useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useEffect, useMemo } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { IdentityChip, ToolBadge } from "@/components/badges";
 import { GatewaySessionsCard } from "@/components/gateway-sessions-card";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
-import { SessionChat, type ChatTarget } from "@/components/session-chat";
+import { SessionChat } from "@/components/session-chat";
 import { TranscriptArchivePanel } from "@/components/transcript-archive";
 import { RelativeTime } from "@/components/updated-ago";
 import { Badge } from "@/components/ui/badge";
@@ -16,22 +15,20 @@ import {
   CardContent,
   CardHeader,
 } from "@/components/ui/card";
+import { FilterBar, IdentityTreeSelect, MultiSelect, useAccountTree } from "@/components/data";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+  chatSegment, flipAfterSetAll, isFolded, normaliseSessions, parseChatSegment, SESSION_DAY_OPTIONS, SESSION_DEFAULT_DAYS, type SessionDays, SESSIONS_SCHEMA, sessionMatcher, singleServerValue,
+} from "@/lib/sessions-view";
+import { expandSelection } from "@/lib/account-tree";
+import { useUrlState } from "@/lib/url-state";
 import { useIdentitiesQuery, useSessionTreeQuery } from "@/hooks/queries";
 import { autoIdentityColour } from "@/lib/colour";
 import { shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { isLeftOut } from "@/lib/exclusion";
 import type { SessionTreeNode, ToolSessionTree } from "@/types/api";
 
-const DAY_OPTIONS = [1, 7, 30, 90] as const;
-const DEFAULT_DAYS = 30;
+const DAY_OPTIONS = SESSION_DAY_OPTIONS;
 
 /** One rendered row of the tree: a node plus its attached children. */
 interface TreeRow {
@@ -61,13 +58,13 @@ function buildTree(nodes: SessionTreeNode[]): TreeRow[] {
   return roots;
 }
 
-function collectIdsWithChildren(rows: TreeRow[]): string[] {
-  const ids: string[] = [];
+function collectRowsWithChildren(rows: TreeRow[], root = true): { row: TreeRow; root: boolean }[] {
+  const out: { row: TreeRow; root: boolean }[] = [];
   for (const row of rows) {
-    if (row.children.length > 0) ids.push(row.node.id);
-    ids.push(...collectIdsWithChildren(row.children));
+    if (row.children.length > 0) out.push({ row, root });
+    out.push(...collectRowsWithChildren(row.children, false));
   }
-  return ids;
+  return out;
 }
 
 /** Pulsing live marker for in-progress sessions. */
@@ -199,44 +196,31 @@ function RelativeInline({ iso }: { iso: string }) {
   return <RelativeTime iso={iso} className="whitespace-nowrap" />;
 }
 
-/** Defaults for per-section collapse: big slices start with their roots
- * folded so the page stays navigable; small trees render fully open. */
-function initialCollapsed(slice: ToolSessionTree, roots: TreeRow[]): Set<string> {
-  if (slice.nodes.length <= 60) return new Set();
-  return new Set(roots.filter((r) => r.children.length > 0).map((r) => r.node.id));
-}
+/** Rows that start folded: the roots with children, in a big section. Small trees start open. */
+const startsFolded = (slice: ToolSessionTree, root: boolean): boolean => slice.nodes.length > 60 && root;
 
 function TreeSection({
   slice,
   colour,
   onOpen,
+  flip,
+  onFlip,
 }: {
   slice: ToolSessionTree;
   colour: string;
   onOpen: (node: SessionTreeNode) => void;
+  /** Ids whose fold differs from the default. They live in the URL. */
+  flip: ReadonlySet<string>;
+  onFlip: (next: (current: string[]) => string[]) => void;
 }) {
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => {
-    const roots = buildTree(slice.nodes);
-    return initialCollapsed(slice, roots);
-  });
-
   const tree = useMemo(() => buildTree(slice.nodes), [slice.nodes]);
   const inProgress = slice.nodes.filter((n) => n.inProgress).length;
   const children = slice.nodes.filter((n) => n.depth > 0).length;
-  const withChildrenIds = useMemo(() => collectIdsWithChildren(tree), [tree]);
+  const withChildren = useMemo(() => collectRowsWithChildren(tree).map(({ row, root }) => ({ id: row.node.id, folded: startsFolded(slice, root) })), [tree, slice]);
+  const collapsed = useMemo(() => new Set(withChildren.filter((r) => isFolded(r.id, r.folded, flip)).map((r) => r.id)), [withChildren, flip]);
 
-  const toggle = (id: string) => {
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const setAll = (fold: boolean) => {
-    setCollapsed(fold ? new Set(withChildrenIds) : new Set());
-  };
+  const toggle = (id: string) => onFlip((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  const setAll = (fold: boolean) => onFlip((cur) => flipAfterSetAll(cur, withChildren, fold));
 
   return (
     <Card className="gap-3 py-4" style={{ borderLeft: `3px solid ${colour}` }}>
@@ -293,43 +277,60 @@ function TreeSection({
   );
 }
 
-/** Deep link decoding for the open chat: "tool:identity:id" (ids are opaque
- * but contain no colons in practice; the id keeps any extras on split). */
-function parseChat(raw: string | null): ChatTarget | null {
-  if (!raw) return null;
-  const [tool = "", identity = "", ...rest] = raw.split(":");
-  const id = rest.join(":");
-  if (!tool || !identity || !id) return null;
-  return { tool, identity, id };
-}
+const pickDays = (raw: string | undefined): SessionDays => DAY_OPTIONS.find((d) => String(d) === raw) ?? SESSION_DEFAULT_DAYS;
+
+const PROVIDER_FILTER_LABEL = "Provider";
 
 export function SessionsPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const treeQuery = useSessionTreeQuery(
-    searchParams.get("tool") ?? "",
-    searchParams.get("identity") ?? "",
-    parsedDays(searchParams.get("days")),
-    searchParams.get("show") !== "all",
-  );
+  const { chat: chatParam } = useParams<{ chat?: string }>();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const [raw, update] = useUrlState(SESSIONS_SCHEMA);
+  const state = useMemo(() => normaliseSessions(raw), [raw]);
+  const { tree: accounts } = useAccountTree();
+
+  // An old address (`?tool=`, `?show=all`, `?chat=`) is rewritten once, in place.
+  const oldChat = searchParams.get("chat");
+  const needsRewrite = raw.tool.length > 0 || raw.show !== "" || oldChat !== null;
+  useEffect(() => {
+    if (!needsRewrite) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("chat");
+    next.delete("tool");
+    next.delete("show");
+    if (state.provider.length > 0) next.set("provider", state.provider.join(","));
+    if (state.view === "all") next.set("view", "all");
+    const target = parseChatSegment(oldChat);
+    const path = target ? `/sessions/${chatSegment(target.tool, target.identity, target.id)}` : "/sessions";
+    const search = next.toString();
+    navigate({ pathname: path, search: search ? `?${search}` : "" }, { replace: true });
+  }, [needsRewrite, navigate, searchParams, state.provider, state.view, oldChat]);
+
+  const showAll = state.view === "all";
+  const days = state.days;
+  const chat = parseChatSegment(chatParam);
+  const match = useMemo(() => sessionMatcher(state, accounts), [state, accounts]);
+  const filtering = state.provider.length + state.identity.length + state.pool.length > 0;
+
+  // The server reads take one provider and one identity name. With several chosen, read all and filter here.
+  const picked = useMemo(() => {
+    const out = new Set(state.identity);
+    if (accounts) for (const t of expandSelection(accounts, { identity: [], pool: state.pool })) out.add(t);
+    return [...out];
+  }, [state.identity, state.pool, accounts]);
+  const tokenProviders = new Set(picked.filter((t) => t.includes(".")).map((t) => t.slice(0, t.indexOf("."))));
+  const tool = singleServerValue(state.provider.length > 0 ? state.provider : [...tokenProviders]);
+  const identity = picked.length === 1 ? picked[0]!.slice(picked[0]!.indexOf(".") + 1) : "";
+
+  const treeQuery = useSessionTreeQuery(tool, identity, days, !showAll);
   const identitiesQuery = useIdentitiesQuery();
 
-  const tool = searchParams.get("tool") ?? "";
-  const identity = searchParams.get("identity") ?? "";
-  const days = parsedDays(searchParams.get("days"));
-  // Default view = active sessions only; `?show=all` lists everything in the window.
-  const showAll = searchParams.get("show") === "all";
-  const chat = parseChat(searchParams.get("chat"));
+  const openChat = (node: SessionTreeNode) => navigate({ pathname: `/sessions/${chatSegment(node.tool, node.identity, node.id)}`, search: searchParams.toString() ? `?${searchParams.toString()}` : "" });
+  const closeChat = () => navigate({ pathname: "/sessions", search: searchParams.toString() ? `?${searchParams.toString()}` : "" });
+  const flip = useMemo(() => new Set(state.flip), [state.flip]);
+  const onFlip = (next: (current: string[]) => string[]) => update((cur) => ({ flip: next(cur.flip) }));
 
-  // Filters rewrite the URL in place (history REPLACE); opening a chat is
-  // content navigation and keeps a normal history entry.
-  const setParam = (key: string, value: string, replace = key !== "chat") => {
-    const next = new URLSearchParams(searchParams);
-    if (value.length > 0) next.set(key, value);
-    else next.delete(key);
-    setSearchParams(next, { replace });
-  };
-
-  const slices = treeQuery.data?.tools ?? [];
+  const slices = useMemo(() => (treeQuery.data?.tools ?? []).filter((x) => match(x.tool, x.identity)), [treeQuery.data, match]);
   const visible = useMemo(
     () =>
       [...slices].sort((a, b) => {
@@ -360,25 +361,8 @@ export function SessionsPage() {
     return [...names].sort();
   }, [effectiveColours, slices]);
 
-  const identityOptions = useMemo(() => {
-    const names = new Set<string>();
-    for (const registry of effectiveColours) {
-      if (tool && registry.toolName !== tool) continue;
-      // Retired identities cannot be launched or resumed: not offered as a filter.
-      for (const item of registry.identities) if (!isLeftOut(item)) names.add(item.name);
-    }
-    for (const slice of slices) {
-      if (tool && slice.tool !== tool) continue;
-      names.add(slice.identity);
-    }
-    return [...names].sort();
-  }, [effectiveColours, slices, tool]);
-
   const totalSessions = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.depth === 0).length, 0);
   const totalLive = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.inProgress).length, 0);
-
-  const openChat = (node: SessionTreeNode) => setParam("chat", `${node.tool}:${node.identity}:${node.id}`);
-  const closeChat = () => setParam("chat", "");
 
   return (
     <div className="space-y-5">
@@ -388,71 +372,42 @@ export function SessionsPage() {
         updatedAt={treeQuery.dataUpdatedAt}
       />
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Select value={tool} onValueChange={(v) => setParam("tool", v === "all" ? "" : v)}>
-          <SelectTrigger className="h-8 w-40 text-xs" aria-label="Tool">
-            <SelectValue placeholder="All tools" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" className="text-xs">
-              All tools
-            </SelectItem>
-            {toolOptions.map((name) => (
-              <SelectItem key={name} value={name} className="text-xs">
-                <ProviderLabel provider={name} />
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select value={identity} onValueChange={(v) => setParam("identity", v === "all" ? "" : v)}>
-          <SelectTrigger className="h-8 w-44 text-xs" aria-label="Identity">
-            <SelectValue placeholder="All identities" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" className="text-xs">
-              All identities
-            </SelectItem>
-            {identityOptions.map((name) => (
-              <SelectItem key={name} value={name} className="text-xs">
-                {name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+      <FilterBar
+        activeCount={state.provider.length + state.identity.length + state.pool.length + (showAll ? 1 : 0) + (days !== SESSION_DEFAULT_DAYS ? 1 : 0)}
+        onClear={() => update({ provider: [], tool: [], identity: [], pool: [], view: "active", show: "", days: SESSION_DEFAULT_DAYS })}
+      >
+        <MultiSelect label={PROVIDER_FILTER_LABEL} options={toolOptions.map((n) => ({ value: n, label: n }))} selected={state.provider} onChange={(v) => update({ provider: v, tool: [] })} allLabel="All providers" />
+        <IdentityTreeSelect tree={accounts} selection={{ identity: state.identity, pool: state.pool }} onChange={(sel) => update({ identity: sel.identity, pool: sel.pool })} />
         <Button
           variant={showAll ? "outline" : "default"}
           size="sm"
-          className="h-8 text-xs"
+          className="h-10 text-meta md:h-9"
           aria-pressed={!showAll}
-          onClick={() => setParam("show", showAll ? "" : "all")}
+          onClick={() => update({ view: showAll ? "active" : "all", show: "" })}
         >
           {showAll ? "Show active only" : "Active only"}
         </Button>
-        <Select value={String(days)} disabled={!showAll} onValueChange={(v) => setParam("days", v)}>
-          <SelectTrigger className="h-8 w-36 text-xs" aria-label="Lookback window">
-            <SelectValue placeholder="Window" />
-          </SelectTrigger>
-          <SelectContent>
-            {DAY_OPTIONS.map((option) => (
-              <SelectItem key={option} value={String(option)} className="text-xs">
-                Last {option} day{option === 1 ? "" : "s"}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {treeQuery.data ? (
-          <span className="ml-auto text-xs text-muted-foreground tabular-nums">
-            {totalSessions} session{totalSessions === 1 ? "" : "s"}
-            {totalLive > 0 ? `, ${totalLive} live` : ""} · {visible.length} identit{visible.length === 1 ? "y" : "ies"}
-          </span>
-        ) : null}
-      </div>
+        <MultiSelect
+          label="Window"
+          options={DAY_OPTIONS.map((d) => ({ value: String(d), label: `Last ${d} day${d === 1 ? "" : "s"}` }))}
+          selected={days === SESSION_DEFAULT_DAYS ? [] : [String(days)]}
+          onChange={(v) => update({ days: pickDays(v[v.length - 1]) })}
+          disabled={!showAll}
+          allLabel={`Last ${SESSION_DEFAULT_DAYS} days`}
+        />
+        <span className="ml-auto min-h-5 text-meta text-muted-foreground tabular-nums">
+          {treeQuery.data
+            ? `${totalSessions} session${totalSessions === 1 ? "" : "s"}${totalLive > 0 ? `, ${totalLive} live` : ""} · ${visible.length} identit${visible.length === 1 ? "y" : "ies"}`
+            : ""}
+        </span>
+      </FilterBar>
 
       <GatewaySessionsCard
         provider={tool}
         identity={identity}
         days={days}
         activeOnly={!showAll}
+        match={filtering ? match : undefined}
       />
 
       <h2 className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>
@@ -460,7 +415,7 @@ export function SessionsPage() {
       {treeQuery.isLoading && !treeQuery.data ? (
         <div className="space-y-4">
           {Array.from({ length: 3 }).map((_, i) => (
-            <div key={i} className="h-48 animate-pulse rounded-xl bg-muted" />
+            <Skeleton key={i} className="h-48 w-full rounded-xl" />
           ))}
         </div>
       ) : treeQuery.isError && !treeQuery.data ? (
@@ -482,12 +437,14 @@ export function SessionsPage() {
               slice={slice}
               colour={colourFor(slice.tool, slice.identity)}
               onOpen={openChat}
+              flip={flip}
+              onFlip={onFlip}
             />
           ))}
         </div>
       )}
 
-      <TranscriptArchivePanel tool={tool} identity={identity} days={days} />
+      <TranscriptArchivePanel tool={tool} identity={identity} days={days} match={filtering ? match : undefined} />
 
       {chat ? (
         <SessionChat
@@ -498,11 +455,6 @@ export function SessionsPage() {
       ) : null}
     </div>
   );
-}
-
-function parsedDays(raw: string | null): number {
-  const n = Number.parseInt(raw ?? "", 10);
-  return (DAY_OPTIONS as readonly number[]).includes(n) ? n : DEFAULT_DAYS;
 }
 
 export default SessionsPage;
