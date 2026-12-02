@@ -2,7 +2,7 @@ import { CreditCard } from "lucide-react";
 import type * as React from "react";
 import { Link } from "react-router-dom";
 
-import { AccountLine } from "@/components/account-line";
+import { AccountLine, AccountWarnings } from "@/components/account-line";
 import { AutoResetMemberClaim } from "@/components/auto-reset-control";
 import { AuthStateBadge, ToolBadge } from "@/components/badges";
 import { IdentityColourPicker } from "@/components/identity-colour-picker";
@@ -18,6 +18,7 @@ import { accountPath } from "@/features/accounts/paths";
 import { useAccountRefresh } from "@/features/accounts/refresh-context";
 import { ResetCreditsDetail } from "@/features/accounts/reset-credits";
 import { visibleResetLines } from "@/features/accounts/reset-lines";
+import { supportsFix } from "@/lib/api";
 import { creditsNote } from "@/lib/credits-note";
 import { relTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -236,7 +237,39 @@ function ColourDot({ account }: { account: Account }) {
   );
 }
 
-/** The limit windows of a compact card: one bar each. Notes, overage, holds and credits stay in the detail. */
+/** Active alerts and extra usage on one limit row of a compact card. Renders nothing when none are present. */
+function CompactRowExtras({ result }: { result: ToolLimitResult }) {
+  const unavailable = result.status === "unavailable" || result.status === "pending";
+  const cachedError = result.status === "cached" && result.error ? result.error : null;
+  const note = result.note && !unavailable ? result.note : null;
+  const codexExtra = result.toolName === "codex" && !unavailable && result.extraUsage ? result.extraUsage : null;
+  const geminiExtra = result.toolName === "gemini" && !unavailable && result.extraUsage ? result.extraUsage : null;
+  const overage = result.overage ?? null;
+  const holds = result.holds?.length ? result.holds : null;
+  if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds) return null;
+  return (
+    <>
+      {cachedError ? <p className="text-xs text-muted-foreground">{cachedError}</p> : null}
+      {note ? <p data-slot="limits-note" className="text-xs text-amber-600 dark:text-amber-400">{note}</p> : null}
+      {overage ? <OverageBlock overage={overage} /> : null}
+      {codexExtra ? (
+        <div className="flex items-start gap-2 text-xs text-muted-foreground">
+          <CreditCard aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+          <span>{creditsNote(codexExtra)}</span>
+        </div>
+      ) : null}
+      {geminiExtra ? (
+        <div className="flex items-start gap-2 text-xs text-muted-foreground" data-slot="gemini-credits">
+          <CreditCard aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+          <span>{geminiExtra.label}</span>
+        </div>
+      ) : null}
+      {holds ? <HoldList holds={holds} /> : null}
+    </>
+  );
+}
+
+/** The limit windows of a compact card: one bar each, plus active notes, overage, holds, reset credits and last claim when present. */
 function CompactLimits({ account, state }: { account: Account; state: SectionState }) {
   if (state === "loading") return <CompactSkeleton />;
   const lines = visibleResetLines(account);
@@ -261,7 +294,19 @@ function CompactLimits({ account, state }: { account: Account; state: SectionSta
       ) : (
         <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
       )}
-      {lines.compact ? <p data-slot="reset-credit-summary" className="text-caption text-muted-foreground">{lines.compact}</p> : null}
+      {account.limits.map((row, index) => <CompactRowExtras key={`${row.provider}/${index}`} result={row} />)}
+      {lines.credits.length > 0 ? (
+        <>
+          <Separator />
+          <ResetCreditsDetail account={account} />
+        </>
+      ) : null}
+      {lines.lastClaim ? (
+        <>
+          <Separator />
+          <AutoResetMemberClaim claim={lines.lastClaim} />
+        </>
+      ) : null}
     </div>
   );
 }
@@ -281,9 +326,9 @@ function CompactSkeleton() {
 
 /**
  * One account for every view: name and colour, provider, login state, limit windows, reset credits and the actions.
- * `variant="compact"` (the list views) shows the name, colour, provider, login state, one bar per window, at most one reset
- * credit line and the primary action with the menu. `variant="full"` (the detail) adds auth and renewal, notes, overage, holds,
- * the per-credit detail and the last claim.
+ * `variant="compact"` (the list views) shows the name, colour, provider, login state, one bar per window, the reset
+ * credits detail when the account has credits, and the primary action with the menu. `variant="full"` (the detail)
+ * adds auth and renewal, notes, overage, holds and the last claim.
  * `embedded` drops the card frame and the name, for a row inside an identity group.
  * `search` keeps the filters of the page on the link to the detail.
  */
@@ -298,6 +343,9 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
   const refresh = useAccountRefresh();
   const compact = variant === "compact";
   const result = account.primaryLimit;
+  const authEntry = account.auth?.entry ?? null;
+  const hasApiKeyAction = authEntry !== null && (supportsFix(authEntry, "subq-key") || supportsFix(authEntry, "zai-key") || supportsFix(authEntry, "bedrock-key"));
+  const hasAccountWarning = Boolean(account.accountInfo?.mismatch || (account.accountInfo?.sharedWith?.length ?? 0) > 0);
   const frame = (children: React.ReactNode) => embedded ? (
     <div data-key={account.key} data-slot="account-row" className={cn(compact ? "space-y-3 py-3 first:pt-0 last:pb-0" : "space-y-4 py-4 first:pt-0 last:pb-0", account.leftOut && "opacity-70")}>{children}</div>
   ) : (
@@ -323,7 +371,7 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <ResetLogLink identity={account.name} />
+            {account.provider === "claude" || account.provider === "codex" ? <ResetLogLink identity={account.name} /> : null}
             <RefreshButton
               label={`Refresh ${account.name}`}
               busy={refresh.isRefreshing(account.provider, account.name)}
@@ -352,11 +400,18 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             <Badge variant="secondary" title={`Member of ${account.pools.join(", ")}`}>Pool member</Badge>
           ) : null}
           {embedded && account.label !== account.name ? <span className="min-w-0 break-all text-caption text-muted-foreground">{account.label}</span> : null}
-          {compact && account.attention && sections.login !== "loading" ? (
-            <div className="ml-auto"><LoginActions account={account} primary /></div>
+          {compact && (account.attention || hasApiKeyAction) && sections.login !== "loading" ? (
+            <div className="ml-auto"><LoginActions account={account} align="end" /></div>
           ) : null}
         </div>
-        {compact ? null : (
+        {compact ? (
+          <>
+            {hasAccountWarning ? <div className="mt-1 space-y-0.5 text-xs"><AccountWarnings account={account.accountInfo} /></div> : null}
+            {account.auth?.error ? (
+              <p data-slot="auth-error" className="mt-1 break-words text-xs text-destructive" title={account.auth.error}>{account.auth.error}</p>
+            ) : null}
+          </>
+        ) : (
           <>
             {account.accountInfo ? <div className="mt-1"><AccountLine account={account.accountInfo} /></div> : null}
             <CardDescription className="mt-1 text-meta">

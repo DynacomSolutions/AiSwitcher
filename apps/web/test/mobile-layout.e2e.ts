@@ -485,7 +485,7 @@ function compactCheck(prefix: string): { cards: number; windows: number; summari
   const cards = [...document.querySelectorAll<HTMLElement>(`main [data-slot=card][data-key^="${prefix}"]`)];
   for (const card of cards) {
     const key = card.getAttribute("data-key")!;
-    summaries[key] = card.querySelector("[data-slot=reset-credit-summary]")?.textContent?.trim() ?? null;
+    summaries[key] = card.querySelector("[data-slot=reset-credits]")?.textContent?.trim() ?? null;
     const cardBox = card.getBoundingClientRect();
     for (const row of card.querySelectorAll<HTMLElement>("[data-slot=compact-window]")) {
       windows++;
@@ -503,7 +503,7 @@ function compactCheck(prefix: string): { cards: number; windows: number; summari
     }
     // The detail of the old card is gone from the list.
     const t = card.innerText;
-    for (const gone of ["Last renewal", "Next renewal", "Renewed by", "Detail and last error", "Last automatic reset", "Captured", "Reset credits ("]) {
+    for (const gone of ["Last renewal", "Next renewal", "Renewed by", "Detail and last error", "Captured"]) {
       if (t.includes(gone)) problems.push(`the list card still shows "${gone}"`);
     }
   }
@@ -726,10 +726,10 @@ for (const vp of VIEWPORTS) {
         const detail = JSON.stringify({ ...m, text: undefined });
         expect(m.problems, detail).toEqual([]);
         expect(m.windows, detail).toBe(4);
-        // Only the types that the account has: the long plan has a Full and a Fable credit, the short plan none, so it has no line.
-        expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"], detail).toBe("Reset credits: 1 Full, 1 Fable only");
+        // Only the types that the account has: the long plan has a Full and a Fable credit, the short plan none, so it has no reset block.
+        expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"], detail).toContain("Reset credits (2)");
+        expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"], detail).toContain("Use reset");
         expect(m.summaries["claude/SYNTHETIC_FIXTURE-short-plan"], detail).toBeNull();
-        expect(m.text).not.toContain("Reset credits (");
         expect(m.text).not.toContain("No reset credits");
         if (evidence) {
           await mkdir(evidence, { recursive: true });
@@ -761,16 +761,17 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        // The list: one summary line for an account with credits, none for an account without, and no spend button.
+        // The list: reset credit detail and spend button for accounts with credits, none for accounts without.
         await open("/identities?provider=codex");
-        await waitFor("Codex compact cards", 10_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] [data-slot=reset-credit-summary]')`));
+        await waitFor("Codex compact cards", 10_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] [data-slot=reset-credits]')`));
         const list = await page.eval<Record<string, string | null>>(`(${compactCheck.toString()})("codex/SYNTHETIC_FIXTURE-").summaries`);
-        expect(list["codex/SYNTHETIC_FIXTURE-codex-credit"]).toBe("Reset credits: 2 Full");
-        expect(list["codex/SYNTHETIC_FIXTURE-codex-other-credit"]).toBe("Reset credits: 5 Reset credit");
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-credit"]).toContain("Reset credits (2)");
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-credit"]).toContain("Use reset");
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-other-credit"]).toContain("Reset credits (5)");
         expect(list["codex/SYNTHETIC_FIXTURE-codex-zero"]).toBeNull();
         expect(list["codex/SYNTHETIC_FIXTURE-codex-unknown"]).toBeNull();
         expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('No reset credits available')`)).toBe(false);
-        expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label^="Use reset on"]').length`)).toBe(0);
+        expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] button[aria-label^="Use reset on"]').length`)).toBe(1);
 
         // The detail of an account with two credits: the count, each expiry and the kind badge.
         await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
@@ -1117,7 +1118,9 @@ describe("1280x900", () => {
       const m = await page.eval<ReturnType<typeof compactCheck>>(`(${compactCheck.toString()})("claude/SYNTHETIC_FIXTURE-")`);
       expect(m.problems, JSON.stringify({ ...m, text: undefined })).toEqual([]);
       expect(m.windows).toBe(4);
-      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toBe("Reset credits: 1 Full, 1 Fable only");
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toContain("Reset credits (2)");
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toMatch(/expires|expired/);
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toContain("Use reset");
       expect(m.summaries["claude/SYNTHETIC_FIXTURE-short-plan"]).toBeNull();
       if (evidence) {
         await mkdir(evidence, { recursive: true });
@@ -1168,7 +1171,7 @@ describe("1280x900", () => {
     try {
       await open("/identities?provider=codex");
       const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
-      await waitFor("OpenAI cards", 8_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] [data-slot=reset-credit-summary]')`));
+      await waitFor("OpenAI cards", 8_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] [data-slot=reset-credits]')`));
       // Each synthetic account has one card with one refresh button. The registry accounts of the daemon have cards too.
       const cards = await page.eval<number>(`[...document.querySelectorAll('main [data-slot="card"][data-key^="codex/SYNTHETIC_FIXTURE-"]')].filter(card => card.querySelectorAll('button[aria-label^="Refresh SYNTHETIC_FIXTURE-"]').length === 1).length`);
       expect(cards).toBeGreaterThanOrEqual(8);
@@ -1282,14 +1285,17 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       await writeFile(join(evidence, `${viewport.width}-auto-reset-${label}-verified.png`), await page.screenshot());
     };
     try {
-      // The list no longer shows the last claim: it moved to the detail of an account, and only an account that has one shows it.
+      // Only an account whose pool made a claim shows it on its compact card. Accounts without one stay clean.
       await open("/identities?provider=codex");
       await waitForButton(selector("codex", codexPool));
-      expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('Last automatic reset')`)).toBe(false);
+      expect(await page.eval<boolean>(`document.querySelector('main [data-key="codex/${unknown}"]')?.innerText.includes('Last automatic reset: unknown') ?? false`)).toBe(true);
+      for (const name of [stale, zero, positive]) {
+        expect(await page.eval<boolean>(`document.querySelector('main [data-key="codex/${name}"]')?.innerText.includes('Last automatic reset') ?? false`), name).toBe(false);
+      }
       expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(anyIdentityControl)})`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=card] button[aria-label*="automatic resets for"]')`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=pool-group] ${selector("codex", codexPool)}')`)).toBe(true);
-      expect(await page.eval<boolean>(`!!document.querySelector('main button[aria-label="Use reset on ${positive}"]')`)).toBe(false);
+      expect(await page.eval<boolean>(`!!document.querySelector('main button[aria-label="Use reset on ${positive}"]')`)).toBe(true);
       await checkWidth();
 
       // An account whose pool made a claim shows it on its detail. It has no on or off control.
@@ -1465,7 +1471,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     };
     try {
       await open("/identities?provider=codex");
-      await waitText("Reset credits: 2 Full");
+      await waitText("Reset credits (2)");
       await waitText("70%");
       await page.eval("document.fonts.ready.then(() => true)");
       const before = await measure();
@@ -1491,7 +1497,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
         window.__aisLive.send('change', ['limits', 'auto-reset']);
       })()`);
       await waitText("50%");
-      await waitText("Reset credits: 1 Full");
+      await waitText("Reset credits (1)");
       expect(await page.eval("window.__aisLive.calls['/api/limits']")).toBe(2);
       expect(await page.eval("window.__aisLive.calls['/api/limits/auto-reset']")).toBe(2);
       expect(await page.eval("window.__aisLive.calls['/api/pools/usage']")).toBe(1);
