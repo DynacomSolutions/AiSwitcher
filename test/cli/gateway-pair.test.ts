@@ -6,7 +6,7 @@ import { createAdminApp } from "../../src/gateway/admin.ts";
 import { createGatewayApp } from "../../src/gateway/app.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { renderQr } from "../../src/cli/gateway/qr-terminal.ts";
-import { listenOnAddresses, pairLan, pairRemote, runGatewayPairCommand, type PairCliDeps, type PushHandler } from "../../src/cli/gateway/pair.ts";
+import { acceptsAnswer, listenOnAddresses, pairLan, pairRemote, runGatewayPairCommand, type PairCliDeps, type PushHandler } from "../../src/cli/gateway/pair.ts";
 import { runGatewayCommand } from "../../src/cli/gateway/dispatch.ts";
 import { CliUsageError } from "../../src/cli/errors.ts";
 import { generateKeyPair, keyText, lanSasCode, newNonce, sealGrant, sasCode } from "../../src/pair/crypto.ts";
@@ -60,6 +60,7 @@ function deps(over: Partial<PairCliDeps> = {}): PairCliDeps {
       nowMs += ms;
     },
     confirm: async () => true,
+    existing: async () => ({}),
     save: async (url, token) => {
       const { defaultSave } = await import("../../src/cli/gateway/pair.ts");
       return defaultSave(url, token, secretsPath);
@@ -199,6 +200,7 @@ describe("ais gateway pair: LAN mode", () => {
     expect(codeShown()).toBe(lanSasCode(p.pub, p.nonce, result.sealed.epk));
     expect(codeShown()).not.toBe(lanSasCode(p.pub, p.nonce, keyText(generateKeyPair().pub)));
     expect(confirmed[0]).toContain(codeShown());
+    expect(confirmed[0]).toContain("Type the verification code");
     const secrets = saved();
     expect(secrets.AIS_GATEWAY_DEVICE_TOKEN).toBe(result.token);
     expect(secrets.AIS_GATEWAY_PROXY_URL).toBe(GATEWAY_URL);
@@ -261,6 +263,142 @@ describe("ais gateway pair: LAN mode", () => {
     expect((await outcome)?.message).toMatch(/refused/);
     expect(() => readFileSync(secretsPath)).toThrow();
     expect(lines.join("\n")).toContain("Revoke the device lan-box-abc123");
+  });
+
+  test("the confirm prompt needs the typed code or y: Enter alone, n and noise refuse", async () => {
+    const accepted: string[][] = [];
+    let handler!: PushHandler;
+    const d = deps({
+      listen: async (ips, port, h) => {
+        handler = h;
+        return { port: 40555, ips, close: async () => {} };
+      },
+      confirm: async (_q, a) => {
+        accepted.push([...a]);
+        return false;
+      },
+    });
+    const running = pairLan("Phone", 0, 120, false, d);
+    const outcome = running.then(() => undefined, (e: Error) => e);
+    await Bun.sleep(5);
+    consolePush(handler);
+    await outcome;
+    expect(accepted[0]).toEqual([codeShown(), "y", "yes"]);
+    // The default reader: only a typed code or y counts.
+    expect(acceptsAnswer("", accepted[0]!)).toBe(false);
+    expect(acceptsAnswer("   ", accepted[0]!)).toBe(false);
+    expect(acceptsAnswer("n", accepted[0]!)).toBe(false);
+    expect(acceptsAnswer("sure", accepted[0]!)).toBe(false);
+    expect(acceptsAnswer("123456 ", ["123456", "y"])).toBe(true);
+    expect(acceptsAnswer(" Y ", accepted[0]!)).toBe(true);
+    expect(acceptsAnswer("yes", accepted[0]!)).toBe(true);
+  });
+
+  test("a refused grant is revoked on the gateway when that works, and the console is named when not", async () => {
+    let handler!: PushHandler;
+    const calls: string[] = [];
+    const d = deps({
+      listen: async (ips, port, h) => {
+        handler = h;
+        return { port: 40555, ips, close: async () => {} };
+      },
+      confirm: async () => false,
+      fetch: (async (url: string) => {
+        calls.push(url);
+        return new Response("{}", { status: 200 });
+      }) as never,
+    });
+    const running = pairLan("Phone", 0, 120, false, d);
+    const outcome = running.then(() => undefined, (e: Error) => e);
+    await Bun.sleep(5);
+    consolePush(handler);
+    await outcome;
+    expect(calls).toEqual([`${GATEWAY_URL}/api/device/revoke`]);
+    expect(lines.join("\n")).toContain("The device lan-box-abc123 is revoked");
+  });
+
+  test("a different existing gateway URL is warned about and replaced only after an explicit y", async () => {
+    const run = async (answer: boolean) => {
+      let handler!: PushHandler;
+      const asked: Array<{ q: string; a: string[] }> = [];
+      lines.length = 0;
+      const d = deps({
+        listen: async (ips, port, h) => {
+          handler = h;
+          return { port: 40555, ips, close: async () => {} };
+        },
+        existing: async () => ({ proxyUrl: "https://old-gateway.example.org" }),
+        confirm: async (q, a) => {
+          asked.push({ q, a: [...a] });
+          // The first question is the code, the second the replacement.
+          return asked.length === 1 ? true : answer;
+        },
+        fetch: (async () => new Response("{}", { status: 200 })) as never,
+      });
+      const running = pairLan("Phone", 0, 120, false, d);
+      const outcome = running.then(() => undefined, (e: Error) => e);
+      await Bun.sleep(5);
+      consolePush(handler);
+      return { err: await outcome, asked };
+    };
+    const refused = await run(false);
+    expect(refused.err?.message).toMatch(/existing gateway was kept/);
+    expect(refused.asked[1]!.a).toEqual(["y", "yes"]);
+    expect(lines.join("\n")).toContain("https://old-gateway.example.org");
+    expect(lines.join("\n")).toContain(GATEWAY_URL);
+    expect(() => readFileSync(secretsPath)).toThrow();
+    const accepted = await run(true);
+    expect(accepted.err).toBeUndefined();
+    expect(saved().AIS_GATEWAY_PROXY_URL).toBe(GATEWAY_URL);
+  });
+
+  test("the same gateway URL needs no second question", async () => {
+    let handler!: PushHandler;
+    let asked = 0;
+    const d = deps({
+      listen: async (ips, port, h) => {
+        handler = h;
+        return { port: 40555, ips, close: async () => {} };
+      },
+      existing: async () => ({ proxyUrl: `${GATEWAY_URL}/` }),
+      confirm: async () => (asked++, true),
+    });
+    const running = pairLan("Phone", 0, 120, false, d);
+    await Bun.sleep(5);
+    consolePush(handler);
+    await running;
+    expect(asked).toBe(1);
+  });
+
+  test("pairing again revokes the old device binding with the old token, and says how when that fails", async () => {
+    const run = async (revokeStatus: number) => {
+      let handler!: PushHandler;
+      const calls: Array<{ url: string; auth: string | null }> = [];
+      lines.length = 0;
+      const d = deps({
+        listen: async (ips, port, h) => {
+          handler = h;
+          return { port: 40555, ips, close: async () => {} };
+        },
+        existing: async () => ({ proxyUrl: GATEWAY_URL, deviceToken: generateToken().token }),
+        fetch: (async (url: string, init?: RequestInit) => {
+          calls.push({ url, auth: new Headers(init?.headers).get("authorization") });
+          return new Response("{}", { status: revokeStatus });
+        }) as never,
+      });
+      const running = pairLan("Phone", 0, 120, false, d);
+      await Bun.sleep(5);
+      consolePush(handler);
+      await running;
+      return calls;
+    };
+    const ok = await run(200);
+    expect(ok).toHaveLength(1);
+    expect(ok[0]!.url).toBe(`${GATEWAY_URL}/api/device/revoke`);
+    expect(ok[0]!.auth).toMatch(/^Bearer aisg_/);
+    expect(lines.join("\n")).toContain("previous device binding on that gateway is revoked");
+    await run(401);
+    expect(lines.join("\n")).toContain("Revoke it in the console");
   });
 
   test("closes the listener when the wait ends", async () => {

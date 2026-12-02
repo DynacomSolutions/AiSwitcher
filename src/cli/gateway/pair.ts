@@ -6,7 +6,7 @@ import { openGrant, generateKeyPair, keyText, newNonce, lanSasCode, PairCryptoEr
 import { LAN_PUSH_PATH, PAIR_CGNAT_ENV, pickLanAddresses } from "../../pair/lan-target.ts";
 import { encodePayload, LAN_PORT_MAX, LAN_PORT_MIN, validGatewayUrl } from "../../pair/payload.ts";
 import { parseToken } from "../../gateway/tokens.ts";
-import { appendSecretsFile, defaultSecretsPath } from "./secrets-file.ts";
+import { appendSecretsFile, defaultSecretsPath, readSecretsKey } from "./secrets-file.ts";
 import { renderQr } from "./qr-terminal.ts";
 
 /** `ais gateway pair`: pairs this machine with a gateway without any setup on the gateway side (docs/agents/gateway.md, "Device pairing"). */
@@ -24,8 +24,10 @@ export interface PairCliDeps {
   out: (line: string) => void;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
-  /** Asks the person to compare the code. True on Enter, false when they refuse. */
-  confirm: (question: string) => Promise<boolean>;
+  /** Asks the person to type one of `accepted` (compared without case and outer spaces). True only on such an answer; an empty line, anything else and a closed input refuse. */
+  confirm: (question: string, accepted: readonly string[]) => Promise<boolean>;
+  /** The gateway URL and device token that this machine already holds (the secrets file, else the environment). */
+  existing: () => Promise<{ proxyUrl?: string; deviceToken?: string }>;
   /** Writes the two secrets (mode 0600). Returns the file path. */
   save: (proxyUrl: string, deviceToken: string) => Promise<string>;
   /** The private LAN addresses of this machine that may go in a QR. */
@@ -51,13 +53,19 @@ export async function defaultSave(proxyUrl: string, deviceToken: string, secrets
   return path;
 }
 
-function readLine(question: string): Promise<boolean> {
+/** True only when the typed line is one of `accepted`: Enter alone never confirms. */
+export const acceptsAnswer = (typed: string, accepted: readonly string[]): boolean => {
+  const t = typed.trim().toLowerCase();
+  return t !== "" && accepted.some((a) => a.toLowerCase() === t);
+};
+
+function readLine(question: string, accepted: readonly string[]): Promise<boolean> {
   process.stdout.write(`${question} `);
   return new Promise((resolve) => {
     const onData = (chunk: Buffer): void => {
       process.stdin.off("data", onData);
       process.stdin.pause();
-      resolve(!/^\s*(n|no)\b/i.test(chunk.toString("utf8")));
+      resolve(acceptsAnswer(chunk.toString("utf8").split("\n")[0] ?? "", accepted));
     };
     process.stdin.once("end", () => resolve(false));
     process.stdin.on("data", onData);
@@ -119,6 +127,15 @@ export async function listenOnAddresses(ips: string[], port: number, handler: Pu
   };
 }
 
+/** What this machine holds already: the secrets file, then (for the default file only) the environment that loaded it. */
+export async function readExisting(secretsPath?: string): Promise<{ proxyUrl?: string; deviceToken?: string }> {
+  const env = secretsPath === undefined ? process.env : {};
+  const path = secretsPath ?? defaultSecretsPath();
+  const proxyUrl = (await readSecretsKey(PROXY_URL_KEY, path)) ?? env[PROXY_URL_KEY];
+  const deviceToken = (await readSecretsKey(DEVICE_TOKEN_KEY, path)) ?? env[DEVICE_TOKEN_KEY];
+  return { ...(proxyUrl ? { proxyUrl } : {}), ...(deviceToken ? { deviceToken } : {}) };
+}
+
 const defaultDeps = (): PairCliDeps => ({
   fetch,
   out: (line) => console.info(line),
@@ -126,6 +143,7 @@ const defaultDeps = (): PairCliDeps => ({
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   confirm: readLine,
   save: defaultSave,
+  existing: () => readExisting(),
   addresses: () => pickLanAddresses(process.env[PAIR_CGNAT_ENV]?.trim() === "1"),
   listen: listenOnAddresses,
 });
@@ -162,10 +180,43 @@ function timeoutSeconds(flag: string | undefined): number {
   return n;
 }
 
+const sameUrl = (a: string, b: string): boolean => a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+
+/** A device gives up its own binding with its own token. Best effort: false on any failure. */
+async function revokeSelf(deps: PairCliDeps, gateway: string, token: string): Promise<boolean> {
+  if (!validGatewayUrl(gateway)) return false;
+  try {
+    const res = await deps.fetch(`${gateway.replace(/\/+$/, "")}/api/device/revoke`, { method: "POST", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Ends the binding of a grant that this machine refuses, so it does not stay usable. Says how to do it by hand when that fails. */
+async function discardGrant(deps: PairCliDeps, grant: Grant): Promise<void> {
+  if (await revokeSelf(deps, grant.gateway, grant.token)) deps.out(`Refused. Nothing was saved. The device ${grant.device} is revoked.`);
+  else deps.out(`Refused. Nothing was saved. Revoke the device ${grant.device} in the console.`);
+}
+
 async function finish(deps: PairCliDeps, grant: Grant): Promise<void> {
+  const before = await deps.existing();
+  // Replacing the gateway address changes where every ais command on this machine goes: ask first, in words.
+  if (before.proxyUrl !== undefined && !sameUrl(before.proxyUrl, grant.gateway)) {
+    deps.out(`This machine already uses ${PROXY_URL_KEY}=${before.proxyUrl}. Pairing would replace it with ${grant.gateway}.`);
+    if (!(await deps.confirm("Type y to replace it, or anything else to keep the current gateway:", ["y", "yes"]))) {
+      await discardGrant(deps, grant);
+      throw new Error("pairing refused: the existing gateway was kept");
+    }
+  }
   const path = await deps.save(grant.gateway, grant.token);
   // No secret is printed: the device name and the file only.
   deps.out(`Paired as ${grant.device}. Saved ${PROXY_URL_KEY} and ${DEVICE_TOKEN_KEY} to ${path}.`);
+  // The old device token is replaced, not revoked, by the save: end its binding so it does not stay usable.
+  if (before.deviceToken !== undefined && before.deviceToken !== grant.token && before.proxyUrl !== undefined) {
+    if (await revokeSelf(deps, before.proxyUrl, before.deviceToken)) deps.out("The previous device binding on that gateway is revoked.");
+    else deps.out(`The previous device binding on ${before.proxyUrl} could not be revoked from here (it may be revoked already). Revoke it in the console, from the device list.`);
+  }
 }
 
 /** The remote mode: the gateway is named, the console approves in the browser, and this process polls for the sealed grant. */
@@ -249,8 +300,9 @@ export async function pairLan(label: string, port: number, timeoutS: number, inv
     if (got instanceof Error) throw got;
     const sas = lanSasCode(pub, nonce, got.epk);
     deps.out(`Verification code: ${sas}`);
-    if (!(await deps.confirm(`Does the console show the same verification code ${sas} after the push? Press Enter to save, or type n to refuse:`))) {
-      deps.out(`Refused. Nothing was saved. Revoke the device ${got.grant.device} in the console.`);
+    // Enter alone never confirms: the person types the code the console shows (or y after comparing), so a stray key press cannot pair.
+    if (!(await deps.confirm(`Type the verification code ${sas} as the console shows it (or y if both match) to save, anything else refuses:`, [sas, "y", "yes"]))) {
+      await discardGrant(deps, got.grant);
       throw new Error("pairing refused");
     }
     await finish(deps, got.grant);
@@ -261,7 +313,7 @@ export async function pairLan(label: string, port: number, timeoutS: number, inv
 
 export async function runGatewayPairCommand(flags: ParsedArgs["flags"], deps: Partial<PairCliDeps> & { secretsPath?: string } = {}): Promise<void> {
   const { secretsPath, ...hooks } = deps;
-  const merged: PairCliDeps = { ...defaultDeps(), ...(secretsPath ? { save: (u: string, t: string) => defaultSave(u, t, secretsPath) } : {}), ...hooks };
+  const merged: PairCliDeps = { ...defaultDeps(), ...(secretsPath ? { save: (u: string, t: string) => defaultSave(u, t, secretsPath), existing: () => readExisting(secretsPath) } : {}), ...hooks };
   const gateway = stringFlag(flags, "gateway");
   const label = (stringFlag(flags, "label") ?? "").trim() || "cli-device";
   if (label.length > 80) throw new CliUsageError("--label must be at most 80 characters");
