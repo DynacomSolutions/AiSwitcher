@@ -659,6 +659,7 @@ group: every row and every stat shows at its real size.
 | `agents` | Running agents, counted from the gateway session ledger (`gateway` of `/api/processes`; link `/dashboard`). The summary gives the count and the rule, for example `12 agents running (gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id)`; `No agents running (...)` for none. A stat per provider. One row per running agent, so the row count is the total: `label` and `tool` the provider, `detail` `pool / account`, the account alone for a pinned agent, or `account (route unknown)`, `value` the age of the session; row fields `pool` (the AIS pool name, never the gateway app name: null for a pinned app, and null for a pool app whose pool name is unknown, and `route` tells these apart; when the provider has several live pools, the pool that holds the account that served the row, else the live pool names joined with `, `), `identity` and `activeIdentity` (the account that served the latest request; null when the route is unknown, so a reader shows the agent as not reported and never as direct), `identitySource` (`gateway-session`, or `gateway-ledger` for an agent with no session id, or `pod-idle` for a running agent pod that sent no request in the window: `activeIdentity` is null and `identities` is empty and `lastRequest` is `-`; a pool agent has `identity` null and the identity the pod started with in `sessionIdentity`, a pinned agent has it as `identity`), `identities` (accounts with turns and tokens), `app`, `provider`, `route` and `lastRequest`. When the admin cut its session list, each agent that `total` counts but the list lacks has a row with `identitySource` `gateway-truncated` and no pool or account. These rows stop at 200; the summary then says `rows capped: 200 of <total> agents listed`. The summary also ends with the `gateway.notes` of the count, joined by `; ` (for example a failed pod list or an unreadable app list). A `tables` entry "Agents" has one row per agent with the columns app, provider, pool, identity, tool, identitySource, accounts, age and lastSeen. No process of the console node is listed or counted. When the ledger cannot be read, the panel has status `crit`, the summary `Agent count unavailable: <reason>`, no stats and one row `Gateway sessions` with value `error`. It is never a count of 0. | 60 |
 | `gateway-usage` | Gateway tokens per app and provider over 7 days (from `/api/gateway/usage`; panel link `/gateway-apps`, because the proxy owns `/gateway/`). Status `unknown` when the gateway is not configured. There is no `series`, because the source has no daily points. | 300 |
 | `claude-swap` | Claude swap pool members with their highest 5-hour or weekly use (from `/api/claude-swap`). A member without direct usage takes the figure from the limits data of the same Claude identity, and the row detail names the window. Per-model windows are ignored. A member with no data is `unknown`, and the detail gives the usage status word. | 300 |
+| `pools` | Pool members across all providers (Claude, Codex, Google One AI, and other pool-enabled providers) with their worst limit window from `/api/limits`. Each row carries `meta` (`pool`, `provider`, `tool`, `identity`, `active`, `allowed`) so dashboards can group by pool, provider, and identity. | 300 |
 | `spend-guard` | Budget use per account (from `/api/spend-guard`). Rows carry identity names only. Status `unknown` when the scheduler is not running. | 300 |
 
 There is no `errors` panel, because the console keeps no list of recent
@@ -990,8 +991,7 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
                "model": [0], "source": [0], "costKind": [0],
                "input": [10], "output": [5], "cacheRead": [0], "cacheWrite": [0],
                "reasoning": [0], "messages": [1], "cost": [0.02] },
-  "errors": [{ "source": "host", "provider": "openai", "identity": "x", "message": "..." }],
-  "notices": [{ "kind": "no-day-split", "source": "host", "provider": "aws-bedrock", "identity": "y", "message": "..." }]
+  "errors": [{ "source": "host", "provider": "openai", "identity": "x", "message": "..." }]
 }
 ```
 
@@ -1022,13 +1022,9 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
 - Size rule. When the all-time cube passes 200,000 rows, rows older than 180 days
   go out at week grain. `segments` lists each part with its `grain`. A client
   that buckets by day must treat a week row as one coarse bucket.
-- `errors` holds one row per failed source: a failed per-day gateway read and a
-  host source that failed or is still pending. A failure is never a zero row.
-- `notices` holds facts that are not failures. Today one kind exists:
-  `no-day-split`, a source that has totals but no per-day split (for example AWS
-  Bedrock or an OpenAI source). It is a design limit. Its usage is in
-  `/api/usage` and not in the day series. A client says this plainly and never
-  counts it as a read failure. The row names `provider` and `identity`.
+- `errors` holds one row per failed source: a failed per-day gateway read, a
+  host source that failed or is still pending, and a source with no per-day
+  split. A failure is never a zero row.
 
 ### Usage breakdown
 
@@ -1289,8 +1285,10 @@ Active and historical agent sessions from the gateway session ledger (admin
 transcript of an agent that runs in another pod, so the ledger is the list. `days` is the
 lookback (default 7, clamped to 1 to 30). `active=1` keeps the sessions with a request in
 the agent window (`rule`, 10 minutes, the same window as the running-agent count). The list holds sessions with an id only. An agent with no session id is in the running-agent count of `/api/processes` and not in this list.
-`provider` filters by provider; `identity` matches the account that served the latest
-request or any account that served the session.
+`provider` and `identity` take comma lists (`provider=claude,codex`,
+`identity=claude.alice,bob`). A session matches when its provider is in the list and the account that
+served its latest request, or any account that served it, is in the list. An entry of `identity` is a bare
+account name or a tree token `<provider>.<name>`. One value is a list of one, so old addresses still work.
 
 ```jsonc
 {
@@ -1323,7 +1321,9 @@ console does not serve it in this release. Every row has `transcript` with `stat
 `not-served`, `node` (the node when the ledger names one, else `null`) and `note`, exactly
 `transcript on node <node>: not served yet` (`unknown node` when `node` is `null`). The gateway
 admin does not report a node today; the console reads an optional `node` string on a session
-when the admin sends one.
+when the admin sends one. The WebUI does not print this note on every row: it joins each row to
+`GET /api/transcripts/sessions` by session id and shows a link to the archived copy, or says once above
+the table why no transcript can be read.
 
 ### Session trees
 
@@ -1726,6 +1726,7 @@ Actions (all POST, JSON bodies):
 |---|---|---|
 | `POST /api/auth/zai-key` | `{ tool: "zai", identity, apiKey }` | writes crush.json provider entry |
 | `POST /api/auth/subq-key` | `{ identity, apiKey }` | gateway mode only: stores the SubQ key as an encrypted store row; write-only, never echoed (see "SubQ accounts") |
+| `POST /api/auth/bedrock-key` | `{ identity, apiKey, region }` | gateway mode only (503 without the store): saves the AWS Bedrock API key and region of a bedrock identity as the store row `.ais/gateway-members/bedrock/<identity>/api-key.json` (kind `login`, compare-and-swap). The region must match `^[a-z]{2}-[a-z0-9-]+-\d$` (400 otherwise), because the gateway builds the upstream host from it. The key is write-only: the answer is `{ ok, fingerprint, region }` and never holds the key. A retired identity is a 409, an unknown one a 404 |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
 | `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |

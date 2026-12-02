@@ -1,5 +1,6 @@
-import { useMemo } from "react";
 import { Circle } from "lucide-react";
+import { useMemo } from "react";
+import type { UseQueryResult } from "@tanstack/react-query";
 
 import { IdentityChip } from "@/components/badges";
 import { EmptyState, ErrorBanner } from "@/components/page-header";
@@ -8,44 +9,95 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { RelativeTime } from "@/components/updated-ago";
-import { useGatewaySessionsQuery } from "@/hooks/queries";
+import { Button } from "@/components/ui/button";
+import { useArchiveSessionsQuery } from "@/hooks/queries";
 import { shortId } from "@/lib/format";
+import { archiveFor, type ArchiveRef, type ArchiveState, transcriptColumnNote } from "@/lib/sessions-view";
+import type { GatewaySessionRow, GatewaySessionsResponse } from "@/types/api";
 
 /** The gateway keeps at most this many days of the list the page asks for. */
-const MAX_DAYS = 30;
+export const GATEWAY_MAX_DAYS = 30;
+const MAX_DAYS = GATEWAY_MAX_DAYS;
+
+/** The rows the skeleton reserves. It matches the table frame: same header, same columns, so the data swaps in place. */
+const SKELETON_ROWS = 8;
+
+function TableFrame({ children }: { children: React.ReactNode }) {
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-20">State</TableHead>
+          <TableHead>App</TableHead>
+          <TableHead className="w-28">Provider</TableHead>
+          <TableHead className="w-36">Identity</TableHead>
+          <TableHead className="w-28">Session</TableHead>
+          <TableHead className="w-28">Started</TableHead>
+          <TableHead className="w-28">Last request</TableHead>
+          <TableHead className="w-24 text-right">Requests</TableHead>
+          <TableHead className="w-40">Transcript</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>{children}</TableBody>
+    </Table>
+  );
+}
+
+function SkeletonRows() {
+  return (
+    <div aria-busy="true" aria-label="Loading agent sessions">
+      <TableFrame>
+        {Array.from({ length: SKELETON_ROWS }).map((_, i) => (
+          <TableRow key={i}>
+            {Array.from({ length: 9 }).map((__, j) => (
+              <TableCell key={j}>
+                <div className="h-5 animate-pulse rounded bg-muted" />
+              </TableCell>
+            ))}
+          </TableRow>
+        ))}
+      </TableFrame>
+    </div>
+  );
+}
 
 /**
  * Agent sessions of every node, from the gateway session ledger: active now and finished. The folders of this pod
- * hold no transcript of an agent that runs in another pod, so the ledger is the list. The transcript cell says where the
- * transcript is. This release does not serve it.
+ * hold no transcript of an agent that runs in another pod, so the ledger is the list. The Transcript column links a row
+ * to its copy in the transcript archive when the archive holds one. The ledger does not name a node, the archive does.
+ * The query lives in the page, so the filter bar counts the same rows.
  */
 export function GatewaySessionsCard({
-  provider,
-  identity,
+  query,
+  rows,
   days,
   activeOnly,
-  match,
+  onOpenArchive,
 }: {
-  provider: string;
-  identity: string;
+  query: UseQueryResult<GatewaySessionsResponse>;
+  /** The rows that pass the page filter. */
+  rows: GatewaySessionRow[] | undefined;
   days: number;
   activeOnly: boolean;
-  /** Client filter for a selection that the server read cannot take (several providers or identities). */
-  match?: (provider: string, identity: string) => boolean;
+  onOpenArchive: (target: ArchiveRef) => void;
 }) {
-  const query = useGatewaySessionsQuery(provider, identity, Math.min(days, MAX_DAYS), activeOnly);
-  const data = useMemo(() => {
-    const raw = query.data;
-    if (!raw || !match) return raw;
-    return { ...raw, sessions: raw.sessions.filter((s) => match(s.provider, s.identity)) };
-  }, [query.data, match]);
+  const data = query.data;
+  const archive = useArchiveSessionsQuery("", "", Math.min(days, MAX_DAYS));
+  const archiveState: ArchiveState = archive.data
+    ? "ready"
+    : archive.isError
+      ? /not configured/.test(archive.error.message) ? "off" : "failed"
+      : "loading";
+  const refs = useMemo(() => new Map((rows ?? []).map((s) => [s.sessionId, archiveFor(s.sessionId, s.provider, archive.data?.sessions ?? [])] as const)), [rows, archive.data]);
+  const archived = [...refs.values()].filter((r) => r !== null).length;
+  const note = transcriptColumnNote(archiveState, archived, rows?.length ?? 0);
   return (
     <Card className="gap-4">
       <CardHeader>
         <CardTitle className="text-base">
           Agent sessions on every node{" "}
           <span className="ml-1 align-middle font-normal text-muted-foreground tabular-nums">
-            {data && data.total !== null ? `(${data.total}${data.activeCount ? `, ${data.activeCount} active` : ""})` : ""}
+            {rows && data && data.error === null ? `(${rows.length}${data.truncated ? "+" : ""}${data.activeCount ? `, ${rows.filter((r) => r.active).length} active` : ""})` : ""}
           </span>
         </CardTitle>
         <CardDescription>
@@ -54,69 +106,68 @@ export function GatewaySessionsCard({
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {query.isLoading && !data ? (
-          <div className="h-24 animate-pulse rounded-md bg-muted" />
+        {query.isPending ? (
+          <SkeletonRows />
         ) : !data ? (
           <ErrorBanner message={`The agent sessions are unavailable: ${query.error?.message ?? "the console API did not answer"}.`} />
         ) : data.error !== null ? (
           <ErrorBanner message={`The agent sessions are unavailable: ${data.error}.`} />
-        ) : data.sessions.length === 0 ? (
+        ) : !rows || rows.length === 0 ? (
           <EmptyState
             title="No agent sessions in the gateway ledger"
             description={activeOnly ? "No session sent a request in the active window. Use the toggle to show finished sessions." : `No session sent a request in the last ${data.days} day${data.days === 1 ? "" : "s"} for this filter.`}
           />
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-20">State</TableHead>
-                <TableHead>App</TableHead>
-                <TableHead className="w-28">Provider</TableHead>
-                <TableHead className="w-36">Identity</TableHead>
-                <TableHead className="w-28">Session</TableHead>
-                <TableHead className="w-28">Started</TableHead>
-                <TableHead className="w-28">Last request</TableHead>
-                <TableHead className="w-24 text-right">Requests</TableHead>
-                <TableHead className="w-56">Transcript</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {data.sessions.map((s) => (
-                <TableRow key={`${s.provider}/${s.sessionId}`}>
-                  <TableCell>
-                    <span className="inline-flex items-center gap-1 text-xs">
-                      <Circle className={s.active ? "size-2 fill-emerald-500 text-emerald-500" : "size-2 text-muted-foreground"} aria-hidden />
-                      {s.active ? "active" : "ended"}
-                    </span>
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">{s.app || "-"}</TableCell>
-                  <TableCell>
-                    <ProviderLabel provider={s.provider} />
-                  </TableCell>
-                  <TableCell>
-                    <IdentityChip name={s.identity} />
-                    {s.identities.length > 1 ? <Badge variant="outline" className="ml-1 text-caption">+{s.identities.length - 1}</Badge> : null}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs" title={s.sessionId}>
-                    {shortId(s.sessionId)}
-                  </TableCell>
-                  <TableCell className="text-xs">
-                    <RelativeTime iso={s.startedAt} />
-                  </TableCell>
-                  <TableCell className="text-xs">
-                    <RelativeTime iso={s.lastRequestAt} />
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {s.requests}
-                    {s.failedRequests > 0 ? <span className="text-xs text-muted-foreground"> (+{s.failedRequests} failed)</span> : null}
-                  </TableCell>
-                  <TableCell className="text-xs">
-                    <span className="text-muted-foreground">{s.transcript.note}</span>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <>
+            {note ? <p className="mb-2 text-xs text-muted-foreground">{note}</p> : null}
+            <TableFrame>
+              {rows.map((s) => {
+                const ref = refs.get(s.sessionId) ?? null;
+                return (
+                  <TableRow key={`${s.provider}/${s.sessionId}`}>
+                    <TableCell>
+                      <span className="inline-flex items-center gap-1 text-xs">
+                        <Circle className={s.active ? "size-2 fill-emerald-500 text-emerald-500" : "size-2 text-muted-foreground"} aria-hidden />
+                        {s.active ? "active" : "ended"}
+                      </span>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{s.app || "-"}</TableCell>
+                    <TableCell>
+                      <ProviderLabel provider={s.provider} />
+                    </TableCell>
+                    <TableCell>
+                      <IdentityChip name={s.identity} />
+                      {s.identities.length > 1 ? <Badge variant="outline" className="ml-1 text-caption">+{s.identities.length - 1}</Badge> : null}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs" title={s.sessionId}>
+                      {shortId(s.sessionId)}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      <RelativeTime iso={s.startedAt} />
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      <RelativeTime iso={s.lastRequestAt} />
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {s.requests}
+                      {s.failedRequests > 0 ? <span className="text-xs text-muted-foreground"> (+{s.failedRequests} failed)</span> : null}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {ref ? (
+                        <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => onOpenArchive(ref)} title={`Read the archived transcript from node ${ref.node}`}>
+                          Read · {ref.node}
+                        </Button>
+                      ) : (
+                        <span className="text-muted-foreground" title={s.transcript.node ? `Held on node ${s.transcript.node}` : undefined}>
+                          {s.transcript.node ?? "-"}
+                        </span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableFrame>
+          </>
         )}
         {data && data.error === null && data.truncated ? (
           <p className="mt-2 text-xs text-muted-foreground">The gateway cut its session list. The newest sessions show.</p>

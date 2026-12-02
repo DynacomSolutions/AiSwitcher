@@ -6,6 +6,7 @@
 //   kimi:          ACP only, `t3-kimi-<x>-acp`
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
 //   gemini:        ACP only, `t3-gemini-<x>-acp` (one form, always behind the AIS relay; the earlier native `antigravity` entry `t3-gemini-<x>` is removed by the sync)
+//   subq:          `t3-subq-<x>`, the OpenCode ACP agent with a folder `opencode.json` that names the OpenAI-style gateway app (`./subq.ts`); display name `<Identity> (SubQ)`
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
@@ -24,7 +25,7 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "opencode-subq";
 
 export interface PlannedInstance {
   id: string;
@@ -52,6 +53,7 @@ const PROVIDERS: Record<string, ProviderShape> = {
   kimi: { kinds: [{ kind: "acp-kimi", suffix: "-acp" }] },
   zai: { kinds: [{ kind: "acp-zai", suffix: "-acp" }] },
   gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
+  subq: { kinds: [{ kind: "opencode-subq", suffix: "" }] },
 };
 
 /**
@@ -118,7 +120,7 @@ export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] 
   return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
 }
 
-const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
+const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini|subq)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
 /** True for a Gemini id without `-acp` (the retired native form). A hand-made `t3-gemini-*` entry has such an id too, see `isNativeGeminiEntry`. */
 export const isNativeGeminiId = (id: string): boolean => /^t3-gemini-.+/.test(id) && !id.endsWith("-acp") && !id.endsWith("-usage");
@@ -174,7 +176,7 @@ export function instanceIdsFor(provider: string, who: string): string[] {
  */
 export function parseInstanceId(id: string): { provider: string; who: string } | undefined {
   // Lenient on the identity part (T3 and the favourites accept `+`, `:` and `@`): only the sync's removal rule is strict (`isManagedInstanceId`).
-  const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai)-/.test(id) && !id.endsWith("-acp"));
+  const known = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini|subq)-.+)$/.test(id) && !id.endsWith("-usage") && !(/^t3-(?:kimi|zai)-/.test(id) && !id.endsWith("-acp"));
   if (!known || /^t3-claude-(?:kimi|zai)(?:-|$)/.test(id)) return undefined;
   // The removed Grok ACP twin still maps to the Grok instance it twinned (a favourite of it follows the native instance).
   const twin = grokTwinNative(id);

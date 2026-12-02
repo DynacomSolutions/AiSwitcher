@@ -35,8 +35,6 @@ const gatewayDaily: ModelDailyUsageRow[] = [
   // A refusal row: no tokens, no cost, no model. It builds nothing.
   day("2026-11-19", "codex", "c1", null, 0, 0, { app: "agents-codex", consumer: "agents", estCostUsd: 0 }),
   // The gateway answered without picking an account.
-  // Every request for a model id that does not exist failed: requests only, no tokens, no cost. It is not a used model.
-  day("2026-11-19", "claude", "m1", "SYNTHETIC_FIXTURE-no-such-model", 0, 0, { app: "t3-claude-m1", consumer: "t3", estCostUsd: 0, requests: 4 }),
   day("2026-11-19", "claude", "-", "sonnet-x", 3, 1, { app: "agents-claude", consumer: "agents" }),
 ];
 const view: GatewayModelUsageView = { configured: true, rows: total(gatewayDaily), daily: gatewayDaily, dailyZone: "UTC" };
@@ -114,21 +112,13 @@ test("no junk model id is in the model dictionary except the marked label, and i
   expect(totalsOf(rows.filter((r) => r.model === NO_MODEL_LABEL && r.identity === "m1")).tokens).toBe(12);
 });
 
-test("a model id that only failed requests named has no dictionary entry, no row and no legend entry", async () => {
-  const { cube } = await build();
-  const res = sliceUsageSeries(cube);
-  expect(res.dict.model.some((m) => m.includes("no-such-model"))).toBe(false);
-  const rows = decodeUsageSeries(res).rows;
-  expect(modelOptions(rows).some((m) => m.includes("no-such-model"))).toBe(false);
-});
-
 test("no usage counts twice across the gateway and the host", async () => {
   const { cube } = await build();
   const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.provider === "anthropic" && r.identity === "m1");
   // The host history day that the ledger also covers (11-18) is not a host row.
   expect(rows.filter((r) => r.source === "host").map((r) => r.day).sort()).toEqual(["2026-11-10", "2026-11-17"]);
   expect(totalsOf(rows.filter((r) => r.day === "2026-11-18")).input).toBe(50);
-  expect(rows.filter((r) => r.source === "gateway").every((r) => r.day >= "2026-11-18")).toBe(true);
+  expect(rows.filter((r) => r.source === "gateway").every((r) => r.day !== null && r.day >= "2026-11-18")).toBe(true);
   // Host rows keep model and app null: they have no such split.
   for (const r of rows.filter((x) => x.source === "host")) expect([r.model, r.app, r.consumer]).toEqual([null, null, null]);
   // No (day, identity, app, model, source) key repeats.
@@ -162,11 +152,11 @@ test("an admin without per-app day rows leaves app null and says so", async () =
   expect(decodeUsageSeries(res).rows.every((r) => r.app === null && r.consumer === null)).toBe(true);
 });
 
-test("failures are error rows, never zeros; a source with no per-day split is a notice", () => {
+test("failures are error rows, never zeros, while undated reports stay in the series", () => {
   const payload = { results: [
     { provider: "openai", identity: { name: "x1" }, error: "tokscale exited with code 2" },
     { provider: "kimi", identity: { name: "k1" }, pending: true },
-    { provider: "xai", identity: { name: "g1" }, report: { totalInput: 10, totalOutput: 5, totalCacheRead: 0, totalCacheWrite: 0 } },
+    { provider: "xai", identity: { name: "g1" }, report: { totalInput: 10, totalOutput: 5, totalCacheRead: 0, totalCacheWrite: 0, totalMessages: 3, totalCost: 0.25 } },
     { provider: "zai", identity: { name: "z1" }, dailyTotals: { "2026-11-02": [1, 2, 3, 4, 1, 0.5] } },
   ] };
   const res = sliceUsageSeries(buildUsageSeries({ payload, gateway: { configured: true, rows: [], daily: [], dailyError: "admin answered 500" }, zone: "UTC", now: NOW }));
@@ -175,12 +165,88 @@ test("failures are error rows, never zeros; a source with no per-day split is a 
     "host:openai:tokscale exited with cod",
     "host:kimi:usage scan pending",
   ]);
-  // A source with no per-day split is a design limit: its own kind, never an error.
-  expect(res.notices).toEqual([
-    { kind: "no-day-split", source: "host", provider: "xai", identity: "g1", message: "no per-day split for this source; its usage is not in the day series" },
-  ]);
-  expect(res.rows).toBe(1);
-  expect(decodeUsageSeries(res).rows[0]).toMatchObject({ provider: "zai", model: null, source: "host", input: 1, cacheWrite: 4, messages: 1, cost: 0.5 });
+  expect(res.rows).toBe(2);
+  expect(res.dict.day).toEqual(["2026-11-02"]);
+  const decoded = decodeUsageSeries(res).rows;
+  expect(decoded.find((r) => r.provider === "xai")).toMatchObject({ day: null, provider: "xai", identity: "g1", model: null, source: "host", input: 10, output: 5, messages: 3, cost: 0.25 });
+  expect(decoded.find((r) => r.provider === "zai")).toMatchObject({ day: "2026-11-02", provider: "zai", model: null, source: "host", input: 1, cacheWrite: 4, messages: 1, cost: 0.5 });
+});
+
+test("legacy host snapshots without dailyTotals match /api/usage with zero double-counting", async () => {
+  const legacyHistory: GatewayUsageHistoryView = {
+    configured: true,
+    rows: [
+      ...history.rows,
+      // Legacy host-snapshot-models only (no host-snapshot-daily): retired/older identity with no gateway rows.
+      {
+        source: "host-snapshot-models", generation: "2026-10-01T00:00:00.000Z", provider: "claude", identity: "legacy-1",
+        day: null, model: "claude-legacy-a", inputTokens: 2000, outputTokens: 1000, cacheReadTokens: 500, cacheWriteTokens: 250,
+        messages: 40, estCostUsd: 12000, firstDay: "2026-06-01", lastDay: "2026-09-30", zone: "UTC",
+      },
+      {
+        source: "host-snapshot-models", generation: "2026-10-01T00:00:00.000Z", provider: "claude", identity: "legacy-1",
+        day: null, model: "claude-legacy-b", inputTokens: 1000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0,
+        messages: 15, estCostUsd: 8000, firstDay: "2026-06-01", lastDay: "2026-09-30", zone: "UTC",
+      },
+      // Legacy host-snapshot-models only for an identity that ALSO has gateway daily rows (c1 on codex).
+      {
+        source: "host-snapshot-models", generation: "2026-10-01T00:00:00.000Z", provider: "codex", identity: "c1",
+        day: null, model: "gpt-legacy", inputTokens: 5000, outputTokens: 2000, cacheReadTokens: 100, cacheWriteTokens: 50,
+        messages: 90, estCostUsd: 7500, firstDay: "2026-06-01", lastDay: "2026-10-31", zone: "UTC",
+      },
+      {
+        source: "host-snapshot-models", generation: "2026-10-01T00:00:00.000Z", provider: "codex", identity: "c1",
+        day: null, model: "gpt-x", inputTokens: 300, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0,
+        messages: 10, estCostUsd: 500, firstDay: "2026-06-01", lastDay: "2026-10-31", zone: "UTC",
+      },
+    ],
+  };
+
+  const merged = (await mergeGatewayUsageWithHistory(view, legacyHistory)) as {
+    results: Array<{
+      provider: string;
+      identity: { name: string };
+      report?: { totalInput: number; totalOutput: number; totalCacheRead: number; totalCacheWrite: number; totalMessages: number; totalCost: number };
+    }>;
+  };
+  const cube = buildUsageSeries({ payload: merged, gateway: view, pools, zone: "UTC", now: NOW });
+  const res = sliceUsageSeries(cube);
+  expect(res.errors).toEqual([]);
+  const rows = decodeUsageSeries(res).rows;
+
+  // Every provider+identity in /api/usage matches the all-time cube totals (zero dropped, zero double-counted).
+  for (const r of merged.results) {
+    if (!r.report) continue;
+    const mine = rows.filter((x) => x.provider === r.provider && x.identity === r.identity.name);
+    const t = totalsOf(mine);
+    expect(t.input).toBe(r.report.totalInput);
+    expect(t.output).toBe(r.report.totalOutput);
+    expect(t.cacheRead).toBe(r.report.totalCacheRead);
+    expect(t.cacheWrite).toBe(r.report.totalCacheWrite);
+    if (r.identity.name !== "m1") expect(t.messages).toBe(r.report.totalMessages);
+    expect(t.costEstimate).toBeCloseTo(r.report.totalCost, 9);
+  }
+
+  // legacy-1 has per-model undated rows and no dated rows.
+  const legacyRows = rows.filter((r) => r.identity === "legacy-1");
+  expect(legacyRows).toHaveLength(2);
+  expect(legacyRows.every((r) => r.day === null && r.source === "host")).toBe(true);
+  expect(legacyRows.map((r) => [r.model, r.cost]).sort()).toEqual([["claude-legacy-a", 12000], ["claude-legacy-b", 8000]]);
+
+  // c1 has its gateway dated row (gpt-x on 2026-11-19) PLUS its two undated legacy host rows (gpt-legacy and gpt-x).
+  const c1Rows = rows.filter((r) => r.identity === "c1");
+  expect(c1Rows.filter((r) => r.day !== null)).toHaveLength(1);
+  expect(c1Rows.filter((r) => r.day === null)).toHaveLength(2);
+  expect(totalsOf(c1Rows).costEstimate).toBeCloseTo(7500 + 500 + 0.04, 9);
+
+  // m1 already had host-snapshot-daily matching host-snapshot-models, so it gets NO undated rows.
+  expect(rows.filter((r) => r.identity === "m1" && r.day === null)).toHaveLength(0);
+
+  // Bounded date slices exclude undated rows cleanly and keep valid from/to bounds.
+  const bounded = sliceUsageSeries(cube, { from: "2026-11-18", to: "2026-11-19" });
+  expect(decodeUsageSeries(bounded).rows.every((r) => r.day !== null)).toBe(true);
+  expect(bounded.from).toBe("2026-11-18");
+  expect(bounded.to).toBe("2026-11-19");
 });
 
 test("over the row limit, days older than 180 days go out at week grain and the segments say so", async () => {

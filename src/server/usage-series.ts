@@ -40,18 +40,6 @@ export interface UsageSeriesError {
   message: string;
 }
 
-/**
- * A fact about a source that is not a failure. `no-day-split`: the source has totals but no per-day split (a design limit),
- * so its usage is in `/api/usage` and not in the day series.
- */
-export interface UsageSeriesNotice {
-  kind: "no-day-split";
-  source: "gateway" | "host";
-  provider: string;
-  identity: string;
-  message: string;
-}
-
 export interface UsageSeriesSegment {
   /** First and last bucket start in this segment ("YYYY-MM-DD"). */
   from: string;
@@ -59,7 +47,7 @@ export interface UsageSeriesSegment {
   grain: SeriesGrain;
 }
 
-/** Name dictionaries. Name columns hold an index into the matching list; -1 means null (`pool`, `app`, `consumer`, `model`). */
+/** Name dictionaries. Name columns hold an index into the matching list; -1 means null (`day`, `pool`, `app`, `consumer`, `model`). */
 export interface UsageSeriesDict {
   day: string[];
   provider: string[];
@@ -112,15 +100,13 @@ export interface UsageSeriesResponse {
   rows: number;
   dict: UsageSeriesDict;
   columns: UsageSeriesColumns;
-  /** Real failures only: a failed read or a scan still pending. Never a source with no per-day split. */
   errors: UsageSeriesError[];
-  /** Sources that are not in the day series by design (see {@link UsageSeriesNotice}). Not errors. */
-  notices: UsageSeriesNotice[];
 }
 
 /** One cube row with name indexes, the shape the builder works on. */
 interface Row {
-  day: string;
+  /** "YYYY-MM-DD", the Monday of its week when `week` is true, or null for an undated legacy host row. */
+  day: string | null;
   provider: number;
   identity: number;
   pool: number;
@@ -148,7 +134,6 @@ export interface UsageSeriesCube {
   dict: Omit<UsageSeriesDict, "day">;
   rows: Row[];
   errors: UsageSeriesError[];
-  notices: UsageSeriesNotice[];
   segments: UsageSeriesSegment[];
 }
 
@@ -180,13 +165,43 @@ class Dict<T extends string> {
   }
 }
 
+interface ReportEntryLike {
+  model?: unknown;
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  reasoning?: number;
+  messageCount?: number;
+  cost?: number;
+}
+
+interface ReportLike {
+  entries?: ReportEntryLike[];
+  models?: ReportEntryLike[];
+  totalInput?: number;
+  totalOutput?: number;
+  totalCacheRead?: number;
+  totalCacheWrite?: number;
+  totalReasoning?: number;
+  totalMessages?: number;
+  totalCost?: number;
+}
+
 interface ResultLike {
   provider?: unknown;
   identity?: { name?: unknown };
   dailyTotals?: Record<string, number[]>;
-  report?: { totalInput?: number; totalOutput?: number; totalCacheRead?: number; totalCacheWrite?: number };
+  report?: ReportLike;
   error?: unknown;
   pending?: unknown;
+}
+
+const RESIDUAL_EPS = 1e-6;
+
+function cmpRow(a: Row, b: Row): number {
+  const dayCmp = a.day === null ? (b.day === null ? 0 : -1) : b.day === null ? 1 : a.day < b.day ? -1 : a.day > b.day ? 1 : 0;
+  return dayCmp || a.provider - b.provider || a.identity - b.identity || a.app - b.app || a.model - b.model;
 }
 
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
@@ -223,7 +238,6 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
   const sources = new Dict<"gateway" | "host">();
   const costKinds = new Dict<"estimate" | "real">();
   const errors: UsageSeriesError[] = [];
-  const notices: UsageSeriesNotice[] = [];
   const out: Row[] = [];
   const estimate = costKinds.id("estimate");
   const gatewayId = sources.id("gateway");
@@ -260,16 +274,39 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     if (typeof raw.error === "string" && raw.error !== "") errors.push({ source: gwRows.has(keyOf(provider, name)) ? "gateway" : "host", provider, identity: name, message: raw.error });
     if (raw.pending) errors.push({ source: "host", provider, identity: name, message: "usage scan pending" });
     const totals = raw.dailyTotals;
-    const hasTokens = num(raw.report?.totalInput) + num(raw.report?.totalOutput) + num(raw.report?.totalCacheRead) + num(raw.report?.totalCacheWrite) > 0;
-    if (!totals || Object.keys(totals).length === 0) {
-      if (hasTokens) notices.push({ kind: "no-day-split", source: "host", provider, identity: name, message: "no per-day split for this source; its usage is not in the day series" });
-      continue;
-    }
+    const dailyEntries = totals ? Object.entries(totals) : [];
+    const report = raw.report;
+    const reportEntries = Array.isArray(report?.entries) ? report.entries : Array.isArray(report?.models) ? report.models : [];
+    const reportTotals = report
+      ? {
+          input: num(report.totalInput),
+          output: num(report.totalOutput),
+          cacheRead: num(report.totalCacheRead),
+          cacheWrite: num(report.totalCacheWrite),
+          reasoning: num(report.totalReasoning),
+          messages: num(report.totalMessages),
+          cost: num(report.totalCost),
+        }
+      : undefined;
+    const hasReportTotals =
+      reportTotals !== undefined &&
+      reportTotals.input + reportTotals.output + reportTotals.cacheRead + reportTotals.cacheWrite + reportTotals.reasoning + reportTotals.messages + reportTotals.cost > 0;
+    if (dailyEntries.length === 0 && !hasReportTotals && reportEntries.length === 0) continue;
+
     const pool = pools.id(poolOf(input.pools, provider, name));
     const providerId = providers.id(provider);
     const identityId = identities.id(name);
     const gatewayDays = gwRows.get(keyOf(provider, name));
-    for (const [day, v] of Object.entries(totals)) {
+    let datedInput = 0;
+    let datedOutput = 0;
+    let datedCacheRead = 0;
+    let datedCacheWrite = 0;
+    let datedMessages = 0;
+    let datedCost = 0;
+    let hostDayCount = 0;
+    const gwByModel = new Map<string, { input: number; output: number; cacheRead: number; cacheWrite: number; messages: number; cost: number }>();
+
+    for (const [day, v] of dailyEntries) {
       const fromGateway = gatewayDays?.get(day);
       if (fromGateway) {
         // Sum rows that share every cube key, so the row count stays small.
@@ -287,31 +324,104 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
           have.input += r.inputTokens; have.output += r.outputTokens; have.cacheRead += r.cacheReadTokens; have.cacheWrite += r.cacheWriteTokens;
           have.messages += r.requests; have.cost += r.estCostUsd;
           merged.set(key, have);
+          const byModel = gwByModel.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, messages: 0, cost: 0 };
+          byModel.input += r.inputTokens; byModel.output += r.outputTokens; byModel.cacheRead += r.cacheReadTokens; byModel.cacheWrite += r.cacheWriteTokens;
+          byModel.messages += r.requests; byModel.cost += r.estCostUsd;
+          gwByModel.set(model, byModel);
+          datedInput += r.inputTokens; datedOutput += r.outputTokens; datedCacheRead += r.cacheReadTokens; datedCacheWrite += r.cacheWriteTokens;
+          datedMessages += r.requests; datedCost += r.estCostUsd;
         }
         out.push(...merged.values());
       } else {
+        const input = num(v[0]);
+        const output = num(v[1]);
+        const cacheRead = num(v[2]);
+        const cacheWrite = num(v[3]);
+        const messages = num(v[4]);
+        const cost = num(v[5]);
+        hostDayCount += 1;
+        datedInput += input; datedOutput += output; datedCacheRead += cacheRead; datedCacheWrite += cacheWrite;
+        datedMessages += messages; datedCost += cost;
         out.push({
           day, provider: providerId, identity: identityId, pool, app: -1, consumer: -1, model: -1, source: hostId, costKind: estimate,
-          input: num(v[0]), output: num(v[1]), cacheRead: num(v[2]), cacheWrite: num(v[3]), reasoning: 0, messages: num(v[4]), cost: num(v[5]),
+          input, output, cacheRead, cacheWrite, reasoning: 0, messages, cost,
         });
+      }
+    }
+
+    // Undated legacy host usage: sources with no dailyTotals, or spliced rows whose report carries undated pre-coverage host totals.
+    if (report) {
+      const remIn = Math.max(0, (reportTotals?.input ?? 0) - datedInput);
+      const remOut = Math.max(0, (reportTotals?.output ?? 0) - datedOutput);
+      const remCr = Math.max(0, (reportTotals?.cacheRead ?? 0) - datedCacheRead);
+      const remCw = Math.max(0, (reportTotals?.cacheWrite ?? 0) - datedCacheWrite);
+      const remReas = dailyEntries.length === 0 ? (reportTotals?.reasoning ?? 0) : 0;
+      const remMsg = Math.max(0, (reportTotals?.messages ?? 0) - datedMessages);
+      const remCost = Math.max(0, (reportTotals?.cost ?? 0) - datedCost);
+      const hasResidual =
+        dailyEntries.length === 0
+          ? hasReportTotals || reportEntries.length > 0
+          : remIn > RESIDUAL_EPS || remOut > RESIDUAL_EPS || remCr > RESIDUAL_EPS || remCw > RESIDUAL_EPS || remMsg > RESIDUAL_EPS || remCost > RESIDUAL_EPS;
+
+      if (hasResidual) {
+        let emittedFromEntries = 0;
+        if (hostDayCount === 0 && reportEntries.length > 0) {
+          const mergedEntries = new Map<string, { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; messages: number; cost: number }>();
+          for (const e of reportEntries) {
+            const model = reportableModelOrLabel(typeof e.model === "string" ? e.model : null);
+            const have = mergedEntries.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+            have.input += num(e.input);
+            have.output += num(e.output);
+            have.cacheRead += num(e.cacheRead);
+            have.cacheWrite += num(e.cacheWrite);
+            have.reasoning += num(e.reasoning);
+            have.messages += num(e.messageCount);
+            have.cost += num(e.cost);
+            mergedEntries.set(model, have);
+          }
+          for (const [model, e] of mergedEntries) {
+            const gwModel = gwByModel.get(model);
+            const input = Math.max(0, e.input - (gwModel?.input ?? 0));
+            const output = Math.max(0, e.output - (gwModel?.output ?? 0));
+            const cacheRead = Math.max(0, e.cacheRead - (gwModel?.cacheRead ?? 0));
+            const cacheWrite = Math.max(0, e.cacheWrite - (gwModel?.cacheWrite ?? 0));
+            const reasoning = dailyEntries.length === 0 ? e.reasoning : 0;
+            const messages = Math.max(0, e.messages - (gwModel?.messages ?? 0));
+            const cost = Math.max(0, e.cost - (gwModel?.cost ?? 0));
+            if (input <= RESIDUAL_EPS && output <= RESIDUAL_EPS && cacheRead <= RESIDUAL_EPS && cacheWrite <= RESIDUAL_EPS && reasoning <= RESIDUAL_EPS && messages <= RESIDUAL_EPS && cost <= RESIDUAL_EPS) continue;
+            emittedFromEntries += 1;
+            out.push({
+              day: null, provider: providerId, identity: identityId, pool, app: -1, consumer: -1, model: models.id(model), source: hostId, costKind: estimate,
+              input, output, cacheRead, cacheWrite, reasoning, messages, cost,
+            });
+          }
+        }
+        if (emittedFromEntries === 0 && (remIn + remOut + remCr + remCw + remReas + remMsg + remCost > 0)) {
+          out.push({
+            day: null, provider: providerId, identity: identityId, pool, app: -1, consumer: -1, model: -1, source: hostId, costKind: estimate,
+            input: remIn, output: remOut, cacheRead: remCr, cacheWrite: remCw, reasoning: remReas, messages: remMsg, cost: remCost,
+          });
+        }
       }
     }
   }
 
   // Zero rows carry nothing: drop them (the gateway writes rows for refusals and probes with no usage).
   const rows = out.filter((r) => r.input + r.output + r.cacheRead + r.cacheWrite + r.reasoning + r.messages + r.cost !== 0);
-  rows.sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.provider - b.provider || a.identity - b.identity || a.app - b.app || a.model - b.model));
+  rows.sort(cmpRow);
 
   const maxRows = input.maxRows ?? MAX_SERIES_ROWS;
-  const first = rows[0]?.day;
-  const last = rows[rows.length - 1]?.day;
+  const first = rows.find((r) => r.day !== null)?.day ?? undefined;
+  const last = rows.findLast((r) => r.day !== null)?.day ?? undefined;
   let finalRows = rows;
   let segments: UsageSeriesSegment[] = first && last ? [{ from: first, to: last, grain: "day" }] : [];
   if (rows.length > maxRows && first && last) {
     const cutoff = addDays(now.toISOString().slice(0, 10), -(input.weekAfterDays ?? WEEK_AFTER_DAYS));
+    const undated: Row[] = [];
     const merged = new Map<string, Row>();
     const kept: Row[] = [];
     for (const r of rows) {
+      if (r.day === null) { undated.push(r); continue; }
       if (r.day >= cutoff) { kept.push(r); continue; }
       const start = weekStart(r.day);
       const key = `${start}|${r.provider}|${r.identity}|${r.pool}|${r.app}|${r.consumer}|${r.model}|${r.source}|${r.costKind}`;
@@ -320,11 +430,11 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
       have.input += r.input; have.output += r.output; have.cacheRead += r.cacheRead; have.cacheWrite += r.cacheWrite;
       have.reasoning += r.reasoning; have.messages += r.messages; have.cost += r.cost;
     }
-    const weekly = [...merged.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.provider - b.provider || a.identity - b.identity || a.app - b.app || a.model - b.model));
+    const weekly = [...merged.values()].sort(cmpRow);
     if (weekly.length > 0) {
-      finalRows = [...weekly, ...kept];
-      const dayFrom = kept[0]?.day;
-      segments = [{ from: weekly[0]!.day, to: weekly[weekly.length - 1]!.day, grain: "week" }, ...(dayFrom ? [{ from: dayFrom, to: last, grain: "day" as const }] : [])];
+      finalRows = [...undated, ...weekly, ...kept];
+      const dayFrom = kept[0]?.day ?? undefined;
+      segments = [{ from: weekly[0]!.day!, to: weekly[weekly.length - 1]!.day!, grain: "week" }, ...(dayFrom ? [{ from: dayFrom, to: last, grain: "day" as const }] : [])];
     }
   }
 
@@ -335,13 +445,13 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     dict: { provider: providers.list, identity: identities.list, pool: pools.list, app: apps.list, consumer: consumers.list, model: models.list, source: sources.list, costKind: costKinds.list },
     rows: finalRows,
     errors,
-    notices,
     segments,
   };
 }
 
-/** True when a week-grain row (start day) overlaps the range, or a day row lies in it. */
-function inRange(day: string, grain: SeriesGrain, from?: string, to?: string): boolean {
+/** True when a week-grain row (start day) overlaps the range, or a day row lies in it. Undated rows never match a bounded range. */
+function inRange(day: string | null, grain: SeriesGrain, from?: string, to?: string): boolean {
+  if (day === null) return false;
   const end = grain === "week" ? addDays(day, 6) : day;
   return (from === undefined || end >= from) && (to === undefined || day <= to);
 }
@@ -354,9 +464,13 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
   const dayIndex = new Map<string, number>();
   const columns: UsageSeriesColumns = { day: [], provider: [], identity: [], pool: [], app: [], consumer: [], model: [], source: [], costKind: [], input: [], output: [], cacheRead: [], cacheWrite: [], reasoning: [], messages: [], cost: [] };
   for (const r of picked) {
-    let d = dayIndex.get(r.day);
-    if (d === undefined) { d = days.length; days.push(r.day); dayIndex.set(r.day, d); }
-    columns.day.push(d);
+    if (r.day === null) {
+      columns.day.push(-1);
+    } else {
+      let d = dayIndex.get(r.day);
+      if (d === undefined) { d = days.length; days.push(r.day); dayIndex.set(r.day, d); }
+      columns.day.push(d);
+    }
     columns.provider.push(r.provider); columns.identity.push(r.identity); columns.pool.push(r.pool); columns.app.push(r.app); columns.consumer.push(r.consumer);
     columns.model.push(r.model); columns.source.push(r.source); columns.costKind.push(r.costKind);
     columns.input.push(r.input); columns.output.push(r.output); columns.cacheRead.push(r.cacheRead); columns.cacheWrite.push(r.cacheWrite);
@@ -367,11 +481,11 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
   return {
     generatedAt: cube.generatedAt,
     zone: cube.zone,
-    dayRule: `A day is a calendar day (YYYY-MM-DD) in the zone ${cube.zone}, the zone the host usage view and the gateway day rows both use. A week-grain row carries the Monday of its week.`,
+    dayRule: `A day is a calendar day (YYYY-MM-DD) in the zone ${cube.zone}, the zone the host usage view and the gateway day rows both use. A week-grain row carries the Monday of its week. An undated legacy host row has day -1 (null) and appears in all-time reads only.`,
     from: first,
     to: last,
     noModelLabel: NO_MODEL_LABEL,
-    modelRule: "A row with model null comes from a source with no per-day model split (host transcripts). The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
+    modelRule: "A row with model null comes from a source with no per-day model split (host transcripts). Undated host snapshots carry per-model rows when available. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
     appRule: "A row with app null has no app: host rows, and gateway rows when the admin does not answer a per-app day read (gatewayAppGrain is false).",
     costRule: "cost is an ESTIMATE (costKind estimate). Provider-reported real spend never enters this cube; read realCost from /api/usage.",
     gatewayAppGrain: cube.gatewayAppGrain,
@@ -380,7 +494,6 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     dict: { day: days, ...cube.dict },
     columns,
     errors: cube.errors,
-    notices: cube.notices,
   };
 }
 

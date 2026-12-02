@@ -15,7 +15,7 @@ import {
 import {
   DeleteIdentityDialog, EditIdentityDialog, PatternsDialog, RetireIdentityDialog, type IdentityRef,
 } from "@/features/accounts/dialogs/identity-dialogs";
-import { ApiKeyDialog, LoginFlowDialog } from "@/features/accounts/dialogs/login-dialogs";
+import { ApiKeyDialog, BedrockKeyDialog, LoginFlowDialog } from "@/features/accounts/dialogs/login-dialogs";
 import type { Account } from "@/features/accounts/model";
 import { qk } from "@/hooks/queries";
 import { api, supportsFix } from "@/lib/api";
@@ -49,6 +49,7 @@ export function LoginActions({ account, primary = false }: { account: Account; p
   const row = account.auth;
   const [flowId, setFlowId] = useState<string | null>(null);
   const [keyDialog, setKeyDialog] = useState(false);
+  const [bedrockDialog, setBedrockDialog] = useState(false);
 
   const refreshToken = useMutation({
     mutationFn: (identity: string) => api.refreshKimiToken(identity),
@@ -87,7 +88,10 @@ export function LoginActions({ account, primary = false }: { account: Account; p
   if (keyTool) {
     actions.push({ key: `${keyTool}-key`, node: <Button key={`${keyTool}-key`} variant="outline" size="sm" onClick={() => setKeyDialog(true)}>Set API key</Button> });
   }
-  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key", "subq-key"].includes(f.toLowerCase())) ?? []) {
+  if (entry && supportsFix(entry, "bedrock-key")) {
+    actions.push({ key: "bedrock-key", node: <Button key="bedrock-key" variant="outline" size="sm" onClick={() => setBedrockDialog(true)}>Set Bedrock API key</Button> });
+  }
+  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key", "subq-key", "bedrock-key"].includes(f.toLowerCase())) ?? []) {
     actions.push({ key: fix, node: <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">{fix}</Button> });
   }
   if (row?.canRefreshHere) {
@@ -103,6 +107,7 @@ export function LoginActions({ account, primary = false }: { account: Account; p
         {(primary ? actions.slice(0, 1) : actions).map((action) => action.node)}
       </div>
       {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
+      {bedrockDialog ? <BedrockKeyDialog identity={account.name} onClose={() => setBedrockDialog(false)} /> : null}
       {keyDialog && keyTool ? <ApiKeyDialog tool={keyTool} identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
     </>
   );

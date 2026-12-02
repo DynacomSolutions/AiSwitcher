@@ -12,7 +12,7 @@ import type { UsageSeriesResponse } from "../../apps/web/src/types/api.ts";
 const LABEL = "(no model reported)";
 
 interface R {
-  day: string; provider: string; identity: string; pool?: string; app?: string; model?: string;
+  day: string | null; provider: string; identity: string; pool?: string; app?: string; model?: string;
   source: "gateway" | "host"; kind?: "estimate" | "real";
   input: number; output: number; cacheRead?: number; cacheWrite?: number; messages?: number; cost?: number;
 }
@@ -29,7 +29,7 @@ function cube(rows: R[]): UsageSeriesResponse {
   };
   const columns = { day: [] as number[], provider: [] as number[], identity: [] as number[], pool: [] as number[], app: [] as number[], consumer: [] as number[], model: [] as number[], source: [] as number[], costKind: [] as number[], input: [] as number[], output: [] as number[], cacheRead: [] as number[], cacheWrite: [] as number[], reasoning: [] as number[], messages: [] as number[], cost: [] as number[] };
   for (const r of rows) {
-    columns.day.push(id(dict.day, r.day));
+    columns.day.push(r.day === null ? -1 : id(dict.day, r.day));
     columns.provider.push(id(dict.provider, r.provider));
     columns.identity.push(id(dict.identity, r.identity));
     columns.pool.push(id(dict.pool, r.pool));
@@ -48,7 +48,7 @@ function cube(rows: R[]): UsageSeriesResponse {
   }
   return {
     generatedAt: "2026-11-19T08:00:00.000Z", zone: "UTC", dayRule: "", from: null, to: null, noModelLabel: LABEL, modelRule: "", appRule: "", costRule: "",
-    gatewayAppGrain: true, segments: [], rows: rows.length, dict, columns, errors: [], notices: [],
+    gatewayAppGrain: true, segments: [], rows: rows.length, dict, columns, errors: [],
   };
 }
 
@@ -205,4 +205,42 @@ test("the active filter count groups identity and pool and counts the period", (
   expect(activeFilterCount(DEFAULTS)).toBe(0);
   expect(activeFilterCount(state({ identity: ["a.b"], pool: ["a.c"], since: 7 }))).toBe(2);
   expect(activeFilterCount(state({ provider: ["x"], model: ["y"], app: ["z"] }))).toBe(3);
+});
+
+test("UsageView includes undated legacy rows in all-time KPIs and breakdowns, omits them from the chart, and excludes them on date filters", () => {
+  const withLegacy = decodeUsageSeries(cube([
+    ...ROWS,
+    { day: null, provider: "anthropic", identity: "m1", pool: "agent-pool", model: "legacy-sonnet", source: "host", input: 10000, output: 5000, cacheRead: 2000, cacheWrite: 500, messages: 120, cost: 25000 },
+    { day: null, provider: "openai", identity: "c1", source: "host", input: 4000, output: 1000, messages: 30, cost: 5000 },
+  ]));
+
+  // All-time: KPIs and breakdown tables include both undated rows; chart buckets exclude them.
+  const allTime = buildUsageView(withLegacy, state({}), TREE, TODAY);
+  expect(allTime.totals.tokens).toBe(1283 + 17500 + 5000);
+  expect(allTime.totals.input).toBe(1000 + 40 + 10 + 100 + 30 + 7 + 10000 + 4000);
+  expect(allTime.totals.output).toBe(20 + 10 + 50 + 10 + 1 + 5000 + 1000);
+  expect(allTime.totals.cacheRead).toBe(5 + 2000);
+  expect(allTime.totals.cacheWrite).toBe(500);
+  expect(allTime.totals.messages).toBe(8 + 120 + 30);
+  expect(allTime.totals.costEstimate).toBeCloseTo(1 + 0.06 + 0.5 + 0.15 + 0.04 + 0.01 + 25000 + 5000, 9);
+  expect(allTime.undatedLeftOut).toBeNull();
+  // Model table shows legacy-sonnet and puts the model-less openai undated row into the no-model row.
+  expect(allTime.models.find((m) => m.model === "legacy-sonnet")?.totals.tokens).toBe(17500);
+  expect(allTime.models.find((m) => m.model === null)?.totals.tokens).toBe(1150 + 5000);
+  // Chart buckets only hold dated rows (no empty/null bucket).
+  const plottedTokens = allTime.chart.buckets.reduce((n, b) => n + Object.values(b.values).reduce((a, c) => a + c, 0), 0);
+  expect(plottedTokens).toBe(1283);
+  expect(allTime.chart.buckets.every((b) => /^\d{4}-\d{2}-\d{2}$/.test(b.key))).toBe(true);
+
+  // Filters in all-time mode (provider, pool, model) apply to undated rows cleanly.
+  expect(buildUsageView(withLegacy, state({ provider: ["anthropic"] }), TREE, TODAY).totals.costEstimate).toBeCloseTo(1 + 0.06 + 0.5 + 0.15 + 0.01 + 25000, 9);
+  expect(buildUsageView(withLegacy, state({ pool: [identityToken("claude", "agent-pool")] }), TREE, TODAY).totals.costEstimate).toBeCloseTo(1 + 0.06 + 0.5 + 0.15 + 25000, 9);
+  expect(buildUsageView(withLegacy, state({ model: ["legacy-sonnet"] }), TREE, TODAY).totals.costEstimate).toBeCloseTo(25000, 9);
+
+  // Bounded date-range filter (e.g. 30d) excludes undated rows and reports undatedLeftOut.
+  const last30 = buildUsageView(withLegacy, state({ since: 30 }), TREE, TODAY);
+  expect(last30.totals.tokens).toBe(283);
+  expect(last30.undatedLeftOut).toBe(17500 + 5000);
+  // When another filter leaves no undated rows, undatedLeftOut is null.
+  expect(buildUsageView(withLegacy, state({ since: 30, model: ["sonnet-x"] }), TREE, TODAY).undatedLeftOut).toBeNull();
 });

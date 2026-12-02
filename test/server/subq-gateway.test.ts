@@ -5,9 +5,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HomeFileKind, HomeFileMeta, HomeFileRow, PutResult } from "../../src/gateway/home-store.ts";
-import { parseSubqKey, subqKeyRowPath } from "../../src/identities/subq-key.ts";
+import { parseSubqKey, subqKeyFingerprint, subqKeyRowPath } from "../../src/identities/subq-key.ts";
 import { createApp } from "../../src/server/app.ts";
-import { GATEWAY_EDITABLE_TOOLS, registryStorePath, type GatewayRegistryDeps } from "../../src/server/gateway-registry.ts";
+import { GatewayAppsEnsurer, defaultCandidates, subqCandidates } from "../../src/server/gateway-ensure.ts";
+import { GATEWAY_EDITABLE_TOOLS, gatewaySubqAuthEntries, listGatewayRegistries, registryStorePath, type GatewayRegistryDeps } from "../../src/server/gateway-registry.ts";
 import { GATEWAY_IDENTITY_TOOLS } from "../../src/server/gateway-identities.ts";
 import { subqAuthEntries } from "../../src/server/subq-auth.ts";
 
@@ -271,5 +272,136 @@ describe("deleting a subq identity purges its key", () => {
     expect(m.allText()).not.toContain(KEY);
     expect(m.rows.get(KEY_ROW)).toMatchObject({ kind: "marker" });
     expect(parseSubqKey(m.text(KEY_ROW)!)).toBeUndefined();
+  });
+});
+
+describe("DB-first reads in gateway mode (empty local disk)", () => {
+  test("listGatewayRegistries and GET /api/identities return stored subq identities with no duplicate and no disk file", async () => {
+    const m = memStore();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    expect((await call(app, "POST", "/api/gateway/identities/subq", { name: "sq-a", label: "SQ A", description: "from store" })).status).toBe(201);
+
+    const listed = await listGatewayRegistries({ store: m.store });
+    const subqRegs = listed.registries.filter((r) => r.toolName === "subq");
+    expect(subqRegs).toHaveLength(1);
+    expect(subqRegs[0]).toMatchObject({
+      toolName: "subq",
+      readOnly: true,
+      path: ROW,
+      identities: [{ name: "sq-a", label: "SQ A", description: "from store", configDirExists: true }],
+    });
+
+    const res = await app.request("/api/identities", { headers: { Host: "127.0.0.1:47129" } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { registries: Array<{ toolName: string; readOnly?: true; identities: Array<{ name: string; configDirExists: boolean }> }> };
+    const apiSubq = body.registries.filter((r) => r.toolName === "subq");
+    expect(apiSubq).toHaveLength(1);
+    expect(apiSubq[0]!.readOnly).toBe(true);
+    expect(apiSubq[0]!.identities).toMatchObject([{ name: "sq-a", configDirExists: true }]);
+    expect(existsSync(join(membersDir, "subq"))).toBe(false);
+  });
+
+  test("gatewaySubqAuthEntries and GET /api/auth read SubQ auth status from the store (missing, ok with fingerprint, missing after purge)", async () => {
+    const m = memStore();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    expect((await call(app, "POST", "/api/gateway/identities/subq", { name: "sq-a", label: "SQ A" })).status).toBe(201);
+    expect((await call(app, "POST", "/api/gateway/identities/subq", { name: "sq-b", label: "SQ B" })).status).toBe(201);
+
+    // Before key is set: both missing.
+    expect(await gatewaySubqAuthEntries({ store: m.store })).toEqual([
+      { toolName: "subq", identity: "sq-a", kind: "apikey", state: "missing", detail: "no SubQ API key yet: set it to let the gateway use this account", fixable: ["subq-key"] },
+      { toolName: "subq", identity: "sq-b", kind: "apikey", state: "missing", detail: "no SubQ API key yet: set it to let the gateway use this account", fixable: ["subq-key"] },
+    ]);
+
+    // After key is set for sq-a: ok with fingerprint, never echoing the key.
+    expect((await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: KEY })).status).toBe(200);
+    const entries = await gatewaySubqAuthEntries({ store: m.store });
+    expect(entries).toEqual([
+      { toolName: "subq", identity: "sq-a", kind: "apikey", state: "ok", detail: `SubQ API key stored (${subqKeyFingerprint(KEY)})`, fixable: ["subq-key"] },
+      { toolName: "subq", identity: "sq-b", kind: "apikey", state: "missing", detail: "no SubQ API key yet: set it to let the gateway use this account", fixable: ["subq-key"] },
+    ]);
+    expect(JSON.stringify(entries)).not.toContain(KEY);
+
+    // GET /api/auth includes the store-backed SubQ rows.
+    const res = await app.request("/api/auth", { headers: { Host: "127.0.0.1:47129" } });
+    expect(res.status).toBe(200);
+    const authBody = (await res.json()) as { entries: Array<{ toolName: string; identity: string; state: string; detail: string }> };
+    const subqRows = authBody.entries.filter((e) => e.toolName === "subq");
+    expect(subqRows).toMatchObject([
+      { toolName: "subq", identity: "sq-a", state: "ok", detail: `SubQ API key stored (${subqKeyFingerprint(KEY)})` },
+      { toolName: "subq", identity: "sq-b", state: "missing" },
+    ]);
+    expect(JSON.stringify(authBody)).not.toContain(KEY);
+
+    // Retire + unretire purges the key row to a marker: state returns to missing.
+    expect((await call(app, "POST", "/api/identities/subq/sq-a/retire")).status).toBe(200);
+    expect((await gatewaySubqAuthEntries({ store: m.store })).map((e) => e.identity)).toEqual(["sq-b"]);
+    expect((await call(app, "POST", "/api/identities/subq/sq-a/unretire")).status).toBe(200);
+    expect(await gatewaySubqAuthEntries({ store: m.store })).toMatchObject([
+      { identity: "sq-a", state: "missing" },
+      { identity: "sq-b", state: "missing" },
+    ]);
+  });
+
+  test("subqCandidates and GatewayAppsEnsurer discover stored SubQ accounts and create t3-subq-<identity> and agents-subq with an empty local disk", async () => {
+    const m = memStore();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    expect((await call(app, "POST", "/api/gateway/identities/subq", { name: "sq-a", label: "SQ A" })).status).toBe(201);
+    expect((await call(app, "POST", "/api/gateway/identities/subq", { name: "sq-keyless", label: "SQ Keyless" })).status).toBe(201);
+    expect((await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: KEY })).status).toBe(200);
+
+    const cand = await subqCandidates(undefined, undefined, { store: m.store });
+    expect(cand).toMatchObject({ pins: ["sq-a"], pool: true });
+    expect(await defaultCandidates("subq", { gatewayRegistry: { store: m.store } })).toMatchObject({ pins: ["sq-a"], pool: true });
+
+    // Point AIS_GATEWAY_MEMBERS_DIR at a non-existent folder to prove ensureGatewayApps needs no local member store for SubQ.
+    const prev = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    const prevNs = process.env.AIS_GATEWAY_APPS_NAMESPACE;
+    const prevProxyUrl = process.env.AIS_GATEWAY_PROXY_URL;
+    process.env.AIS_GATEWAY_MEMBERS_DIR = join(membersDir, "does-not-exist");
+    process.env.AIS_GATEWAY_APPS_NAMESPACE = "agents";
+    process.env.AIS_GATEWAY_PROXY_URL = "https://proxy.example.test";
+    const apps = new Map<string, Record<string, unknown>>();
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const pathname = new URL(url).pathname;
+      if (method === "GET" && pathname === "/apps") return Response.json({ apps: [...apps.values()] });
+      const mPut = /^\/apps\/([^/]+)$/.exec(pathname);
+      if (method === "PUT" && mPut) {
+        const name = mPut[1]!;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        apps.set(name, { name, state: "active", tokens: [], ...body });
+        return Response.json({ app: apps.get(name) }, { status: 201 });
+      }
+      const mGet = /^\/apps\/([^/]+)$/.exec(pathname);
+      if (method === "GET" && mGet) {
+        const found = apps.get(mGet[1]!);
+        return found ? Response.json(found) : new Response("not found", { status: 404 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+
+    try {
+      const ensurer = new GatewayAppsEnsurer({
+        admin: { url: "https://gateway.example.test", token: "SYNTHETIC_FIXTURE-admin" },
+        secretsPath: join(membersDir, "no-secrets"),
+        fetch: fakeFetch,
+        kubectl: async () => ({ code: 1, stderr: "forbidden" }),
+        env: { KUBERNETES_SERVICE_HOST: "kubernetes.default.svc.invalid" },
+        gatewayRegistry: { store: m.store },
+        log: () => {},
+      });
+      const result = await ensurer.run({ provider: "subq", identity: "sq-a" });
+      expect(result.failed).toEqual([]);
+      expect(result.created.map((c) => c.name).sort()).toEqual(["agents-subq", "t3-subq-sq-a"]);
+    } finally {
+      if (prev === undefined) delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+      else process.env.AIS_GATEWAY_MEMBERS_DIR = prev;
+      if (prevNs === undefined) delete process.env.AIS_GATEWAY_APPS_NAMESPACE;
+      else process.env.AIS_GATEWAY_APPS_NAMESPACE = prevNs;
+      if (prevProxyUrl === undefined) delete process.env.AIS_GATEWAY_PROXY_URL;
+      else process.env.AIS_GATEWAY_PROXY_URL = prevProxyUrl;
+    }
   });
 });

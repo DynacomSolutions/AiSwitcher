@@ -257,7 +257,7 @@ Agent pods hold no admin token, so the console does it (`src/server/gateway-ensu
 already holds the admin credential and uses the same token delivery as `ais gateway app add` (`deliverToken`: kube Secret
 `ais-gateway-<app>` and `~/.secrets`).
 
-- One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login). For
+- One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login), and subq (an account with a stored API key, see "SubQ (API key)"). For
   each eligible identity it makes a pin app. For each provider with at least one eligible pool member it makes a pool app.
   Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
 - Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
@@ -390,6 +390,39 @@ back; meeting it is the app's job.
   `console-web.md`, Running agents). That count reads MODEL requests only. An account call (usage, limits, billing, profile),
   a model list and a served pool answer write a ledger row with no model and no tokens. A dashboard probe is such a row, so it
   is no agent. A row with a model or any token is a model request.
+- **bedrock** (anthropic or openai, AWS Bedrock; `src/gateway/providers/bedrock.ts`, added 3 Dec 2026): a gateway-only provider, DB-first, with
+  no host file. The credential is a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) sent as `Authorization: Bearer <key>` (a static key,
+  `refreshable: false`) and the AWS region it belongs to. One provider serves both endpoints, picked by the style of the app:
+  - `openai`: the Mantle endpoint `https://bedrock-mantle.<region>.api.aws/v1` (`/chat/completions`, `/responses`, `/completions`,
+    `/embeddings`, `/models`). A leading `/v1` of the client path is dropped, so no `/v1/v1` is sent. `usageStyle(style, rest)` reads `/responses` as the Responses shape and every other path as Chat Completions.
+  - `anthropic`: the native runtime `https://bedrock-runtime.<region>.amazonaws.com` (`/model/<id>/converse`, `converse-stream`, `invoke`,
+    `invoke-with-response-stream`). Claude Code uses it with `CLAUDE_CODE_USE_BEDROCK=1` and `ANTHROPIC_BEDROCK_BASE_URL` set to the app URL, and an
+    AWS SDK with an endpoint override. The model comes from the path (`bedrockModelFromPath`). Usage style `bedrock` reads a Converse body
+    (`usage.inputTokens`, `cacheReadInputTokens`, `cacheWriteInputTokens`), an Anthropic body (InvokeModel) and the metadata frame of a ConverseStream.
+    Streams are AWS event-stream frames (`UsageTap.writeFrames`): each complete frame is read as it arrives, with memory bounded by one frame (a
+    length prefix above 1 MiB ends the observation). An `invoke-with-response-stream` frame holds `{"bytes":"<base64>"}`, which wraps one
+    Anthropic stream event: `message_start` gives `input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens`, `message_delta`
+    the cumulative `output_tokens` and the stop reason. So Claude Code on Bedrock records tokens and cost. The model for pricing stays the Bedrock
+    id of the request path, never the short name inside the event.
+  - The host comes from the credential's region and from nothing else. `prepare()` builds it after the region matches
+    `/^[a-z]{2}-[a-z0-9-]+-\d$/` (`BEDROCK_REGION`, `src/identities/bedrock-key.ts`): a stored value with a dot, slash, `@`, colon, space or
+    newline is refused with 502 `invalid_region`, never turned into a URL, and the key reader treats such a file as no login. The static
+    `upstreamBase()` is a shape only (`<region>` placeholder). A path outside the style's surface is `path_denied`. A SigV4 client's
+    `x-amz-*` signature headers and the session token are stripped: only the Bearer key goes upstream.
+  - Model list: both styles read the Mantle list (`GET /models`), asked at the region of each member (`listRequest`), like Z.ai.
+  - Credential: `<member store>/bedrock/<identity>/api-key.json` = `{ apiKey, region }`. In gateway mode it is the store row
+    `.ais/gateway-members/bedrock/<identity>/api-key.json` (kind `login`, account `bedrock/<identity>`). The account registry is the `derived`
+    row `.ais/bedrock/identities.json` (same pattern as SubQ: the console writes it by compare-and-swap, a host never does).
+    `loadRegistryFor("bedrock")` lists exactly the registry entries (a retired entry stays listed as retired, its name stays taken), so a
+    key folder with no registry entry is never a member. `gatewayDeleteIdentity` and retire purge the key row. The Console
+    adds an account (`POST /api/gateway/identities/bedrock`) and sets its key (`POST /api/auth/bedrock-key`). Retiring tombstones the key row. `0035_app_consumer_bedrock` regroups app consumers with `bedrock` in the provider list (same rule as 0034).
+  - Pricing: `AWS_BEDROCK_MODEL_PRICES` in `src/identities/model-pricing.ts` (the gateway estimate asks it first for provider `bedrock`).
+    Amazon Ergo (`amazon.ergo-1.0`, not "Ergon") is priced at input 1.00, output 3.00, cache read 0.03, cache write 1.25 USD per million
+    tokens, also as `global.amazon.ergo-1.0`. The `us.amazon.ergo-1.0` profile has its own row (1.10, 3.30, 0.033, 1.375). The lookup takes
+    the full id first, so a regional profile keeps its own rate before the region prefix is stripped.
+  - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): automatic apps, a T3 instance kind, limits and a pool adapter.
+    Bedrock quotas are AWS service quotas, so there is no per-key window to read. A pool app uses every Bedrock account that holds a key.
+  - Limit: a body over the replay cap is refused with 413 (the adapter has `prepare` and no `prepareStream`).
 - **opencode** (openai style only): OpenCode Go. Send an `x-opencode-session`
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
@@ -410,8 +443,22 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   credential headers are stripped (`BASE_STRIP_HEADERS`). The body is never changed: SubQ Savant takes `temperature` omitted or `1`, and
   the gateway adds none. A 401 from SubQ passes to the client (`refreshable: false`, so `NotRefreshableError`: replace the key).
 - **App.** `ais gateway app add <name> --provider=subq (--identity=<name> | --pool)`. The style is `openai` and is filled in. A pool app
-  uses every non-retired SubQ login (there are no swap pools, so `appPoolMemberNames` keeps every real login). There are no automatic apps
-  (`ensureGatewayApps` does not name subq: an allowlist row in `test/provider-contract.test.ts`).
+  uses every non-retired SubQ login (there are no swap pools, so `appPoolMemberNames` keeps every real login).
+- **Automatic apps (3 Dec 2026).** `ENSURE_PROVIDERS` names `subq` (style `openai`). `subqCandidates` (`src/server/gateway-ensure.ts`) lists the
+  non-retired accounts of the SubQ registry that hold a stored key: each gets the pin app `t3-subq-<identity>` (consumer `t3`), and the pool app
+  `agents-subq` (consumer `agents`) exists while at least one such account exists. Setting a key (`POST /api/auth/subq-key`) triggers the pass for
+  that account. Apps are matched by target, never renamed or revoked (same rules as "Automatic apps").
+- **T3 Code instance (3 Dec 2026).** `src/t3/instances/plan.ts` plans `t3-subq-<identity>` and `t3-subq-pool` (kind `opencode-subq`) from the
+  active SubQ apps; display names are `<Identity> (SubQ)` and `★ Pool (SubQ)`. The entry is an `acpRegistry` entry for the registry agent
+  `opencode` (`commandPath` = the `opencode` binary of the host shim folder, or of the pod binary folder), the same on a host and in a pod, with
+  `OPENCODE_CONFIG_DIR` = the instance folder and `XDG_DATA_HOME` = `<folder>/data`. `applyOpencodeSubq` (`sync.ts`) writes the folder
+  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `baseURL` = `<gateway root>/<app>`, `apiKey`
+  = `{file:token}`, and the models `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.2`, `subq-snap-latest`, each with `temperature: false`
+  (OpenCode then sends no temperature: SubQ Savant takes it omitted or `1`, and nothing here overrides that). The default model is
+  `subq/subq-savant-latest`. The token goes to the 0600 file `<folder>/token` only, never to argv, the log, `settings.json` or the entry
+  environment. On a host it comes from the app token source (`~/.secrets`), in a pod from `POST /apps/<app>/instance-token`. There is no
+  usage twin (`-usage`) and no OpenCode Go login: SubQ publishes no limits. A user key in the folder `opencode.json` stays; a file that is not
+  a JSON object fails that instance only and is left unchanged. The audit (`FILE_SPECS["opencode-subq"]`) reads the `subq` provider of that file.
 - **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
   `/systemone`) as `openai-chat`. For a streamed Chat Completions call the client must ask for usage (`stream_options.include_usage`, see
   "Per-provider notes"). Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
@@ -427,10 +474,11 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   (`POST /api/auth/subq-key`, write-only) and retires it (`gatewayRetireIdentity` tombstones the key row, so no key stays in the database).
   See `docs/API.md`, "SubQ accounts", and `console-web.md`.
 - **CLI.** SubQ ships none: its docs configure OpenCode and VS Code with a custom OpenAI-compatible endpoint. `PROVIDER_CLIS.subq` lists `opencode`
-  (the `opencode` shim and `ais upgrade opencode` carry it; no pod launches it for SubQ). There is no T3 driver, no browser client and no limits
-  endpoint: each is a dated allowlist row in `test/provider-contract.test.ts` (3 Dec 2026).
+  (the `opencode` shim and `ais upgrade opencode` carry it, and the T3 instance runs it: roles `wrapper` and `t3`). There is no browser client,
+  no limits endpoint and no pool entity: each is a dated allowlist row in `test/provider-contract.test.ts` (3 Dec 2026).
 - **Tests.** `test/gateway/subq.test.ts` (adapter, key store, credential loader, pricing), `test/gateway/subq-proxy.test.ts` (the proxy: URL, key
-  header, untouched body, ledger row and cost), `test/server/subq-gateway.test.ts` (create, set key, retire, unretire, delete; write-only key).
+  header, untouched body, ledger row and cost), `test/server/subq-gateway.test.ts` (create, set key, retire, unretire, delete; write-only key), `test/t3/instances-subq.test.ts` (plan, host and pod sync, audit),
+  `test/server/gateway-ensure.test.ts` (automatic apps).
 
 ### Gemini (Google One AI Ultra, Antigravity)
 

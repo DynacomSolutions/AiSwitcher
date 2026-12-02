@@ -58,6 +58,14 @@ describe("Sessions list from the gateway ledger", () => {
     expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 7, active: true }).sessions.map((s) => s.sessionId)).toEqual([ID_A, ID_B]);
     expect(summariseGatewaySessions(view(LEDGER), NOW, { provider: "codex" }).sessions.map((s) => s.sessionId)).toEqual([ID_B]);
     expect(summariseGatewaySessions(view(LEDGER), NOW, { identity: "bob" }).sessions.map((s) => s.sessionId)).toEqual([ID_C]);
+    // Lists: several providers, several accounts as bare names or as tree tokens.
+    const ids = (q: Parameters<typeof summariseGatewaySessions>[2]) => summariseGatewaySessions(view(LEDGER), NOW, { days: 7, ...q }).sessions.map((s) => s.sessionId);
+    expect(ids({ providers: ["codex", "claude"] })).toEqual([ID_A, ID_B, ID_C]);
+    expect(ids({ identities: ["alice", "bob"] })).toEqual([ID_A, ID_C]);
+    expect(ids({ identities: ["claude.alice", "codex.carol"] })).toEqual([ID_A, ID_B]);
+    expect(ids({ identities: ["codex.alice"] })).toEqual([]);
+    expect(ids({ providers: ["claude"], identities: ["alice", "carol"] })).toEqual([ID_A]);
+    expect(ids({ providers: [], identities: [] })).toEqual([ID_A, ID_B, ID_C]);
     // An out-of-range window is clamped, never refused.
     expect(summariseGatewaySessions(view(LEDGER), NOW, { days: 9999 }).days).toBe(30);
     expect(summariseGatewaySessions(view(LEDGER), NOW, { days: -3 }).days).toBe(1);
@@ -127,10 +135,13 @@ describe("GET /api/sessions/gateway", () => {
     const seen: unknown[] = [];
     const dto: GatewaySessionsDto = summariseGatewaySessions(view(LEDGER), NOW, { days: 7 });
     const app = createApp({ ...base, gatewaySessions: async (q) => (seen.push(q), dto) });
-    const res = await app.request("/api/sessions/gateway?days=3&active=1&provider=claude&identity=alice", { headers });
+    const res = await app.request("/api/sessions/gateway?days=3&active=1&provider=claude,codex&identity=claude.alice,%20bob,,bob", { headers });
     expect(res.status).toBe(200);
     expect(((await res.json()) as GatewaySessionsDto).total).toBe(3);
-    expect(seen).toEqual([{ days: 3, active: true, provider: "claude", identity: "alice" }]);
+    expect(seen).toEqual([{ days: 3, active: true, providers: ["claude", "codex"], identities: ["claude.alice", "bob"] }]);
+    // An old single-value address still reads as a list of one.
+    await app.request("/api/sessions/gateway?provider=claude&identity=alice", { headers });
+    expect(seen[1]).toMatchObject({ providers: ["claude"], identities: ["alice"] });
   });
 
   test("an unreadable ledger answers 200 with the error, so the page can show it", async () => {

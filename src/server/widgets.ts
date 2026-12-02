@@ -1,7 +1,8 @@
 import { isIP } from "node:net";
-import { usageProviderLabel } from "../cli/usage/providers.ts";
+import { providerForTool, usageProviderLabel } from "../cli/usage/providers.ts";
 import { PollCache } from "./expensive.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
+import type { PoolRef } from "./pools-usage.ts";
 import type { GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
 
 /** Widget panels: small, read-only summaries of console data for dashboards
@@ -10,8 +11,8 @@ import type { GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto } fr
  * outside `WidgetService`. */
 
 // The types below copy the widget panel contract. Do not add fields, except the optional agent fields on `Row`
-// (`tool`, `pool`, `identity`, `identitySource`, `sessionId`, `activeIdentity`, `identities`, `app`, `provider`, `sessions`) and the optional `meta.resetsAt` on `Row`.
-// The dashboard needs `meta.resetsAt` (ISO 8601 UTC) to draw a reset countdown on each limit bar. A reader that does not know a field ignores it.
+// (`tool`, `pool`, `identity`, `identitySource`, `sessionId`, `activeIdentity`, `identities`, `app`, `provider`, `sessions`) and the optional `meta` on `Row`.
+// The dashboard uses `meta.resetsAt` (ISO 8601 UTC) for limit countdowns and `meta` pool fields to group pool members by pool, provider and identity. A reader that does not know a field ignores it.
 
 export type PanelStatus = "ok" | "warn" | "crit" | "unknown";
 
@@ -19,6 +20,18 @@ export interface Stat {
   label: string;
   value: string;
   status: PanelStatus;
+}
+
+export interface RowMeta {
+  /** Limit rows only: when the window resets, as an ISO 8601 UTC string. Absent when the source gives no reset. */
+  resetsAt?: string;
+  /** Pool rows only: structured pool, provider, tool and member metadata for dashboard grouping. */
+  pool?: string;
+  provider?: string;
+  tool?: string;
+  identity?: string;
+  active?: boolean;
+  allowed?: boolean;
 }
 
 export interface Row {
@@ -48,8 +61,8 @@ export interface Row {
   route?: "pool" | "pin" | "unknown";
   /** The time since the latest request of the agent, as text. */
   lastRequest?: string;
-  /** Limit rows only: when the window resets, as an ISO 8601 UTC string. Absent when the source gives no reset. */
-  meta?: { resetsAt?: string };
+  /** Limit rows (`resetsAt`) and pool rows (`pool`, `provider`, `tool`, `identity`, `active`, `allowed`). */
+  meta?: RowMeta;
 }
 
 export interface AgentIdentityLike {
@@ -123,6 +136,8 @@ export interface WidgetSources {
   gatewayUsage(days: number): Promise<GatewayUsageLike>;
   /** Claude swap pools with live usage, or undefined when no pool exists. */
   claudeSwap?(): Promise<SwapPoolLike[] | undefined>;
+  /** Pools across all providers (Claude, Codex, Google One AI / Gemini, SubQ, etc.). */
+  pools?(): Promise<PoolRef[]>;
   /** The spend guard status, or undefined when its scheduler is not running. */
   spendGuard?(): SpendGuardLike | undefined;
 }
@@ -563,6 +578,98 @@ async function claudeSwapPanel(sources: WidgetSources): Promise<PanelBody> {
   };
 }
 
+/* ---------------------------------- pools --------------------------------- */
+
+/** Matches the `limits` panel's provider naming for a pool tool (e.g. `claude` -> `Anthropic`, `codex` -> `OpenAI`, `gemini` -> `Google One AI`). */
+function poolProviderLabel(tool: string): string {
+  const mapped =
+    tool === "claude" || tool === "codex" || tool === "grok" || tool === "kimi" || tool === "zai" || tool === "opencode" || tool === "gemini"
+      ? providerForTool(tool)
+      : tool === "bedrock"
+        ? "aws-bedrock"
+        : tool;
+  return usageProviderLabel(mapped);
+}
+
+/** Worst limit window (0..100) per `(providerLabel, identity)` in the limits payload. */
+function limitsByProviderIdentity(payload: unknown): Map<string, { used: number; window: string }> {
+  const out = new Map<string, { used: number; window: string }>();
+  for (const result of asList((payload as Obj | undefined)?.results)) {
+    const owner = result.identity as Obj | undefined;
+    if (owner?.swapPool !== undefined || owner?.retired) continue;
+    const name = asString(owner?.name);
+    if (name === "" || result.status === "unavailable") continue;
+    const provider = poolProviderLabel(asString(result.provider) || asString(result.toolName) || "unknown");
+    const key = `${provider}\0${name}`;
+    for (const w of asList(result.windows)) {
+      const used = asNumber(w.usedPercent);
+      if (used === undefined) continue;
+      let window = "";
+      if (w.category === "session") window = "5-hour";
+      else if (w.category === "week" && !w.model) window = "Weekly";
+      else if (w.category === "week" && typeof w.model === "string" && w.model !== "") window = `Weekly (${w.model})`;
+      else if (w.category === "month") window = "Monthly";
+      else if (w.category === "other") window = `Other (${asString(w.label).slice(0, 40)})`;
+      if (window === "") continue;
+      const known = out.get(key);
+      if (!known || used > known.used) out.set(key, { used, window });
+    }
+  }
+  return out;
+}
+
+async function poolsPanel(sources: WidgetSources): Promise<PanelBody> {
+  const pools = await sources.pools?.();
+  if (!pools || pools.length === 0) return { status: "unknown", summary: "No pools", stats: [], rows: [] };
+  const limits = limitsByProviderIdentity(await sources.limits().catch(() => undefined));
+  const rows: Row[] = [];
+  const providers = new Set<string>();
+  let activeCount = 0;
+  for (const pool of pools) {
+    const providerLabel = poolProviderLabel(pool.tool);
+    providers.add(providerLabel);
+    for (const member of pool.members) {
+      const isActive = pool.active === member.name;
+      if (isActive) activeCount += 1;
+      const role = isActive ? "Active" : member.allowed ? "Standby" : "Not allowed";
+      const label = `${pool.name} / ${providerLabel} / ${member.name}`;
+      const meta: RowMeta = {
+        pool: pool.name,
+        provider: providerLabel,
+        tool: pool.tool,
+        identity: member.name,
+        active: isActive,
+        allowed: member.allowed,
+      };
+      const lim = limits.get(`${providerLabel}\0${member.name}`);
+      if (!lim) {
+        rows.push({ label, detail: role, value: "-", status: "unknown", meta });
+        continue;
+      }
+      const fraction = clamp01(lim.used / 100);
+      rows.push({
+        label,
+        detail: `${role}, ${lim.window}`,
+        value: pct(fraction),
+        fraction,
+        status: levelOfFraction(fraction),
+        meta,
+      });
+    }
+  }
+  return {
+    status: rows.length === 0 ? "unknown" : worst(rows.map((r) => r.status)),
+    summary: `${pools.length} ${pools.length === 1 ? "pool" : "pools"} across ${providers.size} ${providers.size === 1 ? "provider" : "providers"}, ${rows.length} ${rows.length === 1 ? "member" : "members"}, ${activeCount} active`,
+    stats: [
+      stat("Pools", pools.length),
+      stat("Providers", providers.size),
+      stat("Members", rows.length),
+      stat("Active", activeCount),
+    ],
+    rows: sortRows(rows),
+  };
+}
+
 /* ------------------------------- spend guard ------------------------------ */
 
 async function spendGuardPanel(sources: WidgetSources): Promise<PanelBody> {
@@ -605,6 +712,7 @@ export const PANELS: readonly PanelDefinition[] = [
   panel("agents", "Agents", "Agent sessions running now", "/dashboard", 60, (s, now) => agentsPanel(s, now)),
   panel("gateway-usage", "Gateway usage", "Gateway tokens per app and provider over 7 days", "/gateway-apps", 300, (s) => gatewayUsagePanel(s)),
   panel("claude-swap", "Claude swap", "Claude swap pool members and their usage", "/limits", 300, (s) => claudeSwapPanel(s)),
+  panel("pools", "Pools", "Pool members and their usage across all providers", "/limits", 300, (s) => poolsPanel(s)),
   panel("spend-guard", "Spend guard", "Cloud budget use per account", "", 300, (s) => spendGuardPanel(s)),
 ];
 

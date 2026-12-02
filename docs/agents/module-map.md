@@ -27,6 +27,8 @@ src/
     gemini-grant.ts         the stored gemini grant (`<member store>/gemini/<identity>/antigravity.json`),
                              ensureFreshGeminiGrant (lock, 401 rule, invalid_grant and blocked markers); see provider-first.md
     gemini-eligibility.ts   which names may hold a gemini login (live in the Gemini account registry; retired or unknown excluded)
+    bedrock-key.ts          the stored AWS Bedrock login (`<member store>/bedrock/<identity>/api-key.json` = `{ apiKey, region }`), the strict
+                             region check `BEDROCK_REGION`, key/identity validation, fingerprint; see gateway.md "bedrock"
     gemini-registry.ts      reads the Gemini account registry (a store row that replicas write to `.ais/gemini/identities.json`)
     subq-key.ts             the stored SubQ API key of one identity (`<member store>/subq/<identity>/api-key.json`, store row `.ais/gateway-members/subq/<identity>/api-key.json`); read, write, parse; see gateway.md, "SubQ"
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
@@ -155,8 +157,10 @@ src/
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
                           See gateway.md, "T3 Code ACP agents"
   t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids and
-                          kinds, claude, codex, opencode, grok, kimi, zai, gemini; a zai ACP
-                          instance takes the anthropic-style app of its pool or identity), zcode.ts (the Z.ai
+                          kinds, claude, codex, opencode, grok, kimi, zai, gemini, subq; a zai ACP
+                          instance takes the anthropic-style app of its pool or identity), subq.ts (the SubQ
+                          entry `t3-subq-<x>`: the OpenCode ACP agent and the folder `opencode.json` text; see
+                          gateway.md, "SubQ (API key)"), zcode.ts (the Z.ai
                           entry: the ZCode CLI behind its ACP server; the provider file text, the
                           environment and the host launcher; see gateway.md, "Z.ai in T3 Code"), sync.ts (writes
                           settings.json and instance folders; removes the old grok ACP twin
@@ -266,7 +270,7 @@ src/
                             daily keep-alive; claude: 1h window, no keep-alive), loud failures with escalation, skip/revoked
                             state persisted under the console state dir, and
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
-    gateway-identities.ts  adds a login slot (claude, codex), a Gemini account or a SubQ account to a store registry row (compare-and-swap)
+    gateway-identities.ts  adds a login slot (claude, codex), a Gemini account, a SubQ account or a Bedrock account (derived registry row `.ais/bedrock/identities.json`; its key and region: `gatewayWriteBedrockKey`, `gatewayBedrockAuthEntries` in gateway-registry.ts) to a store registry row (compare-and-swap)
     subq-auth.ts           SubQ Auth page rows (`subqAuthEntries`): missing / ok by key fingerprint, fixable `subq-key`
     gemini-registry-migrate.ts  migrateGeminiRegistry: names that hold a login join the store-held Gemini registry (idempotent)
     gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
@@ -325,6 +329,8 @@ src/
                            SubQ (API key, OpenAI-compatible): src/gateway/providers/subq.ts (base `https://api.subq.ai/v1`,
                              bearer key, `refreshable: false`, `usageStyle` reads the request path: `/responses` is
                              Responses, the rest Chat Completions); credential loader in credentials.ts; see gateway.md, "SubQ"
+                           AWS Bedrock: src/gateway/providers/bedrock.ts (Mantle for openai style, the native
+                             runtime for anthropic style; host built from the credential's validated region; Bearer key)
                            Gemini (Google One AI Ultra, Antigravity): src/gateway/providers/gemini.ts
                              (adapter of the pass-through: the member's token and project, nothing else),
                              gemini-wire.ts (Code Assist path logic, the one body change, read-only answer

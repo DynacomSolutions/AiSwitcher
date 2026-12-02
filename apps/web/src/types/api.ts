@@ -1,8 +1,8 @@
 /** Shared API types for the AIS console server. Mirrors docs/API.md plus the
  * underlying CLI result shapes (limits/usage/resume) it forwards verbatim. */
 
-/** A gateway-only provider: no wrapper, its rows come from the gateway only (gemini: Google One AI login; subq: API key). */
-export type GatewayOnlyTool = "gemini" | "subq";
+/** A gateway-only provider: no wrapper, its rows come from the gateway only (gemini: Google One AI login; subq and bedrock: API key). */
+export type GatewayOnlyTool = "gemini" | "subq" | "bedrock";
 export type ToolName = "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode";
 
 export interface Identity {
@@ -1426,15 +1426,6 @@ export interface UsageSeriesError {
   message: string;
 }
 
-/** A source that is not in the day series by design (no per-day split). Not an error. */
-export interface UsageSeriesNotice {
-  kind: "no-day-split";
-  source: "gateway" | "host";
-  provider: string;
-  identity: string;
-  message: string;
-}
-
 export interface UsageSeriesSegment {
   /** First and last bucket start of the segment ("YYYY-MM-DD"). */
   from: string;
@@ -1459,7 +1450,7 @@ export interface UsageSeriesResponse {
   gatewayAppGrain: boolean;
   segments: UsageSeriesSegment[];
   rows: number;
-  /** Each name column holds an index into its list. -1 means null (pool, app, consumer, model). */
+  /** Each name column holds an index into its list. -1 means null (day, pool, app, consumer, model). */
   dict: {
     day: string[];
     provider: string[];
@@ -1490,5 +1481,4 @@ export interface UsageSeriesResponse {
     cost: number[];
   };
   errors: UsageSeriesError[];
-  notices: UsageSeriesNotice[];
 }

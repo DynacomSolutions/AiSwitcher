@@ -21,6 +21,19 @@ export interface GatewaySessionsQuery {
   provider?: string;
   /** Matches the account that served the latest request, or any account that served the session. */
   identity?: string;
+  /** Several providers: a session matches when its provider is in the list. An empty list filters nothing. */
+  providers?: string[];
+  /**
+   * Several accounts. An entry is a bare account name or a tree token `<provider>.<name>`. A session matches when the
+   * account that served its latest request, or any account that served it, is in the list.
+   */
+  identities?: string[];
+}
+
+/** Reads a comma list from a query value: trimmed, no empty entry, no repeat. */
+export function parseQueryList(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  return [...new Set(raw.split(",").map((v) => v.trim()).filter((v) => v !== ""))];
 }
 
 export function clampSessionDays(raw: number | undefined): number {
@@ -44,12 +57,16 @@ export function summariseGatewaySessions(
 
   const since = now.getTime() - days * 86_400_000;
   const activeSince = now.getTime() - AGENT_ACTIVE_WINDOW_MS;
+  const providers = new Set([...(query.provider ? [query.provider] : []), ...(query.providers ?? [])]);
+  const accounts = new Set([...(query.identity ? [query.identity] : []), ...(query.identities ?? [])]);
+  const servedBy = (provider: string, latest: string, all: string[]): boolean =>
+    [latest, ...all].some((name) => accounts.has(name) || accounts.has(`${provider}.${name}`));
   const rows: GatewaySessionRowDto[] = [];
   for (const s of view.sessions) {
     const last = Date.parse(s.lastTs);
     if (!Number.isFinite(last) || last < since) continue;
-    if (query.provider && s.provider !== query.provider) continue;
-    if (query.identity && s.activeIdentity !== query.identity && !s.identities.some((i) => i.identity === query.identity)) continue;
+    if (providers.size > 0 && !providers.has(s.provider)) continue;
+    if (accounts.size > 0 && !servedBy(s.provider, s.activeIdentity, s.identities.map((i) => i.identity))) continue;
     const active = last >= activeSince;
     if (query.active && !active) continue;
     rows.push({

@@ -13,7 +13,10 @@ import { geminiLoginStatus, listGeminiBlockedIdentities, listGeminiIdentities } 
 import { appPoolMemberNames, isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
+import { readSubqKey, SUBQ_PROVIDER } from "../identities/subq-key.ts";
+import { loadRegistryFor } from "../gateway/credentials.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
+import { gatewayModeActive, readGatewaySubqState, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { isInstancePrefix, parseToken } from "../gateway/tokens.ts";
 import { PIN_CONSUMER, POOL_CONSUMER, instanceIdsForApp } from "../t3/instances/plan.ts";
 import { HttpError } from "./types.ts";
@@ -82,6 +85,8 @@ export const ENSURE_PROVIDERS: Record<string, { style: string }> = {
   claude: { style: "anthropic" },
   codex: { style: "openai" },
   gemini: { style: "gemini" },
+  // SubQ (3 Dec 2026): an API-key provider. A pin per live account with a stored key, a pool app while one such account exists.
+  subq: { style: "openai" },
 };
 
 export interface ProviderCandidates {
@@ -99,6 +104,8 @@ export const ALL_PROVIDERS = "all";
 export interface EnsureDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath" | "fetch" | "kubectl" | "codexHomesPath" | "now"> {
   /** Eligible identities and pool presence of one provider. Default: the registries and the member store. */
   candidates?: (provider: string) => Promise<ProviderCandidates>;
+  /** Gateway credential store deps (for DB-first SubQ reads in gateway mode). */
+  gatewayRegistry?: GatewayRegistryDeps;
   /** Info and warning log (default console.error). Never gets a token. */
   log?: (line: string) => void;
   timeoutMs?: number;
@@ -128,12 +135,40 @@ export async function geminiCandidates(root: string = memberStoreRoot(), registr
 }
 
 /**
+ * SubQ eligibility: an account of the SubQ registry (a store row) that is not retired and holds a stored API key. SubQ has no swap pools,
+ * so the pool app serves every such account (`appPoolMemberNames` keeps every real login of a registry with no pool record).
+ * In gateway mode (when no explicit local `root`/`registryPath` override is passed), reads directly from the PostgreSQL gateway store.
+ */
+export async function subqCandidates(root?: string, registryPath?: string, gatewayRegistry?: GatewayRegistryDeps): Promise<ProviderCandidates> {
+  if (root === undefined && registryPath === undefined && (await gatewayModeActive(gatewayRegistry))) {
+    const { file, keys } = await readGatewaySubqState(gatewayRegistry);
+    const pins = [...keys.keys()].sort();
+    const live = new Set(pins);
+    const pool = appPoolMemberNames(file).some((m) => live.has(m));
+    const canonical = async (identity: string): Promise<string> => findIdentityByNameOrAlias(file.identities, identity)?.name ?? identity;
+    return { pins, pool, canonical };
+  }
+  const dir = root ?? memberStoreRoot();
+  const file = await loadRegistryFor(SUBQ_PROVIDER, dir, registryPath ? [registryPath] : undefined);
+  const pins: string[] = [];
+  for (const i of file.identities) {
+    if (isRetired(i) || isSwapPool(i)) continue;
+    if ((await readSubqKey(i.name, dir)) !== undefined) pins.push(i.name);
+  }
+  const live = new Set(pins);
+  const pool = appPoolMemberNames(file).some((m) => live.has(m));
+  const canonical = async (identity: string): Promise<string> => findIdentityByNameOrAlias(file.identities, identity)?.name ?? identity;
+  return { pins: pins.sort(), pool, canonical };
+}
+
+/**
  * Default eligibility: the same rules each provider already uses elsewhere. A claude or codex identity is eligible when it is live
  * (not retired, not a swap pool), holds a refreshable login in the member store and that login is not marked revoked
  * (login-revoked.json). A pool app needs at least one such live, signed-in member, by the same rule the gateway uses for the pool
  * app's members: a registry with swap pools lists the allowed accounts, a registry without any swap pool uses every real login.
  */
-export async function defaultCandidates(provider: string, over: { root?: string; registryPath?: string } = {}): Promise<ProviderCandidates> {
+export async function defaultCandidates(provider: string, over: { root?: string; registryPath?: string; gatewayRegistry?: GatewayRegistryDeps } = {}): Promise<ProviderCandidates> {
+  if (provider === SUBQ_PROVIDER) return subqCandidates(over.root, over.registryPath, over.gatewayRegistry);
   const root = over.root ?? memberStoreRoot();
   if (provider === "gemini") return geminiCandidates(root, over.registryPath ? [over.registryPath] : undefined);
   const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[provider];
@@ -389,17 +424,26 @@ export class GatewayAppsEnsurer {
       if (failure) result.failed.push({ provider: p.provider, target: p.target, reason: failure });
     }
 
-    // No member store means no login can be seen: say so once, not once per provider.
-    if (!this.deps.candidates && !existsSync(memberStoreRoot())) {
+    const gw: GatewayRegistryDeps = this.deps.gatewayRegistry ?? {
+      ...(this.deps.admin ? { admin: this.deps.admin } : {}),
+      ...(this.deps.secretsPath ? { secretsPath: this.deps.secretsPath } : {}),
+      ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+    };
+    const subqFromStore = !this.deps.candidates && (await gatewayModeActive(gw));
+    const missingMemberStore = !this.deps.candidates && !existsSync(memberStoreRoot());
+    // No member store means no disk-backed login can be seen: say so once, not once per provider.
+    // In gateway mode, SubQ reads directly from the PostgreSQL store and does not need the local member store.
+    if (missingMemberStore && !(subqFromStore && scope.provider === SUBQ_PROVIDER)) {
       result.failed.push({ provider: ALL_PROVIDERS, target: { kind: "pool" }, reason: "the gateway member store is missing in this console's home, so no login can be seen and no app is created" });
-      return result;
+      if (!subqFromStore) return result;
     }
 
     for (const provider of Object.keys(ENSURE_PROVIDERS)) {
       if (scope.provider !== undefined && scope.provider !== provider) continue;
+      if (missingMemberStore && provider !== SUBQ_PROVIDER) continue;
       let cand: ProviderCandidates;
       try {
-        cand = await (this.deps.candidates ?? defaultCandidates)(provider);
+        cand = await (this.deps.candidates ?? ((p: string) => defaultCandidates(p, { gatewayRegistry: gw })))(provider);
       } catch (e) {
         result.failed.push({ provider, target: { kind: "pool" }, reason: `eligibility unreadable: ${clean(e)}` });
         continue;

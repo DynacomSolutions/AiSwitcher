@@ -534,8 +534,8 @@ export function AddGatewayIdentityDialog({
   initialTool: ToolName | GatewayOnlyTool;
   onClose: () => void;
 }) {
-  // Claude, codex, gemini and subq reach this dialog. A gemini account joins the derived agent-pool when it signs in, and a subq account is a
-  // plain API key with no swap pools, so neither has a pool field.
+  // Claude, codex, gemini, subq and bedrock reach this dialog. A gemini account joins the derived agent-pool when it signs in, and a subq or bedrock account is a
+  // plain API key with no swap pools, so none has a pool field.
   const [tool, setTool] = useState<ToolName | GatewayOnlyTool>(initialTool);
   const registry = registries.find((r) => r.toolName === tool) ?? registries[0]!;
   const navigate = useNavigate();
@@ -551,7 +551,8 @@ export function AddGatewayIdentityDialog({
   const input = { name, label, description, pool };
   const gemini = tool === "gemini";
   const subq = tool === "subq";
-  const noPool = gemini || subq;
+  const bedrock = tool === "bedrock";
+  const noPool = gemini || subq || bedrock;
   const problem = addIdentityProblem(
     { ...input, pool: noPool ? "" : pool },
     registry.identities.map((i) => i.name),
@@ -581,7 +582,7 @@ export function AddGatewayIdentityDialog({
                 <span className="font-mono text-xs">
                   {tool}/{added}
                 </span>{" "}
-                is in the gateway store. {subq ? "It has no API key yet. Open its card and press Set API key." : "It has no login yet. Open its card and press Log in."}
+                is in the gateway store. {subq ? "It has no API key yet. Open its card and press Set API key." : bedrock ? "It has no API key yet. Open its card and press Set Bedrock API key." : "It has no login yet. Open its card and press Log in."}
                 {gemini ? " After the Google sign-in it joins the agent-pool." : ""}
               </DialogDescription>
             </DialogHeader>
@@ -602,7 +603,7 @@ export function AddGatewayIdentityDialog({
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>{gemini ? "Add Gemini account" : subq ? "Add SubQ account" : `Add ${tool} identity`}</DialogTitle>
+              <DialogTitle>{gemini ? "Add Gemini account" : subq ? "Add SubQ account" : bedrock ? "Add Bedrock account" : `Add ${tool} identity`}</DialogTitle>
               <DialogDescription>
                 Adds a login slot to the gateway store. No file on this host changes.{" "}
                 {subq ? "Set its API key afterwards with Set API key on its card." : "Sign it in afterwards with Log in on its card."}
@@ -666,7 +667,7 @@ export function AddGatewayIdentityDialog({
               </div>
               {noPool ? (
                 <p className="text-xs text-muted-foreground sm:col-span-2">
-                  {subq ? "A SubQ account is one API key. The gateway stores it encrypted." : "The account joins the agent-pool when it signs in with Google One AI."}
+                  {subq ? "A SubQ account is one API key. The gateway stores it encrypted." : bedrock ? "Set the Bedrock API key and AWS region on the account card after adding it." : "The account joins the agent-pool when it signs in with Google One AI."}
                 </p>
               ) : (
               <div className="space-y-2 sm:col-span-2">

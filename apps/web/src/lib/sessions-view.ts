@@ -89,3 +89,89 @@ export function flipAfterSetAll(flip: readonly string[], rows: readonly { id: st
   const mine = new Set(rows.map((r) => r.id));
   return [...flip.filter((id) => !mine.has(id)), ...rows.filter((r) => r.folded !== fold).map((r) => r.id)];
 }
+
+/* ---- counts, one per source ---- */
+
+/** What the filter bar says about one source. `loaded` is false until that source answered. */
+export interface SourceCount {
+  loaded: boolean;
+  /** A failed read. Never shown as a zero. */
+  failed?: boolean;
+  total: number;
+  live: number;
+  /** The source cut its list, so the count is a floor. */
+  truncated?: boolean;
+}
+
+const plural = (n: number, one: string, many: string): string => `${n.toLocaleString("en-GB")} ${n === 1 ? one : many}`;
+
+/**
+ * The count line of the filter bar: one honest count for each source, never a sum and never a count of one source
+ * next to the rows of another. A source that has not answered adds nothing. The gateway ledger is the list of every node. The
+ * local transcripts are the files of the machine the console runs on, and a pod has none.
+ */
+export function sourceCountText(gateway: SourceCount, local: SourceCount): string {
+  const parts: string[] = [];
+  if (gateway.loaded) {
+    const { failed, total, live, truncated } = gateway;
+    parts.push(failed ? "Gateway: unavailable" : `Gateway: ${plural(total, "session", "sessions")}${truncated ? " or more" : ""}${live > 0 ? `, ${live} active` : ""}`);
+  }
+  if (local.loaded) {
+    const { failed, total, live } = local;
+    parts.push(failed ? "This node: unavailable" : total === 0 ? "This node: no local transcripts" : `This node: ${plural(total, "session", "sessions")}${live > 0 ? `, ${live} live` : ""}`);
+  }
+  return parts.join(" · ");
+}
+
+/** The count of a list of gateway rows: the rows that show, not the total of the unfiltered answer. */
+export function gatewayCount(rows: readonly { active: boolean }[] | undefined, truncated: boolean, failed: boolean): SourceCount {
+  if (!rows && !failed) return { loaded: false, total: 0, live: 0 };
+  return { loaded: true, failed, total: rows?.length ?? 0, live: rows?.filter((r) => r.active).length ?? 0, truncated };
+}
+
+/** Why the Window filter does nothing right now, or null when it works. */
+export function windowDisabledReason(view: "active" | "all"): string | null {
+  return view === "active" ? "The window has no effect while only active sessions show. Active means a request in the last 10 minutes. Turn off Active only to pick a window." : null;
+}
+
+/** The `provider` and `identity` lists that the server reads take, as comma lists. */
+export function serverLists(providers: readonly string[], tokens: readonly string[]): { provider: string; identity: string } {
+  return { provider: providers.join(","), identity: tokens.join(",") };
+}
+
+/* ---- transcript column ---- */
+
+/** The ledger names a session by the client session id, which is the parent id for a Claude subagent. */
+export const ledgerKeyOf = (sessionId: string): string => sessionId.split("/")[0]!;
+
+export interface ArchiveRef {
+  node: string;
+  tool: string;
+  identity: string;
+  projectKey: string;
+  sessionId: string;
+  generation: number;
+}
+
+/** The archive copy of a gateway session, newest first. Null when the archive holds none. */
+export function archiveFor(sessionId: string, provider: string, archive: readonly (ArchiveRef & { lastEventAt?: string | null })[]): ArchiveRef | null {
+  const hits = archive.filter((a) => ledgerKeyOf(a.sessionId) === sessionId);
+  if (hits.length === 0) return null;
+  const best = hits.find((a) => a.tool === provider) ?? hits[0]!;
+  return { node: best.node, tool: best.tool, identity: best.identity, projectKey: best.projectKey, sessionId: best.sessionId, generation: best.generation };
+}
+
+/** The value of the `archive` address parameter that opens one archived transcript. */
+export const archiveParam = (t: ArchiveRef): string => JSON.stringify([t.node, t.tool, t.identity, t.projectKey, t.sessionId, t.generation]);
+
+export type ArchiveState = "loading" | "off" | "failed" | "ready";
+
+/** The one line above the table that says what the Transcript column can and cannot show. */
+export function transcriptColumnNote(state: ArchiveState, archived: number, rows: number): string {
+  if (state === "loading") return "";
+  if (state === "off") return "The transcript archive is off, so no transcript can be read here.";
+  if (state === "failed") return "The transcript archive did not answer, so no transcript can be linked now.";
+  if (rows === 0) return "";
+  if (archived === 0) return "The gateway ledger does not say which node holds a transcript. None of these sessions is in the archive yet.";
+  return archived === rows ? "" : `${archived} of ${rows} sessions are in the transcript archive. The others have not been shipped yet.`;
+}

@@ -40,7 +40,6 @@ const res: UsageSeriesResponse = {
     cost:      [0.15, 0.06, 0.008, 0.009, 0.04, 2],
   },
   errors: [],
-  notices: [],
 };
 
 test("decode maps indexes to names, null for -1, and marks the week-grain row", () => {
@@ -110,4 +109,40 @@ test("model options never offer the no-model label, and the by-model table puts 
   expect(by.map((m) => m.label)).toEqual(["sonnet-x", "gpt-x", LABEL]);
   expect(by[2]!.model).toBeNull();
   expect(by.reduce((n, m) => n + m.totals.tokens, 0)).toBe(totalsOf(rows).tokens);
+});
+
+test("undated rows (day -1) stay in all-time totals and models, skip chart buckets, and drop on date ranges", () => {
+  const withUndated: UsageSeriesResponse = {
+    ...res,
+    rows: res.rows + 1,
+    columns: {
+      day: [...res.columns.day, -1],
+      provider: [...res.columns.provider, 0],
+      identity: [...res.columns.identity, 0],
+      pool: [...res.columns.pool, 0],
+      app: [...res.columns.app, -1],
+      consumer: [...res.columns.consumer, -1],
+      model: [...res.columns.model, 0],
+      source: [...res.columns.source, 1],
+      costKind: [...res.columns.costKind, 0],
+      input: [...res.columns.input, 500],
+      output: [...res.columns.output, 200],
+      cacheRead: [...res.columns.cacheRead, 0],
+      cacheWrite: [...res.columns.cacheWrite, 0],
+      reasoning: [...res.columns.reasoning, 0],
+      messages: [...res.columns.messages, 10],
+      cost: [...res.columns.cost, 25],
+    },
+  };
+  const { rows } = decodeUsageSeries(withUndated);
+  expect(rows).toHaveLength(res.rows + 1);
+  expect(rows[rows.length - 1]).toMatchObject({ day: null, provider: "anthropic", identity: "m1", model: "sonnet-x", input: 500, output: 200, cost: 25 });
+  // All-time totals and by-model include the undated row.
+  expect(totalsOf(rows).tokens).toBe(totalsOf(decodeUsageSeries(res).rows).tokens + 700);
+  expect(totalsByModel(rows, LABEL).find((m) => m.model === "sonnet-x")!.totals.tokens).toBe(74 + 700);
+  // Bucketing skips undated rows so no invalid bucket key appears.
+  expect(bucketCube(rows, "day").map((b) => b.key)).toEqual(["2026-03-30", "2026-11-18", "2026-11-19"]);
+  // Date-range filters exclude undated rows cleanly.
+  expect(filterCube(rows, { from: "2026-01-01" }).some((r) => r.day === null)).toBe(false);
+  expect(filterCube(rows, { to: "2026-12-31" }).some((r) => r.day === null)).toBe(false);
 });

@@ -23,7 +23,7 @@ import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli
 import { BreakdownSeriesError, breakdownSeriesRevision, normalizeBreakdownSeriesQuery, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
-import type { AgentInfoDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
+import type { AgentInfoDto, AuthEntryDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
@@ -51,9 +51,13 @@ import {
   gatewayRetireIdentity,
   gatewayUnretireIdentity,
   gatewayUpdateIdentity,
+  gatewayBedrockAuthEntries,
+  gatewaySubqAuthEntries,
+  gatewayWriteBedrockKey,
   gatewayWriteSubqKey,
   gatewayWriteZaiKey,
   listGatewayRegistries,
+  loadGatewayPoolRefs,
   refuseConsoleRefresh,
   type GatewayRegistryDeps,
 } from "./gateway-registry.ts";
@@ -62,7 +66,7 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
-import { loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
+import { loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
 import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favourites/metrics.ts";
@@ -84,7 +88,7 @@ import {
 import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
-import { createGatewaySessionsSource, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
+import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
 import { buildPermissions } from "./permissions.ts";
@@ -119,6 +123,10 @@ export interface ConsoleAppDeps extends GuardDeps {
   loginFlows?: LoginFlowManagerLike;
   /** Console-run Google One AI (Antigravity) sign-in; shares the /api/auth/login and /api/auth/flows routes under tool "gemini". Absent in bare-app tests. */
   geminiLogins?: GeminiLoginManagerLike;
+  /** Test seam for the SubQ rows of GET /api/auth. */
+  subqAuthEntries?: () => Promise<AuthEntryDto[]>;
+  /** Test seam for the Bedrock rows of GET /api/auth. */
+  bedrockAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for GET /api/local-models; defaults to the real discovery and probe. */
   localModels?: () => Promise<LocalModelsDto>;
   /** Test seam for the pool names on GET /api/usage/series; defaults to the live pools of the registries. */
@@ -295,6 +303,7 @@ async function loadUsageSeriesCube(deps: ConsoleAppDeps): Promise<UsageSeriesCub
 export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): WidgetService {
   // A gateway read that failed (for example a timeout) leaves the host rows only. Such a panel is kept for a short time.
   let limitsDegraded = false;
+  const gw: GatewayRegistryDeps = deps.gatewayRegistry ?? {};
   return new WidgetService({
     limits: () => loadLimitsPayload(deps, {}, 45, (view) => void (limitsDegraded = view === undefined || view.error !== undefined)),
     limitsDegraded: () => limitsDegraded,
@@ -305,6 +314,10 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
       const pools = [...(await (deps.poolKeys ?? registryPoolKeys)())].filter((k) => k.startsWith("claude/")).map((k) => k.slice("claude/".length));
       if (pools.length === 0) return undefined;
       return Promise.all(pools.map(async (pool) => ({ pool, rows: (await poolStatus({}, pool, { usage: true })).rows })));
+    },
+    pools: async () => {
+      if (deps.poolsUsage) return (await deps.poolsUsage()).pools;
+      return (await gatewayModeActive(gw)) ? loadGatewayPoolRefs(gw) : loadPoolRefs();
     },
     ...(deps.spendGuard ? { spendGuard: () => deps.spendGuard!.status() } : {}),
   }, () => new Date(), linkBase);
@@ -782,13 +795,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // Agent sessions of every node, from the gateway session ledger (active and historical). The console's own folders
   // cannot list them: agent pods write their transcripts on their own nodes.
   app.get("/api/sessions/gateway", async (c) => {
-    const provider = queryValue(c, "provider");
-    const identity = queryValue(c, "identity");
+    const providers = parseQueryList(queryValue(c, "provider"));
+    const identities = parseQueryList(queryValue(c, "identity"));
     return c.json(await (deps.gatewaySessions ?? defaultGatewaySessions)({
       days: numberQuery(c, "days", SESSION_LIST_DEFAULT_DAYS),
       active: queryValue(c, "active") === "1",
-      ...(provider ? { provider } : {}),
-      ...(identity ? { identity } : {}),
+      ...(providers.length > 0 ? { providers } : {}),
+      ...(identities.length > 0 ? { identities } : {}),
     }));
   });
 
@@ -828,8 +841,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // Google One AI logins are not a tool config: their rows come from the member store. A read problem leaves them out.
     const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
     // SubQ API keys are not a tool config either: one row per identity of the SubQ registry. A read problem leaves them out.
-    const subq = await subqAuthEntries().catch(() => []);
-    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq] });
+    const subq = await (deps.subqAuthEntries?.() ?? ((await gatewayMode()) ? gatewaySubqAuthEntries(gw) : subqAuthEntries())).catch(() => []);
+    // Bedrock keys live in the gateway store (gateway mode): write-only, so a row shows the region and a fingerprint only.
+    const bedrock = await (deps.bedrockAuthEntries?.() ?? ((await gatewayMode()) ? gatewayBedrockAuthEntries(gw) : Promise.resolve([]))).catch(() => []);
+    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq, ...bedrock] });
   });
 
   // SubQ (API key, no CLI): write-only. The key becomes an encrypted row of the gateway store and is never echoed. SubQ exists in gateway
@@ -841,7 +856,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (!body || typeof body !== "object") throw new HttpError(400, "request body must be a JSON object");
     const identity = requireString(body.identity, "identity");
     if (!(await gatewayMode())) throw new HttpError(409, "SubQ keys are kept in the gateway credential store: this console is not in gateway mode");
-    return c.json(await gatewayWriteSubqKey(identity, typeof body.apiKey === "string" ? body.apiKey : "", gw));
+    const written = await gatewayWriteSubqKey(identity, typeof body.apiKey === "string" ? body.apiKey : "", gw);
+    // A stored key makes the account's gateway apps due (t3-subq-<identity>, agents-subq). A failure shows in the app list, never here.
+    deps.gatewayEnsure?.trigger({ provider: "subq", identity });
+    return c.json(written);
   });
 
   app.post("/api/auth/zai-key", async (c) => {
@@ -851,6 +869,16 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // Gateway mode: the key becomes a row of the PostgreSQL store; a store that fails is an error, never a key left on this disk.
     if (await gatewayMode()) return c.json(await gatewayWriteZaiKey(identity, String(body.apiKey ?? ""), gw));
     return c.json(await authApi.writeProviderKey(tool, identity, String(body.apiKey ?? "")));
+  });
+
+  // Bedrock API key and region, write-only. Gateway mode only: a key never lands on this console's disk, so a console without the gateway
+  // store refuses the call. The answer holds the region and a fingerprint, never the key.
+  app.post("/api/auth/bedrock-key", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "body must be a JSON object");
+    const identity = requireString(body.identity, "identity");
+    if (!(await gatewayMode())) throw new HttpError(503, "Bedrock keys are stored in the gateway store only, and this console has none configured");
+    return c.json(await gatewayWriteBedrockKey(identity, body.apiKey, body.region, gw));
   });
 
   app.post("/api/auth/kimi-refresh", async (c) => {

@@ -39,7 +39,7 @@ const CAPS = ["auth", "renewal", "apps-ensure", "models", "cli", "t3", "limits",
 type Cap = (typeof CAPS)[number];
 
 /** The API style each provider's native clients use (what a gateway app of that provider serves by default). */
-const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", subq: "openai" };
+const NATIVE_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "anthropic", grok: "openai", zai: "anthropic", opencode: "openai", gemini: "gemini", subq: "openai", bedrock: "openai" };
 
 interface Allowed {
   provider: string;
@@ -52,14 +52,26 @@ const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
   // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
   ...(["kimi", "grok", "zai", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
-  // SubQ (3 Dec 2026): an API-key provider with no CLI of its own, no T3 driver, no limits or usage endpoint and no swap pools. Apps are made with
-  // `ais gateway app add --provider=subq` (a pin, or a pool of every non-retired login, see appPoolMemberNames).
-  { provider: "subq", cap: "apps-ensure", date: "2026-12-03", reason: "apps are made by hand (ais gateway app add); no T3 instance needs an automatic app" },
-  { provider: "subq", cap: "t3", date: "2026-12-03", reason: "T3 Code has no SubQ driver; SubQ is reached through its OpenAI-compatible gateway app" },
+  // SubQ (3 Dec 2026): an API-key provider with no CLI of its own, no limits or usage endpoint and no swap pools. It has automatic apps
+  // (`t3-subq-<identity>`, `agents-subq`) and a T3 instance (`t3-subq-<x>`, the OpenCode ACP agent on the gateway app).
   { provider: "subq", cap: "limits", date: "2026-12-03", reason: "SubQ publishes no limits or usage endpoint" },
   { provider: "subq", cap: "page-limits", date: "2026-12-03", reason: "SubQ publishes no limits or usage endpoint" },
   { provider: "subq", cap: "agent-pool", date: "2026-12-03", reason: "no swap pools: a pool app uses every non-retired login, nothing is stored to list" },
   { provider: "subq", cap: "browser", date: "2026-12-03", reason: "no SubQ client runs a browser MCP session (the CLI is OpenCode)" },
+  // AWS Bedrock (3 Dec 2026): the first slice is the gateway adapter, the store-held key and the Console key dialog. These gaps are the follow-ups.
+  ...(["apps-ensure", "t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
+    provider: "bedrock",
+    cap,
+    date: "2026-12-03",
+    reason: {
+      "apps-ensure": "no automatic apps yet: a Bedrock app is made by hand with ais gateway app",
+      t3: "no T3 instance kind runs a Bedrock app yet (Claude Code with CLAUDE_CODE_USE_BEDROCK is the planned one)",
+      limits: "Bedrock quotas are AWS service quotas: no per-key usage window to read",
+      "page-limits": "Bedrock quotas are AWS service quotas: no per-key usage window to read",
+      "agent-pool": "no pool adapter yet: a pool app uses every Bedrock account that holds a key",
+      browser: "no browser MCP client of its own: Bedrock serves models, and the coding agents carry the browser endpoint",
+    }[cap],
+  })),
 ];
 
 interface Cell {
@@ -119,6 +131,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       if (p in LOGIN_FLOW_SPECS) return yes("console login spec");
       if (p === "gemini") return has("src/server/gemini-login.ts", "class") && has("src/server/app.ts", 'toolName === "gemini"') ? yes("console sign-in (gemini-login)") : no("no console sign-in");
       if (p === "subq") return has("src/identities/subq-key.ts", "writeSubqKey") && has("src/server/app.ts", "/api/auth/subq-key") ? yes("key setup (subq-key)") : no("no key setup");
+      if (p === "bedrock") return has("src/server/gateway-registry.ts", "gatewayWriteBedrockKey") && has("src/server/app.ts", "/api/auth/bedrock-key") ? yes("key and region setup (bedrock-key)") : no("no key setup");
       if (p === "zai") return has("src/identities/zai-auth.ts", "writeZaiAuthFile") ? yes("key setup (zai-auth)") : no("no key setup");
       if (p === "opencode") return has("src/server/auth.ts", 'credentialPathsForTool("opencode"') && has("src/server/login-specs.ts", "opencode's login prompts") ? yes("terminal handoff, documented") : no("no documented setup");
       return no("no login spec and no key setup");
@@ -192,8 +205,8 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return namedOrNoList("src/gateway/admin-sessions.ts", p) ? yes("generic over the session rows") : no("a provider list without it");
     case "page-auth": {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
-      // SubQ has no login flow: its Auth page row offers "Set API key" (subq-key).
-      const keyRow = p === "subq" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "subq-key")') && has("src/server/subq-auth.ts", "subqAuthEntries");
+      // SubQ and Bedrock have no login flow: their Auth page rows offer a key dialog ("Set API key", "Set Bedrock API key").
+      const keyRow = (p === "subq" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "subq-key")') && has("src/server/subq-auth.ts", "subqAuthEntries")) || (p === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog") && has("src/server/gateway-registry.ts", "gatewayBedrockAuthEntries"));
       return wrapped || keyRow || has("apps/web/src/features/accounts/account-actions.tsx", `useStartLogin("${p}"`) ? yes("Auth page row") : no("no Auth page row");
     }
     case "browser":
@@ -260,7 +273,7 @@ describe("provider contract", () => {
   });
 
   test("no provider has a T3 gap", () => {
-    // A gap is a failure unless the provider carries a dated allowlist entry for it (SubQ: T3 has no SubQ driver).
+    // A gap is a failure unless the provider carries a dated allowlist entry for it .
     expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok && !allowedFor(r.p, "t3")).map(() => r.p))).toEqual([]);
   });
 
@@ -300,5 +313,15 @@ describe("provider contract", () => {
   test("cli-pins.json equals the pins of the registry", () => {
     const committed = JSON.parse(readFileSync(join(ROOT, "src/cli/cli-pins.json"), "utf8")) as CliPinsFile;
     expect(committed).toEqual(buildPins());
+  });
+
+  test("every t3 CLI in PROVIDER_CLIS defines a non-empty podArgs.version", () => {
+    for (const [provider, clis] of Object.entries(PROVIDER_CLIS)) {
+      for (const cli of clis) {
+        if (!cli.roles.includes("t3")) continue;
+        expect(typeof cli.podArgs.version, `${provider}/${cli.binary} podArgs.version`).toBe("string");
+        expect(cli.podArgs.version!.trim().length, `${provider}/${cli.binary} podArgs.version`).toBeGreaterThan(0);
+      }
+    }
   });
 });
