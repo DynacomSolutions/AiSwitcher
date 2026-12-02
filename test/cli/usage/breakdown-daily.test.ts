@@ -28,6 +28,8 @@ import type { Identity } from "../../../src/identities/types.ts";
 /** Synthetic in-memory source tree: nothing here touches a real identity folder. */
 interface FakeFile { mtimeMs: number; lines: string[]; fingerprint: string }
 const NOW_MS = Date.parse("2026-09-10T12:00:00.000Z");
+/** Enough files to spread over many shards, few enough to build in well under a second on a slow runner. */
+const BIG_FILES = 100;
 const CONFIG = "/synthetic/SYNTHETIC_FIXTURE/config";
 const dirs: string[] = [];
 afterEach(() => { clearBreakdownRollupCache(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -389,25 +391,30 @@ describe("an update costs only the files that changed", () => {
   test("a one-file change on a big identity rewrites one shard, its subtotal, the rollup and the manifest, not the other shards", async () => {
     const dir = scratch();
     const files: Record<string, FakeFile> = {};
-    for (let i = 0; i < 300; i++) {
+    for (let i = 0; i < BIG_FILES; i++) {
       files[`${CONFIG}/projects/p/f${i}.jsonl`] = { mtimeMs: NOW_MS, fingerprint: `f${i}`, lines: [claudeLine({ at: at(i % 20), input: 10, output: 5, tools: ["Bash"], id: `m${i}` })] };
     }
-    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    const reads = fresh();
+    const deps = { ...sourceDeps(files, reads, dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
     resetRollupWriteStats();
     await refreshIdentityRollup("claude", identity(), deps);
+    expect(reads.source.length).toBe(BIG_FILES);
+    reads.source.length = 0;
     const coldFiles = rollupWriteStats.files;
-    expect(coldFiles).toBeGreaterThan(100); // many shards on the first build
+    expect(coldFiles).toBeGreaterThan(50); // many shards on the first build
 
     const one = `${CONFIG}/projects/p/f7.jsonl`;
     files[one] = { ...files[one]!, fingerprint: "f7-new", lines: [...files[one]!.lines, claudeLine({ at: at(1), input: 3, output: 0, id: "extra" })] };
     resetRollupWriteStats();
     expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
     const names = rollupWriteStats.paths.map((path) => path.slice(path.lastIndexOf("/") + 1));
+    // The work done, not the time: one source file read and four files written.
+    expect(reads.source).toEqual([one]);
     expect(rollupWriteStats.files).toBe(4);
     expect(names.filter((name) => /^[a-f0-9]{2}\.json$/u.test(name)).length).toBe(1);
     expect(names.filter((name) => /^[a-f0-9]{2}\.sub\.json$/u.test(name)).length).toBe(1);
     expect(names.some((name) => name.endsWith(".manifest.json"))).toBe(true);
-    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(300 * 10 + 3);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(BIG_FILES * 10 + 3);
 
     // The incremental rollup equals a full rebuild from every subtotal.
     const incremental = rollupCells(join(dir, "rollup"), "claude", identity()).out;
