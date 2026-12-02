@@ -327,7 +327,10 @@ export async function gatewayUpdateIdentity(toolRaw: string, name: string, body:
 
 export async function gatewayDeleteIdentity(toolRaw: string, name: string, deps: GatewayRegistryDeps = {}): Promise<RegistryDto> {
   const tool = requireTool(toolRaw);
-  return dtoOf(tool, await editGatewayRegistry(tool, deps, (file) => deleteIdentity(file, name)));
+  const edit = await editGatewayRegistry(tool, deps, (file) => deleteIdentity(file, name));
+  // Like a retirement: the stored credentials go too, so a later identity of the same name never inherits the old key.
+  if (!edit.result.swapPool) await purgeGatewayCredentials(tool, edit.result, deps, new Date());
+  return dtoOf(tool, edit);
 }
 
 /** What a retirement removed from the store and what it could not. Row paths and tool names only, never values. */
@@ -612,6 +615,9 @@ export async function gatewayWriteZaiKey(identityName: string, apiKey: string, d
  */
 export async function gatewayWriteSubqKey(identityName: string, apiKey: string, deps: GatewayRegistryDeps = {}): Promise<{ ok: true }> {
   if (typeof apiKey !== "string" || apiKey.trim() === "") throw new HttpError(400, "apiKey must not be empty");
+  if (apiKey.length > 4096) throw new HttpError(400, "apiKey is too long (4096 characters at most)");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(apiKey.trim())) throw new HttpError(400, "apiKey must not contain control characters or line breaks");
   const { identity } = await gatewayRegistryIdentity(SUBQ_PROVIDER, identityName, deps);
   await putGatewayCredential(SUBQ_PROVIDER, identity.name, subqKeyRowPath(identity.name), deps, () => subqKeyContent(apiKey));
   return { ok: true };

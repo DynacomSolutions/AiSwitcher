@@ -162,6 +162,19 @@ describe("POST /api/auth/subq-key", () => {
     expect((await call(local, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: KEY })).status).toBe(409);
   });
 
+  test("refuses an over-long key, control characters and malformed JSON with 400", async () => {
+    const { m, app } = await withIdentity();
+    expect((await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: "x".repeat(4097) })).status).toBe(400);
+    expect((await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: `${KEY}\nINJECTED` })).status).toBe(400);
+    expect((await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: `${KEY}\r\n` })).status).toBe(200);
+    expect((await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: `${KEY}\u0000` })).status).toBe(400);
+    const bad = await app.request("/api/auth/subq-key", { method: "POST", headers: mutating, body: "{not json" });
+    expect(bad.status).toBe(400);
+    const arr = await app.request("/api/auth/subq-key", { method: "POST", headers: mutating, body: "null" });
+    expect(arr.status).toBe(400);
+    expect(parseSubqKey(m.text(KEY_ROW)!)).toBe(KEY);
+  });
+
   test("it needs the console header and the loopback guard like every write", async () => {
     const { app } = await withIdentity();
     const noHeader = await app.request("/api/auth/subq-key", { method: "POST", headers: { Host: "127.0.0.1:47129", "content-type": "application/json" }, body: JSON.stringify({ identity: "sq-a", apiKey: KEY }) });
@@ -244,5 +257,19 @@ describe("subqAuthEntries (the Auth page rows)", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("deleting a subq identity purges its key", () => {
+  test("the key row is tombstoned, so a re-added identity of the same name never inherits the old key", async () => {
+    const m = memStore();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    await call(app, "POST", "/api/gateway/identities/subq", { name: "sq-a", label: "SQ A" });
+    await call(app, "POST", "/api/auth/subq-key", { identity: "sq-a", apiKey: KEY });
+    expect(m.allText()).toContain(KEY);
+    expect((await call(app, "DELETE", "/api/identities/subq/sq-a")).status).toBe(200);
+    expect(m.allText()).not.toContain(KEY);
+    expect(m.rows.get(KEY_ROW)).toMatchObject({ kind: "marker" });
+    expect(parseSubqKey(m.text(KEY_ROW)!)).toBeUndefined();
   });
 });

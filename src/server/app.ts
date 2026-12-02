@@ -846,7 +846,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // SubQ (API key, no CLI): write-only. The key becomes an encrypted row of the gateway store and is never echoed. SubQ exists in gateway
   // mode only: a console without the gateway store has nowhere to keep a SubQ identity.
   app.post("/api/auth/subq-key", async (c) => {
-    const body = await c.req.json();
+    const body = (await c.req.json().catch(() => {
+      throw new HttpError(400, "request body must be valid JSON");
+    })) as { identity?: unknown; apiKey?: unknown } | null;
+    if (!body || typeof body !== "object") throw new HttpError(400, "request body must be a JSON object");
     const identity = requireString(body.identity, "identity");
     if (!(await gatewayMode())) throw new HttpError(409, "SubQ keys are kept in the gateway credential store: this console is not in gateway mode");
     return c.json(await gatewayWriteSubqKey(identity, typeof body.apiKey === "string" ? body.apiKey : "", gw));
