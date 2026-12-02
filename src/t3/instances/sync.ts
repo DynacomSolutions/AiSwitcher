@@ -18,6 +18,7 @@ import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
 import { auditGeminiEntry } from "./audit.ts";
+import { GEMINI_QUOTA_MARKER, GEMINI_QUOTA_SOURCE_ID, planQuotaSource, planQuotaSourceRemoval, quotaKeyHash, type GeminiQuotaSource } from "./quota-source.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -50,6 +51,8 @@ export interface SyncT3InstancesOptions {
   tokenFor?: (app: string) => Promise<string | undefined>;
   /** Reads the gateway model list (`GET <app>/models`) into the ZCode provider file of a Z.AI instance. Without it (or when it fails) an entry is made or moved only if the file already lists models; otherwise the item is `skipped` and the entry stays as it is. */
   fetch?: typeof fetch;
+  /** Where T3 reads the Gemini limits (the `http` usage limit source, quota-source.ts). Without it the sync leaves `usageLimitSources` alone. */
+  quotaSource?: GeminiQuotaSource;
   /** Keep existing instances, except for managed Gemini launch repairs and the earlier Z.AI migration. */
   onlyMissing?: boolean;
   check?: boolean;
@@ -616,6 +619,32 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       readyApps.delete(p.app);
     }
   }
+  // The T3 Limits tab for Gemini: one `http` usage limit source, set when the plan holds a Gemini instance that did not fail or get skipped.
+  let quotaMarker: string | undefined;
+  let removeQuotaMarker: string | undefined;
+  // A run whose Gemini entries all failed or were skipped writes nothing about Gemini: the old entries stay as they are.
+  const geminiUsable = plan.some((p) => p.provider === "gemini" && readyApps.has(p.app));
+  if (o.quotaSource && geminiUsable) {
+    const markerPath = join(o.gatewayDir ?? join(t3Home, "gateway"), GEMINI_QUOTA_MARKER);
+    const quota = planQuotaSource(c.batch.settings, o.quotaSource, (await fileText(markerPath))?.trim());
+    if (quota.change) {
+      if (!c.check) {
+        c.batch.topLevel = { ...c.batch.topLevel, usageLimitSources: quota.next };
+        quotaMarker = markerPath;
+      }
+      out.push({ id: GEMINI_QUOTA_SOURCE_ID, status: "updated", detail: `T3 Limits tab source for Gemini: ${quota.detail}` });
+    } else out.push({ id: GEMINI_QUOTA_SOURCE_ID, status: "current" });
+  } else if (!plan.some((p) => p.provider === "gemini")) {
+    // No Gemini app is left: our source goes too, so T3 stops reading a gateway that serves no Gemini account.
+    const rest = planQuotaSourceRemoval(c.batch.settings);
+    if (rest) {
+      if (!c.check) {
+        c.batch.topLevel = { ...c.batch.topLevel, usageLimitSources: rest };
+        removeQuotaMarker = join(o.gatewayDir ?? join(t3Home, "gateway"), GEMINI_QUOTA_MARKER);
+      }
+      out.push({ id: GEMINI_QUOTA_SOURCE_ID, status: "removed", detail: "no Gemini app is left" });
+    }
+  }
   if (!c.check) {
     // One write for the whole run: the file is read again here and only the instances this run touched are merged in.
     try {
@@ -631,6 +660,8 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     }
     for (const profile of c.files) await profile.finish();
     for (const id of c.markerClears) await rm(markerOf(c, id), { force: true });
+    if (removeQuotaMarker) await rm(removeQuotaMarker, { force: true });
+    if (quotaMarker && o.quotaSource) await putFile(quotaMarker, `${quotaKeyHash(o.quotaSource.key)}\n`, 0o600, false);
     // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
     try {
       const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}) });

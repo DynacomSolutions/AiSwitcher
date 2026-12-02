@@ -5,6 +5,7 @@ import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { AGY_DISABLED_DETAIL, AGY_DISABLED_REASON, AGY_PASSTHROUGH_GATE, agyAppToken, isAgyAppToken } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileEdit } from "./file-transaction.ts";
+import { instancesToken } from "../../gateway/instances-token.ts";
 import { planT3Instances, type GatewayApp } from "./plan.ts";
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
 import { syncLockedT3Instances, type SyncItem, type SyncT3InstancesOptions } from "./sync.ts";
@@ -130,6 +131,11 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
         : lookup(name);
     }
   }
+  // T3 reads the Gemini limits from the gateway with the scoped token (a pod's own, or the one derived from the admin token on a host).
+  const adminBase = url ?? await setting(deps, "AIS_GATEWAY_ADMIN_URL");
+  const adminToken = scoped ? undefined : await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN");
+  const quotaKey = scoped ?? (adminToken ? instancesToken(adminToken) : undefined);
+  if (adminBase && quotaKey) out.quotaSource = { adminUrl: adminBase.replace(/\/+$/, ""), key: quotaKey };
   const items = await syncLockedT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
   const rows = !onAudit && auditApps.length === 0 ? [] : await auditT3Instances({ ...syncOpts, ...(out.tokenFor && (opts.check || !opts.tokenDir) ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });

@@ -28,6 +28,13 @@ export interface PoolsUsageResponse {
   weekStartKey: string;
   pools: PoolRef[];
   gateway: { today: GatewayPeriod; week: GatewayPeriod };
+  /** True when no native (tokscale) usage scan exists: the gateway ledger is the only source and is never combined with native figures. */
+  gatewayOnly?: boolean;
+}
+
+/** Gateway-only console: in a cluster pod (even with `AIS_USAGE_COLLECTOR_MODE=external`, which only stops the in-process collector), or `AIS_USAGE_COLLECTOR_MODE=gateway`. */
+export function isGatewayOnlyConsole(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.AIS_USAGE_COLLECTOR_MODE === "gateway" || (env.KUBERNETES_SERVICE_HOST ?? "") !== "";
 }
 
 const key = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -36,6 +43,8 @@ export interface PoolsUsageDeps {
   pools?: () => Promise<PoolRef[]>;
   gateway?: (since: Date) => Promise<GatewayIdentityUsageView>;
   now?: () => Date;
+  /** Test seam: environment read for the gateway-only check. */
+  env?: NodeJS.ProcessEnv;
   /** Test seam: accounts keyed `tool/identity`; defaults to reading the registries and the member store. */
   accounts?: () => Promise<Map<string, AccountWithShared>>;
 }
@@ -126,7 +135,7 @@ export async function poolsUsage(deps: PoolsUsageDeps = {}): Promise<PoolsUsageR
   const [pools, today, week] = await Promise.all([(deps.pools ?? loadPoolRefs)(), load(dayStart), load(weekStart)]);
   const withAccounts = await addMemberAccounts(pools, deps.accounts ?? (async () => collectAccounts(await loadAll(Object.values(TOOL_CONFIGS)))));
   const period = (v: GatewayIdentityUsageView): GatewayPeriod => ({ configured: v.configured, rows: v.rows, ...(v.error ? { error: v.error } : {}) });
-  return { todayKey: key(now), weekStartKey: key(weekStart), pools: withAccounts, gateway: { today: period(today), week: period(week) } };
+  return { todayKey: key(now), weekStartKey: key(weekStart), pools: withAccounts, gateway: { today: period(today), week: period(week) }, ...(isGatewayOnlyConsole(deps.env) ? { gatewayOnly: true } : {}) };
 }
 
 /** Adds each member's account (same keys as the Auth page). A failed read leaves the pools unchanged. */

@@ -149,7 +149,7 @@ export const api = {
   getIdentities: () => request<RegistriesResponse>("/api/identities"),
   createIdentity: (tool: ToolName, body: CreateIdentityBody) =>
     request<unknown>(`/api/identities/${tool}`, { method: "POST", body }),
-  addGatewayIdentity: (tool: ToolName, body: AddGatewayIdentityBody) =>
+  addGatewayIdentity: (tool: ToolName | "gemini", body: AddGatewayIdentityBody) =>
     request<AddGatewayIdentityResponse>(`/api/gateway/identities/${encodeURIComponent(tool)}`, { method: "POST", body }),
   patchIdentity: (tool: ToolName, name: string, body: PatchIdentityBody) =>
     request<unknown>(`/api/identities/${encodeURIComponent(tool)}/${encodeURIComponent(name)}`, {

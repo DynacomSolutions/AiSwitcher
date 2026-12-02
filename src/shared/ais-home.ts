@@ -131,6 +131,16 @@ export function aisStateDir(home: string = homedir()): string {
   return join(aisHome(home), "state");
 }
 
+/**
+ * Where a gateway replica keeps the Gemini account registry: an `identities.json` of the accounts that the Console added for Google
+ * One AI (`POST /api/gateway/identities/gemini`). The registry lives in the gateway credential store only (row kind `derived`,
+ * path `.ais/gemini/identities.json`). A scratch replica (a gateway pod, the console pod) writes the row here so the eligibility
+ * rule can read it (src/identities/gemini-eligibility.ts). A host mirror never writes it and the host import never carries it.
+ */
+export function aisGeminiRegistryPath(home: string = homedir()): string {
+  return join(aisHome(home), "gemini", "identities.json");
+}
+
 /** Last identity picked in the interactive picker, per tool:
  * `{"claude": "<name>"}`. Convenience only; safe to delete. */
 export function aisLastIdentityPath(home: string = homedir()): string {

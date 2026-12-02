@@ -4,6 +4,7 @@ import { AppRevokedError, revokedMessage, type GatewayStore } from "./store.ts";
 import { registerBrowserAdmin } from "./browser/admin.ts";
 import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
+import { T3_QUOTA_PATH, registerT3QuotaAdmin } from "./admin-t3-quota.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
 import { registerSessionsRestore, type SessionsRestoreDeps } from "./admin-sessions-restore.ts";
@@ -157,7 +158,10 @@ export interface LimitHoldRow {
   replica?: string;
 }
 
-type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
+/** An identity that `GET /limits` reads, with its pool membership. */
+type LimitIdentity = { provider: GatewayProvider; identity: string; poolMember: boolean };
+
+export type AdminLimitRow = { provider: GatewayProvider; identity: string } & Omit<PoolUsage, "capturedAt"> & { capturedAt?: string; noSessionLimit?: true; loginRevoked?: true; holds?: LimitHoldRow[]; /** True when the identity is a canonical pool member, false when only an active pinned app lists it. */ poolMember?: boolean };
 
 /** Constant-time comparison: both sides are hashed first so lengths never leak. */
 function sameSecret(given: string, expected: string): boolean {
@@ -372,8 +376,9 @@ export function createAdminApp(deps: AdminDeps): Hono {
   };
   // The t3-instances token opens GET /apps (reduced view) and POST /apps/:name/instance-token and nothing else.
   const instancesBearer = deps.instances && deps.adminToken ? instancesToken(deps.adminToken) : undefined;
-  const instancesRoute = (c: { req: { path: string; method: string } }): "list" | "token" | undefined => {
+  const instancesRoute = (c: { req: { path: string; method: string } }): "list" | "token" | "quota" | undefined => {
     if (c.req.path === "/apps" && c.req.method === "GET") return "list";
+    if (c.req.path === T3_QUOTA_PATH && c.req.method === "GET") return "quota";
     if (c.req.method === "POST" && /^\/apps\/[^/]+\/instance-token$/.test(c.req.path)) return "token";
     return undefined;
   };
@@ -410,52 +415,18 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json({ logins: await deps.renewal() });
   });
 
-  // Live subscription windows of every managed identity, from the same cached usage source the proxy selects on.
-  // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.
-  hono.get("/limits", async (c) => {
-    if (!deps.usageFor) return err(404, "limits data is not available");
-    const wantBody = c.req.query("body") === "1";
-    const providerFilter = c.req.query("provider");
-    if (providerFilter !== undefined && !PROVIDERS.includes(providerFilter as GatewayProvider)) return err(400, "unknown provider");
-    const identityFilter = c.req.query("identity");
+  /** The identities that `GET /limits` reads: every managed identity of the provider (or of every provider) with its pool membership. */
+  async function limitIdentities(providerFilter: GatewayProvider | undefined, identityFilter: string | undefined): Promise<LimitIdentity[]> {
     const apps = await read.listApps();
     const providers = LIMITS_PROVIDERS.filter((provider) => providerFilter === undefined || provider === providerFilter);
     const namesByProvider = await Promise.all(providers.map(async (provider) => ({ provider, ...(await limitsIdentitiesWithMembers(deps, apps, provider)) })));
-    const answerStarted = Date.now();
-    const budgetMs = deps.freshBudgetMs ?? FRESH_BUDGET_MS;
-    const identities = namesByProvider.flatMap(({ provider, names, members }) => names
+    return namesByProvider.flatMap(({ provider, names, members }) => names
       .filter((identity) => identityFilter === undefined || identity === identityFilter)
       .map((identity) => ({ provider, identity, poolMember: members.has(identity) })));
-    // A manual refresh (`fresh=1`) reads the provider again for every matching identity, past the 45 second caches. It needs a
-    // provider, and an identity when one is named must be managed. Each read is bounded, and a failed read never fails the answer:
-    // the row then carries the failure text.
-    if (c.req.query("fresh") === "1") {
-      if (providerFilter === undefined || !deps.refreshUsageFor || (identityFilter !== undefined && identities.length === 0)) {
-        return err(400, "fresh limits reads require a provider, and an identity when one is named must be managed");
-      }
-      let nextFresh = 0;
-      const freshWorkers = Array.from({ length: Math.min(FRESH_PARALLEL, identities.length) }, async () => {
-        while (nextFresh < identities.length) {
-          const { provider, identity } = identities[nextFresh++]!;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          // The read decides whether it ran: a read in flight is joined and a young reading stands, so a burst of clicks is one read.
-          const ran = await Promise.race([
-            deps.refreshUsageFor!(provider, identity).then((r) => r !== false, () => true),
-            new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), deps.freshReadMs ?? FRESH_READ_MS); }),
-          ]);
-          if (timer) clearTimeout(timer);
-          // The reset credits are asked again only after a real read. A failed credit read keeps the last known credits.
-          if (ran && provider === "codex") await deps.refreshResetCreditsFor?.(identity).catch(() => undefined);
-        }
-      });
-      // The answer never waits past the budget: a slow read goes on in the background, and its identity keeps its cached row.
-      let budgetTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        Promise.all(freshWorkers),
-        new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, budgetMs); }),
-      ]);
-      if (budgetTimer) clearTimeout(budgetTimer);
-    }
+  }
+
+  /** One row per identity that has a figure, a reset, or a reason to show no figure (the cached reading, never a fresh read). */
+  async function readLimitRows(identities: readonly LimitIdentity[], wantBody: boolean, budgetMs: number, answerStarted: number): Promise<AdminLimitRow[]> {
     const limits = new Array<AdminLimitRow>();
     let next = 0;
     const workers = Array.from({ length: Math.min(64, identities.length) }, async () => {
@@ -492,7 +463,58 @@ export function createAdminApp(deps: AdminDeps): Hono {
       }
     });
     await Promise.all(workers);
-    return c.json({ limits: limits.filter((row): row is AdminLimitRow => row !== undefined) });
+    return limits.filter((row): row is AdminLimitRow => row !== undefined);
+  }
+
+  // Live subscription windows of every managed identity, from the same cached usage source the proxy selects on.
+  // A read never waits on a fresh fetch and never refreshes a token: a cold identity answers "unavailable" and fills in behind.
+  hono.get("/limits", async (c) => {
+    if (!deps.usageFor) return err(404, "limits data is not available");
+    const wantBody = c.req.query("body") === "1";
+    const providerFilter = c.req.query("provider");
+    if (providerFilter !== undefined && !PROVIDERS.includes(providerFilter as GatewayProvider)) return err(400, "unknown provider");
+    const identityFilter = c.req.query("identity");
+    const answerStarted = Date.now();
+    const budgetMs = deps.freshBudgetMs ?? FRESH_BUDGET_MS;
+    const identities = await limitIdentities(providerFilter as GatewayProvider | undefined, identityFilter);
+    // A manual refresh (`fresh=1`) reads the provider again for every matching identity, past the 45 second caches. It needs a
+    // provider, and an identity when one is named must be managed. Each read is bounded, and a failed read never fails the answer:
+    // the row then carries the failure text.
+    if (c.req.query("fresh") === "1") {
+      if (providerFilter === undefined || !deps.refreshUsageFor || (identityFilter !== undefined && identities.length === 0)) {
+        return err(400, "fresh limits reads require a provider, and an identity when one is named must be managed");
+      }
+      let nextFresh = 0;
+      const freshWorkers = Array.from({ length: Math.min(FRESH_PARALLEL, identities.length) }, async () => {
+        while (nextFresh < identities.length) {
+          const { provider, identity } = identities[nextFresh++]!;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          // The read decides whether it ran: a read in flight is joined and a young reading stands, so a burst of clicks is one read.
+          const ran = await Promise.race([
+            deps.refreshUsageFor!(provider, identity).then((r) => r !== false, () => true),
+            new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), deps.freshReadMs ?? FRESH_READ_MS); }),
+          ]);
+          if (timer) clearTimeout(timer);
+          // The reset credits are asked again only after a real read. A failed credit read keeps the last known credits.
+          if (ran && provider === "codex") await deps.refreshResetCreditsFor?.(identity).catch(() => undefined);
+        }
+      });
+      // The answer never waits past the budget: a slow read goes on in the background, and its identity keeps its cached row.
+      let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all(freshWorkers),
+        new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, budgetMs); }),
+      ]);
+      if (budgetTimer) clearTimeout(budgetTimer);
+    }
+    return c.json({ limits: await readLimitRows(identities, wantBody, budgetMs, answerStarted) });
+  });
+
+  // The T3 Code Usage -> Limits page reads this (an `http` usage limit source): the Gemini windows in T3's own quota shape.
+  registerT3QuotaAdmin(hono, {
+    enabled: () => deps.usageFor !== undefined,
+    rows: async (provider) => readLimitRows(await limitIdentities(provider, undefined), false, deps.freshBudgetMs ?? FRESH_BUDGET_MS, Date.now()),
+    err,
   });
 
   /** The pools of one provider with their setting, last claim, and the last claim a pool made on each member. */

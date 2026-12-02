@@ -56,9 +56,10 @@ export function IdentitiesPage() {
   const filters = { provider: effectiveProviders(wanted, model.providers), status: state.status, q: state.q, sort: state.sort };
   const activeCount = activeFilterCount(filters);
   const wrappedTools = data.registries.filter((r) => r.readOnly !== true).map((r) => r.toolName as ToolName);
-  const gatewayRegistries = data.registries.filter((r) => r.readOnly !== true && canAddGatewayIdentity(r.toolName));
+  // The Gemini registry is read-only for the wrapper actions, but the console adds Gemini accounts to its own registry.
+  const gatewayRegistries = data.registries.filter((r) => canAddGatewayIdentity(r.toolName));
   const firstWrapped = (filters.provider.find((p) => wrappedTools.includes(p as ToolName)) ?? wrappedTools[0] ?? "claude") as ToolName;
-  const firstGateway = (filters.provider.find((p) => gatewayRegistries.some((r) => r.toolName === p)) ?? gatewayRegistries[0]?.toolName ?? "claude") as ToolName;
+  const firstGateway = (filters.provider.find((p) => gatewayRegistries.some((r) => r.toolName === p)) ?? gatewayRegistries[0]?.toolName ?? "claude") as ToolName | "gemini";
 
   // An unknown provider in the address (an old link, a hand edit) reads as "all providers". Once every read has answered,
   // the address is corrected with history replace. Until then a provider that only a slow read names stays in it.

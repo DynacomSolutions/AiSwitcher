@@ -11,6 +11,7 @@ import { loadHerdrBridgeConfig, HerdrBridgeScheduler } from "./herdr-bridge.ts";
 import { PoolSwapScheduler } from "../identities/pool/scheduler.ts";
 import { allAdapters } from "../identities/pool/registry.ts";
 import { LoginFlowManager } from "./login-flows.ts";
+import { migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
 import { GeminiLoginManager } from "./gemini-login.ts";
 import { GatewayAppsEnsurer } from "./gateway-ensure.ts";
 import { clearServerState, consoleWebDir, newConsoleToken, writeServerState } from "./state.ts";
@@ -156,6 +157,14 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   const loginFlows = new LoginFlowManager({ onSignedIn: (provider, identity) => gatewayEnsure.trigger({ provider, identity }) });
   // Google One AI (Antigravity) sign-in: the console runs the OAuth code flow itself (no CLI to spawn).
   const geminiLogins = new GeminiLoginManager({ onSignedIn: (provider, identity) => gatewayEnsure.trigger({ provider, identity }) });
+
+  // The Gemini account registry (store row): names that already hold a login join it, so no current pool member drops out. Idempotent;
+  // a console with no gateway admin cannot reach the store and skips it.
+  void migrateGeminiRegistry()
+    .then((r) => {
+      if (r.added.length + r.retired.length > 0) console.error(`gemini registry: added ${r.added.length} account(s), ${r.retired.length} as retired`);
+    })
+    .catch(() => undefined);
 
   // Daemon-side spend guard: periodic account-state cycle, cache writes for
   // the launch gate, and breach-transition session kills. The interval (and

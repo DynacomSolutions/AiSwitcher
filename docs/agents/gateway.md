@@ -259,7 +259,7 @@ already holds the admin credential and uses the same token delivery as `ais gate
 
 - One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login). For
   each eligible identity it makes a pin app. For each provider with at least one eligible pool member it makes a pool app.
-  Gemini has no swap pools, so its pool app exists when at least one eligible login exists.
+  Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
 - Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
   codex login with a `login-revoked.json` marker for its current refresh token gets no app. A gemini login that is
   `blocked` (Google block) or `needs_signin` (dead refresh token) gets none (`src/identities/gemini-eligibility.ts`). A
@@ -659,12 +659,35 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   and gives the request to the next member (30 Nov 2026)
   (`loggedOut` is true, so `select.ts`, `models-union.ts` and the hold code treat it like a dead login). Other replicas and the
   keep-alive see the marker through the store. A later sign-in (a grant minted after the marker) ends it.
-- **Members.** Gemini has no CLI and no registry file. `loadRegistryFor("gemini")` lists the folders under
-  `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. The console
-  checks the name against the AIS registries at sign-in, and the pool member list uses the same eligibility rule
-  (`src/identities/gemini-eligibility.ts`): a name retired (or only a pool) in every registry that holds it, or held by no registry while at least one registry file exists (deleted), is retired here, and a
-  blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
+- **Members.** Gemini has no CLI. `loadRegistryFor("gemini")` lists the folders under
+  `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. A Gemini
+  account is a name in the **Gemini account registry** (2 Dec 2026, see "Gemini account registry" below), never a name that a wrapped
+  tool registry holds. The console checks the name against that registry at sign-in, and the pool member list uses the same eligibility
+  rule (`src/identities/gemini-eligibility.ts`): a name that the registry holds retired, or that it does not hold while its file exists
+  (deleted), is retired here, and a blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
   of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
+- **Gemini account registry (owner decision, 2 Dec 2026).** The owner adds a new Gemini account in the Console (`POST
+  /api/gateway/identities/gemini`), signs it in on the Identities page, and it joins the derived `agent-pool`.
+  - **Where it lives: the gateway credential store only.** One row, path `.ais/gemini/identities.json`, kind `derived`, shape of every
+    registry (`{ version: 1, identities: [...], deleted?: [...] }`). The console writes it over the gateway admin API with a version check
+    (`editRegistry` in `src/server/gateway-identities.ts`, the same code as the claude and codex add). The first add makes the row (`expectedVersion: null`).
+    No host file, no file under the console host's AIS home. Kind `derived` is the reason: a host mirror (`fileStore`) keeps a `derived` row off the host
+    (`home-mirror.ts`), and `collectImportEntries` never names the path. A scratch replica (a gateway pod, the console pod) writes the row
+    into its own home (`aisGeminiRegistryPath`) so the eligibility rule can read it. Why not a tool registry row: Gemini has no wrapped tool, and a
+    name borrowed from another registry made "add a Gemini-only account" impossible. Why not a new table: the row reuses the encrypted
+    store, its compare-and-swap, its replica mirror and the `ais gateway store` tools, with no migration.
+  - **Eligibility reads only this registry** (`defaultGeminiRegistryPaths`). A live entry makes a login eligible. A retired entry, or a
+    name with no entry while the file exists, excludes it from the pool, the pin apps and the keep-alive. With no registry file at all
+    (a replica that has not yet received the row) nothing is excluded for being unknown, as before.
+  - **Migration (`migrateGeminiRegistry`, `src/server/gemini-registry-migrate.ts`).** Names that already hold a login (and every Google
+    block marker) join the row, so no current pool member drops out. The old rule decides each entry (`legacyGeminiRegistryPaths`, the wrapped
+    tools' registries): a name it excluded joins as `retired`, so the migration never makes an excluded login live. A name a tombstone
+    covers is skipped. Idempotent: an existing entry is never changed, and a run with nothing to add writes nothing. It runs at console start-up and
+    before each add. With no stored login it makes no store call.
+  - **Console.** Add (`POST /api/gateway/identities/gemini`; name rule `IDENTITY_NAME_PATTERN`; `agent-pool`, a taken name or alias, and a pool name are
+    refused), then the Google sign-in (`POST /api/auth/login`, tool `gemini`). A registry account with no login yet has an Auth row in state `missing`,
+    so its card offers the sign-in. Retire and delete go through the registry entry (`retired: true`, or removal); a console route for them is a later change.
+  - Tests: `test/gateway/gemini-account-registry.test.ts`, `test/web/gateway-identity.test.ts`.
 - **Pool entity (`agent-pool`, row 24.445).** Gemini has the pool app `agents-gemini` (made by `ensureGatewayApps`) but no registry, so
   no pool record existed and the pool showed nowhere. The pool is now derived, never stored: `src/identities/pool/gemini-pool.ts`
   (`GEMINI_POOL_NAME`, `geminiPoolRow`, `withGeminiPoolRow`). Its members are `geminiPoolMemberNames` (the same list the app serves). It is
@@ -1794,6 +1817,33 @@ live token source comes first, and an old folder `token` of an earlier sync (a p
 window and T3's billing call would get a 401 (a dry run reports it as out of date).
 Owners also see Grok limits with `ais limits --tool=grok` and in the AIS console (`src/cli/limits/grok-limits.ts`, `src/server/gateway-usage.ts`).
 
+### T3 Limits tab for Gemini
+
+Owner defect (2 Dec 2026): Gemini was missing from T3's Usage -> Limits page on every node. T3 0.1.13 has a reader for the limits of Claude,
+Codex, Grok and OpenCode only. The Gemini entry is an ACP entry behind the AIS relay, so no T3 driver can ask the CLI. T3 has one generic
+route for such a case, the `usageLimitSources` setting with `kind: "http"`. T3 sends `GET <url>` with `Authorization: Bearer <managementKey>`
+(10 s, 1 MiB, no redirect, refreshed with the provider health interval) and reads `{version: 1, accounts: [{id, label, providerInstanceId?,
+windows: [{id, kind, label, usedPercent, resetsAt?}]}]}`. The Limits page shows a section with the source label, then each account with
+"<n>% left" and the reset time of each window. `providerInstanceId` also puts the windows into the limit view of a thread that runs on that instance.
+
+- **Route.** `GET /t3/quota?provider=gemini` (`src/gateway/admin-t3-quota.ts`). It reads the same cached readings as `GET /limits` (no fresh read) and
+  maps them: one account per Gemini login that has a figure (id and label are the identity, `providerInstanceId` is `t3-gemini-<identity>-acp`), and one account
+  `agent-pool` (label "Pool", instance `t3-gemini-pool-acp`). The pool has no figure of its own: it shows the 5-hour and weekly windows of the pool member
+  that has the most room, which is the member the gateway tries first. A pinned login that is not a pool member never stands for the pool. Only the 5-hour
+  and weekly windows leave (kind `session` and `weekly`), never a per-model window, hold, error text, credit balance or login detail. A login with no reading gives no
+  account and never a zero. Any other provider answers 400. A gateway with no limits source answers 404. The answer is `cache-control: no-store`.
+- **Scope.** The admin token and the derived `t3-instances` token open it (`instancesRoute`). The scope token still opens nothing else: `GET /limits` stays admin only.
+- **Source in T3.** The sync (`src/t3/instances/quota-source.ts`, `syncLockedT3Instances`) writes `usageLimitSources.ais-gateway-gemini` when the plan holds a Gemini
+  instance: `kind: "http"`, label "Gemini (AIS gateway)", `url` = `<AIS_GATEWAY_ADMIN_URL>/t3/quota?provider=gemini`, `managementKey` = the scoped token
+  (a pod: its own `AIS_GATEWAY_INSTANCES_TOKEN`; a host with an admin token: the token derived from it, never the admin token). The user's label, `enabled` flag and every other
+  source stay. T3 moves the key into its secret store and shows a mask (`••••••`) in settings.json, so the sync records the hash of the key it wrote in
+  `<gateway dir>/.gemini-quota-source-sha` and counts a masked key as current while that hash equals the hash of the current token. A rotated token rewrites the
+  entry once. The run reports the item `ais-gateway-gemini` (`updated`, `current`). A `--check` run writes nothing.
+- **Proof (2 Dec 2026).** The real T3 0.1.13 server (public release binary) ran against the real gateway admin app with synthetic readings. It sent the bearer request, accepted
+  the body and published `usageLimitSourcesUpdated` with the quota accounts of a login and of the pool, 5-hour and weekly. After T3 masked the key, a second sync said `current`.
+  Tests: `test/gateway/admin-t3-quota.test.ts`, `test/t3/gemini-quota-source.test.ts`.
+- **Not covered.** No live read on a real node before rollout. The figures are the gateway's cached Google readings, so a cold login shows no row until the gateway has read it.
+
 Grok twin removal (owner order, 30 Nov 2026). T3 runs Grok on its native `grok` driver only. The sync removes a leftover
 `t3-grok-<x>-acp` instance (agent `grok-build`) once its native instance `t3-grok-<x>` is in place. The removal is not subject to the
 "more than half" guard, because the native instance proves the app list holds that app. If the twin was enabled, the native instance
@@ -1808,7 +1858,7 @@ directly. No launcher, no folder token file and no `XAI_API_KEY`: agent-run sets
 pod's own values win, including `GROK_CLI_CHAT_PROXY_BASE_URL`. The entry environment holds `GROK_HOME` and `GROK_XAI_API_BASE_URL` only,
 with no sensitive value.
 
-Instances token. A pod must not hold the admin token and needs no sealed token per app. The gateway accepts a derived `t3-instances` bearer token on two routes only: `GET /apps` (a reduced view: name, namespace, provider, style, state, target; never owner, models, limits or token data) and `POST /apps/<app>/instance-token`. Every other route answers 401 to it. The token is `HMAC-SHA256(adminToken, "ais-t3-instances-v1")` as hex (`src/gateway/instances-token.ts`); `ais gateway instances-token` prints it. The second route returns the token that the instance uses for that app. The gateway stores hashes only, so the token is derived from the admin token, the app and a 7 day window: the first call in a window adds its hash with an expiry of the window end plus 1 day, later calls in the window return the same token, and the next window gets a new one (every sync run asks again, so a token never runs out). Minted tokens have a prefix that starts with `z`, which the gateway never gives to other tokens. Rotating the app (`POST /apps/<app>/tokens`) caps every minted token at the rotation overlap and changes the next mint (the derivation holds the number of the app's own tokens), so after a leak rotate the app. Rotating the admin token also stops every derived token. A mint deletes the expired minted records of the app. Other tokens of the app are not touched. The route refuses an app outside `AIS_GATEWAY_INSTANCES_NAMESPACES` (default `dev`, empty turns the scope off), or an app that no T3 instance maps to, with 403, and the scope's `GET /apps` lists only those namespaces, answers 404 for a revoked or unknown app, and logs one JSON line per read (event `instance-token`, app, outcome, prefix; never the token). With `AIS_GATEWAY_INSTANCES_TOKEN` set, `ais gateway t3-instances sync` reads the list and every app token from the gateway at each run and writes them to `--token-dir` (mode 0600). The Kimi folder `config.toml` follows a changed token: only `base_url` and `api_key` of `[providers.gateway]` change, the model lines stay.
+Instances token. A pod must not hold the admin token and needs no sealed token per app. The gateway accepts a derived `t3-instances` bearer token on three routes only: `GET /apps` (a reduced view: name, namespace, provider, style, state, target; never owner, models, limits or token data), `POST /apps/<app>/instance-token` and `GET /t3/quota` (the Gemini windows for the T3 Limits tab, see "T3 Limits tab for Gemini"). Every other route answers 401 to it. The token is `HMAC-SHA256(adminToken, "ais-t3-instances-v1")` as hex (`src/gateway/instances-token.ts`); `ais gateway instances-token` prints it. The second route returns the token that the instance uses for that app. The gateway stores hashes only, so the token is derived from the admin token, the app and a 7 day window: the first call in a window adds its hash with an expiry of the window end plus 1 day, later calls in the window return the same token, and the next window gets a new one (every sync run asks again, so a token never runs out). Minted tokens have a prefix that starts with `z`, which the gateway never gives to other tokens. Rotating the app (`POST /apps/<app>/tokens`) caps every minted token at the rotation overlap and changes the next mint (the derivation holds the number of the app's own tokens), so after a leak rotate the app. Rotating the admin token also stops every derived token. A mint deletes the expired minted records of the app. Other tokens of the app are not touched. The route refuses an app outside `AIS_GATEWAY_INSTANCES_NAMESPACES` (default `dev`, empty turns the scope off), or an app that no T3 instance maps to, with 403, and the scope's `GET /apps` lists only those namespaces, answers 404 for a revoked or unknown app, and logs one JSON line per read (event `instance-token`, app, outcome, prefix; never the token). With `AIS_GATEWAY_INSTANCES_TOKEN` set, `ais gateway t3-instances sync` reads the list and every app token from the gateway at each run and writes them to `--token-dir` (mode 0600). The Kimi folder `config.toml` follows a changed token: only `base_url` and `api_key` of `[providers.gateway]` change, the model lines stay.
 
 Favourites token. The admin token can also mint app tokens and write credential store files, so a pod should not hold it. The gateway also accepts a favourites-only bearer token on `GET /favourites` and `POST /favourites` and nowhere else (every other admin route answers 401 to it, the same as to a wrong token). The token is `HMAC-SHA256(adminToken, "ais-favourites-v1")` as hex, compared in constant time (`src/gateway/favourites-token.ts`). It needs no store and no database row: it follows the admin token, so a new admin token gives a new favourites token. `ais gateway favourites-token` reads `AIS_GATEWAY_ADMIN_TOKEN` (environment first, then `~/.secrets`) and prints the derived token and nothing else. Seal that output into the Secret of the pod. `ais t3 favourites sync` and the profile-sync daemon read `AIS_GATEWAY_FAVOURITES_TOKEN` first and `AIS_GATEWAY_ADMIN_TOKEN` second (environment or `~/.secrets`).
 

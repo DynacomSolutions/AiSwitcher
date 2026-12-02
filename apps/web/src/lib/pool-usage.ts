@@ -99,7 +99,7 @@ function dayFigure(result: UsageResult | undefined, from: string, to: string): F
   return { tokens, costUsd };
 }
 
-function gatewayFigure(period: GatewayPeriod, provider: string, member: string): MemberPeriod["gateway"] {
+function gatewayFigure(period: GatewayPeriod, provider: string, member: string, gatewayOnly: boolean): MemberPeriod["gateway"] {
   if (!period.configured) return { missing: "gateway ledger not configured" };
   if (period.error) return { missing: `gateway ledger unavailable (${period.error})` };
   let tokens = 0;
@@ -108,7 +108,7 @@ function gatewayFigure(period: GatewayPeriod, provider: string, member: string):
   let coveredByNative = 0;
   for (const r of period.rows) {
     if (r.identity !== member || r.provider !== provider) continue;
-    if (isNativeCoveredApp(r.app, r.provider)) {
+    if (!gatewayOnly && isNativeCoveredApp(r.app, r.provider)) {
       coveredByNative += r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens;
       continue;
     }
@@ -154,8 +154,10 @@ function limitsFor(tool: string, member: string, limits: ToolLimitResult[]): { w
 
 /** Sums each pool's members: native usage (daily figures), gateway ledger usage attributed by identity, and limit windows.
  * A member with a missing figure is listed with its reason and lowers `covered`; it never counts as zero. */
-export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: ToolLimitResult[], resp: Pick<PoolsUsageResponse, "todayKey" | "weekStartKey" | "gateway">): PoolSummary[] {
+export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: ToolLimitResult[], resp: Pick<PoolsUsageResponse, "todayKey" | "weekStartKey" | "gateway"> & { gatewayOnly?: boolean }): PoolSummary[] {
   return pools.map((pool) => {
+    // No native scan exists for this pool: the console runs gateway-only, or the tool (grok, opencode, gemini) has no native provider.
+    const gatewayOnly = resp.gatewayOnly === true || !(pool.tool in USAGE_PROVIDER);
     const usageProvider = USAGE_PROVIDER[pool.tool] ?? pool.tool;
     const gwProvider = GATEWAY_PROVIDER[pool.tool] ?? pool.tool;
     const perWindow = new Map<string, number[]>();
@@ -163,8 +165,8 @@ export function summarisePools(pools: PoolRef[], usage: UsageResult[], limits: T
     const members: MemberUsage[] = pool.members.map((m) => {
       const result = usage.find((u) => u.provider === usageProvider && u.identity.name === m.name);
       const period = (name: PeriodName): MemberPeriod => ({
-        native: dayFigure(result, name === "today" ? resp.todayKey : resp.weekStartKey, resp.todayKey),
-        gateway: gatewayFigure(resp.gateway[name], gwProvider, m.name),
+        native: gatewayOnly ? { tokens: 0, costUsd: 0 } : dayFigure(result, name === "today" ? resp.todayKey : resp.weekStartKey, resp.todayKey),
+        gateway: gatewayFigure(resp.gateway[name], gwProvider, m.name, gatewayOnly),
       });
       const out: MemberUsage = { name: m.name, allowed: m.allowed, ...(m.account ? { account: m.account } : {}), today: period("today"), week: period("week") };
       const lim = limitsFor(pool.tool, m.name, limits);
