@@ -57,7 +57,7 @@ export function AppRoutes() {
         <Route path="breakdown/:tab?" element={page(<BreakdownPage />)} />
         <Route path="sessions" element={page(<SessionsPage />)} />
         <Route path="auth" element={page(<AuthPage />)} />
-        <Route path="gateway" element={page(<GatewayPage />)} />
+        <Route path="gateway/:app?" element={page(<GatewayPage />)} />
         <Route path="browsers" element={page(<BrowsersPage />)} />
         <Route path="permissions" element={page(<PermissionsPage />)} />
         <Route path="files" element={page(<FilesPage />)} />
