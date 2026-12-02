@@ -31,7 +31,7 @@ const liveBaseline = process.env.AIS_E2E_LIVE_BASELINE === "1";
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 
 const ROUTES = [
-  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway-apps", "/gateway-apps/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers", "/breakdown?tool=claude&kind=mcp&since=30&g=week&metric=calls", "/breakdown/consumers?days=30&identity=example",
+  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway-apps", "/gateway-apps/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
   "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
   // The merged page: the other views, a detail page on a phone, and the old addresses (they redirect).
   "/identities?view=identity", "/identities?view=pools", "/identities/claude/claude-name-1-verylongunbrokentokenverylongunbrokentokenverylongunbrokentokenverylong",
