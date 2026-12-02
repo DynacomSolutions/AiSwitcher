@@ -1,0 +1,372 @@
+import { Bar, type BarDatum } from "@nivo/bar";
+import { Minus, Plus } from "lucide-react";
+import type * as React from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import {
+  BAR_PADDING, bucketLabel, clampStep, estimateLabelWidth, isDefaultView, MAX_ZOOM_STEP, MIN_BAR_DESKTOP, MIN_BAR_TOUCH, niceScale, pinchStep,
+  plotWidth, rangeIndexes, scrollForCentre, slotWidth, stepToFit, stepZoom, thinLabels, visibleIndexes, type ChartGranularity,
+} from "@/lib/chart-geometry";
+import { placeTooltip } from "@/lib/tooltip-position";
+import { cn } from "@/lib/utils";
+
+/** The plot height in px. The skeleton uses the same number. */
+export const CHART_HEIGHT = 288;
+const MARGIN = { top: 8, right: 8, bottom: 28, left: 4 };
+const AXIS_WIDTH = 52;
+const LABEL_FONT_PX = 12;
+/** The legend line keeps its height whether it holds series or not. */
+const LEGEND_HEIGHT = 24;
+
+export interface TimeSeriesBucket {
+  /** The bucket start: a day key, or the first of the month. It sorts as text. */
+  key: string;
+  /** Value per series key. A missing key counts as zero. */
+  values: Record<string, number>;
+  /** The bucket is a whole week that the source could not split by day. */
+  coarse?: boolean;
+}
+
+export interface VisibleRange {
+  from: string;
+  to: string;
+}
+
+export interface TimeSeriesChartProps {
+  buckets: readonly TimeSeriesBucket[];
+  /** Stack order from the bottom. */
+  series: readonly string[];
+  colourOf: (series: string) => string;
+  granularity: ChartGranularity;
+  formatValue: (value: number) => string;
+  /** The compact text of a y axis tick. Defaults to `formatValue`. */
+  formatAxis?: (value: number) => string;
+  /** The tooltip total line, for example "tokens" or "est.". */
+  totalSuffix?: string;
+  ariaLabel: string;
+  /** The visible bucket range kept in the URL. Null is the default view: narrowest zoom at the newest bucket. */
+  range: VisibleRange | null;
+  onRangeChange: (range: VisibleRange | null) => void;
+  /** The note for a bucket that holds a whole week. */
+  coarseNote?: string;
+}
+
+/** Theme-aware chart colours. nivo draws axis text as SVG text, which is painted with `fill`. */
+const CHART_THEME = {
+  text: { fill: "var(--muted-foreground)", fontSize: LABEL_FONT_PX },
+  axis: { ticks: { line: { stroke: "var(--border)" }, text: { fill: "var(--muted-foreground)", fontSize: LABEL_FONT_PX } } },
+  grid: { line: { stroke: "var(--border)", strokeWidth: 1 } },
+};
+
+function useIsTouch(): boolean {
+  const [touch] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches);
+  return touch;
+}
+
+function useWidth(ref: React.RefObject<HTMLElement | null>): number {
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const read = () => setWidth(Math.round(el.clientWidth));
+    read();
+    const observer = new ResizeObserver(read);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref]);
+  return width;
+}
+
+/** Same box as the loaded chart, so the page does not move when data arrives. */
+export function ChartSkeleton({ className }: { className?: string }) {
+  return (
+    <div data-slot="chart-skeleton" aria-hidden className={cn("flex flex-col gap-2", className)}>
+      <div className="flex items-center justify-end" style={{ height: LEGEND_HEIGHT }}>
+        <div className="h-8 w-24 animate-pulse rounded-md bg-muted" />
+      </div>
+      <div className="flex" style={{ height: CHART_HEIGHT }}>
+        <div className="shrink-0" style={{ width: AXIS_WIDTH }} />
+        <div className="min-w-0 flex-1 animate-pulse rounded-md bg-muted" />
+      </div>
+    </div>
+  );
+}
+
+interface Hover {
+  x: number;
+  y: number;
+  index: number;
+  pinned: boolean;
+}
+
+/** A tooltip that stays inside the viewport. It is fixed, measured, then clamped or flipped before the browser paints it. */
+function Tooltip({ x, y, children }: { x: number; y: number; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    const { left, top } = placeTooltip({ x, y }, { width, height }, { width: document.documentElement.clientWidth, height: window.innerHeight });
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    el.style.visibility = "visible";
+  });
+  return (
+    <div
+      ref={ref}
+      role="tooltip"
+      style={{ left: 0, top: 0, visibility: "hidden" }}
+      className="pointer-events-none fixed z-50 w-max max-w-[calc(100vw-1rem)] rounded-lg border bg-popover px-3 py-2 text-meta text-popover-foreground shadow-md"
+    >
+      {children}
+    </div>
+  );
+}
+
+/**
+ * A stacked bar chart over time that scrolls sideways. Each bar has a minimum width, the y axis is a fixed column
+ * outside the scroller, and the chart opens at the newest bucket. Zoom changes the bar width in steps: pinch, ctrl and
+ * wheel, or the "+" and "-" buttons. A tap pins the tooltip on touch. The visible range goes to the URL through
+ * `onRangeChange`. The props are generic, so other pages can reuse it.
+ */
+export function TimeSeriesChart({
+  buckets, series, colourOf, granularity, formatValue, formatAxis, totalSuffix = "", ariaLabel, range, onRangeChange, coarseNote = "Whole week",
+}: TimeSeriesChartProps) {
+  const touch = useIsTouch();
+  const minBar = touch ? MIN_BAR_TOUCH : MIN_BAR_DESKTOP;
+  const scroller = useRef<HTMLDivElement>(null);
+  const width = useWidth(scroller);
+  const keys = useMemo(() => buckets.map((b) => b.key), [buckets]);
+  const count = keys.length;
+
+  // The step is derived: the one the URL range implies, until the user zooms.
+  const [chosen, setChosen] = useState<number | null>(null);
+  const fromUrl = useMemo(() => {
+    const idx = range ? rangeIndexes(keys, range.from, range.to) : null;
+    return idx ? { ...idx, step: stepToFit(idx.last - idx.first + 1, width, minBar) } : null;
+  }, [range, keys, width, minBar]);
+  const step = clampStep(chosen ?? fromUrl?.step ?? 0);
+  const slot = slotWidth(minBar, step);
+  const plot = plotWidth(count, slot, width);
+
+  const scale = useMemo(() => niceScale(Math.max(0, ...buckets.map((b) => series.reduce((sum, s) => sum + (b.values[s] ?? 0), 0)))), [buckets, series]);
+  const labelWidth = useMemo(() => {
+    const widest = keys.reduce((w, k) => Math.max(w, estimateLabelWidth(bucketLabel(k, granularity, count > 400), LABEL_FONT_PX)), 0);
+    return widest;
+  }, [keys, granularity, count]);
+  const tickValues = useMemo(() => thinLabels(keys, slot, labelWidth), [keys, slot, labelWidth]);
+  const data = useMemo<BarDatum[]>(() => buckets.map((b) => ({ ...b.values, __key: b.key })), [buckets]);
+
+  // Where to put the scroll after a layout change. A zoom sets an anchor; otherwise the view opens at the range or the newest bucket.
+  const anchor = useRef<number | null>(null);
+  const placed = useRef<{ keys: readonly string[]; width: number } | null>(null);
+  const rangeNow = useRef(fromUrl);
+  rangeNow.current = fromUrl;
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || width === 0) return;
+    if (anchor.current !== null) {
+      el.scrollLeft = scrollForCentre(anchor.current, slot, width, plot);
+      anchor.current = null;
+      return;
+    }
+    if (placed.current?.keys === keys && placed.current.width === width) return;
+    placed.current = { keys, width };
+    const target = rangeNow.current;
+    el.scrollLeft = target ? Math.max(0, Math.min(plot - width, target.first * slot)) : plot;
+  }, [keys, width, slot, plot]);
+
+  // Report the visible range once scrolling and zooming settle.
+  const report = useRef<number | undefined>(undefined);
+  const settle = useCallback(() => {
+    window.clearTimeout(report.current);
+    report.current = window.setTimeout(() => {
+      const el = scroller.current;
+      if (!el || count === 0) return;
+      // From now on the step is the user's, so a range the URL implies cannot change it.
+      setChosen((c) => c ?? step);
+      if (isDefaultView(step, el.scrollLeft, el.clientWidth, plot)) return onRangeChange(null);
+      const { first, last } = visibleIndexes(el.scrollLeft, el.clientWidth, slot, count);
+      onRangeChange({ from: keys[first]!, to: keys[last]! });
+    }, 300);
+  }, [count, keys, onRangeChange, plot, slot, step]);
+  useEffect(() => () => window.clearTimeout(report.current), []);
+
+  const zoomTo = useCallback((next: number) => {
+    const el = scroller.current;
+    if (!el || next === step) return;
+    anchor.current = (el.scrollLeft + el.clientWidth / 2) / slot;
+    setChosen(next);
+  }, [slot, step]);
+  const zoomRef = useRef({ step, zoomTo });
+  zoomRef.current = { step, zoomTo };
+
+  // ctrl and wheel zoom needs a non-passive listener, because the browser page zoom must not run.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      zoomRef.current.zoomTo(stepZoom(zoomRef.current.step, e.deltaY < 0 ? "in" : "out"));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  // Pinch: two pointers change the bar width.
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const pinch = useRef<{ distance: number; step: number } | null>(null);
+  const distance = () => {
+    const [a, b] = [...pointers.current.values()];
+    return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
+  };
+  const onPointerDown = (e: React.PointerEvent) => {
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2) pinch.current = { distance: distance(), step };
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!pointers.current.has(e.pointerId)) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.current.size === 2 && pinch.current) zoomTo(pinchStep(pinch.current.step, pinch.current.distance, distance()));
+  };
+  const onPointerEnd = (e: React.PointerEvent) => {
+    pointers.current.delete(e.pointerId);
+    if (pointers.current.size < 2) pinch.current = null;
+  };
+
+  // Tooltip. A mouse shows it on hover. A tap pins it, and a press outside a bar closes it.
+  const [hover, setHover] = useState<Hover | null>(null);
+  const [hoverData, setHoverData] = useState(buckets);
+  if (hoverData !== buckets) {
+    setHoverData(buckets);
+    setHover(null);
+  }
+  const pinned = hover?.pinned === true;
+  useEffect(() => {
+    if (!hover) return;
+    const hide = () => setHover(null);
+    const press = (e: Event) => {
+      if (pinned && !(e.target instanceof Element && e.target.closest("[data-slot=time-series-plot] rect"))) hide();
+    };
+    const key = (e: KeyboardEvent) => e.key === "Escape" && hide();
+    window.addEventListener("scroll", hide, { capture: true, passive: true });
+    document.addEventListener("pointerdown", press, true);
+    document.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("scroll", hide, { capture: true });
+      document.removeEventListener("pointerdown", press, true);
+      document.removeEventListener("keydown", key);
+    };
+  }, [hover, pinned]);
+
+  const bucket = hover ? buckets[hover.index] : undefined;
+  const rows = bucket ? series.map((s) => ({ key: s, value: bucket.values[s] ?? 0 })).filter((r) => r.value > 0) : [];
+  const total = rows.reduce((sum, r) => sum + r.value, 0);
+  const plotHeight = CHART_HEIGHT - MARGIN.top - MARGIN.bottom;
+  const axis = formatAxis ?? formatValue;
+  const atMin = step === 0;
+  const atMax = step >= MAX_ZOOM_STEP;
+
+  return (
+    <div data-slot="time-series-chart" className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-3" style={{ height: LEGEND_HEIGHT }}>
+        <ul className="flex min-w-0 flex-1 items-center gap-x-4 overflow-x-auto whitespace-nowrap text-caption text-muted-foreground [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label="Series">
+          {series.map((s) => (
+            <li key={s} className="flex shrink-0 items-center gap-1.5">
+              <span className="size-2 rounded-full" style={{ background: colourOf(s) }} aria-hidden />
+              {s}
+            </li>
+          ))}
+        </ul>
+        <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Zoom">
+          <Button type="button" variant="ghost" size="icon" className="size-8" aria-label="Zoom out" disabled={atMin} onClick={() => zoomTo(stepZoom(step, "out"))}>
+            <Minus className="size-4" aria-hidden />
+          </Button>
+          <Button type="button" variant="ghost" size="icon" className="size-8" aria-label="Zoom in" disabled={atMax} onClick={() => zoomTo(stepZoom(step, "in"))}>
+            <Plus className="size-4" aria-hidden />
+          </Button>
+        </div>
+      </div>
+      <div className="flex" style={{ height: CHART_HEIGHT }}>
+        <div className="relative shrink-0" style={{ width: AXIS_WIDTH }} aria-hidden>
+          {scale.ticks.map((v) => (
+            <span
+              key={v}
+              className="absolute right-1 -translate-y-1/2 text-caption tabular-nums text-muted-foreground"
+              style={{ top: MARGIN.top + (1 - v / scale.max) * plotHeight }}
+            >
+              {axis(v)}
+            </span>
+          ))}
+        </div>
+        <div
+          ref={scroller}
+          data-slot="time-series-scroller"
+          role="img"
+          aria-label={ariaLabel}
+          className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden overscroll-x-contain"
+          style={{ touchAction: "pan-x pan-y" }}
+          onScroll={settle}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerEnd}
+          onPointerCancel={onPointerEnd}
+        >
+          <div data-slot="time-series-plot" style={{ width: plot, height: CHART_HEIGHT }}>
+            {width > 0 && count > 0 ? (
+              <Bar
+                data={data}
+                keys={[...series]}
+                indexBy="__key"
+                width={plot}
+                height={CHART_HEIGHT}
+                margin={MARGIN}
+                padding={BAR_PADDING}
+                valueScale={{ type: "linear", min: 0, max: scale.max }}
+                colors={({ id }) => colourOf(String(id))}
+                borderRadius={2}
+                animate={false}
+                axisTop={null}
+                axisRight={null}
+                axisLeft={null}
+                axisBottom={{ tickSize: 4, tickPadding: 6, tickRotation: 0, tickValues, format: (value: string) => bucketLabel(value, granularity, count > 400) }}
+                enableGridY
+                gridYValues={scale.ticks}
+                enableLabel={false}
+                theme={CHART_THEME}
+                isInteractive
+                tooltip={() => null}
+                onMouseEnter={(datum, event) => setHover((cur) => (cur?.pinned ? cur : { x: event.clientX, y: event.clientY, index: datum.index, pinned: false }))}
+                onMouseLeave={() => setHover((cur) => (cur?.pinned ? cur : null))}
+                onClick={(datum, event) => setHover({ x: event.clientX, y: event.clientY, index: datum.index, pinned: true })}
+              />
+            ) : null}
+          </div>
+        </div>
+      </div>
+      {hover && bucket ? (
+        <Tooltip x={hover.x} y={hover.y}>
+          <p className="whitespace-nowrap font-mono font-medium">
+            {granularity === "week" ? `Week of ${bucket.key}` : bucket.key}
+          </p>
+          {bucket.coarse ? <p className="text-caption text-muted-foreground">{coarseNote}</p> : null}
+          <ul className="mt-1.5 space-y-0.5">
+            {rows.map((r) => (
+              <li key={r.key} className="flex min-w-0 items-center gap-2 text-muted-foreground">
+                <span className="size-2.5 shrink-0 rounded-sm" style={{ background: colourOf(r.key) }} />
+                <span className="min-w-0 truncate">{r.key}</span>
+                <span className="ml-auto shrink-0 whitespace-nowrap pl-4 tabular-nums">{formatValue(r.value)}</span>
+              </li>
+            ))}
+          </ul>
+          <div className="mt-1.5 flex items-center gap-2 whitespace-nowrap border-t pt-1.5 font-bold">
+            <span>Total</span>
+            <span className="ml-auto pl-4 tabular-nums">{`${formatValue(total)}${totalSuffix ? ` ${totalSuffix}` : ""}`}</span>
+          </div>
+        </Tooltip>
+      ) : null}
+    </div>
+  );
+}
