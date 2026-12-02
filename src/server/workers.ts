@@ -206,7 +206,7 @@ export async function runUsageSnapshotRefreshCycle(
 export interface UsageSnapshotScheduledJobs {
   source?: Promise<void>;
   breakdown?: Promise<unknown>;
-  /** The daily breakdown rollup job: one child process per tick at most, at low priority. */
+  /** The daily breakdown rollup job: at most one child process, in its own slot at low priority. */
   rollups?: Promise<unknown>;
 }
 
@@ -215,10 +215,10 @@ export function breakdownRollupTimeoutMs(): number {
   return breakdownRollupBudgetMs() + 3 * 60_000;
 }
 
-/** One rollup run in a scan child at low priority. A failed or killed run leaves the rollups as they were. The next
- * tick resumes, because the child saves per-file progress. */
+/** One rollup run in its own background scan child (own slot, nice and ionice). A failed or killed run leaves the served rollups as they
+ * were. The next tick resumes, because the child saves its progress per shard and marks the target it was working on. */
 export async function runBreakdownRollupTick(run: typeof runScanIsolated): Promise<void> {
-  const result = await run("breakdownRollups", { budgetMs: breakdownRollupBudgetMs() }, breakdownRollupTimeoutMs(), { low: true });
+  const result = await run("breakdownRollups", { budgetMs: breakdownRollupBudgetMs() }, breakdownRollupTimeoutMs(), { background: true });
   if (!result.ok) console.warn("Breakdown rollup run did not complete", { status: result.status });
 }
 
@@ -404,12 +404,14 @@ export async function runScanIsolated<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
-  options: { low?: boolean } = {},
+  options: { background?: boolean } = {},
 ): Promise<ScanResult<T>> {
   if (isCachedScanKind(kind)) {
     return cachedScan<T>(kind, params, timeoutMs);
   }
-  return spawnScanWorker<T>(kind, params, timeoutMs, options.low === true);
+  // A background child (the breakdown rollup refresh) has its own slot: it never waits for, and never holds, the shared one.
+  if (options.background === true) return spawnBackgroundScanWorker<T>(kind, params, timeoutMs);
+  return spawnScanWorker<T>(kind, params, timeoutMs);
 }
 
 /** Caps how many async jobs run at once; extra callers queue FIFO for a
@@ -420,13 +422,11 @@ export class ConcurrencyLimiter {
   private active = 0;
   private stopped = false;
   private readonly queue: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
-  /** Background jobs: they start only when no normal job waits, unless they have waited `agingMs`. */
-  private readonly lowQueue: Array<{ resolve: () => void; reject: (error: Error) => void; since: number }> = [];
 
-  constructor(private readonly limit: number, private readonly agingMs = LOW_PRIORITY_AGING_MS) {}
+  constructor(private readonly limit: number) {}
 
-  async run<T>(job: () => Promise<T>, options: { low?: boolean } = {}): Promise<T> {
-    await this.acquire(options.low === true);
+  async run<T>(job: () => Promise<T>): Promise<T> {
+    await this.acquire();
     scanMetric("active");
     try {
       return await job();
@@ -435,7 +435,7 @@ export class ConcurrencyLimiter {
     }
   }
 
-  private acquire(low: boolean): Promise<void> {
+  private acquire(): Promise<void> {
     if (this.stopped) return Promise.reject(new Error("scan worker is stopping"));
     if (this.active < this.limit) {
       this.active++;
@@ -443,13 +443,11 @@ export class ConcurrencyLimiter {
     }
     scanMetric("queued");
     return new Promise((resolve, reject) => {
-      const entry = { resolve: () => {
+      this.queue.push({ resolve: () => {
         scanMetric("queued", -1);
         this.active++;
         resolve();
-      }, reject };
-      if (low) this.lowQueue.push({ ...entry, since: Date.now() });
-      else this.queue.push(entry);
+      }, reject });
     });
   }
 
@@ -457,7 +455,7 @@ export class ConcurrencyLimiter {
     if (this.stopped) return;
     this.stopped = true;
     const error = new Error("scan worker is stopping");
-    for (const queued of [...this.queue.splice(0), ...this.lowQueue.splice(0)]) {
+    for (const queued of this.queue.splice(0)) {
       scanMetric("queued", -1);
       queued.reject(error);
     }
@@ -466,15 +464,10 @@ export class ConcurrencyLimiter {
   private release(): void {
     this.active--;
     scanMetric("active", -1);
-    if (this.stopped) return;
-    const aged = this.lowQueue[0] !== undefined && Date.now() - this.lowQueue[0].since >= this.agingMs;
-    const next = aged ? this.lowQueue.shift() : this.queue.shift() ?? this.lowQueue.shift();
+    const next = this.stopped ? undefined : this.queue.shift();
     if (next) next.resolve();
   }
 }
-
-/** A background job that waited this long goes before normal jobs, so it cannot starve. */
-const LOW_PRIORITY_AGING_MS = 10 * 60_000;
 
 /** Bounds how many `__scan_worker` children can run at once. Without this,
  * a burst of cache-missing requests (several identities/tools, several
@@ -494,6 +487,7 @@ const activeScanCleanup = new Map<number, () => Promise<void>>();
 /** Stop accepting queued/future scan work and reap active scan process groups.
  * The daemon calls this after HTTP draining and before it exits. */
 export async function stopScanWorkers(): Promise<void> {
+  scanWorkersStopped = true;
   scanWorkerLimiter.stop();
   await Promise.all([...activeScanCleanup.values()].map((cleanup) => cleanup()));
 }
@@ -565,18 +559,47 @@ async function spawnScanWorker<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
-  low = false,
 ): Promise<ScanResult<T>> {
-  return scanWorkerLimiter.run(() => spawnScanWorkerNow<T>(kind, params, timeoutMs), { low });
+  return scanWorkerLimiter.run(() => spawnScanWorkerNow<T>(kind, params, timeoutMs));
+}
+
+let backgroundScanRunning = false;
+let scanWorkersStopped = false;
+
+/** `nice -n 19` and `ionice -c3` (idle I/O class) in front of a command, each only when its binary exists. A missing one is skipped, never an error. */
+export function withLowPriority(args: string[], which: (name: string) => string | null = Bun.which): string[] {
+  const prefix: string[] = [];
+  const ionice = which("ionice");
+  if (ionice) prefix.push(ionice, "-c3");
+  const nice = which("nice");
+  if (nice) prefix.push(nice, "-n", "19");
+  return [...prefix, ...args];
+}
+
+/** One background child at a time, outside the shared limiter, at the lowest CPU and I/O priority. A second call while one runs is dropped. */
+async function spawnBackgroundScanWorker<T>(
+  kind: ScanKind,
+  params: Omit<ScanRequest, "kind">,
+  timeoutMs: number,
+): Promise<ScanResult<T>> {
+  if (scanWorkersStopped) return { ok: false, error: "scan worker is stopping", status: 503 };
+  if (backgroundScanRunning) return { ok: false, error: `${kind} scan already running`, status: 429 };
+  backgroundScanRunning = true;
+  try {
+    return await spawnScanWorkerNow<T>(kind, params, timeoutMs, true);
+  } finally {
+    backgroundScanRunning = false;
+  }
 }
 
 async function spawnScanWorkerNow<T>(
   kind: ScanKind,
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
+  lowPriority = false,
 ): Promise<ScanResult<T>> {
   const req: ScanRequest = { kind, ...params, ...(dbProbeSuspended() ? { skipDbProbe: true } : {}) };
-  const args = baseArgs();
+  const args = lowPriority ? withLowPriority(baseArgs()) : baseArgs();
   const isolatedGroup = Bun.which("setsid") !== null;
   let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
