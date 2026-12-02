@@ -181,6 +181,8 @@ interface Prompt {
   mark: unknown;
   /** The session's output count when the prompt was sent. */
   outputAtStart: number;
+  /** The client cancelled or steered the prompt, so an empty end is not a silent failure. */
+  cancelled?: boolean;
 }
 
 /** The detail an agent put in a JSON-RPC error's `data`: a string, or an object's message, details, detail or error text. */
@@ -436,6 +438,7 @@ export class AcpRelay {
   private trackClient(line: string): void {
     if (this.asked.size > 0 && line.includes('"outcome"')) this.notePermissionAnswer(line);
     if (this.opts.limit && /"session\/(new|load|resume)"/.test(line)) this.noteSessionSetup(line);
+    if (this.prompts.size > 0 && (line.includes('"session/cancel"') || line.includes('"$/cancelRequest"'))) this.noteCancel(line);
     if (!line.includes('"session/prompt"')) return;
     let msg: Json | undefined;
     try {
@@ -448,6 +451,7 @@ export class AcpRelay {
     const sessionId = str(obj(msg.params)?.sessionId);
     if (key === undefined || sessionId === undefined) return;
     this.cancelOrphans(sessionId);
+    for (const p of this.prompts.values()) if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
@@ -456,6 +460,25 @@ export class AcpRelay {
     }
     this.messageTail.delete(sessionId);
     this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
+  }
+
+  /** `session/cancel` or `$/cancelRequest` from the client: the matching open prompts are marked cancelled. */
+  private noteCancel(line: string): void {
+    let msg: Json | undefined;
+    try {
+      msg = obj(JSON.parse(line));
+    } catch {
+      return;
+    }
+    const params = obj(msg?.params);
+    if (msg?.method === "session/cancel") {
+      const sessionId = str(params?.sessionId);
+      for (const p of this.prompts.values()) if (sessionId !== undefined && p.sessionId === sessionId) p.cancelled = true;
+    } else if (msg?.method === "$/cancelRequest") {
+      const key = idKey(params?.id);
+      const p = key !== undefined ? this.prompts.get(key) : undefined;
+      if (p) p.cancelled = true;
+    }
   }
 
   /** The T3 MCP server of a session setup request, kept in memory for the limit snooze. */
@@ -696,6 +719,10 @@ export class AcpRelay {
       this.opts.log?.(`acp-relay: failed turn reported as an error (${failure.code ?? "no code"}${failure.status !== undefined ? `, HTTP ${failure.status}` : ""})`);
       const data = { source: ERROR_SOURCE, ...(failure.code !== undefined ? { code: failure.code } : {}), ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}) };
       return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: failureMessage(failure), data } })];
+    }
+    if (!hadOutput && prompt.cancelled) {
+      this.opts.log?.("acp-relay: empty turn ended by a client cancel or steer, no notice added");
+      return [line];
     }
     if (!hadOutput) {
       const busy = this.busyAlone.has(prompt.sessionId);
