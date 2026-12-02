@@ -214,13 +214,13 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
   );
 }
 
-export function ZaiKeyDialog({ identity, onClose }: { identity: string; onClose: () => void }) {
+/** Sets the API key of a key-based identity: Z.ai (written into its crush.json) or SubQ (an encrypted row of the gateway store). The value is write-only. */
+export function ApiKeyDialog({ tool, identity, onClose }: { tool: "zai" | "subq"; identity: string; onClose: () => void }) {
   const qc = useQueryClient();
   const [apiKey, setApiKey] = useState("");
-  const tool = "zai";
 
   const mutation = useMutation({
-    mutationFn: () => api.setZaiKey(tool, identity, apiKey),
+    mutationFn: () => (tool === "subq" ? api.setSubqKey(identity, apiKey) : api.setZaiKey(tool, identity, apiKey)),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.auth });
       toast.success("API key updated", { description: `${tool}/${identity}` });
@@ -235,14 +235,16 @@ export function ZaiKeyDialog({ identity, onClose }: { identity: string; onClose:
         <DialogHeader>
           <DialogTitle>Set API key</DialogTitle>
           <DialogDescription>
-            Writes the provider key into {tool}/{identity}'s own crush.json. The value is
-            never displayed again.
+            {tool === "subq"
+              ? `Stores the SubQ key of ${identity} encrypted in the gateway store. No file on this host changes.`
+              : `Writes the provider key into ${tool}/${identity}'s own crush.json.`}{" "}
+            The value is never displayed again.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2">
-          <Label htmlFor="zai-key-input">API key</Label>
+          <Label htmlFor="api-key-input">API key</Label>
           <Input
-            id="zai-key-input"
+            id="api-key-input"
             type="password"
             autoComplete="new-password"
             value={apiKey}
@@ -253,7 +255,7 @@ export function ZaiKeyDialog({ identity, onClose }: { identity: string; onClose:
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button disabled={apiKey.length === 0 || mutation.isPending} onClick={() => mutation.mutate()}>
+          <Button disabled={apiKey.trim().length === 0 || mutation.isPending} onClick={() => mutation.mutate()}>
             Save key
           </Button>
         </DialogFooter>

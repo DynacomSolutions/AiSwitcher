@@ -65,6 +65,7 @@ const CORE_PROVIDERS: readonly string[] = [
   "kimi",
   "zai",
   "opencode",
+  "subq",
   "bedrock",
 ];
 
@@ -120,6 +121,7 @@ export function inferPricingProvider(model: string): string {
   if (id.startsWith("grok-")) return "grok";
   if (id.startsWith("kimi-") || id.startsWith("moonshot-")) return "kimi";
   if (id.startsWith("glm-")) return "zai";
+  if (id.startsWith("subq-")) return "subq";
   if (id.startsWith("deepseek-")) return "deepseek";
   if (id.startsWith("qwen")) return "qwen";
   if (

@@ -2,9 +2,10 @@ import type { AddGatewayIdentityBody } from "../types/api";
 
 /**
  * Tools the console can add a login slot for through the gateway store (same list as the server). Gemini has no wrapped tool: its
- * accounts live in a small registry of their own, and the new account joins the derived `agent-pool` when it signs in.
+ * accounts live in a small registry of their own, and the new account joins the derived `agent-pool` when it signs in. SubQ is the same
+ * (a registry of its own); its account holds an API key that the owner sets from its card.
  */
-export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex", "gemini"] as const;
+export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex", "gemini", "subq"] as const;
 
 /** The name of the derived Gemini pool. An account cannot use it (same rule as the server). */
 export const GEMINI_POOL_NAME = "agent-pool";

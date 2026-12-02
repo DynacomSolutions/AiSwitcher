@@ -48,7 +48,8 @@ export interface ProviderAdapter {
   /** Lower-case request headers removed before the upstream call (gateway auth and anything the adapter sets). */
   stripRequestHeaders: string[];
   refreshable: boolean;
-  usageStyle(style: ApiStyle): UsageStyle;
+  /** The shape of the answer's usage block. `rest` is the request path after the app, for a provider whose paths answer in more than one shape (SubQ: `/responses` and `/chat/completions`). */
+  usageStyle(style: ApiStyle, rest?: string): UsageStyle;
   /**
    * The model a request names in its path (Gemini used to put it there). Absent: the model is read from the body.
    */

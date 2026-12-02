@@ -15,7 +15,7 @@ import {
 import {
   DeleteIdentityDialog, EditIdentityDialog, PatternsDialog, RetireIdentityDialog, type IdentityRef,
 } from "@/features/accounts/dialogs/identity-dialogs";
-import { LoginFlowDialog, ZaiKeyDialog } from "@/features/accounts/dialogs/login-dialogs";
+import { ApiKeyDialog, LoginFlowDialog } from "@/features/accounts/dialogs/login-dialogs";
 import type { Account } from "@/features/accounts/model";
 import { qk } from "@/hooks/queries";
 import { api, supportsFix } from "@/lib/api";
@@ -82,10 +82,12 @@ export function LoginActions({ account, primary = false }: { account: Account; p
   if (entry && supportsFix(entry, "login")) {
     actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>Log in</Button> });
   }
-  if (entry && supportsFix(entry, "zai-key")) {
-    actions.push({ key: "zai-key", node: <Button key="zai-key" variant="outline" size="sm" onClick={() => setKeyDialog(true)}>Set API key</Button> });
+  // A key-based identity: Z.ai writes it into its crush.json, SubQ stores it as an encrypted row of the gateway store.
+  const keyTool = entry && supportsFix(entry, "subq-key") ? "subq" : entry && supportsFix(entry, "zai-key") ? "zai" : undefined;
+  if (keyTool) {
+    actions.push({ key: `${keyTool}-key`, node: <Button key={`${keyTool}-key`} variant="outline" size="sm" onClick={() => setKeyDialog(true)}>Set API key</Button> });
   }
-  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key"].includes(f.toLowerCase())) ?? []) {
+  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key", "subq-key"].includes(f.toLowerCase())) ?? []) {
     actions.push({ key: fix, node: <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">{fix}</Button> });
   }
   if (row?.canRefreshHere) {
@@ -101,7 +103,7 @@ export function LoginActions({ account, primary = false }: { account: Account; p
         {(primary ? actions.slice(0, 1) : actions).map((action) => action.node)}
       </div>
       {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
-      {keyDialog ? <ZaiKeyDialog identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
+      {keyDialog && keyTool ? <ApiKeyDialog tool={keyTool} identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
     </>
   );
 }

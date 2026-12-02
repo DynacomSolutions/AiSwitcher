@@ -39,6 +39,8 @@ import {
 } from "../identities/tool-configs.ts";
 import type { Identity, IdentitiesFile, ToolConfig } from "../identities/types.ts";
 import { readZaiApiKey } from "../identities/zai-auth.ts";
+import { readSubqKey, SUBQ_KEY_FILE, SUBQ_PROVIDER, subqDir } from "../identities/subq-key.ts";
+import { aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
@@ -111,6 +113,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `opencode --identity=${identity}, then sign in when it asks`;
     case "gemini":
       return `sign in to Google again on the console Auth page (Google One AI login for "${identity}")`;
+    case "subq":
+      return `set the SubQ API key of "${identity}" again on the console Identities page (Set API key)`;
   }
 }
 
@@ -135,7 +139,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -153,6 +157,7 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
  * them (one source: the folders the login writes). It holds no swap pool and no alias.
  */
 export async function loadRegistryFor(provider: GatewayProvider, root: string = memberStoreRoot(), registryPaths?: readonly string[]): Promise<IdentitiesFile> {
+  if (provider === SUBQ_PROVIDER) return loadSubqRegistry(root, registryPaths?.[0]);
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const names = await listGeminiIdentities(root);
   const identities = await Promise.all(
@@ -163,6 +168,21 @@ export async function loadRegistryFor(provider: GatewayProvider, root: string = 
     }),
   );
   return { version: 1, identities };
+}
+
+/**
+ * The SubQ identities, as the gateway reads them: the entries of the SubQ account registry (`.ais/subq/identities.json`, a `derived`
+ * store row that a replica writes into its own home), each with its key folder in the member store. SubQ has no CLI, so the registry
+ * row is the only list of accounts. A missing registry lists none. A retired entry stays listed as retired (its name stays taken).
+ */
+async function loadSubqRegistry(root: string, registryPath: string = aisSubqRegistryPath()): Promise<IdentitiesFile> {
+  let file: IdentitiesFile;
+  try {
+    file = await loadIdentitiesFile(registryPath);
+  } catch {
+    return { version: 1, identities: [] };
+  }
+  return { ...file, identities: file.identities.map((i) => ({ ...i, configDir: subqDir(i.name, root) })) };
 }
 
 const ELIGIBILITY_TTL_MS = 30_000;
@@ -262,6 +282,8 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
       return join(dir, "data", "opencode", "auth.json");
     case "gemini":
       return join(dir, GEMINI_GRANT_FILE);
+    case "subq":
+      return join(dir, SUBQ_KEY_FILE);
   }
 }
 
@@ -304,6 +326,11 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
     case "gemini": {
       const grant = await readGeminiGrant(identity, geminiRoot(id));
       return grant ? geminiCred(id, grant) : undefined;
+    }
+    case "subq": {
+      // The key folder is `<member store>/subq/<identity>`: the root is two levels up.
+      const key = await readSubqKey(identity, dirname(dirname(dir)));
+      return key ? { identity, accessToken: key } : undefined;
     }
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;

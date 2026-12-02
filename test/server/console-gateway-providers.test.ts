@@ -35,6 +35,9 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+/** A SubQ reader over an empty registry: the tests of the Gemini rows must not read a live home. */
+const noSubq = async () => ({ path: join(root, "subq"), file: { version: 1 as const, identities: [] } });
+
 /** A claude-only config over an empty registry path, so the test never reads a live home. */
 const emptyWrapped = (): ToolConfig[] => [{ ...TOOL_CONFIGS.claude, identitiesJsonPath: join(root, "no-such-registry.json"), identitiesRootDir: join(root, "no-such-identities") }];
 
@@ -73,14 +76,14 @@ describe("GET /api/identities", () => {
   });
 
   test("lists the derived agent-pool after the logins, with the members the gateway pool app offers and no folder of its own", async () => {
-    const gatewayOnly = { gemini: async () => ({ path: join(root, "gemini"), file: await GATEWAY_ONLY_READERS.gemini().then((r) => r.file), poolMembers: ["sample-account"] }) };
+    const gatewayOnly = { subq: noSubq, gemini: async () => ({ path: join(root, "gemini"), file: await GATEWAY_ONLY_READERS.gemini().then((r) => r.file), poolMembers: ["sample-account"] }) };
     const gemini = (await listRegistries(emptyWrapped(), { gatewayOnly })).registries.find((r) => r.toolName === "gemini")!;
     const pool = gemini.identities.at(-1)!;
     expect(pool).toMatchObject({ name: "agent-pool", label: "agent-pool", swapPool: { accounts: ["sample-account"] }, configDir: join(root, "gemini"), configDirExists: true });
     expect(pool.description).toContain("sample-account");
     expect(gemini.identities.filter((i) => i.swapPool)).toHaveLength(1);
     // No pool member (an empty store or a reader with no pool list): no pool row.
-    const none = await listRegistries(emptyWrapped(), { gatewayOnly: { gemini: async () => ({ path: join(root, "gemini"), file: { version: 1, identities: [] }, poolMembers: [] }) } });
+    const none = await listRegistries(emptyWrapped(), { gatewayOnly: { subq: noSubq, gemini: async () => ({ path: join(root, "gemini"), file: { version: 1, identities: [] }, poolMembers: [] }) } });
     expect(none.registries.find((r) => r.toolName === "gemini")!.identities).toEqual([]);
   });
 
@@ -90,7 +93,7 @@ describe("GET /api/identities", () => {
   });
 
   test("a store that cannot be read still lists the provider, empty", async () => {
-    const listed = await listRegistries(emptyWrapped(), { gatewayOnly: { gemini: async () => { throw new Error("store down"); } } });
+    const listed = await listRegistries(emptyWrapped(), { gatewayOnly: { subq: noSubq, gemini: async () => { throw new Error("store down"); } } });
     expect(listed.registries.find((r) => r.toolName === "gemini")).toMatchObject({ readOnly: true, identities: [] });
   });
 
@@ -126,7 +129,7 @@ describe("GET /api/identities", () => {
     const identity = (name: string) => ({ name, label: name, configDir: join(root, "gemini", name), retired: true as const });
     const reasons: Record<string, "retired" | "pool" | "unknown" | "unreadable"> = { "a-retired": "retired", "a-pool": "pool", "a-unknown": "unknown", "a-unreadable": "unreadable" };
     const listed = await listRegistries(emptyWrapped(), {
-      gatewayOnly: { gemini: async () => ({ path: join(root, "gemini"), file: { version: 1, identities: [...Object.keys(reasons).map(identity), { name: "a-live", label: "a-live", configDir: join(root, "gemini", "a-live") }] } }) },
+      gatewayOnly: { subq: noSubq, gemini: async () => ({ path: join(root, "gemini"), file: { version: 1, identities: [...Object.keys(reasons).map(identity), { name: "a-live", label: "a-live", configDir: join(root, "gemini", "a-live") }] } }) },
       exclusionReason: async (_provider, name) => reasons[name]!,
     });
     const by = Object.fromEntries(listed.registries.find((r) => r.toolName === "gemini")!.identities.map((i) => [i.name, i]));

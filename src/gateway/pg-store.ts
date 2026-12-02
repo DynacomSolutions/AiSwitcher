@@ -31,6 +31,7 @@ import codexResetFence0020 from "./migrations/0020_codex_reset_fence.sql" with {
 import codexResetPending0021 from "./migrations/0021_codex_reset_pending.sql" with { type: "text" };
 import autoResetEveryPool0022 from "./migrations/0022_auto_reset_every_pool.sql" with { type: "text" };
 import usageToolsDaily0033 from "./migrations/0033_usage_tools_daily.sql" with { type: "text" };
+import appConsumerSubq0034 from "./migrations/0034_app_consumer_subq.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -80,6 +81,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0031_device_pairing", sql: devicePairing0031 },
   { version: "0032_device_tokens", sql: deviceTokens0032 },
   { version: "0033_usage_tools_daily", sql: usageToolsDaily0033 },
+  { version: "0034_app_consumer_subq", sql: appConsumerSubq0034 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */

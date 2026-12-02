@@ -25,7 +25,8 @@ import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from ".
 import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
 import { zaiAuthContent } from "../identities/zai-auth.ts";
 import { CliUsageError } from "../cli/errors.ts";
-import { aisGeminiRegistryPath } from "../shared/ais-home.ts";
+import { aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
+import { subqKeyContent, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { checkUpdateBody, GATEWAY_ONLY_READERS, listRegistries, registryDtoOf, updateInputOf, type CreateBody, type UpdateBody } from "./registries.ts";
 import { HttpError, type RegistriesDto, type RegistryDto } from "./types.ts";
@@ -54,12 +55,14 @@ export const GATEWAY_REGISTRY_TOOLS = ["claude", "codex", "grok", "kimi", "zai",
 export type GatewayRegistryTool = (typeof GATEWAY_REGISTRY_TOOLS)[number];
 
 /**
- * Every tool whose registry row the console may edit: the wrapped tools, and Gemini. Gemini has no wrapped tool, so it keeps its own
+ * Every tool whose registry row the console may edit: the wrapped tools, and the gateway-only providers (Gemini and SubQ). Gemini has no wrapped tool, so it keeps its own
  * small account registry (`aisGeminiRegistryPath`, src/identities/gemini-registry.ts) as a `derived` store row: the console writes it
  * with compare-and-swap and a host mirror never does. Its Identities page entry stays a read-only registry listing
  * (src/server/registries.ts `GATEWAY_ONLY_READERS`), so `listGatewayRegistries` does not read it through this module.
+ * SubQ (an API-key provider with no CLI) is the same: its account registry is a `derived` row at `aisSubqRegistryPath`, and its keys are
+ * login rows under `<member store>/subq/<identity>/api-key.json`.
  */
-export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini"] as const;
+export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini", "subq"] as const;
 export type GatewayEditableTool = (typeof GATEWAY_EDITABLE_TOOLS)[number];
 
 export const isGatewayRegistryTool = (tool: string): tool is GatewayRegistryTool => (GATEWAY_REGISTRY_TOOLS as readonly string[]).includes(tool);
@@ -130,6 +133,7 @@ export function storeFailure(e: unknown): HttpError {
 export function registryStorePath(tool: GatewayEditableTool): string {
   // Gemini's path is home-relative as the import keys the row (an empty home gives `.ais/gemini/identities.json`).
   if (tool === "gemini") return aisGeminiRegistryPath("");
+  if (tool === "subq") return aisSubqRegistryPath("");
   // Every other registry sits directly under HOME in its tool's dot folder.
   return `${basename(dirname(TOOL_CONFIGS[tool].identitiesJsonPath))}/identities.json`;
 }
@@ -140,12 +144,13 @@ const escapeRegExp = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\
 const registryRowPattern = (tool: GatewayEditableTool): RegExp => new RegExp(`(^|/)${escapeRegExp(registryStorePath(tool))}$`);
 
 /** The row kind of a tool's registry: Gemini's is `derived` (a host mirror never writes it), every other is `registry`. */
-const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" ? "derived" : "registry");
+const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" || tool === "subq" ? "derived" : "registry");
 
 /** The default folder of an identity that has no sample to copy: where the tool keeps its identities on a host. */
 export function defaultIdentityFolder(tool: GatewayEditableTool, name: string): string {
   // A folder name only: Gemini keeps its grant in the member store, and the console reads that folder, never this value.
   if (tool === "gemini") return `~/.ais/gateway-members/gemini/${name}`;
+  if (tool === "subq") return `~/.ais/gateway-members/subq/${name}`;
   return join(dirname(TOOL_CONFIGS[tool].identitiesJsonPath), "identities", name);
 }
 
@@ -322,7 +327,10 @@ export async function gatewayUpdateIdentity(toolRaw: string, name: string, body:
 
 export async function gatewayDeleteIdentity(toolRaw: string, name: string, deps: GatewayRegistryDeps = {}): Promise<RegistryDto> {
   const tool = requireTool(toolRaw);
-  return dtoOf(tool, await editGatewayRegistry(tool, deps, (file) => deleteIdentity(file, name)));
+  const edit = await editGatewayRegistry(tool, deps, (file) => deleteIdentity(file, name));
+  // Like a retirement: the stored credentials go too, so a later identity of the same name never inherits the old key.
+  if (!edit.result.swapPool) await purgeGatewayCredentials(tool, edit.result, deps, new Date());
+  return dtoOf(tool, edit);
 }
 
 /** What a retirement removed from the store and what it could not. Row paths and tool names only, never values. */
@@ -598,6 +606,20 @@ export async function gatewayWriteZaiKey(identityName: string, apiKey: string, d
     }
     return zaiAuthContent(existing, apiKey);
   });
+  return { ok: true };
+}
+
+/**
+ * POST /api/auth/subq-key in gateway mode: the key goes into the SubQ identity's `api-key.json` row (account `subq/<identity>`, kind
+ * login). Nothing is written to disk and the key is never echoed. The identity must be in the SubQ registry and not retired.
+ */
+export async function gatewayWriteSubqKey(identityName: string, apiKey: string, deps: GatewayRegistryDeps = {}): Promise<{ ok: true }> {
+  if (typeof apiKey !== "string" || apiKey.trim() === "") throw new HttpError(400, "apiKey must not be empty");
+  if (apiKey.length > 4096) throw new HttpError(400, "apiKey is too long (4096 characters at most)");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(apiKey.trim())) throw new HttpError(400, "apiKey must not contain control characters or line breaks");
+  const { identity } = await gatewayRegistryIdentity(SUBQ_PROVIDER, identityName, deps);
+  await putGatewayCredential(SUBQ_PROVIDER, identity.name, subqKeyRowPath(identity.name), deps, () => subqKeyContent(apiKey));
   return { ok: true };
 }
 
