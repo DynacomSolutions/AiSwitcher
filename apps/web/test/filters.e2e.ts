@@ -306,9 +306,9 @@ describe("Usage page", () => {
         const m = await page.eval<{ page: number; client: number; sheet: { top: number; bottom: number; left: number; right: number; height: number }; vh: number; list: boolean }>(`(() => {
           const de = document.documentElement;
           const dialog = document.querySelector('[role=dialog]');
-          const r = dialog.getBoundingClientRect();
+          const { top, bottom, left, right, height } = dialog.getBoundingClientRect();
           const tree = document.querySelector('[role=tree]');
-          return { page: de.scrollWidth, client: de.clientWidth, sheet: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height }, vh: window.innerHeight, list: getComputedStyle(tree).overflowY === 'auto' };
+          return { page: de.scrollWidth, client: de.clientWidth, sheet: { top, bottom, left, right, height }, vh: window.innerHeight, list: getComputedStyle(tree).overflowY === 'auto' };
         })()`);
         expect(m.page <= m.client, JSON.stringify(m)).toBe(true);
         expect(m.sheet.left >= 0 && m.sheet.right <= m.client + 1 && m.sheet.top >= 0 && m.sheet.bottom <= m.vh + 1, JSON.stringify(m)).toBe(true);
