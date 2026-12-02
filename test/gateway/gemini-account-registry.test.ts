@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { geminiPoolMemberNames, loadRegistryFor } from "../../src/gateway/credentials.ts";
 import { HomeMirror } from "../../src/gateway/home-mirror.ts";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type HomeStoreClient, type PutResult } from "../../src/gateway/home-store.ts";
-import { classifyGeminiIdentity, defaultGeminiRegistryPaths, isGeminiIdentityExcluded, legacyGeminiRegistryPaths } from "../../src/identities/gemini-eligibility.ts";
+import { classifyGeminiIdentity, defaultGeminiRegistryPaths, effectiveGeminiRegistryPaths, isGeminiIdentityExcluded, legacyGeminiRegistryPaths } from "../../src/identities/gemini-eligibility.ts";
 import { writeGeminiGrant } from "../../src/identities/gemini-grant.ts";
 import { listGeminiRegistered } from "../../src/identities/gemini-registry.ts";
 import { createApp } from "../../src/server/app.ts";
@@ -178,6 +178,28 @@ describe("eligibility and the pool", () => {
     expect(await isGeminiIdentityExcluded("acct-a")).toBe(true);
   });
 
+  test("before the Gemini registry file exists the legacy registries judge, after it only that file does", async () => {
+    // The scratch home is private to this run, so the claude registry path is safe to write.
+    const legacy = legacyGeminiRegistryPaths()[0]!;
+    const hadLegacy = existsSync(legacy);
+    expect(hadLegacy).toBe(false);
+    await mkdir(dirname(legacy), { recursive: true });
+    await writeFile(legacy, JSON.stringify({ version: 1, identities: [entry("acct-r", { retired: true }), entry("acct-l")] }));
+    try {
+      expect(existsSync(aisGeminiRegistryPath())).toBe(false);
+      expect(await effectiveGeminiRegistryPaths()).toEqual(legacyGeminiRegistryPaths());
+      expect(await isGeminiIdentityExcluded("acct-r")).toBe(true);
+      expect(await isGeminiIdentityExcluded("acct-l")).toBe(false);
+      // Once the Gemini registry file exists, only it governs: the legacy retired name is now unknown there, the legacy live one too.
+      await writeRegistry([entry("acct-g")]);
+      expect(await effectiveGeminiRegistryPaths()).toEqual([aisGeminiRegistryPath()]);
+      expect(await classifyGeminiIdentity("acct-l")).toEqual({ verdict: "unknown" });
+      expect(await classifyGeminiIdentity("acct-g")).toEqual({ verdict: "live", name: "acct-g" });
+    } finally {
+      await rm(legacy, { force: true });
+    }
+  });
+
   test("the sign-in accepts a registered name and still refuses an unknown one and agent-pool", async () => {
     await writeRegistry([entry("acct-a")]);
     expect(await resolveGeminiIdentity("acct-a")).toBe("acct-a");
@@ -268,12 +290,37 @@ describe("migration of the accounts that already hold a login", () => {
     expect(store.puts).toHaveLength(0);
   });
 
-  test("no stored login means no store call", async () => {
+  test("no stored login anywhere means no write", async () => {
+    const store = new FakeStore();
+    expect(await migrateGeminiRegistry({ ...store.asDeps(), root: await tmp() })).toEqual({ added: [], retired: [] });
+    expect(store.puts).toHaveLength(0);
+  });
+
+  test("logins held only in the store join the row, even with an empty local member folder", async () => {
+    const store = new FakeStore();
+    store.seed("gemini/psychozone/antigravity.json", "{}", "gemini/psychozone", "login");
+    store.seed("claude/other/.credentials.json", "{}", "claude/other", "login");
+    const out = await migrateGeminiRegistry({ ...store.asDeps(), root: await tmp(), legacyPaths: [join(await tmp(), "absent.json")] });
+    expect(out).toEqual({ added: ["psychozone"], retired: [] });
+    expect(store.json(ROW).identities.map((i) => i.name)).toEqual(["psychozone"]);
+  });
+
+  test("an add with an empty local folder keeps the members that only the store holds", async () => {
+    const store = new FakeStore();
+    store.seed("gemini/psychozone/antigravity.json", "{}", "gemini/psychozone", "login");
+    const deps = { ...store.asDeps(), root: await tmp(), legacyPaths: [join(await tmp(), "absent.json")] };
+    await addGatewayIdentity("gemini", { name: "acct-new", label: "New" }, deps);
+    expect(store.json(ROW).identities.map((i) => i.name)).toEqual(["psychozone", "acct-new"]);
+  });
+
+  test("a failed migration refuses the add and writes nothing", async () => {
     const store = new FakeStore();
     store.list = async () => {
-      throw new Error("the store must not be read");
+      throw new Error("store down");
     };
-    expect(await migrateGeminiRegistry({ ...store.asDeps(), root: await tmp() })).toEqual({ added: [], retired: [] });
+    const err = await failure(addGatewayIdentity("gemini", { name: "acct-new", label: "New" }, store.asDeps()));
+    expect(err.status).toBe(502);
+    expect(store.puts).toHaveLength(0);
   });
 
   test("an add runs the migration first, so the new row keeps every current member", async () => {

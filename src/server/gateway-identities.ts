@@ -121,7 +121,7 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
   return parts.join("/");
 }
 
-async function openStore(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps): Promise<{ store: NonNullable<GatewayIdentitiesDeps["store"]>; own: boolean }> {
+export async function openStore(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps): Promise<{ store: NonNullable<GatewayIdentitiesDeps["store"]>; own: boolean }> {
   if (deps.store) return { store: deps.store, own: false };
   const admin = await gatewayAdminConfig(deps).catch(() => undefined);
   if (!admin) throw new HttpError(503, "gateway admin is not configured on this console");
@@ -247,7 +247,12 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
   if (input.pool) throw new HttpError(400, `Gemini has one pool, "${GEMINI_POOL_NAME}": an account joins it when it signs in, so no pool can be named`);
   if (input.name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; an account cannot use it`);
   // Accounts that already hold a login join the registry first, so the new row never hides a current pool member.
-  await migrateGeminiRegistry(deps).catch(() => undefined);
+  // A failed migration refuses the add: the new row must never replace or drop an existing member.
+  try {
+    await migrateGeminiRegistry(deps);
+  } catch (e) {
+    throw storeFailure(e);
+  }
   return editRegistry("gemini", deps, (file) => {
     const identities = file.identities as Identity[];
     if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a Gemini account name or alias`);

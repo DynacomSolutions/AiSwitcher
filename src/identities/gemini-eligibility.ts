@@ -33,8 +33,19 @@ export const defaultGeminiRegistryPaths = (): string[] => [aisGeminiRegistryPath
 export const legacyGeminiRegistryPaths = (): string[] =>
   [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, ZAI_CONFIG, PI_CONFIG, OPENCODE_CONFIG].map((c) => c.identitiesJsonPath);
 
+/**
+ * The registry files that judge a Gemini name when the caller names none. Once the Gemini registry file exists it alone governs. Until a
+ * replica has written it (the migration has not reached this process yet), the wrapped tools' registries still judge, so a retired or
+ * pool-only login stays excluded and never rejoins the pool before the migration.
+ */
+export async function effectiveGeminiRegistryPaths(): Promise<string[]> {
+  const own = defaultGeminiRegistryPaths();
+  return (await anyGeminiRegistryExists(own)) ? own : legacyGeminiRegistryPaths();
+}
+
 /** Classifies `name` over the registry files. An unreadable registry is skipped (it can only make the answer "unknown"). */
-export async function classifyGeminiIdentity(name: string, paths: readonly string[] = defaultGeminiRegistryPaths()): Promise<GeminiEligibility> {
+export async function classifyGeminiIdentity(name: string, explicit?: readonly string[]): Promise<GeminiEligibility> {
+  const paths = explicit ?? (await effectiveGeminiRegistryPaths());
   const files = await Promise.all(paths.map((p) => loadIdentitiesFile(p).catch(() => undefined)));
   let live: string | undefined;
   let retired = false;
@@ -53,7 +64,7 @@ export async function classifyGeminiIdentity(name: string, paths: readonly strin
 }
 
 /** True when at least one of the registry files exists. `loadIdentitiesFile` answers an empty list for a missing file, so it cannot tell. */
-export async function anyGeminiRegistryExists(paths: readonly string[] = defaultGeminiRegistryPaths()): Promise<boolean> {
+export async function anyGeminiRegistryExists(paths: readonly string[]): Promise<boolean> {
   const found = await Promise.all(paths.map((p) => stat(p).then((st) => st.isFile(), () => false)));
   return found.some(Boolean);
 }
@@ -63,7 +74,8 @@ export async function anyGeminiRegistryExists(paths: readonly string[] = default
  * registry holds it at all (deleted) while at least one registry file exists. With no registry file at all nothing is excluded.
  * Callers that act on the answer (renewal) treat an error as "excluded".
  */
-export async function isGeminiIdentityExcluded(name: string, paths: readonly string[] = defaultGeminiRegistryPaths()): Promise<boolean> {
+export async function isGeminiIdentityExcluded(name: string, explicit?: readonly string[]): Promise<boolean> {
+  const paths = explicit ?? (await effectiveGeminiRegistryPaths());
   const v = await classifyGeminiIdentity(name, paths);
   if (v.verdict === "retired" || v.verdict === "pool") return true;
   return v.verdict === "unknown" && (await anyGeminiRegistryExists(paths));

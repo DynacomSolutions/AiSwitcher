@@ -1,9 +1,10 @@
 import { isGeminiIdentityExcluded, legacyGeminiRegistryPaths } from "../identities/gemini-eligibility.ts";
-import { listGeminiBlockedIdentities, listGeminiIdentities } from "../identities/gemini-grant.ts";
+import { isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities } from "../identities/gemini-grant.ts";
 import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { parseTombstones, markAdded } from "../identities/tombstones.ts";
 import type { Identity } from "../identities/types.ts";
-import { editRegistry, type GatewayIdentitiesDeps } from "./gateway-identities.ts";
+import { HttpError } from "./types.ts";
+import { editRegistry, openStore, type GatewayIdentitiesDeps } from "./gateway-identities.ts";
 
 /**
  * Moves the names that already hold a Google One AI login into the Gemini account registry (store row, compare-and-swap).
@@ -21,9 +22,31 @@ export interface GeminiMigrationDeps extends GatewayIdentitiesDeps {
   legacyPaths?: readonly string[];
 }
 
+/**
+ * Names that hold a Gemini login in the credential store (rows of kind login, account `gemini/<name>`). The console's local member folder is
+ * a mirror that can be empty or behind, so the store is the source of truth. A console with no gateway admin has no store: only then is the
+ * answer empty. Any other store failure throws, so the caller never acts on a partial list.
+ */
+async function storeGeminiLogins(deps: GatewayIdentitiesDeps): Promise<string[]> {
+  let opened: Awaited<ReturnType<typeof openStore>>;
+  try {
+    opened = await openStore("gemini", deps);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 503) return [];
+    throw e;
+  }
+  try {
+    const rows = await opened.store.list(0);
+    const names = rows.filter((r) => r.kind === "login" && r.account?.startsWith("gemini/")).map((r) => r.account!.slice("gemini/".length));
+    return names.filter(isGeminiIdentityName);
+  } finally {
+    if (opened.own) await opened.store.close().catch(() => undefined);
+  }
+}
+
 export async function migrateGeminiRegistry(deps: GeminiMigrationDeps = {}): Promise<{ added: string[]; retired: string[] }> {
   const root = deps.root ?? memberStoreRoot();
-  const names = [...new Set([...(await listGeminiIdentities(root)), ...(await listGeminiBlockedIdentities(root).catch(() => []))])].sort();
+  const names = [...new Set([...(await storeGeminiLogins(deps)), ...(await listGeminiIdentities(root)), ...(await listGeminiBlockedIdentities(root).catch(() => []))])].sort();
   if (names.length === 0) return { added: [], retired: [] };
   const legacy = deps.legacyPaths ?? legacyGeminiRegistryPaths();
   const verdicts = new Map<string, boolean>();
