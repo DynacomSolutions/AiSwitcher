@@ -73,8 +73,8 @@ export const PROVIDER_CLIS: Record<GatewayProvider, readonly ProviderCli[]> = {
     },
   ],
   // SubQ ships no CLI of its own (its docs configure OpenCode and VS Code with a custom OpenAI-compatible endpoint). Its CLI is
-  // OpenCode, so the `opencode` shim and `ais upgrade opencode` carry it. No pod launches it.
-  subq: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: {} }],
+  // OpenCode, so the `opencode` shim and `ais upgrade opencode` carry it, and the T3 instance `t3-subq-<x>` runs it (role `t3`).
+  subq: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: {} }],
   // The Gemini CLI is deprecated: the Antigravity CLI (`agy`) is the Gemini client (docs/agents/gateway.md, "Gemini").
   gemini: [
     {
@@ -96,6 +96,7 @@ export const T3_KIND_BINARIES: Record<InstanceKind, readonly string[]> = {
   "acp-kimi": ["kimi"],
   "acp-zai": [ZCODE_BINARY, ZCODE_ACP_BINARY],
   "acp-gemini": ["agy"],
+  "opencode-subq": ["opencode"],
 };
 
 /** The shape of `cli-pins.json` (and of `ais upgrade --pins`, which adds `installed` for the `latest` pins). */

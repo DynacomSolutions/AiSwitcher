@@ -52,10 +52,8 @@ const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
   // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
   ...(["kimi", "grok", "zai", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
-  // SubQ (3 Dec 2026): an API-key provider with no CLI of its own, no T3 driver, no limits or usage endpoint and no swap pools. Apps are made with
-  // `ais gateway app add --provider=subq` (a pin, or a pool of every non-retired login, see appPoolMemberNames).
-  { provider: "subq", cap: "apps-ensure", date: "2026-12-03", reason: "apps are made by hand (ais gateway app add); no T3 instance needs an automatic app" },
-  { provider: "subq", cap: "t3", date: "2026-12-03", reason: "T3 Code has no SubQ driver; SubQ is reached through its OpenAI-compatible gateway app" },
+  // SubQ (3 Dec 2026): an API-key provider with no CLI of its own, no limits or usage endpoint and no swap pools. It has automatic apps
+  // (`t3-subq-<identity>`, `agents-subq`) and a T3 instance (`t3-subq-<x>`, the OpenCode ACP agent on the gateway app).
   { provider: "subq", cap: "limits", date: "2026-12-03", reason: "SubQ publishes no limits or usage endpoint" },
   { provider: "subq", cap: "page-limits", date: "2026-12-03", reason: "SubQ publishes no limits or usage endpoint" },
   { provider: "subq", cap: "agent-pool", date: "2026-12-03", reason: "no swap pools: a pool app uses every non-retired login, nothing is stored to list" },
@@ -260,7 +258,7 @@ describe("provider contract", () => {
   });
 
   test("no provider has a T3 gap", () => {
-    // A gap is a failure unless the provider carries a dated allowlist entry for it (SubQ: T3 has no SubQ driver).
+    // A gap is a failure unless the provider carries a dated allowlist entry for it .
     expect(results.flatMap((r) => r.cells.filter((c) => c.cap === "t3" && !c.ok && !allowedFor(r.p, "t3")).map(() => r.p))).toEqual([]);
   });
 

@@ -19,6 +19,7 @@ import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } fr
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
 import { auditGeminiEntry } from "./audit.ts";
 import { GEMINI_QUOTA_MARKER, GEMINI_QUOTA_SOURCE_ID, planQuotaSource, planQuotaSourceRemoval, quotaKeyHash, type GeminiQuotaSource } from "./quota-source.ts";
+import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -68,7 +69,7 @@ export interface SyncItem {
 }
 
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
-const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go", gemini: "Gemini" };
+const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go", gemini: "Gemini", subq: "SubQ" };
 /** The star puts every pool first: T3 Code sorts each driver's list by display name (docs/agents/gateway.md, "Order in T3 Code"). */
 const POOL_MARK = "★ ";
 const baseName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${PROVIDER_LABEL[p.provider] ?? p.provider})`;
@@ -212,6 +213,8 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
       return applyGeminiAcp(c, p, url, token);
     case "acp-kimi":
       return applyKimiAcp(c, p, url, token);
+    case "opencode-subq":
+      return applyOpencodeSubq(c, p, url, token);
   }
 }
 
@@ -474,6 +477,30 @@ async function findZcodeBinary(c: Ctx, name: "zcode-acp" | "zcode"): Promise<str
     } catch {}
   }
   return undefined;
+}
+
+/**
+ * SubQ (host and pod alike): the OpenCode ACP agent, with a folder that holds `opencode.json` (one `subq` provider on the gateway app URL)
+ * and the app token file. The usage driver is not used: SubQ publishes no limits, and the usage writer would add an OpenCode Go login.
+ * The token comes from `tokenFor` (a pod: the gateway instance-token route) or the host token source, and goes to the 0600 file only.
+ */
+async function applyOpencodeSubq(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
+  const folder = folderOf(c, p.id);
+  const env = (name: string, value: string) => ({ name, value, sensitive: false });
+  let existed = false;
+  let changed = await putEntry(c, p.id, (existing) => {
+    existed = existing !== undefined;
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...obj(existing?.config), source: "registry", agentId: "opencode", commandPath: c.bin("opencode") }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
+  });
+  const cfgPath = join(folder, "opencode.json");
+  const text = subqOpencodeText(await fileText(cfgPath), url);
+  if (!c.check) {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await chmod(folder, 0o700);
+  }
+  if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
+  if (await putFile(join(folder, SUBQ_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
 }
 
 /** Pod: OpenCode chat runs as the ACP agent `opencode`, usage as the built-in driver (two instances, one app). */

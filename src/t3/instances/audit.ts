@@ -9,6 +9,7 @@ import { parse as parseTomlText } from "smol-toml";
 import { AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_DISABLED_REASON, AGY_HOST_ACP_PROBLEM, agyAcpAcceptsApp, agyAcpLaunch, agyAppToken, agyInstanceEnabled, isAgyOverrideVariable, isAgyProxyVariable, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
 import { agyProfileReasons, readAgyProfile, type AgyProfile } from "./agy-profile.ts";
 import { isManagedInstanceId, planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
+import { SUBQ_PROVIDER_ID } from "./subq.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 import { ZCODE_PROVIDER_ID, zcodeProviderFileIssues } from "./zcode.ts";
 
@@ -138,6 +139,11 @@ const FILE_SPECS: Record<InstanceKind, readonly FileSpec[]> = {
     TOKEN_FILE,
   ],
   "acp-gemini": [],
+  // SubQ: the one provider of the folder opencode.json (the key there is a `{file:token}` reference) and the token file.
+  "opencode-subq": [
+    { file: "opencode.json", read: (ev, t) => { const j = parseJson(t); url(ev, at(j, "provider", SUBQ_PROVIDER_ID, "options", "baseURL")); secret(ev, at(j, "provider", SUBQ_PROVIDER_ID, "options", "apiKey")); } },
+    TOKEN_FILE,
+  ],
 };
 
 async function readIf(path: string): Promise<string | undefined> {

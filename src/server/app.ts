@@ -841,7 +841,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (!body || typeof body !== "object") throw new HttpError(400, "request body must be a JSON object");
     const identity = requireString(body.identity, "identity");
     if (!(await gatewayMode())) throw new HttpError(409, "SubQ keys are kept in the gateway credential store: this console is not in gateway mode");
-    return c.json(await gatewayWriteSubqKey(identity, typeof body.apiKey === "string" ? body.apiKey : "", gw));
+    const written = await gatewayWriteSubqKey(identity, typeof body.apiKey === "string" ? body.apiKey : "", gw);
+    // A stored key makes the account's gateway apps due (t3-subq-<identity>, agents-subq). A failure shows in the app list, never here.
+    deps.gatewayEnsure?.trigger({ provider: "subq", identity });
+    return c.json(written);
   });
 
   app.post("/api/auth/zai-key", async (c) => {

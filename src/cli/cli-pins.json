@@ -129,7 +129,8 @@
       {
         "binary": "opencode",
         "roles": [
-          "wrapper"
+          "wrapper",
+          "t3"
         ],
         "pin": {
           "kind": "latest",

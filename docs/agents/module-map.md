@@ -155,8 +155,10 @@ src/
                           ~/.ais/t3/acp and the executable override in T3 Code's settings.json).
                           See gateway.md, "T3 Code ACP agents"
   t3/instances/        T3 Code provider instances from the live gateway app list: plan.ts (ids and
-                          kinds, claude, codex, opencode, grok, kimi, zai, gemini; a zai ACP
-                          instance takes the anthropic-style app of its pool or identity), zcode.ts (the Z.ai
+                          kinds, claude, codex, opencode, grok, kimi, zai, gemini, subq; a zai ACP
+                          instance takes the anthropic-style app of its pool or identity), subq.ts (the SubQ
+                          entry `t3-subq-<x>`: the OpenCode ACP agent and the folder `opencode.json` text; see
+                          gateway.md, "SubQ (API key)"), zcode.ts (the Z.ai
                           entry: the ZCode CLI behind its ACP server; the provider file text, the
                           environment and the host launcher; see gateway.md, "Z.ai in T3 Code"), sync.ts (writes
                           settings.json and instance folders; removes the old grok ACP twin
