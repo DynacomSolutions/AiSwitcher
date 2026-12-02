@@ -357,6 +357,55 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   isolated scan worker behind `/api/usage/breakdown` (60s server cache,
   240s child ceiling; a 12GB codex store needs minutes), and the CLI is
   `ais usage breakdown [identity] [--tool=] [--days=30] [--json]`.
+  **Daily rollup and series API (2026-12-02).** The per-query path
+  above stays for `ais usage breakdown` and `GET /api/usage/breakdown`. It
+  is NOT served from the rollup, on purpose: its answer has per-project rows,
+  `lastUsedAt` and `filesRead`, and its window cuts at an exact instant, none
+  of which a day-keyed sum can reproduce byte for byte. Its request queue,
+  cold keys and 15 minute key TTL stay until the CLI and the page read the
+  series (follow-up). The new path: `breakdown.ts` exports the attribution walk
+  (`attributeClaudeEvents`, `attributeCodexEvents` over an `AttributionSink`),
+  so the query accumulator and the daily accumulator share ONE rule.
+  `breakdown-daily.ts` keeps three files per target under
+  `<cache>/usage/breakdown-daily/`: `<key>.parts.json` (the day cells of each
+  source file with its fingerprint; collector only), `<key>.manifest.json`
+  (file fingerprints, zone, flags; an unchanged tick reads only this and stats
+  the sources) and `<key>.json` (the served columnar sum). A change re-reads and
+  re-parses ONLY changed, new and removed files: events come from the projection
+  cache when its fingerprint matches (`projectSourceFile`), the other files'
+  cells come from the parts file. The rollup is written first, then the parts,
+  then the manifest, so a crash only costs a recompute. A moving file (changed
+  during both reads) never fails the target: its second read is used uncached
+  and it counts as "behind"; an unreadable file keeps its last cells. Both show
+  as `stale` through `status.json`. Targets are every claude and codex
+  identity AND every swap pool folder (pooled sessions land in the pool folder
+  and are counted on the pool, never split per member), retired identities
+  included at the lowest priority (checked at most hourly; reading local files
+  is not a live probe). Cost is priced per (day, kind, name, model) cell at
+  rollup time, an ESTIMATE like everything else here. DAY KEYS follow the usage
+  snapshot zone rule (`usageDayZone()`: Tokscale's pinned `bucketTimezone`, else
+  local); a zone change recomputes from the projection cache. Where it runs: the
+  collector tick starts ONE `__scan_worker` child (`breakdownRollups`) at low
+  priority, never in the server event loop. The child has a time budget
+  (`AIS_BREAKDOWN_ROLLUP_BUDGET_MS`, default 45 s) and a hard deadline (budget
+  plus 3 minutes); it works one target at a time, ordered by source-dirty
+  markers, then targets with no rollup, then least recently checked
+  (`progress.json`), and resumes on the next tick. `ConcurrencyLimiter` has a low
+  lane: limits, sessions, tree and usage jobs queued behind a rollup child wait
+  for that one job only, and a low job that waited 10 minutes goes first so it
+  cannot starve. A source-dirty event leaves a coalesced marker in
+  `<root>/requests/` (`breakdown-rollup-requests.ts`). `breakdown-series.ts` is
+  the reader behind `GET /api/usage/breakdown/series`: rollup files only, never
+  a scan, parsed rollups in a byte-bounded LRU (`AIS_BREAKDOWN_ROLLUP_CACHE_MB`,
+  default 64). Temporary files this code names (`<key>.json.<pid>.<uuid>.tmp`
+  and the same for parts, manifest, status, progress) older than an hour are
+  removed on each tick, in the rollup folder only. For Codex at the window
+  edge the rollup gives output to the tool where the old query gives it to the
+  conversation (see `docs/API.md`). Junk model ids fold under
+  `(no model reported)` (`src/shared/model-id.ts`) in the rollup as everywhere.
+  Benchmark: `bun run scripts/bench-breakdown-rollup.ts --dir=<scratch>`
+  (500 files, 20 identities, 12 months; `--files=10000 --identities=1 --lines=100
+  --old=0` for one huge identity); it is not part of `bun test`.
   **Per-project rows (`projects`) follow a second, simpler rule:** each
   usage event's full tokens go to the project of its session cwd (claude:
   top-level `cwd` on the usage line; codex: `session_meta`/`turn_context`

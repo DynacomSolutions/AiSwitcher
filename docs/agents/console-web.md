@@ -191,6 +191,18 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `~/.ais/config/gemini-oauth.json`) on the GATEWAY pods too, not only on the console host: the keep-alive cannot renew without
   them. Logs, DTOs and errors carry the 16 hex digit refresh-token fingerprint only.
 
+- Breakdown series (2026-12-02): `GET /api/usage/breakdown/series` reads the collector's daily rollup files only
+  (`src/cli/usage/breakdown-series.ts`, contract in `docs/API.md`, "Usage breakdown series"). A request never scans and never
+  parses a transcript. A missing rollup answers `building` and leaves one coalesced marker (`breakdown-rollup-requests.ts`).
+  Targets are accounts, pool folders (pooled sessions are counted on the pool) and retired identities. States are
+  `ready|stale|building|missing`; `status.json` in the rollup folder carries stale and failed marks. Answers are capped at
+  100,000 rows (coarser grain, then `truncated`). The answer has an `ETag` and honours `If-None-Match`. The `usage-breakdown`
+  console topic (file stats only, 20 s) fires when a rollup or the status file is rewritten, so the page revalidates the series
+  instead of polling. The rollup refresh runs in a low-priority scan child, not in this process. The web page still reads the
+  old endpoint until the redesign page change lands; `apps/web/src/types/api.ts` only mirrors the new response type. Tests of
+  this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
+  `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
+
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider
   with no tool config (`GATEWAY_ONLY_READERS` in `src/server/registries.ts`, today gemini, read from the member store through
