@@ -76,6 +76,10 @@ export interface PoolModel {
   /** The automatic reset view of the provider: a `supported: false` view carries the reason. */
   autoResetView: AutoResetProviderView | undefined;
   attention: boolean;
+  /** The registry row of the pool (a Claude swap pool or a derived pool), when a registry holds one. Edit and delete need it. */
+  identity: IdentityDto | null;
+  /** A wrapped registry holds the row, so wrapper actions apply. */
+  wrapped: boolean;
 }
 
 export interface AccountsModel {
@@ -157,6 +161,7 @@ export function buildAccountsModel(
   const poolRefs = poolsUsage?.pools ?? [];
   const skip = poolKeys(registries, poolRefs, autoReset);
   const drafts = new Map<string, Draft>();
+  const poolRows = new Map<string, { identity: IdentityDto; wrapped: boolean }>();
   const touch = (provider: string, name: string): Draft | undefined => {
     const key = keyOf(provider, name);
     if (skip.has(key)) return undefined;
@@ -170,6 +175,7 @@ export function buildAccountsModel(
 
   for (const registry of registries) {
     for (const identity of registry.identities) {
+      if (identity.swapPool) poolRows.set(keyOf(registry.toolName, identity.name), { identity, wrapped: registry.readOnly !== true });
       const draft = touch(registry.toolName, identity.name);
       if (!draft) continue;
       draft.identity = identity;
@@ -218,6 +224,13 @@ export function buildAccountsModel(
     if (!held.includes(pool)) poolNamesByAccount.set(keyOf(provider, member), [...held, pool]);
   };
   for (const pool of poolRefs) for (const member of pool.members) addMember(pool.tool, pool.name, member.name);
+  for (const [key, row] of poolRows) {
+    const [provider, ...rest] = key.split("/");
+    for (const member of row.identity.swapPool?.accounts ?? []) {
+      addMember(provider!, rest.join("/"), member);
+      touch(provider!, member);
+    }
+  }
   if (autoReset?.configured) {
     for (const view of autoReset.providers) if (view.supported) for (const pool of view.pools) for (const member of pool.members) addMember(view.provider, pool.name, member);
   }
@@ -291,9 +304,15 @@ export function buildAccountsModel(
       autoReset: setting,
       autoResetView: view,
       attention: members.some((m) => m.attention),
+      identity: poolRows.get(key)?.identity ?? null,
+      wrapped: poolRows.get(key)?.wrapped ?? false,
     });
   };
   for (const pool of poolRefs) addPool(pool.tool, pool.name, pool.active);
+  for (const [key, row] of poolRows) {
+    const [provider, ...rest] = key.split("/");
+    addPool(provider!, rest.join("/"), row.identity.swapPool?.active);
+  }
   // A pool of a provider with a reset API shows even when its usage rows are missing, so its setting stays reachable.
   if (autoReset?.configured) {
     for (const view of autoReset.providers) if (view.supported) for (const pool of view.pools) addPool(view.provider, pool.name, undefined);

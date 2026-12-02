@@ -2,6 +2,7 @@ import { lazy, Suspense } from "react";
 import { Route, Routes } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/app-shell";
+import { LegacyRedirect } from "@/features/accounts/legacy-redirect";
 import { NotFoundPage } from "@/pages/not-found";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -9,15 +10,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 const named = <K extends string>(load: () => Promise<Record<K, React.ComponentType>>, key: K) =>
   lazy(() => load().then((m) => ({ default: m[key] })));
 
-const AuthPage = named(() => import("@/pages/auth"), "AuthPage");
 const BreakdownPage = named(() => import("@/pages/breakdown"), "BreakdownPage");
 const BrowsersPage = named(() => import("@/pages/browsers"), "BrowsersPage");
 const DashboardPage = named(() => import("@/pages/dashboard"), "DashboardPage");
 const FilesPage = named(() => import("@/pages/files"), "FilesPage");
 const GatewayPage = named(() => import("@/pages/gateway"), "GatewayPage");
 const IdentitiesPage = named(() => import("@/pages/identities"), "IdentitiesPage");
-const PoolLimitsPage = named(() => import("@/pages/pool-limits"), "PoolLimitsPage");
-const LimitsPage = named(() => import("@/pages/limits"), "LimitsPage");
 const LocalModelsPage = named(() => import("@/pages/local-models"), "LocalModelsPage");
 const LogsIndexRedirect = named(() => import("@/pages/logs"), "LogsIndexRedirect");
 const ResetLogPage = named(() => import("@/pages/logs"), "ResetLogPage");
@@ -46,11 +44,11 @@ export function AppRoutes() {
       <Route element={<AppShell />}>
         <Route index element={page(<DashboardPage />)} />
         <Route path="dashboard/:tab?" element={page(<DashboardPage />)} />
-        <Route path="identities" element={page(<IdentitiesPage />)} />
+        <Route path="identities/*" element={page(<IdentitiesPage />)} />
+        <Route path="limits/*" element={<LegacyRedirect />} />
+        <Route path="auth" element={<LegacyRedirect />} />
         <Route path="local-models" element={page(<LocalModelsPage />)} />
         <Route path="local-models/:name" element={page(<LocalModelsPage />)} />
-        <Route path="limits/pools/:tool/:pool" element={page(<PoolLimitsPage />)} />
-        <Route path="limits/:tab?" element={page(<LimitsPage />)} />
         <Route path="models/:id?" element={page(<ModelsPage />)} />
         <Route path="pricing" element={page(<PricingPage />)} />
         <Route path="logs" element={page(<LogsIndexRedirect />)} />
@@ -58,7 +56,6 @@ export function AppRoutes() {
         <Route path="usage/:tab?" element={page(<UsagePage />)} />
         <Route path="breakdown/:tab?" element={page(<BreakdownPage />)} />
         <Route path="sessions" element={page(<SessionsPage />)} />
-        <Route path="auth" element={page(<AuthPage />)} />
         <Route path="gateway" element={page(<GatewayPage />)} />
         <Route path="browsers" element={page(<BrowsersPage />)} />
         <Route path="permissions" element={page(<PermissionsPage />)} />

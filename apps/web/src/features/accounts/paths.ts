@@ -37,6 +37,9 @@ export function parseAccountRoute(splat: string | undefined): AccountRoute {
 
 /** The provider a legacy Limits tab named, as a tool name. The old tabs used upstream provider names. */
 const LEGACY_PROVIDER: Record<string, string> = { anthropic: "claude", openai: "codex", xai: "grok", google: "gemini" };
+/** The tool name of a provider name from an old link (`openai` is `codex`). A tool name stays as it is. */
+export const toolForProvider = (provider: string): string => LEGACY_PROVIDER[provider] ?? provider;
+
 /** The sort keys of the old Auth page that still have a meaning here. */
 const LEGACY_SORT: Record<string, string> = { tool: "name", identity: "name", state: "attention", expires: "expires" };
 

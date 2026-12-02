@@ -1,0 +1,192 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Ellipsis } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  DeleteIdentityDialog, EditIdentityDialog, PatternsDialog, RetireIdentityDialog, type IdentityRef,
+} from "@/features/accounts/dialogs/identity-dialogs";
+import { LoginFlowDialog, ZaiKeyDialog } from "@/features/accounts/dialogs/login-dialogs";
+import type { Account } from "@/features/accounts/model";
+import { qk } from "@/hooks/queries";
+import { api, supportsFix } from "@/lib/api";
+import { showTokenRefresh } from "@/lib/auth-list";
+import type { IdentityDto, ToolName } from "@/types/api";
+
+/** Starts a managed or terminal login for one account and reports what happened. */
+function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) => void) {
+  return useMutation({
+    mutationFn: () => api.startLogin(tool, identity),
+    onSuccess: (result) => {
+      if (result.kind === "managed") {
+        onFlow(result.flow.flowId);
+      } else if (result.spawned) {
+        toast.success("Login launched in a new terminal window", { description: result.command });
+      } else {
+        toast.info("Run this command in a terminal to log in", { description: result.command });
+      }
+    },
+    onError: (error) => toast.error("Login failed", { description: error.message }),
+  });
+}
+
+/**
+ * The login actions of one account: Log in, Refresh token, Set API key and the host renewal. They stay visible on the card
+ * because a login that needs a fix needs an obvious button. A retired account offers none.
+ */
+export function LoginActions({ account }: { account: Account }) {
+  const qc = useQueryClient();
+  const entry = account.auth?.entry ?? null;
+  const row = account.auth;
+  const [flowId, setFlowId] = useState<string | null>(null);
+  const [keyDialog, setKeyDialog] = useState(false);
+
+  const refreshToken = useMutation({
+    mutationFn: (identity: string) => api.refreshKimiToken(identity),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.auth });
+      toast.success("Quota read", { description: `${account.provider}/${account.name}: the token renews only when it had expired` });
+    },
+    onError: (error) => toast.error("Quota read failed", { description: error.message }),
+  });
+  const login = useStartLogin(account.provider, account.name, setFlowId);
+  const hostRenewal = useMutation({
+    mutationFn: () => api.refreshCredential(account.provider, account.name),
+    onSuccess: (result) => {
+      void qc.invalidateQueries({ queryKey: qk.authRefresh });
+      if (result.ok) toast.success("Credential refreshed", { description: account.key });
+      else toast.warning("Refresh did not write cookies", { description: account.key });
+    },
+    onError: (error) => toast.error("Refresh failed", { description: error.message }),
+  });
+  const running = row?.renewal?.host?.running ?? false;
+
+  if (account.retired || (!entry && !row?.canRefreshHere)) return null;
+  return (
+    <>
+      <div data-slot="login-actions" className="flex flex-wrap justify-start gap-1.5">
+        {entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh") ? (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={refreshToken.isPending}
+            title="Read the quota now. This renews the token only when it has expired. It does not force a refresh."
+            onClick={() => refreshToken.mutate(account.name)}
+          >
+            Refresh token
+          </Button>
+        ) : null}
+        {entry && supportsFix(entry, "login") ? (
+          <Button variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>
+            Log in
+          </Button>
+        ) : null}
+        {entry && supportsFix(entry, "zai-key") ? (
+          <Button variant="outline" size="sm" onClick={() => setKeyDialog(true)}>
+            Set API key
+          </Button>
+        ) : null}
+        {entry?.fixable
+          .filter((fix) => !["refresh", "login", "zai-key"].includes(fix.toLowerCase()))
+          .map((fix) => (
+            <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">
+              {fix}
+            </Button>
+          ))}
+        {row?.canRefreshHere ? (
+          <Button variant="outline" size="sm" title="Run the renewal pass of this host for this login now" disabled={hostRenewal.isPending || running} onClick={() => hostRenewal.mutate()}>
+            {running || hostRenewal.isPending ? "Renewing…" : "Run host renewal"}
+          </Button>
+        ) : null}
+      </div>
+      {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
+      {keyDialog ? <ZaiKeyDialog identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
+    </>
+  );
+}
+
+/**
+ * The management menu of one account: edit, directory patterns, aliases, the Google One AI sign-in, retire and delete.
+ * The registry actions need a wrapped registry row; a gateway-only login has none.
+ */
+export type MenuTarget = Pick<Account, "provider" | "name" | "identity" | "wrapped" | "readOnly" | "retired">;
+
+export function AccountMenu({ account, geminiSignIn = true }: { account: MenuTarget; geminiSignIn?: boolean }) {
+  const qc = useQueryClient();
+  const identity = account.identity;
+  const wrapped = account.wrapped && !account.readOnly && identity !== null;
+  const [editing, setEditing] = useState<IdentityRef | null>(null);
+  const [managing, setManaging] = useState<{ ref: IdentityRef; kind: "directories" | "aliases" } | null>(null);
+  const [deleting, setDeleting] = useState<IdentityRef | null>(null);
+  const [retiring, setRetiring] = useState<IdentityRef | null>(null);
+  const [flowId, setFlowId] = useState<string | null>(null);
+  const tool = account.provider as ToolName;
+  const unretire = useMutation({
+    mutationFn: (target: IdentityDto) => api.unretireIdentity(tool, target.name),
+    onSuccess: (_data, target) => {
+      void qc.invalidateQueries({ queryKey: qk.identities });
+      toast.success("Identity unretired", { description: `${tool}/${target.name}: log in again to use it.` });
+    },
+    onError: (error) => toast.error("Unretire failed", { description: error.message }),
+  });
+  // The Google One AI login is per identity name and works from any account that bears the name.
+  const gemini = useStartLogin("gemini", account.name, setFlowId);
+  const canGemini = geminiSignIn && account.provider !== "gemini" && !account.retired;
+  if (!wrapped && !canGemini) return null;
+  const ref: IdentityRef | null = wrapped ? { tool, identity } : null;
+
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon-sm" className="size-8 md:size-7" aria-label={`Actions for ${account.name}`}>
+            <Ellipsis aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          {ref ? (
+            <>
+              <DropdownMenuItem onSelect={() => setEditing(ref)}>Edit details</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "directories" })}>Directory patterns...</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "aliases" })}>Aliases...</DropdownMenuItem>
+            </>
+          ) : null}
+          {canGemini ? (
+            <DropdownMenuItem
+              title="Signs this identity name in to Google One AI (Antigravity). Google's terms do not allow this use; it is the owner's choice."
+              onSelect={() => gemini.mutate()}
+            >
+              Sign in to Google One AI
+            </DropdownMenuItem>
+          ) : null}
+          {ref ? (
+            <>
+              <DropdownMenuSeparator />
+              {ref.identity.retired ? (
+                <DropdownMenuItem onSelect={() => unretire.mutate(ref.identity)}>Unretire</DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem variant="destructive" onSelect={() => setRetiring(ref)}>Retire identity...</DropdownMenuItem>
+              )}
+              <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(ref)}>Delete identity...</DropdownMenuItem>
+            </>
+          ) : null}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {editing ? <EditIdentityDialog tool={editing.tool} identity={editing.identity} onClose={() => setEditing(null)} /> : null}
+      {managing ? (
+        <PatternsDialog tool={managing.ref.tool} identity={managing.ref.identity} kind={managing.kind} onClose={() => setManaging(null)} />
+      ) : null}
+      {retiring ? <RetireIdentityDialog target={retiring} onClose={() => setRetiring(null)} /> : null}
+      {deleting ? <DeleteIdentityDialog target={deleting} onClose={() => setDeleting(null)} /> : null}
+      {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
+    </>
+  );
+}

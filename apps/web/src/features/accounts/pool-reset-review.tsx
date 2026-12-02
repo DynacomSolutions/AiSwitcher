@@ -1,15 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type * as React from "react";
 import { useRef } from "react";
-import { Link, Navigate, useParams, useSearchParams } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
 import { qk } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { poolResetView } from "@/lib/pool-reset-view";
 import { formatResetTimes } from "@/lib/reset-time";
 import { ToolBadge } from "@/components/badges";
-import { ErrorBanner, PageHeader } from "@/components/page-header";
+import { ErrorBanner } from "@/components/page-header";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import type { PoolResetCandidate, PoolResetReview } from "@/types/api";
 
 const availabilityMessage: Record<PoolResetReview["availability"], string> = {
@@ -26,7 +26,8 @@ function withoutReset(search: URLSearchParams): string {
   return next.toString();
 }
 
-function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
+/** The reset review of one pool: the verified usage, the review button and the confirmation dialog. Opens with `?reset=1`. */
+export function PoolResetReviewSection({ tool, pool, fallbackFocus }: { tool: string; pool: string; fallbackFocus?: React.RefObject<HTMLElement | null> }) {
   const client = useQueryClient();
   const [search, setSearch] = useSearchParams();
   const open = search.get("reset") === "1";
@@ -46,7 +47,6 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
     retry: false,
   });
   const reviewButton = useRef<HTMLButtonElement>(null);
-  const backLink = useRef<HTMLAnchorElement>(null);
   const inFlight = useRef(false);
   const action = useMutation({
     mutationFn: (candidate: PoolResetCandidate) =>
@@ -96,9 +96,7 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
   };
 
   return (
-    <div className="space-y-5">
-      <PageHeader title={pool} description="Pool usage and reset review" />
-      <Button asChild variant="outline" size="sm"><Link ref={backLink} to="/limits">Back to Limits</Link></Button>
+    <div className="space-y-4" data-slot="pool-reset-review">
       {view.dropParam ? <Navigate to={{ search: withoutReset(search) }} replace /> : null}
       {query.isError ? (
         <div className="flex flex-wrap items-start gap-2">
@@ -106,21 +104,19 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
           <Button variant="outline" size="sm" disabled={query.isFetching} onClick={() => void query.refetch()}>Try again</Button>
         </div>
       ) : null}
-      <Card>
-        <CardContent className="space-y-3">
+      <div className="space-y-3 rounded-xl border p-4">
           <ToolBadge tool={tool} />
           <p className="text-sm">{review?.percent === undefined ? "Verified pool usage is unavailable." : `${review.percent.toFixed(1)}% used`}</p>
           {review?.members.length ? <p className="text-sm text-muted-foreground break-words">{review.members.join(", ")}</p> : null}
           {query.isLoading ? <p className="text-sm text-muted-foreground">Checking reset availability.</p> : null}
           {view.note ? <p className="text-sm text-muted-foreground">{view.note}</p> : null}
           {view.canReview ? <Button ref={reviewButton} size="sm" onClick={() => changeOpen(true)}>Review reset</Button> : null}
-        </CardContent>
-      </Card>
+      </div>
       <AlertDialog open={view.dialogOpen} onOpenChange={changeOpen}>
         <AlertDialogContent onCloseAutoFocus={(event) => {
           event.preventDefault();
           // The review button is gone when no reset is left: focus the way back instead of the page body.
-          (reviewButton.current ?? backLink.current)?.focus();
+          (reviewButton.current ?? fallbackFocus?.current)?.focus();
         }}>
           <AlertDialogHeader>
             <AlertDialogTitle>Review pool reset</AlertDialogTitle>
@@ -149,7 +145,3 @@ function PoolLimits({ tool, pool }: { tool: string; pool: string }) {
   );
 }
 
-export function PoolLimitsPage() {
-  const { tool = "", pool = "" } = useParams();
-  return <PoolLimits key={JSON.stringify([tool, pool])} tool={tool} pool={pool} />;
-}

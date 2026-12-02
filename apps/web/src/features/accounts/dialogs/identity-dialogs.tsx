@@ -1,0 +1,694 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { toast } from "sonner";
+
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { usePoolsUsageQuery, qk } from "@/hooks/queries";
+import { api } from "@/lib/api";
+import { addIdentityBody, addIdentityProblem } from "@/lib/gateway-identity";
+import { accountPath } from "@/features/accounts/paths";
+import type { CreateIdentityBody, IdentityDto, RegistryDto, ToolName } from "@/types/api";
+
+export interface IdentityRef {
+  tool: ToolName;
+  identity: IdentityDto;
+}
+
+function useInvalidateIdentities() {
+  const qc = useQueryClient();
+  return () => {
+    void qc.invalidateQueries({ queryKey: qk.identities });
+  };
+}
+
+export function EditIdentityDialog({
+  tool,
+  identity,
+  onClose,
+}: {
+  tool: ToolName;
+  identity: IdentityDto;
+  onClose: () => void;
+}) {
+  const invalidate = useInvalidateIdentities();
+  const [label, setLabel] = useState(identity.label);
+  const [description, setDescription] = useState(identity.description ?? "");
+  const [configDir, setConfigDir] = useState(identity.configDir);
+  const [codexLogin, setCodexLogin] = useState<"device" | "browser">(identity.codexLoginMethod ?? "device");
+
+  const mutation = useMutation({
+    mutationFn: () =>
+      api.patchIdentity(tool, identity.name, {
+        label: label.trim(),
+        description: description.trim() || undefined,
+        configDir: configDir.trim(),
+        ...(tool === "codex" ? { codexLoginMethod: codexLogin } : {}),
+      }),
+    onSuccess: () => {
+      invalidate();
+      toast.success("Identity updated", { description: `${tool}/${identity.name}` });
+      onClose();
+    },
+    onError: (error) => toast.error("Update failed", { description: error.message }),
+  });
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Edit identity</DialogTitle>
+          <DialogDescription>
+            {tool}/{identity.name}: registry metadata only; files inside the config directory are
+            never touched.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="edit-label">Label</Label>
+            <Input id="edit-label" value={label} onChange={(e) => setLabel(e.target.value)} />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="edit-description">Description</Label>
+            <Textarea
+              id="edit-description"
+              rows={2}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Optional notes about this identity"
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="edit-configdir">Config directory</Label>
+            <Input
+              id="edit-configdir"
+              className="font-mono text-xs"
+              value={configDir}
+              onChange={(e) => setConfigDir(e.target.value)}
+            />
+          </div>
+          {tool === "codex" ? (
+            <div className="space-y-2">
+              <Label htmlFor="edit-codex-login">Codex sign-in method</Label>
+              <select
+                id="edit-codex-login"
+                className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+                value={codexLogin}
+                onChange={(e) => setCodexLogin(e.target.value === "browser" ? "browser" : "device")}
+              >
+                <option value="device">Device code (default)</option>
+                <option value="browser">Browser (for accounts without device codes)</option>
+              </select>
+              <p className="text-xs text-muted-foreground">
+                Browser sign-in shows a link, then asks you to paste the http://localhost address your
+                browser lands on. Only one browser sign-in can run at a time on a host.
+              </p>
+            </div>
+          ) : null}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button onClick={() => mutation.mutate()} disabled={mutation.isPending || !configDir.trim()}>
+            Save changes
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function PatternsDialog({
+  tool,
+  identity,
+  kind,
+  onClose,
+}: {
+  tool: ToolName;
+  identity: IdentityDto;
+  kind: "directories" | "aliases";
+  onClose: () => void;
+}) {
+  const invalidate = useInvalidateIdentities();
+  const isDirectories = kind === "directories";
+  const current = isDirectories ? (identity.directories ?? []) : (identity.aliases ?? []);
+  const singular = isDirectories ? "pattern" : "alias";
+  const [draft, setDraft] = useState("");
+
+  const addMutation = useMutation({
+    mutationFn: (value: string) =>
+      isDirectories
+        ? api.addDirectoryPattern(tool, identity.name, value)
+        : api.addAlias(tool, identity.name, value),
+    onSuccess: (_data, value) => {
+      invalidate();
+      toast.success(`Added ${singular}`, { description: value });
+      setDraft("");
+    },
+    onError: (error) => toast.error(`Could not add ${singular}`, { description: error.message }),
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: (value: string) =>
+      isDirectories
+        ? api.removeDirectoryPattern(tool, identity.name, value)
+        : api.removeAlias(tool, identity.name, value),
+    onSuccess: (_data, value) => {
+      invalidate();
+      toast.success(`Removed ${singular}`, { description: value });
+    },
+    onError: (error) => toast.error(`Could not remove ${singular}`, { description: error.message }),
+  });
+
+  function submit() {
+    const value = draft.trim();
+    if (!value || addMutation.isPending) return;
+    addMutation.mutate(value);
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{isDirectories ? "Directory patterns" : "Aliases"}</DialogTitle>
+          <DialogDescription>
+            {tool}/{identity.name}
+            {isDirectories
+              ? ": a pattern without a wildcard matches exactly one directory; a trailing /* covers the tree beneath it."
+              : ": short alternate names that resolve to this identity."}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-2">
+          {current.length === 0 ? (
+            <p className="rounded-lg border border-dashed px-3 py-4 text-center text-xs text-muted-foreground">
+              Nothing configured yet.
+            </p>
+          ) : (
+            <ul className="max-h-48 space-y-1 overflow-y-auto rounded-lg border p-1">
+              {current.map((value) => (
+                <li
+                  key={value}
+                  className="flex items-center justify-between gap-3 rounded-md px-2 py-1.5 text-sm hover:bg-accent/60"
+                >
+                  <span className="truncate font-mono text-xs">{value}</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Remove ${value}`}
+                    disabled={removeMutation.isPending}
+                    onClick={() => removeMutation.mutate(value)}
+                  >
+                    &times;
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <form
+          className="flex gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <Input
+            className="font-mono text-xs"
+            placeholder={isDirectories ? "/home/me/Projects/acme/*" : "wk"}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+          <Button type="submit" disabled={!draft.trim() || addMutation.isPending}>
+            Add
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function DeleteIdentityDialog({
+  target,
+  onClose,
+}: {
+  target: IdentityRef;
+  onClose: () => void;
+}) {
+  const invalidate = useInvalidateIdentities();
+  const mutation = useMutation({
+    mutationFn: () => api.deleteIdentity(target.tool, target.identity.name),
+    onSuccess: () => {
+      invalidate();
+      toast.success("Identity deleted", {
+        description: `Removed ${target.tool}/${target.identity.name} from the registry.`,
+      });
+      onClose();
+    },
+    onError: (error) => toast.error("Delete failed", { description: error.message }),
+  });
+
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete identity?</AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <div className="space-y-2">
+              <p>
+                This removes <span className="font-mono text-xs">{target.identity.name}</span> from
+                the <span className="font-mono text-xs">{target.tool}</span> registry only.
+              </p>
+              <p>
+                Its config directory{" "}
+                <span className="break-all font-mono text-xs">{target.identity.configDir}</span> is
+                left completely untouched on disk, including credentials and session history.
+              </p>
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            disabled={mutation.isPending}
+            onClick={(e) => {
+              e.preventDefault();
+              mutation.mutate();
+            }}
+          >
+            {mutation.isPending ? "Deleting..." : "Delete identity"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+export function RetireIdentityDialog({
+  target,
+  onClose,
+}: {
+  target: IdentityRef;
+  onClose: () => void;
+}) {
+  const invalidate = useInvalidateIdentities();
+  const qc = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: () => api.retireIdentity(target.tool, target.identity.name),
+    onSuccess: (result) => {
+      invalidate();
+      void qc.invalidateQueries({ queryKey: qk.auth });
+      toast.success("Identity retired", {
+        description: `${target.tool}/${target.identity.name}: usage history kept.`,
+      });
+      for (const warning of result.purge.warnings) toast.warning("Retire warning", { description: warning });
+      onClose();
+    },
+    onError: (error) => toast.error("Retire failed", { description: error.message }),
+  });
+
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Retire identity?</AlertDialogTitle>
+          <AlertDialogDescription asChild>
+            <div className="space-y-2">
+              <p>
+                <span className="font-mono text-xs">{target.tool}/{target.identity.name}</span> will
+                never be launched, selected, refreshed or probed again. It stays in the registry and
+                keeps appearing in usage reports, read from local data only.
+              </p>
+              <p>
+                Its stored credentials will be deleted now and cannot be restored. Unretiring later
+                brings the identity back but you will need to log in again.
+              </p>
+            </div>
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            disabled={mutation.isPending}
+            onClick={(e) => {
+              e.preventDefault();
+              mutation.mutate();
+            }}
+          >
+            {mutation.isPending ? "Retiring..." : "Retire identity"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/** The provider of a new identity is chosen in the dialog: the page has no per-registry tab any more. */
+export function CreateIdentityDialog({ tools, initialTool, onClose }: { tools: readonly ToolName[]; initialTool: ToolName; onClose: () => void }) {
+  const invalidate = useInvalidateIdentities();
+  const [tool, setTool] = useState<ToolName>(initialTool);
+  const [name, setName] = useState("");
+  const [label, setLabel] = useState("");
+  const [description, setDescription] = useState("");
+  const [configDir, setConfigDir] = useState("");
+  const [directories, setDirectories] = useState("");
+  const [aliases, setAliases] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const showApiKey = tool === "zai";
+
+  const mutation = useMutation({
+    mutationFn: () => {
+      const body: CreateIdentityBody = {
+        name: name.trim(),
+        label: label.trim() || name.trim(),
+        description: description.trim() || undefined,
+        configDir: configDir.trim(),
+        directories: directories
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0),
+        aliases: aliases
+          .split(",")
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0),
+      };
+      if (showApiKey && apiKey.length > 0) body.apiKey = apiKey;
+      return api.createIdentity(tool, body);
+    },
+    onSuccess: () => {
+      invalidate();
+      toast.success("Identity created", { description: `${tool}/${name.trim()}` });
+      onClose();
+    },
+    onError: (error) => toast.error("Create failed", { description: error.message }),
+  });
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>New {tool} identity</DialogTitle>
+          <DialogDescription>
+            Creates an entry in the {tool} registry. The config directory is used as-is; create it
+            yourself if it does not exist yet.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="space-y-2 sm:col-span-2">
+            <Label htmlFor="create-provider">Provider</Label>
+            <select
+              id="create-provider"
+              className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+              value={tool}
+              onChange={(e) => setTool(tools.find((t) => t === e.target.value) ?? initialTool)}
+            >
+              {tools.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="create-name">Name</Label>
+            <Input
+              id="create-name"
+              className="font-mono text-xs"
+              placeholder="work"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="create-label">Label</Label>
+            <Input
+              id="create-label"
+              placeholder="Work account"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2 sm:col-span-2">
+            <Label htmlFor="create-configdir">Config directory</Label>
+            <Input
+              id="create-configdir"
+              className="font-mono text-xs"
+              placeholder="/home/me/.claude/identities/work"
+              value={configDir}
+              onChange={(e) => setConfigDir(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2 sm:col-span-2">
+            <Label htmlFor="create-directories">Directory patterns (one per line)</Label>
+            <Textarea
+              id="create-directories"
+              rows={3}
+              className="font-mono text-xs"
+              placeholder={"/home/me/Projects/acme/*\n/home/me/Projects/acme-client"}
+              value={directories}
+              onChange={(e) => setDirectories(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2 sm:col-span-2">
+            <Label htmlFor="create-aliases">Aliases (comma separated)</Label>
+            <Input
+              id="create-aliases"
+              placeholder="wk, work-cli"
+              value={aliases}
+              onChange={(e) => setAliases(e.target.value)}
+            />
+          </div>
+          {showApiKey ? (
+            <div className="space-y-2 sm:col-span-2">
+              <Label htmlFor="create-apikey">API key (optional)</Label>
+              <Input
+                id="create-apikey"
+                type="password"
+                autoComplete="new-password"
+                placeholder="Z.ai API key written to crush.json"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                Forwarded to this identity's auth file only; it is never stored in the registry or
+                shown again.
+              </p>
+            </div>
+          ) : null}
+          <div className="space-y-2 sm:col-span-2">
+            <Label htmlFor="create-description">Description (optional)</Label>
+            <Input
+              id="create-description"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            onClick={() => mutation.mutate()}
+            disabled={mutation.isPending || !name.trim() || !configDir.trim()}
+          >
+            Create identity
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function AddGatewayIdentityDialog({
+  registries,
+  initialTool,
+  onClose,
+}: {
+  registries: readonly RegistryDto[];
+  initialTool: ToolName;
+  onClose: () => void;
+}) {
+  // Only a wrapped tool reaches this dialog (the page offers no add action on a read-only registry).
+  const [tool, setTool] = useState<ToolName>(initialTool);
+  const registry = registries.find((r) => r.toolName === tool) ?? registries[0]!;
+  const navigate = useNavigate();
+  const invalidate = useInvalidateIdentities();
+  const poolsQuery = usePoolsUsageQuery();
+  const pools = (poolsQuery.data?.pools ?? []).filter((p) => p.tool === tool);
+  const [name, setName] = useState("");
+  const [label, setLabel] = useState("");
+  const [description, setDescription] = useState("");
+  const [pool, setPool] = useState("");
+  const [added, setAdded] = useState<string | null>(null);
+
+  const input = { name, label, description, pool };
+  const problem = addIdentityProblem(
+    input,
+    registry.identities.map((i) => i.name),
+  );
+
+  const mutation = useMutation({
+    mutationFn: () => api.addGatewayIdentity(tool, addIdentityBody(input)),
+    onSuccess: (result) => {
+      invalidate();
+      // The console picks the new entry up from the gateway store a few seconds later; look again then.
+      window.setTimeout(invalidate, 4000);
+      toast.success("Identity added", { description: `${tool}/${result.identity.name}` });
+      setAdded(result.identity.name);
+    },
+    onError: (error) => toast.error("Add failed", { description: error.message }),
+  });
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-xl">
+        {added ? (
+          <>
+            <DialogHeader>
+              <DialogTitle>Identity added</DialogTitle>
+              <DialogDescription>
+                <span className="font-mono text-xs">
+                  {tool}/{added}
+                </span>{" "}
+                is in the gateway store. It has no login yet. Open its card and press Log in.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" onClick={onClose}>
+                Close
+              </Button>
+              <Button
+                onClick={() => {
+                  onClose();
+                  navigate(accountPath(tool, added));
+                }}
+              >
+                Open the account
+              </Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <>
+            <DialogHeader>
+              <DialogTitle>Add {tool} identity</DialogTitle>
+              <DialogDescription>
+                Adds a login slot to the gateway store. No file on this host changes. Sign it in
+                afterwards with Log in on its card.
+              </DialogDescription>
+            </DialogHeader>
+            <form
+              id="add-gateway-identity"
+              className="grid grid-cols-1 gap-4 sm:grid-cols-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!problem && !mutation.isPending) mutation.mutate();
+              }}
+            >
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="add-provider">Provider</Label>
+                <select
+                  id="add-provider"
+                  className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+                  value={tool}
+                  onChange={(e) => {
+                    setTool(registries.find((r) => r.toolName === e.target.value)?.toolName as ToolName ?? initialTool);
+                    setPool("");
+                  }}
+                >
+                  {registries.map((r) => (
+                    <option key={r.toolName} value={r.toolName}>
+                      {r.toolName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="add-name">Name</Label>
+                <Input
+                  id="add-name"
+                  className="font-mono text-xs"
+                  placeholder="identity-a"
+                  autoComplete="off"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="add-label">Label</Label>
+                <Input
+                  id="add-label"
+                  placeholder="Shown in lists"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                />
+              </div>
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="add-description">Description (optional)</Label>
+                <Input
+                  id="add-description"
+                  placeholder="For example the account email"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">Stored in the gateway store only.</p>
+              </div>
+              <div className="space-y-2 sm:col-span-2">
+                <Label htmlFor="add-pool">Add to pool (optional)</Label>
+                <select
+                  id="add-pool"
+                  className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+                  value={pool}
+                  onChange={(e) => setPool(e.target.value)}
+                >
+                  <option value="">No pool</option>
+                  {pools.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {name.trim() && problem ? (
+                <p className="text-xs text-destructive sm:col-span-2">{problem}</p>
+              ) : null}
+            </form>
+            <DialogFooter>
+              <Button variant="outline" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" form="add-gateway-identity" disabled={mutation.isPending || !!problem}>
+                {mutation.isPending ? "Adding..." : "Add identity"}
+              </Button>
+            </DialogFooter>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
