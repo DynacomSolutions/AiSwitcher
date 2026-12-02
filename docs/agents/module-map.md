@@ -94,8 +94,8 @@ src/
                         self-recursion guard. Takes a `realBinaryName`, not a `toolName` —
                         zai's real binary is "crush", not "zai"
     herdr-bin.ts           resolveHerdrBinary(): AIS_HERDR_BIN override, then PATH,
-                        then ~/.local/bin/herdr. Shared by the herdr bridge, the
-                        `ais herdr` wrapper and `ais upgrade`'s herdr row; herdr is
+                        then ~/.local/bin/herdr. Shared by the
+                        `ais herdr` wrapper; herdr is
                         never bundled, vendored, or installed by ais
     release-assets.ts    the one release-download layer: platformKeyFrom/platformKey
                         ("<os>-<cpu>" mapping), downloadAsset/downloadAssetAtomic
@@ -117,7 +117,7 @@ src/
                           failure returns a reason string
     darwin-proc.ts        macOS sysctl/proc_pidpath reads for the sidecar's PID watch
     session-sidecar.ts    detached `__session-sidecar` (registers the session with the
-                          profile-sync daemon, Herdr titles, PID-exit watch,
+                          profile-sync daemon, PID-exit watch,
                           post-exit sync) and launchWithSession()
     cli-args.ts            strip --identity=/--desktop, detect non-interactive intent
                           (per-tool: claude's -p/--print, codex's `exec` subcommand,

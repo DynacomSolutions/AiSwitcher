@@ -1,4 +1,4 @@
-# ais tui status page, herdr bridge, ais herdr
+# ais tui status page, ais herdr
 
 _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 3317-3341 3594-3713). Read before touching this area._
 
@@ -28,60 +28,20 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 33
   70s usage) that outlasts the console's server-side scan budget, so a
   cold-cache poll is waited out rather than aborted mid-scan.
 
-## herdr metadata bridge (2026-09-10, task-herdr-bridge)
+## Herdr bridge, tab titles and swap continue (removed, 2 Dec 2026)
 
-`src/server/herdr-bridge.ts` feeds per-pane AIS limit data to herdr's
-sidebar. herdr is a third-party binary: the bridge ONLY CALLS its CLI
-(`herdr pane list`, `herdr pane process-info`, `herdr pane
-report-metadata`) and never kills, restarts, or signals any herdr process
-(killing our own timed-out CLI client spawn is the sole exception; it is
-not a herdr session process).
+The owner removed these on 2 Dec 2026: the console Herdr tab, the server
+endpoint `GET /api/herdr-bridge` and its scheduler, the Herdr tab titles set by
+the session sidecar and the Pi extension, the `herdr` row of `ais upgrade`, and
+the Herdr-driven `ais claude-swap continue` step. See `history.md`.
 
-Per cycle (default 60s, floor 15s, machine-local
-`~/.ais/config/herdr-bridge.json` = `{ enabled, intervalS, categories,
-push }`): run `herdr pane list`; for every pane herdr itself reports an
-AGENT for, resolve `pane process-info` and read `/proc/<pid>/environ` of
-the foreground group (plus the shell pid as last resort) with the exact
-shared rules of the /proc scanner (`parseIdentityEnviron` in
-server/processes.ts): only panes carrying `AI_PROFILE_SWITCHER_SESSION`
-attribute, to the marker's identity name. Environment contents are never
-logged. Limits for exactly those identities come from the SAME isolated
-scan pathway the `/api/limits` route uses (`runScanIsolated("limits")`,
-plus a 45s per-identity cache in the bridge).
-
-Token contract (names are literal, `$` included, because herdr requires
-custom tokens to start with `$`; pushed per pane via
-`herdr pane report-metadata <pane_id> --source ais --token NAME=VALUE ...
---seq N --ttl-ms 3x-interval`):
-
-- `$ais_identity`: identity label (the marker value).
-- `$ais_session` / `$ais_week` / `$ais_month`: rounded 0-100 percent,
-  omitted when the provider has no such window or the category is not in
-  `config.categories` (default `["session","week"]`). When several
-  providers report the same category for one identity, the MAX wins (the
-  sidebar shows the window that would block).
-- `$ais_limits`: compact summary of whichever configured categories have
-  data, e.g. `s:18% w:42%`.
-- A pane whose identity has NO window data gets NO tokens at all (herdr
-  elides empty tokens); its previous tokens expire via the TTL, so stale
-  panes clear themselves.
-
-State machine (GET /api/herdr-bridge, WebUI dashboard card): `disabled`
-(config off; the scheduler still answers) / `idle` (herdr not running;
-retried every cycle) / `pending` (herdr lacks `pane report-metadata`) /
-`active` (pushes happen). Capability detection is BEHAVIOURAL, never
-version parsing: a `herdr pane report-metadata --help` probe classifies
-supported vs pending. While pending the probe re-runs every cycle, so
-upgrading herdr flips the bridge to active automatically within one
-interval, zero config change and no daemon restart. If a real push fails
-in an unsupported shape, the bridge drops to pending once (then stays
-active-with-error instead of oscillating). Observed live 2026-09-10: this
-machine's herdr 0.8.2 build ALREADY ships `pane report-metadata` (the
-sidebar tokens work landed before the 0.9.0 version bump), so a fresh
-bridge lands in `active`, not `pending`; the pending path remains for
-older builds. `push: false` in the machine config suppresses the writes
-only (attribution, limits and probe still run); `AIS_HERDR_BRIDGE=0`
-removes the scheduler entirely.
+`ais herdr` and `apps/tui/src/herdr.rs` stay for now. The live image tty1 boot
+runs `exec /usr/bin/ais herdr` (`image/archiso/airootfs/etc/profile.d/ais-live-boot.sh`)
+and Herdr stays installed in the live image. In live mode the command only execs
+the raw herdr client. Outside live mode the right-hand overview panel no longer has
+a highlight source: it shows "no highlight source: bridge unreachable". An open
+owner question decides whether to cut `ais herdr` down to the raw launcher and drop
+the overview mode.
 
 ## `ais herdr` wrapper (2026-09-11, task-ais-herdr-wrapper)
 
@@ -92,16 +52,14 @@ pane, landing focus on herdr. The overview is a MODE of aistui (same
 binary, `--overview` argv flag), not a second binary: a compact,
 width-responsive single screen (per identity: estimated cost, session/week
 (/month) limit bars, next reset, spend-guard breach marker) that highlights
-the identities whose herdr panes are open on the left, driven by
-`/api/herdr-bridge` (`agent` + the `focused` flag herdr itself reports; the
-focused pane's identity gets the strongest marker).
+the identities whose herdr panes are open on the left, formerly driven by
+`/api/herdr-bridge` (removed; the panel now shows no highlights).
 
 - **herdr is never bundled, vendored, or installed by ais.** The wrapper
   only LOCATES the user's own binary through `resolveHerdrBinary()`
   (shared/herdr-bin.ts: AIS_HERDR_BIN override > PATH > ~/.local/bin/herdr)
-  and executes it; a missing herdr is a clear error pointing at
-  `ais upgrade`, which (see below) upgrades herdr only when herdr is
-  already installed. herdr updates therefore stay fully independent.
+  and executes it; a missing herdr is a clear error. herdr updates stay fully independent
+  (`ais upgrade` no longer has a herdr row).
 - **Session semantics.** `ais-herdr` exists -> attach (never duplicate);
   `--new` kills and recreates; `--panel-width=N` (16..80, default 42)
   sizes the right pane via `split-window -l`; `--panel-cmd=<cmd>` replaces
@@ -139,13 +97,3 @@ focused pane's identity gets the strongest marker).
   AIS_OVERVIEW_NOTE explaining it - the panel never fakes a remote view,
   and the bridge stays off in that case for the same
   wrong-highlight-source reason as above.
-- **`ais upgrade` herdr row.** `UpgradeDeps.herdrBinary()` (the same
-  shared resolver) decides whether a `herdr` row exists at all: absent
-  binary -> no row, no install. Present -> the row runs the native
-  `herdr update` (captured output like every other installer child;
-  herdr 0.8.2's updater has no --yes-style flag and does not prompt) with
-  `--version` captured before/after, reporting "already X" / "X -> Y" /
-  a generic "updated" when versions cannot be read. It joins the
-  existing parallel status list, its failures surface through the same
-  onFailure report path, and it counts into the same summary.
-

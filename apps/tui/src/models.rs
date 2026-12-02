@@ -414,7 +414,7 @@ pub struct HerdrBridgeResponse {
     pub panes: Vec<HerdrBridgePane>,
 }
 
-/// Mirrors the fields of HerdrBridgePaneDto (src/server/herdr-bridge.ts)
+/// Mirrors the fields of the former HerdrBridgePaneDto (the server endpoint was removed on 2 Dec 2026)
 /// that the overview actually consumes; the rest of the payload's shape is
 /// documented in docs/API.md.
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -141,7 +141,7 @@ Claude Code's own UI to reflect what actually answered).
 
 On Linux the wrapper `execve`s the real tool over itself (libc via `bun:ffi`),
 so the tool owns the shim's PID and terminal and a wrapper crash can never
-orphan it. Sync and Herdr tab-title work run in a detached `__session-sidecar`
+orphan it. Sync work runs in a detached `__session-sidecar`
 that watches the tool's PID. Where `execve` is unavailable (macOS, no FFI) the
 wrapper falls back to `Bun.spawn` with full fd inheritance and explicit signal
 relay (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`/`SIGTSTP`), mirroring the child's
@@ -346,7 +346,7 @@ src/
 │   │                      (zai's realBinaryName is "crush", not "zai")
 │   ├── exec.ts             Bun.spawn passthrough, signal relay, exit-code parity
 │   ├── execve.ts           libc execve via bun:ffi (Linux), falls back to exec.ts
-│   ├── session-sidecar.ts  detached sidecar: sync registration, Herdr titles, post-exit sync
+│   ├── session-sidecar.ts  detached sidecar: sync registration, post-exit sync
 │   ├── cli-args.ts         strip --identity=/--desktop, detect non-interactive intent
 │   ├── codex-backfill.ts   recover orphaned Codex state-DB backfill leases
 │   ├── launch-desktop.ts   best-effort --desktop launch
@@ -1085,7 +1085,7 @@ The claude shim does one bounded (4s) pre-launch check for a pool (reason
 `launch`). `ais claude-swap hook on` installs a `StopFailure` hook
 (matcher `rate_limit`) in the pool's `settings.json` that runs
 `ais claude-swap next --if-limited --assume-limited --reason=auto --config-dir="$CLAUDE_CONFIG_DIR"`,
-so a hard 429 swaps at once (needs `ais` on PATH). Inside herdr it also types a continue prompt into the pane after about 90 s if the session has not resumed itself. The hook names no pool: it finds
+so a hard 429 swaps at once (needs `ais` on PATH). The hook names no pool: it finds
 the pool by the session's config directory, so renaming a pool or using several
 pools is safe. `--pool=` on `hook on` only picks which pool's `settings.json` to
 write. To upgrade an older hook that embeds `--pool=<name>`, re-run
