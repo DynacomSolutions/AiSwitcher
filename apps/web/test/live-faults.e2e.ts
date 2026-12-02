@@ -205,7 +205,10 @@ describe("pool link and pool panel", () => {
           const nameBox = name.getBoundingClientRect();
           for (const b of buttons) {
             const r = b.getBoundingClientRect();
-            if (r.width > 0 && nameBox.right > r.left + 1 && nameBox.left < r.right && nameBox.top < r.bottom && nameBox.bottom > r.top) problems.push('name under ' + (b.getAttribute('aria-label') ?? 'a button'));
+            const { left: bl, right: br, top: bt, bottom: bb, width: bw } = r;
+            const { left: nl, right: nr, top: nt, bottom: nb } = nameBox;
+            const overlaps = bw > 0 && nr > bl + 1 && nl < br && nt < bb && nb > bt;
+            if (overlaps) problems.push('name under a button');
           }
           if (name.getAttribute('title') !== name.textContent.trim()) problems.push('no title: ' + name.outerHTML.slice(0, 160));
           if (name.scrollHeight > name.clientHeight + 2) problems.push('name wraps');
