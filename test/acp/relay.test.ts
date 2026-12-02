@@ -747,3 +747,46 @@ describe("asks the client never answers (agy, 2 Dec 2026)", () => {
     expect(r.fromClient(elicitAnswer("5"))).toBeUndefined();
   });
 });
+
+describe("an empty turn the client cancelled or steered", () => {
+  const cancel = (sessionId = "s1") => JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+  const cancelRequest = (id: number | string) => JSON.stringify({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id } });
+
+  test("session/cancel then an empty end_turn gets no notice", async () => {
+    const { r } = relay(undefined);
+    r.fromClient(prompt(1));
+    r.fromClient(cancel());
+    expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+  });
+
+  test("$/cancelRequest then an empty end_turn gets no notice", async () => {
+    const { r } = relay(undefined);
+    r.fromClient(prompt(1));
+    r.fromClient(cancelRequest(1));
+    expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+  });
+
+  test("a cancel of another session does not hide the notice", async () => {
+    const { r } = relay(undefined);
+    r.fromClient(prompt(1));
+    r.fromClient(cancel("other"));
+    expect((await r.fromAgent(endTurn(1))).length).toBe(2);
+  });
+
+  test("a steer ends the first prompt silently, the second still gets the notice when empty", async () => {
+    const { r } = relay(undefined);
+    r.fromClient(prompt(1));
+    r.fromClient(prompt(2));
+    expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+    const out = await r.fromAgent(endTurn(2));
+    expect(out.length).toBe(2);
+    expect(JSON.parse(out[0]!).params.update.content.text).toBe(EMPTY_TURN_NOTICE);
+  });
+
+  test("an uncancelled empty end_turn still gets the notice", async () => {
+    const { r } = relay(undefined);
+    r.fromClient(prompt(1));
+    const out = await r.fromAgent(endTurn(1));
+    expect(JSON.parse(out[0]!).params.update.content.text).toBe(EMPTY_TURN_NOTICE);
+  });
+});
