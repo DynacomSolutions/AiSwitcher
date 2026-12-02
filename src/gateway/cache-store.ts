@@ -329,6 +329,10 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.usageTotalsSince(since);
   }
 
+  lastUsedSince(since: Date): Promise<Map<string, string>> {
+    return this.inner.lastUsedSince(since);
+  }
+
   bumpSideCount(app: string, day: string, signal?: AbortSignal): Promise<number> {
     return this.inner.bumpSideCount(app, day, signal);
   }

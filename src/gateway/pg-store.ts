@@ -600,6 +600,12 @@ export class PgGatewayStore implements GatewayStore {
     return new Map(rows.map((r: { app: unknown; total: unknown }) => [String(r.app), Number(r.total ?? 0)]));
   }
 
+  async lastUsedSince(since: Date): Promise<Map<string, string>> {
+    const rows = await this.sql`
+      SELECT app, max(ts) AS last FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz GROUP BY app`;
+    return new Map(rows.map((r: { app: unknown; last: unknown }) => [String(r.app), new Date(r.last as string | Date).toISOString()]));
+  }
+
   bumpSideCount(app: string, day: string, signal?: AbortSignal): Promise<number> {
     return bumpSideCountOn(this.sql as unknown as SqlTag, app, day, signal);
   }

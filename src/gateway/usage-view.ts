@@ -9,6 +9,8 @@ export interface GatewayAppUsage {
   provider: string;
   days: number;
   tokens: number;
+  /** Newest ledger row of the app inside the window; absent when the app has no row in it. */
+  lastUsedAt?: string;
 }
 
 export interface GatewayUsageView {
@@ -36,6 +38,7 @@ export function mapGatewayUsage(json: unknown): GatewayAppUsage[] {
       provider,
       days: Number.isFinite(days) ? days : 0,
       tokens: Number.isFinite(tokens) && tokens > 0 ? tokens : 0,
+      ...(typeof r.lastUsedAt === "string" && Number.isFinite(Date.parse(r.lastUsedAt)) ? { lastUsedAt: r.lastUsedAt } : {}),
     });
   }
   return rows.sort((a, b) => b.tokens - a.tokens || a.app.localeCompare(b.app));

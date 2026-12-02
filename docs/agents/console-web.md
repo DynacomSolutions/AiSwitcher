@@ -85,6 +85,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   VAPID; a test pins the RFC 8291 Appendix A vector), no web-push dependency. The daemon checks hourly through the shared
   limits scan, only while a subscription exists, and records each grant's sent stage (7d, 3d, 24h) only after a device
   accepted it, so a push service outage retries. Pool rows are skipped. Contract in `docs/API.md` (Push notifications).
+  Gateway mode (owner rule, 2 Dec 2026): when `AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` are in
+  the environment, VAPID keys, subscriptions and the sent-stage and pool-episode state live in the PostgreSQL store (`src/server/push-state.ts`,
+  rows `console/push/*`, kind `derived` so host mirrors never pull them, compare-and-swap retried on 409) and nothing is written to
+  disk. Plain local `ais web` keeps the JSON files. An explicit `pushDir` or `statePath` always means file mode.
 - Pool threshold alerts (owner rule, 30 Nov 2026; `ResetExpiryNotifier.tickPools`, `apps/web/src/lib/pool-reset-view.ts`): a pool
   at 90% or more is alerted ONLY when the gateway review says `available`. For any other answer (`unsupported`, `no_credit`,
   `unavailable`, missing review or a review that throws) nothing is sent and no episode is saved, so a reset that appears later in
