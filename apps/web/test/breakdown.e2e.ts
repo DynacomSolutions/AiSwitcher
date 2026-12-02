@@ -263,6 +263,18 @@ describe("Breakdown page", () => {
   }, 60_000);
 });
 
+describe("Breakdown page, ledger source", () => {
+  test("shows the source, the tool data day and the lower bound; partial totals say so", async () => {
+    answer = () => history([ready(claudeKey)], { source: "gateway-ledger", toolDataFrom: dayKey(30), complete: false });
+    await open("/breakdown", async () => (await mainText()).includes("Source: Gateway ledger"));
+    const text = await mainText();
+    expect(text).toContain("Rollup is catching up; totals are partial.");
+    expect(text).toContain(`Tool data exists from ${dayKey(30)}`);
+    expect(text).toContain("lower bound");
+    expect(text).toContain("estimate");
+  }, 60_000);
+});
+
 describe("Breakdown page on a phone", () => {
   test("the chart opens at the newest bucket and the page has no sideways overflow", async () => {
     answer = () => history([ready(claudeKey)]);

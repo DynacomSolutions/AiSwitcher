@@ -238,6 +238,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `SegmentBar` share by kind. The page drops, against the old endpoint: the per-project rows (the rollup has none), `lastUsedAt` per
   row, `filesRead` and the 7/30/90 day cap. The old `getBreakdown` web call is gone; the server route stays for the CLI.
   `useUrlState` now reads the latest query string from a ref, not the render copy, so a chart timer or two quick clicks cannot write over a newer query.
+  Ledger source (after #1186): the answer carries `source` (`gateway-ledger` or `transcripts`), `toolDataFrom` and `complete`. The reserved note slot (fixed height, scrolls) always starts with "Source: Gateway ledger" or "Source: Transcripts" (`sourceNotes`). Ledger mode adds "Rollup is catching up; totals are partial." while `complete` is false, the first day with tool data, and that per-tool call counts are a lower bound. Ledger mode has no `building` state. The server notes that repeat these are not shown twice.
   E2E: `apps/web/test/breakdown.e2e.ts` (also in `test:e2e:web`).
 
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the

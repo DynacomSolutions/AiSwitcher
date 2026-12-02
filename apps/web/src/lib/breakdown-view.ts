@@ -145,6 +145,8 @@ export interface DecodedBreakdown {
   truncated: boolean;
   notes: string[];
   zone: string | undefined;
+  source: "gateway-ledger" | "transcripts";
+  toolDataFrom: string | null;
 }
 
 /** Decode the columnar answer. A missing name column gives the kind as the name. */
@@ -167,7 +169,7 @@ export function decodeBreakdownSeries(r: BreakdownSeriesResponse): DecodedBreakd
       cost: c.costUsd[i] ?? 0,
     });
   }
-  return { rows, kinds: orderKinds(r.kinds), grain: r.grain, identities: r.identities, complete: r.complete, truncated: r.truncated, notes: r.notes, zone: r.zone };
+  return { rows, kinds: orderKinds(r.kinds), grain: r.grain, identities: r.identities, complete: r.complete, truncated: r.truncated, notes: r.notes, zone: r.zone, source: r.source ?? "transcripts", toolDataFrom: r.toolDataFrom ?? null };
 }
 
 /** Known kinds in stack order, then any other kind sorted. */
@@ -385,4 +387,19 @@ export function labelChart(chart: BreakdownChart): BreakdownChart {
     series: chart.series.map(kindLabel),
     buckets: chart.buckets.map((b) => ({ key: b.key, values: Object.fromEntries(Object.entries(b.values).map(([k, v]) => [kindLabel(k), v])) })),
   };
+}
+
+export const sourceLabel = (source: DecodedBreakdown["source"]): string => (source === "gateway-ledger" ? "Gateway ledger" : "Transcripts");
+
+/**
+ * Notes that only the ledger source needs, in one text for the reserved slot. The source name is always first. A rollup that
+ * is behind says so, the first day with tool data is named, and call counts per name are a lower bound. All figures are estimates.
+ */
+export function sourceNotes(d: Pick<DecodedBreakdown, "source" | "complete" | "toolDataFrom">): string {
+  const parts = [`Source: ${sourceLabel(d.source)} (estimates).`];
+  if (d.source !== "gateway-ledger") return parts.join(" ");
+  if (!d.complete) parts.push("Rollup is catching up; totals are partial.");
+  parts.push(d.toolDataFrom ? `Tool data exists from ${d.toolDataFrom}; earlier days count under chat only.` : "No tool data in the ledger yet; all figures count under chat.");
+  parts.push("Per-tool call counts are a lower bound in ledger mode.");
+  return parts.join(" ");
 }

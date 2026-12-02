@@ -3,7 +3,7 @@ import type { AccountTree } from "../../apps/web/src/lib/account-tree.ts";
 import {
   BREAKDOWN_SCHEMA, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownTree, buildBreakdownChart, decodeBreakdownSeries,
   effectiveGranularity, filterRows, isBuilding, labelChart, mapLegacyBreakdownParams, metricValue, rankConsumers, seriesStatus, statusText,
-  totalsByKind, totalsOfRows, type BreakdownState,
+  sourceLabel, sourceNotes, totalsByKind, totalsOfRows, type BreakdownState,
 } from "../../apps/web/src/lib/breakdown-view.ts";
 import { parseUrlState, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../../apps/web/src/types/api.ts";
@@ -233,4 +233,24 @@ test("old links: days maps to the period, a bare name to every tool that has it"
 test("filter count: identity and pool are one group, the default period is not a filter", () => {
   expect(breakdownFilterCount(STATE)).toBe(0);
   expect(breakdownFilterCount({ ...STATE, tool: ["claude"], identity: ["a"], pool: ["b"], kind: ["mcp"], since: 7 })).toBe(4);
+});
+
+test("source notes: ledger names the source, catching up, tool data day and the lower bound", () => {
+  expect(sourceLabel("gateway-ledger")).toBe("Gateway ledger");
+  expect(sourceLabel("transcripts")).toBe("Transcripts");
+  expect(sourceNotes({ source: "transcripts", complete: true, toolDataFrom: null })).toBe("Source: Transcripts (estimates).");
+  const done = sourceNotes({ source: "gateway-ledger", complete: true, toolDataFrom: "2026-11-20" });
+  expect(done).toContain("Source: Gateway ledger (estimates).");
+  expect(done).toContain("Tool data exists from 2026-11-20; earlier days count under chat only.");
+  expect(done).toContain("Per-tool call counts are a lower bound in ledger mode.");
+  expect(done).not.toContain("catching up");
+  const behind = sourceNotes({ source: "gateway-ledger", complete: false, toolDataFrom: null });
+  expect(behind).toContain("Rollup is catching up; totals are partial.");
+  expect(behind).toContain("No tool data in the ledger yet");
+});
+
+test("decode reads source and toolDataFrom, defaulting to transcripts", () => {
+  expect(decodeBreakdownSeries(answer(ROWS)).source).toBe("transcripts");
+  const d = decodeBreakdownSeries(answer(ROWS, [], { source: "gateway-ledger", toolDataFrom: "2026-11-02" }));
+  expect([d.source, d.toolDataFrom]).toEqual(["gateway-ledger", "2026-11-02"]);
 });

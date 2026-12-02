@@ -22,7 +22,7 @@ import { useBreakdownSeriesQuery } from "@/hooks/queries";
 import {
   BREAKDOWN_METRICS, BREAKDOWN_SCHEMA, BREAKDOWN_TOOLS, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownTree,
   buildBreakdownChart, decodeBreakdownSeries, effectiveGranularity, filterRows, isBuilding, KIND_ORDER, kindLabel, labelChart,
-  mapLegacyBreakdownParams, metricValue, orderKinds, rankConsumers, seriesStatus, statusText, totalsByKind, totalsOfRows,
+  mapLegacyBreakdownParams, metricValue, sourceNotes, orderKinds, rankConsumers, seriesStatus, statusText, totalsByKind, totalsOfRows,
   type BreakdownMetric, type BreakdownState,
 } from "@/lib/breakdown-view";
 import { formatCount, formatDateTime, formatMoney, formatTokens } from "@/lib/format";
@@ -329,11 +329,13 @@ export function BreakdownPage() {
   };
   const statusLine = decoded ? statusText(status, hasRows, (iso) => formatDateTime(iso)) : "";
   const note = [
+    decoded ? sourceNotes(decoded) : "",
     statusLine,
     decoded && decoded.grain !== "day" ? `The answer is large, so the server groups it by ${decoded.grain}.` : "",
     decoded?.truncated ? "The answer was cut to the most expensive rows. Totals still cover everything." : "",
     chart && chart.undated > 0 ? `${formatCount(chart.undated)} ${state.metric === "cost" ? "USD (est.)" : state.metric} have no date. They count in the cards and the table, not in the chart.` : "",
-    decoded?.notes.join(" ") ?? "",
+    // In ledger mode the server notes repeat what sourceNotes says (catching up, lower bound); keep the others.
+    (decoded?.notes ?? []).filter((n) => decoded?.source !== "gateway-ledger" || !(n.startsWith("The gateway rollup is still catching up") || n.startsWith("Days before the first day with tool data"))).join(" "),
   ].filter(Boolean).join(" ");
 
   return (
@@ -359,7 +361,7 @@ export function BreakdownPage() {
       {active === "overview" ? (
         <>
           {loading ? <SummarySkeleton /> : <SummaryCards figures={figures} metric={state.metric} period={period} />}
-          <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
+          <p className="h-24 overflow-y-auto text-meta text-muted-foreground md:h-16" aria-live="polite" tabIndex={0} aria-label="Data source and status">
             {note}
           </p>
           <ChartCard
@@ -378,7 +380,7 @@ export function BreakdownPage() {
         </>
       ) : (
         <>
-          <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
+          <p className="h-24 overflow-y-auto text-meta text-muted-foreground md:h-16" aria-live="polite" tabIndex={0} aria-label="Data source and status">
             {note}
           </p>
           <div className="flex gap-1" role="group" aria-label="Rank by">
