@@ -260,7 +260,7 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
         for (const r of fromGateway) {
           const model = reportableModelOrLabel(r.model);
           const app = r.app === undefined ? null : r.app;
-          const consumer = r.app === undefined ? null : (r.consumer ?? consumerOf(r.app, r.provider));
+          const consumer = r.app === undefined ? null : (r.consumer ?? consumerOf(r.app));
           const row: Row = {
             day, provider: providerId, identity: identityId, pool, app: apps.id(app), consumer: consumers.id(consumer), model: models.id(model), source: gatewayId, costKind: estimate,
             input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0,

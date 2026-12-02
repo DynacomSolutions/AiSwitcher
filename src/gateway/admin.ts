@@ -868,7 +868,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const byApp = by === "app";
     const found = (await store.usageByModelDaily(win.since, win.until, tz, byApp)).filter((r) => provider === undefined || r.provider === provider);
     const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
-    const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app, r.provider) })) : found;
+    const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) })) : found;
     return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
   });
 

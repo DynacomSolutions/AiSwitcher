@@ -155,9 +155,9 @@ if (!url && process.env.CI && !optOut) {
       for (const [name, provider] of cases) {
         await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES (${name}, 'o', 'ns', ${provider}, 'anthropic', '{"kind":"pool"}'::jsonb, 'active', ${old0029(name, provider)}, now())`;
       }
-      // Hand-set consumers must survive, also one that equals the new rule's result for another key.
+      // Hand-set consumers must survive, also one named like a numbered key.
       await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('team-claude2', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'custom', now())`;
-      await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('hand-claude3', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'hand-claude3', now())`;
+      await sql`INSERT INTO gateway_apps (name, owner, namespace, provider, style, target, state, consumer, created_at) VALUES ('hand-claude3', 'o', 'ns', 'claude', 'anthropic', '{"kind":"pool"}'::jsonb, 'active', 'hand-set', now())`;
     } finally {
       await sql.close();
     }
@@ -167,8 +167,8 @@ if (!url && process.env.CI && !optOut) {
       stores.push(s);
       for (const [name] of cases) expect((await s.getApp(name))?.consumer).toBe(consumerOf(name));
       expect((await s.getApp("team-claude2"))?.consumer).toBe("custom");
-      // A hand-set value equal to the name differs from the old rule's result ("hand-claude3" is not an old group), so it stays.
-      expect((await s.getApp("hand-claude3"))?.consumer).toBe("hand-claude3");
+      // A hand-set value that differs from the old rule's result stays. (A value equal to that result cannot be told from an untouched row, so it moves.)
+      expect((await s.getApp("hand-claude3"))?.consumer).toBe("hand-set");
     };
     await check();
     const sql2 = new SQL(url);
