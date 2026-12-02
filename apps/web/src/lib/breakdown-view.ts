@@ -1,7 +1,7 @@
 import { identityToken, splitToken, type AccountTree } from "./account-tree";
 import { dayField, GRANULARITIES, MAX_BUCKETS, nextBucketKey, periodRange, type UsagePeriod } from "./usage-view";
 import { bucketStart, type BucketGranularity } from "./usage-cube";
-import { enumField, listField, numberEnumField } from "./url-state-core";
+import { enumField, sortedListField, numberEnumField } from "./url-state-core";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse } from "../types/api";
 
 /**
@@ -20,10 +20,10 @@ export const KIND_LABELS: Record<string, string> = { conversation: "chat", mcp: 
 export const kindLabel = (kind: string): string => KIND_LABELS[kind] ?? kind;
 
 export const BREAKDOWN_SCHEMA = {
-  tool: listField(BREAKDOWN_TOOLS),
-  kind: listField(),
-  identity: listField(),
-  pool: listField(),
+  tool: sortedListField(BREAKDOWN_TOOLS),
+  kind: sortedListField(),
+  identity: sortedListField(),
+  pool: sortedListField(),
   since: numberEnumField([7, 30, 90, 0] as const, 0),
   g: enumField(GRANULARITIES, "day"),
   metric: enumField(BREAKDOWN_METRICS, "cost"),

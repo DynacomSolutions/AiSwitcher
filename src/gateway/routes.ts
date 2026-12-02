@@ -184,6 +184,9 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
       // that OpenAI-style apps read every day). An Anthropic-style app asks the same list: the credential is the same bearer key, and
       // both answers are `{data: [{id, ...}]}`. Inference calls still follow the app style only.
       return { kind: "upstream", url: `${ZAI_OPENAI_BASE}/models${id}`, side: true, models };
+    case "subq":
+      // SubQ is OpenAI-compatible with one list (`GET /v1/models`); the one style is openai.
+      return { kind: "upstream", url: `${adapterFor("subq").upstreamBase(style)}/models${id}`, side: true, models };
     case "grok":
     case "opencode": {
       const base = adapterFor(provider).upstreamBase(style);

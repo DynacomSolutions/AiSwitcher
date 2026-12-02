@@ -243,11 +243,16 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   "gemini-4-argon": listPrice(4, 20, 0.2),
   "gemini-4-carbon": listPrice(4, 20, 0.2),
   "gemini-3.8-flash": listPrice(0.75, 3.75, 0.075),
+  // SubQ list prices (SubQ API docs, 3 Dec 2026). Savant reads cached input at $0.01. Snap publishes no cache rate, so cache reads bill at its input rate.
+  "subq-savant-1.4": listPrice(0.1, 0.5, 0.01),
+  "subq-snap-1.2": listPrice(0.04, 0, 0.04),
 };
 
 export const CHAT_MODEL_ALIASES: Record<string, string> = {
   "gemini-4-hydrogen-sonar": "gemini-4-hydrogen",
   "gemini-pro-orchestrator-neon": "gemini-4-neon",
+  "subq-savant-latest": "subq-savant-1.4",
+  "subq-snap-latest": "subq-snap-1.2",
 };
 
 function hasChatModelPrice(id: string): boolean {

@@ -12,7 +12,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 50
   `execve`, macOS `posix_spawn` with `POSIX_SPAWN_SETEXEC`), so the tool keeps the shim's PID, parent and terminal. The sidecar polls
   the PID (start-time guarded: `/proc` on Linux, `sysctl kern.proc.pid` in
   `darwin-proc.ts` on macOS; zombies count as exited; Bun has no pidfd), runs the profile-sync
-  watcher and `HerdrTabTitleWatcher` meanwhile, and on exit does the post-exit
+  watcher meanwhile, and on exit does the post-exit
   sync. It must never touch the terminal. `execve` also clears ignored signals
   (Bun ignores SIGPIPE/SIGXFSZ), the blocked mask and non-CLOEXEC descriptors so
   the child sees what `Bun.spawn` would have given it. On macOS this is one
@@ -29,8 +29,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 50
   spawning is the expected route; truncated past 1 MiB). Anything that must
   finish before the exec has to be awaited first: `poolLaunchCheck` therefore
   stops starting new swaps after `LAUNCH_SETTLE_MS` past its 4 s budget but
-  always awaits the in-flight work (token refresh, locks) to its end. `AIS_HERDR_TITLE_OWNER_PID` for a nested launch names the
-  parent, not the wrapper, because the tool now shares the wrapper's PID.
+  always awaits the in-flight work (token refresh, locks) to its end.
   `execReal` (usage passthrough, `open`) tries execve first; `ais upgrade` and
   `ais herdr` keep `spawnReal` (sequential or follow-up work after the child).
 - **Shims install to `~/.local/bin`, not a dedicated shim directory.** This

@@ -272,11 +272,11 @@ describe("runHerdrCommand", () => {
     expect(h.raw[1]).toEqual(["--remote", "box"]);
   });
 
-  test("missing herdr explains the never-bundled rule and points at ais upgrade", async () => {
+  test("missing herdr explains the never-bundled rule and names the herdr releases", async () => {
     const h = harness();
     await expect(
       runHerdrCommand([], { ...h.deps(), herdrPath: () => null }),
-    ).rejects.toThrow(/ais upgrade/);
+    ).rejects.toThrow(/herdrdev\/herdr releases/);
   });
 
   test("non-interactive stdin is refused before any side effects", async () => {
@@ -346,13 +346,12 @@ describe("runHerdrCommand", () => {
     expect(h.tuiRuns).toEqual([]);
   });
 
-  test("--remote without --remote-ais: child gets --remote, panel shows local data with highlighting honestly off", async () => {
+  test("--remote without --remote-ais: child gets --remote, panel shows local data with a note", async () => {
     const h = harness();
     await runHerdrCommand(["--remote", "box.example"], h.deps());
     expect(h.tuiRuns[0]!.argv.at(-1)).toBe("box.example");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_LABEL).toBe("remote:box.example");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_BRIDGE).toBe("off");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("no highlight source");
+    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("shows the LOCAL console");
     expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:47129");
     expect(h.tunnels).toEqual([]);
   });
@@ -366,8 +365,6 @@ describe("runHerdrCommand", () => {
     expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:40001");
     expect(h.tuiRuns[0]!.env.AIS_CONSOLE_TOKEN).toBe("remote-token");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_LABEL).toBe("remote:box");
-    // Highlights come from the REMOTE bridge, which IS the left pane's server.
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_BRIDGE).toBeUndefined();
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toBeUndefined();
   });
 
@@ -388,7 +385,6 @@ describe("runHerdrCommand", () => {
     await runHerdrCommand(["--remote=box", "--remote-ais"], deps);
     expect(h.tunnels).toEqual([{ local: 40001, remote: 47129, killed: true }]);
     expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:47129");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_BRIDGE).toBe("off");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("no reachable ais console");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("LOCAL");
   });
@@ -402,7 +398,6 @@ describe("runHerdrCommand", () => {
     await runHerdrCommand(["--remote=box", "--remote-ais"], deps);
     expect(h.tunnels).toEqual([]);
     expect(h.logs.join("\n")).toContain("no readable ais console state");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_BRIDGE).toBe("off");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("LOCAL");
   });
 

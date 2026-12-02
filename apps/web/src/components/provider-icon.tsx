@@ -44,6 +44,7 @@ const PROVIDER_ICONS: Record<string, IconEntry> = {
   // No libre mark exists for these tools: monogram chip, like xAI.
   pi: { monogram: "π", color: "#f472b6" },
   opencode: { monogram: "O", color: "#2dd4bf" },
+  subq: { monogram: "S", color: "#fb923c" },
 };
 
 /** Tool name (as the console and the CLI use it) to the provider whose mark it

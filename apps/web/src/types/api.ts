@@ -1,6 +1,8 @@
 /** Shared API types for the AIS console server. Mirrors docs/API.md plus the
  * underlying CLI result shapes (limits/usage/resume) it forwards verbatim. */
 
+/** A gateway-only provider: no wrapper, its rows come from the gateway only (gemini: Google One AI login; subq: API key). */
+export type GatewayOnlyTool = "gemini" | "subq";
 export type ToolName = "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode";
 
 export interface Identity {
@@ -228,36 +230,6 @@ export interface SpendGuardResponse {
   recentKills: SpendGuardKillRecord[];
 }
 
-/* herdr metadata bridge */
-
-export interface HerdrBridgePane {
-  paneId: string;
-  agent?: string;
-  agentStatus?: string;
-  tool?: string;
-  identity?: string;
-  title?: string;
-  session?: number;
-  week?: number;
-  month?: number;
-  summary?: string;
-}
-
-export type HerdrBridgeState = "disabled" | "idle" | "pending" | "active";
-
-export interface HerdrBridgeResponse {
-  ok: true;
-  state: HerdrBridgeState;
-  running: boolean;
-  config: { enabled: boolean; intervalS: number; categories: string[]; push: boolean };
-  herdrVersion?: string;
-  pendingReason?: string;
-  panes: HerdrBridgePane[];
-  lastCycleAt: string | null;
-  lastPushAt: string | null;
-  lastError: string | null;
-}
-
 /* Identities */
 
 export interface IdentityDto extends Identity {
@@ -289,7 +261,7 @@ export interface RetireResultDto extends RegistryDto {
 
 export interface RegistryDto {
   /** `gemini` is a gateway-only provider: no wrapper, so its row is read-only. */
-  toolName: ToolName | "gemini";
+  toolName: ToolName | GatewayOnlyTool;
   /** True when the identities come from the gateway member store and wrapper actions do not apply. */
   readOnly?: true;
   path: string;
@@ -310,7 +282,7 @@ export interface AddGatewayIdentityBody {
 }
 
 export interface AddGatewayIdentityResponse {
-  tool: "claude" | "codex" | "gemini";
+  tool: "claude" | "codex" | GatewayOnlyTool;
   identity: { name: string; label: string; description?: string; configDir: string };
   pool?: string;
   registryVersion: number;
@@ -451,7 +423,7 @@ export interface LimitHold {
 
 export interface ToolLimitResult {
   /** `gemini` (Google One AI Ultra) has no wrapper: its rows come from the gateway only. */
-  toolName: ToolName | "gemini";
+  toolName: ToolName | GatewayOnlyTool;
   /** The upstream provider these windows belong to — the grouping key for
    * provider-first views. A multi-provider client (pi, opencode) answers for
    * several providers from one identity, one result per provider. */
@@ -990,7 +962,7 @@ export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | 
 
 export interface AuthEntry {
   /** "gemini" is the Google One AI (Antigravity) login of an identity. */
-  toolName: ToolName | "gemini";
+  toolName: ToolName | GatewayOnlyTool;
   identity: string;
   kind: AuthKind;
   state: AuthState;
@@ -1021,7 +993,7 @@ export type LoginFlowStatus =
 
 export interface LoginFlow {
   flowId: string;
-  toolName: ToolName | "gemini";
+  toolName: ToolName | GatewayOnlyTool;
   identity: string;
   status: LoginFlowStatus;
   mode: "pty" | "pipes" | "oauth";
@@ -1261,11 +1233,15 @@ export interface ResetLogResponse {
   configured?: boolean;
 }
 
+/** Each filter below is a comma list: a row matches any item. */
 export interface ResetLogQuery {
+  /** Bare identity names. */
   identity?: string;
-  provider?: ResetLogProvider;
-  trigger?: ResetLogTrigger;
-  outcome?: ResetLogOutcome;
+  /** `<provider>.<identity>` tokens. */
+  account?: string;
+  provider?: string;
+  trigger?: string;
+  outcome?: string;
   /** First instant, ICT day start: `<date>T00:00:00+07:00`. */
   from?: string;
   /** Last instant, ICT day end: `<date>T23:59:59.999+07:00`. */

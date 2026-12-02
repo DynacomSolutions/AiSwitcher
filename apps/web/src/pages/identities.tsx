@@ -24,7 +24,7 @@ import { activeFilterCount, effectiveProviders } from "@/features/accounts/view"
 import { IdentityView, PoolsView, ProviderView, ViewSkeleton, type ViewProps } from "@/features/accounts/views";
 import { canAddGatewayIdentity } from "@/lib/gateway-identity";
 import { useUrlState, writeUrlState } from "@/lib/url-state";
-import type { ToolName } from "@/types/api";
+import type { GatewayOnlyTool, ToolName } from "@/types/api";
 
 const VIEW_OPTIONS = ACCOUNT_VIEWS.map((value) => ({ value, label: ACCOUNT_VIEW_LABELS[value] }));
 const STATUS_OPTIONS: MultiOption[] = ACCOUNT_STATUSES.map((value) => ({ value, label: ACCOUNT_STATUS_LABELS[value] }));
@@ -43,7 +43,7 @@ export function IdentitiesPage() {
   const search = kept.size > 0 ? `?${kept.toString()}` : "";
   const navigate = useNavigate();
   const narrow = useIsNarrow();
-  const [state, setState] = useUrlState(accountsSchema);
+  const [state, setState] = useUrlState(accountsSchema, { canonical: true });
   const data = useAccounts();
   const [creating, setCreating] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -59,7 +59,7 @@ export function IdentitiesPage() {
   // The Gemini registry is read-only for the wrapper actions, but the console adds Gemini accounts to its own registry.
   const gatewayRegistries = data.registries.filter((r) => canAddGatewayIdentity(r.toolName));
   const firstWrapped = (filters.provider.find((p) => wrappedTools.includes(p as ToolName)) ?? wrappedTools[0] ?? "claude") as ToolName;
-  const firstGateway = (filters.provider.find((p) => gatewayRegistries.some((r) => r.toolName === p)) ?? gatewayRegistries[0]?.toolName ?? "claude") as ToolName | "gemini";
+  const firstGateway = (filters.provider.find((p) => gatewayRegistries.some((r) => r.toolName === p)) ?? gatewayRegistries[0]?.toolName ?? "claude") as ToolName | GatewayOnlyTool;
 
   // An unknown provider in the address (an old link, a hand edit) reads as "all providers". Once every read has answered,
   // the address is corrected with history replace. Until then a provider that only a slow read names stays in it.

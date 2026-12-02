@@ -199,6 +199,8 @@ export const BROWSER_CLIENTS: Record<BrowserTool, BrowserClient[]> = {
   zai: [crush, { kind: "relay", id: "zcode", provider: "zai", agentIds: ["zcode"] }, { kind: "relay", id: "glm-acp-agent", provider: "zai", agentIds: ["glm-acp-agent"] }],
   opencode: [opencode],
   gemini: [agy],
+  // SubQ has no browser client: it is an API-key provider with no CLI of its own.
+  subq: [],
 };
 
 export const fileClients = (tool: BrowserTool): FileClient[] => BROWSER_CLIENTS[tool].filter((c): c is FileClient => c.kind === "file");

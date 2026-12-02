@@ -2688,7 +2688,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const contentType = up.headers.get("content-type") ?? "";
   const sideFed = publicCall !== undefined && !refused && up.status < 400 && publicFrameOf(publicCall.method, url.search) !== "sse";
   // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
-  const tap = new UsageTap(adapter.usageStyle(style), sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType);
+  const tap = new UsageTap(adapter.usageStyle(style, rest), sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType);
   if (sideFed) {
     sideTap = (chunk) => tap.write(chunk);
     for (const chunk of pendingTap.splice(0)) tap.write(chunk);

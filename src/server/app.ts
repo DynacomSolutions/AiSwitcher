@@ -15,7 +15,6 @@ import { ConsoleEvents } from "./console-events.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import { type AuthRefreshScheduler, type RefreshStatusDto } from "./auth-refresh.ts";
 import { type SpendGuardScheduler } from "./spend-guard.ts";
-import { type HerdrBridgeScheduler } from "./herdr-bridge.ts";
 import { claudeSchedulerView, type ClaudeSwapStatusDto } from "./claude-swap-auto.ts";
 import type { PoolSwapStatusDto } from "../identities/pool/scheduler.ts";
 import { poolStatus } from "../identities/claude-swap-ops.ts";
@@ -28,6 +27,7 @@ import type { AgentInfoDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManag
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
+import { subqAuthEntries } from "./subq-auth.ts";
 import { accountKey, collectAccounts } from "../identities/account-info.ts";
 import { invalidateLimitsCache, runScanIsolated, scanTimeoutAboveTokscale } from "./workers.ts";
 import { loadGatewayModelUsage, loadGatewayUsage, loadGatewayUsageHistory, type PoolMembership, type GatewayModelUsageView, type GatewayUsageHistoryView, type GatewayUsageView } from "../gateway/usage-view.ts";
@@ -51,6 +51,7 @@ import {
   gatewayRetireIdentity,
   gatewayUnretireIdentity,
   gatewayUpdateIdentity,
+  gatewayWriteSubqKey,
   gatewayWriteZaiKey,
   listGatewayRegistries,
   refuseConsoleRefresh,
@@ -112,9 +113,6 @@ export interface ConsoleAppDeps extends GuardDeps {
   /** Daemon-side spend guard (breach killer + cache writer); absent in
    * bare-app tests, where /api/spend-guard answers 503. */
   spendGuard?: SpendGuardScheduler;
-  /** Daemon-side herdr metadata bridge (per-pane limit tokens); absent in
-   * bare-app tests, where /api/herdr-bridge answers 503. */
-  herdrBridge?: HerdrBridgeScheduler;
   /** Daemon-side claude swap auto scheduler; absent in bare-app tests. */
   claudeSwap?: { status(): Promise<ClaudeSwapStatusDto | PoolSwapStatusDto> };
   /** Daemon-managed per-identity login flows; absent in bare-app tests. */
@@ -385,13 +383,6 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/spend-guard", (c) => {
     if (!deps.spendGuard) throw new HttpError(503, "spend guard scheduler not running");
     return c.json(deps.spendGuard.status());
-  });
-
-  /* --------------------------- herdr metadata bridge ------------------------ */
-
-  app.get("/api/herdr-bridge", (c) => {
-    if (!deps.herdrBridge) throw new HttpError(503, "herdr bridge scheduler not running");
-    return c.json(deps.herdrBridge.status());
   });
 
   /* ------------------------------ AIS Browser ------------------------------ */
@@ -836,7 +827,21 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const status = await authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal);
     // Google One AI logins are not a tool config: their rows come from the member store. A read problem leaves them out.
     const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
-    return c.json({ ...status, entries: [...status.entries, ...gemini] });
+    // SubQ API keys are not a tool config either: one row per identity of the SubQ registry. A read problem leaves them out.
+    const subq = await subqAuthEntries().catch(() => []);
+    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq] });
+  });
+
+  // SubQ (API key, no CLI): write-only. The key becomes an encrypted row of the gateway store and is never echoed. SubQ exists in gateway
+  // mode only: a console without the gateway store has nowhere to keep a SubQ identity.
+  app.post("/api/auth/subq-key", async (c) => {
+    const body = (await c.req.json().catch(() => {
+      throw new HttpError(400, "request body must be valid JSON");
+    })) as { identity?: unknown; apiKey?: unknown } | null;
+    if (!body || typeof body !== "object") throw new HttpError(400, "request body must be a JSON object");
+    const identity = requireString(body.identity, "identity");
+    if (!(await gatewayMode())) throw new HttpError(409, "SubQ keys are kept in the gateway credential store: this console is not in gateway mode");
+    return c.json(await gatewayWriteSubqKey(identity, typeof body.apiKey === "string" ? body.apiKey : "", gw));
   });
 
   app.post("/api/auth/zai-key", async (c) => {

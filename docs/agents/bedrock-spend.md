@@ -139,5 +139,5 @@ Decisions are final by design; the reasoning is recorded here.
   the same AWS account is invisible until Cost Explorer reports it; the
   blend covers that gap, but at AWS's reporting lag. And kill coverage
   extends only to wrapped sessions discoverable in /proc (Linux-only
-  attribution via the marker env var, same shape as the herdr detection).
+  attribution via the marker env var).
 

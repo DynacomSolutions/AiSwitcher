@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { parseUrlState, writeUrlState, type UrlSchema, type UrlState } from "./url-state-core";
@@ -7,8 +7,29 @@ export * from "./url-state-core";
 
 export type UrlStatePatch<S extends UrlSchema> = Partial<UrlState<S>> | ((current: UrlState<S>) => Partial<UrlState<S>>);
 
-/** The state of a schema in the query string. `schema` must be a module constant. */
-export function useUrlState<S extends UrlSchema>(schema: S): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
+/**
+ * The address with its list keys in canonical form (sorted, no repeats, no unknown items). Every other key stays as the user
+ * or a redirect wrote it, also when it equals its default: a value that is still valid is not this hook's to remove.
+ */
+function canonicalLists<S extends UrlSchema>(schema: S, state: UrlState<S>, params: URLSearchParams): URLSearchParams {
+  const written = writeUrlState(schema, state, params);
+  const out = new URLSearchParams(params);
+  for (const [key, field] of Object.entries(schema)) {
+    if (!Array.isArray(field.default)) continue;
+    const value = written.get(key);
+    if (value === null) out.delete(key);
+    else out.set(key, value);
+  }
+  return out;
+}
+
+/**
+ * The state of a schema in the query string. `schema` must be a module constant.
+ * With `canonical`, an address whose list keys are not canonical (an unknown list item, another order, a repeat) is rewritten
+ * once with history replace. Other keys stay as written.
+ */
+export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical?: boolean } = {}): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
+  const canonical = options.canonical === true;
   const [params, setParams] = useSearchParams();
   const text = params.toString();
   // Parse only when the query string changes.
@@ -18,6 +39,11 @@ export function useUrlState<S extends UrlSchema>(schema: S): [UrlState<S>, (patc
   // clicks) must not write over a newer query with its own stale copy of it.
   const latest = useRef(text);
   latest.current = text;
+  useEffect(() => {
+    if (!canonical) return;
+    const written = canonicalLists(schema, state, new URLSearchParams(text)).toString();
+    if (written !== text) setParams(new URLSearchParams(written), { replace: true });
+  }, [canonical, schema, state, text, setParams]);
   const update = useCallback(
     (patch: UrlStatePatch<S>) => {
       const previous = new URLSearchParams(latest.current);

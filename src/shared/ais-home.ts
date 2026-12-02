@@ -118,12 +118,6 @@ export function aisCacheDir(home: string = homedir()): string {
   return join(aisHome(home), "cache");
 }
 
-/** Last tab label AIS set automatically per Herdr tab id, so a resumed or
- * second session in the same tab keeps updating it. */
-export function aisHerdrTabLabelsPath(home: string = homedir()): string {
-  return join(aisHome(home), "herdr-tab-labels.json");
-}
-
 /** Machine-local operational state that is neither a cache (safe to delete)
  * nor config: append-only ledgers and similar history. Currently the
  * claude-swap event ledger. */
@@ -157,4 +151,13 @@ export function aisClaudeSwapLedgerPath(home: string = homedir()): string {
 /** Per-tool swap pool ledger: `<tool>-swap.jsonl` (claude keeps its historical name). */
 export function aisSwapLedgerPath(tool: string, home: string = homedir()): string {
   return join(aisStateDir(home), `${tool}-swap.jsonl`);
+}
+
+/**
+ * Where a gateway replica keeps the SubQ account registry: an `identities.json` of the accounts that the Console added for SubQ
+ * (`POST /api/gateway/identities/subq`). Like the Gemini registry it lives in the gateway credential store only (row kind `derived`,
+ * path `.ais/subq/identities.json`); a replica writes the row here and the gateway reads its members from it.
+ */
+export function aisSubqRegistryPath(home: string = homedir()): string {
+  return join(aisHome(home), "subq", "identities.json");
 }

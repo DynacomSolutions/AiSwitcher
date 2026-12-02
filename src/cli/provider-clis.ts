@@ -72,6 +72,9 @@ export const PROVIDER_CLIS: Record<GatewayProvider, readonly ProviderCli[]> = {
       podArgs: { version: "ZCODE_ACP_SERVER_VERSION" },
     },
   ],
+  // SubQ ships no CLI of its own (its docs configure OpenCode and VS Code with a custom OpenAI-compatible endpoint). Its CLI is
+  // OpenCode, so the `opencode` shim and `ais upgrade opencode` carry it. No pod launches it.
+  subq: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: {} }],
   // The Gemini CLI is deprecated: the Antigravity CLI (`agy`) is the Gemini client (docs/agents/gateway.md, "Gemini").
   gemini: [
     {

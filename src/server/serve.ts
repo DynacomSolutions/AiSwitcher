@@ -7,7 +7,6 @@ import { createApp, createWidgetService } from "./app.ts";
 import { parseWidgetsLinkBase, parseWidgetsPort, widgetsListenerFetch } from "./widgets.ts";
 import { AuthRefreshScheduler, parseRefreshIntervalMs } from "./auth-refresh.ts";
 import { loadSpendGuardConfig, SpendGuardScheduler } from "./spend-guard.ts";
-import { loadHerdrBridgeConfig, HerdrBridgeScheduler } from "./herdr-bridge.ts";
 import { PoolSwapScheduler } from "../identities/pool/scheduler.ts";
 import { allAdapters } from "../identities/pool/registry.ts";
 import { LoginFlowManager } from "./login-flows.ts";
@@ -19,7 +18,7 @@ import { ensureUsableCwd } from "../shared/exec.ts";
 import type { ConsoleAppDeps } from "./app.ts";
 import { runScanIsolated, stopScanWorkers, stopUsageSnapshotSampler, warmUsageCaches } from "./workers.ts";
 import type { ResetExpiryNotifier } from "./reset-expiry-push.ts";
-import { isAisLive, isLiveImageUser, noteLiveFeatureDisabled } from "../shared/live-mode.ts";
+import { isAisLive, isLiveImageUser } from "../shared/live-mode.ts";
 import { warmLimitsThenReady } from "./limits-warm.ts";
 import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { ServerLifecycle, stopServerAfterDrain, trackResponseBody } from "./lifecycle.ts";
@@ -105,23 +104,6 @@ export function parseAllowedHosts(raw: string | undefined): ReadonlySet<string> 
   );
 }
 
-export function shouldStartHerdrBridge(env: NodeJS.ProcessEnv = process.env): boolean {
-  return !isAisLive(env) && env.AIS_HERDR_BRIDGE !== "0";
-}
-
-export async function startHerdrBridgeIfAllowed(
-  env: NodeJS.ProcessEnv,
-  create: () => Promise<{ start: () => void }>,
-  note: (line: string) => void = console.error,
-): Promise<boolean> {
-  if (!shouldStartHerdrBridge(env)) {
-    if (isAisLive(env)) noteLiveFeatureDisabled("herdr report-metadata bridge", note);
-    return false;
-  }
-  (await create()).start();
-  return true;
-}
-
 export function assertConsoleUserAllowed(
   env: NodeJS.ProcessEnv = process.env,
   username?: () => string,
@@ -179,17 +161,6 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     spendGuard.start();
   }
 
-  // Daemon-side herdr metadata bridge: per-pane AIS limit tokens for
-  // herdr's sidebar, via `herdr pane report-metadata --token $ais_*=...`
-  // (CALL only; never signals or restarts any herdr process). Interval and
-  // categories come from the machine-local herdr-bridge.json;
-  // AIS_HERDR_BRIDGE=0 opts the daemon out entirely.
-  let herdrBridge: HerdrBridgeScheduler | undefined;
-  await startHerdrBridgeIfAllowed(process.env, async () => {
-    herdrBridge = new HerdrBridgeScheduler({ config: await loadHerdrBridgeConfig() });
-    return herdrBridge;
-  });
-
   // Daemon-side swap pools: automatic limit-triggered credential swap for
   // pools with auto on, over every tool with a registered pool adapter.
   // AIS_CLAUDE_SWAP=0 (claude) or AIS_POOL_SWAP_<TOOL>=0 opts that tool out
@@ -228,7 +199,6 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     allowedHosts: parseAllowedHosts(process.env.AIS_WEB_ALLOWED_HOSTS),
     authRefresh: scheduler,
     ...(spendGuard ? { spendGuard } : {}),
-    ...(herdrBridge ? { herdrBridge } : {}),
     ...(claudeSwap ? { claudeSwap } : {}),
     ...(resetExpiryPush ? { resetExpiryPush } : {}),
     loginFlows,
@@ -337,7 +307,6 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       consoleEvents.abort();
       scheduler.stop();
       spendGuard?.stop();
-      herdrBridge?.stop();
       claudeSwap?.stop();
       resetExpiryPush?.stop();
       loginFlows.stop();
@@ -365,7 +334,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
     }
   }
 
-  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); herdrBridge?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); geminiLogins.stop(); void widgetsServer?.stop(true); server.stop(true); } };
+  return { port: server.port ?? port, token, stop: () => { consoleEvents.abort(); stopUsageSnapshotSampler(); scheduler.stop(); spendGuard?.stop(); claudeSwap?.stop(); resetExpiryPush?.stop(); loginFlows.stop(); geminiLogins.stop(); void widgetsServer?.stop(true); server.stop(true); } };
 }
 
 /** Starts the widgets-only listener when AIS_WIDGETS_PORT is valid. A bad value logs an error and starts nothing; the main server is not affected. */

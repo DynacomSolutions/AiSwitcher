@@ -4,7 +4,7 @@ import type { ToolConfig } from "../identities/types.ts";
 import { launchThenStartBackgroundSync, startBackgroundProfileSync } from "../sync/background.ts";
 import { registerSession, unregisterSession } from "../sync/session-registry.ts";
 import { markUsageSnapshotDirty, usageSnapshotTargetKey } from "../cli/usage/snapshot-dirty.ts";
-import { aisHerdrTabLabelsPath, aisStateDir } from "./ais-home.ts";
+import { aisStateDir } from "./ais-home.ts";
 import { isOnline } from "./connectivity.ts";
 import { darwinExe, darwinProc } from "./darwin-proc.ts";
 import {
@@ -14,11 +14,9 @@ import {
   spawnReal,
   withUsableCwd,
 } from "./exec.ts";
-import { readHerdrChatTitle, type HerdrChatTool } from "./herdr-chat-source.ts";
-import { HerdrTabTitleWatcher } from "./herdr-tab-title.ts";
 
 /**
- * In-session work (profile-sync registration, Herdr tab titles, post-exit sync)
+ * In-session work (profile-sync registration, post-exit sync)
  * used to run inside the wrapper, which therefore had to stay alive as the
  * real tool's parent for the whole session. When a wrapper died (a JSC GC
  * crash on 2026-10-14) the tool was orphaned with the terminal in an
@@ -29,8 +27,6 @@ import { HerdrTabTitleWatcher } from "./herdr-tab-title.ts";
 
 export const SIDECAR_ARG = "__session-sidecar";
 export const SIDECAR_SPEC_ENV = "AIS_SESSION_SIDECAR_SPEC";
-/** The title uses about 64 characters; this only bounds the env var (one string holds ~128 KiB). */
-export const MAX_PROMPT_BYTES = 1024;
 /** The fallback log is truncated when it grows past this. */
 export const MAX_LOG_BYTES = 1024 * 1024;
 const EXEC_WAIT_MS = 3_000;
@@ -49,7 +45,6 @@ export interface SessionSpec {
   cwd: string;
   /** Start a background sync once the real tool is launched (not for nested launches). */
   syncAtLaunch: boolean;
-  title?: { tool: HerdrChatTool; initialPrompt?: string };
 }
 
 export interface RealLaunch {
@@ -120,7 +115,7 @@ async function waitForExec(spec: SessionSpec): Promise<void> {
 }
 
 export interface SessionWork {
-  /** Stops the title watcher, then does the post-exit sync (scoped push, or a full sync). */
+  /** Does the post-exit sync (scoped push, or a full sync). */
   stop(): Promise<void>;
 }
 
@@ -166,23 +161,9 @@ export async function startSessionWork(cfg: ToolConfig, spec: SessionSpec, deps:
       registered = true;
     } catch { /* registration is best-effort; the post-exit sync still runs */ }
   }
-  const titleWatcher = spec.title
-    ? new HerdrTabTitleWatcher({
-        agent: cfg.realBinaryName,
-        tool: spec.title.tool,
-        configDir: spec.configDirValue,
-        cwd: spec.cwd,
-        ...(spec.title.initialPrompt !== undefined ? { initialPrompt: spec.title.initialPrompt } : {}),
-        readTitle: readHerdrChatTitle,
-        statePath: aisHerdrTabLabelsPath(),
-        pid: spec.pid,
-      })
-    : undefined;
-  await titleWatcher?.start();
   return {
     async stop() {
       markDirty();
-      titleWatcher?.stop();
       if (registered) unregisterSession(spec.pid, spec.startTime, ...(deps.registryDir ? [deps.registryDir] : []));
       if (spec.identity) {
         // Always perform one final pull/merge/push: SQLite databases are
@@ -319,12 +300,8 @@ export async function launchWithSession(
   const launch: RealLaunch = real.env[IDENTITY_SESSION_MARKER]
     ? { ...real, env: { ...real.env, [IDENTITY_SESSION_TOOL_MARKER]: cfg.toolName } }
     : real;
-  const title = spec.title?.initialPrompt === undefined
-    ? spec.title
-    : { ...spec.title, initialPrompt: spec.title.initialPrompt.slice(0, MAX_PROMPT_BYTES) };
   const full: SessionSpec = {
     ...spec,
-    ...(title ? { title } : {}),
     toolName: cfg.toolName,
     pid: process.pid,
     ...(procStartTime(process.pid) ? { startTime: procStartTime(process.pid) as string } : {}),

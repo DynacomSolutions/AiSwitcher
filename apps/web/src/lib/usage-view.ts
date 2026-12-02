@@ -1,6 +1,6 @@
 import { expandSelection, type AccountTree } from "./account-tree";
 import { isReportableModel } from "./model-id";
-import { enumField, listField, numberEnumField, type UrlField } from "./url-state-core";
+import { enumField, sortedListField, numberEnumField, type UrlField } from "./url-state-core";
 import {
   bucketStart, filterCube, identityKey, modelOptions, totalsByModel, totalsOf,
   type BucketGranularity, type CubeFilter, type CubeRow, type CubeTotals, type DecodedCube,
@@ -33,11 +33,11 @@ export function dayField(): UrlField<string> {
  * the tree tokens. `from` and `to` are the visible bucket range of the chart. The tab is a path segment, not here.
  */
 export const USAGE_SCHEMA = {
-  provider: listField(),
-  identity: listField(),
-  pool: listField(),
-  model: listField(),
-  app: listField(),
+  provider: sortedListField(),
+  identity: sortedListField(),
+  pool: sortedListField(),
+  model: sortedListField(),
+  app: sortedListField(),
   since: numberEnumField([7, 30, 90, 0] as const, 0),
   g: enumField(GRANULARITIES, "day"),
   metric: enumField(METRICS, "tokens"),
