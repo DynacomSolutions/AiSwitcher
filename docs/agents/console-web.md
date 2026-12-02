@@ -78,6 +78,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   static server marks only Vite's hashed `/assets/` as immutable; every other file (index.html, sw.js, the manifest,
   icons) is `no-cache` so installs pick up new releases. Static files sit outside the `/api` guard, so the browser can
   fetch the manifest and worker without the token.
+- Gateway page (`pages/gateway.tsx`, pure logic in `features/gateway/model.ts`, no react import): level 1 is one row per app (consumer) from `consumers[]`, level 2 is the key list of the open app, at route `/gateway/<app>` (history push). Filters `provider`, `state` (empty means active), `q` and `sort` are URL state (history replace). A key the `consumers` array does not list still shows under its own `consumer`. The key edit form has an "App" field (placeholder is the current app); it can be replaced, never cleared. A pin key links to `/identities/<provider>/<identity>`; a pool key names no pool in the API, so it links to `/identities?provider=<provider>`. "App" is the consumer, "Key" is the API `name`.
 - Reset log: `GET /api/logs/resets` (`src/server/gateway-reset-log.ts`) is a read-only proxy of the gateway `GET /reset-log`. It checks the query with `parseResetLogQuery`, passes only known keys and answers an empty page when no gateway admin is set. The console sends `X-AIS-Actor: console` on reset calls so the gateway row names the console. Contract in `docs/API.md`; design in `docs/agents/gateway.md`.
 - Reset-expiry push (`src/server/reset-expiry-push.ts`, `src/server/web-push.ts`): the worker also handles `push` and
   `notificationclick` (still no Cache API). Web Push is implemented with `node:crypto` only (RFC 8291 aes128gcm, RFC 8292
@@ -132,6 +133,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   with no known name keeps `route: "pool"` and `pool: null` and adds the note `pool name unknown for <app>`; an
   unreadable registry adds a note; neither fails the count. The old rule `pinned ? null : app.name` stays only in the reset log
   (`src/gateway/account.ts`), where the row names the app on purpose. Padding rows for a cut session list stop at 200.
+- Usage day cube (2 Dec 2026): `GET /api/usage/series` gives rows by day, provider, identity, pool, app, consumer, model and source, so the page can filter exactly on the client (the old model filter kept a whole series when any entry had the model). It shares the `/api/usage` sources and refresh path through the SSE topic `usage-series`, with an `ETag`, `If-None-Match` and gzip. A page uses `apps/web/src/lib/usage-cube.ts` (pure, no React) to decode, filter, bucket and total. It leaves `noModelLabel` out of model filters and never adds `costKind` estimate to real. Contract: docs/API.md "Usage series"; reasons: usage-tokscale.md.
 - Usage chart (owner fault 1 Dec): the stacked chart and its tooltip list every real provider by name. `buildBuckets` in `apps/web/src/lib/usage-period.ts` has no top-N cut and no `other` key, and bucket totals equal the sum of the providers. Every provider keeps its own colour (palette, then generated hues). The by-project table keeps its 25-row view with a "Show all" button: it is a table, not a provider bucket.
 - Sessions page (owner fault 30 Nov): the console pod's identity folders hold no transcript of agent pods on other nodes (their
   `CLAUDE_CONFIG_DIR` is a hostPath of THEIR node), and agent pods run on six nodes, so a console mount cannot reach them. `GET
@@ -221,3 +223,5 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `ViewSwitch`); each has a skeleton with the same frame. Account filters use the tokens `identity=<provider>.<name>` and
   `pool=<provider>.<name>` (`lib/account-tree.ts`; a fully selected pool is one pool token). Pages load with `React.lazy`.
   The type scale tokens (`text-title`, `text-section`, `text-body`, `text-meta`, `text-caption`; minimum 12 px) live in `index.css`.
+
+- Local Models (owner decision, 2 Dec 2026): the web console has no Local Models page. `/local-models` and `/local-models/*` redirect (replace) to `/`. The CLI (`ais local`) and the TUI keep it, so `GET /api/local-models` stays (TUI only).

@@ -1,7 +1,8 @@
 import type * as React from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, KeyRound } from "lucide-react";
+import { Check, Copy, KeyRound, Search } from "lucide-react";
 import { useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
@@ -19,31 +20,29 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DataTable, FilterBar, MultiSelect, type DataColumn } from "@/components/data";
+import {
+  GATEWAY_SORTS,
+  GATEWAY_SORT_LABELS,
+  GATEWAY_STATES,
+  gatewaySchema,
+  groupApps,
+  parseConsumerInput,
+  providerOptions,
+  sortRows,
+  targetHref,
+  type AppRow,
+  type GatewaySort,
+} from "@/features/gateway/model";
+import { useUrlState } from "@/lib/url-state";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { qk, useGatewayAppsQuery } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import type { GatewayAppDto, GatewayAppPatch, GatewayRotateResult } from "@/types/api";
-
-function TargetCell({ app }: { app: GatewayAppDto }) {
-  if (app.target.kind === "pin") {
-    return (
-      <span className="text-xs">
-        pin: <span className="font-mono">{app.target.identity}</span>
-      </span>
-    );
-  }
-  return (
-    <span className="text-xs">
-      pool: <span className="text-muted-foreground">all {app.provider} identities</span>
-    </span>
-  );
-}
 
 function usage(value: number | null): string {
   return value === null ? "-" : formatTokens(value);
@@ -51,6 +50,8 @@ function usage(value: number | null): string {
 
 function EditDialog({ app, defaultReserve, onClose }: { app: GatewayAppDto; defaultReserve: number; onClose: () => void }) {
   const qc = useQueryClient();
+  const [consumer, setConsumer] = useState("");
+  const consumerCheck = parseConsumerInput(consumer, app.consumer);
   const [reserve, setReserve] = useState(app.reservePercent !== undefined ? String(app.reservePercent) : "");
   const [models, setModels] = useState((app.models ?? []).join(", "));
   const [daily, setDaily] = useState(app.dailyTokens !== undefined ? String(app.dailyTokens) : "");
@@ -58,17 +59,19 @@ function EditDialog({ app, defaultReserve, onClose }: { app: GatewayAppDto; defa
     mutationFn: (patch: GatewayAppPatch) => api.updateGatewayApp(app.name, patch),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.gatewayApps });
-      toast.success("App updated", { description: app.name });
+      toast.success("Key updated", { description: app.name });
       onClose();
     },
     onError: (error) => toast.error("Update failed", { description: error.message }),
   });
   const submit = () => {
+    if (consumerCheck.error) return;
     const list = models
       .split(/[\s,]+/)
       .map((m) => m.trim())
       .filter(Boolean);
     mutation.mutate({
+      ...(consumerCheck.value !== undefined ? { consumer: consumerCheck.value } : {}),
       reservePercent: reserve.trim() === "" ? null : Number(reserve),
       models: list.length === 0 ? null : list,
       dailyTokens: daily.trim() === "" ? null : Number(daily.replace(/[_,\s]/g, "")),
@@ -78,7 +81,7 @@ function EditDialog({ app, defaultReserve, onClose }: { app: GatewayAppDto; defa
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Edit {app.name}</DialogTitle>
+          <DialogTitle>Edit key {app.name}</DialogTitle>
           <DialogDescription>Leave a field empty to use the default (no model limit, no daily cap, reserve {defaultReserve}%).</DialogDescription>
         </DialogHeader>
         <form
@@ -88,6 +91,13 @@ function EditDialog({ app, defaultReserve, onClose }: { app: GatewayAppDto; defa
             submit();
           }}
         >
+          <div className="space-y-1.5">
+            <Label htmlFor="gw-consumer">App (the group this key belongs to)</Label>
+            <Input id="gw-consumer" placeholder={`${app.consumer} (current)`} value={consumer} onChange={(e) => setConsumer(e.target.value)} aria-invalid={consumerCheck.error ? true : undefined} />
+            <p className={consumerCheck.error ? "text-caption text-destructive" : "text-caption text-muted-foreground"}>
+              {consumerCheck.error ?? "An app cannot be cleared, only replaced. Leave empty to keep the current app."}
+            </p>
+          </div>
           <div className="space-y-1.5">
             <Label htmlFor="gw-reserve">Reserve (% of each identity's limit apps may use, 1 to 100)</Label>
             <Input id="gw-reserve" inputMode="numeric" placeholder={`${defaultReserve} (default)`} value={reserve} onChange={(e) => setReserve(e.target.value)} />
@@ -104,7 +114,7 @@ function EditDialog({ app, defaultReserve, onClose }: { app: GatewayAppDto; defa
             <Button type="button" variant="ghost" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={mutation.isPending}>
+            <Button type="submit" disabled={mutation.isPending || consumerCheck.error !== undefined}>
               {mutation.isPending ? "Saving..." : "Save"}
             </Button>
           </DialogFooter>
@@ -162,17 +172,17 @@ function RevokeDialog({ app, onClose }: { app: GatewayAppDto; onClose: () => voi
     mutationFn: () => api.revokeGatewayApp(app.name),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: qk.gatewayApps });
-      toast.success("App revoked", { description: app.name });
+      toast.success("Key revoked", { description: app.name });
       onClose();
     },
     onError: (error) => toast.error("Revoke failed", { description: error.message }),
   });
   return (
     <ConfirmDialog
-      title={`Revoke ${app.name}?`}
+      title={`Revoke key ${app.name}?`}
       description={
         <>
-          Every token of <span className="font-mono text-xs">{app.name}</span> stops working at once and the app cannot be re-enabled. To
+          Every token of key <span className="font-mono text-xs">{app.name}</span> stops working at once and the app cannot be re-enabled. To
           use it again, add it anew with <span className="font-mono text-xs">ais gateway app add</span>.
         </>
       }
@@ -197,7 +207,7 @@ function RotateDialog({ app, onClose, onRotated }: { app: GatewayAppDto; onClose
   });
   return (
     <ConfirmDialog
-      title={`Rotate the token of ${app.name}?`}
+      title={`Rotate the token of key ${app.name}?`}
       description={
         <>
           A new token is minted and written to Secret <span className="font-mono text-xs">ais-gateway-{app.name}</span> in{" "}
@@ -263,30 +273,228 @@ function NewTokenDialog({ result, onClose }: { result: GatewayRotateResult; onCl
 
 type Pending = { kind: "edit" | "rotate" | "revoke"; app: GatewayAppDto } | null;
 
+type Actions = { onAction: (kind: "edit" | "rotate" | "revoke", app: GatewayAppDto) => void };
+
+function TokenList({ app }: { app: GatewayAppDto }) {
+  if (app.tokens.length === 0) return <span className="text-meta text-muted-foreground">none</span>;
+  return (
+    <ul className="space-y-0.5 text-left">
+      {app.tokens.map((t) => (
+        <li key={t.prefix} className="flex flex-wrap items-center gap-x-1.5 text-caption">
+          <KeyRound className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="font-mono">{t.prefix}…</span>
+          {t.createdAt ? <RelativeTime iso={t.createdAt} className="text-muted-foreground" /> : null}
+          {t.expiresAt ? (
+            <span className="text-muted-foreground">
+              {Date.parse(t.expiresAt) > Date.now() ? "expires " : "expired "}
+              <RelativeTime iso={t.expiresAt} />
+            </span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function TargetLink({ app }: { app: GatewayAppDto }) {
+  const link = "underline-offset-2 hover:underline";
+  if (app.target.kind === "pin") {
+    return (
+      <span className="text-meta">
+        identity{" "}
+        <Link to={targetHref(app)} className={`font-mono ${link}`} onClick={(e) => e.stopPropagation()}>
+          {app.target.identity}
+        </Link>
+      </span>
+    );
+  }
+  return (
+    <span className="text-meta">
+      pool:{" "}
+      <Link to={targetHref(app)} className={`text-muted-foreground ${link}`} onClick={(e) => e.stopPropagation()}>
+        all {app.provider} identities
+      </Link>
+    </span>
+  );
+}
+
+function keyColumns({ onAction }: Actions): DataColumn<GatewayAppDto>[] {
+  return [
+    {
+      key: "key",
+      header: "Key",
+      primary: true,
+      className: "w-48",
+      cell: (a) => (
+        <div>
+          <div className="font-mono text-meta">{a.name}</div>
+          <div className="text-caption text-muted-foreground">
+            ns <span className="font-mono">{a.namespace}</span>
+            {a.owner ? ` · ${a.owner}` : ""}
+          </div>
+        </div>
+      ),
+    },
+    { key: "provider", header: "Provider", className: "w-32", cell: (a) => <ProviderLabel provider={a.provider} /> },
+    { key: "target", header: "Target", className: "w-56", cell: (a) => <TargetLink app={a} /> },
+    { key: "tokens", header: "Tokens", className: "w-52", cell: (a) => <TokenList app={a} /> },
+    {
+      key: "reserve",
+      header: "Reserve",
+      numeric: true,
+      className: "w-24",
+      cell: (a) => (
+        <>
+          {a.effectiveReservePercent}%{a.reservePercent === undefined ? <span className="text-caption text-muted-foreground"> default</span> : null}
+        </>
+      ),
+    },
+    {
+      key: "cap",
+      header: "Daily cap",
+      numeric: true,
+      className: "w-24",
+      cell: (a) => (a.dailyTokens !== undefined ? formatTokens(a.dailyTokens) : <span className="text-muted-foreground">none</span>),
+    },
+    { key: "u1", header: "1 day", numeric: true, className: "w-20", cell: (a) => usage(a.usage1d) },
+    { key: "u7", header: "7 days", numeric: true, className: "w-20", cell: (a) => usage(a.usage7d) },
+    {
+      key: "state",
+      header: "State",
+      className: "w-24",
+      cell: (a) => (a.state === "active" ? <Badge variant="success">Active</Badge> : <Badge variant="muted">Revoked</Badge>),
+    },
+    {
+      key: "actions",
+      header: <span className="sr-only">Actions</span>,
+      cardLabel: null,
+      className: "w-56",
+      cell: (a) =>
+        a.state === "active" ? (
+          <div className="flex justify-end gap-1">
+            <Button variant="ghost" size="sm" className="min-h-10 text-meta md:min-h-8" onClick={() => onAction("edit", a)}>
+              Edit
+            </Button>
+            <Button variant="ghost" size="sm" className="min-h-10 text-meta md:min-h-8" onClick={() => onAction("rotate", a)}>
+              Rotate
+            </Button>
+            <Button variant="ghost" size="sm" className="min-h-10 text-meta text-destructive md:min-h-8" onClick={() => onAction("revoke", a)}>
+              Revoke
+            </Button>
+          </div>
+        ) : null,
+    },
+  ];
+}
+
+const APP_COLUMNS: DataColumn<AppRow>[] = [
+  {
+    key: "app",
+    header: "App",
+    primary: true,
+    cell: (r) => <span className="font-mono text-body">{r.name}</span>,
+  },
+  { key: "keys", header: "Keys", numeric: true, className: "w-20", cell: (r) => r.keys.length },
+  {
+    key: "providers",
+    header: "Providers",
+    className: "w-56",
+    cell: (r) => (
+      <div className="flex flex-wrap justify-end gap-x-3 gap-y-1 md:justify-start">
+        {r.providers.map((p) => (
+          <ProviderLabel key={p} provider={p} />
+        ))}
+      </div>
+    ),
+  },
+  { key: "u1", header: "1 day", numeric: true, className: "w-24", cell: (r) => usage(r.usage1d) },
+  { key: "u7", header: "7 days", numeric: true, className: "w-24", cell: (r) => usage(r.usage7d) },
+  {
+    key: "last",
+    header: "Last use",
+    className: "w-32",
+    cell: (r) => (r.lastUsedAt ? <RelativeTime iso={r.lastUsedAt} /> : <span className="text-muted-foreground">never</span>),
+  },
+];
+
+const SORT_OPTIONS = GATEWAY_SORTS.map((value) => ({ value, label: GATEWAY_SORT_LABELS[value] }));
+const STATE_OPTIONS = GATEWAY_STATES.map((value) => ({ value, label: value === "active" ? "Active" : "Revoked" }));
+
 export function GatewayPage() {
   const query = useGatewayAppsQuery();
-  const [showRevoked, setShowRevoked] = useState(false);
+  const { app: openApp } = useParams<{ app?: string }>();
+  const navigate = useNavigate();
+  const [search] = useSearchParams();
+  const [filters, setFilters] = useUrlState(gatewaySchema);
   const [pending, setPending] = useState<Pending>(null);
   const [rotated, setRotated] = useState<GatewayRotateResult | null>(null);
   const data = query.data;
   const defaultReserve = data?.defaultReservePercent ?? 100;
-  const revokedCount = data?.apps.filter((a) => a.state === "revoked").length ?? 0;
-  const apps = (data?.apps ?? []).filter((a) => showRevoked || a.state === "active");
+  const ready = data !== undefined && data.configured && !data.error && data.apps.length > 0;
+  const rows = ready ? sortRows(groupApps(data.apps, data.consumers, filters), filters.sort) : [];
+  const open = openApp === undefined ? undefined : rows.find((r) => r.name === openApp);
+  const activeCount = (filters.provider.length > 0 ? 1 : 0) + (filters.state.length > 0 ? 1 : 0) + (filters.q.trim() !== "" ? 1 : 0);
+  const suffix = search.toString() === "" ? "" : `?${search.toString()}`;
+  const toggle = (name: string) => navigate(`/gateway${name === openApp ? "" : `/${encodeURIComponent(name)}`}${suffix}`);
+  const columns = keyColumns({ onAction: (kind, app) => setPending({ kind, app }) });
+  const appColumns: DataColumn<AppRow>[] = [
+    {
+      ...APP_COLUMNS[0]!,
+      cell: (r) => (
+        <Link
+          to={`/gateway${r.name === openApp ? "" : `/${encodeURIComponent(r.name)}`}${suffix}`}
+          aria-expanded={r.name === openApp}
+          className="font-mono text-body underline-offset-2 hover:underline"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {r.name}
+        </Link>
+      ),
+    },
+    ...APP_COLUMNS.slice(1),
+  ];
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Gateway"
-        description="Apps that reach providers through the AIS gateway: targets, limits, tokens and usage."
+        description="Apps that reach providers through the AIS gateway. Each app has keys: targets, limits, tokens and usage."
         updatedAt={query.dataUpdatedAt}
       />
 
-      <p className="text-xs text-muted-foreground">
-        Existing tokens cannot be shown: the gateway keeps only each token's prefix and a hash. Rotate an app to get a new token, shown once.
+      <p className="text-meta text-muted-foreground">
+        Existing tokens cannot be shown: the gateway keeps only each token's prefix and a hash. Rotate a key to get a new token, shown once.
       </p>
 
+      <FilterBar
+        activeCount={activeCount}
+        onClear={() => setFilters({ provider: [], state: [], q: "" })}
+      >
+        <div className="relative w-56 shrink-0">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            aria-label="Search apps and keys"
+            placeholder="Search"
+            className="h-10 pl-8 md:h-9"
+            value={filters.q}
+            disabled={!ready}
+            onChange={(e) => setFilters({ q: e.target.value })}
+          />
+        </div>
+        <MultiSelect label="Provider" options={ready ? providerOptions(data.apps) : []} selected={filters.provider} onChange={(provider) => setFilters({ provider })} disabled={!ready} />
+        <MultiSelect label="State" allLabel="Active" options={STATE_OPTIONS} selected={filters.state} onChange={(state) => setFilters({ state })} disabled={!ready} />
+        <MultiSelect
+          label="Sort"
+          allLabel={GATEWAY_SORT_LABELS[filters.sort]}
+          options={SORT_OPTIONS}
+          selected={[filters.sort]}
+          onChange={(picked) => setFilters({ sort: (picked.find((v) => v !== filters.sort) ?? picked[0] ?? "usage7d") as GatewaySort })}
+          disabled={!ready}
+        />
+      </FilterBar>
+
       {query.isLoading ? (
-        <Skeleton className="h-64 w-full" />
+        <DataTable.Skeleton rows={5} columns={APP_COLUMNS.length} />
       ) : query.isError && !data ? (
         <ErrorBanner message={query.error.message} />
       ) : !data?.configured ? (
@@ -301,104 +509,40 @@ export function GatewayPage() {
       ) : (
         <>
           {data.usageError ? <ErrorBanner message={`Usage figures unavailable: ${data.usageError}`} /> : null}
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span>
-              {apps.length} of {data.apps.length} apps
-            </span>
-            {revokedCount > 0 ? (
-              <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setShowRevoked((v) => !v)}>
-                {showRevoked ? "Hide" : "Show"} {revokedCount} revoked
-              </Button>
-            ) : null}
+          <div className="text-caption text-muted-foreground tabular-nums">
+            {rows.length} apps, {rows.reduce((n, r) => n + r.keys.length, 0)} of {data.apps.length} keys
           </div>
           <Card className="py-0">
-            <CardContent className="px-0">
-              <Table>
-                <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead>App</TableHead>
-                    <TableHead>Provider</TableHead>
-                    <TableHead>Target</TableHead>
-                    <TableHead className="text-right">Reserve</TableHead>
-                    <TableHead>Models</TableHead>
-                    <TableHead className="text-right">Daily cap</TableHead>
-                    <TableHead className="text-right">1 day</TableHead>
-                    <TableHead className="text-right">7 days</TableHead>
-                    <TableHead>Tokens</TableHead>
-                    <TableHead>State</TableHead>
-                    <TableHead className="text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {apps.map((app) => (
-                    <TableRow key={app.name}>
-                      <TableCell>
-                        <div className="font-mono text-xs">{app.name}</div>
-                        <div className="text-caption text-muted-foreground">
-                          ns <span className="font-mono">{app.namespace}</span>
-                          {app.owner ? ` · ${app.owner}` : ""}
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <ProviderLabel provider={app.provider} />
-                        <div className="text-caption text-muted-foreground">{app.style}</div>
-                      </TableCell>
-                      <TableCell className="max-w-56 whitespace-normal">
-                        <TargetCell app={app} />
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {app.effectiveReservePercent}%
-                        {app.reservePercent === undefined ? <div className="text-caption text-muted-foreground">default</div> : null}
-                      </TableCell>
-                      <TableCell className="max-w-48 whitespace-normal font-mono text-caption">
-                        {app.models && app.models.length > 0 ? app.models.join(", ") : <span className="font-sans text-muted-foreground">any</span>}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">{app.dailyTokens !== undefined ? formatTokens(app.dailyTokens) : <span className="text-muted-foreground">none</span>}</TableCell>
-                      <TableCell className="text-right tabular-nums">{usage(app.usage1d)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{usage(app.usage7d)}</TableCell>
-                      <TableCell className="whitespace-normal">
-                        {app.tokens.length === 0 ? (
-                          <span className="text-xs text-muted-foreground">none</span>
-                        ) : (
-                          <ul className="space-y-0.5">
-                            {app.tokens.map((t) => (
-                              <li key={t.prefix} className="flex items-center gap-1.5 text-caption">
-                                <KeyRound className="size-3 shrink-0 text-muted-foreground" aria-hidden />
-                                <span className="font-mono">{t.prefix}…</span>
-                                {t.createdAt ? <RelativeTime iso={t.createdAt} className="text-muted-foreground" /> : null}
-                                {t.expiresAt ? (
-                                  <span className="text-muted-foreground">
-                                    {Date.parse(t.expiresAt) > Date.now() ? "expires " : "expired "}
-                                    <RelativeTime iso={t.expiresAt} />
-                                  </span>
-                                ) : null}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </TableCell>
-                      <TableCell>{app.state === "active" ? <Badge variant="success">Active</Badge> : <Badge variant="muted">Revoked</Badge>}</TableCell>
-                      <TableCell className="text-right">
-                        {app.state === "active" ? (
-                          <div className="flex justify-end gap-1">
-                            <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setPending({ kind: "edit", app })}>
-                              Edit
-                            </Button>
-                            <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setPending({ kind: "rotate", app })}>
-                              Rotate
-                            </Button>
-                            <Button variant="ghost" size="sm" className="h-7 text-xs text-destructive" onClick={() => setPending({ kind: "revoke", app })}>
-                              Revoke
-                            </Button>
-                          </div>
-                        ) : null}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+            <CardContent className="px-0 md:px-0">
+              <DataTable
+                columns={appColumns}
+                rows={rows}
+                rowKey={(r) => r.name}
+                onRowClick={(r) => toggle(r.name)}
+                empty="No app matches these filters."
+              />
             </CardContent>
           </Card>
+          {openApp !== undefined && !open ? (
+            <ErrorBanner message={`No app "${openApp}" matches the current filters. Clear the filters or pick another app.`} />
+          ) : null}
+          {open ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
+                  <span>
+                    Keys of <span className="font-mono">{open.name}</span>
+                  </span>
+                  <Button asChild variant="ghost" size="sm" className="min-h-10 text-meta md:min-h-8">
+                    <Link to={`/gateway${suffix}`}>Close</Link>
+                  </Button>
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <DataTable columns={columns} rows={open.keys} rowKey={(k) => k.name} />
+              </CardContent>
+            </Card>
+          ) : null}
         </>
       )}
 

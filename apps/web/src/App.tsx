@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/app-shell";
 import { NotFoundPage } from "@/pages/not-found";
@@ -18,7 +18,6 @@ const GatewayPage = named(() => import("@/pages/gateway"), "GatewayPage");
 const IdentitiesPage = named(() => import("@/pages/identities"), "IdentitiesPage");
 const PoolLimitsPage = named(() => import("@/pages/pool-limits"), "PoolLimitsPage");
 const LimitsPage = named(() => import("@/pages/limits"), "LimitsPage");
-const LocalModelsPage = named(() => import("@/pages/local-models"), "LocalModelsPage");
 const LogsIndexRedirect = named(() => import("@/pages/logs"), "LogsIndexRedirect");
 const ResetLogPage = named(() => import("@/pages/logs"), "ResetLogPage");
 const ModelsPage = named(() => import("@/pages/models"), "ModelsPage");
@@ -47,8 +46,7 @@ export function AppRoutes() {
         <Route index element={page(<DashboardPage />)} />
         <Route path="dashboard/:tab?" element={page(<DashboardPage />)} />
         <Route path="identities" element={page(<IdentitiesPage />)} />
-        <Route path="local-models" element={page(<LocalModelsPage />)} />
-        <Route path="local-models/:name" element={page(<LocalModelsPage />)} />
+        <Route path="local-models/*" element={<Navigate to="/" replace />} />
         <Route path="limits/pools/:tool/:pool" element={page(<PoolLimitsPage />)} />
         <Route path="limits/:tab?" element={page(<LimitsPage />)} />
         <Route path="models/:id?" element={page(<ModelsPage />)} />
@@ -59,7 +57,7 @@ export function AppRoutes() {
         <Route path="breakdown/:tab?" element={page(<BreakdownPage />)} />
         <Route path="sessions" element={page(<SessionsPage />)} />
         <Route path="auth" element={page(<AuthPage />)} />
-        <Route path="gateway" element={page(<GatewayPage />)} />
+        <Route path="gateway/:app?" element={page(<GatewayPage />)} />
         <Route path="browsers" element={page(<BrowsersPage />)} />
         <Route path="permissions" element={page(<PermissionsPage />)} />
         <Route path="files" element={page(<FilesPage />)} />

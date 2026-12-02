@@ -1129,12 +1129,6 @@ export interface PermissionsDto {
   tools: PermissionToolNode[];
 }
 
-export interface LocalModelsResponse {
-  online: boolean;
-  runner: string | null;
-  models: Array<{ name: string; path: string; sizeBytes: number }>;
-}
-
 /** GET /api/push: the daemon's VAPID public key and reset-expiry reminder state. */
 export interface PushStatusResponse {
   publicKey: string;
@@ -1367,4 +1361,69 @@ export interface PricingResponse {
   /** False when no live usage data was available, so `used` is false on every row. */
   usageAvailable: boolean;
   models: PricingModelRow[];
+}
+
+/** `GET /api/usage/series`: the usage day cube. Columnar rows with name dictionaries; see docs/API.md. */
+export interface UsageSeriesError {
+  source: "gateway" | "host";
+  provider?: string;
+  identity?: string;
+  message: string;
+}
+
+export interface UsageSeriesSegment {
+  /** First and last bucket start of the segment ("YYYY-MM-DD"). */
+  from: string;
+  to: string;
+  /** `week`: each row of the segment is one Monday-start week. */
+  grain: "day" | "week";
+}
+
+export interface UsageSeriesResponse {
+  generatedAt: string;
+  /** IANA zone of every day key. */
+  zone: string;
+  dayRule: string;
+  from: string | null;
+  to: string | null;
+  /** The fixed model label for usage whose source named no real model. Leave it out of model filters. */
+  noModelLabel: string;
+  modelRule: string;
+  appRule: string;
+  costRule: string;
+  /** False when the gateway day rows carry no app (older admin): app is then null on every row. */
+  gatewayAppGrain: boolean;
+  segments: UsageSeriesSegment[];
+  rows: number;
+  /** Each name column holds an index into its list. -1 means null (pool, app, consumer, model). */
+  dict: {
+    day: string[];
+    provider: string[];
+    identity: string[];
+    pool: string[];
+    app: string[];
+    consumer: string[];
+    model: string[];
+    source: Array<"gateway" | "host">;
+    costKind: Array<"estimate" | "real">;
+  };
+  columns: {
+    day: number[];
+    provider: number[];
+    identity: number[];
+    pool: number[];
+    app: number[];
+    consumer: number[];
+    model: number[];
+    source: number[];
+    costKind: number[];
+    input: number[];
+    output: number[];
+    cacheRead: number[];
+    cacheWrite: number[];
+    reasoning: number[];
+    messages: number[];
+    cost: number[];
+  };
+  errors: UsageSeriesError[];
 }

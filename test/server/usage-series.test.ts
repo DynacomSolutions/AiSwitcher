@@ -1,0 +1,240 @@
+import { expect, test } from "bun:test";
+import { gunzipSync } from "node:zlib";
+import type { ModelDailyUsageRow, ModelUsageRow, UsageHistoryRow } from "../../src/gateway/types.ts";
+import type { GatewayModelUsageView, GatewayUsageHistoryView } from "../../src/gateway/usage-view.ts";
+import { createApp } from "../../src/server/app.ts";
+import { mergeGatewayUsageWithHistory } from "../../src/server/gateway-usage.ts";
+import { buildUsageSeries, encodeUsageSeries, etagMatches, sliceUsageSeries, weekStart } from "../../src/server/usage-series.ts";
+import { NO_MODEL_LABEL } from "../../src/shared/model-id.ts";
+import { bucketCube, decodeUsageSeries, filterCube, identityKey, modelOptions, totalsOf } from "../../apps/web/src/lib/usage-cube.ts";
+import type { UsageSeriesResponse } from "../../apps/web/src/types/api.ts";
+
+/** Synthetic fixtures only. Providers are gateway tool names, as the admin sends them. */
+const zero = { cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 1 };
+const day = (d: string, provider: string, identity: string, model: string | null, input: number, output: number, over: Partial<ModelDailyUsageRow> = {}): ModelDailyUsageRow => (
+  { day: d, provider, identity, model, inputTokens: input, outputTokens: output, ...zero, estCostUsd: (input + output) / 1000, ...over }
+);
+const total = (rows: ModelDailyUsageRow[]): ModelUsageRow[] => {
+  const by = new Map<string, ModelUsageRow>();
+  for (const r of rows) {
+    const key = `${r.provider}|${r.identity}|${r.app ?? ""}|${r.model ?? ""}`;
+    const t = by.get(key) ?? { provider: r.provider, identity: r.identity, app: r.app ?? "", model: r.model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0 };
+    t.inputTokens += r.inputTokens; t.outputTokens += r.outputTokens; t.cacheReadTokens += r.cacheReadTokens; t.cacheWriteTokens += r.cacheWriteTokens; t.estCostUsd += r.estCostUsd; t.requests += r.requests;
+    by.set(key, t);
+  }
+  return [...by.values()];
+};
+
+const gatewayDaily: ModelDailyUsageRow[] = [
+  day("2026-11-18", "claude", "m1", "sonnet-x", 40, 20, { app: "agents-claude", consumer: "agents", cacheReadTokens: 5 }),
+  day("2026-11-18", "claude", "m1", "opus-x", 10, 5, { app: "t3-claude-m1", consumer: "t3" }),
+  day("2026-11-19", "claude", "m1", "sonnet-x", 6, 3, { app: "t3-claude-m1", consumer: "t3" }),
+  day("2026-11-19", "claude", "m1", "<synthetic>", 7, 1, { app: "t3-claude-m1", consumer: "t3" }),
+  day("2026-11-19", "claude", "m1", null, 2, 2, { app: "t3-claude-m1", consumer: "t3" }),
+  day("2026-11-19", "codex", "c1", "gpt-x", 30, 10, { app: "agents-codex", consumer: "agents" }),
+  // A refusal row: no tokens, no cost, no model. It builds nothing.
+  day("2026-11-19", "codex", "c1", null, 0, 0, { app: "agents-codex", consumer: "agents", estCostUsd: 0 }),
+  // The gateway answered without picking an account.
+  day("2026-11-19", "claude", "-", "sonnet-x", 3, 1, { app: "agents-claude", consumer: "agents" }),
+];
+const view: GatewayModelUsageView = { configured: true, rows: total(gatewayDaily), daily: gatewayDaily, dailyZone: "UTC" };
+
+const hist = (src: string, d: string | null, model: string | null, input: number, output: number): UsageHistoryRow => ({
+  source: src, generation: "2026-11-01T00:00:00.000Z", provider: "claude", identity: "m1", day: d, model,
+  inputTokens: input, outputTokens: output, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 2, estCostUsd: (input + output) / 1000,
+  firstDay: "2026-11-10", lastDay: "2026-11-18", zone: "UTC",
+});
+const history: GatewayUsageHistoryView = {
+  configured: true,
+  rows: [
+    hist("host-snapshot-models", null, "old-model", 1100, 550),
+    hist("host-snapshot-daily", "2026-11-10", null, 100, 50),
+    hist("host-snapshot-daily", "2026-11-17", null, 100, 50),
+    // The host also saw the first gateway day. The splice must drop it: the ledger owns that day.
+    hist("host-snapshot-daily", "2026-11-18", null, 900, 450),
+  ],
+};
+
+const pools = new Map([["claude", [{ name: "agent-pool", members: ["m1"] }]]]);
+const NOW = new Date("2026-12-02T08:00:00.000Z");
+
+async function build(maxRows?: number) {
+  const merged = (await mergeGatewayUsageWithHistory(view, history)) as { results: Array<{ provider: string; identity: { name: string }; dailyTotals?: Record<string, number[]>; report?: { totalInput: number } }> };
+  return { merged, cube: buildUsageSeries({ payload: merged, gateway: view, pools, zone: "UTC", now: NOW, ...(maxRows ? { maxRows } : {}) }) };
+}
+
+const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+
+test("the cube sums to the /api/usage totals per provider and identity", async () => {
+  const { merged, cube } = await build();
+  const res = sliceUsageSeries(cube);
+  const rows = decodeUsageSeries(res).rows;
+  expect(merged.results.length).toBeGreaterThanOrEqual(3);
+  for (const r of merged.results) {
+    const mine = rows.filter((x) => x.provider === r.provider && x.identity === r.identity.name);
+    const days = Object.values(r.dailyTotals ?? {});
+    const t = totalsOf(mine);
+    expect([t.input, t.output, t.cacheRead, t.cacheWrite, t.messages]).toEqual([0, 1, 2, 3, 4].map((i) => sum(days.map((d) => d[i]!))));
+    expect(t.costEstimate).toBeCloseTo(sum(days.map((d) => d[5]!)), 9);
+    expect(t.costReal).toBe(0);
+  }
+  // The same figures as the report of /api/usage, not only its day split.
+  const m1 = merged.results.find((r) => r.provider === "anthropic" && r.identity.name === "m1")!;
+  expect(totalsOf(rows.filter((x) => x.provider === "anthropic" && x.identity === "m1")).input).toBe(m1.report!.totalInput);
+});
+
+test("filtering by one model gives exactly that model's tokens, with the exact totals and chart buckets", async () => {
+  const { cube } = await build();
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows;
+  const sonnet = filterCube(rows, { models: new Set(["sonnet-x"]) });
+  // Hand sums: 11-18 (40+20, 5 cache read), 11-19 (6+3) and the no-account row (3+1).
+  expect(totalsOf(sonnet)).toMatchObject({ input: 49, output: 24, cacheRead: 5, tokens: 78 });
+  expect(bucketCube(sonnet, "day").map((b) => [b.key, b.tokens])).toEqual([["2026-11-18", 65], ["2026-11-19", 13]]);
+  // Another model of the same day is not in it.
+  expect(totalsOf(filterCube(rows, { models: new Set(["opus-x"]) })).tokens).toBe(15);
+  // A model filter leaves out the host rows, which have no model split.
+  expect(sonnet.every((r) => r.source === "gateway")).toBe(true);
+  // App and consumer filters are exact too.
+  expect(totalsOf(filterCube(rows, { apps: new Set(["t3-claude-m1"]), models: new Set(["sonnet-x"]) })).tokens).toBe(9);
+  expect(totalsOf(filterCube(rows, { consumers: new Set(["agents"]), providers: new Set(["anthropic"]) })).tokens).toBe(65 + 4);
+});
+
+test("no junk model id is in the model dictionary except the marked label, and its tokens stay in the totals", async () => {
+  const { cube } = await build();
+  const res = sliceUsageSeries(cube);
+  expect(res.noModelLabel).toBe(NO_MODEL_LABEL);
+  expect(res.dict.model.filter((m) => m.startsWith("<") || m === "unknown" || m === "").length).toBe(0);
+  expect(res.dict.model.filter((m) => m === NO_MODEL_LABEL).length).toBe(1);
+  expect(res.dict.model).toContain("sonnet-x");
+  const rows = decodeUsageSeries(res).rows;
+  expect(modelOptions(rows)).toEqual(["gpt-x", "opus-x", "sonnet-x"]);
+  // `<synthetic>` (7+1) and the null model (2+2) fold into the label row of 11-19: 12 tokens in total.
+  expect(totalsOf(rows.filter((r) => r.model === NO_MODEL_LABEL && r.identity === "m1")).tokens).toBe(12);
+});
+
+test("no usage counts twice across the gateway and the host", async () => {
+  const { cube } = await build();
+  const rows = decodeUsageSeries(sliceUsageSeries(cube)).rows.filter((r) => r.provider === "anthropic" && r.identity === "m1");
+  // The host history day that the ledger also covers (11-18) is not a host row.
+  expect(rows.filter((r) => r.source === "host").map((r) => r.day).sort()).toEqual(["2026-11-10", "2026-11-17"]);
+  expect(totalsOf(rows.filter((r) => r.day === "2026-11-18")).input).toBe(50);
+  expect(rows.filter((r) => r.source === "gateway").every((r) => r.day >= "2026-11-18")).toBe(true);
+  // Host rows keep model and app null: they have no such split.
+  for (const r of rows.filter((x) => x.source === "host")) expect([r.model, r.app, r.consumer]).toEqual([null, null, null]);
+  // No (day, identity, app, model, source) key repeats.
+  const keys = rows.map((r) => [r.day, r.app, r.model, r.source].join("|"));
+  expect(new Set(keys).size).toBe(keys.length);
+  // The no-usage refusal row built nothing, and the no-account row has its clear label.
+  const all = decodeUsageSeries(sliceUsageSeries(cube)).rows;
+  expect(all.filter((r) => r.provider === "openai").length).toBe(1);
+  expect(all.some((r) => r.identity === "Gateway (no account)")).toBe(true);
+});
+
+test("rows carry the pool, the app and the consumer, and the app grain is marked", async () => {
+  const { cube } = await build();
+  const res = sliceUsageSeries(cube);
+  expect(res.gatewayAppGrain).toBe(true);
+  const rows = decodeUsageSeries(res).rows;
+  expect(modelsOf(rows.filter((r) => r.pool === "agent-pool"))).toContain("sonnet-x");
+  expect(rows.find((r) => r.identity === "c1")!.pool).toBeNull();
+  expect(rows.filter((r) => r.app === "agents-claude").every((r) => r.consumer === "agents")).toBe(true);
+  expect(totalsOf(filterCube(rows, { pools: new Set([identityKey("anthropic", "agent-pool")]) })).tokens).toBe(totalsOf(filterCube(rows, { identities: new Set([identityKey("anthropic", "m1")]) })).tokens);
+});
+const modelsOf = (rows: Array<{ model: string | null }>) => rows.flatMap((r) => (r.model === null ? [] : [r.model]));
+
+test("an admin without per-app day rows leaves app null and says so", async () => {
+  const noApp = gatewayDaily.map(({ app: _a, consumer: _c, ...rest }) => rest);
+  const v: GatewayModelUsageView = { configured: true, rows: total(noApp), daily: noApp, dailyZone: "UTC" };
+  const merged = await mergeGatewayUsageWithHistory(v, history);
+  const res = sliceUsageSeries(buildUsageSeries({ payload: merged, gateway: v, zone: "UTC", now: NOW }));
+  expect(res.gatewayAppGrain).toBe(false);
+  expect(res.dict.app).toEqual([]);
+  expect(decodeUsageSeries(res).rows.every((r) => r.app === null && r.consumer === null)).toBe(true);
+});
+
+test("failures are error rows, never zeros", () => {
+  const payload = { results: [
+    { provider: "openai", identity: { name: "x1" }, error: "tokscale exited with code 2" },
+    { provider: "kimi", identity: { name: "k1" }, pending: true },
+    { provider: "xai", identity: { name: "g1" }, report: { totalInput: 10, totalOutput: 5, totalCacheRead: 0, totalCacheWrite: 0 } },
+    { provider: "zai", identity: { name: "z1" }, dailyTotals: { "2026-11-02": [1, 2, 3, 4, 1, 0.5] } },
+  ] };
+  const res = sliceUsageSeries(buildUsageSeries({ payload, gateway: { configured: true, rows: [], daily: [], dailyError: "admin answered 500" }, zone: "UTC", now: NOW }));
+  expect(res.errors.map((e) => `${e.source}:${e.provider ?? ""}:${e.message.slice(0, 24)}`)).toEqual([
+    "gateway::gateway per-day usage un",
+    "host:openai:tokscale exited with cod",
+    "host:kimi:usage scan pending",
+    "host:xai:no per-day split for thi",
+  ]);
+  expect(res.rows).toBe(1);
+  expect(decodeUsageSeries(res).rows[0]).toMatchObject({ provider: "zai", model: null, source: "host", input: 1, cacheWrite: 4, messages: 1, cost: 0.5 });
+});
+
+test("over the row limit, days older than 180 days go out at week grain and the segments say so", async () => {
+  const old = Array.from({ length: 14 }, (_, i) => `2026-04-${String(6 + i).padStart(2, "0")}`); // Mon 6 Apr .. Sun 19 Apr
+  const dailyTotals = Object.fromEntries([...old, "2026-11-20", "2026-11-21"].map((d, i) => [d, [i + 1, 1, 0, 0, 1, 0.01]]));
+  const payload = { results: [{ provider: "openai", identity: { name: "h1" }, dailyTotals }] };
+  const cube = buildUsageSeries({ payload, zone: "UTC", now: NOW, maxRows: 5 });
+  const res = sliceUsageSeries(cube);
+  expect(res.segments).toEqual([{ from: "2026-04-06", to: "2026-04-13", grain: "week" }, { from: "2026-11-20", to: "2026-11-21", grain: "day" }]);
+  expect(res.rows).toBe(4);
+  const rows = decodeUsageSeries(res).rows;
+  expect(rows.map((r) => [r.day, r.grain])).toEqual([["2026-04-06", "week"], ["2026-04-13", "week"], ["2026-11-20", "day"], ["2026-11-21", "day"]]);
+  // Folding to weeks keeps every figure.
+  expect(totalsOf(rows).input).toBe(sum(Object.values(dailyTotals).map((v) => v[0]!)));
+  expect(bucketCube(rows, "day").some((b) => b.coarse)).toBe(true);
+  expect(bucketCube(rows, "week").some((b) => b.coarse)).toBe(false);
+  // A range inside one week keeps the week row that overlaps it.
+  expect(sliceUsageSeries(cube, { from: "2026-04-15", to: "2026-04-16" }).rows).toBe(1);
+  // Under the limit there is one day segment.
+  expect(sliceUsageSeries(buildUsageSeries({ payload, zone: "UTC", now: NOW })).segments).toEqual([{ from: "2026-04-06", to: "2026-11-21", grain: "day" }]);
+  expect(weekStart("2026-04-19")).toBe("2026-04-13");
+});
+
+test("from and to cut the days, and the ETag follows the data and not the clock", async () => {
+  const { cube } = await build();
+  const cut = sliceUsageSeries(cube, { from: "2026-11-18", to: "2026-11-18" });
+  expect(cut.dict.day).toEqual(["2026-11-18"]);
+  expect(cut.from).toBe("2026-11-18");
+  const a = encodeUsageSeries(cube);
+  const later = { ...cube, generatedAt: "2026-12-02T09:00:00.000Z" };
+  expect(encodeUsageSeries(later).etag).toBe(a.etag);
+  expect(encodeUsageSeries(cube, { from: "2026-11-18" }).etag).not.toBe(a.etag);
+  expect(JSON.parse(new TextDecoder().decode(a.body)).generatedAt).toBe(cube.generatedAt);
+  expect(etagMatches(`W/${a.etag}, "other"`, a.etag)).toBe(true);
+  expect(etagMatches('"other"', a.etag)).toBe(false);
+});
+
+test("GET /api/usage/series serves gzip, an ETag and 304, from the shared cache", async () => {
+  let reads = 0;
+  const app = createApp({
+    token: "SYNTHETIC_FIXTURE_console_token", port: 47129, startedAt: 0, requireBearerToken: true,
+    gatewayModelUsage: async () => { reads += 1; return view; },
+    gatewayUsageHistory: async () => history,
+    usagePools: async () => pools,
+  });
+  const headers = { Host: "localhost", Authorization: "Bearer SYNTHETIC_FIXTURE_console_token" };
+  const first = await app.request("/api/usage/series", { headers: { ...headers, "Accept-Encoding": "gzip" } });
+  expect(first.status).toBe(200);
+  expect(first.headers.get("content-encoding")).toBe("gzip");
+  expect(first.headers.get("vary")).toBe("Accept-Encoding");
+  const etag = first.headers.get("etag")!;
+  expect(etag).toMatch(/^"[0-9a-f]{32}"$/);
+  const body = JSON.parse(new TextDecoder().decode(gunzipSync(new Uint8Array(await first.arrayBuffer())))) as UsageSeriesResponse;
+  expect(body.rows).toBe(body.columns.input.length);
+  expect(body.zone).toBeTruthy();
+  const plain = await app.request("/api/usage/series", { headers });
+  expect(plain.headers.get("content-encoding")).toBeNull();
+  expect((await plain.json() as UsageSeriesResponse).rows).toBe(body.rows);
+  const notModified = await app.request("/api/usage/series", { headers: { ...headers, "If-None-Match": etag } });
+  expect(notModified.status).toBe(304);
+  expect(notModified.headers.get("etag")).toBe(etag);
+  expect(await notModified.text()).toBe("");
+  // One ledger read served all three requests: the route reads the cache and never scans per request.
+  expect(reads).toBe(1);
+  expect((await app.request("/api/usage/series?from=2026-13-40", { headers })).status).toBe(400);
+  expect((await app.request("/api/usage/series?from=2026-11-19&to=2026-11-18", { headers })).status).toBe(400);
+  const cut = (await (await app.request("/api/usage/series?from=2026-11-19", { headers })).json()) as UsageSeriesResponse;
+  expect(cut.dict.day).toEqual(["2026-11-19"]);
+  expect(reads).toBe(1);
+});

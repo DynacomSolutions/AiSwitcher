@@ -2299,6 +2299,10 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
 - Proven on live traffic shape: the Claude Code header and `metadata.user_id.session_id` both equal the id of
   `claude --session-id <id>`; the Codex `session-id` equals the id in the rollout file name. The console reads the
   same id for a running agent (see `docs/API.md`, live processes).
+- Admin `GET /usage/models/daily` sums apps by default (one row per day, provider, identity and model). `by=app` keeps the keys
+  apart: each row adds `app` and `consumer` (the stored app group, else `consumerOf`). Any other `by` is a 400. The console reads
+  `by=app` for the usage day cube (`GET /api/usage/series`). An older admin ignores `by`, and the cube then has no app. The rollup
+  and raw reads must return equal rows for `by=app` too (`test/gateway/pg-store.test.ts`, which needs a test database).
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.

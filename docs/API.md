@@ -54,6 +54,7 @@ The server caches expensive reads.
 | `/api/files/*` | on demand |
 | `/api/limits` | 60s for polling clients (server caches 45s) |
 | `/api/usage` | 60s for polling clients (server caches the default read for up to 60s) |
+| `/api/usage/series` | 60s (same cache and refresh path as `/api/usage`, topic `usage-series`; send `If-None-Match`) |
 | `/api/spend-guard`, `/api/herdr-bridge` | 60s |
 | `/api/usage/breakdown` | 300s (server caches 60s; heavy local JSONL scan) |
 | `/api/gateway/usage`, `/api/gateway/apps` | 60s |
@@ -388,9 +389,9 @@ suppresses the metadata writes only. `focused` mirrors herdr's own
 pane-focus flag (threaded from `herdr pane list`) and is the consumer-side
 highlight source for `aistui --overview`; at most one pane carries it.
 
-### Local models
+### Local models (TUI only)
 
-`GET /api/local-models` (read-only; same guard as every `/api` route)
+`GET /api/local-models` (read-only; read by the TUI only, the web console has no page for it; same guard as every `/api` route)
 
 ```jsonc
 {
@@ -960,6 +961,76 @@ failed refresh keeps serving the last-good payload and sets `lastError` and
 `lastErrorAt` (both absent after a successful refresh). Only the first-ever
 request waits for the scan, bounded by `AIS_TOKSCALE_TIMEOUT_MS` (default 10
 minutes), so clients should allow at least 11 minutes for that cold request.
+
+### Usage series (day cube)
+
+`GET /api/usage/series?from=&to=`
+
+The day cube for exact client-side filters. One row is one day of one provider,
+identity, pool, app, consumer, model and source. A page filters and buckets the
+rows itself, so a filter change needs no request. Only `from` and `to`
+(`YYYY-MM-DD`, inclusive, both optional) are query keys. A bad day or `from`
+after `to` is a 400. `/api/usage` stays as it is for the CLI-shaped table and
+the TUI.
+
+The cube is built from the same sources and the same merge as `/api/usage`, and
+it uses the same cache and refresh path (SSE topic `usage-series`). A request
+never scans a transcript or reads the ledger. The answer has a strong `ETag`
+that follows the data, not the clock (`generatedAt` is not part of it). A
+matching `If-None-Match` gets a 304 with no body. A client that sends
+`Accept-Encoding: gzip` gets gzip. `Cache-Control` is `private, no-cache`.
+
+```jsonc
+{
+  "generatedAt": "...", "zone": "Asia/Bangkok", "dayRule": "...",
+  "from": "2026-03-02", "to": "2026-12-02",
+  "noModelLabel": "(no model reported)",
+  "modelRule": "...", "appRule": "...", "costRule": "...",
+  "gatewayAppGrain": true,
+  "segments": [{ "from": "2026-03-02", "to": "2026-05-31", "grain": "week" },
+               { "from": "2026-06-01", "to": "2026-12-02", "grain": "day" }],
+  "rows": 3,
+  "dict": { "day": ["2026-12-01"], "provider": ["anthropic"], "identity": ["main"],
+            "pool": ["agent-pool"], "app": ["t3-claude-main"], "consumer": ["t3"],
+            "model": ["sonnet-x"], "source": ["gateway", "host"], "costKind": ["estimate", "real"] },
+  "columns": { "day": [0], "provider": [0], "identity": [0], "pool": [0], "app": [0], "consumer": [0],
+               "model": [0], "source": [0], "costKind": [0],
+               "input": [10], "output": [5], "cacheRead": [0], "cacheWrite": [0],
+               "reasoning": [0], "messages": [1], "cost": [0.02] },
+  "errors": [{ "source": "host", "provider": "openai", "identity": "x", "message": "..." }]
+}
+```
+
+- Columns are arrays of equal length (`rows`). A name column holds an index into
+  its `dict` list. `-1` means null (`pool`, `app`, `consumer`, `model`). The day
+  column indexes `dict.day`, which holds only the days of the answer.
+- Provider and identity follow the provider-first rule (never grouped by tool).
+  `provider` is the canonical usage provider, as in `/api/usage`.
+- Day grain by source. Gateway rows are day x provider x identity x model, and
+  also x app when the admin answers a per-app day read (`gatewayAppGrain` true).
+  Host rows (transcripts and imported host history) are day x provider x
+  identity only: the host has per-model totals but no per-day model split, so
+  host rows keep `model`, `app` and `consumer` null. No split is invented.
+- No usage counts twice. For one provider and identity, a day that has gateway
+  rows takes its rows from the gateway only. Every other day of the `/api/usage`
+  answer is a host row. This is the same cut as the splice that `/api/usage`
+  applies, so the sum of the cube equals the day totals of `/api/usage` for each
+  provider and identity.
+- A placeholder model id (`src/shared/model-id.ts`) never appears in
+  `dict.model`. Its tokens stay in the rows, under `noModelLabel`, which a client
+  leaves out of model filters. A row with no tokens, no cost and no messages is
+  dropped.
+- `costKind` keeps ESTIMATES and REAL spend apart. Every row today is an
+  `estimate`. Provider-reported real spend (`realCost` on `/api/usage`) never
+  enters the cube. A client must not add the two kinds in one column.
+- `zone` is the IANA zone of every day key: the zone the host usage view and the
+  gateway day rows both use. A week-grain row carries the Monday of its week.
+- Size rule. When the all-time cube passes 200,000 rows, rows older than 180 days
+  go out at week grain. `segments` lists each part with its `grain`. A client
+  that buckets by day must treat a week row as one coarse bucket.
+- `errors` holds one row per failed source: a failed per-day gateway read, a
+  host source that failed or is still pending, and a source with no per-day
+  split. A failure is never a zero row.
 
 ### Usage breakdown
 
