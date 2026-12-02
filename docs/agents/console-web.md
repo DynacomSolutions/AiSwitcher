@@ -205,6 +205,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
   `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
 
+- Breakdown series from the ledger (2026-12-02): with a gateway admin configured, `GET /api/usage/breakdown/series` is built from the
+  gateway's daily tool rollup (`src/server/breakdown-ledger.ts`, loader `src/server/gateway-tools.ts`), not from rollup files. The response
+  has the same keys plus `source: "gateway-ledger"` and `toolDataFrom`; there is no `building` state, and a failed admin read is a 502. The
+  `usage-breakdown` topic then loads the rollup itself (60 s) and the route reads that cached view, with an ETag over its revision, the
+  query and the pool members. Without a gateway the file path above is unchanged (`source: "transcripts"`). The collector code stays for host
+  installs. Contract: `docs/API.md`; tests: `test/server/breakdown-ledger.test.ts`.
+
 - Every gateway provider on every page (row 25.437): the one runtime list is `GATEWAY_PROVIDERS` (`src/gateway/types.ts`); the
   `GatewayProvider` type derives from it. `GET /api/identities` appends a read-only registry (`readOnly: true`) for each provider
   with no tool config (`GATEWAY_ONLY_READERS` in `src/server/registries.ts`, today gemini, read from the member store through

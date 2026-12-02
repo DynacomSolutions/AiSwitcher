@@ -2303,6 +2303,22 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
   apart: each row adds `app` and `consumer` (the stored app group, else `consumerOf`). Any other `by` is a 400. The console reads
   `by=app` for the usage day cube (`GET /api/usage/series`). An older admin ignores `by`, and the cube then has no app. The rollup
   and raw reads must return equal rows for `by=app` too (`test/gateway/pg-store.test.ts`, which needs a test database).
+- Daily tool rollup (2026-12-02, owner decision: the gateway never depends on a host usage tracker; the pod rolls up the raw numbers).
+  Migration `0031_usage_tools_daily` adds two plain tables: `gateway_usage_tools_daily` (key: day, app, provider, identity, model, kind,
+  name) and `gateway_usage_tools_state` (zone, `rolled_through`, `tool_data_from`). It is not a continuous aggregate because it expands the
+  distinct tool names of each request. `src/gateway/tools-rollup-pg.ts` recomputes whole days from `gateway_usage` and replaces their rows in
+  one transaction. Scheduling: `serve.ts` runs `rollupToolsDaily` on the LEADER (`PgLeader`, as the keep-alive pass) every 5 minutes
+  (first run 20 s after start; hooks `toolsRollupMs`, `toolsRollupFirstMs`). Each chunk also takes `pg_try_advisory_xact_lock`, so a second
+  replica, a leader change or a retry skips or repeats the same rows and never doubles one. Catch-up: the first run starts at the first ledger
+  day; later runs start at `rolled_through`, or 3 days before today when that is later (a replayed late row shows within a tick); at most 20
+  chunks of 7 days per tick. A late row older than the trailing window needs `rollupToolsDaily(zone, { from })` (no route yet). The day zone is
+  `AIS_USAGE_DAY_ZONE` on the gateway pods (default UTC) and must equal the zone of the usage cube (`usageBucketZone()` in the console). A changed
+  zone clears and rebuilds the rollup. Attribution is in `src/gateway/tools-rollup.ts` and reuses `classifyToolCall` from
+  `src/cli/usage/breakdown.ts`. The ledger keeps distinct names per request, so per-name call counts are a lower bound and the call total is exact.
+  Requests of one shape (day, key, model, call count, names) are split together, so remainder tokens fall on the group. Admin
+  `GET /usage/tools/daily` is documented in `docs/API.md`. The memory store computes the same rows on read (contract test in
+  `test/gateway/store-contract.ts`); the Postgres tests (rollup = raw sums, idempotent re-run, catch-up, late rows, two replicas) are in
+  `test/gateway/pg-store.test.ts` and need `AIS_GATEWAY_TEST_DATABASE_URL`.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.
