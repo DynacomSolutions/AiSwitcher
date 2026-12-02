@@ -32,9 +32,9 @@ export interface PoolsUsageResponse {
   gatewayOnly?: boolean;
 }
 
-/** Gateway-only console: in a cluster pod, or `AIS_USAGE_COLLECTOR_MODE=gateway`. A host with a native scan is not gateway-only. */
+/** Gateway-only console: in a cluster pod (even with `AIS_USAGE_COLLECTOR_MODE=external`, which only stops the in-process collector), or `AIS_USAGE_COLLECTOR_MODE=gateway`. */
 export function isGatewayOnlyConsole(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.AIS_USAGE_COLLECTOR_MODE === "gateway" || (env.AIS_USAGE_COLLECTOR_MODE !== "external" && (env.KUBERNETES_SERVICE_HOST ?? "") !== "");
+  return env.AIS_USAGE_COLLECTOR_MODE === "gateway" || (env.KUBERNETES_SERVICE_HOST ?? "") !== "";
 }
 
 const key = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;

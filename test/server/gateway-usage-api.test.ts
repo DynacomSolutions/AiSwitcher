@@ -50,12 +50,13 @@ describe("poolsUsage", () => {
 });
 
 describe("isGatewayOnlyConsole", () => {
-  test("pod and explicit gateway mode are gateway-only; host and external collector are not", async () => {
+  test("pod and explicit gateway mode are gateway-only; a plain host is not, even with an external collector", async () => {
     const { isGatewayOnlyConsole } = await import("../../src/server/pools-usage.ts");
     expect(isGatewayOnlyConsole({ KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" })).toBe(true);
     expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "gateway" })).toBe(true);
     expect(isGatewayOnlyConsole({})).toBe(false);
-    expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "external", KUBERNETES_SERVICE_HOST: "x" })).toBe(false);
+    expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "external", KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" })).toBe(true);
+    expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "external" })).toBe(false);
   });
   test("poolsUsage reports gatewayOnly", async () => {
     const { poolsUsage } = await import("../../src/server/pools-usage.ts");
