@@ -21,6 +21,7 @@ import type { PoolSwapStatusDto } from "../identities/pool/scheduler.ts";
 import { poolStatus } from "../identities/claude-swap-ops.ts";
 import { HttpError } from "./types.ts";
 import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli/usage/breakdown-snapshot.ts";
+import { BreakdownSeriesError, breakdownSeriesRevision, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
 import type { AgentInfoDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
@@ -154,6 +155,10 @@ export interface ConsoleAppDeps extends GuardDeps {
   invalidateLimits?: () => void;
   /** Test seam for GET /api/usage/projects; defaults to reading the collector's projects.json. */
   usageProjects?: () => ReturnType<typeof readUsageProjects>;
+  /** Test seam for GET /api/usage/breakdown/series: the rollup directory. */
+  breakdownRollupRoot?: string;
+  /** Test seam for GET /api/usage/breakdown/series: the registries and the collector request. */
+  breakdownSeries?: Pick<BreakdownSeriesDeps, "registries" | "requestBuild">;
   /** Test seam for GET /api/pools/usage. */
   poolsUsage?: () => Promise<PoolsUsageResponse>;
   /** Extension sign-in page config (gateway URLs and admin token); absent answers /browser/authorize with 503. */
@@ -422,6 +427,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     "pools-usage": { load: deps.poolsUsage ?? poolsUsage, intervalMs: 60_000 },
     "gateway-usage": { load: () => gatewayUsage(7), intervalMs: 60_000 },
     "usage-projects": { load: () => (deps.usageProjects ?? readUsageProjects)() ?? { pending: true, rows: [] }, intervalMs: 120_000, pendingIntervalMs: 5_000 },
+    // Revision of the daily breakdown rollups (file stats only): a change tells the page to revalidate /api/usage/breakdown/series.
+    "usage-breakdown": { load: () => breakdownSeriesRevision(deps.breakdownRollupRoot), intervalMs: 20_000 },
     "auto-reset": { load: () => autoReset("GET"), intervalMs: 10_000 },
   }, deps.consoleEventSignal);
   app.get("/api/events", (c) => events.stream(c));
@@ -614,6 +621,30 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       envelope = readUsageBreakdownEnvelope(query);
     }
     return c.json(envelope);
+  });
+
+  // Day rows of the breakdown from the collector's daily rollups. A request reads rollup files only and never scans;
+  // an identity with no rollup answers `building` and leaves one marker for the collector.
+  app.get("/api/usage/breakdown/series", async (c) => {
+    const list = (name: string): string[] => (c.req.queries(name) ?? []).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
+    try {
+      const result = await readBreakdownSeries({
+        identity: list("identity"),
+        pool: list("pool"),
+        ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
+        ...(queryValue(c, "from") ? { from: queryValue(c, "from") } : {}),
+        ...(queryValue(c, "to") ? { to: queryValue(c, "to") } : {}),
+        ...(queryValue(c, "detail") === "1" ? { detail: true } : {}),
+        ...(queryValue(c, "group") !== undefined ? { group: list("group") as SeriesDimension[] } : {}),
+      }, { ...(deps.breakdownRollupRoot ? { root: deps.breakdownRollupRoot } : {}), ...deps.breakdownSeries }, c.req.header("If-None-Match"));
+      c.header("ETag", result.etag);
+      c.header("Cache-Control", "no-cache");
+      if (!result.body) return c.body(null, 304);
+      return c.json(result.body);
+    } catch (error) {
+      if (error instanceof BreakdownSeriesError) throw new HttpError(error.status, error.message);
+      throw error;
+    }
   });
 
   /* -------------------------------- sessions ------------------------------- */
