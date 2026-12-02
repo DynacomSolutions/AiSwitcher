@@ -692,6 +692,8 @@ export interface PoolsUsageResponse {
   weekStartKey: string;
   pools: PoolRef[];
   gateway: { today: GatewayPeriod; week: GatewayPeriod };
+  /** No native usage scan: the gateway ledger is the only source. */
+  gatewayOnly?: boolean;
 }
 
 export interface UsageResponse {

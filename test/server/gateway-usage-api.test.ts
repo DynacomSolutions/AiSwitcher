@@ -49,6 +49,23 @@ describe("poolsUsage", () => {
   });
 });
 
+describe("isGatewayOnlyConsole", () => {
+  test("pod and explicit gateway mode are gateway-only; a plain host is not, even with an external collector", async () => {
+    const { isGatewayOnlyConsole } = await import("../../src/server/pools-usage.ts");
+    expect(isGatewayOnlyConsole({ KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" })).toBe(true);
+    expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "gateway" })).toBe(true);
+    expect(isGatewayOnlyConsole({})).toBe(false);
+    expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "external", KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" })).toBe(true);
+    expect(isGatewayOnlyConsole({ AIS_USAGE_COLLECTOR_MODE: "external" })).toBe(false);
+  });
+  test("poolsUsage reports gatewayOnly", async () => {
+    const { poolsUsage } = await import("../../src/server/pools-usage.ts");
+    const deps = { pools: async () => [], gateway: async () => ({ configured: true, rows: [] }) };
+    expect((await poolsUsage({ ...deps, env: { AIS_USAGE_COLLECTOR_MODE: "gateway" } })).gatewayOnly).toBe(true);
+    expect((await poolsUsage({ ...deps, env: {} })).gatewayOnly).toBeUndefined();
+  });
+});
+
 describe("GET /api/usage/projects", () => {
   test("serves the collector's rows without scanning and keeps the console guard", async () => {
     const body = {
