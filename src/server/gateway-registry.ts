@@ -19,6 +19,7 @@ import { InvalidIdentitiesFileError } from "../identities/errors.ts";
 import { isMemberStoreTool, memberDir } from "../identities/gateway-members.ts";
 import { expandPath, translateHostPath } from "../identities/match.ts";
 import { isRetired } from "../identities/retired.ts";
+import { poolsOf } from "../identities/pool/swap-pool.ts";
 import { findIdentityByNameOrAlias, parseIdentitiesFile } from "../identities/store.ts";
 import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
 import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from "../gateway/home-mirror.ts";
@@ -29,6 +30,7 @@ import { BEDROCK_KEY_FILE, bedrockFingerprint, bedrockKeyContent, isBedrockApiKe
 import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { parseSubqKey, subqKeyContent, subqKeyFingerprint, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
+import { loadGatewayOnlyPoolRefs, type PoolRef } from "./pools-usage.ts";
 import { checkUpdateBody, GATEWAY_ONLY_READERS, listRegistries, registryDtoOf, updateInputOf, type CreateBody, type UpdateBody } from "./registries.ts";
 import { HttpError, type AuthEntryDto, type RegistriesDto, type RegistryDto } from "./types.ts";
 
@@ -564,6 +566,48 @@ export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Pro
   const wrapped = registries.filter((r) => !isGatewayStoreOnlyTool(r.toolName));
   const storeOnly = registries.filter((r) => isGatewayStoreOnlyTool(r.toolName));
   return { registries: [...wrapped, ...gatewayOnly, ...storeOnly] };
+}
+
+/**
+ * Pool refs across every provider in gateway mode: reads each tool's registry row directly from the PostgreSQL store (never from
+ * local disk registry files), then appends derived gateway-only pools such as Gemini's `agent-pool`.
+ */
+export async function loadGatewayPoolRefs(
+  deps: GatewayRegistryDeps = {},
+  gatewayOnlyPools: () => Promise<PoolRef[]> = loadGatewayOnlyPoolRefs,
+): Promise<PoolRef[]> {
+  const storePools = await withGatewayStore(deps, async (store) => {
+    try {
+      const metas = (await store.list(0)).filter((m) => m.kind === "registry" || m.kind === "derived");
+      const wanted = GATEWAY_EDITABLE_TOOLS.map((tool) => ({
+        tool,
+        meta: metas.find((m) => m.kind === registryKind(tool) && registryRowPattern(tool).test(m.path)),
+      }));
+      const rows = await store.get(wanted.flatMap((w) => (w.meta ? [w.meta.path] : [])));
+      const out: PoolRef[] = [];
+      for (const { tool, meta } of wanted) {
+        if (!meta) continue;
+        const row = rows.find((r) => r.path === meta.path);
+        if (!row) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
+        const file = parseIdentitiesFile(JSON.parse(row.content.toString("utf8")));
+        for (const p of poolsOf(file)) {
+          const off = new Set(p.swapPool.disallowed ?? []);
+          out.push({
+            tool,
+            name: p.name,
+            ...(p.swapPool.active ? { active: p.swapPool.active } : {}),
+            members: p.swapPool.accounts.map((name) => ({ name, allowed: !off.has(name) })),
+          });
+        }
+      }
+      return out;
+    } catch (e) {
+      throw storeFailure(e);
+    }
+  });
+  const seen = new Set(storePools.map((p) => `${p.tool}/${p.name}`));
+  const derived = (await gatewayOnlyPools()).filter((p) => !seen.has(`${p.tool}/${p.name}`));
+  return [...storePools, ...derived];
 }
 
 /* ------------------------------- credentials ------------------------------ */

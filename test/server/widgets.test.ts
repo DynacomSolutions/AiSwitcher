@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
+import { loadGatewayPoolRefs } from "../../src/server/gateway-registry.ts";
 import { startWidgetsListener } from "../../src/server/serve.ts";
 import { ServerLifecycle } from "../../src/server/lifecycle.ts";
 import {
@@ -120,6 +121,28 @@ function sources(overrides: Partial<WidgetSources> = {}): WidgetSources & { call
         ],
       },
     ]),
+    pools: count("pools", [
+      {
+        tool: "claude",
+        name: "agent-pool",
+        active: "alice",
+        members: [
+          { name: "alice", allowed: true },
+          { name: "dana", allowed: false },
+        ],
+      },
+      {
+        tool: "codex",
+        name: "agent-pool",
+        active: "bob",
+        members: [{ name: "bob", allowed: true }],
+      },
+      {
+        tool: "gemini",
+        name: "agent-pool",
+        members: [{ name: "carol", allowed: true }],
+      },
+    ]),
     spendGuard: () => ({
       running: true,
       accounts: [
@@ -141,7 +164,7 @@ describe("widget list", () => {
   test("is the versioned wrapper of PanelInfo with the AIS plugin name, and links are empty without a base", () => {
     const list = new WidgetService(sources()).list();
     expect(list.version).toBe(1);
-    expect(list.panels.map((p) => p.id)).toEqual(["limits", "identities", "agents", "gateway-usage", "claude-swap", "spend-guard"]);
+    expect(list.panels.map((p) => p.id)).toEqual(["limits", "identities", "agents", "gateway-usage", "claude-swap", "pools", "spend-guard"]);
     for (const info of list.panels) {
       expect(Object.keys(info).sort()).toEqual(["description", "id", "link", "plugin", "refreshSeconds", "title"]);
       expect(info.plugin).toBe("AIS Console");
@@ -402,6 +425,175 @@ describe("panel mapping", () => {
     expect(full.status).toBe("warn");
   });
 
+  test("pools: exposes multi-provider pools sharing the same name with structured meta and limits join", async () => {
+    const src = sources({
+      limits: async () => ({
+        results: [
+          limitsResult("anthropic", "alice", [
+            { label: "session (5h)", category: "session", usedPercent: 96 },
+            { label: "week (all)", category: "week", usedPercent: 40 },
+          ], { toolName: "claude" }),
+          limitsResult("openai", "bob", [
+            { label: "session (5h)", category: "session", usedPercent: 82.5 },
+            { label: "week (all)", category: "week", usedPercent: 10 },
+          ], { toolName: "codex" }),
+          limitsResult("google", "carol", [
+            { label: "session (5h)", category: "session", usedPercent: 35 },
+          ], { toolName: "gemini" }),
+          limitsResult("zai", "erin", [], { toolName: "zai", status: "unavailable" }),
+        ],
+      }),
+      pools: async () => [
+        {
+          tool: "claude",
+          name: "agent-pool",
+          active: "alice",
+          members: [
+            { name: "alice", allowed: true },
+            { name: "dana", allowed: false },
+          ],
+        },
+        {
+          tool: "codex",
+          name: "agent-pool",
+          active: "bob",
+          members: [{ name: "bob", allowed: true }],
+        },
+        {
+          tool: "gemini",
+          name: "agent-pool",
+          members: [{ name: "carol", allowed: true }],
+        },
+        {
+          tool: "zai",
+          name: "zai-pool",
+          members: [{ name: "erin", allowed: true }],
+        },
+      ],
+    });
+    const model = await panel("pools", src);
+    expect(model).toMatchObject({ version: 1, id: "pools", title: "Pools", link: `${BASE}/limits`, status: "crit" });
+    expect(model.stats).toEqual([
+      { label: "Pools", value: "4", status: "ok" },
+      { label: "Providers", value: "4", status: "ok" },
+      { label: "Members", value: "5", status: "ok" },
+      { label: "Active", value: "2", status: "ok" },
+    ]);
+    expect(model.summary).toBe("4 pools across 4 providers, 5 members, 2 active");
+    const byLabel = Object.fromEntries(model.rows.map((r) => [r.label, r]));
+    expect(byLabel["agent-pool / Anthropic / alice"]).toMatchObject({
+      detail: "Active, 5-hour",
+      value: "96%",
+      fraction: 0.96,
+      status: "crit",
+      meta: { pool: "agent-pool", provider: "Anthropic", tool: "claude", identity: "alice", active: true, allowed: true },
+    });
+    expect(byLabel["agent-pool / OpenAI / bob"]).toMatchObject({
+      detail: "Active, 5-hour",
+      value: "82.5%",
+      fraction: 0.825,
+      status: "warn",
+      meta: { pool: "agent-pool", provider: "OpenAI", tool: "codex", identity: "bob", active: true, allowed: true },
+    });
+    expect(byLabel["agent-pool / Google One AI / carol"]).toMatchObject({
+      detail: "Standby, 5-hour",
+      value: "35%",
+      fraction: 0.35,
+      status: "ok",
+      meta: { pool: "agent-pool", provider: "Google One AI", tool: "gemini", identity: "carol", active: false, allowed: true },
+    });
+    expect(byLabel["agent-pool / Anthropic / dana"]).toMatchObject({
+      detail: "Not allowed",
+      value: "-",
+      status: "unknown",
+      meta: { pool: "agent-pool", provider: "Anthropic", tool: "claude", identity: "dana", active: false, allowed: false },
+    });
+    expect(byLabel["agent-pool / Anthropic / dana"]!.fraction).toBeUndefined();
+    expect(byLabel["zai-pool / Z.ai / erin"]).toMatchObject({
+      detail: "Standby",
+      value: "-",
+      status: "unknown",
+      meta: { pool: "zai-pool", provider: "Z.ai", tool: "zai", identity: "erin", active: false, allowed: true },
+    });
+    expect(model.rows.map((r) => r.status)).toEqual(["crit", "warn", "unknown", "unknown", "ok"]);
+  });
+
+  test("pools: empty pools state returns unknown and keeps claude-swap intact", async () => {
+    const empty = await panel("pools", sources({ pools: async () => [] }));
+    expect(empty).toMatchObject({ status: "unknown", summary: "No pools", stats: [], rows: [] });
+    const unset = await panel("pools", sources({ pools: undefined }));
+    expect(unset).toMatchObject({ status: "unknown", summary: "No pools", stats: [], rows: [] });
+    const swap = await panel("claude-swap");
+    expect(swap.id).toBe("claude-swap");
+    expect(swap.rows).toHaveLength(3);
+  });
+
+  test("pools: gateway mode reads all provider pools from the gateway store without local disk registries", async () => {
+    const rows = [
+      {
+        path: ".claude/identities.json",
+        kind: "registry" as const,
+        account: null,
+        sha256: "0".repeat(64),
+        version: 1,
+        content: Buffer.from(
+          JSON.stringify({
+            version: 1,
+            identities: [
+              { name: "alice", label: "Alice", configDir: "~/.claude-alice" },
+              { name: "agent-pool", label: "Agent pool", configDir: "~/.claude-pool", swapPool: { accounts: ["alice"], active: "alice" } },
+            ],
+          }),
+        ),
+      },
+      {
+        path: ".codex/identities.json",
+        kind: "registry" as const,
+        account: null,
+        sha256: "0".repeat(64),
+        version: 1,
+        content: Buffer.from(
+          JSON.stringify({
+            version: 1,
+            identities: [
+              { name: "bob", label: "Bob", configDir: "~/.codex-bob" },
+              { name: "agent-pool", label: "Agent pool", configDir: "~/.codex-pool", swapPool: { accounts: ["bob"], active: "bob" } },
+            ],
+          }),
+        ),
+      },
+    ];
+    const store = {
+      list: async () => rows.map(({ content: _c, ...meta }) => meta),
+      get: async (paths: string[]) => rows.filter((r) => paths.includes(r.path)),
+      put: async () => ({ ok: true as const, version: 1 }),
+      close: async () => {},
+    };
+    const loaded = await loadGatewayPoolRefs(
+      { store },
+      async () => [{ tool: "gemini", name: "agent-pool", members: [{ name: "carol", allowed: true }] }],
+    );
+    expect(loaded).toEqual([
+      { tool: "claude", name: "agent-pool", active: "alice", members: [{ name: "alice", allowed: true }] },
+      { tool: "codex", name: "agent-pool", active: "bob", members: [{ name: "bob", allowed: true }] },
+      { tool: "gemini", name: "agent-pool", members: [{ name: "carol", allowed: true }] },
+    ]);
+
+    const body = await panel(
+      "pools",
+      sources({
+        pools: async () => loaded,
+        limits: async () => ({
+          results: [
+            limitsResult("anthropic", "alice", [{ category: "session", usedPercent: 50 }], { toolName: "claude" }),
+            limitsResult("openai", "bob", [{ category: "session", usedPercent: 90 }], { toolName: "codex" }),
+          ],
+        }),
+      }),
+    );
+    expect(body.rows.map((r) => r.meta?.provider).sort()).toEqual(["Anthropic", "Google One AI", "OpenAI"]);
+  });
+
   test("masks email-shaped values in every string", async () => {
     const src = sources({ auth: async () => ({ entries: [{ toolName: "claude", identity: "who@example.com", state: "ok" }] }) });
     const model = await panel("identities", src);
@@ -497,7 +689,7 @@ describe("main listener routes", () => {
     const app = appWith({});
     const list = await app.request("/api/widgets", { headers });
     expect(list.status).toBe(200);
-    expect(((await list.json()) as { panels: unknown[] }).panels).toHaveLength(6);
+    expect(((await list.json()) as { panels: unknown[] }).panels).toHaveLength(7);
     const one = await app.request("/api/widgets/agents", { headers });
     expect(one.status).toBe(200);
     expect(((await one.json()) as PanelModel).id).toBe("agents");
