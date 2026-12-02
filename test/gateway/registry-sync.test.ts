@@ -104,6 +104,23 @@ describe("a registry row that moved in the store", () => {
     expect(store.puts).toEqual([]);
   });
 
+  test("a console edit, retire and delete of an existing identity reach the host and are not reverted (DB-first console)", async () => {
+    const { home, store } = await inStep();
+    // The console edits only the row: alpha is relabelled and retired, and a second identity is added then deleted with a tombstone.
+    const edited = `${JSON.stringify({ version: 1, identities: [ident("pool-main", { swapPool: { accounts: ["alpha"], active: "alpha" } }), ident("alpha", { label: "Renamed", retired: true, retiredAt: "2026-12-02T00:00:00.000Z" })], deleted: [{ name: "gone", at: Date.now() }] }, null, 2)}\n`;
+    store.seed(REG, edited, null, "registry");
+    const r = await sync(home, store);
+    expect(r.wrote).toBe(1);
+    expect(r.pushed).toBe(0);
+    expect(await read(home, REG)).toBe(edited);
+    expect(store.puts).toEqual([]);
+    // A second pass and an import leave both sides as they are.
+    await sync(home, store);
+    await run(home, store);
+    expect(store.text(REG)).toBe(edited);
+    expect(store.puts).toEqual([]);
+  });
+
   test("the periodic import never pushes the unchanged host file over the newer row", async () => {
     const { home, store } = await inStep();
     const added = registry(["alpha", "newcomer"], ["alpha", "newcomer"]);

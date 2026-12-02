@@ -188,6 +188,16 @@ export async function writeZaiAuthFile(configDir: string, apiKey: string): Promi
     // No existing crush.json — the common case right after identity creation.
   }
 
+  await Bun.write(authPath, zaiAuthContent(existing, apiKey));
+  await chmod(authPath, 0o600);
+}
+
+/**
+ * The text of `crush.json` for a zai identity: `existing` (the parsed file, or `{}`) with the "zai" provider entry and the
+ * `disable_default_providers` option set. Pure: the file writer above and the gateway-mode credential row writer
+ * (src/server/gateway-registry.ts) share it, so a key written to the PostgreSQL store has the same shape as one written to a folder.
+ */
+export function zaiAuthContent(existing: Record<string, unknown>, apiKey: string): string {
   const providers = (existing.providers as Record<string, unknown> | undefined) ?? {};
   const options = (existing.options as Record<string, unknown> | undefined) ?? {};
   const merged = {
@@ -208,9 +218,7 @@ export async function writeZaiAuthFile(configDir: string, apiKey: string): Promi
       disable_default_providers: true,
     },
   };
-
-  await Bun.write(authPath, `${JSON.stringify(merged, null, 2)}\n`);
-  await chmod(authPath, 0o600);
+  return `${JSON.stringify(merged, null, 2)}\n`;
 }
 
 /**

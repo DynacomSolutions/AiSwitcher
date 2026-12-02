@@ -28,7 +28,9 @@ import type { RefreshGuardBackend } from "./refresh-guard.ts";
  * (AIS_GATEWAY_ADMIN_URL, AIS_GATEWAY_ADMIN_TOKEN), from the environment or ~/.secrets. The host reads and writes the store
  * through the gateway's admin API (home-store-http.ts) and opens no database connection. The old direct path (a PostgreSQL
  * URL in AIS_GATEWAY_STORE_DATABASE_URL) only runs when AIS_GATEWAY_STORE_DIRECT=1 is set too; it stays for one release as
- * a fallback. A separate process because the import switches on the member-store view for the whole process, which the
+ * a fallback. The console's DB-first registry rows (console-web.md "Gateway mode") are never clobbered by this sync: a host registry file that
+ * did not move since it was last in step with the store takes the row, and one that moved is merged per identity name (registry-sync.ts).
+ * A separate process because the import switches on the member-store view for the whole process, which the
  * profile sync must never see.
  */
 

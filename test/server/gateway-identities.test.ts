@@ -162,16 +162,33 @@ describe("addGatewayIdentity", () => {
     expect((await failure(add(store, "claude", { name: "ok", label: "" }))).status).toBe(400);
     expect((await failure(add(store, "claude", { name: "ok", label: "x", description: 5 }))).status).toBe(400);
     expect((await failure(add(store, "claude", "nope"))).status).toBe(400);
-    expect((await failure(add(store, "grok", { name: "ok", label: "x" }))).status).toBe(400);
+    // Gemini has no registry row, and a tool the console does not know is no registry either.
+    expect((await failure(add(store, "gemini", { name: "ok", label: "x" }))).status).toBe(400);
+    expect((await failure(add(store, "nope", { name: "ok", label: "x" }))).status).toBe(400);
     expect(listed).toBe(0);
     expect(puts).toHaveLength(0);
   });
 
-  test("an unknown pool is a 404, a missing registry is a 404", async () => {
+  test("an unknown pool is a 404, also where the store has no registry yet", async () => {
     const { store, puts } = fakeStore({ [CLAUDE_PATH]: { content: claudeRegistry(), version: 7 } });
     expect((await failure(add(store, "claude", { name: "ok", label: "x", pool: "solo" }))).status).toBe(404);
     expect((await failure(add(store, "claude", { name: "ok", label: "x", pool: "ghost" }))).status).toBe(404);
-    expect((await failure(add(store, "codex", { name: "ok", label: "x" }))).status).toBe(404);
+    expect((await failure(add(store, "codex", { name: "ok", label: "x", pool: "ghost" }))).status).toBe(404);
+    expect(puts).toHaveLength(0);
+  });
+
+  test("a tool the store holds no registry for gets its row created, only while it is still absent", async () => {
+    const { store, puts } = fakeStore({ [CLAUDE_PATH]: { content: claudeRegistry(), version: 7 } });
+    const result = await add(store, "grok", { name: "first", label: "First" });
+    expect(result.identity.name).toBe("first");
+    expect(puts).toHaveLength(1);
+    expect(puts[0]!.path).toBe(".grok/identities.json");
+    expect(puts[0]!.opts).toEqual({ account: null, kind: "registry", expectedVersion: null });
+  });
+
+  test("adding a pool member to a tool the store holds no registry for is a 404", async () => {
+    const { store, puts } = fakeStore({});
+    expect((await failure(addGatewayPoolMember("codex", "p", "m", { store }))).status).toBe(404);
     expect(puts).toHaveLength(0);
   });
 

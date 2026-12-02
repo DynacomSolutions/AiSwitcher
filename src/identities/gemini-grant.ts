@@ -156,11 +156,16 @@ export async function readGeminiBlocked(identity: string, root: string = memberS
   }
 }
 
+/** The blocked marker for Google's refusal. Pure: the file writer below and the gateway-mode store write (src/server/gemini-login.ts) share it. */
+export function geminiBlockedMarker(err: GeminiLoginError, now: () => Date): GeminiBlocked {
+  const code = err.code === "precondition_failed" ? "precondition_failed" : "tos_violation";
+  return { at: now().toISOString(), code, ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}), suspended: /suspended/i.test(err.message) };
+}
+
 /** Records Google's block of the account (the error must pass isGoogleBlock). Never holds a token. Returns the marker path. */
 export async function writeGeminiBlocked(identity: string, err: GeminiLoginError, now: () => Date, root: string = memberStoreRoot()): Promise<string> {
   const path = geminiBlockedPath(identity, root);
-  const code = err.code === "precondition_failed" ? "precondition_failed" : "tos_violation";
-  const marker: GeminiBlocked = { at: now().toISOString(), code, ...(err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}), suspended: /suspended/i.test(err.message) };
+  const marker = geminiBlockedMarker(err, now);
   await mkdir(dirFor(identity, root), { recursive: true, mode: 0o700 });
   await writeFileAtomic(path, `${JSON.stringify(marker)}\n`);
   await chmod(path, 0o600);
