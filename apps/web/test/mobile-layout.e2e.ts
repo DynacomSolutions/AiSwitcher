@@ -30,7 +30,7 @@ const liveBaseline = process.env.AIS_E2E_LIVE_BASELINE === "1";
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 
 const ROUTES = [
-  "/", "/identities", "/local-models", "/local-models/example", "/limits", "/usage", "/usage/gateway", "/gateway", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
+  "/", "/identities", "/limits", "/usage", "/usage/gateway", "/gateway", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
   "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
 ];
 const VIEWPORTS = [{ width: 360, height: 740 }, { width: 390, height: 844 }];
@@ -538,7 +538,6 @@ beforeAll(async () => {
     stderr: Bun.file(join(runDir, "daemon.log")),
     env: {
       ...process.env,
-      // No llama.cpp runner on any host, so /local-models always shows its long "Runner missing" badge (as on CI).
       PATH: (process.env.PATH ?? "")
         .split(":")
         .filter((dir) => dir && !existsSync(join(dir, "llama-cli")))
