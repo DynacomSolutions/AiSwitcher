@@ -12,7 +12,7 @@ const client = (id: string): FileClient => {
 };
 
 /** Gateway-only API-key providers: no wrapped CLI, so no browser-MCP client to configure. */
-const NO_CLI_PROVIDERS: ReadonlySet<string> = new Set(["subq"]);
+const NO_CLI_PROVIDERS: ReadonlySet<string> = new Set(["subq", "bedrock"]);
 
 test("every gateway provider has a client list, and every client has a kind", () => {
   for (const p of GATEWAY_PROVIDERS) {

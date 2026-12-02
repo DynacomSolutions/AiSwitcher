@@ -5,10 +5,14 @@
 // scanner block it) over a vague or "just in case" addition.
 //
 // Domains are matched as an exact apex match or as a subdomain of the
-// listed apex (e.g. listing "kimi.com" also allows "api.kimi.com").
+// listed apex (e.g. listing "kimi.com" also allows "api.kimi.com"). An entry
+// marked `exact` matches that name only, never a subdomain: use it for a
+// shared vendor apex (a cloud provider's) where only named hosts are wanted.
 
 export interface AllowlistEntry {
   readonly domain: string;
+  /** Match this exact name only, never a subdomain of it. */
+  readonly exact?: boolean;
   readonly reason: string;
 }
 
@@ -47,6 +51,9 @@ export const VENDOR_DOMAINS: readonly AllowlistEntry[] = [
   { domain: "grok.com", reason: "Grok CLI chat proxy upstream (src/gateway/providers/grok.ts)" },
   { domain: "z.ai", reason: "Zai provider API and docs (src/identities/zai-auth.ts, src/cli/limits/zai-limits.ts); the pinned ZCode release deb on the vendor CDN cdn-zcode.z.ai (src/cli/upgrade-zcode.ts)" },
   { domain: "api.subq.ai", reason: "SubQ provider API base (OpenAI-compatible /v1) the gateway forwards to (src/gateway/providers/subq.ts)" },
+  { domain: "amazonaws.com", exact: true, reason: "the bare apex that is left when a source line names the Bedrock host as a template (bedrock-runtime.<region>.amazonaws.com in src/gateway/providers/bedrock.ts and docs/agents/gateway.md); it allows no other amazonaws.com host, only the hosts named below" },
+  { domain: "bedrock-runtime.us-east-1.amazonaws.com", reason: "AWS Bedrock Runtime (native) endpoint of one region, a synthetic URL in test/gateway/bedrock.test.ts; the gateway builds the host from the stored region (src/gateway/providers/bedrock.ts)" },
+  { domain: "bedrock-runtime.eu-central-1.amazonaws.com", reason: "AWS Bedrock Runtime (native) endpoint of one region, a synthetic URL in test/gateway/bedrock.test.ts; the gateway builds the host from the stored region (src/gateway/providers/bedrock.ts)" },
   { domain: "opencode.ai", reason: "OpenCode provider usage API (src/cli/limits/opencode-limits.ts)" },
   { domain: "models.dev", reason: "public model pricing/catalogue data source (src/identities/model-pricing.ts)" },
   { domain: "no-color.org", reason: "NO_COLOR convention this CLI implements, cited in a comment (src/cli/colors.ts)" },

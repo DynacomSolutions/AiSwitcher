@@ -105,7 +105,7 @@ export interface ModelsCheckInput {
 }
 
 /** The style that an identity's own list is read in: what the provider speaks natively. */
-const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", gemini: "gemini", subq: "openai" };
+const UPSTREAM_STYLE: Record<GatewayProvider, ApiStyle> = { claude: "anthropic", codex: "openai", kimi: "openai", zai: "openai", grok: "openai", opencode: "openai", gemini: "gemini", subq: "openai", bedrock: "openai" };
 const READ_TIMEOUT_MS = 8_000;
 const RUN_DEADLINE_MS = 60_000;
 const CAP_READ_MS = 3_000;

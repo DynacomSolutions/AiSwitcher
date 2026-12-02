@@ -135,6 +135,15 @@ export function aisGeminiRegistryPath(home: string = homedir()): string {
   return join(aisHome(home), "gemini", "identities.json");
 }
 
+/**
+ * The AWS Bedrock account registry: the accounts that the Console added for the gateway provider "bedrock". Same shape and same rules
+ * as the Gemini registry (a `derived` store row, `.ais/bedrock/identities.json`; the Console writes it with compare-and-swap and a host
+ * mirror never does). The API key and region of an account live in its member-store row (src/identities/bedrock-key.ts).
+ */
+export function aisBedrockRegistryPath(home: string = homedir()): string {
+  return join(aisHome(home), "bedrock", "identities.json");
+}
+
 /** Last identity picked in the interactive picker, per tool:
  * `{"claude": "<name>"}`. Convenience only; safe to delete. */
 export function aisLastIdentityPath(home: string = homedir()): string {

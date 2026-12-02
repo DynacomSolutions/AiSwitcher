@@ -187,6 +187,10 @@ function modelsRoute(provider: GatewayProvider, style: ApiStyle, id: string): Ro
     case "subq":
       // SubQ is OpenAI-compatible with one list (`GET /v1/models`); the one style is openai.
       return { kind: "upstream", url: `${adapterFor("subq").upstreamBase(style)}/models${id}`, side: true, models };
+    case "bedrock":
+      // One list for both styles, like Z.ai: the Mantle list. The URL is a shape only: the adapter's `listRequest` asks the host of each
+      // member's own region (the host never comes from the client or from the app).
+      return { kind: "upstream", url: `${adapterFor("bedrock").upstreamBase("openai")}/models${id}`, side: true, models };
     case "grok":
     case "opencode": {
       const base = adapterFor(provider).upstreamBase(style);

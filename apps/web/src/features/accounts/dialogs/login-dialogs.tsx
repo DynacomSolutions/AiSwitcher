@@ -214,6 +214,79 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
   );
 }
 
+/** The AWS region ids the form offers. Any other valid region id can still be typed. The server holds the same strict check. */
+const BEDROCK_REGIONS = ["us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1", "ap-northeast-1"];
+const BEDROCK_REGION = /^[a-z]{2}-[a-z0-9-]+-\d$/;
+
+/** Sets the AWS Bedrock API key and region of an identity. Write-only: the key is never shown again. */
+export function BedrockKeyDialog({ identity, onClose }: { identity: string; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [apiKey, setApiKey] = useState("");
+  const [region, setRegion] = useState("us-east-1");
+  const validRegion = BEDROCK_REGION.test(region.trim());
+
+  const mutation = useMutation({
+    mutationFn: () => api.setBedrockKey(identity, apiKey.trim(), region.trim()),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.auth });
+      toast.success("Bedrock API key saved", { description: `bedrock/${identity}` });
+      onClose();
+    },
+    onError: (error) => toast.error("Could not save the key", { description: error.message }),
+  });
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Set Bedrock API key</DialogTitle>
+          <DialogDescription>
+            Saves the Bedrock API key and AWS region of bedrock/{identity} in the gateway store. The key is
+            never displayed again.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="space-y-2">
+            <Label htmlFor="bedrock-key-input">API key</Label>
+            <Input
+              id="bedrock-key-input"
+              type="password"
+              autoComplete="new-password"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="bedrock-region-input">AWS region</Label>
+            <Input
+              id="bedrock-region-input"
+              className="font-mono text-xs"
+              list="bedrock-regions"
+              autoComplete="off"
+              value={region}
+              onChange={(e) => setRegion(e.target.value)}
+            />
+            <datalist id="bedrock-regions">
+              {BEDROCK_REGIONS.map((r) => (
+                <option key={r} value={r} />
+              ))}
+            </datalist>
+            {region && !validRegion ? <p className="text-xs text-destructive">Use an AWS region id such as us-east-1.</p> : null}
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={apiKey.trim().length === 0 || !validRegion || mutation.isPending} onClick={() => mutation.mutate()}>
+            Save key
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /** Sets the API key of a key-based identity: Z.ai (written into its crush.json) or SubQ (an encrypted row of the gateway store). The value is write-only. */
 export function ApiKeyDialog({ tool, identity, onClose }: { tool: "zai" | "subq"; identity: string; onClose: () => void }) {
   const qc = useQueryClient();

@@ -1,8 +1,8 @@
 /** Shared API types for the AIS console server. Mirrors docs/API.md plus the
  * underlying CLI result shapes (limits/usage/resume) it forwards verbatim. */
 
-/** A gateway-only provider: no wrapper, its rows come from the gateway only (gemini: Google One AI login; subq: API key). */
-export type GatewayOnlyTool = "gemini" | "subq";
+/** A gateway-only provider: no wrapper, its rows come from the gateway only (gemini: Google One AI login; subq and bedrock: API key). */
+export type GatewayOnlyTool = "gemini" | "subq" | "bedrock";
 export type ToolName = "claude" | "codex" | "grok" | "kimi" | "zai" | "pi" | "opencode";
 
 export interface Identity {

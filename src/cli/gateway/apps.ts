@@ -75,9 +75,9 @@ interface AppBody {
   consumer?: string;
 }
 
-/** Providers with one API style only; kimi and zai offer both, so the caller must choose. */
+/** Providers with one API style only; kimi, zai and bedrock offer both (bedrock: openai is Mantle, anthropic is the native runtime), so the caller must choose. */
 const FIXED_STYLE: Record<string, string> = { claude: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini" };
-const CHOOSE_STYLE = new Set(["kimi", "zai"]);
+const CHOOSE_STYLE = new Set(["kimi", "zai", "bedrock"]);
 
 export class Admin {
   constructor(
