@@ -22,7 +22,7 @@ const live = (five: number, week: number): PoolUsage => ({
   capturedAt: STAMP,
 });
 const readings = new Map<string, PoolUsage>([
-  ["gemini/psychozone", live(40, 12)],
+  ["gemini/SYNTHETIC_FIXTURE-gemini-a", live(40, 12)],
   ["gemini/spare", live(10, 5)],
   ["gemini/cold", { status: "unavailable", error: "no reading", capturedAt: STAMP }],
   ["claude/m1", live(1, 1)],
@@ -35,7 +35,7 @@ const app = (extra: Partial<AdminDeps> = {}) => createAdminApp({
   now: () => new Date("2026-12-02T09:00:00.000Z"),
   instances: { namespaces: ["dev"] } as never,
   usageFor: async (provider, identity) => readings.get(`${provider}/${identity}`),
-  poolMembers: async (provider) => (provider === "gemini" ? ["psychozone", "spare", "cold"] : provider === "claude" ? ["m1"] : []),
+  poolMembers: async (provider) => (provider === "gemini" ? ["SYNTHETIC_FIXTURE-gemini-a", "spare", "cold"] : provider === "claude" ? ["m1"] : []),
   ...extra,
 });
 const get = (a: ReturnType<typeof app>, path: string, token: string | null = ADMIN) =>
@@ -54,7 +54,7 @@ describe("T3 quota body for Gemini", () => {
     expect(body).toEqual({
       version: 1,
       accounts: [
-        { id: "psychozone", label: "psychozone", providerInstanceId: "t3-gemini-psychozone-acp", windows: [
+        { id: "SYNTHETIC_FIXTURE-gemini-a", label: "SYNTHETIC_FIXTURE-gemini-a", providerInstanceId: "t3-gemini-SYNTHETIC_FIXTURE-gemini-a-acp", windows: [
           { id: "five-hour", kind: "session", label: "5-hour", usedPercent: 40, resetsAt: FIVE },
           { id: "seven-day", kind: "weekly", label: "Weekly", usedPercent: 12, resetsAt: WEEK },
         ] },
@@ -114,5 +114,20 @@ describe("geminiQuotaBody", () => {
   test("a window without a reset time stays; a bad percent is clamped", () => {
     const body = geminiQuotaBody([{ provider: "gemini", identity: "x", status: "live", windows: [{ label: "five-hour", utilization: 130 }] }]);
     expect(body.accounts[0]!.windows).toEqual([{ id: "five-hour", kind: "session", label: "5-hour", usedPercent: 100 }]);
+  });
+});
+
+describe("real Gemini bucket shapes", () => {
+  test("windows that fetchGeminiUsage reads from Google's buckets reach the T3 quota body", async () => {
+    const { parseQuotaSummary } = await import("../../src/gateway/gemini-wire.ts");
+    const buckets = parseQuotaSummary({ groups: [{ buckets: [
+      { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.6, resetTime: FIVE },
+      { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.9, resetTime: WEEK },
+    ] }] }, Date.parse(STAMP))!;
+    // The same mapping as bucketWindow in gemini-quota.ts: the scope of a Gemini bucket is "Gemini".
+    const windows = buckets.map((b) => ({ label: b.window === "5h" ? "five-hour" : "seven-day", utilization: 100 - b.remaining! * 100, resetsAt: b.resetsAt, model: b.scope }));
+    expect(windows.every((w) => w.model === "Gemini")).toBe(true);
+    const body = geminiQuotaBody([{ provider: "gemini", identity: "SYNTHETIC_FIXTURE-gemini-a", status: "live", windows }]);
+    expect(body.accounts[0]!.windows.map((w) => [w.id, Math.round(w.usedPercent)])).toEqual([["five-hour", 40], ["seven-day", 10]]);
   });
 });

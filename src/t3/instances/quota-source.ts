@@ -64,3 +64,11 @@ export function planQuotaSource(settings: Json, wanted: GeminiQuotaSource, marke
   };
   return { change: true, next: { ...sources, [GEMINI_QUOTA_SOURCE_ID]: entry }, detail: problems.join(", ") };
 }
+
+/** Removes only our entry from `usageLimitSources`, for a run whose plan holds no Gemini app. Other sources stay. Undefined when ours is absent. */
+export function planQuotaSourceRemoval(settings: Json): Json | undefined {
+  const sources = obj(settings.usageLimitSources);
+  if (!sources || !(GEMINI_QUOTA_SOURCE_ID in sources)) return undefined;
+  const { [GEMINI_QUOTA_SOURCE_ID]: _gone, ...rest } = sources;
+  return rest;
+}

@@ -53,8 +53,8 @@ function windowsOf(row: QuotaRow): QuotaWindow[] {
   if (row.status !== "live" && row.status !== "rate-limited") return [];
   const out: QuotaWindow[] = [];
   for (const spec of WINDOWS) {
-    // One window per label. A per-model window is never part of this view.
-    const w = (row.windows ?? []).find((x) => x.label === spec.id && x.model === undefined && Number.isFinite(x.utilization));
+    // One window per label. Google's own Gemini buckets carry the scope "Gemini" (gemini-quota.ts); a third-party or per-model window is never part of this view.
+    const w = (row.windows ?? []).find((x) => x.label === spec.id && (x.model === undefined || x.model === "Gemini") && Number.isFinite(x.utilization));
     if (!w) continue;
     const resets = w.resetsAt !== undefined && Number.isFinite(Date.parse(w.resetsAt)) ? new Date(w.resetsAt).toISOString() : undefined;
     out.push({ ...spec, usedPercent: Math.min(100, Math.max(0, w.utilization)), ...(resets ? { resetsAt: resets } : {}) });

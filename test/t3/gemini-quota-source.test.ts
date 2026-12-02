@@ -97,4 +97,14 @@ describe("the sync writes the Gemini limits source", () => {
     const sources = (await settings()).usageLimitSources;
     expect(Object.keys(sources).sort()).toEqual([GEMINI_QUOTA_SOURCE_ID, "mine"]);
   });
+
+  test("when the Gemini apps go away, our source and marker go; other sources stay", async () => {
+    await writeFile(settingsPath, JSON.stringify({ usageLimitSources: { mine: { kind: "cliproxy", url: "https://hub.example", managementKey: "", enabled: true } } }));
+    await run([POOL]);
+    expect((await settings()).usageLimitSources[GEMINI_QUOTA_SOURCE_ID]).toBeDefined();
+    const items = await run([CLAUDE]);
+    expect(items.find((i) => i.id === GEMINI_QUOTA_SOURCE_ID)?.status).toBe("removed");
+    expect(Object.keys((await settings()).usageLimitSources)).toEqual(["mine"]);
+    await expect(readFile(join(home, ".t3", "gateway", GEMINI_QUOTA_MARKER), "utf8")).rejects.toThrow();
+  });
 });
