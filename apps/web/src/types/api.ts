@@ -1332,6 +1332,8 @@ export interface PricingModelRow {
   cacheWritePer1M: number | null;
   source: PricingSource;
   resolvedTo?: string;
+  /** True when this provider and model pair is in recent live usage. */
+  used: boolean;
 }
 
 export interface PricingResponse {
@@ -1342,5 +1344,7 @@ export interface PricingResponse {
   aliasCount: number;
   unpricedCount: number;
   providers: string[];
+  /** False when no live usage data was available, so `used` is false on every row. */
+  usageAvailable: boolean;
   models: PricingModelRow[];
 }

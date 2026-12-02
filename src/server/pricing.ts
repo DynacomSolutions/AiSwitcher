@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { isReportableModel } from "../shared/model-id.ts";
 import {
   AWS_BEDROCK_MODEL_PRICES,
   CHAT_MODEL_ALIASES,
@@ -25,6 +26,8 @@ export interface PricingModelRow {
   cacheWritePer1M: number | null;
   source: PricingSource;
   resolvedTo?: string;
+  /** True when this provider and model pair is in recent live usage. */
+  used: boolean;
 }
 
 export interface PricingResponse {
@@ -35,6 +38,8 @@ export interface PricingResponse {
   aliasCount: number;
   unpricedCount: number;
   providers: string[];
+  /** False when no live usage data was available (the read failed or held no models): `used` is then false on every row. */
+  usageAvailable: boolean;
   models: PricingModelRow[];
 }
 
@@ -159,7 +164,7 @@ export function extractUsageObservedModels(view: GatewayModelUsageView | undefin
   const seen = new Set<string>();
   const out: ObservedModel[] = [];
   for (const row of view.rows) {
-    if (!row.model || !row.model.trim()) continue;
+    if (!isReportableModel(row.model)) continue;
     const model = row.model.trim();
     const key = `${row.provider}\0${model.toLowerCase()}`;
     if (seen.has(key)) continue;
@@ -176,7 +181,7 @@ export function extractCatalogueObservedModels(report: ModelsCheckReport | undef
   const out: ObservedModel[] = [];
   const push = (provider: string, model: string) => {
     const trimmed = model.trim();
-    if (!trimmed) return;
+    if (!isReportableModel(trimmed)) return;
     const key = `${provider}\0${trimmed.toLowerCase()}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -232,10 +237,11 @@ function resolveChatModelTarget(
 export function buildPricingResponse(
   snapshot: { fetchedAt: number; prices: Readonly<Record<string, readonly [number, number, number, number]>> },
   observedModels: readonly ObservedModel[] = [],
+  usageModels: readonly ObservedModel[] = [],
 ): PricingResponse {
   const rows = new Map<string, PricingModelRow>();
-  const setRow = (row: PricingModelRow) => {
-    rows.set(`${row.provider}\0${row.model.toLowerCase()}`, row);
+  const setRow = (row: Omit<PricingModelRow, "used">) => {
+    rows.set(`${row.provider}\0${row.model.toLowerCase()}`, { ...row, used: false });
   };
 
   // 1. Live LiteLLM prices (primary chat lookup).
@@ -338,6 +344,7 @@ export function buildPricingResponse(
 
   // 7. Models seen in recent live usage or the gateway models catalogue.
   for (const observed of observedModels) {
+    if (!isReportableModel(observed.model)) continue;
     const model = observed.model.trim();
     if (!model) continue;
     const provider = normalisePricingProvider(observed.provider, model);
@@ -421,6 +428,17 @@ export function buildPricingResponse(
     }
   }
 
+  // Mark the pairs that recent live usage holds. Junk ids never match a row.
+  let usageAvailable = false;
+  for (const used of usageModels) {
+    if (!isReportableModel(used.model)) continue;
+    usageAvailable = true;
+    const model = used.model.trim();
+    const row = rows.get(`${normalisePricingProvider(used.provider, model)}\0${model.toLowerCase()}`)
+      ?? rows.get(`${used.provider}\0${model.toLowerCase()}`);
+    if (row) row.used = true;
+  }
+
   const models = [...rows.values()].sort(
     (a, b) => compareProviders(a.provider, b.provider) || a.model.localeCompare(b.model),
   );
@@ -445,6 +463,7 @@ export function buildPricingResponse(
     aliasCount,
     unpricedCount,
     providers,
+    usageAvailable,
     models,
   };
 }
@@ -471,7 +490,7 @@ export function registerPricingRoutes(app: Hono, deps: PricingRouteDeps = {}): v
       readLiveUsage(),
       deps.liveCatalogueModels ? deps.liveCatalogueModels().catch(() => []) : Promise.resolve([]),
     ]);
-    const payload = buildPricingResponse(snapshot, [...usageModels, ...catalogueModels]);
+    const payload = buildPricingResponse(snapshot, [...usageModels, ...catalogueModels], usageModels);
     return c.json(payload, 200, { "cache-control": "no-store" });
   });
 }

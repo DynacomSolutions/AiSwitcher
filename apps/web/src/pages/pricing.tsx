@@ -12,7 +12,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { usePricingQuery } from "@/hooks/queries";
 import { relTime } from "@/lib/format";
 import {
+  applyUsedFilter,
   DEFAULT_PRICING_QUERY,
+  effectiveUsedOnly,
   filterAndSortPricingRows,
   formatTokenRate,
   hasPricingFilters,
@@ -144,8 +146,11 @@ function MobilePricingCard({ row }: { row: PricingModelRow }) {
 export function PricingPage() {
   const pricingQuery = usePricingQuery();
   const [params, setParams] = useSearchParams();
-  const query = readPricingQuery(params);
+  const urlQuery = readPricingQuery(params);
   const data = pricingQuery.data;
+  // Without usage data the filter cannot apply: show every row and say so.
+  const usageAvailable = data?.usageAvailable ?? true;
+  const query: PricingQueryState = { ...urlQuery, usedOnly: effectiveUsedOnly(urlQuery, usageAvailable) };
 
   const updateQuery = (patch: Partial<PricingQueryState>) => {
     setParams(withPricingQuery(params, patch), { replace: true });
@@ -166,18 +171,26 @@ export function PricingPage() {
     updateQuery(nextSortState(query, column));
   };
 
+  // Rows that pass "Used models only". Header counts and provider chips follow them.
+  const baseRows = useMemo(() => (data ? applyUsedFilter(data.models, query.usedOnly) : []), [data, query.usedOnly]);
+  const baseCounts = useMemo(() => {
+    const priced = { litellm: 0, fallback: 0, alias: 0, unpriced: 0 };
+    for (const row of baseRows) priced[row.source] += 1;
+    return priced;
+  }, [baseRows]);
+  const baseProviders = useMemo(() => (data ? data.providers.filter((p) => baseRows.some((r) => r.provider === p)) : []), [data, baseRows]);
+
   const providerCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    if (!data) return counts;
-    for (const row of data.models) {
+    for (const row of baseRows) {
       counts.set(row.provider, (counts.get(row.provider) ?? 0) + 1);
     }
     return counts;
-  }, [data]);
+  }, [baseRows]);
 
   const rows = useMemo(
     () => (data ? filterAndSortPricingRows(data.models, query) : []),
-    [data, query.provider, query.q, query.unpriced, query.sort, query.dir],
+    [data, query.provider, query.q, query.unpriced, query.usedOnly, query.sort, query.dir],
   );
 
   const fetchedLabel = data?.fetchedAt ? `LiteLLM cache updated ${relTime(data.fetchedAt)}` : "Using built-in fallback rates";
@@ -197,11 +210,11 @@ export function PricingPage() {
       {data ? (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
           <span>{fetchedLabel}</span>
-          <span className="tabular-nums">{data.models.length} models</span>
-          <span className="tabular-nums">{data.litellmCount} LiteLLM</span>
-          <span className="tabular-nums">{data.fallbackCount} fallback</span>
-          <span className="tabular-nums">{data.aliasCount} aliases</span>
-          {data.unpricedCount > 0 ? (
+          <span className="tabular-nums">{baseRows.length} models</span>
+          <span className="tabular-nums">{baseCounts.litellm} LiteLLM</span>
+          <span className="tabular-nums">{baseCounts.fallback} fallback</span>
+          <span className="tabular-nums">{baseCounts.alias} aliases</span>
+          {baseCounts.unpriced > 0 ? (
             <button
               type="button"
               onClick={() => updateQuery({ unpriced: !query.unpriced })}
@@ -213,7 +226,7 @@ export function PricingPage() {
               )}
             >
               <TriangleAlert className="size-3" aria-hidden />
-              <span className="tabular-nums">{data.unpricedCount} unpriced</span>
+              <span className="tabular-nums">{baseCounts.unpriced} unpriced</span>
             </button>
           ) : null}
         </div>
@@ -232,7 +245,7 @@ export function PricingPage() {
               All
               <span className="ml-1 opacity-70 tabular-nums">{data.models.length}</span>
             </Button>
-            {data.providers.map((provider) => {
+            {baseProviders.map((provider) => {
               const active = query.provider === provider;
               return (
                 <Button
@@ -299,6 +312,17 @@ export function PricingPage() {
               </Button>
             </div>
 
+            <label className="inline-flex items-center gap-1.5 text-xs">
+              <input
+                type="checkbox"
+                checked={query.usedOnly}
+                disabled={!usageAvailable}
+                onChange={(e) => updateQuery({ usedOnly: e.target.checked })}
+                className="size-3.5 accent-primary"
+              />
+              Used models only
+            </label>
+
             {hasPricingFilters(query) ? (
               <Button type="button" variant="outline" size="sm" className="h-8 text-xs" onClick={clearFilters}>
                 Clear filters
@@ -306,9 +330,12 @@ export function PricingPage() {
             ) : null}
 
             <span className="ml-auto text-xs text-muted-foreground tabular-nums">
-              Showing {rows.length} of {data.models.length}
+              Showing {rows.length} of {baseRows.length}
             </span>
           </div>
+          {!usageAvailable ? (
+            <p className="text-xs text-muted-foreground">No recent usage data is available, so every model shows.</p>
+          ) : null}
         </div>
       ) : null}
 
