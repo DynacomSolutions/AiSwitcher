@@ -175,3 +175,31 @@ describe("codex pool members: reset time and credits", () => {
     expect(creditsNote(undefined)).toBeUndefined();
   });
 });
+
+describe("summarisePools gateway-only", () => {
+  const rows = (provider: string, app: string) => [gw("m1", 100, 1, { provider, app }), gw("m2", 50, 0.5, { provider, app })];
+  for (const tool of ["claude", "codex", "grok", "opencode", "gemini"]) {
+    test(`${tool}: full coverage, no native record needed, every ledger row counted`, () => {
+      const p: PoolRef = { tool, name: "p", members: [{ name: "m1", allowed: true }, { name: "m2", allowed: true }] };
+      const period = ok(rows(tool, "agents-x"));
+      const [s] = summarisePools([p], [], [], { ...resp(period, period), gatewayOnly: true });
+      expect(s!.today.covered).toBe(2);
+      expect(partialLabel(s!.today)).toBeUndefined();
+      expect(s!.today.missing).toEqual([]);
+      expect(s!.today.tokens).toBe(150);
+      expect(s!.today.gatewayTokens).toBe(150);
+      expect(s!.today.gatewayCoveredByNative).toBe(0);
+    });
+  }
+  test("a tool with no native provider is gateway-only even when the flag is absent", () => {
+    const p: PoolRef = { tool: "grok", name: "p", members: [{ name: "m1", allowed: true }] };
+    const [s] = summarisePools([p], [], [], resp(ok(rows("grok", "other-app")), ok([])));
+    expect(s!.today.covered).toBe(1);
+    expect(partialLabel(s!.today)).toBeUndefined();
+  });
+  test("local mode still reports a missing native record", () => {
+    const p: PoolRef = { tool: "claude", name: "p", members: [{ name: "m1", allowed: true }] };
+    const [s] = summarisePools([p], [], [], resp(ok(rows("claude", "agents-x")), ok([])));
+    expect(partialLabel(s!.today)).toBe("partial (0 of 1 members)");
+  });
+});
