@@ -10,8 +10,12 @@ import "./index.css";
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      // Live events and polling refresh data without discarding cached results.
-      staleTime: Number.POSITIVE_INFINITY,
+      // Stale-while-revalidate: a visit shows the cached result at once and checks it in the background.
+      // Live events and polling still refresh data. Nothing is stored outside memory.
+      staleTime: 30_000,
+      gcTime: 30 * 60_000,
+      refetchOnMount: true,
+      refetchOnReconnect: true,
       retry: 1,
       refetchOnWindowFocus: false,
     },
