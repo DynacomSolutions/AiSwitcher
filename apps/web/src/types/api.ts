@@ -1422,6 +1422,15 @@ export interface UsageSeriesError {
   message: string;
 }
 
+/** A source that is not in the day series by design (no per-day split). Not an error. */
+export interface UsageSeriesNotice {
+  kind: "no-day-split";
+  source: "gateway" | "host";
+  provider: string;
+  identity: string;
+  message: string;
+}
+
 export interface UsageSeriesSegment {
   /** First and last bucket start of the segment ("YYYY-MM-DD"). */
   from: string;
@@ -1477,4 +1486,5 @@ export interface UsageSeriesResponse {
     cost: number[];
   };
   errors: UsageSeriesError[];
+  notices: UsageSeriesNotice[];
 }

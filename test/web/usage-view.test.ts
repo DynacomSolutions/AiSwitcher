@@ -48,7 +48,7 @@ function cube(rows: R[]): UsageSeriesResponse {
   }
   return {
     generatedAt: "2026-11-19T08:00:00.000Z", zone: "UTC", dayRule: "", from: null, to: null, noModelLabel: LABEL, modelRule: "", appRule: "", costRule: "",
-    gatewayAppGrain: true, segments: [], rows: rows.length, dict, columns, errors: [],
+    gatewayAppGrain: true, segments: [], rows: rows.length, dict, columns, errors: [], notices: [],
   };
 }
 

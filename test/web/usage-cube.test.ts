@@ -40,6 +40,7 @@ const res: UsageSeriesResponse = {
     cost:      [0.15, 0.06, 0.008, 0.009, 0.04, 2],
   },
   errors: [],
+  notices: [],
 };
 
 test("decode maps indexes to names, null for -1, and marks the week-grain row", () => {

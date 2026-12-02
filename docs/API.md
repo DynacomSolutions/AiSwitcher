@@ -987,7 +987,8 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
                "model": [0], "source": [0], "costKind": [0],
                "input": [10], "output": [5], "cacheRead": [0], "cacheWrite": [0],
                "reasoning": [0], "messages": [1], "cost": [0.02] },
-  "errors": [{ "source": "host", "provider": "openai", "identity": "x", "message": "..." }]
+  "errors": [{ "source": "host", "provider": "openai", "identity": "x", "message": "..." }],
+  "notices": [{ "kind": "no-day-split", "source": "host", "provider": "aws-bedrock", "identity": "y", "message": "..." }]
 }
 ```
 
@@ -1018,9 +1019,13 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
 - Size rule. When the all-time cube passes 200,000 rows, rows older than 180 days
   go out at week grain. `segments` lists each part with its `grain`. A client
   that buckets by day must treat a week row as one coarse bucket.
-- `errors` holds one row per failed source: a failed per-day gateway read, a
-  host source that failed or is still pending, and a source with no per-day
-  split. A failure is never a zero row.
+- `errors` holds one row per failed source: a failed per-day gateway read and a
+  host source that failed or is still pending. A failure is never a zero row.
+- `notices` holds facts that are not failures. Today one kind exists:
+  `no-day-split`, a source that has totals but no per-day split (for example AWS
+  Bedrock or an OpenAI source). It is a design limit. Its usage is in
+  `/api/usage` and not in the day series. A client says this plainly and never
+  counts it as a read failure. The row names `provider` and `identity`.
 
 ### Usage breakdown
 

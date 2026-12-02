@@ -34,6 +34,7 @@ import {
   type UsageMetric, type UsageState, type UsageView,
 } from "@/lib/usage-view";
 import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
+import { failedSourcesText, noDaySplitText, noticeNames } from "@/lib/usage-notes";
 import { exclusionBadge } from "@/lib/exclusion";
 import type { BucketGranularity } from "@/lib/usage-cube";
 import type { GatewayUsageResponse, RealCostInfo, UsageResult } from "@/types/api";
@@ -217,7 +218,7 @@ function noteText(view: UsageView, errorCount: number): string {
   if (view.appLeftOut !== null) {
     parts.push(`App filter on: host usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
   }
-  if (errorCount > 0) parts.push(`${errorCount} usage ${errorCount === 1 ? "source" : "sources"} could not be read, so totals may be partial.`);
+  if (errorCount > 0) parts.push(failedSourcesText(errorCount));
   return parts.join(" ");
 }
 
@@ -527,6 +528,7 @@ export function UsagePage() {
   );
   const options = useMemo(() => (cube ? usageOptions(cube.rows) : undefined), [cube]);
   const errorCount = series.data?.errors.length ?? 0;
+  const sourceNames = useMemo(() => noticeNames(series.data?.notices ?? []), [series.data]);
 
   const { active, invalid } = usePageTab(TABS);
   if (invalid) return <PageTabRedirect to={`${USAGE_BASE}${search}`} />;
@@ -566,9 +568,17 @@ export function UsagePage() {
           <QueryBoundary query={series} skeleton={<SummarySkeleton />} errorLabel="Usage data could not be loaded.">
             {() => (view ? <SummaryCards view={view} period={period} /> : <SummarySkeleton />)}
           </QueryBoundary>
-          <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
-            {view ? noteText(view, errorCount) : ""}
-          </p>
+          <div className="min-h-10 space-y-1 text-meta text-muted-foreground" aria-live="polite">
+            <p>{view ? noteText(view, errorCount) : ""}</p>
+            {view && sourceNames.length > 0 ? (
+              <details data-slot="no-day-split">
+                <summary className="cursor-pointer">{noDaySplitText(sourceNames.length)}</summary>
+                <ul className="mt-1 list-disc pl-5">
+                  {sourceNames.map((name) => <li key={name}>{name}</li>)}
+                </ul>
+              </details>
+            ) : null}
+          </div>
           <ChartCard
             view={view}
             failed={series.isError && !series.data}
