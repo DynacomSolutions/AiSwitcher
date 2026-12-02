@@ -207,7 +207,8 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
       // SubQ and Bedrock have no login flow: their Auth page rows offer a key dialog ("Set API key", "Set Bedrock API key").
       const keyRow = (p === "subq" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "subq-key")') && has("src/server/subq-auth.ts", "subqAuthEntries")) || (p === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog") && has("src/server/gateway-registry.ts", "gatewayBedrockAuthEntries"));
-      return wrapped || keyRow || has("apps/web/src/features/accounts/account-actions.tsx", `useStartLogin("${p}"`) ? yes("Auth page row") : no("no Auth page row");
+      const geminiRow = p === "gemini" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "login")') && has("src/server/gemini-login.ts", 'toolName: "gemini"');
+      return wrapped || keyRow || geminiRow ? yes("Auth page row") : no("no Auth page row");
     }
     case "browser":
       return browserCell(p, BROWSER_CLIENTS[p], p in BROWSER_REGISTRIES);
