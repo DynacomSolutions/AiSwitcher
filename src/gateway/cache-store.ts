@@ -1,4 +1,5 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
+import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 
@@ -398,5 +399,53 @@ export class CachedGatewayStore implements GatewayStore {
 
   revokeAgentTokens(identity: string, provider?: string): Promise<void> {
     return this.inner.revokeAgentTokens(identity, provider);
+  }
+
+  putDeviceBinding(b: DeviceBinding): Promise<void> {
+    return this.inner.putDeviceBinding(b);
+  }
+
+  getDeviceBinding(name: string): Promise<DeviceBinding | undefined> {
+    return this.inner.getDeviceBinding(name);
+  }
+
+  deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined> {
+    return this.inner.deviceBindingByPrefix(prefix);
+  }
+
+  listDeviceBindings(): Promise<DeviceBinding[]> {
+    return this.inner.listDeviceBindings();
+  }
+
+  revokeDeviceBinding(name: string): Promise<void> {
+    return this.inner.revokeDeviceBinding(name);
+  }
+
+  touchDeviceBinding(name: string, at: string): Promise<void> {
+    return this.inner.touchDeviceBinding(name, at);
+  }
+
+  putDevicePairing(p: DevicePairing): Promise<void> {
+    return this.inner.putDevicePairing(p);
+  }
+
+  getDevicePairing(id: string): Promise<DevicePairing | undefined> {
+    return this.inner.getDevicePairing(id);
+  }
+
+  approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean> {
+    return this.inner.approveDevicePairing(id, binding, sealed, now);
+  }
+
+  claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined> {
+    return this.inner.claimDevicePairing(id, now);
+  }
+
+  deleteDevicePairing(id: string): Promise<void> {
+    return this.inner.deleteDevicePairing(id);
+  }
+
+  deleteExpiredDevicePairings(now: Date): Promise<void> {
+    return this.inner.deleteExpiredDevicePairings(now);
   }
 }

@@ -207,6 +207,7 @@ then run the real command once. Full recipe: `docs/agents/adding-a-tool.md`.
 - `src/identities/*auth*`, `src/identities/oauth-*`: provider-first.md, pi.md
 - `src/identities/claude-swap*`, `src/identities/pool/**`, `src/cli/claude-swap/**`, `src/cli/swap/**`: claude-swap-pools.md
 - `src/identities/**` (rest): identities.md, module-map.md
+- `src/pair/**`, `src/gateway/device/**`, `src/cli/gateway/pair.ts`: gateway.md ("Device pairing")
 - `src/pi-extension/**`: pi.md
 - `src/shared/**`: wrappers-and-shims.md, module-map.md
 - `src/cli/auth/**`: provider-first.md, pi.md
