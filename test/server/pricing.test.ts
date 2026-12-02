@@ -97,6 +97,7 @@ describe("GET /api/pricing", () => {
       cacheReadPer1M: 0.6,
       cacheWritePer1M: 7.5,
       source: "litellm",
+      used: false,
     });
 
     // Live LiteLLM-only model is included.
@@ -120,6 +121,7 @@ describe("GET /api/pricing", () => {
       cacheWritePer1M: 3,
       source: "alias",
       resolvedTo: "gemini-4-neon",
+      used: false,
     });
 
     // Dated snapshot and effort-suffixed live models resolve via normaliseChatModelId.
@@ -143,6 +145,7 @@ describe("GET /api/pricing", () => {
       cacheReadPer1M: null,
       cacheWritePer1M: null,
       source: "unpriced",
+      used: true,
     });
 
     const unpricedZai = body.models.find((m) => m.provider === "zai" && m.model === "glm-99-unpriced");
@@ -150,6 +153,13 @@ describe("GET /api/pricing", () => {
 
     const unpricedGrok = body.models.find((m) => m.provider === "grok" && m.model === "grok-99-catalogue-gap");
     expect(unpricedGrok?.source).toBe("unpriced");
+
+    // Pairs in recent live usage are used. The catalogue-only model is not.
+    expect(dated?.used).toBe(true);
+    expect(effort?.used).toBe(true);
+    expect(unpricedZai?.used).toBe(true);
+    expect(unpricedGrok?.used).toBe(false);
+    expect(body.usageAvailable).toBe(true);
 
     expect(body.unpricedCount).toBe(3);
     expect(body.litellmCount + body.fallbackCount + body.aliasCount + body.unpricedCount).toBe(body.models.length);
@@ -174,6 +184,18 @@ describe("GET /api/pricing", () => {
     expect(body.fetchedAt).toBeNull();
     expect(body.fallbackCount).toBeGreaterThan(0);
     expect(body.unpricedCount).toBe(0);
+    expect(body.usageAvailable).toBe(false);
+    expect(body.models.every((m) => !m.used)).toBe(true);
+  });
+
+  test("junk model ids never reach the model list or the used flag", () => {
+    const res = buildPricingResponse(
+      { fetchedAt: 0, prices: {} },
+      [{ provider: "claude", model: "<synthetic>" }, { provider: "claude", model: "unknown" }, { provider: "claude", model: "" }],
+      [{ provider: "claude", model: "<synthetic>" }],
+    );
+    expect(res.models.some((m) => ["<synthetic>", "unknown", ""].includes(m.model))).toBe(false);
+    expect(res.usageAvailable).toBe(false);
   });
 
   test("keeps Z.AI and OpenCode Go rates separate for shared model names", () => {

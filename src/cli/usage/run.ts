@@ -16,6 +16,7 @@ import type { OverageInfo } from "../limits/types.ts";
 import { fetchAwsBedrockUsage, AwsNoProfileMappedError, type RealCostInfo } from "./aws-bedrock-usage.ts";
 import { OPENCODE_DEFAULT_PROFILE_IDENTITY, defaultOpencodeProfileDbPath, fetchOpencodeIdentityUsage, identityCredentialIndex, pickProviderAccount, readOpencodeProfileUsage, resolveOpencodeProfileIdentities, withoutEmptyProviders } from "./opencode-usage.ts";
 import { fetchPiUsage } from "./pi-usage.ts";
+import { foldJunkModels } from "../../shared/model-id.ts";
 import { canonicalUsageProvider, providerForTool } from "./providers.ts";
 import {
   mergeDailyTotals,
@@ -231,7 +232,8 @@ export function providerReportsFromTokscale(target: UsageTarget, report: Tokscal
   }
 
   const groups = new Map<string, TokscaleEntry[]>();
-  for (const entry of report.entries) {
+  // Junk model ids (`<synthetic>`, `unknown`, empty) fold under one label; sums are unchanged.
+  for (const entry of foldJunkModels(report.entries)) {
     const provider = canonicalUsageProvider(entry.provider || fallback);
     groups.set(provider, [...(groups.get(provider) ?? []), { ...entry, provider }]);
   }

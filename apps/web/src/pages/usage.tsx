@@ -1,4 +1,5 @@
 import type * as React from "react";
+import { isReportableModel } from "@/lib/model-id";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ResponsiveBar } from "@nivo/bar";
@@ -449,7 +450,7 @@ export function UsagePage() {
   const providerOptions = useMemo(() => uniqueSorted(results.map((r) => r.provider)), [results]);
   const identityOptions = useMemo(() => uniqueSorted(results.map((r) => r.identity.name)), [results]);
   const modelOptions = useMemo(
-    () => uniqueSorted(results.flatMap((r) => r.report?.entries.map((e) => e.model) ?? [])),
+    () => uniqueSorted(results.flatMap((r) => r.report?.entries.map((e) => e.model).filter(isReportableModel) ?? [])),
     [results],
   );
 

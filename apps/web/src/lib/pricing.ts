@@ -17,6 +17,8 @@ export interface PricingQueryState {
   provider: string;
   q: string;
   unpriced: boolean;
+  /** "Used models only": absent from the URL means on, `?used=0` means off. */
+  usedOnly: boolean;
   sort: PricingSortKey;
   dir: PricingSortDir;
 }
@@ -35,6 +37,7 @@ export const DEFAULT_PRICING_QUERY: PricingQueryState = {
   provider: "",
   q: "",
   unpriced: false,
+  usedOnly: true,
   sort: "provider",
   dir: "asc",
 };
@@ -88,6 +91,7 @@ export function readPricingQuery(params: URLSearchParams): PricingQueryState {
     provider: params.get("provider")?.trim().toLowerCase() ?? "",
     q: params.get("q") ?? "",
     unpriced: params.get("unpriced") === "1",
+    usedOnly: params.get("used") !== "0",
     sort,
     dir,
   };
@@ -98,6 +102,7 @@ export function buildPricingSearch(state: PricingQueryState): URLSearchParams {
   if (state.provider) out.set("provider", state.provider);
   if (state.q.trim()) out.set("q", state.q);
   if (state.unpriced) out.set("unpriced", "1");
+  if (!state.usedOnly) out.set("used", "0");
   if (state.sort !== DEFAULT_PRICING_QUERY.sort) out.set("sort", state.sort);
   if (state.dir !== DEFAULT_PRICING_QUERY.dir) out.set("dir", state.dir);
   return out;
@@ -138,9 +143,20 @@ function compareNullableNumber(a: number | null, b: number | null, dir: PricingS
   return dir === "asc" ? a - b : b - a;
 }
 
+/** Whether the "Used models only" filter applies. It cannot apply without usage data: every row then shows. */
+export function effectiveUsedOnly(query: Pick<PricingQueryState, "usedOnly">, usageAvailable: boolean): boolean {
+  return query.usedOnly && usageAvailable;
+}
+
+/** The rows that pass the "Used models only" filter. Counts and the table both start from these. */
+export function applyUsedFilter(rows: readonly PricingModelRow[], usedOnly: boolean): PricingModelRow[] {
+  return usedOnly ? rows.filter((row) => row.used) : [...rows];
+}
+
 export function filterAndSortPricingRows(rows: readonly PricingModelRow[], query: PricingQueryState): PricingModelRow[] {
   const needle = query.q.trim().toLowerCase();
   const filtered = rows.filter((row) => {
+    if (query.usedOnly && !row.used) return false;
     if (query.provider && row.provider !== query.provider) return false;
     if (query.unpriced && row.source !== "unpriced") return false;
     if (needle) {

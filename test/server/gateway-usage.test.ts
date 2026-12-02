@@ -51,11 +51,27 @@ describe("gatewayUsageResults", () => {
     modelRow("codex", "c1", "web", "gpt", { inputTokens: 3, outputTokens: 3, estCostUsd: 1, requests: 1, firstTs: FIRST, lastTs: LAST }),
   ];
 
+  test("junk model ids fold under one label and every total stays equal", () => {
+    const junkRows = [
+      modelRow("claude", "m1", "web", "sonnet", { inputTokens: 10, outputTokens: 5, estCostUsd: 0.5, requests: 2 }),
+      modelRow("claude", "m1", "web", "<synthetic>", { inputTokens: 2, outputTokens: 2, requests: 1 }),
+      modelRow("claude", "m1", "web", "unknown", { inputTokens: 1, outputTokens: 1, requests: 1 }),
+      modelRow("claude", "m1", "web", "", { inputTokens: 1, outputTokens: 1, estCostUsd: 0.1, requests: 1 }),
+    ];
+    const [m1] = gatewayUsageResults(view(junkRows));
+    const models = m1!.report!.entries.map((e) => e.model);
+    expect(models).toEqual(["sonnet", "(no model reported)"]);
+    expect(m1!.report!.totalInput).toBe(14);
+    expect(m1!.report!.totalOutput).toBe(9);
+    expect(m1!.report!.totalMessages).toBe(5);
+    expect(m1!.report!.totalCost).toBeCloseTo(0.6);
+  });
+
   test("sums each model across apps, maps the provider, keeps a null model and spans the dates", () => {
     const results = gatewayUsageResults(view(rows));
     expect(results.map((r) => `${r.provider}/${r.identity.name}`)).toEqual(["anthropic/m1", "openai/c1"]);
     const m1 = results[0]!;
-    expect(m1.report!.entries.map((e) => e.model)).toEqual(["sonnet", "(unknown)"]);
+    expect(m1.report!.entries.map((e) => e.model)).toEqual(["sonnet", "(no model reported)"]);
     expect(m1.report!.entries[0]).toMatchObject({ provider: "anthropic", input: 11, output: 6, cacheRead: 100, cacheWrite: 0, reasoning: 0, messageCount: 3, cost: 0.6 });
     expect(m1.report!.entries[1]).toMatchObject({ input: 2, output: 2, messageCount: 1, cost: 0 });
     expect(m1.report).toMatchObject({ totalInput: 13, totalOutput: 8, totalCacheRead: 100, totalCacheWrite: 0, totalMessages: 4, totalCost: 0.6 });

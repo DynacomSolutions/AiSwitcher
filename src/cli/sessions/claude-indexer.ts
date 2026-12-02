@@ -1,3 +1,4 @@
+import { isReportableModel } from "../../shared/model-id.ts";
 import {
   checkChunk,
   label,
@@ -100,7 +101,7 @@ export function advanceClaudeIndex(prev: ClaudeIndexState | null, chunk: IndexCh
     if (type === "user" || type === "assistant") s.messageCount += 1;
     if (type === "assistant") {
       const model = (entry.message as Record<string, unknown> | undefined)?.model;
-      if (typeof model === "string" && model !== "" && model !== "<synthetic>") s.model = model;
+      if (isReportableModel(model)) s.model = model;
     }
     const ts = parseTimestampMs(entry.timestamp);
     if (ts !== undefined) {

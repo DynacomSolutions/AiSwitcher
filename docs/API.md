@@ -1650,6 +1650,7 @@ It combines:
   "aliasCount": 8,
   "unpricedCount": 1,
   "providers": ["anthropic", "openai", "gemini", "grok", "kimi", "zai", "opencode", "bedrock"],
+  "usageAvailable": true, // false when no recent live usage was read; then every `used` is false
   "models": [
     {
       "model": "claude-opus-5",
@@ -1658,7 +1659,8 @@ It combines:
       "outputPer1M": 25,
       "cacheReadPer1M": 0.5,
       "cacheWritePer1M": 6.25,
-      "source": "litellm"
+      "source": "litellm",
+      "used": true
     },
     {
       "model": "gemini-pro-orchestrator-neon",
@@ -1668,7 +1670,8 @@ It combines:
       "cacheReadPer1M": 0.15,
       "cacheWritePer1M": 3,
       "source": "alias",
-      "resolvedTo": "gemini-4-neon"
+      "resolvedTo": "gemini-4-neon",
+      "used": false
     },
     {
       "model": "kimi-k9-unpriced",
@@ -1677,8 +1680,17 @@ It combines:
       "outputPer1M": null,
       "cacheReadPer1M": null,
       "cacheWritePer1M": null,
-      "source": "unpriced"
+      "source": "unpriced",
+      "used": false
     }
   ]
 }
 ```
+
+`used` is `true` when the provider and model pair is in recent live usage (the same usage read that adds unpriced models). Placeholder model ids (empty, `unknown`, `<synthetic>`, any id wholly in angle brackets) never appear as rows and never set `used`. `usageAvailable` is `false` when the usage read failed or held no real model. The web page then ignores its "Used models only" filter and shows every row with a short note.
+
+The web page keeps the filter in the URL: absent means "Used models only" is on, `?used=0` means off.
+
+### Placeholder model ids in usage
+
+Usage reports (`/api/usage`, `/api/usage/breakdown`, gateway usage) never list a placeholder model id (`src/shared/model-id.ts`). Tokens and cost on such a row stay in every total. They appear under the fixed model name `(no model reported)`, which the web model filters leave out. A placeholder row with no tokens and no cost is dropped.
