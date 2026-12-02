@@ -419,7 +419,6 @@ function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
   }
   return (
     <>
-      <UsageDataStatus response={query.data} refreshFailed={query.isError} />
       {state.app.length > 0 ? <p className="text-meta text-muted-foreground">The app filter does not apply here: a source row has no app.</p> : null}
       <div className="overflow-hidden rounded-xl border">
         <Table>
@@ -505,18 +504,20 @@ function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
 }
 
 /** The one provider and one identity name that a project tab can follow. With several selected it follows none. */
-function singleScope(state: UsageState, tree: AccountTree): { provider: string; identity: string } {
+function singleScope(state: UsageState, tree: AccountTree): { provider: string; identity: string; widened: boolean } {
   const tokens = [...expandSelection(tree, { identity: state.identity, pool: state.pool })].map(cubeToken);
   const only = tokens.length === 1 ? tokens[0]! : undefined;
   return {
     provider: state.provider.length === 1 ? state.provider[0]! : "all",
     identity: only ? only.slice(only.indexOf(".") + 1) : "all",
+    widened: state.provider.length > 1 || tokens.length > 1,
   };
 }
 
 export function UsagePage() {
   const [state, update] = useUrlState(USAGE_SCHEMA, { canonical: true });
   const series = useUsageSeriesQuery();
+  const usage = useUsageQuery();
   const gateway = useGatewayUsageQuery(7);
   const { tree } = useAccountTree();
   const { search } = useLocation();
@@ -541,7 +542,9 @@ export function UsagePage() {
     if (next.from !== state.from || next.to !== state.to) update(next);
   };
   const period = periodLabel(state.since);
-  const scope = tree ? singleScope(state, tree) : { provider: "all", identity: "all" };
+  const scope = tree
+    ? singleScope(state, tree)
+    : { provider: "all", identity: "all", widened: state.provider.length > 1 || state.identity.length + state.pool.length > 1 };
 
   return (
     <div className="space-y-5">
@@ -561,6 +564,8 @@ export function UsagePage() {
         <MultiSelect label="App" options={(options?.apps ?? []).map((a) => ({ value: a, label: a }))} selected={state.app} onChange={(app) => change({ app })} />
         <PeriodSelect value={state.since} onChange={(since) => change({ since })} disabled={cube === undefined} />
       </FilterBar>
+
+      <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />
 
       <PageTabs tabs={TABS} active={active} base={USAGE_BASE} search={search} />
 
@@ -591,7 +596,7 @@ export function UsagePage() {
 
       {active === "projects" || active === "repos" || active === "orgs" ? (
         <>
-          {state.provider.length > 1 || state.identity.length + state.pool.length > 1 ? (
+          {scope.widened ? (
             <p className="text-meta text-muted-foreground">This tab follows one provider and one identity. With several selected it shows all of them.</p>
           ) : null}
           <UsageProjects

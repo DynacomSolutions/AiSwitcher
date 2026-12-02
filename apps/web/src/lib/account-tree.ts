@@ -60,7 +60,6 @@ export function buildAccountTree(registries: readonly RegistryDto[], pools: Pool
       // A pool row stands for its pool, not for an account.
       if (identity.swapPool) continue;
       const retired = identity.retired === true || identity.excluded === "retired";
-      if (!retired && identity.excluded !== undefined) continue;
       const entry: TreeIdentity = { provider: registry.toolName, name: identity.name, label: identity.label || identity.name, retired };
       known.set(identityToken(entry.provider, entry.name), entry);
       (retired ? node.retired : node.direct).push(entry);

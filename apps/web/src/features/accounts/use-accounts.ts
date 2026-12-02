@@ -18,6 +18,8 @@ export interface AccountsData {
   /** Every read has answered (data or error). Then a name in the URL that no account bears is known to be unknown. */
   settled: boolean;
   identitiesError: string | undefined;
+  authError: string | undefined;
+  autoResetError: string | undefined;
   login: SectionState;
   limits: SectionState;
   /** The state of the limits read, which the pool windows need. */
@@ -65,6 +67,8 @@ export function useAccounts(): AccountsData {
     ready: !pools.isPending && (model.accounts.length > 0 || model.pools.length > 0 || (!identities.isPending && !auth.isPending && !limits.isPending)),
     settled: !identities.isPending && !pools.isPending && login !== "loading" && limitsState !== "loading",
     identitiesError: identities.isError && !identities.data ? identities.error.message : undefined,
+    authError: auth.isError ? auth.error.message : undefined,
+    autoResetError: settings.isError ? settings.error.message : undefined,
     login,
     limits: limitsState,
     pool: limitsState,
