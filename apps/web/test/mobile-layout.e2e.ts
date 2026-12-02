@@ -257,7 +257,7 @@ function autoResetSettingsStub(settings: Extract<AutoResetResponse, { configured
 /** Runs in the page: the innermost elements that show one of the given texts. The markup of the page does not matter. */
 function withText(wanted: string[]): Element[] {
   const text = (el: Element) => (el.textContent ?? "").replace(/[\s\u00a0]+/g, " ").trim();
-  const found = [...document.querySelectorAll("main *")].filter((el) => wanted.includes(text(el)));
+  const found = [...document.querySelectorAll(":is(main, [data-slot=sheet-content]) *")].filter((el) => wanted.includes(text(el)));
   return found.filter((el) => !found.some((o) => o !== el && el.contains(o)));
 }
 
@@ -390,7 +390,7 @@ function limitCheck(
   }
   // The badge that shows a plan text, and the other badge of the same header: the status badge.
   let plans = 0;
-  const badges = [...document.querySelectorAll("main [data-slot=badge]")];
+  const badges = [...document.querySelectorAll(":is(main, [data-slot=sheet-content]) [data-slot=badge]")];
   for (const plan of badges.filter((b) => args.plans.includes(text(b)))) {
     plans++;
     const box = cardBox(plan);
@@ -453,6 +453,63 @@ async function open(route: string): Promise<void> {
   await waitFor(`${route} to render`, 20_000, () => page.eval<boolean>("main_has_text()"));
   // Give data a bounded time to replace skeletons; a route that stays loading is still measured, in its loading state.
   await waitFor(`${route} data`, 8_000, () => page.eval<boolean>("main_ready()")).catch(() => undefined);
+}
+
+const DETAIL = "[data-slot=account-detail]";
+/** The text of the open detail (a page on a phone, a side sheet on a wide screen). */
+const DETAIL_TEXT = `(document.querySelector('${DETAIL}')?.innerText ?? '')`;
+
+/** Opens the detail route of one account and waits until its card has data. */
+async function openDetail(provider: string, identity: string): Promise<void> {
+  await open(`/identities/${provider}/${identity}`);
+  await waitFor(`the detail of ${identity}`, 10_000, () => page.eval<boolean>(`!!document.querySelector('${DETAIL} [data-slot=limits-section]:not([aria-busy])')`));
+  await sleep(200);
+}
+
+/** Closes the open detail and waits for the list. A phone has a link back, a wide screen a close button. */
+async function closeDetail(): Promise<void> {
+  const hasBack = await page.eval<boolean>(`!![...document.querySelectorAll('main a')].find((a) => a.textContent.trim() === 'Back to Identities')`);
+  if (hasBack) await page.eval(`[...document.querySelectorAll('main a')].find((a) => a.textContent.trim() === 'Back to Identities').click()`);
+  else {
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  }
+  await waitFor("the list", 5_000, () => page.eval<boolean>(`!document.querySelector('${DETAIL}')`));
+}
+
+/** Runs in the page: what the compact cards of the matching accounts show. */
+function compactCheck(prefix: string): { cards: number; windows: number; summaries: Record<string, string | null>; problems: string[]; text: string } {
+  const problems: string[] = [];
+  const summaries: Record<string, string | null> = {};
+  let windows = 0;
+  const cards = [...document.querySelectorAll<HTMLElement>(`main [data-slot=card][data-key^="${prefix}"]`)];
+  for (const card of cards) {
+    const key = card.getAttribute("data-key")!;
+    summaries[key] = card.querySelector("[data-slot=reset-credit-summary]")?.textContent?.trim() ?? null;
+    const cardBox = card.getBoundingClientRect();
+    for (const row of card.querySelectorAll<HTMLElement>("[data-slot=compact-window]")) {
+      windows++;
+      const text = (row.textContent ?? "").replace(/[\s\u00a0]+/g, " ").trim();
+      if (!/\d+%/.test(text)) problems.push(`no percentage: "${text}"`);
+      if (!/resets (in .+|now)$/.test(text)) problems.push(`no reset countdown: "${text}"`);
+      const times = row.querySelector<HTMLElement>("[data-slot=reset-times]");
+      if (times) {
+        const r = times.getBoundingClientRect();
+        if (r.right > cardBox.right + 1) problems.push(`countdown outside the card: "${text}"`);
+        if (times.getClientRects().length !== 1 && times.getBoundingClientRect().height > 20) problems.push(`countdown over two lines: "${text}"`);
+        if (times.scrollWidth > times.clientWidth + 1) problems.push(`countdown clipped: "${text}"`);
+      }
+      if (!row.querySelector("[role=progressbar]")) problems.push(`no bar: "${text}"`);
+    }
+    // The detail of the old card is gone from the list.
+    const t = card.innerText;
+    for (const gone of ["Last renewal", "Next renewal", "Renewed by", "Detail and last error", "Last automatic reset", "Captured", "Reset credits ("]) {
+      if (t.includes(gone)) problems.push(`the list card still shows "${gone}"`);
+    }
+  }
+  const root = document.documentElement;
+  if (root.scrollWidth > root.clientWidth) problems.push(`page overflow: ${root.scrollWidth} > ${root.clientWidth}`);
+  return { cards: cards.length, windows, summaries, problems, text: document.querySelector("main")?.innerText ?? "" };
 }
 
 // The countdown text can change while the page renders. Each accepted instant gives one accepted text.
@@ -656,10 +713,37 @@ for (const vp of VIEWPORTS) {
       }, 40_000);
     }
 
-    // Identity cards: three lines on the card with the long plan, one line on the card with the short plan.
-    // The rule of the separator needs a line that wraps. At 360 px a reset line is too long for the card.
-    test("/identities?provider=claude keeps each reset countdown in full", async () => {
-      await checkLimitsCards(vp.width, vp.height, "/identities?provider=claude", { lines: 4, notes: 1, plans: 2, poolLines: 0, wrappedAtLeast: vp.width === 360 ? 1 : 0 });
+    // The list shows a compact card: one bar per window with the percentage and the countdown, and at most one reset credit line.
+    test("/identities?provider=claude shows compact cards with every reset countdown in full", async () => {
+      await setViewport(vp.width, vp.height);
+      const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
+      });
+      try {
+        await open("/identities?provider=claude");
+        await waitFor("compact windows", 10_000, () => page.eval<boolean>(`document.querySelectorAll('main [data-key^="claude/SYNTHETIC_FIXTURE-"] [data-slot=compact-window]').length >= 4`));
+        await sleep(300);
+        const m = await page.eval<ReturnType<typeof compactCheck>>(`(${compactCheck.toString()})("claude/SYNTHETIC_FIXTURE-")`);
+        const detail = JSON.stringify({ ...m, text: undefined });
+        expect(m.problems, detail).toEqual([]);
+        expect(m.windows, detail).toBe(4);
+        // Only the types that the account has: the long plan has a Full and a Fable credit, the short plan none, so it has no line.
+        expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"], detail).toBe("Reset credits: 1 Full, 1 Fable only");
+        expect(m.summaries["claude/SYNTHETIC_FIXTURE-short-plan"], detail).toBeNull();
+        expect(m.text).not.toContain("Reset credits (");
+        expect(m.text).not.toContain("No reset credits");
+        if (evidence) {
+          await mkdir(evidence, { recursive: true });
+          await writeFile(join(evidence, `${vp.width}-identities-claude-compact.png`), await page.screenshot());
+        }
+      } finally {
+        await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+      }
+    }, 40_000);
+
+    // The full card moved to the detail: the plan, the notes and the long reset line with its times.
+    test("the detail of a claude account keeps each reset countdown in full", async () => {
+      await checkLimitsCards(vp.width, vp.height, "/identities/claude/SYNTHETIC_FIXTURE-long-plan", { lines: 3, notes: 1, plans: 1, poolLines: 0, wrappedAtLeast: vp.width === 360 ? 1 : 0 });
     }, 40_000);
 
     test("Anthropic and OpenAI reset controls match at this mobile width", async () => {
@@ -672,47 +756,67 @@ for (const vp of VIEWPORTS) {
       expect(openai.expiryRows).toBe(2);
     }, 40_000);
 
-    test("/identities?provider=codex shows Codex reset availability, expiry, and known zero", async () => {
+    test("Codex reset lines show only the types that an account has", async () => {
       await setViewport(vp.width, vp.height);
       const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
         source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
+        // The list: one summary line for an account with credits, none for an account without, and no spend button.
         await open("/identities?provider=codex");
-        await waitFor("Codex manual reset states", 10_000, async () => page.eval<boolean>(`(() => {
-          const text = document.querySelector('main')?.innerText ?? '';
-          return text.includes('Reset credits') && text.includes('2 available') && text.includes('No reset credits available');
-        })()`));
-        const state = await page.eval<{ positive: boolean; zero: boolean; expiryCount: number; stale: boolean; repeatedFirstExpiry: boolean; kindBadge: boolean }>(`(() => {
-          const text = document.querySelector('main')?.innerText ?? '';
-          const openaiCard = [...document.querySelectorAll('main [data-slot="card"]')].find(card => card.textContent?.includes('SYNTHETIC_FIXTURE-codex-credit'));
-          const openaiText = openaiCard?.textContent ?? '';
+        await waitFor("Codex compact cards", 10_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] [data-slot=reset-credit-summary]')`));
+        const list = await page.eval<Record<string, string | null>>(`(${compactCheck.toString()})("codex/SYNTHETIC_FIXTURE-").summaries`);
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-credit"]).toBe("Reset credits: 2 Full");
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-other-credit"]).toBe("Reset credits: 5 Reset credit");
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-zero"]).toBeNull();
+        expect(list["codex/SYNTHETIC_FIXTURE-codex-unknown"]).toBeNull();
+        expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('No reset credits available')`)).toBe(false);
+        expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label^="Use reset on"]').length`)).toBe(0);
+
+        // The detail of an account with two credits: the count, each expiry and the kind badge.
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+        const state = await page.eval<{ positive: boolean; expiryCount: number; repeatedFirstExpiry: boolean; kindBadge: boolean }>(`(() => {
+          const text = ${DETAIL_TEXT};
+          const card = document.querySelector('${DETAIL} [data-slot="card"]');
           return {
-            positive: openaiText.includes('Reset credits') && openaiText.includes('2 available'),
-            zero: text.includes('No reset credits available'),
-            expiryCount: (openaiText.match(/Full reset: expires/g) ?? []).length,
-            stale: text.includes('Reset status may be out of date.'),
-            repeatedFirstExpiry: (() => { const date = new Date(${JSON.stringify(RESET_ENDS_1)}).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }); return openaiText.indexOf(date) !== openaiText.lastIndexOf(date); })(),
-            kindBadge: [...(openaiCard?.querySelectorAll('[data-slot="badge"]') ?? [])].some(b => b.textContent?.trim() === 'Full'),
+            positive: text.includes('Reset credits (2)') && text.includes('2 available'),
+            expiryCount: (text.match(/Full reset: expires/g) ?? []).length,
+            repeatedFirstExpiry: (() => { const date = new Date(${JSON.stringify(RESET_ENDS_1)}).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }); return text.indexOf(date) !== text.lastIndexOf(date); })(),
+            kindBadge: [...(card?.querySelectorAll('[data-slot="badge"]') ?? [])].some(b => b.textContent?.trim() === 'Full'),
           };
         })()`);
-        expect(state).toEqual({ positive: true, zero: true, expiryCount: 2, repeatedFirstExpiry: false, kindBadge: true, stale: true });
-        expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('expires Dec 31, 8:00 PM')`)).toBe(true);
-        expect(await page.eval<string[]>(`[...document.querySelectorAll('main button[aria-label^="Use reset on"]')].map(b => b.getAttribute('aria-label')).sort()`)).toEqual([
-          "Use reset on SYNTHETIC_FIXTURE-codex-credit",
-          "Use reset on SYNTHETIC_FIXTURE-codex-other-credit",
-        ]);
+        expect(state).toEqual({ positive: true, expiryCount: 2, repeatedFirstExpiry: false, kindBadge: true });
+
+        // A known zero has no reset line and no heading: the account has no credit of any type.
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-zero");
+        const zero = await page.eval<string>(DETAIL_TEXT);
+        expect(zero).not.toContain("Reset credits");
+        expect(zero).not.toContain("available");
+        expect(zero).not.toContain("No reset credits");
+        expect(zero).not.toContain("Last automatic reset");
+
+        // A stale list stays, flagged. A host credit shows its expiry text.
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-stale");
+        expect(await page.eval<string>(DETAIL_TEXT)).toContain("Reset status may be out of date.");
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-host-source");
+        expect(await page.eval<string>(DETAIL_TEXT)).toContain("expires Dec 31, 8:00 PM");
+
+        // The spend button is on the detail of an account that can spend, and only there.
+        const buttons: Record<string, number> = {};
+        for (const name of ["credit", "other-credit", "zero", "host-source", "stale", "cached", "unknown"]) {
+          await openDetail("codex", `SYNTHETIC_FIXTURE-codex-${name}`);
+          buttons[name] = await page.eval<number>(`document.querySelectorAll('${DETAIL} button[aria-label^="Use reset on"]').length`);
+        }
+        expect(buttons).toEqual({ credit: 1, "other-credit": 1, zero: 0, "host-source": 0, stale: 0, cached: 0, unknown: 0 });
         if (evidence) {
+          await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
           await mkdir(evidence, { recursive: true });
           await writeFile(join(evidence, `${vp.width}-identities-codex-resets.png`), await page.screenshot());
-          await page.eval(`window.scrollTo(0, document.documentElement.scrollHeight)`);
-          await sleep(200);
-          await writeFile(join(evidence, `${vp.width}-identities-codex-resets-zero.png`), await page.screenshot());
         }
       } finally {
         await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
       }
-    }, 40_000);
+    }, 90_000);
 
     test("Codex reset confirmation cancels safely and reports one provider no-op request", async () => {
       await setViewport(vp.width, vp.height);
@@ -720,8 +824,8 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/identities?provider=codex");
-        const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+        const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
         await waitFor("eligible Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`document.querySelector(${JSON.stringify(resetButton)}).scrollIntoView({ block: 'center' })`);
         await page.eval(`document.querySelector(${JSON.stringify(resetButton)}).click()`);
@@ -759,8 +863,8 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/identities?provider=codex");
-        const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+        const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`window.__aisCodexResetResult = 'reset'; window.__aisCodexReconciliation = {
           status: 'confirmed', usage: { toolName: 'codex', provider: 'openai',
@@ -771,7 +875,7 @@ for (const vp of VIEWPORTS) {
         expect(await page.eval<string>(`document.querySelector('[role=alertdialog]').innerText`)).toContain("Console checks usage for this account.");
         await page.eval(`[...document.querySelectorAll('[role=alertdialog] button')].find(b => b.textContent.trim() === 'Confirm use reset').click()`);
         await waitFor("fresh Codex usage feedback", 5_000, () => page.eval<boolean>(`document.body.innerText.includes('Fresh usage read for this account.')`));
-        expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('0.0%')`)).toBe(true);
+        expect(await page.eval<boolean>(`(document.querySelector('${DETAIL}')?.innerText ?? '').includes('0.0%')`)).toBe(true);
         expect(await page.eval<number>(`window.__aisCodexResetCalls.length`)).toBe(1);
         if (evidence) {
           await mkdir(evidence, { recursive: true });
@@ -789,8 +893,8 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/identities?provider=codex");
-        const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+        const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         const older = { ...SYNTHETIC_LIMITS, results: SYNTHETIC_LIMITS.results.map((row) => row.toolName === "codex" && row.identity.name === "SYNTHETIC_FIXTURE-codex-credit" ? { ...row, capturedAt: "2026-11-26T09:00:00.000Z", windows: [{ label: "Week", category: "week", usedPercent: 100 }] } : row) };
         await page.eval(`window.__aisCodexResetResult = 'reset'; window.__aisCodexReconciliation = { status: 'confirmed', usage: {
@@ -801,7 +905,7 @@ for (const vp of VIEWPORTS) {
         await page.eval(`[...document.querySelectorAll('[role=alertdialog] button')].find(b => b.textContent.trim() === 'Confirm use reset').click()`);
         await waitFor("new post-reset limits GET", 8_000, () => page.eval<boolean>(`window.__aisLimitsCalls.length > 1`));
         await new Promise((resolve) => setTimeout(resolve, 250));
-        expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('0.0%')`)).toBe(true);
+        expect(await page.eval<boolean>(`(document.querySelector('${DETAIL}')?.innerText ?? '').includes('0.0%')`)).toBe(true);
         expect(await page.eval<number>(`window.__aisCodexResetCalls.length`)).toBe(1);
       } finally {
         await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
@@ -814,8 +918,8 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/identities?provider=codex");
-        const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+        const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         const stale = { ...SYNTHETIC_LIMITS, results: [SYNTHETIC_LIMITS.results.find((row) => row.toolName === "codex" && row.identity.name === "SYNTHETIC_FIXTURE-codex-credit")!].map((row) => ({ ...row, capturedAt: "2026-11-26T10:00:01.000Z", manualReset: { ...row.manualReset, availableCount: 1 } })) };
         const fresh = { ...SYNTHETIC_LIMITS, results: [SYNTHETIC_LIMITS.results.find((row) => row.toolName === "codex" && row.identity.name === "SYNTHETIC_FIXTURE-codex-credit")!].map((row) => ({ ...row, capturedAt: "2026-11-26T10:00:03.000Z", windows: [{ label: "Week", category: "week", usedPercent: 0 }], manualReset: { ...row.manualReset, availableCount: 1 } })) };
@@ -823,11 +927,13 @@ for (const vp of VIEWPORTS) {
           window.__aisLimitsQueue = [${JSON.stringify(stale)}, ${JSON.stringify(fresh)}]; document.querySelector(${JSON.stringify(resetButton)}).click()`);
         await waitFor("Codex reset prompt", 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=alertdialog]')`));
         await page.eval(`[...document.querySelectorAll('[role=alertdialog] button')].find(b => b.textContent.trim() === 'Confirm use reset').click()`);
-        await waitFor("read-only Codex reconciliation", 8_000, () => page.eval<boolean>(`document.querySelector('main').innerText.includes('1 available') && document.querySelector('main').innerText.includes('0.0%')`));
+        await waitFor("read-only Codex reconciliation", 8_000, () => page.eval<boolean>(`(document.querySelector('${DETAIL}')?.innerText ?? '').includes('1 available') && (document.querySelector('${DETAIL}')?.innerText ?? '').includes('0.0%')`));
         expect(await page.eval<number>(`window.__aisCodexResetCalls.length`)).toBe(1);
         expect(await page.eval<boolean>(`window.__aisLimitsCalls.some(q => q.includes('freshCodex=SYNTHETIC_FIXTURE-codex-credit'))`)).toBe(true);
         expect(await page.eval<boolean>(`window.__aisLimitsCalls.some(q => q.includes('tool=codex') && q.includes('identity=SYNTHETIC_FIXTURE-codex-credit'))`)).toBe(true);
-        expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('1 available')`)).toBe(true);
+        expect(await page.eval<boolean>(`(document.querySelector('${DETAIL}')?.innerText ?? '').includes('1 available')`)).toBe(true);
+        // The other accounts stay in the list: a partial limits answer must not drop them.
+        await closeDetail();
         expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('SYNTHETIC_FIXTURE-codex-other-credit')`)).toBe(true);
       } finally {
         await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
@@ -840,14 +946,14 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/identities?provider=codex");
-        const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+        const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
         await waitFor("Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`window.__aisCodexResetResult = 'reset'; window.__aisCodexReconciliation = { status: 'pending' }; document.querySelector(${JSON.stringify(resetButton)}).click()`);
         await waitFor("Codex reset prompt", 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=alertdialog]')`));
         await page.eval(`[...document.querySelectorAll('[role=alertdialog] button')].find(b => b.textContent.trim() === 'Confirm use reset').click()`);
         await waitFor("pending Codex usage feedback", 5_000, () => page.eval<boolean>(`document.body.innerText.includes('Limits keeps the last-known reading.')`));
-        expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('70.0%')`)).toBe(true);
+        expect(await page.eval<boolean>(`(document.querySelector('${DETAIL}')?.innerText ?? '').includes('70.0%')`)).toBe(true);
         expect(await page.eval<number>(`window.__aisCodexResetCalls.length`)).toBe(1);
         expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`)).toBe(false);
         if (evidence) {
@@ -865,9 +971,9 @@ for (const vp of VIEWPORTS) {
         source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
       });
       try {
-        await open("/identities?provider=codex");
+        await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
         await page.eval(`window.__aisCodexResetStatus = 409`);
-        const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+        const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
         await waitFor("eligible Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
         await page.eval(`document.querySelector(${JSON.stringify(resetButton)}).click()`);
         await waitFor("Codex reset confirmation", 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=alertdialog]')`));
@@ -938,8 +1044,8 @@ for (const vp of VIEWPORTS) {
   });
 }
 
-function scrollToResetCard(identity: string): boolean {
-  const card = [...document.querySelectorAll<HTMLElement>("main [data-slot=card]")].find((candidate) => candidate.innerText.includes(identity));
+function scrollToResetCard(): boolean {
+  const card = document.querySelector<HTMLElement>("[data-slot=account-detail] [data-slot=card]");
   if (!card) return false;
   card.scrollIntoView({ block: "center" });
   return true;
@@ -951,19 +1057,19 @@ async function captureResetCard(width: number, height: number, provider: "claude
     source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
   });
   try {
-    await open(`/identities?provider=${provider}`);
-    await waitFor(`${provider} reset card`, 8_000, () => page.eval<boolean>(`(${scrollToResetCard.toString()})(${JSON.stringify(identity)})`));
+    await openDetail(provider, identity);
+    await waitFor(`${provider} reset card`, 8_000, () => page.eval<boolean>(`(${scrollToResetCard.toString()})()`));
     if (evidence) {
       await mkdir(evidence, { recursive: true });
       await writeFile(join(evidence, `${width}-${provider}-reset-card.png`), await page.screenshot());
     }
     await page.eval(`(() => {
-      const card = [...document.querySelectorAll('main [data-slot=card]')].find(c => c.innerText.includes(${JSON.stringify(identity)}));
+      const card = document.querySelector('${DETAIL} [data-slot=card]');
       card?.querySelector('button[aria-label^="Use reset on"], button:not([aria-label])')?.click();
     })()`);
     await waitFor(`${provider} reset confirmation`, 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=alertdialog]')`));
     const result = await page.eval<{ heading: string; headingStyle: string; actionClass: string; actions: number; expiryRows: number; confirmationOrder: string[]; confirmationActionClass: string }>(`(() => {
-      const card = [...document.querySelectorAll('main [data-slot=card]')].find(c => c.innerText.includes(${JSON.stringify(identity)}));
+      const card = document.querySelector('${DETAIL} [data-slot=card]');
       const heading = [...(card?.querySelectorAll('*') ?? [])].find(el => el.classList.contains('font-medium') && el.textContent?.trim().startsWith('Reset credits'));
       const action = card?.querySelector('button[aria-label^="Use reset on"], button:not([aria-label])');
       const dialog = document.querySelector('[role=alertdialog]');
@@ -999,9 +1105,32 @@ describe("1280x900", () => {
     expect(openai.expiryRows).toBe(2);
   }, 40_000);
 
-  // Each card of the grid is narrow, so every reset line wraps here.
-  test("/identities?provider=claude keeps each reset countdown in full", async () => {
-    await checkLimitsCards(1280, 900, "/identities?provider=claude", { lines: 4, notes: 1, plans: 2, poolLines: 0, wrappedAtLeast: 1 });
+  // Each card of the grid is narrow, so the compact countdown must stay whole here. The full lines are in the side sheet.
+  test("/identities?provider=claude shows compact cards with every reset countdown in full", async () => {
+    await setViewport(1280, 900);
+    const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
+    });
+    try {
+      await open("/identities?provider=claude");
+      await waitFor("compact windows", 10_000, () => page.eval<boolean>(`document.querySelectorAll('main [data-key^="claude/SYNTHETIC_FIXTURE-"] [data-slot=compact-window]').length >= 4`));
+      await sleep(300);
+      const m = await page.eval<ReturnType<typeof compactCheck>>(`(${compactCheck.toString()})("claude/SYNTHETIC_FIXTURE-")`);
+      expect(m.problems, JSON.stringify({ ...m, text: undefined })).toEqual([]);
+      expect(m.windows).toBe(4);
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-long-plan"]).toBe("Reset credits: 1 Full, 1 Fable only");
+      expect(m.summaries["claude/SYNTHETIC_FIXTURE-short-plan"]).toBeNull();
+      if (evidence) {
+        await mkdir(evidence, { recursive: true });
+        await writeFile(join(evidence, "1280-identities-claude-compact.png"), await page.screenshot());
+      }
+    } finally {
+      await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    }
+  }, 40_000);
+
+  test("the side sheet of a claude account keeps each reset countdown in full", async () => {
+    await checkLimitsCards(1280, 900, "/identities/claude/SYNTHETIC_FIXTURE-long-plan", { lines: 3, notes: 1, plans: 1, poolLines: 0, wrappedAtLeast: 0 });
   }, 40_000);
 
   test("Codex reset control renders beside credits on desktop", async () => {
@@ -1010,10 +1139,10 @@ describe("1280x900", () => {
       source: `(${limitsAndSpendStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
     });
     try {
-      await open("/identities?provider=codex");
-      const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
+      await openDetail("codex", "SYNTHETIC_FIXTURE-codex-credit");
+      const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
       await waitFor("eligible desktop Codex reset button", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
-      expect(await page.eval<number>(`document.querySelectorAll('main button[aria-label^="Use reset on"]').length`)).toBe(2);
+      expect(await page.eval<number>(`document.querySelectorAll('${DETAIL} button[aria-label^="Use reset on"]').length`)).toBe(1);
       if (evidence) {
         await mkdir(evidence, { recursive: true });
         await writeFile(join(evidence, "1280-codex-reset-limits-multi.png"), await page.screenshot());
@@ -1039,8 +1168,8 @@ describe("1280x900", () => {
     });
     try {
       await open("/identities?provider=codex");
-      const resetButton = 'main button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]';
-      await waitFor("OpenAI cards", 8_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`));
+      const resetButton = `${DETAIL} button[aria-label="Use reset on SYNTHETIC_FIXTURE-codex-credit"]`;
+      await waitFor("OpenAI cards", 8_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] [data-slot=reset-credit-summary]')`));
       // Each synthetic account has one card with one refresh button. The registry accounts of the daemon have cards too.
       const cards = await page.eval<number>(`[...document.querySelectorAll('main [data-slot="card"][data-key^="codex/SYNTHETIC_FIXTURE-"]')].filter(card => card.querySelectorAll('button[aria-label^="Refresh SYNTHETIC_FIXTURE-"]').length === 1).length`);
       expect(cards).toBeGreaterThanOrEqual(8);
@@ -1051,10 +1180,14 @@ describe("1280x900", () => {
       const row = SYNTHETIC_LIMITS.results.find((r) => r.toolName === "codex" && r.identity.name === "SYNTHETIC_FIXTURE-codex-credit")!;
       const refreshed = { ...SYNTHETIC_LIMITS, results: [{ ...row, status: "cached", error: "OpenAI rejected this Codex login (SYNTHETIC_FIXTURE). Sign in again.", manualReset: { availableCount: row.manualReset!.availableCount, stale: true } }] };
       await page.eval(`window.__aisLimitsQueue = [${JSON.stringify(refreshed)}]; document.querySelector('main button[aria-label="Refresh SYNTHETIC_FIXTURE-codex-credit"]').click()`);
-      await waitFor("the refreshed card", 8_000, () => page.eval<boolean>(`document.querySelector('main').innerText.includes('OpenAI rejected this Codex login (SYNTHETIC_FIXTURE)')`));
+      // The list says "Cached". The reason and the reset button are on the detail, opened from the card.
+      await waitFor("the refreshed card", 8_000, () => page.eval<boolean>(`document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"]').innerText.includes('Cached')`));
+      await page.eval(`document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-credit"] a[title="SYNTHETIC_FIXTURE-codex-credit"]').click()`);
+      await waitFor("the detail", 8_000, () => page.eval<boolean>(`${DETAIL_TEXT}.includes('OpenAI rejected this Codex login (SYNTHETIC_FIXTURE)')`));
       expect(await page.eval<boolean>(`window.__aisLimitsCalls.some(q => q.includes('refresh=1') && q.includes('tool=codex') && q.includes('identity=SYNTHETIC_FIXTURE-codex-credit'))`)).toBe(true);
       expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(resetButton)})`)).toBe(true);
-      expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('Cached')`)).toBe(true);
+      expect(await page.eval<boolean>(`${DETAIL_TEXT}.includes('Cached')`)).toBe(true);
+      await closeDetail();
       // The tab button asks once for the whole tool.
       await page.eval(`window.__aisLimitsCalls.length = 0; document.querySelector('main button[aria-label="Refresh all codex limits"]').click()`);
       await waitFor("the tab refresh request", 8_000, () => page.eval<boolean>(`window.__aisLimitsCalls.some(q => q.includes('refresh=1') && q.includes('tool=codex') && !q.includes('identity='))`));
@@ -1150,21 +1283,33 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       await writeFile(join(evidence, `${viewport.width}-auto-reset-${label}-verified.png`), await page.screenshot());
     };
     try {
-      // An account card shows the last claim that its pool made. It has no on or off control.
+      // The list no longer shows the last claim: it moved to the detail of an account, and only an account that has one shows it.
       await open("/identities?provider=codex");
-      await waitForText("Last automatic reset: unknown");
-      await waitForText("Last automatic reset: None");
+      await waitForButton(selector("codex", codexPool));
+      expect(await page.eval<boolean>(`document.querySelector('main').innerText.includes('Last automatic reset')`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector(${JSON.stringify(anyIdentityControl)})`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=card] button[aria-label*="automatic resets for"]')`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=pool-group] ${selector("codex", codexPool)}')`)).toBe(true);
-      expect(await page.eval<string>(`document.querySelector('main').innerText`)).toContain("Credit expiry");
-      expect(await page.eval<boolean>(`!!document.querySelector('button[aria-label="Use reset on ${positive}"]')`)).toBe(true);
+      expect(await page.eval<boolean>(`!!document.querySelector('main button[aria-label="Use reset on ${positive}"]')`)).toBe(false);
       await checkWidth();
-      await capture("codex-account", `[data-slot=card] [title="${unknown}"]`);
 
-      await open("/identities?provider=claude");
-      await waitForText("Last automatic reset: reset");
-      expect(await page.eval<boolean>(`!!document.querySelector('main [data-slot=card] button[aria-label*="automatic resets for"]')`)).toBe(false);
+      // An account whose pool made a claim shows it on its detail. It has no on or off control.
+      await openDetail("codex", unknown);
+      await waitFor("the claim", 8_000, () => page.eval<boolean>(`${DETAIL_TEXT}.includes('Last automatic reset: unknown')`));
+      expect(await page.eval<string>(DETAIL_TEXT)).toContain("Credit expiry");
+      expect(await page.eval<boolean>(`!!document.querySelector('${DETAIL} button[aria-label*="automatic resets for"]')`)).toBe(false);
+      await checkWidth();
+      await capture("codex-account", `${DETAIL} [data-slot=card]`);
+      // An account that never had a claim shows no claim line, not "None".
+      for (const name of [stale, zero, positive]) {
+        await openDetail("codex", name);
+        expect(await page.eval<string>(DETAIL_TEXT), name).not.toContain("Last automatic reset");
+      }
+      expect(await page.eval<boolean>(`!!document.querySelector('${DETAIL} button[aria-label="Use reset on ${positive}"]')`)).toBe(true);
+
+      await openDetail("claude", claudeMember);
+      await waitFor("the claim", 8_000, () => page.eval<boolean>(`${DETAIL_TEXT}.includes('Last automatic reset: reset')`));
+      expect(await page.eval<boolean>(`!!document.querySelector('${DETAIL} button[aria-label*="automatic resets for"]')`)).toBe(false);
       await checkWidth();
 
       // A provider without a reset API says so. It has no toggle.
@@ -1321,8 +1466,8 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     };
     try {
       await open("/identities?provider=codex");
-      await waitText("Reset credits (2)");
-      await waitText("Last automatic reset: pending");
+      await waitText("Reset credits: 2 Full");
+      await waitText("70%");
       await page.eval("document.fonts.ready.then(() => true)");
       const before = await measure();
       expect(before).toHaveLength(4);
@@ -1346,9 +1491,8 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
         view.pools[0].enabled = true;
         window.__aisLive.send('change', ['limits', 'auto-reset']);
       })()`);
-      await waitText("50.0%");
-      await waitText("Reset credits (1)");
-      await waitText("Last automatic reset: reset");
+      await waitText("50%");
+      await waitText("Reset credits: 1 Full");
       expect(await page.eval("window.__aisLive.calls['/api/limits']")).toBe(2);
       expect(await page.eval("window.__aisLive.calls['/api/limits/auto-reset']")).toBe(2);
       expect(await page.eval("window.__aisLive.calls['/api/pools/usage']")).toBe(1);
@@ -1356,14 +1500,14 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
 
       await page.eval("window.__aisLive.drop()");
       await waitFor("updating signal on loss", 5_000, () => page.eval<boolean>(`!!document.querySelector(${JSON.stringify(help)})`));
-      await waitText("50.0%");
+      await waitText("50%");
       await checkStable(before);
       await capture("reconnecting");
 
       await setQuota(30, 1, "2026-11-27T08:08:00.000Z");
       await waitCalls("/api/events", 2);
       await page.eval("window.__aisLive.ready(); window.__aisLive.send('heartbeat', {})");
-      await waitText("30.0%");
+      await waitText("30%");
       await waitCalls("/api/limits", 3);
       await waitCalls("/api/limits/auto-reset", 3);
       await waitCalls("/api/pools/usage", 2);
@@ -1373,10 +1517,10 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       await page.eval("window.__aisLive.send('rollover', {})");
       await waitCalls("/api/events", 3);
       expect(await page.eval(`!!document.querySelector(${JSON.stringify(help)})`)).toBe(false);
-      await waitText("30.0%");
+      await waitText("30%");
       await checkStable(before);
       await page.eval("window.__aisLive.ready()");
-      await waitText("20.0%");
+      await waitText("20%");
       await waitCalls("/api/limits", 4);
       await waitCalls("/api/limits/auto-reset", 4);
       await waitCalls("/api/pools/usage", 3);
@@ -1385,6 +1529,11 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
         "Bearer SYNTHETIC_FIXTURE_e2e_token", "Bearer SYNTHETIC_FIXTURE_e2e_token", "Bearer SYNTHETIC_FIXTURE_e2e_token",
       ]);
       await capture("after");
+
+      // The detail of the account carries the last claim, with the status that the live update set.
+      await page.eval(`document.querySelector('main [data-key="codex/fixture-codex"] a[title="fixture-codex"]').click()`);
+      await waitFor("the claim on the detail", 5_000, () => page.eval<boolean>(`(document.querySelector('[data-slot=account-detail]')?.innerText ?? '').includes('Last automatic reset: reset')`));
+      await closeDetail();
 
       // The Pools view of the same page: its pool card carries the setting and the last claim.
       await page.eval(`[...document.querySelectorAll('main [role=radio]')].find(r => r.textContent.trim() === 'Pools').click()`);
@@ -1416,6 +1565,32 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     } finally {
       await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
       await page.send("Emulation.setEmulatedMedia", { features: [] });
+    }
+  }, 40_000);
+}
+
+// The height of the compact card against the old full card, and the provider view at a phone and a wide width.
+for (const width of [390, 1440]) {
+  test(`provider view at ${width}px: card heights and screenshot`, async () => {
+    await setViewport(width, width === 390 ? 844 : 900);
+    const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
+    });
+    try {
+      await open("/identities?provider=claude");
+      await waitFor("claude cards", 10_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="claude/SYNTHETIC_FIXTURE-long-plan"] [data-slot=compact-window], main [data-key="claude/SYNTHETIC_FIXTURE-long-plan"] [data-slot=limit-block]')`));
+      await sleep(400);
+      const heights = await page.eval<Record<string, number>>(`Object.fromEntries(['long-plan', 'short-plan'].map((n) => [n, Math.round(document.querySelector('main [data-key="claude/SYNTHETIC_FIXTURE-' + n + '"]').getBoundingClientRect().height)]))`);
+      console.log(`card height at ${width}px: ${JSON.stringify(heights)}`);
+      const m = await page.eval<{ scrollWidth: number; clientWidth: number }>(MEASURE);
+      expect(m.scrollWidth).toBeLessThanOrEqual(m.clientWidth);
+      const dir = process.env.AIS_E2E_SHOTS ?? evidence;
+      if (dir) {
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, `p2b-provider-${width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
+      }
+    } finally {
+      await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
     }
   }, 40_000);
 }
