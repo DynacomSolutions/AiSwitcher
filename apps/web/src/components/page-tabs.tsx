@@ -13,8 +13,8 @@ export interface PageTab {
 
 /** Where a tab's link points. The first tab is the page's own path (`base`);
  * the others hang off `prefix` (defaults to `base`). */
-function tabHref(tabs: PageTab[], index: number, base: string, prefix: string): string {
-  return index === 0 ? base : `${prefix}/${tabs[index]!.segment}`;
+function tabHref(tabs: PageTab[], index: number, base: string, prefix: string, search: string): string {
+  return `${index === 0 ? base : `${prefix}/${tabs[index]!.segment}`}${search}`;
 }
 
 /** Resolve the `:tab` route param against the page's tabs. `active` is the
@@ -41,12 +41,15 @@ export function PageTabs({
   active,
   base,
   prefix = base,
+  search = "",
   className,
 }: {
   tabs: PageTab[];
   active: string;
   base: string;
   prefix?: string;
+  /** A query string (with its `?`) that every tab link keeps, so filters survive a tab change. */
+  search?: string;
   className?: string;
 }) {
   const scroller = useRef<HTMLElement>(null);
@@ -97,7 +100,7 @@ export function PageTabs({
             return (
               <NavLink
                 key={tab.segment || "index"}
-                to={tabHref(tabs, index, base, prefix)}
+                to={tabHref(tabs, index, base, prefix, search)}
                 end
                 data-slot="tabs-trigger"
                 aria-current={isActive ? "page" : undefined}

@@ -7,6 +7,7 @@ import { listenToConsoleEvents } from "@/lib/console-events";
 const queries = new Map<string, QueryKey>([
   ["limits", qk.limits],
   ["usage", qk.usage],
+  ["usage-series", qk.usageSeries],
   ["pools-usage", qk.poolsUsage],
   ["gateway-usage", qk.gatewayUsage(7)],
   ["usage-projects", qk.usageProjects],
