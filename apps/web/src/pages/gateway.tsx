@@ -436,7 +436,7 @@ export function GatewayPage() {
   const { app: openApp } = useParams<{ app?: string }>();
   const navigate = useNavigate();
   const [search] = useSearchParams();
-  const [filters, setFilters] = useUrlState(gatewaySchema);
+  const [filters, setFilters] = useUrlState(gatewaySchema, { canonical: true });
   const [pending, setPending] = useState<Pending>(null);
   const [rotated, setRotated] = useState<GatewayRotateResult | null>(null);
   const data = query.data;

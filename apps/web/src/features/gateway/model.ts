@@ -1,5 +1,5 @@
 // Pure grouping, filtering and sorting for the Gateway page. No react import: root tests load this file.
-import { enumField, listField, textField } from "../../lib/url-state-core";
+import { enumField, sortedListField, textField } from "../../lib/url-state-core";
 import { relTime, relUntil } from "../../lib/format";
 import { accountPath, poolPath } from "../accounts/paths";
 import type { GatewayAppDto, GatewayConsumerDto } from "../../types/api";
@@ -23,8 +23,8 @@ export type GatewayState = (typeof GATEWAY_STATES)[number];
 
 /** The URL state of the page. An empty `state` list means active keys only. */
 export const gatewaySchema = {
-  provider: listField(),
-  state: listField(GATEWAY_STATES),
+  provider: sortedListField(),
+  state: sortedListField(GATEWAY_STATES),
   q: textField(),
   sort: enumField(GATEWAY_SORTS, "usage7d"),
 };

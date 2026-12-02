@@ -513,7 +513,7 @@ function singleScope(state: UsageState, tree: AccountTree): { provider: string; 
 }
 
 export function UsagePage() {
-  const [state, update] = useUrlState(USAGE_SCHEMA);
+  const [state, update] = useUrlState(USAGE_SCHEMA, { canonical: true });
   const series = useUsageSeriesQuery();
   const gateway = useGatewayUsageQuery(7);
   const { tree } = useAccountTree();

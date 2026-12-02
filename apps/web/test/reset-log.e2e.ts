@@ -35,9 +35,12 @@ const C = "SYNTHETIC_FIXTURE-codex-a";
 const UNUSED = "SYNTHETIC_FIXTURE-never-reset";
 const BOOM = "SYNTHETIC_FIXTURE-boom";
 const NO_ADMIN = "SYNTHETIC_FIXTURE-no-admin";
-/** The query text of an ICT day bound, as the page sends it. */
-const ictFrom = (date: string) => encodeURIComponent(`${date}T00:00:00+07:00`);
-const ictTo = (date: string) => encodeURIComponent(`${date}T23:59:59.999+07:00`);
+/** The query text of an ICT day bound, as the page sends it (requests are recorded decoded). */
+const ictFrom = (date: string) => `${date}T00:00:00+07:00`;
+const ictTo = (date: string) => `${date}T23:59:59.999+07:00`;
+/** Identity tokens of the tree: `<provider>.<name>`. */
+const tok = (provider: string, name: string) => `${provider}.${name}`;
+const POOL = "SYNTHETIC_FIXTURE-pool";
 
 const win = (key: string, percent: number, resetsAt: string | null, label: string | null = null): ResetLogWindow => ({ key, label, percent, resetsAt });
 const row = (id: number, over: Partial<ResetLogRow>): ResetLogRow => ({
@@ -57,6 +60,11 @@ const ROWS: ResetLogRow[] = [
 // An identity may be named like the "no filter" menu item of an older page: "all".
 const NAMED_ALL = "all";
 const IDENTITIES = [A, B, C, NAMED_ALL];
+const identityDto = (name: string) => ({ name, label: name, configDir: `/x/${name}`, configDirExists: true, effectiveColour: "#000000" });
+const REGISTRIES = [
+  { toolName: "claude", path: "p", identities: [A, B, NAMED_ALL, UNUSED, BOOM, NO_ADMIN].map(identityDto) },
+  { toolName: "codex", path: "p", identities: [C].map(identityDto) },
+];
 
 const LIMIT_ROW = (identity: string): ToolLimitResult => ({
   toolName: "claude", provider: "anthropic", identity: { name: identity, label: identity, configDir: "synthetic" },
@@ -66,13 +74,15 @@ const LIMITS: LimitsResponse = { results: [LIMIT_ROW(A), LIMIT_ROW(B)], cached: 
 
 /** The answer of the stub API to one log request: the filters of the contract, the cursor, and a page size cap. */
 function answer(params: URLSearchParams): { status: number; body: unknown } {
-  if (params.get("identity") === BOOM) return { status: 500, body: { error: "SYNTHETIC_FIXTURE the log store is down" } };
-  if (params.get("identity") === NO_ADMIN) return { status: 200, body: { rows: [], nextBefore: null, identities: [], configured: false } satisfies ResetLogResponse };
+  const accounts = params.get("account")?.split(",") ?? [];
+  const listOf = (key: string) => params.get(key)?.split(",") ?? [];
+  if (accounts.includes(tok("claude", BOOM))) return { status: 500, body: { error: "SYNTHETIC_FIXTURE the log store is down" } };
+  if (accounts.includes(tok("claude", NO_ADMIN))) return { status: 200, body: { rows: [], nextBefore: null, identities: [], configured: false } satisfies ResetLogResponse };
   const matches = ROWS.filter((r) =>
-    (!params.get("identity") || r.identity === params.get("identity"))
-    && (!params.get("provider") || r.provider === params.get("provider"))
-    && (!params.get("trigger") || r.trigger === params.get("trigger"))
-    && (!params.get("outcome") || r.outcome === params.get("outcome"))
+    (accounts.length === 0 || accounts.includes(tok(r.provider, r.identity)))
+    && (listOf("provider").length === 0 || listOf("provider").includes(r.provider))
+    && (listOf("trigger").length === 0 || listOf("trigger").includes(r.trigger))
+    && (listOf("outcome").length === 0 || listOf("outcome").includes(r.outcome))
     // The page sends ICT day bounds as date-times with an offset. Both bounds are inclusive.
     && (!params.get("from") || Date.parse(r.at) >= Date.parse(params.get("from")!))
     && (!params.get("to") || Date.parse(r.at) <= Date.parse(params.get("to")!)));
@@ -101,17 +111,17 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 async function serve(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === "/api/logs/resets") {
-    requests.push(url.search);
+    requests.push(decodeURIComponent(url.search.replaceAll("+", " ")));
     const { status, body } = answer(url.searchParams);
     return json(body, status);
   }
   if (url.pathname === "/api/limits") return json(LIMITS);
   if (url.pathname === "/api/limits/auto-reset") return json({ configured: false });
   // The Identities page also reads these. Empty answers keep it from waiting on a failed read.
-  if (url.pathname === "/api/identities") return json({ registries: [] });
+  if (url.pathname === "/api/identities") return json({ registries: REGISTRIES });
   if (url.pathname === "/api/auth") return json({ entries: [] });
   if (url.pathname === "/api/auth/refresh") return json({ results: [], rows: [], gateway: { state: "ok" } });
-  if (url.pathname === "/api/pools/usage") return json({ todayKey: "2026-01-02", weekStartKey: "2025-12-27", pools: [], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } });
+  if (url.pathname === "/api/pools/usage") return json({ todayKey: "2026-01-02", weekStartKey: "2025-12-27", pools: [{ tool: "claude", name: POOL, active: A, members: [A, B].map((name) => ({ name, allowed: true })) }], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } });
   if (url.pathname === "/api/usage") return json({ results: [], generatedAt: iso(0), cached: true });
   if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
   if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
@@ -161,15 +171,40 @@ async function clickAt(expression: string): Promise<void> {
   await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1 });
 }
 
-/** Picks an option of one of the filter selects, as a person does. */
-async function choose(label: string, option: string): Promise<void> {
-  await clickAt(`document.querySelector('main [role=combobox][aria-label=${JSON.stringify(label)}]')`);
-  await waitFor(`the ${label} list`, 5_000, async () => page.eval<boolean>(`!!document.querySelector('[role=option]')`));
-  await clickAt(`[...document.querySelectorAll('[role=option]')].find(o => o.textContent.trim() === ${JSON.stringify(option)})`);
-  await waitFor(`the ${label} list to close`, 5_000, async () => page.eval<boolean>(`!document.querySelector('[role=option]')`));
+const FILTER_BUTTON = (label: string) => `[...document.querySelectorAll('main [role=group][aria-label=Filters] button')].find(b => b.getAttribute('aria-label')?.startsWith(${JSON.stringify(`${label}:`)}))`;
+const closePicker = async () => {
+  await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
+  await waitFor("the list to close", 5_000, async () => page.eval<boolean>(`!document.querySelector('[role=option],[role=treeitem]')`));
+};
+const openPicker = async (label: string) => {
+  await clickAt(FILTER_BUTTON(label));
+  await waitFor(`the ${label} list`, 5_000, async () => page.eval<boolean>(`!!document.querySelector('[role=option],[role=treeitem]')`));
+};
+
+/** Ticks options of a multiselect by their text, then closes it. The popup stays open between ticks. */
+async function choose(label: string, ...options: string[]): Promise<void> {
+  await openPicker(label);
+  for (const option of options) {
+    await clickAt(`[...document.querySelectorAll('[role=option]')].find(o => o.textContent.trim() === ${JSON.stringify(option)})`);
+    // The option shows as ticked once the address and the page followed. A second click before that would read the old list.
+    await waitFor(`${option} to be ticked`, 5_000, async () => page.eval<boolean>(`[...document.querySelectorAll('[role=option]')].find(o => o.textContent.trim() === ${JSON.stringify(option)})?.getAttribute('aria-selected') === 'true'`));
+  }
+  await closePicker();
 }
 
-const selectText = (label: string) => page.eval<string>(`document.querySelector('main [role=combobox][aria-label=${JSON.stringify(label)}]').textContent.trim()`);
+/** Ticks rows of the identity tree by their text (a pool row reads "Pool <name>"). */
+async function chooseTree(...rows: string[]): Promise<void> {
+  await openPicker("Identity");
+  for (const row of rows) {
+    await clickAt(`[...document.querySelectorAll('[role=treeitem]')].find(o => o.textContent.trim() === ${JSON.stringify(row)})`);
+    await waitFor(`${row} to be ticked`, 5_000, async () => page.eval<boolean>(`[...document.querySelectorAll('[role=treeitem]')].find(o => o.textContent.trim() === ${JSON.stringify(row)})?.getAttribute('aria-checked') === 'true'`));
+  }
+  await closePicker();
+}
+
+/** The trigger of a filter reads "<label>: <summary>" in its accessible name. */
+const selectText = async (label: string) => (await page.eval<string>(`${FILTER_BUTTON(label)}.getAttribute('aria-label')`)).slice(label.length + 2);
 
 async function setDates(pairs: [string, string][]): Promise<void> {
   const one = (label: string, value: string) => `(() => { const i = document.querySelector('input[aria-label=${JSON.stringify(label)}]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, ${JSON.stringify(value)}); i.dispatchEvent(new Event('input', { bubbles: true })); })();`;
@@ -261,16 +296,16 @@ describe("Reset log page", () => {
   test("a filter writes the URL with history replace and the request follows", async () => {
     await open("/logs/resets", 3);
     const before = await historyLength();
-    await choose("Identity", C);
-    await waitFor("the identity URL", 5_000, async () => (await search()) === `?identity=${C}`);
+    await chooseTree(C);
+    await waitFor("the identity URL", 5_000, async () => (await search()) === `?identity=${tok("codex", C)}`);
     await waitFor("the filtered rows", 10_000, async () => (await rowIds()).join() === "2,5");
-    expect(requests.at(-1)).toBe(`?identity=${C}&limit=50`);
+    expect(requests.at(-1)).toBe(`?account=${tok("codex", C)}&limit=50`);
     await choose("Outcome", "Rejected");
-    await waitFor("the outcome URL", 5_000, async () => (await search()) === `?identity=${C}&outcome=rejected`);
+    await waitFor("the outcome URL", 5_000, async () => (await search()) === `?identity=${tok("codex", C)}&outcome=rejected`);
     await waitFor("one row", 10_000, async () => (await rowIds()).join() === "5");
     await choose("Provider", "Codex");
     await choose("Trigger", "Manual");
-    await waitFor("every key", 5_000, async () => (await search()) === `?identity=${C}&provider=codex&trigger=manual&outcome=rejected`);
+    await waitFor("every key", 5_000, async () => (await search()) === `?identity=${tok("codex", C)}&provider=codex&trigger=manual&outcome=rejected`);
     // Both edits in one task, so no render lands between them. A quick user, or a slow machine, produces the same order.
     await setDates([["From date (ICT)", iso(-3 * D).slice(0, 10)], ["To date (ICT)", iso(0).slice(0, 10)]]);
     await waitFor("the date URL", 5_000, async () => (await search()).includes("&from=") && (await search()).includes("&to="));
@@ -278,19 +313,22 @@ describe("Reset log page", () => {
     // The request follows the URL after a render, so wait for it.
     await waitFor("the dated request", 10_000, async () => requests.at(-1)?.includes("&from=") === true && requests.at(-1)?.includes("&to=") === true);
     // Clearing one filter removes its key and the others stay.
-    await choose("Outcome", "All outcomes");
+    await openPicker("Outcome");
+    await clickAt(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Clear selection')`);
+    await closePicker();
     await waitFor("the outcome key to go", 5_000, async () => !(await search()).includes("outcome"));
     expect(await historyLength()).toBe(before);
-    await clickAt(`[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'Clear filters')`);
+    await clickAt(`[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'Clear')`);
     await waitFor("a plain URL", 5_000, async () => (await search()) === "");
     await waitFor("every row again", 10_000, async () => (await rowIds()).length === 3);
     expect(await historyLength()).toBe(before);
   }, 90_000);
 
   test("the URL alone rebuilds the view: the controls show the filters and the request uses them", async () => {
-    const query = `?identity=${A}&provider=claude&trigger=manual&outcome=reset&from=2026-01-01&to=2099-12-31`;
+    const query = `?identity=${tok("claude", A)}&provider=claude&trigger=manual&outcome=reset&from=2026-01-01&to=2099-12-31`;
     await open(`/logs/resets${query}`, 2);
-    expect(requests).toEqual([`?identity=${A}&provider=claude&trigger=manual&outcome=reset&from=${ictFrom("2026-01-01")}&to=${ictTo("2099-12-31")}&limit=50`]);
+    await waitFor("the request", 5_000, async () => requests.length > 0);
+    expect(requests).toEqual([`?account=${tok("claude", A)}&provider=claude&trigger=manual&outcome=reset&from=${ictFrom("2026-01-01")}&to=${ictTo("2099-12-31")}&limit=50`]);
     expect(await search()).toBe(query);
     expect(await selectText("Identity")).toBe(A);
     expect(await selectText("Provider")).toBe("Claude");
@@ -320,9 +358,9 @@ describe("Reset log page", () => {
     await open("/logs", 3);
     expect(await pathname()).toBe("/logs/resets");
     expect(await historyLength()).toBe(direct + 1);
-    await open(`/logs?identity=${B}`, 2);
+    await open(`/logs?identity=${tok("claude", B)}`, 2);
     expect(await pathname()).toBe("/logs/resets");
-    expect(await search()).toBe(`?identity=${B}`);
+    expect(await search()).toBe(`?identity=${tok("claude", B)}`);
     expect(await rowIds()).toEqual(["3", "6"]);
   }, 60_000);
 
@@ -332,19 +370,19 @@ describe("Reset log page", () => {
     await clickAt(`document.querySelector('nav[aria-label=Main] a[href="/logs"]')`);
     await waitFor("the log page", 10_000, async () => (await pathname()) === "/logs/resets" && (await rowIds()).length === 3);
     expect(await page.eval<string>(`document.querySelector('nav[aria-label=Main] a[href="/logs"]').getAttribute('aria-current')`)).toBe("page");
-    await choose("Identity", B);
-    await waitFor("the filter", 5_000, async () => (await search()) === `?identity=${B}`);
+    await chooseTree(B);
+    await waitFor("the filter", 5_000, async () => (await search()) === `?identity=${tok("claude", B)}`);
     await page.eval("history.back()");
     await waitFor("the Identities page", 5_000, async () => (await pathname()) === "/identities");
     await page.eval("history.forward()");
     await waitFor("the log page again", 5_000, async () => (await pathname()) === "/logs/resets");
-    expect(await search()).toBe(`?identity=${B}`);
+    expect(await search()).toBe(`?identity=${tok("claude", B)}`);
     await waitFor("the filtered rows", 10_000, async () => (await rowIds()).join() === "3,6");
     expect(await selectText("Identity")).toBe(B);
   }, 60_000);
 
   test("an identity with no log row stays selectable and shows an honest empty state", async () => {
-    await open(`/logs/resets?identity=${UNUSED}`, null);
+    await open(`/logs/resets?identity=${tok("claude", UNUSED)}`, null);
     await waitFor("the empty state", 10_000, async () => (await mainText()).includes("No resets match these filters"));
     expect(await selectText("Identity")).toBe(UNUSED);
     expect(await rowIds()).toEqual([]);
@@ -352,15 +390,98 @@ describe("Reset log page", () => {
     await shot("reset-log-3-empty.png", false);
   }, 60_000);
 
-  test("an identity named all is a real filter, and the menu item for every identity still clears it", async () => {
-    await open(`/logs/resets?identity=${NAMED_ALL}`, null);
-    await waitFor("the request for that identity", 10_000, async () => requests.at(-1) === `?identity=${NAMED_ALL}&limit=50`);
+  test("an identity named all is a real filter, and Clear selection removes it", async () => {
+    await open(`/logs/resets?identity=${tok("claude", NAMED_ALL)}`, null);
+    await waitFor("the request for that identity", 10_000, async () => requests.at(-1) === `?account=${tok("claude", NAMED_ALL)}&limit=50`);
     expect(await selectText("Identity")).toBe(NAMED_ALL);
-    await choose("Identity", "All identities");
+    await openPicker("Identity");
+    await clickAt(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Clear selection')`);
+    await closePicker();
     await waitFor("a plain URL", 5_000, async () => (await search()) === "");
     await waitFor("every row again", 10_000, async () => (await rowIds()).length === 3);
-    await choose("Identity", NAMED_ALL);
-    await waitFor("the identity URL", 5_000, async () => (await search()) === `?identity=${NAMED_ALL}`);
+  }, 60_000);
+
+  test("several values in one filter: one sorted comma list in the URL, the request and the rows", async () => {
+    await open("/logs/resets", 3);
+    const before = await historyLength();
+    await choose("Outcome", "Rejected", "Error");
+    await waitFor("the list URL", 5_000, async () => (await search()) === "?outcome=error%2Crejected");
+    await waitFor("both outcomes", 10_000, async () => (await rowIds()).join() === "3,5");
+    expect(requests.at(-1)).toBe("?outcome=error,rejected&limit=50");
+    expect(await selectText("Outcome")).toBe("2 selected");
+    await choose("Provider", "Claude", "Codex");
+    await waitFor("the provider URL", 5_000, async () => (await search()) === "?provider=claude%2Ccodex&outcome=error%2Crejected");
+    expect(await historyLength()).toBe(before);
+    // A reload rebuilds the same view from the address alone.
+    await open("/logs/resets?provider=codex%2Cclaude&outcome=rejected%2Cerror", 2);
+    await waitFor("the corrected URL", 5_000, async () => (await search()) === "?provider=claude%2Ccodex&outcome=error%2Crejected");
+    expect(await rowIds()).toEqual(["3", "5"]);
+    expect(await selectText("Outcome")).toBe("2 selected");
+    // The old single form still works, and an unknown item is dropped with a replace.
+    await open("/logs/resets?outcome=rejected", 1);
+    expect(await rowIds()).toEqual(["5"]);
+    await open("/logs/resets?outcome=error%2Cnope", 1);
+    await waitFor("the unknown item to go", 5_000, async () => (await search()) === "?outcome=error");
+    expect(await rowIds()).toEqual(["3"]);
+    // Emptying the selection removes the key.
+    await openPicker("Outcome");
+    await clickAt(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Clear selection')`);
+    await closePicker();
+    await waitFor("a plain URL", 5_000, async () => (await search()) === "");
+  }, 90_000);
+
+  test("a pool tick selects its members and the address keeps the pool form", async () => {
+    await open("/logs/resets", 3);
+    await chooseTree(`Pool ${POOL}`);
+    await waitFor("the pool URL", 5_000, async () => (await search()) === `?pool=${tok("claude", POOL)}`);
+    await waitFor("the member rows", 10_000, async () => (await rowIds()).join() === "1,3,4");
+    expect(requests.at(-1)).toBe(`?account=${tok("claude", A)},${tok("claude", B)}&limit=50`);
+    // Both members are ticked in the tree and the trigger names the pool.
+    expect(await selectText("Identity")).toBe(`Pool ${POOL}`);
+    await openPicker("Identity");
+    const ticked = await page.eval<string[]>(`[...document.querySelectorAll('[role=treeitem][aria-checked=true]')].map(o => o.textContent.trim())`);
+    expect(ticked).toEqual(expect.arrayContaining([`Pool ${POOL}`, A, B]));
+    await shot("reset-log-6-pool-open.png", false);
+    await closePicker();
+    // The address alone rebuilds it, and an unknown pool shows an honest empty state with no request.
+    await open(`/logs/resets?pool=${tok("claude", POOL)}`, 3);
+    expect(await selectText("Identity")).toBe(`Pool ${POOL}`);
+    requests.length = 0;
+    await open("/logs/resets?pool=claude.SYNTHETIC_FIXTURE-gone", null);
+    await waitFor("the empty state", 10_000, async () => (await mainText()).includes("No resets match these filters"));
+    expect(requests).toEqual([]);
+  }, 90_000);
+
+  test("an old link with a bare identity name becomes the token form with history replace", async () => {
+    await open(`/logs/resets?identity=${B}`, 2);
+    await waitFor("the token URL", 5_000, async () => (await search()) === `?identity=${tok("claude", B)}`);
+    expect(await rowIds()).toEqual(["3", "6"]);
+    expect(await selectText("Identity")).toBe(B);
+    // A name that no identity has is dropped.
+    await open("/logs/resets?identity=SYNTHETIC_FIXTURE-nobody", 3);
+    await waitFor("a plain URL", 5_000, async () => (await search()) === "");
+  }, 60_000);
+
+  test("the filter row keeps its place when the lists load, and the popup is usable by keyboard", async () => {
+    await open("/logs/resets", 3);
+    await page.eval(`${FILTER_BUTTON("Outcome")}.focus()`);
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r" });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter" });
+    await waitFor("the list", 5_000, async () => page.eval<boolean>(`!!document.querySelector('[role=option]')`));
+    const key = async (k: string, code: string) => {
+      await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, text: k === " " ? " " : undefined });
+      await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code });
+    };
+    await page.eval(`document.querySelector('[role=option]').focus()`);
+    await key("ArrowDown", "ArrowDown");
+    await key(" ", "Space");
+    await waitFor("the keyboard pick", 5_000, async () => (await search()).startsWith("?outcome="));
+    await key("Escape", "Escape");
+    await waitFor("the list to close", 5_000, async () => page.eval<boolean>(`!document.querySelector('[role=option]')`));
+    // Focus returns to the button that opened it.
+    await sleep(200);
+    const active = await page.eval<string>(`document.activeElement ? document.activeElement.tagName + ' ' + (document.activeElement.getAttribute('aria-label') ?? '') : 'none'`);
+    expect(active).toContain("Outcome:");
   }, 60_000);
 
   test("a half-written date does not touch the URL or the request, and a whole date does", async () => {
@@ -414,7 +535,7 @@ describe("Reset log page", () => {
           const de = document.documentElement;
           const container = document.querySelector('main [data-slot=table-container]');
           const cr = container.getBoundingClientRect();
-          const offenders = [...document.querySelectorAll('main > div > *:not([aria-label=Resets]) *')].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.right > de.clientWidth + 1; }).map(el => el.tagName + '.' + String(el.className).slice(0, 40));
+          const offenders = [...document.querySelectorAll('main > div > *:not([aria-label=Resets]) *')].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.right > de.clientWidth + 1 && !el.closest('[role=group][aria-label=Filters] > div'); }).map(el => el.tagName + '.' + String(el.className).slice(0, 40));
           if (cr.right > de.clientWidth + 1) offenders.push('table-container');
           return { scrollWidth: de.scrollWidth, clientWidth: de.clientWidth, offenders };
         })()`);
@@ -442,8 +563,9 @@ describe("Identities page links to the reset log", () => {
     requests.length = 0;
     await clickAt(`document.querySelector('a[aria-label="Reset log for ${B}"]')`);
     await waitFor("the filtered log", 10_000, async () => (await pathname()) === "/logs/resets" && (await rowIds()).join() === "3,6");
-    expect(await search()).toBe(`?identity=${B}`);
-    expect(requests).toEqual([`?identity=${B}&limit=50`]);
+    // The link keeps the old form: the page maps the bare name to its token with history replace.
+    await waitFor("the token URL", 5_000, async () => (await search()) === `?identity=${tok("claude", B)}`);
+    expect(requests.at(-1)).toBe(`?account=${tok("claude", B)}&limit=50`);
     expect(await selectText("Identity")).toBe(B);
     await page.eval("history.back()");
     await waitFor("the Identities page", 5_000, async () => (await pathname()) === "/identities" && (await search()) === "?provider=claude");

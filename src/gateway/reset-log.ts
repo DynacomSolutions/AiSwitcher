@@ -51,11 +51,15 @@ export interface ResetLogRow extends ResetLogEntry {
   afterAt: string | null;
 }
 
+/** Each of the first five filters holds a list: a row matches when it equals any item. An absent key is no filter. */
 export interface ResetLogFilters {
-  identity?: string;
-  provider?: ResetLogProvider;
-  trigger?: ResetLogTrigger;
-  outcome?: ResetLogOutcome;
+  /** Bare identity names. */
+  identity?: string[];
+  /** `<provider>.<identity>` tokens, exact for an identity name that two providers share. */
+  account?: string[];
+  provider?: ResetLogProvider[];
+  trigger?: ResetLogTrigger[];
+  outcome?: ResetLogOutcome[];
   /** Inclusive lower bound (ISO instant). */
   from?: string;
   /** Exclusive upper bound (ISO instant). `parseResetLogQuery` turns an inclusive `to` into this. */
@@ -153,6 +157,9 @@ export function resetLogWindows(reading: Pick<PoolUsage, "windows"> | undefined)
 
 /* ---------------------------------- query --------------------------------- */
 
+/** The most values one list filter holds. */
+export const RESET_LOG_MAX_LIST = 64;
+
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
 
@@ -182,29 +189,41 @@ export function parseResetLogQuery(query: (name: string) => string | undefined):
     const value = query(name);
     return value === undefined || value.trim() === "" ? undefined : value.trim();
   };
-  const identity = text("identity");
+  /** A comma list, sorted, with no repeat. A message string is a problem. An empty list is no filter. */
+  const list = (name: string): string[] | string | undefined => {
+    const raw = text(name);
+    if (raw === undefined) return undefined;
+    const items = [...new Set(raw.split(",").map((item) => item.trim()).filter((item) => item !== ""))].sort();
+    if (items.length === 0) return undefined;
+    return items.length > RESET_LOG_MAX_LIST ? `${name} holds too many values` : items;
+  };
+  const enumList = <T extends string>(name: string, allowed: readonly T[]): T[] | string | undefined => {
+    const items = list(name);
+    if (items === undefined || typeof items === "string") return items;
+    const found = items.map((item) => oneOf(allowed, item));
+    return found.every((item) => item !== undefined) ? (found as T[]) : `${name} must be one of ${allowed.join(", ")}`;
+  };
+  const identity = list("identity");
   if (identity !== undefined) {
-    if (identity.length > 256) return "identity is too long";
+    if (typeof identity === "string") return identity;
+    if (identity.some((name) => name.length > 256)) return "identity is too long";
     filters.identity = identity;
   }
-  const provider = text("provider");
-  if (provider !== undefined) {
-    const found = oneOf(RESET_LOG_PROVIDERS, provider);
-    if (!found) return `provider must be one of ${RESET_LOG_PROVIDERS.join(", ")}`;
-    filters.provider = found;
+  const account = list("account");
+  if (account !== undefined) {
+    if (typeof account === "string") return account;
+    if (account.some((token) => token.length > 300 || token.indexOf(".") < 1)) return "account must be <provider>.<identity>";
+    filters.account = account;
   }
-  const trigger = text("trigger");
-  if (trigger !== undefined) {
-    const found = oneOf(RESET_LOG_TRIGGERS, trigger);
-    if (!found) return `trigger must be one of ${RESET_LOG_TRIGGERS.join(", ")}`;
-    filters.trigger = found;
-  }
-  const outcome = text("outcome");
-  if (outcome !== undefined) {
-    const found = oneOf(RESET_LOG_OUTCOMES, outcome);
-    if (!found) return `outcome must be one of ${RESET_LOG_OUTCOMES.join(", ")}`;
-    filters.outcome = found;
-  }
+  const provider = enumList("provider", RESET_LOG_PROVIDERS);
+  if (typeof provider === "string") return provider;
+  if (provider) filters.provider = provider;
+  const trigger = enumList("trigger", RESET_LOG_TRIGGERS);
+  if (typeof trigger === "string") return trigger;
+  if (trigger) filters.trigger = trigger;
+  const outcome = enumList("outcome", RESET_LOG_OUTCOMES);
+  if (typeof outcome === "string") return outcome;
+  if (outcome) filters.outcome = outcome;
   const from = text("from");
   if (from !== undefined) {
     const at = instant(from, false);
@@ -273,10 +292,11 @@ export class MemoryResetLog implements ResetLogStore {
     const cursor = filters.before;
     const matches = this.rows
       .filter((row) =>
-        (filters.identity === undefined || row.identity === filters.identity) &&
-        (filters.provider === undefined || row.provider === filters.provider) &&
-        (filters.trigger === undefined || row.trigger === filters.trigger) &&
-        (filters.outcome === undefined || row.outcome === filters.outcome) &&
+        (filters.identity === undefined || filters.identity.includes(row.identity)) &&
+        (filters.account === undefined || filters.account.includes(`${row.provider}.${row.identity}`)) &&
+        (filters.provider === undefined || filters.provider.includes(row.provider)) &&
+        (filters.trigger === undefined || filters.trigger.includes(row.trigger)) &&
+        (filters.outcome === undefined || filters.outcome.includes(row.outcome)) &&
         (from === undefined || Date.parse(row.at) >= from) &&
         (to === undefined || Date.parse(row.at) < to) &&
         (cursor === undefined || newerFirst(row, { at: cursor.at, id: cursor.id }) > 0))
@@ -400,10 +420,11 @@ export class PgResetLog implements ResetLogStore {
         started_at, provider, "trigger", actor, identity, account, pool, grant_id,
         "before", outcome, message, resets_left_after, "after", after_at
       FROM reset_log
-      WHERE (${filters.identity ?? null}::text IS NULL OR identity = ${filters.identity ?? null})
-        AND (${filters.provider ?? null}::text IS NULL OR provider = ${filters.provider ?? null})
-        AND (${filters.trigger ?? null}::text IS NULL OR "trigger" = ${filters.trigger ?? null})
-        AND (${filters.outcome ?? null}::text IS NULL OR outcome = ${filters.outcome ?? null})
+      WHERE (${filters.identity ?? null}::text[] IS NULL OR identity = ANY(${filters.identity ?? null}::text[]))
+        AND (${filters.account ?? null}::text[] IS NULL OR provider || '.' || identity = ANY(${filters.account ?? null}::text[]))
+        AND (${filters.provider ?? null}::text[] IS NULL OR provider = ANY(${filters.provider ?? null}::text[]))
+        AND (${filters.trigger ?? null}::text[] IS NULL OR "trigger" = ANY(${filters.trigger ?? null}::text[]))
+        AND (${filters.outcome ?? null}::text[] IS NULL OR outcome = ANY(${filters.outcome ?? null}::text[]))
         AND (${filters.from ?? null}::text IS NULL OR at >= ${filters.from ?? null}::text::timestamptz)
         AND (${filters.toExclusive ?? null}::text IS NULL OR at < ${filters.toExclusive ?? null}::text::timestamptz)
         AND (${cursor?.at ?? null}::text IS NULL OR (at, id) < (${cursor?.at ?? null}::text::timestamptz, ${cursor?.id ?? null}::text::bigint))
