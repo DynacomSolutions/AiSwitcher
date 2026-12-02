@@ -45,7 +45,7 @@ function grantState(grant: ResetGrant, cooldown: boolean): string {
 }
 
 /**
- * The per-credit detail of one account, for the detail view. Every line comes from `visibleResetLines`:
+ * The per-credit detail of one account, for the card and detail view. Every line comes from `visibleResetLines`:
  * a type the account does not have has no line, and no heading appears when no line does.
  */
 export function ResetCreditsDetail({ account }: { account: ResetLinesInput }) {

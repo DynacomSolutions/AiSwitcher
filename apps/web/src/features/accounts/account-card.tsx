@@ -236,7 +236,7 @@ function ColourDot({ account }: { account: Account }) {
   );
 }
 
-/** The limit windows of a compact card: one bar each. Notes, overage, holds and credits stay in the detail. */
+/** The limit windows of a compact card: one bar each. Reset credits appear when the account has any; notes, overage and holds stay in the detail. */
 function CompactLimits({ account, state }: { account: Account; state: SectionState }) {
   if (state === "loading") return <CompactSkeleton />;
   const lines = visibleResetLines(account);
@@ -261,7 +261,12 @@ function CompactLimits({ account, state }: { account: Account; state: SectionSta
       ) : (
         <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
       )}
-      {lines.compact ? <p data-slot="reset-credit-summary" className="text-caption text-muted-foreground">{lines.compact}</p> : null}
+      {lines.credits.length > 0 ? (
+        <>
+          <Separator />
+          <ResetCreditsDetail account={account} />
+        </>
+      ) : null}
     </div>
   );
 }
@@ -281,9 +286,9 @@ function CompactSkeleton() {
 
 /**
  * One account for every view: name and colour, provider, login state, limit windows, reset credits and the actions.
- * `variant="compact"` (the list views) shows the name, colour, provider, login state, one bar per window, at most one reset
- * credit line and the primary action with the menu. `variant="full"` (the detail) adds auth and renewal, notes, overage, holds,
- * the per-credit detail and the last claim.
+ * `variant="compact"` (the list views) shows the name, colour, provider, login state, one bar per window, the reset
+ * credits detail when the account has credits, and the primary action with the menu. `variant="full"` (the detail)
+ * adds auth and renewal, notes, overage, holds and the last claim.
  * `embedded` drops the card frame and the name, for a row inside an identity group.
  * `search` keeps the filters of the page on the link to the detail.
  */

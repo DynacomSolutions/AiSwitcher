@@ -94,7 +94,7 @@ export function PoolDetail({ pool, sections, poolState, search, backRef }: {
         <ToolBadge tool={pool.provider} />
         <Badge variant="muted">{pool.members.length} members</Badge>
         <p className="text-meta text-muted-foreground">{pool.active ? `Active member: ${pool.active}` : "No active member"}</p>
-        {pool.identity ? <AccountMenu account={{ provider: pool.provider, name: pool.name, identity: pool.identity, wrapped: pool.wrapped, readOnly: !pool.wrapped, retired: false }} geminiSignIn={false} /> : null}
+        {pool.identity ? <AccountMenu account={{ provider: pool.provider, name: pool.name, identity: pool.identity, wrapped: pool.wrapped, readOnly: !pool.wrapped }} /> : null}
       </div>
       <PoolAutoReset pool={pool} />
       <PoolResetReviewSection tool={pool.provider} pool={pool.name} fallbackFocus={backRef} />

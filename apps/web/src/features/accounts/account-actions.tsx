@@ -114,12 +114,12 @@ export function LoginActions({ account, primary = false }: { account: Account; p
 }
 
 /**
- * The management menu of one account: edit, directory patterns, aliases, the Google One AI sign-in, retire and delete.
+ * The management menu of one account: edit, directory patterns, aliases, retire and delete.
  * The registry actions need a wrapped registry row; a gateway-only login has none.
  */
-export type MenuTarget = Pick<Account, "provider" | "name" | "identity" | "wrapped" | "readOnly" | "retired">;
+export type MenuTarget = Pick<Account, "provider" | "name" | "identity" | "wrapped" | "readOnly">;
 
-export function AccountMenu({ account, geminiSignIn = true }: { account: MenuTarget; geminiSignIn?: boolean }) {
+export function AccountMenu({ account }: { account: MenuTarget }) {
   const qc = useQueryClient();
   const identity = account.identity;
   const wrapped = account.wrapped && !account.readOnly && identity !== null;
@@ -127,7 +127,6 @@ export function AccountMenu({ account, geminiSignIn = true }: { account: MenuTar
   const [managing, setManaging] = useState<{ ref: IdentityRef; kind: "directories" | "aliases" } | null>(null);
   const [deleting, setDeleting] = useState<IdentityRef | null>(null);
   const [retiring, setRetiring] = useState<IdentityRef | null>(null);
-  const [flowId, setFlowId] = useState<string | null>(null);
   const tool = account.provider as ToolName;
   const unretire = useMutation({
     mutationFn: (target: IdentityDto) => api.unretireIdentity(tool, target.name),
@@ -137,11 +136,8 @@ export function AccountMenu({ account, geminiSignIn = true }: { account: MenuTar
     },
     onError: (error) => toast.error("Unretire failed", { description: error.message }),
   });
-  // The Google One AI login is per identity name and works from any account that bears the name.
-  const gemini = useStartLogin("gemini", account.name, setFlowId);
-  const canGemini = geminiSignIn && account.provider !== "gemini" && !account.retired;
-  if (!wrapped && !canGemini) return null;
-  const ref: IdentityRef | null = wrapped ? { tool, identity } : null;
+  if (!wrapped) return null;
+  const ref: IdentityRef = { tool, identity };
 
   return (
     <>
@@ -152,32 +148,16 @@ export function AccountMenu({ account, geminiSignIn = true }: { account: MenuTar
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          {ref ? (
-            <>
-              <DropdownMenuItem onSelect={() => setEditing(ref)}>Edit details</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "directories" })}>Directory patterns...</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "aliases" })}>Aliases...</DropdownMenuItem>
-            </>
-          ) : null}
-          {canGemini ? (
-            <DropdownMenuItem
-              title="Signs this identity name in to Google One AI (Antigravity). Google's terms do not allow this use; it is the owner's choice."
-              onSelect={() => gemini.mutate()}
-            >
-              Sign in to Google One AI
-            </DropdownMenuItem>
-          ) : null}
-          {ref ? (
-            <>
-              <DropdownMenuSeparator />
-              {ref.identity.retired ? (
-                <DropdownMenuItem onSelect={() => unretire.mutate(ref.identity)}>Unretire</DropdownMenuItem>
-              ) : (
-                <DropdownMenuItem variant="destructive" onSelect={() => setRetiring(ref)}>Retire identity...</DropdownMenuItem>
-              )}
-              <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(ref)}>Delete identity...</DropdownMenuItem>
-            </>
-          ) : null}
+          <DropdownMenuItem onSelect={() => setEditing(ref)}>Edit details</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "directories" })}>Directory patterns...</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setManaging({ ref, kind: "aliases" })}>Aliases...</DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {ref.identity.retired ? (
+            <DropdownMenuItem onSelect={() => unretire.mutate(ref.identity)}>Unretire</DropdownMenuItem>
+          ) : (
+            <DropdownMenuItem variant="destructive" onSelect={() => setRetiring(ref)}>Retire identity...</DropdownMenuItem>
+          )}
+          <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(ref)}>Delete identity...</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
       {editing ? <EditIdentityDialog tool={editing.tool} identity={editing.identity} onClose={() => setEditing(null)} /> : null}
@@ -186,7 +166,6 @@ export function AccountMenu({ account, geminiSignIn = true }: { account: MenuTar
       ) : null}
       {retiring ? <RetireIdentityDialog target={retiring} onClose={() => setRetiring(null)} /> : null}
       {deleting ? <DeleteIdentityDialog target={deleting} onClose={() => setDeleting(null)} /> : null}
-      {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
     </>
   );
 }
