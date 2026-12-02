@@ -16,6 +16,7 @@ export const qk = {
   limits: ["limits"] as const,
   autoReset: ["auto-reset"] as const,
   usage: ["usage"] as const,
+  usageSeries: ["usage-series"] as const,
   poolsUsage: ["pools-usage"] as const,
   browsers: ["browsers"] as const,
   gatewayUsage: (days: number) => ["gateway-usage", days] as const,
@@ -173,6 +174,15 @@ export function useUsageQuery() {
   return useQuery({
     queryKey: qk.usage,
     queryFn: ({ signal }) => api.getUsage(signal),
+    staleTime: POLL.slow,
+  });
+}
+
+/** The usage day cube. Pages filter and bucket it themselves, so a filter change makes no request. */
+export function useUsageSeriesQuery() {
+  return useQuery({
+    queryKey: qk.usageSeries,
+    queryFn: ({ signal }) => api.getUsageSeries(signal),
     staleTime: POLL.slow,
   });
 }
