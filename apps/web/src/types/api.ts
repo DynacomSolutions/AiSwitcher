@@ -781,6 +781,8 @@ export interface BreakdownSeriesIdentity {
   state: BreakdownSeriesState;
   generatedAt?: string;
   filesRead?: number;
+  /** Source files that no longer exist but still count (their cells are retained). */
+  filesRetained?: number;
   retired?: true;
   /** stale only. */
   staleSince?: string;

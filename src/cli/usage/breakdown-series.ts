@@ -71,6 +71,8 @@ export interface BreakdownSeriesIdentity {
   state: SeriesState;
   generatedAt?: string;
   filesRead?: number;
+  /** Source files that no longer exist but still count: their cells are retained, never re-read. */
+  filesRetained?: number;
   retired?: true;
   /** stale: since when the rollup lags, and how many source files may be newer than it. */
   staleSince?: string;
@@ -292,7 +294,9 @@ export interface BreakdownSeriesRead {
   body?: BreakdownSeriesResponse;
 }
 
-let lastBuilt: { etag: string; body: BreakdownSeriesResponse } | undefined;
+/** The last few answers by ETag. A repeat of any of them costs no read and no parse, also when its rollup is too big for the rollup cache. */
+const BUILT_KEEP = 8;
+const builtBodies = new Map<string, BreakdownSeriesResponse>();
 
 /** Reads the rollups of the selected identities. `ifNoneMatch` skips the build when nothing changed. */
 export async function readBreakdownSeries(
@@ -307,15 +311,24 @@ export async function readBreakdownSeries(
   const resolved = selected.map((item) => resolve(item, root));
   const etag = etagOf(root, maxRows, query, resolved);
   if (ifNoneMatch !== undefined && ifNoneMatch.split(",").some((candidate) => candidate.trim().replace(/^W\//u, "") === etag)) return { etag };
-  if (lastBuilt?.etag === etag) return { etag, body: lastBuilt.body };
+  const kept = builtBodies.get(etag);
+  if (kept) {
+    builtBodies.delete(etag);
+    builtBodies.set(etag, kept);
+    return { etag, body: kept };
+  }
   const body = build(query, resolved, deps, maxRows, readRollupStatus(root));
-  lastBuilt = { etag, body };
+  builtBodies.set(etag, body);
+  for (const oldest of builtBodies.keys()) {
+    if (builtBodies.size <= BUILT_KEEP) break;
+    builtBodies.delete(oldest);
+  }
   return { etag, body };
 }
 
 /** For tests. */
 export function clearBreakdownSeriesCache(): void {
-  lastBuilt = undefined;
+  builtBodies.clear();
 }
 
 function weekStart(day: string): string {
@@ -359,6 +372,7 @@ function build(query: BreakdownSeriesQuery, resolved: Resolved[], deps: Breakdow
       state: lagging ? "stale" : "ready",
       generatedAt: rollup.generatedAt,
       filesRead: rollup.filesRead,
+      ...(rollup.filesRetained ? { filesRetained: rollup.filesRetained } : {}),
       ...(lagging ? { staleSince: entry?.behindSince ?? entry?.failedSince, filesBehind: entry?.behind ?? 0 } : {}),
       ...(retired ? { retired: true as const } : {}),
       ...(rollup.unpricedModels.length > 0 ? { unpricedModels: rollup.unpricedModels } : {}),

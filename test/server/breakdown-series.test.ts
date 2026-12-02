@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { refreshIdentityRollup, type RollupDeps } from "../../src/cli/usage/breakdown-daily.ts";
-import { breakdownRollupKey, takeBreakdownRollupRequests } from "../../src/cli/usage/breakdown-rollup-requests.ts";
+import { breakdownRollupKey, readBreakdownRollupRequests } from "../../src/cli/usage/breakdown-rollup-requests.ts";
 import { RollupCache, clearBreakdownRollupCache, writeRollupStatus } from "../../src/cli/usage/breakdown-rollup-store.ts";
 import { clearBreakdownSeriesCache, readBreakdownSeries, breakdownSeriesRevision, type BreakdownSeriesDeps } from "../../src/cli/usage/breakdown-series.ts";
 import { createApp } from "../../src/server/app.ts";
@@ -163,7 +163,7 @@ describe("breakdown series reader", () => {
     const root = scratch();
     await readBreakdownSeries({ identity: ["alpha"] }, { root, registries });
     await readBreakdownSeries({ identity: ["alpha"] }, { root, registries });
-    expect(takeBreakdownRollupRequests(root)).toEqual([{ tool: "claude", identity: "alpha" }]);
+    expect(readBreakdownRollupRequests(root)).toEqual([{ tool: "claude", identity: "alpha" }]);
   });
 
   test("bad input is a 400 error", async () => {
@@ -249,6 +249,16 @@ describe("breakdown series reader", () => {
     expect(one.files).toBe(1);
     await buildAll(root, scratch(), [beta]);
     expect(breakdownSeriesRevision(root).revision).not.toBe(one.revision);
+  });
+
+  test("a repeat query over a rollup that is too big for the cache reuses the built answer and does not read the files again", async () => {
+    const root = scratch();
+    await buildAll(root, scratch());
+    const tiny = new RollupCache(1);
+    const first = await readBreakdownSeries({}, { root, registries, cache: tiny });
+    const second = await readBreakdownSeries({}, { root, registries, cache: tiny });
+    expect(second.body).toBe(first.body);
+    expect(tiny.size).toBe(0);
   });
 
   test("the parsed-rollup cache stays inside its byte bound and evicts the least recently used", async () => {
