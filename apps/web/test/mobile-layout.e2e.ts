@@ -620,6 +620,42 @@ for (const vp of VIEWPORTS) {
       }, 40_000);
     }
 
+    // The shared filter bar: its status line ("No filters" or the active count) must not cover any control.
+    for (const route of ["/usage", "/identities", "/gateway-apps"]) {
+      test(`${route} filter status covers no filter control`, async () => {
+        await setViewport(vp.width, vp.height);
+        await open(route);
+        await sleep(500);
+        const r = await page.eval<{ bars: number; overlaps: string[]; covered: string[] }>(`(() => {
+          const overlap = (a, b) => a['left'] < b['right'] && b['left'] < a['right'] && a['top'] < b['bottom'] && b['top'] < a['bottom'];
+          const bars = [...document.querySelectorAll('main [role=group][aria-label=Filters]')];
+          const overlaps = [], covered = [];
+          for (const bar of bars) {
+            const status = bar.querySelector('[aria-live=polite]');
+            const sr = status.getBoundingClientRect();
+            const scroller = bar.firstElementChild.getBoundingClientRect();
+            if (overlap(sr, scroller)) overlaps.push('status over the control row');
+            for (const c of bar.firstElementChild.querySelectorAll('button, input, select, [role=combobox]')) {
+              const cr = c.getBoundingClientRect();
+              if (cr.width === 0 || cr.height === 0) continue;
+              if (overlap(sr, cr)) overlaps.push((c.getAttribute('aria-label') || c.textContent || '').trim().slice(0, 30));
+              // A control that scrolls into view must be the top element at its visible centre.
+              const x = Math.min(Math.max(cr['left'] + cr.width / 2, scroller['left'] + 2), scroller['right'] - 2);
+              const y = cr['top'] + cr.height / 2;
+              if (x >= cr['left'] && x <= cr['right']) {
+                const top = document.elementFromPoint(x, y);
+                if (top && !c.contains(top) && !top.contains(c)) covered.push((c.getAttribute('aria-label') || c.textContent || '').trim().slice(0, 30));
+              }
+            }
+          }
+          return { bars: bars.length, overlaps, covered };
+        })()`);
+        expect(r.bars, `${route} has a filter bar`).toBeGreaterThan(0);
+        expect(r.overlaps, `${route} status overlaps`).toEqual([]);
+        expect(r.covered, `${route} covered controls`).toEqual([]);
+      }, 40_000);
+    }
+
     // Identity cards: three lines on the card with the long plan, one line on the card with the short plan.
     // The rule of the separator needs a line that wraps. At 360 px a reset line is too long for the card.
     test("/identities?provider=claude keeps each reset countdown in full", async () => {

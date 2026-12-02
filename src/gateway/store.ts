@@ -68,6 +68,8 @@ export interface GatewayStore {
   usageSince(app: string, since: Date): Promise<number>;
   /** usageSince for every app at once (one ledger scan), keyed by app; apps with no rows are absent. */
   usageTotalsSince(since: Date): Promise<Map<string, number>>;
+  /** The newest ledger row time (ISO) per app for rows at or after `since`; apps with no rows are absent. */
+  lastUsedSince(since: Date): Promise<Map<string, string>>;
   /** Counts one side or served request for the app on `day` (YYYY-MM-DD, Bangkok day) and returns the day's count so far. Shared by every replica. */
   bumpSideCount(app: string, day: string, signal?: AbortSignal): Promise<number>;
   /** Ledger totals per provider and identity for rows at or after `since` (before `until` when given). */
@@ -286,6 +288,16 @@ export class MemoryGatewayStore implements GatewayStore {
     const out = new Map<string, number>();
     for (const r of this.usage) {
       if (Date.parse(r.ts) >= cutoff) out.set(r.app, (out.get(r.app) ?? 0) + r.inputTokens + r.outputTokens + r.cacheWriteTokens);
+    }
+    return out;
+  }
+
+  async lastUsedSince(since: Date): Promise<Map<string, string>> {
+    const cutoff = since.getTime();
+    const out = new Map<string, string>();
+    for (const r of this.usage) {
+      const t = Date.parse(r.ts);
+      if (t >= cutoff && (out.get(r.app) === undefined || t > Date.parse(out.get(r.app)!))) out.set(r.app, new Date(t).toISOString());
     }
     return out;
   }

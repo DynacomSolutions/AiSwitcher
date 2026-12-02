@@ -4,7 +4,8 @@ import { cn } from "@/lib/utils";
 
 /**
  * The row of filters. It always renders, with its controls disabled while options load, so the page
- * does not move. On a narrow screen it scrolls sideways in one row. Active count shows on the right.
+ * does not move. On a narrow screen the controls scroll sideways in one row and the active count sits on its own line below them,
+ * with reserved height, so it never covers a control. From `md` up the count sits on the right.
  */
 export function FilterBar({
   children,
@@ -18,11 +19,11 @@ export function FilterBar({
   className?: string;
 }) {
   return (
-    <div role="group" aria-label="Filters" className={cn("flex min-h-10 items-center gap-2", className)}>
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto pb-1 [scrollbar-width:none] md:flex-wrap md:overflow-visible md:pb-0 [&::-webkit-scrollbar]:hidden">
+    <div role="group" aria-label="Filters" className={cn("flex min-h-10 flex-col gap-1 md:flex-row md:items-center md:gap-2", className)}>
+      <div className="flex w-full min-w-0 items-center gap-2 overflow-x-auto md:w-auto pb-1 [scrollbar-width:none] md:flex-wrap md:overflow-visible md:pb-0 [&::-webkit-scrollbar]:hidden">
         {children}
       </div>
-      <div className="flex h-10 shrink-0 items-center gap-2 text-caption text-muted-foreground">
+      <div className="flex h-6 shrink-0 items-center gap-2 text-caption text-muted-foreground md:h-10">
         <span className="tabular-nums" aria-live="polite">{activeCount > 0 ? `${activeCount} active` : "No filters"}</span>
         {onClear && activeCount > 0 ? (
           <button type="button" onClick={onClear} className="min-h-10 rounded-md px-2 text-foreground underline-offset-2 hover:underline">
