@@ -241,12 +241,12 @@ test("source notes: ledger names the source, catching up, tool data day and the 
   expect(sourceNotes({ source: "transcripts", complete: true, toolDataFrom: null })).toBe("Source: Transcripts (estimates).");
   const done = sourceNotes({ source: "gateway-ledger", complete: true, toolDataFrom: "2026-11-20" });
   expect(done).toContain("Source: Gateway ledger (estimates).");
-  expect(done).toContain("Tool data exists from 2026-11-20; earlier days count under chat only.");
-  expect(done).toContain("Per-tool call counts are a lower bound in ledger mode.");
+  expect(done).toContain("Tool data starts on 2026-11-20. Earlier days count as chat.");
+  expect(done).toContain("Per-tool call counts are a lower bound.");
   expect(done).not.toContain("catching up");
   const behind = sourceNotes({ source: "gateway-ledger", complete: false, toolDataFrom: null });
-  expect(behind).toContain("Rollup is catching up; totals are partial.");
-  expect(behind).toContain("No tool data in the ledger yet");
+  expect(behind).toContain("Rollup is catching up. Totals are partial.");
+  expect(behind).toContain("No tool data yet");
 });
 
 test("decode reads source and toolDataFrom, defaulting to transcripts", () => {

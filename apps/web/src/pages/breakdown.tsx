@@ -74,11 +74,13 @@ function ChartBox({ children }: { children: React.ReactNode }) {
 }
 
 interface Figures {
+  /** Days with dated usage in the view. */
+  days: number;
   totals: ReturnType<typeof totalsOfRows>;
   byKind: ReturnType<typeof totalsByKind>;
 }
 
-function SummaryCards({ figures, metric, period }: { figures: Figures | undefined; metric: BreakdownMetric; period: string }) {
+function SummaryCards({ figures, metric, period, ledger }: { figures: Figures | undefined; metric: BreakdownMetric; period: string; ledger: boolean }) {
   const format = metricFormat(metric);
   const t = figures?.totals;
   const show = (v: number | undefined, f: (n: number) => string): string => (v === undefined ? DASH : f(v));
@@ -90,15 +92,15 @@ function SummaryCards({ figures, metric, period }: { figures: Figures | undefine
       <StatCard
         label={`${metricTitle(metric)} (${period})`}
         value={t ? format(metricValue(t, metric)) : DASH}
-        sub="estimate from local logs, share by kind"
+        sub={`estimate from ${ledger ? "the gateway ledger" : "local logs"}, share by kind`}
         className="col-span-2 min-h-36 lg:col-span-4"
       >
         <SegmentBar segments={segments} />
       </StatCard>
-      <StatCard label="Est. cost" value={show(t?.cost, formatMoney)} sub={`estimate, ${period}`} />
       <StatCard label="Tool calls" value={show(t?.calls, formatCount)} sub="estimate: output split per call" />
       <StatCard label="Output tokens" value={show(t?.output, formatTokens)} sub="estimate" />
       <StatCard label="Prompt tokens" value={show(t?.prompt, formatTokens)} sub="estimate: input and cache, always on chat" />
+      <StatCard label="Days with usage" value={show(figures?.days, formatCount)} sub={`dated days, ${period}`} />
     </div>
   );
 }
@@ -114,7 +116,9 @@ function SummarySkeleton() {
   );
 }
 
-function ChartCard({ chart, loading, empty, failed, metric, granularity, minGranularity, range, onMetric, onGranularity, onRange }: {
+function ChartCard({ ledger, chart, loading, empty, failed, metric, granularity, minGranularity, range, onMetric, onGranularity, onRange }: {
+  /** The source is the gateway ledger, not local logs. */
+  ledger: boolean;
   chart: ReturnType<typeof labelChart> | undefined;
   loading: boolean;
   /** The text of the box that replaces the chart (no data to draw), or null. */
@@ -136,7 +140,7 @@ function ChartCard({ chart, loading, empty, failed, metric, granularity, minGran
         <div className="space-y-1">
           <CardTitle className="text-section">{title}</CardTitle>
           <CardDescription>
-            Estimates from local session logs, stacked by kind. Not real spend. Scroll sideways, zoom with the buttons, pinch or ctrl and wheel.
+            Estimates from {ledger ? "the gateway ledger" : "local session logs"}, stacked by kind. Not real spend. Scroll sideways, zoom with the buttons, pinch or ctrl and wheel.
           </CardDescription>
         </div>
         <div className="flex flex-wrap gap-3">
@@ -301,9 +305,10 @@ export function BreakdownPage() {
     [decoded, rows, granularity, state.metric],
   );
   const figures = useMemo<Figures | undefined>(
-    () => (decoded && !building ? { totals: totalsOfRows(rows), byKind: totalsByKind(rows, decoded.kinds) } : undefined),
+    () => (decoded && !building ? { days: new Set(rows.map((r) => r.day).filter(Boolean)).size, totals: totalsOfRows(rows), byKind: totalsByKind(rows, decoded.kinds) } : undefined),
     [decoded, rows, building],
   );
+  const ledger = decoded?.source === "gateway-ledger";
   const consumers = useMemo(() => rankConsumers(rows, state.metric), [rows, state.metric]);
 
   const { active, invalid } = usePageTab(TABS);
@@ -342,7 +347,7 @@ export function BreakdownPage() {
     <div className="space-y-5">
       <PageHeader
         title="Breakdown"
-        description="What used the most tokens and estimated cost: tool calls, MCP servers, code edits. Local-log estimates, not real spend."
+        description={`What used the most tokens and estimated cost: tool calls, MCP servers, code edits. ${decoded ? (ledger ? "Estimates from the gateway ledger" : "Local-log estimates") : "Estimates"}, not real spend.`}
         updatedAt={series.dataUpdatedAt}
       />
 
@@ -360,11 +365,12 @@ export function BreakdownPage() {
 
       {active === "overview" ? (
         <>
-          {loading ? <SummarySkeleton /> : <SummaryCards figures={figures} metric={state.metric} period={period} />}
-          <p className="h-24 overflow-y-auto text-meta text-muted-foreground md:h-16" aria-live="polite" tabIndex={0} aria-label="Data source and status">
+          {loading ? <SummarySkeleton /> : <SummaryCards figures={figures} metric={state.metric} period={period} ledger={ledger} />}
+          <p className="min-h-24 text-meta text-muted-foreground md:min-h-16" aria-live="polite" aria-label="Data source and status">
             {note}
           </p>
           <ChartCard
+            ledger={ledger}
             chart={chart}
             loading={loading}
             empty={loading ? null : chartEmpty}
@@ -380,7 +386,7 @@ export function BreakdownPage() {
         </>
       ) : (
         <>
-          <p className="h-24 overflow-y-auto text-meta text-muted-foreground md:h-16" aria-live="polite" tabIndex={0} aria-label="Data source and status">
+          <p className="min-h-24 text-meta text-muted-foreground md:min-h-16" aria-live="polite" aria-label="Data source and status">
             {note}
           </p>
           <div className="flex gap-1" role="group" aria-label="Rank by">

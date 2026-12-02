@@ -221,6 +221,18 @@ describe("Breakdown page", () => {
     expect(seriesRequests[0]).toMatch(/^\?group=name&from=\d{4}-\d{2}-\d{2}$/);
   }, 60_000);
 
+  test("the top consumers tab is /breakdown/consumers; an unknown tab segment is replaced by the default tab", async () => {
+    await open("/breakdown/consumers?kind=mcp", async () => (await tableRows()).length > 0);
+    expect(await pathname()).toBe("/breakdown/consumers");
+    await open("/breakdown/top?kind=mcp", async () => (await mainText()).includes("Est. cost (all time)"));
+    await waitFor("the corrected address", 5_000, async () => (await pathname()) === "/breakdown");
+    expect(await search()).toBe("?kind=mcp");
+    // History replace: one step back leaves the page, it does not land on the bad address.
+    await page.eval("history.back()");
+    await sleep(300);
+    expect(await pathname()).not.toBe("/breakdown/top");
+  }, 60_000);
+
   test("old links map to the new keys with history replace", async () => {
     await open("/breakdown?days=30&identity=alpha", async () => (await search()) === `?identity=${encodeURIComponent(claudeKey)}&since=30`);
     await waitFor("the mapped read", 5_000, async () => seriesRequests.some((s) => s.includes(`identity=${encodeURIComponent(claudeKey)}`)));
@@ -268,10 +280,44 @@ describe("Breakdown page, ledger source", () => {
     answer = () => history([ready(claudeKey)], { source: "gateway-ledger", toolDataFrom: dayKey(30), complete: false });
     await open("/breakdown", async () => (await mainText()).includes("Source: Gateway ledger"));
     const text = await mainText();
-    expect(text).toContain("Rollup is catching up; totals are partial.");
-    expect(text).toContain(`Tool data exists from ${dayKey(30)}`);
+    expect(text).toContain("Rollup is catching up. Totals are partial.");
+    expect(text).toContain(`Tool data starts on ${dayKey(30)}`);
     expect(text).toContain("lower bound");
     expect(text).toContain("estimate");
+    expect(text).toContain("estimate from the gateway ledger, share by kind");
+    expect(text).toContain("Estimates from the gateway ledger, stacked by kind");
+    expect(text).not.toContain("local logs");
+    expect(text).not.toContain("local session logs");
+    expect(text).not.toContain("Local-log");
+    expect(text).toContain("Days with usage");
+    // The source note is never clipped by its slot.
+    const clipped = await page.eval<boolean>(`(() => { const n = document.querySelector('main [aria-label="Data source and status"]'); return n.scrollHeight > n.clientHeight + 1; })()`);
+    expect(clipped).toBe(false);
+    await shot("breakdown-4-ledger-1440.png");
+  }, 60_000);
+
+  test("the source note reads in full at 360, 390 and 1440 px and the zone note names no operator step", async () => {
+    answer = () => history([ready(claudeKey)], {
+      source: "gateway-ledger", toolDataFrom: dayKey(30), complete: false,
+      notes: ["Gateway days are cut in UTC. They can differ by one day from the console zone (Asia/Bangkok)."],
+    });
+    try {
+      for (const [w, mobile] of [[360, true], [390, true], [1440, false]] as const) {
+        await setViewport(w, 800, mobile);
+        await open("/breakdown", async () => (await mainText()).includes("Source: Gateway ledger"));
+        const r = await page.eval<{ clipped: boolean; overflow: boolean; text: string }>(`(() => {
+          const n = document.querySelector('main [aria-label="Data source and status"]');
+          const box = n.getBoundingClientRect();
+          return { clipped: n.scrollHeight > n.clientHeight + 1 || getComputedStyle(n).overflowY !== 'visible', overflow: box.right > document.documentElement.clientWidth, text: n.innerText };
+        })()`);
+        expect(r.clipped).toBe(false);
+        expect(r.overflow).toBe(false);
+        expect(r.text).toContain("differ by one day from the console zone");
+        expect(r.text).not.toContain("AIS_USAGE_DAY_ZONE");
+      }
+    } finally {
+      await setViewport(1440, 900, false);
+    }
   }, 60_000);
 });
 
@@ -291,6 +337,30 @@ describe("Breakdown page on a phone", () => {
       expect(geometry.page).toBeLessThanOrEqual(geometry.client);
       await shot("breakdown-3-phone.png");
     } finally {
+      await setViewport(1440, 900, false);
+    }
+  }, 60_000);
+
+  test("the chart still opens at the newest bucket when the series answer arrives late, in ledger mode", async () => {
+    answer = () => history([ready(claudeKey)], { source: "gateway-ledger", toolDataFrom: dayKey(30) });
+    delayMs = 1500;
+    await setViewport(390, 844, true);
+    try {
+      await open("/breakdown", async () => hasChart());
+      // The window can change width after the first layout (a headless window has a 500 px minimum). The chart follows.
+      await setViewport(500, 844, true);
+      await sleep(300);
+      await setViewport(390, 844, true);
+      await sleep(800);
+      const geometry = await page.eval<{ left: number; width: number; scroll: number }>(`(() => {
+        const s = document.querySelector('main [data-slot=time-series-scroller]');
+        return { left: s.scrollLeft, width: s.clientWidth, scroll: s.scrollWidth };
+      })()`);
+      expect(geometry.scroll).toBeGreaterThan(geometry.width * 2);
+      expect(geometry.left + geometry.width).toBeGreaterThanOrEqual(geometry.scroll - 2);
+      await shot("breakdown-5-ledger-390.png");
+    } finally {
+      delayMs = 0;
       await setViewport(1440, 900, false);
     }
   }, 60_000);
