@@ -136,7 +136,9 @@
           "kind": "latest",
           "source": "npm:@opencode/cli"
         },
-        "podArgs": {}
+        "podArgs": {
+          "version": "OPENCODE_VERSION"
+        }
       }
     ],
     "bedrock": [
