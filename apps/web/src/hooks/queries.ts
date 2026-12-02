@@ -21,7 +21,8 @@ export const qk = {
   browsers: ["browsers"] as const,
   gatewayUsage: (days: number) => ["gateway-usage", days] as const,
   gatewayApps: ["gateway-apps"] as const,
-  breakdown: (identity: string, tool: string, days: number) => ["breakdown", identity, tool, days] as const,
+  breakdownSeries: ["breakdown-series"] as const,
+  breakdownSeriesFor: (params: Record<string, string>) => ["breakdown-series", params] as const,
   usageProjects: ["usage", "projects"] as const,
   resetLog: (filters: ResetLogFilters) => ["reset-log", filters] as const,
   modelsIndex: ["models-index"] as const,
@@ -210,17 +211,17 @@ export function useGatewayUsageQuery(days: number) {
   });
 }
 
-/** Per-call breakdown streams raw session JSONL server-side: much heavier
- * than the other polls, so it refreshes every 5 minutes and only once an
- * identity is actually selected (never an unscoped scan by accident). */
-export function useBreakdownQuery(identity: string, tool: string, days: number) {
+/**
+ * One read of the breakdown rollup per server filter set (identity set, pool set, tool, range). The server reads rollup
+ * files only, so there is no polling: the `usage-breakdown` event revalidates it. The previous answer stays on screen
+ * while the next one loads. `enabled: false` skips the read (an empty selection, or the tree is not known yet).
+ */
+export function useBreakdownSeriesQuery(params: Record<string, string>, enabled: boolean) {
   return useQuery({
-    queryKey: qk.breakdown(identity, tool, days),
-    queryFn: () => api.getBreakdown(identity, tool, days),
-    enabled: identity !== "" && tool !== "",
-    refetchInterval: (q) => (q.state.data?.pending ? 3000 : POLL.breakdown),
-    // Heavy server scan: never ask again on mount within the poll period.
-    staleTime: POLL.breakdown,
+    queryKey: qk.breakdownSeriesFor(params),
+    queryFn: ({ signal }) => api.getBreakdownSeries(params, signal),
+    enabled,
+    staleTime: POLL.slow,
     placeholderData: keepPreviousData,
   });
 }

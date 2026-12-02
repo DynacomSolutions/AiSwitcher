@@ -821,6 +821,10 @@ export interface BreakdownSeriesColumns {
 
 export interface BreakdownSeriesResponse {
   estimate: true;
+  /** `gateway-ledger` in cluster mode (no `building` state); `transcripts` (or absent in older answers) reads rollup files. */
+  source?: "gateway-ledger" | "transcripts";
+  /** Ledger mode: first day (`YYYY-MM-DD`) that has tool data, or null when none yet. Earlier days count under chat only. */
+  toolDataFrom?: string | null;
   label: string;
   attribution: string;
   generatedAt?: string;

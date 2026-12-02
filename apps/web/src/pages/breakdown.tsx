@@ -1,362 +1,396 @@
+import type * as React from "react";
+import { useEffect, useMemo } from "react";
+import { useLocation, useSearchParams } from "react-router-dom";
+
+import { TimeSeriesChart, ChartSkeleton, CHART_HEIGHT } from "@/components/charts/TimeSeriesChart";
+import { FilterBar } from "@/components/data/filter-bar";
+import { IdentityTreeSelect } from "@/components/data/identity-tree-select";
+import { MultiSelect } from "@/components/data/multi-select";
+import { PeriodSelect } from "@/components/data/period-select";
+import { SegmentBar } from "@/components/data/segment-bar";
 import { ShareBar } from "@/components/data/share-bar";
 import { StatCard } from "@/components/data/stat-card";
-import { ProviderIcon } from "@/components/provider-icon";
-import { useMemo, useState } from "react";
-
-import { ToolBadge } from "@/components/badges";
+import { useAccountTree } from "@/components/data/use-account-tree";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
-import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
+import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useBreakdownSeriesQuery } from "@/hooks/queries";
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { useBreakdownQuery, useIdentitiesQuery } from "@/hooks/queries";
-import { formatDateTime, formatMoney, formatTokens } from "@/lib/format";
-import type { BreakdownCategory, BreakdownResult } from "@/types/api";
+  BREAKDOWN_METRICS, BREAKDOWN_SCHEMA, BREAKDOWN_TOOLS, breakdownFilterCount, breakdownParams, breakdownQuery, breakdownTree,
+  buildBreakdownChart, decodeBreakdownSeries, effectiveGranularity, filterRows, isBuilding, KIND_ORDER, kindLabel, labelChart,
+  mapLegacyBreakdownParams, metricValue, sourceNotes, orderKinds, rankConsumers, seriesStatus, statusText, totalsByKind, totalsOfRows,
+  type BreakdownMetric, type BreakdownState,
+} from "@/lib/breakdown-view";
+import { formatCount, formatDateTime, formatMoney, formatTokens } from "@/lib/format";
+import { periodLabel } from "@/lib/usage-period";
+import type { BucketGranularity } from "@/lib/usage-cube";
+import { chartColour, dayInZone } from "@/lib/usage-view";
+import { useUrlState } from "@/lib/url-state";
 
-const DAY_OPTIONS = [7, 30, 90];
-
-const KIND_LABELS: Record<BreakdownCategory["kind"], string> = {
-  conversation: "chat",
-  mcp: "mcp",
-  edit: "edit",
-  web: "web",
-  tool: "tool",
-  other: "other",
-};
-
-/** Colour coding per kind for the small badge next to each name. */
-const KIND_BADGE_VARIANT: Record<BreakdownCategory["kind"], "default" | "secondary" | "outline" | "muted"> = {
-  conversation: "muted",
-  mcp: "default",
-  edit: "secondary",
-  web: "outline",
-  tool: "outline",
-  other: "muted",
-};
-
-function isToolScoped(result: BreakdownResult | undefined): result is BreakdownResult & { unavailable?: undefined } {
-  return result !== undefined && !result.unavailable;
-}
-
-/** Code-edit group summary: the Edit/Write/apply_patch-style rows summed so
- * the headline number answers "how much did writing code cost" at a glance. */
-function summariseEdits(categories: BreakdownCategory[]): BreakdownCategory | undefined {
-  const edits = categories.filter((c) => c.kind === "edit");
-  if (edits.length === 0) return undefined;
-  return edits.reduce((sum, row) => ({
-    kind: "edit",
-    name: "code edits",
-    callCount: sum.callCount + row.callCount,
-    inputTokens: sum.inputTokens + row.inputTokens,
-    outputTokens: sum.outputTokens + row.outputTokens,
-    cacheReadTokens: sum.cacheReadTokens + row.cacheReadTokens,
-    cacheWriteTokens: sum.cacheWriteTokens + row.cacheWriteTokens,
-    estCostUsd: sum.estCostUsd + row.estCostUsd,
-    lastUsedAt: !sum.lastUsedAt || (row.lastUsedAt ?? "") > sum.lastUsedAt ? row.lastUsedAt : sum.lastUsedAt,
-  }));
-}
-
-
-function KindBadge({ kind }: { kind: BreakdownCategory["kind"] }) {
-  return <Badge variant={KIND_BADGE_VARIANT[kind]}>{KIND_LABELS[kind]}</Badge>;
-}
-
-function CategoryRows({
-  rows,
-  totalCost,
-  expandable,
-}: {
-  rows: BreakdownCategory[];
-  totalCost: number;
-  expandable?: boolean;
-}) {
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const toggle = (name: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
-
-  const detailRow = (tool: BreakdownCategory) => {
-    const share = totalCost > 0 ? tool.estCostUsd / totalCost : 0;
-    return (
-      <TableRow key={tool.name} className="hover:bg-transparent">
-        <TableCell className="max-w-72 pl-10">
-          <span className="font-mono text-xs text-muted-foreground">{tool.name}</span>
-        </TableCell>
-        <TableCell className="text-right tabular-nums">{tool.callCount.toLocaleString()}</TableCell>
-        <TableCell className="text-right tabular-nums">{formatTokens(tool.inputTokens)}</TableCell>
-        <TableCell className="text-right tabular-nums">{formatTokens(tool.outputTokens)}</TableCell>
-        <TableCell className="text-right tabular-nums text-muted-foreground">{formatTokens(tool.cacheReadTokens)}</TableCell>
-        <TableCell className="text-right tabular-nums">{formatMoney(tool.estCostUsd)}</TableCell>
-        <TableCell>
-          <ShareBar share={share} />
-        </TableCell>
-        <TableCell className="text-xs text-muted-foreground">{formatDateTime(tool.lastUsedAt ?? undefined)}</TableCell>
-      </TableRow>
-    );
-  };
-
-  const cells = (row: BreakdownCategory, share: number) => (
-    <>
-      <TableCell className="max-w-72">
-        <span className="flex items-center gap-2">
-          <KindBadge kind={row.kind} />
-          {expandable && (row.tools?.length ?? 0) > 0 ? (
-            <button type="button" onClick={() => toggle(row.name)} className="font-mono text-xs hover:underline" aria-expanded={expanded.has(row.name)}>
-              {row.name}
-              <span className="ml-1 text-muted-foreground">{expanded.has(row.name) ? "[-]" : `[+${row.tools!.length}]`}</span>
-            </button>
-          ) : (
-            <span className="font-mono text-xs">{row.name}</span>
-          )}
-        </span>
-      </TableCell>
-      <TableCell className="text-right tabular-nums">{row.callCount.toLocaleString()}</TableCell>
-      <TableCell className="text-right tabular-nums">{formatTokens(row.inputTokens)}</TableCell>
-      <TableCell className="text-right tabular-nums">{formatTokens(row.outputTokens)}</TableCell>
-      <TableCell className="text-right tabular-nums text-muted-foreground">{formatTokens(row.cacheReadTokens)}</TableCell>
-      <TableCell className="text-right tabular-nums">{formatMoney(row.estCostUsd)}</TableCell>
-      <TableCell>
-        <ShareBar share={share} />
-      </TableCell>
-      <TableCell className="text-xs text-muted-foreground">{formatDateTime(row.lastUsedAt ?? undefined)}</TableCell>
-    </>
-  );
-
-  return (
-    <TableBody>
-      {rows.map((row) => {
-        const share = totalCost > 0 ? row.estCostUsd / totalCost : 0;
-        const detail = row.tools ?? [];
-        const isOpen = expandable && expanded.has(row.name) && detail.length > 0;
-        return (
-          <>
-            <TableRow key={row.name}>{cells(row, share)}</TableRow>
-            {isOpen ? detail.map(detailRow) : null}
-          </>
-        );
-      })}
-    </TableBody>
-  );
-}
-
-const BREAKDOWN_HEADERS = ["Name", "Calls", "Input", "Output", "Cache read", "Est. cost", "Share", "Last used"];
-
-const BREAKDOWN_TABS: PageTab[] = [
+const BASE = "/breakdown";
+const TABS: PageTab[] = [
   { segment: "overview", label: "Overview" },
   { segment: "consumers", label: "Top consumers" },
 ];
 
-export function BreakdownPage() {
-  const { active, invalid } = usePageTab(BREAKDOWN_TABS);
-  const registries = useIdentitiesQuery();
-  const [days, setDays] = useState(30);
+const GRANULARITIES: { value: BucketGranularity; label: string }[] = [
+  { value: "day", label: "Daily" },
+  { value: "week", label: "Weekly" },
+  { value: "month", label: "Monthly" },
+];
+const GRANULARITY_RANK = { day: 0, week: 1, month: 2 } as const;
 
-  // (tool, identity) pairs from the registries, not from a heavy unscoped
-  // breakdown scan: selecting a pair is what triggers the fetch.
-  const pairs = useMemo(
-    () =>
-      // A read-only registry (a gateway-only provider such as gemini) has no breakdown source: the query would only fail.
-      (registries.data?.registries ?? []).filter((registry) => !registry.readOnly).flatMap((registry) =>
-        registry.identities.map((identity) => ({
-          tool: registry.toolName,
-          identity: identity.name,
-          retired: identity.retired === true,
-        })),
-      ),
-    [registries.data],
+const METRICS: { value: BreakdownMetric; label: string }[] = [
+  { value: "cost", label: "Est. cost" },
+  { value: "tokens", label: "Tokens" },
+  { value: "calls", label: "Calls" },
+];
+
+const AXIS_MONEY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2 });
+const TOOL_OPTIONS = BREAKDOWN_TOOLS.map((t) => ({ value: t, label: t }));
+const KIND_OPTIONS = KIND_ORDER.filter((k) => k !== "other").map((k) => ({ value: k, label: kindLabel(k) }));
+/** The table shows this many rows at most. The ranking itself holds all of them. */
+const MAX_CONSUMER_ROWS = 100;
+const CONSUMER_SKELETON_ROWS = 8;
+const DASH = "-";
+
+const browserToday = (): string => dayInZone(Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+const kindColour = (kind: string): string => chartColour(orderKinds([...KIND_ORDER, kind]).indexOf(kind));
+
+const metricFormat = (metric: BreakdownMetric): ((v: number) => string) => (metric === "cost" ? formatMoney : metric === "tokens" ? formatTokens : formatCount);
+const metricTitle = (metric: BreakdownMetric): string => (metric === "cost" ? "Est. cost" : metric === "tokens" ? "Tokens" : "Tool calls");
+
+/** A box with the height of the chart, for the states with no chart. */
+function ChartBox({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-center rounded-md border border-dashed px-4 text-center text-meta text-muted-foreground" style={{ height: CHART_HEIGHT + 32 }}>
+      {children}
+    </div>
   );
-  const [selected, setSelected] = useState("");
-  const effective = selected || (pairs[0] ? `${pairs[0].tool}:${pairs[0].identity}` : "");
-  const [selTool, selIdentity] = effective.split(":") as [string, string];
+}
 
-  const query = useBreakdownQuery(selIdentity, selTool, days);
-  const result = query.data?.results[0];
-  const categories = result && isToolScoped(result) ? result.categories : [];
-  const totalCost = categories.reduce((sum, c) => sum + c.estCostUsd, 0);
-  const totalCalls = categories.reduce((sum, c) => sum + c.callCount, 0);
-  const totalOutput = categories.reduce((sum, c) => sum + c.outputTokens, 0);
-  const totalInput = categories.reduce((sum, c) => sum + c.inputTokens + c.cacheReadTokens + c.cacheWriteTokens, 0);
-  const editSummary = summariseEdits(categories);
-  if (invalid) return <PageTabRedirect to="/breakdown" />;
+interface Figures {
+  totals: ReturnType<typeof totalsOfRows>;
+  byKind: ReturnType<typeof totalsByKind>;
+}
+
+function SummaryCards({ figures, metric, period }: { figures: Figures | undefined; metric: BreakdownMetric; period: string }) {
+  const format = metricFormat(metric);
+  const t = figures?.totals;
+  const show = (v: number | undefined, f: (n: number) => string): string => (v === undefined ? DASH : f(v));
+  const segments = (figures?.byKind ?? [])
+    .filter((k) => metricValue(k.totals, metric) > 0)
+    .map((k) => ({ key: k.kind, label: kindLabel(k.kind), value: metricValue(k.totals, metric), colour: kindColour(k.kind), display: format(metricValue(k.totals, metric)) }));
+  return (
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <StatCard
+        label={`${metricTitle(metric)} (${period})`}
+        value={t ? format(metricValue(t, metric)) : DASH}
+        sub="estimate from local logs, share by kind"
+        className="col-span-2 min-h-36 lg:col-span-4"
+      >
+        <SegmentBar segments={segments} />
+      </StatCard>
+      <StatCard label="Est. cost" value={show(t?.cost, formatMoney)} sub={`estimate, ${period}`} />
+      <StatCard label="Tool calls" value={show(t?.calls, formatCount)} sub="estimate: output split per call" />
+      <StatCard label="Output tokens" value={show(t?.output, formatTokens)} sub="estimate" />
+      <StatCard label="Prompt tokens" value={show(t?.prompt, formatTokens)} sub="estimate: input and cache, always on chat" />
+    </div>
+  );
+}
+
+function SummarySkeleton() {
+  return (
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" aria-hidden>
+      <StatCard.Skeleton className="col-span-2 min-h-36 lg:col-span-4" />
+      {Array.from({ length: 4 }, (_, i) => (
+        <StatCard.Skeleton key={i} />
+      ))}
+    </div>
+  );
+}
+
+function ChartCard({ chart, loading, empty, failed, metric, granularity, minGranularity, range, onMetric, onGranularity, onRange }: {
+  chart: ReturnType<typeof labelChart> | undefined;
+  loading: boolean;
+  /** The text of the box that replaces the chart (no data to draw), or null. */
+  empty: string | null;
+  failed: boolean;
+  metric: BreakdownMetric;
+  granularity: BucketGranularity;
+  minGranularity: BucketGranularity;
+  range: { from: string; to: string } | null;
+  onMetric: (metric: BreakdownMetric) => void;
+  onGranularity: (granularity: BucketGranularity) => void;
+  onRange: (range: { from: string; to: string } | null) => void;
+}) {
+  const format = metricFormat(metric);
+  const title = `${metricTitle(metric)} over time`;
+  return (
+    <Card className="gap-3">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+        <div className="space-y-1">
+          <CardTitle className="text-section">{title}</CardTitle>
+          <CardDescription>
+            Estimates from local session logs, stacked by kind. Not real spend. Scroll sideways, zoom with the buttons, pinch or ctrl and wheel.
+          </CardDescription>
+        </div>
+        <div className="flex flex-wrap gap-3">
+          <div className="flex gap-1" role="group" aria-label="Chart metric">
+            {METRICS.map((m) => (
+              <Button key={m.value} variant={metric === m.value ? "secondary" : "ghost"} size="sm" className="h-10 md:h-8" aria-pressed={metric === m.value} onClick={() => onMetric(m.value)}>
+                {m.label}
+              </Button>
+            ))}
+          </div>
+          <div className="flex gap-1" role="group" aria-label="Chart granularity">
+            {GRANULARITIES.map((g) => (
+              <Button
+                key={g.value}
+                variant={granularity === g.value ? "secondary" : "ghost"}
+                size="sm"
+                className="h-10 md:h-8"
+                aria-pressed={granularity === g.value}
+                disabled={GRANULARITY_RANK[g.value] < GRANULARITY_RANK[minGranularity]}
+                onClick={() => onGranularity(g.value)}
+              >
+                {g.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {empty !== null ? (
+          <ChartBox>{empty}</ChartBox>
+        ) : failed ? (
+          <ChartBox>The chart could not load.</ChartBox>
+        ) : loading || chart === undefined ? (
+          <ChartSkeleton />
+        ) : (
+          <TimeSeriesChart
+            buckets={chart.buckets}
+            series={chart.series}
+            colourOf={(label) => kindColour(KIND_ORDER.find((k) => kindLabel(k) === label) ?? label)}
+            granularity={granularity}
+            formatValue={format}
+            formatAxis={metric === "cost" ? (v) => AXIS_MONEY.format(v) : formatTokens}
+            totalSuffix={metric === "cost" ? "est." : metric === "tokens" ? "tokens" : "calls"}
+            ariaLabel={`${title}, stacked by kind. Estimates.`}
+            range={range}
+            onRangeChange={onRange}
+          />
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
+  rows: ReturnType<typeof rankConsumers>;
+  metric: BreakdownMetric;
+  loading: boolean;
+  emptyText: string | null;
+  failed: boolean;
+}) {
+  const shown = rows.slice(0, MAX_CONSUMER_ROWS);
+  const columns = 8;
+  return (
+    <Card className="gap-3">
+      <CardHeader>
+        <CardTitle className="text-section">Top consumers</CardTitle>
+        <CardDescription>
+          Ranked by {metricTitle(metric).toLowerCase()}. ESTIMATES: per-call attribution is a heuristic (prompt tokens on chat, output split over the calls of a turn), never real billed spend.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-0">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Name</TableHead>
+              <TableHead className="text-right">Calls</TableHead>
+              <TableHead className="text-right">Input</TableHead>
+              <TableHead className="text-right">Output</TableHead>
+              <TableHead className="text-right">Cache read</TableHead>
+              <TableHead className="text-right">Cache write</TableHead>
+              <TableHead className="text-right">Est. cost</TableHead>
+              <TableHead className="w-40">Share</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {loading
+              ? Array.from({ length: CONSUMER_SKELETON_ROWS }, (_, i) => (
+                  <TableRow key={i} className="hover:bg-transparent" aria-hidden>
+                    {Array.from({ length: columns }, (__, c) => (
+                      <TableCell key={c}>
+                        <Skeleton className="h-4 w-full" />
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))
+              : shown.length === 0
+                ? (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={columns} className="h-24 text-center text-meta text-muted-foreground">
+                      {failed ? "The table could not load." : (emptyText ?? "No usage for these filters.")}
+                    </TableCell>
+                  </TableRow>
+                )
+                : shown.map((row) => (
+                    <TableRow key={`${row.kind}/${row.name}`}>
+                      <TableCell className="max-w-72">
+                        <span className="flex items-center gap-2">
+                          <Badge variant="muted">{kindLabel(row.kind)}</Badge>
+                          <span className="truncate font-mono text-xs">{row.name}</span>
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">{formatCount(row.totals.calls)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{formatTokens(row.totals.input)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{formatTokens(row.totals.output)}</TableCell>
+                      <TableCell className="text-right tabular-nums text-muted-foreground">{formatTokens(row.totals.cacheRead)}</TableCell>
+                      <TableCell className="text-right tabular-nums text-muted-foreground">{formatTokens(row.totals.cacheWrite)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{formatMoney(row.totals.cost)}</TableCell>
+                      <TableCell>
+                        <ShareBar share={row.share} />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+          </TableBody>
+        </Table>
+        {rows.length > MAX_CONSUMER_ROWS ? (
+          <p className="px-6 pt-3 text-meta text-muted-foreground">Showing the top {MAX_CONSUMER_ROWS} of {formatCount(rows.length)} consumers.</p>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function BreakdownPage() {
+  const [state, update] = useUrlState(BREAKDOWN_SCHEMA);
+  const [params, setParams] = useSearchParams();
+  const { search } = useLocation();
+  const { tree: fullTree } = useAccountTree();
+  const tree = useMemo(() => (fullTree ? breakdownTree(fullTree) : undefined), [fullTree]);
+
+  // Old links (`?identity=<name>`, `?days=N`) become the new keys once, with history replace.
+  useEffect(() => {
+    const mapped = mapLegacyBreakdownParams(params, tree);
+    if (mapped) setParams(mapped, { replace: true });
+  }, [params, setParams, tree]);
+
+  const needsTree = state.identity.length + state.pool.length > 0 && tree === undefined;
+  const asked = useMemo(() => breakdownQuery(state, browserToday()), [state]);
+  const wire = useMemo(() => breakdownParams(asked), [asked]);
+  const series = useBreakdownSeriesQuery(wire, !asked.empty && !needsTree);
+  // A disabled query would keep the previous answer: an empty selection must show nothing.
+  const data = asked.empty ? undefined : series.data;
+
+  const decoded = useMemo(() => (data ? decodeBreakdownSeries(data) : undefined), [data]);
+  const today = useMemo(() => dayInZone(Date.now(), decoded?.zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone), [decoded]);
+  const rows = useMemo(() => (decoded ? filterRows(decoded.rows, state, today) : []), [decoded, state, today]);
+  const status = useMemo(() => seriesStatus(decoded?.identities ?? []), [decoded]);
+  const hasRows = (decoded?.rows.length ?? 0) > 0;
+  const building = decoded !== undefined && isBuilding(status, hasRows);
+  const granularity = decoded ? effectiveGranularity(state.g, decoded.grain) : state.g;
+  const chart = useMemo(
+    () => (decoded ? labelChart(buildBreakdownChart(rows, decoded.kinds, granularity, state.metric)) : undefined),
+    [decoded, rows, granularity, state.metric],
+  );
+  const figures = useMemo<Figures | undefined>(
+    () => (decoded && !building ? { totals: totalsOfRows(rows), byKind: totalsByKind(rows, decoded.kinds) } : undefined),
+    [decoded, rows, building],
+  );
+  const consumers = useMemo(() => rankConsumers(rows, state.metric), [rows, state.metric]);
+
+  const { active, invalid } = usePageTab(TABS);
+  if (invalid) return <PageTabRedirect to={`${BASE}${search}`} />;
+
+  const failed = series.isError && !series.data;
+  const loading = !asked.empty && !failed && (decoded === undefined || needsTree);
+  // The text that replaces a chart or table with no figures. Building is never shown as "no usage".
+  const emptyText = asked.empty
+    ? "No accounts match the tool and identity filters."
+    : building
+      ? "Building the first rollup. Figures appear when it is ready."
+      : decoded && rows.length === 0
+        ? "No usage for these filters."
+        : null;
+  const chartEmpty = emptyText ?? (chart && chart.buckets.length === 0 ? "No dated figures for these filters." : null);
+
+  const period = periodLabel(state.since);
+  const change = (patch: Partial<BreakdownState>) => update({ ...patch, from: "", to: "" });
+  const onRange = (range: { from: string; to: string } | null) => {
+    const next = range ?? { from: "", to: "" };
+    if (next.from !== state.from || next.to !== state.to) update(next);
+  };
+  const statusLine = decoded ? statusText(status, hasRows, (iso) => formatDateTime(iso)) : "";
+  const note = [
+    decoded ? sourceNotes(decoded) : "",
+    statusLine,
+    decoded && decoded.grain !== "day" ? `The answer is large, so the server groups it by ${decoded.grain}.` : "",
+    decoded?.truncated ? "The answer was cut to the most expensive rows. Totals still cover everything." : "",
+    chart && chart.undated > 0 ? `${formatCount(chart.undated)} ${state.metric === "cost" ? "USD (est.)" : state.metric} have no date. They count in the cards and the table, not in the chart.` : "",
+    // In ledger mode the server notes repeat what sourceNotes says (catching up, lower bound); keep the others.
+    (decoded?.notes ?? []).filter((n) => decoded?.source !== "gateway-ledger" || !(n.startsWith("The gateway rollup is still catching up") || n.startsWith("Days before the first day with tool data"))).join(" "),
+  ].filter(Boolean).join(" ");
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Breakdown"
-        description="What used the most tokens and estimated cost per identity: tool calls, MCP servers, code edits. Local-log estimates, not real spend."
-        updatedAt={query.dataUpdatedAt}
+        description="What used the most tokens and estimated cost: tool calls, MCP servers, code edits. Local-log estimates, not real spend."
+        updatedAt={series.dataUpdatedAt}
       />
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Select value={effective} onValueChange={setSelected}>
-          <SelectTrigger className="w-64 h-8 text-xs" aria-label="Identity">
-            <SelectValue placeholder="Identity" />
-          </SelectTrigger>
-          <SelectContent>
-            {pairs.map((pair) => (
-              <SelectItem key={`${pair.tool}:${pair.identity}`} value={`${pair.tool}:${pair.identity}`} className="text-xs">
-                <ProviderIcon provider={pair.tool} />
-                {pair.identity} ({pair.tool}){pair.retired ? " (retired)" : ""}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select value={String(days)} onValueChange={(v) => setDays(Number(v))}>
-          <SelectTrigger className="w-32 h-8 text-xs" aria-label="Window">
-            <SelectValue placeholder="Window" />
-          </SelectTrigger>
-          <SelectContent>
-            {DAY_OPTIONS.map((option) => (
-              <SelectItem key={option} value={String(option)} className="text-xs">
-                Last {option} days
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => query.refetch()}>
-          Refresh
-        </Button>
-        {result ? (
-          <span className="ml-auto text-xs text-muted-foreground">
-            {result.filesRead} log file{result.filesRead === 1 ? "" : "s"} scanned
-          </span>
-        ) : null}
-      </div>
+      <FilterBar
+        activeCount={breakdownFilterCount(state)}
+        onClear={() => update({ tool: [], kind: [], identity: [], pool: [], since: 0, from: "", to: "" })}
+      >
+        <MultiSelect label="Tool" options={TOOL_OPTIONS} selected={state.tool} onChange={(tool) => change({ tool })} />
+        <IdentityTreeSelect tree={tree} selection={{ identity: state.identity, pool: state.pool }} onChange={(s) => change({ identity: s.identity, pool: s.pool })} />
+        <MultiSelect label="Kind" options={KIND_OPTIONS} selected={state.kind} onChange={(kind) => change({ kind })} />
+        <PeriodSelect value={state.since} onChange={(since) => change({ since })} />
+      </FilterBar>
 
-      {query.isLoading || (query.data?.pending && !result) ? (
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {[0, 1, 2, 3].map((i) => (
-              <div key={i} className="h-24 animate-pulse rounded-xl bg-muted" />
-            ))}
-          </div>
-          <div className="h-64 animate-pulse rounded-xl bg-muted" />
-        </div>
-      ) : query.isError && !query.data ? (
-        <ErrorBanner message={query.error.message} />
-      ) : !result ? (
-        <EmptyState title="No identity selected" description="Pick an identity above to scan its local session logs." />
-      ) : result.unavailable ? (
-        <ErrorBanner
-          message={`Per-call breakdown unavailable for ${result.identity} (${result.tool}): ${result.unavailable}`}
-        />
-      ) : categories.length === 0 ? (
-        <EmptyState
-          title="No usage in this window"
-          description={`No local session activity for ${result.identity} (${result.tool}) in the last ${result.windowDays} days.`}
-        />
+      <PageTabs tabs={TABS} active={active} base={BASE} search={search} />
+
+      {active === "overview" ? (
+        <>
+          {loading ? <SummarySkeleton /> : <SummaryCards figures={figures} metric={state.metric} period={period} />}
+          <p className="h-24 overflow-y-auto text-meta text-muted-foreground md:h-16" aria-live="polite" tabIndex={0} aria-label="Data source and status">
+            {note}
+          </p>
+          <ChartCard
+            chart={chart}
+            loading={loading}
+            empty={loading ? null : chartEmpty}
+            failed={failed}
+            metric={state.metric}
+            granularity={granularity}
+            minGranularity={decoded?.grain ?? "day"}
+            range={state.from && state.to ? { from: state.from, to: state.to } : null}
+            onMetric={(metric) => update({ metric })}
+            onGranularity={(g) => change({ g })}
+            onRange={onRange}
+          />
+        </>
       ) : (
         <>
-          <PageTabs tabs={BREAKDOWN_TABS} active={active} base="/breakdown" />
-
-          {active === "overview" ? (
-          <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <StatCard label="Est. cost" value={formatMoney(totalCost)} sub={`${result.windowDays}-day window, list prices`} />
-            <StatCard label="Tool calls" value={totalCalls.toLocaleString()} sub="attribution: output split per call" />
-            <StatCard label="Output tokens" value={formatTokens(totalOutput)} />
-            <StatCard label="Prompt tokens" value={formatTokens(totalInput)} sub="input + cache, always on 'chat'" />
+          <p className="h-24 overflow-y-auto text-meta text-muted-foreground md:h-16" aria-live="polite" tabIndex={0} aria-label="Data source and status">
+            {note}
+          </p>
+          <div className="flex gap-1" role="group" aria-label="Rank by">
+            {BREAKDOWN_METRICS.map((m) => (
+              <Button key={m} variant={state.metric === m ? "secondary" : "ghost"} size="sm" className="h-10 md:h-8" aria-pressed={state.metric === m} onClick={() => update({ metric: m })}>
+                {METRICS.find((x) => x.value === m)!.label}
+              </Button>
+            ))}
           </div>
-
-          {editSummary ? (
-            <Card className="gap-3">
-              <CardHeader>
-                <CardTitle className="text-base">Code edits</CardTitle>
-                <CardDescription>
-                  Edit/Write-style tools grouped; each tool is still listed individually below.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="px-0">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="hover:bg-transparent">
-                      <TableHead>Group</TableHead>
-                      <TableHead className="text-right">Calls</TableHead>
-                      <TableHead className="text-right">Output</TableHead>
-                      <TableHead className="text-right">Est. cost</TableHead>
-                      <TableHead>Share of total cost</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    <TableRow>
-                      <TableCell className="font-mono text-xs">code edits</TableCell>
-                      <TableCell className="text-right tabular-nums">{editSummary.callCount.toLocaleString()}</TableCell>
-                      <TableCell className="text-right tabular-nums">{formatTokens(editSummary.outputTokens)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{formatMoney(editSummary.estCostUsd)}</TableCell>
-                      <TableCell>
-                        <ShareBar share={totalCost > 0 ? editSummary.estCostUsd / totalCost : 0} />
-                      </TableCell>
-                    </TableRow>
-                  </TableBody>
-                </Table>
-              </CardContent>
-            </Card>
-          ) : null}
-          </>
-          ) : null}
-
-          {active === "consumers" ? (
-          <>
-          <Card className="gap-3">
-            <CardHeader>
-              <div className="space-y-1">
-                <CardTitle className="text-base">Top consumers</CardTitle>
-                <CardDescription>
-                  {result.identity} ({result.tool}), cost-desc. ESTIMATES: per-call attribution is heuristic, never real
-                  billed spend. MCP servers expand to their tools.
-                </CardDescription>
-              </div>
-              <ToolBadge tool={result.tool} />
-            </CardHeader>
-            <CardContent className="px-0">
-              <Table>
-                <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    {BREAKDOWN_HEADERS.map((header, i) => (
-                      <TableHead key={header} className={i >= 1 && i <= 5 ? "text-right" : undefined}>
-                        {header}
-                      </TableHead>
-                    ))}
-                  </TableRow>
-                </TableHeader>
-                <CategoryRows rows={categories} totalCost={totalCost} expandable />
-              </Table>
-            </CardContent>
-          </Card>
-
-          {result.notes?.map((note) => (
-            <p key={note} className="text-xs text-muted-foreground">
-              Note: {note}
-            </p>
-          ))}
-          </>
-          ) : null}
+          <ConsumersTab rows={consumers} metric={state.metric} loading={loading} emptyText={emptyText} failed={failed} />
         </>
       )}
     </div>
