@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { POOL_RESET_THRESHOLD, poolLimitsPath, type PoolResetReview, type PoolThreshold } from "../gateway/pool-reset-view.ts";
 import type { ToolLimitResult } from "../cli/limits/types.ts";
+import { pushStateStore, readPushDoc, updatePushDoc, type PushStateStore } from "./push-state.ts";
 import { consoleWebDir } from "./state.ts";
 import { loadSubscriptions, persistentPushDir, sendToAll, type PushMessage, type SendResult } from "./web-push.ts";
 import type { ScanResult } from "./scan-worker.ts";
@@ -115,6 +116,28 @@ interface SentState {
   sent: Record<string, ExpiryStage>;
 }
 
+const RESET_DOC = "reset-expiry-push.json";
+const POOL_DOC = "pool-threshold-push.json";
+
+function parseState(text: string | undefined): SentState {
+  try {
+    const parsed = JSON.parse(text ?? "") as Partial<SentState>;
+    return { sent: parsed.sent && typeof parsed.sent === "object" ? parsed.sent : {} };
+  } catch {
+    return { sent: {} };
+  }
+}
+
+/** Merges with what another replica wrote in between: the most urgent stage per reset wins; ended resets go. */
+async function saveGatewayState(store: PushStateStore, state: SentState, now: number): Promise<void> {
+  await updatePushDoc(store, RESET_DOC, (text) => {
+    const merged: Record<string, ExpiryStage> = { ...parseState(text).sent };
+    for (const [key, stage] of Object.entries(state.sent)) if (!merged[key] || RANK[merged[key]!] < RANK[stage]) merged[key] = stage;
+    for (const key of Object.keys(merged)) if (!(Date.parse(key.slice(key.lastIndexOf("|") + 1)) > now)) delete merged[key];
+    return { next: `${JSON.stringify({ sent: merged }, null, 2)}\n`, result: undefined };
+  });
+}
+
 export function resetPushStatePath(dir: string = persistentPushDir() ?? consoleWebDir()): string {
   return join(dir, "reset-expiry-push.json");
 }
@@ -160,6 +183,17 @@ function poolMessage(row: PoolThreshold, url: string, kind: "crossing" | "below"
     url: crossing ? `${url}?reset=1` : url,
     ...(crossing ? { poolAlert: "review" as const } : {}),
   };
+}
+
+function parsePoolEpisodes(text: string | undefined): Record<string, PoolEpisode> {
+  if (text === undefined) return {};
+  try {
+    const episodes = JSON.parse(text) as Record<string, Partial<PoolEpisode>>;
+    if (!episodes || typeof episodes !== "object" || Array.isArray(episodes)) return {};
+    return Object.fromEntries(Object.entries(episodes).filter(([, episode]) => episode?.alerted === 1)) as Record<string, PoolEpisode>;
+  } catch {
+    return {};
+  }
 }
 
 async function loadPoolEpisodes(path: string): Promise<Record<string, PoolEpisode>> {
@@ -251,7 +285,9 @@ export class ResetExpiryNotifier {
     try {
       const hasSubscribers = this.deps.hasSubscribers ?? (async () => (await loadSubscriptions()).length > 0);
       if (!(await hasSubscribers())) return 0;
-      const sharedDir = this.deps.statePath === undefined ? persistentPushDir() : undefined;
+      // Gateway mode keeps the state in PostgreSQL and writes no file; an explicit statePath means file mode.
+      const store = this.deps.statePath === undefined ? await pushStateStore() : undefined;
+      const sharedDir = this.deps.statePath === undefined && !store ? persistentPushDir() : undefined;
       const path = this.deps.statePath ?? resetPushStatePath(sharedDir);
       // Both pods see the same subscribers during a rollout. Only one sends each stage.
       if (sharedDir) {
@@ -261,7 +297,7 @@ export class ResetExpiryNotifier {
       const scan = await this.deps.scanLimits();
       if (!scan.ok) throw new Error(scan.error ?? "limits scan failed");
       const now = (this.deps.now ?? Date.now)();
-      const state = await loadState(path);
+      const state = store ? parseState(await readPushDoc(store, RESET_DOC)) : await loadState(path);
       const items = expiringResets(scan.payload?.results ?? [], now);
       const send = this.deps.send ?? ((m: PushMessage) => sendToAll(m, { log: this.log }));
       const timeZone = this.deps.timeZone ?? (process.env.AIS_PUSH_TIMEZONE?.trim() || undefined);
@@ -283,7 +319,8 @@ export class ResetExpiryNotifier {
         const endsAt = key.slice(key.lastIndexOf("|") + 1);
         if (!(Date.parse(endsAt) > now)) delete state.sent[key];
       }
-      await saveState(path, state);
+      if (store) await saveGatewayState(store, state, now);
+      else await saveState(path, state);
       this.lastSent = sent;
       this.lastError = null;
       if (sent > 0) this.log(`reset-expiry push: sent ${sent} reminder${sent === 1 ? "" : "s"}`);
@@ -310,10 +347,17 @@ export class ResetExpiryNotifier {
     try {
       const hasSubscribers = this.deps.hasSubscribers ?? (async () => (await loadSubscriptions()).length > 0);
       if (!await hasSubscribers()) return 0;
+      const store = this.deps.poolStatePath === undefined ? await pushStateStore() : undefined;
       const path = this.deps.poolStatePath ?? join(persistentPushDir() ?? consoleWebDir(), "pool-threshold-push.json");
-      releaseLock = await trySharedFileLock(path);
-      if (!releaseLock) return 0;
-      const episodes = await loadPoolEpisodes(path);
+      if (!store) {
+        releaseLock = await trySharedFileLock(path);
+        if (!releaseLock) return 0;
+      }
+      const episodes = store ? parsePoolEpisodes(await readPushDoc(store, POOL_DOC)) : await loadPoolEpisodes(path);
+      const saveEpisodes = async (): Promise<void> => {
+        if (!store) return saveState(path, episodes);
+        await updatePushDoc(store, POOL_DOC, () => ({ next: `${JSON.stringify(episodes, null, 2)}\n`, result: undefined }));
+      };
       const send = this.deps.send ?? ((message: PushMessage) => sendToAll(message, { log: this.log }));
       for (const row of await this.deps.scanPoolThresholds()) {
         const percent = row.percent;
@@ -327,7 +371,7 @@ export class ResetExpiryNotifier {
           if (!below && (!verified || episode.recovered)) continue;
           if (below) delete episodes[url];
           else episodes[url] = { ...episode, recovered: true };
-          await saveState(path, episodes);
+          await saveEpisodes();
           if (!episode.recovered && (await send(poolMessage(row, url, verified ? "verified" : "below"))).sent > 0) sent++;
         } else if (observed && percent >= POOL_RESET_THRESHOLD) {
           // A crossing is worth an alert only when a reset is really available. Without one, no
@@ -346,7 +390,7 @@ export class ResetExpiryNotifier {
           }
           this.noResetUntil.delete(url);
           episodes[url] = { startedAt: row.observedAt, alerted: 1 };
-          await saveState(path, episodes);
+          await saveEpisodes();
           if ((await send(poolMessage(row, url, "crossing"))).sent > 0) sent++;
         }
       }
