@@ -653,7 +653,7 @@ for (const vp of VIEWPORTS) {
             zero: text.includes('No reset credits available'),
             expiryCount: (openaiText.match(/Full reset: expires/g) ?? []).length,
             stale: text.includes('Reset status may be out of date.'),
-            repeatedFirstExpiry: (() => { const date = new Date(CREDIT_EXPIRY_1).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }); return openaiText.indexOf(date) !== openaiText.lastIndexOf(date); })(),
+            repeatedFirstExpiry: (() => { const date = new Date(${JSON.stringify(CREDIT_EXPIRY_1)}).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }); return openaiText.indexOf(date) !== openaiText.lastIndexOf(date); })(),
             kindBadge: [...(openaiCard?.querySelectorAll('[data-slot="badge"]') ?? [])].some(b => b.textContent?.trim() === 'Full'),
           };
         })()`);
