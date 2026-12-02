@@ -96,7 +96,7 @@ Identity and launch:
   bypass the projection.
 - The wrapper never stays alive as the TUI's parent: after setup it spawns the
   detached `__session-sidecar` (session registration for the host profile-sync
-  daemon, Herdr titles, post-exit sync; never scans the profile itself; never
+  daemon, post-exit sync; never scans the profile itself; never
   touches the terminal), then replaces itself with the real binary via libc
   `execve` (`src/shared/execve.ts`, `session-sidecar.ts`; Linux, and macOS via
   `posix_spawn` SETEXEC). Without
@@ -172,9 +172,12 @@ Console, reporting and credentials:
 - pi uses its shared single instance when no identity resolves; when active
   pools exist, an unresolved interactive launch offers the identity/pool picker.
   With no pools and no match it still omits `AI_PROFILE_SWITCHER_SESSION`.
-- herdr is never bundled or installed by ais; the bridge only calls its CLI and
-  never kills or signals herdr processes (except killing our own timed-out CLI
-  client spawn).
+- herdr is never bundled or installed by ais, and ais never kills or signals herdr
+  processes (except our own timed-out CLI client spawn). The `ais herdr` launcher
+  and its overview panel only start the user's herdr client; `ais upgrade` only
+  updates an installed herdr. The Herdr tab titles, console bridge and swap continue
+  step were removed on 2 Dec 2026 (owner decision). `ais herdr` stays because the
+  live image tty1 boot runs it (`docs/agents/tui-herdr.md`).
 - Secrets never reach argv, logs or output tails; identify credentials by
   fingerprint only. Never kill processes this project does not own; take no
   unrequested destructive action.
@@ -242,5 +245,5 @@ then run the real command once. Full recipe: `docs/agents/adding-a-tool.md`.
 - Release pipeline, aistui release assets and self-heal: `docs/agents/release.md`
 - Live image release workflow and signed assets: `docs/agents/live-image.md`, `docs/agents/release.md`
 - Portable host app, packaging and native acceptance: `docs/agents/host-app.md`
-- `ais tui` status page, herdr bridge, `ais herdr`: `docs/agents/tui-herdr.md`
+- `ais tui` status page, `ais herdr` (live image boot only): `docs/agents/tui-herdr.md`
 - History, retired designs, duplicated sections (zai takes 1-2): `docs/agents/history.md`

@@ -31,7 +31,7 @@ const liveBaseline = process.env.AIS_E2E_LIVE_BASELINE === "1";
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 
 const ROUTES = [
-  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway-apps", "/gateway-apps/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
+  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway-apps", "/gateway-apps/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
   "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
   // The merged page: the other views, a detail page on a phone, and the old addresses (they redirect).
   "/identities?view=identity", "/identities?view=pools", "/identities/claude/claude-name-1-verylongunbrokentokenverylongunbrokentokenverylongunbrokentokenverylong",
@@ -611,7 +611,6 @@ beforeAll(async () => {
       AIS_GATEWAY_ADMIN_URL: "",
       AIS_GATEWAY_ADMIN_TOKEN: "",
       AIS_SPEND_GUARD: "0",
-      AIS_HERDR_BRIDGE: "0",
       AIS_AUTH_REFRESH_INTERVAL_MS: "0",
     },
   });
@@ -1537,17 +1536,21 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
 
       // The Pools view of the same page: its pool card carries the setting and the last claim.
       await page.eval(`[...document.querySelectorAll('main [role=radio]')].find(r => r.textContent.trim() === 'Pools').click()`);
+      // The text below also shows in the Per provider view, which stays until the view change commits. Wait for the Pools view itself,
+      // else the card is taken from the old view (no card there) and the identity check below fails at random.
+      await waitFor("the Pools view", 5_000, () => page.eval<boolean>(`!!document.querySelector('main section[aria-label=Pools] [data-slot=card]')`));
       await waitText("Last claim: reset");
       await waitText("Automatic reset on");
       await page.eval(`(() => {
-        const link = document.querySelector('main a[href*="/identities/pools/codex/${pool}"]');
+        const link = document.querySelector('main section[aria-label=Pools] a[href*="/identities/pools/codex/${pool}"]');
         window.__aisLivePoolCard = link.closest('[data-slot=card]');
         const rule = window.__aisLive.answers['/api/limits/auto-reset'].providers[0].pools[0];
         rule.enabled = false;
         window.__aisLive.send('change', ['auto-reset']);
       })()`);
       await waitText("Automatic reset off");
-      expect(await page.eval<boolean>(`window.__aisLivePoolCard === document.querySelector('main a[href*="/identities/pools/codex/${pool}"]').closest('[data-slot=card]')`)).toBe(true);
+      expect(await page.eval<boolean>(`window.__aisLivePoolCard !== null`)).toBe(true);
+      expect(await page.eval<boolean>(`window.__aisLivePoolCard === document.querySelector('main section[aria-label=Pools] a[href*="/identities/pools/codex/${pool}"]').closest('[data-slot=card]')`)).toBe(true);
       await waitFor("initial usage figure", 5_000, () => page.eval<boolean>(`
         Array.from(document.querySelectorAll('main [data-slot=card-title]')).some(node => node.textContent === '30')
       `));

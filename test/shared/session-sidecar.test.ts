@@ -7,7 +7,6 @@ import {
   isPidRunning,
   launchWithSession,
   MAX_LOG_BYTES,
-  MAX_PROMPT_BYTES,
   procStartTime,
   SIDECAR_ARG,
   SIDECAR_SPEC_ENV,
@@ -191,13 +190,6 @@ describe("launchWithSession", () => {
     const { d, calls } = deps({ spawnSidecar: () => (false) });
     expect(await launchWithSession(CODEX_CONFIG, { ...base, syncAtLaunch: false }, real, d)).toBe(5);
     expect(calls).toEqual(["work", "spawn", "stop"]);
-  });
-
-  test("an oversized initial prompt is truncated so the spec can never overflow the env limit", async () => {
-    const { d, seen } = deps();
-    await launchWithSession(CODEX_CONFIG, { ...base, title: { tool: "codex", initialPrompt: "x".repeat(300_000) } }, real, d);
-    expect(seen.spec?.title?.initialPrompt?.length).toBe(MAX_PROMPT_BYTES);
-    expect(JSON.stringify(seen.spec).length).toBeLessThan(10_000);
   });
 
   test("every fallback to the old spawn path leaves one log line saying which and why", async () => {

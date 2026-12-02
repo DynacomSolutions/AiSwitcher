@@ -118,12 +118,6 @@ export function aisCacheDir(home: string = homedir()): string {
   return join(aisHome(home), "cache");
 }
 
-/** Last tab label AIS set automatically per Herdr tab id, so a resumed or
- * second session in the same tab keeps updating it. */
-export function aisHerdrTabLabelsPath(home: string = homedir()): string {
-  return join(aisHome(home), "herdr-tab-labels.json");
-}
-
 /** Machine-local operational state that is neither a cache (safe to delete)
  * nor config: append-only ledgers and similar history. Currently the
  * claude-swap event ledger. */

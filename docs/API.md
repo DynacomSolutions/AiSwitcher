@@ -55,7 +55,7 @@ The server caches expensive reads.
 | `/api/limits` | 60s for polling clients (server caches 45s) |
 | `/api/usage` | 60s for polling clients (server caches the default read for up to 60s) |
 | `/api/usage/series` | 60s (same cache and refresh path as `/api/usage`, topic `usage-series`; send `If-None-Match`) |
-| `/api/spend-guard`, `/api/herdr-bridge` | 60s |
+| `/api/spend-guard` | 60s |
 | `/api/usage/breakdown` | 300s (server caches 60s; heavy local JSONL scan) |
 | `/api/gateway/usage`, `/api/gateway/apps` | 60s |
 | `/api/logs/resets` | 60s, first page only (a page opened with "Load more" stops the poll) |
@@ -340,55 +340,6 @@ breach.
   ]
 }
 ```
-
-### herdr metadata bridge
-
-`GET /api/herdr-bridge`
-
-Last-known state of the daemon-side bridge that feeds per-pane AIS limit
-tokens to herdr's sidebar (`herdr pane report-metadata --token $ais_*=...`).
-503 when the daemon-side scheduler is not running (`AIS_HERDR_BRIDGE=0`).
-`panes` lists every herdr pane attributed to an AIS identity this cycle;
-plain shell panes and unmarked sessions never appear.
-
-```jsonc
-{
-  "ok": true,
-  "state": "active",           // disabled | idle | pending | active
-  "running": true,
-  "config": { "enabled": true, "intervalS": 60, "categories": ["session", "week"], "push": true },
-  "herdrVersion": "0.8.2",     // captured during the capability probe
-  "pendingReason": null,       // set while pending, e.g. "report-metadata needs herdr >= 0.9.0"
-  "panes": [
-    {
-      "paneId": "w2B:p1",
-      "agent": "opencode",     // herdr's own agent label
-      "agentStatus": "working",
-      "focused": true,         // only on the pane herdr currently shows; omitted (not false) elsewhere
-      "tool": "opencode",      // AIS attribution (marked binary / config-dir env)
-      "identity": "workco",
-      "title": "OC | ...",
-      "session": 43,           // omitted when the provider has no such window
-      "week": 100,
-      "summary": "s:43% w:100%" // the $ais_limits string pushed for this pane
-    }
-  ],
-  "lastCycleAt": "2026-09-10T10:00:00Z",
-  "lastPushAt": "2026-09-10T10:00:00Z",  // null while pending/idle or push:false
-  "lastError": null
-}
-```
-
-States: `disabled` (config `enabled: false`), `idle` (herdr not running;
-retried every cycle), `pending` (herdr lacks `pane report-metadata`; the
-probe re-runs every cycle, so a herdr upgrade flips to `active` within one
-interval with no config change or restart), `active` (pushes happen each
-cycle with a TTL of three intervals so stale panes clear themselves). A
-pane whose identity has no limits data is listed but carries no
-percentages and gets no push. `push: false` in the machine config
-suppresses the metadata writes only. `focused` mirrors herdr's own
-pane-focus flag (threaded from `herdr pane list`) and is the consumer-side
-highlight source for `aistui --overview`; at most one pane carries it.
 
 ### Local models (TUI only)
 

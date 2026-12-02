@@ -19,7 +19,3 @@ export function isLiveImageUser(
   if (!isAisLive(env, markerExists)) return false;
   try { return username() === "live"; } catch { return false; }
 }
-
-export function noteLiveFeatureDisabled(feature: string, write: (line: string) => void = console.error): void {
-  write(`ais live: ${feature} disabled`);
-}
