@@ -18,7 +18,7 @@ import { ensureUsableCwd } from "../shared/exec.ts";
 import type { ConsoleAppDeps } from "./app.ts";
 import { runScanIsolated, stopScanWorkers, stopUsageSnapshotSampler, warmUsageCaches } from "./workers.ts";
 import type { ResetExpiryNotifier } from "./reset-expiry-push.ts";
-import { isAisLive, isLiveImageUser, noteLiveFeatureDisabled } from "../shared/live-mode.ts";
+import { isAisLive, isLiveImageUser } from "../shared/live-mode.ts";
 import { warmLimitsThenReady } from "./limits-warm.ts";
 import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { ServerLifecycle, stopServerAfterDrain, trackResponseBody } from "./lifecycle.ts";
