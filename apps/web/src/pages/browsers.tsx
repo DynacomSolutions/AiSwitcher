@@ -1,6 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Globe } from "lucide-react";
 import { useState } from "react";
+
+import { DataTable } from "@/components/data";
+import { BROWSERS_SCHEMA } from "@/lib/browsers-view";
+import { useUrlState } from "@/lib/url-state";
 import { toast } from "sonner";
 
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
@@ -18,7 +22,6 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { qk, useBrowsersQuery } from "@/hooks/queries";
 import { api } from "@/lib/api";
@@ -75,7 +78,7 @@ function RevokeDialog({ binding, onClose }: { binding: BrowserBindingDto; onClos
 
 export function BrowsersPage() {
   const query = useBrowsersQuery();
-  const [showRevoked, setShowRevoked] = useState(false);
+  const [{ revoked: showRevoked }, update] = useUrlState(BROWSERS_SCHEMA);
   const [revoking, setRevoking] = useState<BrowserBindingDto | null>(null);
   const data = query.data;
   const revokedCount = data?.bindings.filter((b) => b.state === "revoked").length ?? 0;
@@ -94,7 +97,7 @@ export function BrowsersPage() {
                 type="checkbox"
                 className="size-4 accent-primary"
                 checked={showRevoked}
-                onChange={(e) => setShowRevoked(e.target.checked)}
+                onChange={(e) => update({ revoked: e.target.checked })}
               />
               Show revoked ({revokedCount})
             </label>
@@ -102,7 +105,7 @@ export function BrowsersPage() {
         }
       />
       {query.isError ? <ErrorBanner message={query.error.message} /> : null}
-      {query.isLoading ? <Skeleton className="h-40 w-full" /> : null}
+      {query.isLoading ? <DataTable.Skeleton rows={3} columns={7} /> : null}
       {data && !data.configured ? (
         <EmptyState
           icon={<Globe />}

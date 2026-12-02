@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Navigate, useLocation, useSearchParams } from "react-router-dom";
 
+import { DataTable } from "@/components/data";
 import { ToolBadge } from "@/components/badges";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -288,7 +289,7 @@ function ResetLog({ filters }: { filters: ResetLogFilters }) {
       {query.isError && query.data ? <ErrorBanner message={`The log could not be refreshed. ${query.error.message}`} /> : null}
 
       {loading ? (
-        <div className="h-64 animate-pulse rounded-xl bg-muted" />
+        <DataTable.Skeleton rows={8} columns={8} />
       ) : failedFirst ? null : unavailable ? (
         <EmptyState title="Reset log unavailable: no gateway admin configured" description="The reset log lives in the gateway. Configure a gateway admin for the console to read it." />
       ) : rows.length === 0 ? (
