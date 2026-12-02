@@ -175,7 +175,7 @@ export const POOL_LIST_REFUSED = "pool apps follow the live pool; member lists a
 async function appView(store: GatewayStore, app: GatewayApp) {
   // An old stored row may still hold a member list: it is ignored, so it is not shown either.
   const target = app.target.kind === "pool" ? { kind: "pool" as const } : app.target;
-  return { ...app, consumer: appConsumer(app), target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
+  return { ...app, consumer: appConsumer(app), defaultConsumer: consumerOf(app.name), target, tokens: (await store.tokensFor(app.name)).map(tokenView) };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -727,7 +727,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
       ...parsed,
       name,
       state: "active",
-      // No consumer in the body keeps the stored one; a new app without one reads as consumerOf(name, provider).
+      // No consumer in the body keeps the stored one; a new app without one reads as consumerOf(name).
       ...(parsed.consumer === undefined && existing?.consumer !== undefined ? { consumer: existing.consumer } : {}),
       createdAt: existing?.createdAt ?? deps.now().toISOString(),
       ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -868,7 +868,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const byApp = by === "app";
     const found = (await store.usageByModelDaily(win.since, win.until, tz, byApp)).filter((r) => provider === undefined || r.provider === provider);
     const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
-    const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app, r.provider) })) : found;
+    const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app) })) : found;
     return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
   });
 

@@ -1,36 +1,56 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { appConsumer, consumerOf } from "../../src/gateway/types.ts";
+import { CONSUMER_PROVIDER_NAMES, appConsumer, consumerOf } from "../../src/gateway/types.ts";
 
 describe("consumerOf", () => {
   test("drops the first -<provider> part and all that follows", () => {
-    expect(consumerOf("agents-claude", "claude")).toBe("agents");
-    expect(consumerOf("agents-codex", "codex")).toBe("agents");
-    expect(consumerOf("agents-gemini", "gemini")).toBe("agents");
-    expect(consumerOf("t3-claude-synthetic-id", "claude")).toBe("t3");
-    expect(consumerOf("t3-codex-claude", "codex")).toBe("t3");
+    expect(consumerOf("agents-claude")).toBe("agents");
+    expect(consumerOf("agents-codex")).toBe("agents");
+    expect(consumerOf("agents-gemini")).toBe("agents");
+    expect(consumerOf("t3-claude-synthetic-id")).toBe("t3");
+    expect(consumerOf("t3-codex-claude")).toBe("t3");
   });
   test("a name with no provider part is its own consumer", () => {
-    expect(consumerOf("solo", "claude")).toBe("solo");
-    expect(consumerOf("claude-pool", "claude")).toBe("claude-pool");
-    expect(consumerOf("x-claudette", "claude")).toBe("x-claudette");
+    expect(consumerOf("solo")).toBe("solo");
+    expect(consumerOf("claude-pool")).toBe("claude-pool");
+    expect(consumerOf("x-claudette")).toBe("x-claudette");
   });
   test("skips a lookalike part and finds the real one", () => {
-    expect(consumerOf("x-claudette-claude", "claude")).toBe("x-claudette");
+    expect(consumerOf("x-claudette-claude")).toBe("x-claudette");
   });
   test("repeated provider, double hyphen and a leading part (parity with the SQL backfill)", () => {
-    expect(consumerOf("a-claude-claude", "claude")).toBe("a");
-    expect(consumerOf("a--claude", "claude")).toBe("a-");
-    expect(consumerOf("-claude-claude", "claude")).toBe("-claude");
-    expect(consumerOf("-claude", "claude")).toBe("-claude");
-    expect(consumerOf("-claude-x", "claude")).toBe("-claude-x");
+    expect(consumerOf("a-claude-claude")).toBe("a");
+    expect(consumerOf("a--claude")).toBe("a-");
+    expect(consumerOf("-claude-claude")).toBe("-claude");
+    expect(consumerOf("-claude")).toBe("-claude");
+    expect(consumerOf("-claude-x")).toBe("-claude-x");
+  });
+  test("a provider part with digits ends the app part", () => {
+    expect(consumerOf("e2e-claude2")).toBe("e2e");
+    for (const p of ["codex2", "grok2", "kimi2", "opencode2", "ali2", "claude10", "zai3", "gemini2"]) expect(consumerOf(`headlamp-agent-${p}`)).toBe("headlamp-agent");
+    expect(consumerOf("x-claude2-b")).toBe("x");
+    expect(consumerOf("x-claude2b")).toBe("x-claude2b");
+  });
+  test("another provider name before the key's own ends the app part", () => {
+    expect(consumerOf("t3-claude-kimi-synthetic-id")).toBe("t3");
+    expect(consumerOf("t3-codex-opencode")).toBe("t3");
+    expect(consumerOf("t3-opencode-synthetic-id")).toBe("t3");
+    expect(consumerOf("t3-ali-synthetic-id")).toBe("t3");
   });
   test("never returns an empty string", () => {
-    for (const n of ["-claude", "claude", "a", "a-claude"]) expect(consumerOf(n, "claude").length).toBeGreaterThan(0);
+    for (const n of ["-claude", "claude", "a", "a-claude"]) expect(consumerOf(n).length).toBeGreaterThan(0);
   });
+  test("migration 0030 lists the same provider names as consumerOf", () => {
+    const sqlText = readFileSync(new URL("../../src/gateway/migrations/0030_app_consumer_numbered.sql", import.meta.url), "utf8");
+    const lists = [...sqlText.matchAll(/-\(\?:([a-z|]+)\)\[0-9\]\*/g)].map((m) => m[1]!.split("|").sort());
+    expect(lists.length).toBe(2);
+    for (const l of lists) expect(l).toEqual([...CONSUMER_PROVIDER_NAMES].sort());
+  });
+
   test("appConsumer prefers the stored value and falls back to the derived one", () => {
     expect(appConsumer({ name: "agents-claude", provider: "claude" })).toBe("agents");
     expect(appConsumer({ name: "agents-claude", provider: "claude", consumer: "team" })).toBe("team");
@@ -92,6 +112,21 @@ describe("admin consumer field", () => {
   test("refuses an invalid consumer", async () => {
     for (const bad of ["", "UPPER", "-lead", "a".repeat(65), "has space", 5]) expect((await put("zz-claude", { consumer: bad })).status).toBe(400);
     expect((await put("zz-claude", { consumer: "a".repeat(64) })).status).toBe(201);
+  });
+  test("GET /apps carries defaultConsumer and no pool name (the admin cannot know it)", async () => {
+    await put("e2e-claude2");
+    await put("t3-claude-kimi-synthetic-id", { provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "synthetic-id" } });
+    const list = (await (await call("/apps")).json()) as { apps: { name: string; defaultConsumer: string; pool?: string }[] };
+    expect(list.apps.find((a) => a.name === "e2e-claude2")).toMatchObject({ defaultConsumer: "e2e" });
+    const pin = list.apps.find((a) => a.name === "t3-claude-kimi-synthetic-id")!;
+    expect(pin.defaultConsumer).toBe("t3");
+    expect("pool" in pin).toBe(false);
+    expect("pool" in list.apps[0]!).toBe(false);
+  });
+  test("defaultConsumer ignores a stored consumer", async () => {
+    await put("agents-claude", { consumer: "team-a" });
+    const list = (await (await call("/apps")).json()) as { apps: { consumer: string; defaultConsumer: string }[] };
+    expect(list.apps[0]).toMatchObject({ consumer: "team-a", defaultConsumer: "agents" });
   });
   test("GET /usage rows carry the consumer", async () => {
     await put("agents-claude");

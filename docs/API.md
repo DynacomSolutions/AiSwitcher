@@ -823,7 +823,7 @@ environment); the admin token never reaches the page. Reads time out after 15s.
 days, tokens }], error? }` (`app` is the key; `consumer` is its app group); `configured: false` means no admin URL and token.
 
 `GET /api/gateway/apps` answers `{ configured, defaultReservePercent, apps[], consumers[],
-error?, usageError? }`. Each app is one key: `name, owner, namespace, provider, style, consumer (stored, else derived from the name),
+error?, usageError? }`. Each app is one key: `name, owner, namespace, provider, style, consumer (stored, else derived from the name), defaultConsumer (the rule's result for the name, also when one is stored; the edit form shows it as a placeholder), pool? (pool keys only: the name that `GET /api/pools/usage` gives the pool of the provider, set by the console from the same registries; absent when the provider has no pool or more than one, because the stored target holds no name),
 target ({ kind: "pin", identity } or { kind: "pool" }; a pool app uses every live pool member of its provider), models?,
 dailyTokens?, reservePercent?, effectiveReservePercent, state, createdAt?,
 lastUsedAt?, tokens[] ({ prefix, createdAt, expiresAt? }, newest first),

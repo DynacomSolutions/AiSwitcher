@@ -5,7 +5,7 @@ import type { GatewayAppDto, GatewayConsumerDto } from "../../apps/web/src/types
 
 const key = (name: string, over: Partial<GatewayAppDto> = {}): GatewayAppDto => ({
   name, owner: "team", namespace: "ns", provider: "anthropic", style: "x",
-  target: { kind: "pool" }, effectiveReservePercent: 100, state: "active", consumer: name.split("-")[0] ?? name,
+  target: { kind: "pool" }, effectiveReservePercent: 100, state: "active", consumer: name.split("-")[0] ?? name, defaultConsumer: name.split("-")[0] ?? name,
   tokens: [], usage1d: 1, usage7d: 10, ...over,
 });
 const apps = [
