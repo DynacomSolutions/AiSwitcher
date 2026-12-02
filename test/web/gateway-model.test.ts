@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { groupApps, parseConsumerInput, sortRows, sumKnown, targetHref, gatewaySchema } from "../../apps/web/src/features/gateway/model.ts";
+import { groupApps, keyExpiryText, parseConsumerInput, sortRows, sumKnown, targetHref, gatewaySchema } from "../../apps/web/src/features/gateway/model.ts";
 import { parseUrlState, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 import type { GatewayAppDto, GatewayConsumerDto } from "../../apps/web/src/types/api.ts";
 
@@ -66,5 +66,22 @@ describe("gateway grouping", () => {
     const params = writeUrlState(gatewaySchema, state, new URLSearchParams());
     expect(parseUrlState(gatewaySchema, params)).toEqual(state);
     expect(writeUrlState(gatewaySchema, parseUrlState(gatewaySchema, new URLSearchParams()), new URLSearchParams()).toString()).toBe("");
+  });
+});
+
+describe("key expiry text", () => {
+  const now = Date.parse("2026-12-02T12:00:00Z");
+  test("a future expiry reads as expires in, never as a past time", () => {
+    expect(keyExpiryText("2026-12-09T12:00:00Z", now)).toBe("expires in 7d");
+    expect(keyExpiryText("2026-12-02T15:30:00Z", now)).toBe("expires in 3h");
+    expect(keyExpiryText("2026-12-02T12:00:20Z", now)).toBe("expires in under a minute");
+  });
+  test("a past expiry reads as expired", () => {
+    expect(keyExpiryText("2026-12-02T10:00:00Z", now)).toBe("expired 2h ago");
+    expect(keyExpiryText("2026-12-02T12:00:00Z", now)).toBe("expired just now");
+  });
+  test("no expiry or a bad date shows nothing", () => {
+    expect(keyExpiryText(undefined, now)).toBeNull();
+    expect(keyExpiryText("not a date", now)).toBeNull();
   });
 });
