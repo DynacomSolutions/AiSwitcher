@@ -32,6 +32,15 @@ function row(app: string, ts: string, input: number, output: number): UsageRow {
 
 /** Behaviour every GatewayStore must share. makeStore must return an empty store. */
 export function storeContract(makeStore: () => Promise<GatewayStore>): void {
+  test("a stored consumer round trips and a row without one reads as absent", async () => {
+    const s = await makeStore();
+    expect(await s.createApp({ ...base, name: "grp-claude", consumer: "grp" })).toBe(true);
+    expect((await s.getApp("grp-claude"))?.consumer).toBe("grp");
+    expect((await s.listApps()).find((a) => a.name === "grp-claude")?.consumer).toBe("grp");
+    await s.createApp({ ...base, name: "plain-claude" });
+    expect((await s.getApp("plain-claude"))?.consumer).toBeUndefined();
+  });
+
   test("apps put, get, list, overwrite and revoke", async () => {
     const s = await makeStore();
     expect(await s.getApp("a")).toBeUndefined();

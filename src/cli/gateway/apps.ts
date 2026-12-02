@@ -5,6 +5,7 @@ import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../../identities/
 import { boolFlag, listFlag, stringFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
 import { refreshRegisteredCodexHomes } from "../../identities/codex-gateway-home.ts";
+import { CONSUMER_PATTERN } from "../../gateway/types.ts";
 import type { SessionUsage, SessionUsageTotals } from "../../gateway/types.ts";
 import { validSessionText } from "../../gateway/session-usage.ts";
 import { mapGatewaySessions } from "../../gateway/usage-view.ts";
@@ -70,6 +71,8 @@ interface AppBody {
   models?: string[];
   dailyTokens?: number;
   reservePercent?: number;
+  /** The app group; absent means the gateway derives it from the name. */
+  consumer?: string;
 }
 
 /** Providers with one API style only; kimi and zai offer both, so the caller must choose. */
@@ -135,6 +138,11 @@ function applyOptional(body: AppBody, flags: Flags): void {
   if (daily !== undefined) body.dailyTokens = daily;
   const reserve = intFlag(flags, "reserve");
   if (reserve !== undefined) body.reservePercent = reserve;
+  const consumer = stringFlag(flags, "consumer");
+  if (consumer !== undefined) {
+    if (!CONSUMER_PATTERN.test(consumer)) throw new CliUsageError(`--consumer must be 1 to 64 lowercase letters, digits or -, starting with a letter or digit, got "${consumer}"`);
+    body.consumer = consumer;
+  }
 }
 
 function buildNew(flags: Flags): AppBody {
@@ -298,7 +306,7 @@ export async function runAppCommand(action: string | undefined, positionals: str
         target: targetFromFlags(flags, false) ?? currentTarget(cur.target),
       };
       await rejectPoolPin(deps, body.provider, body.target, stringFlag(flags, "identity") !== undefined);
-      for (const k of ["models", "dailyTokens", "reservePercent"] as const) if (cur[k] !== undefined) (body as unknown as Record<string, unknown>)[k] = cur[k];
+      for (const k of ["models", "dailyTokens", "reservePercent", "consumer"] as const) if (cur[k] !== undefined) (body as unknown as Record<string, unknown>)[k] = cur[k];
       applyOptional(body, flags);
       await admin.call("PUT", `/apps/${name}`, body);
       deps.out(`updated ${name}`);

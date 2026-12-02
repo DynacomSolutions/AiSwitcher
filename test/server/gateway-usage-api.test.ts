@@ -8,7 +8,7 @@ const appWith = (extra: Partial<ConsoleAppDeps>) => createApp({ ...base, ...extr
 describe("GET /api/gateway/usage", () => {
   test("returns the view and passes days through", async () => {
     let days = 0;
-    const view = { configured: true, rows: [{ app: "e2e-claude", provider: "claude", days: 3, tokens: 42 }] };
+    const view = { configured: true, rows: [{ app: "e2e-claude", consumer: "e2e", provider: "claude", days: 3, tokens: 42 }] };
     const res = await appWith({ gatewayUsage: async (d) => ((days = d), view) }).request("/api/gateway/usage?days=3", { headers });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(view);

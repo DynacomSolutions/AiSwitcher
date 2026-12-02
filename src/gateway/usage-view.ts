@@ -1,9 +1,11 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
-import type { IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionUsage, UsageHistoryRow } from "./types.ts";
+import { consumerOf, type IdentityUsageRow, type ModelDailyUsageRow, type ModelUsageRow, type SessionUsage, type UsageHistoryRow } from "./types.ts";
 
 /** One row of the admin `GET /usage` answer: an app's tokens over a window. */
 export interface GatewayAppUsage {
   app: string;
+  /** The app group of the key. Derived from the name when an older admin sends none. */
+  consumer: string;
   provider: string;
   days: number;
   tokens: number;
@@ -27,9 +29,11 @@ export function mapGatewayUsage(json: unknown): GatewayAppUsage[] {
     if (!r || typeof r.app !== "string" || r.app === "") continue;
     const tokens = Number(r.tokens ?? 0);
     const days = Number(r.days ?? 0);
+    const provider = typeof r.provider === "string" ? r.provider : "";
     rows.push({
       app: r.app,
-      provider: typeof r.provider === "string" ? r.provider : "",
+      consumer: typeof r.consumer === "string" && r.consumer !== "" ? r.consumer : consumerOf(r.app, provider),
+      provider,
       days: Number.isFinite(days) ? days : 0,
       tokens: Number.isFinite(tokens) && tokens > 0 ? tokens : 0,
     });

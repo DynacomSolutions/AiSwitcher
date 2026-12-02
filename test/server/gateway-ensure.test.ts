@@ -20,6 +20,7 @@ interface StoredApp {
   style: string;
   target: { kind: "pin"; identity: string } | { kind: "pool" };
   state: "active" | "revoked";
+  consumer?: string;
   createdAt?: string;
   tokens?: Array<{ prefix: string; createdAt: string; expiresAt?: string }>;
 }
@@ -159,6 +160,12 @@ describe("ensureGatewayApps", () => {
     }
     writeFileSync(join(root, "gemini", "blocked1", "login-blocked.json"), JSON.stringify({ at: "2026-11-29T00:00:00.000Z", code: "tos_violation", suspended: false }));
     expect(await geminiCandidates(root, [reg])).toMatchObject({ pins: ["alice"], pool: true });
+  });
+
+  test("new apps get the consumer of the plan names: agents for the pool, t3 for a pin", async () => {
+    await ensurer({ gemini: { pins: ["alice"], pool: true } }).run();
+    expect(apps.find((a) => a.name === "agents-gemini")?.consumer).toBe("agents");
+    expect(apps.find((a) => a.name === "t3-gemini-alice")?.consumer).toBe("t3");
   });
 
   test("is idempotent: a second run creates nothing", async () => {
@@ -716,7 +723,7 @@ describe("triggers", () => {
   test("a failed run shows on the apps list as ensureError", async () => {
     const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async () => ({ code: 1, stderr: "no access" }) });
     await e.run();
-    const app = appWith({ gatewayEnsure: e, gatewayApps: { list: async () => ({ configured: true, apps: [], defaultReservePercent: 100 }) } });
+    const app = appWith({ gatewayEnsure: e, gatewayApps: { list: async () => ({ configured: true, apps: [], consumers: [], defaultReservePercent: 100 }) } });
     const body = (await (await app.request("/api/gateway/apps", { headers })).json()) as { ensureError?: string };
     expect(body.ensureError).toContain("could not be ensured");
     expect(JSON.stringify(body)).not.toContain("SYNTHETIC_FIXTURE");
