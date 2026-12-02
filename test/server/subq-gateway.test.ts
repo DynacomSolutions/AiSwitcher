@@ -357,8 +357,10 @@ describe("DB-first reads in gateway mode (empty local disk)", () => {
     // Point AIS_GATEWAY_MEMBERS_DIR at a non-existent folder to prove ensureGatewayApps needs no local member store for SubQ.
     const prev = process.env.AIS_GATEWAY_MEMBERS_DIR;
     const prevNs = process.env.AIS_GATEWAY_APPS_NAMESPACE;
+    const prevProxyUrl = process.env.AIS_GATEWAY_PROXY_URL;
     process.env.AIS_GATEWAY_MEMBERS_DIR = join(membersDir, "does-not-exist");
     process.env.AIS_GATEWAY_APPS_NAMESPACE = "agents";
+    process.env.AIS_GATEWAY_PROXY_URL = "https://proxy.example.test";
     const apps = new Map<string, Record<string, unknown>>();
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -398,6 +400,8 @@ describe("DB-first reads in gateway mode (empty local disk)", () => {
       else process.env.AIS_GATEWAY_MEMBERS_DIR = prev;
       if (prevNs === undefined) delete process.env.AIS_GATEWAY_APPS_NAMESPACE;
       else process.env.AIS_GATEWAY_APPS_NAMESPACE = prevNs;
+      if (prevProxyUrl === undefined) delete process.env.AIS_GATEWAY_PROXY_URL;
+      else process.env.AIS_GATEWAY_PROXY_URL = prevProxyUrl;
     }
   });
 });
