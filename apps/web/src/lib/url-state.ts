@@ -8,9 +8,25 @@ export * from "./url-state-core";
 export type UrlStatePatch<S extends UrlSchema> = Partial<UrlState<S>> | ((current: UrlState<S>) => Partial<UrlState<S>>);
 
 /**
+ * The address with its list keys in canonical form (sorted, no repeats, no unknown items). Every other key stays as the user
+ * or a redirect wrote it, also when it equals its default: a value that is still valid is not this hook's to remove.
+ */
+function canonicalLists<S extends UrlSchema>(schema: S, state: UrlState<S>, params: URLSearchParams): URLSearchParams {
+  const written = writeUrlState(schema, state, params);
+  const out = new URLSearchParams(params);
+  for (const [key, field] of Object.entries(schema)) {
+    if (!Array.isArray(field.default)) continue;
+    const value = written.get(key);
+    if (value === null) out.delete(key);
+    else out.set(key, value);
+  }
+  return out;
+}
+
+/**
  * The state of a schema in the query string. `schema` must be a module constant.
- * With `canonical`, an address that is not the canonical form of its own state (an unknown list item, another order, a
- * value that equals its default) is rewritten once with history replace. Keys outside the schema stay.
+ * With `canonical`, an address whose list keys are not canonical (an unknown list item, another order, a repeat) is rewritten
+ * once with history replace. Other keys stay as written.
  */
 export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical?: boolean } = {}): [UrlState<S>, (patch: UrlStatePatch<S>) => void] {
   const canonical = options.canonical === true;
@@ -25,7 +41,7 @@ export function useUrlState<S extends UrlSchema>(schema: S, options: { canonical
   latest.current = text;
   useEffect(() => {
     if (!canonical) return;
-    const written = writeUrlState(schema, state, new URLSearchParams(text)).toString();
+    const written = canonicalLists(schema, state, new URLSearchParams(text)).toString();
     if (written !== text) setParams(new URLSearchParams(written), { replace: true });
   }, [canonical, schema, state, text, setParams]);
   const update = useCallback(
