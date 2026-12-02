@@ -2,6 +2,7 @@ import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { Admin, RevokedAppError, RotateDeliveryError, rotateApp, type GatewayCliDeps } from "../cli/gateway/apps.ts";
 import { runKubectl } from "../cli/gateway/kube-secret.ts";
 import { DEFAULT_RESERVE_PERCENT } from "../gateway/select.ts";
+import { CONSUMER_PATTERN, consumerOf } from "../gateway/types.ts";
 import { mapGatewayUsage } from "../gateway/usage-view.ts";
 import { HttpError } from "./types.ts";
 
@@ -33,6 +34,8 @@ export interface GatewayAppDto {
   /** What the gateway enforces: reservePercent, else DEFAULT_RESERVE_PERCENT. */
   effectiveReservePercent: number;
   state: "active" | "revoked";
+  /** The app group of this key (stored, else derived from the name). */
+  consumer: string;
   createdAt?: string;
   lastUsedAt?: string;
   tokens: GatewayAppTokenDto[];
@@ -41,10 +44,25 @@ export interface GatewayAppDto {
   usage7d: number | null;
 }
 
+/**
+ * One consumer (app group) with its keys. Usage is the sum of the keys' known figures; it is null only when every key's figure is null
+ * (the usage read failed). `lastUsedAt` is the newest key use, absent when no key was used. Revoked keys are listed but add no usage.
+ */
+export interface GatewayConsumerDto {
+  name: string;
+  keys: string[];
+  providers: string[];
+  usage1d: number | null;
+  usage7d: number | null;
+  lastUsedAt?: string;
+}
+
 export interface GatewayAppsView {
   /** False when this process has no gateway admin URL and token. */
   configured: boolean;
   apps: GatewayAppDto[];
+  /** The apps grouped by consumer, most used first (7 days), then by name. Same order rule on every client. */
+  consumers: GatewayConsumerDto[];
   defaultReservePercent: number;
   /** Short reason when the app list could not be read; never carries a token. */
   error?: string;
@@ -56,6 +74,7 @@ export interface GatewayAppPatch {
   reservePercent?: number | null;
   models?: string[] | null;
   dailyTokens?: number | null;
+  consumer?: string;
 }
 
 export interface GatewayRotateResult {
@@ -155,6 +174,7 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
     ...(reservePercent !== undefined ? { reservePercent } : {}),
     effectiveReservePercent: reservePercent ?? DEFAULT_RESERVE_PERCENT,
     state: r.state === "revoked" ? "revoked" : "active",
+    consumer: strOf(r.consumer) ?? consumerOf(r.name, strOf(r.provider) ?? ""),
     ...(strOf(r.createdAt) ? { createdAt: strOf(r.createdAt)! } : {}),
     ...(strOf(r.lastUsedAt) ? { lastUsedAt: strOf(r.lastUsedAt)! } : {}),
     tokens,
@@ -163,24 +183,46 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
   };
 }
 
+/** Groups the apps by consumer. See `GatewayConsumerDto` for the usage rule. */
+export function groupConsumers(apps: readonly GatewayAppDto[]): GatewayConsumerDto[] {
+  const byName = new Map<string, GatewayAppDto[]>();
+  for (const a of apps) byName.set(a.consumer, [...(byName.get(a.consumer) ?? []), a]);
+  const sum = (list: GatewayAppDto[], k: "usage1d" | "usage7d"): number | null => {
+    const known = list.map((a) => a[k]).filter((v): v is number => v !== null);
+    return known.length === 0 ? null : known.reduce((x, y) => x + y, 0);
+  };
+  const out: GatewayConsumerDto[] = [...byName].map(([name, list]) => {
+    const last = list.map((a) => a.lastUsedAt).filter((v): v is string => !!v).sort().pop();
+    return {
+      name,
+      keys: list.map((a) => a.name),
+      providers: [...new Set(list.map((a) => a.provider).filter(Boolean))].sort(),
+      usage1d: sum(list, "usage1d"),
+      usage7d: sum(list, "usage7d"),
+      ...(last ? { lastUsedAt: last } : {}),
+    };
+  });
+  return out.sort((a, b) => (b.usage7d ?? 0) - (a.usage7d ?? 0) || a.name.localeCompare(b.name));
+}
+
 /** Every app with its tokens' prefixes and 1/7-day usage. Failures come back as a short `error`, never thrown. */
 export async function loadGatewayApps(deps: GatewayAppsDeps = {}): Promise<GatewayAppsView> {
   const base = { defaultReservePercent: DEFAULT_RESERVE_PERCENT };
-  if (!(await gatewayAdminConfig(deps))) return { ...base, configured: false, apps: [] };
+  if (!(await gatewayAdminConfig(deps))) return { ...base, configured: false, apps: [], consumers: [] };
   const admin = await adminFor(deps);
   const usage = async (days: number): Promise<Map<string, number>> => {
     const { json } = await admin.call("GET", `/usage?days=${days}`);
     return new Map(mapGatewayUsage(json).map((u) => [u.app, u.tokens]));
   };
   const [apps, day, week] = await Promise.allSettled([admin.call("GET", "/apps"), usage(1), usage(7)]);
-  if (apps.status === "rejected") return { ...base, configured: true, apps: [], error: adminError(apps.reason).message };
+  if (apps.status === "rejected") return { ...base, configured: true, apps: [], consumers: [], error: adminError(apps.reason).message };
   const d = day.status === "fulfilled" ? day.value : undefined;
   const w = week.status === "fulfilled" ? week.value : undefined;
   const list = Array.isArray(apps.value.json.apps) ? apps.value.json.apps : [];
   const out = list.flatMap((a) => mapGatewayApp(a, d, w) ?? []);
   out.sort((a, b) => Number(a.state === "revoked") - Number(b.state === "revoked") || a.name.localeCompare(b.name));
   const failed = [day, week].find((x) => x.status === "rejected") as PromiseRejectedResult | undefined;
-  return { ...base, configured: true, apps: out, ...(failed ? { usageError: adminError(failed.reason).message } : {}) };
+  return { ...base, configured: true, apps: out, consumers: groupConsumers(out), ...(failed ? { usageError: adminError(failed.reason).message } : {}) };
 }
 
 /** Validates the editable fields of a console update; null clears a field. */
@@ -198,6 +240,11 @@ export function parseGatewayAppPatch(raw: unknown): GatewayAppPatch {
     if (v !== null && !(typeof v === "number" && Number.isInteger(v) && v > 0)) throw new HttpError(400, "dailyTokens must be a positive whole number, or null for no cap");
     patch.dailyTokens = v as number | null;
   }
+  if ("consumer" in r) {
+    const v = r.consumer;
+    if (!(typeof v === "string" && CONSUMER_PATTERN.test(v))) throw new HttpError(400, "consumer must be 1 to 64 lowercase letters, digits or -, starting with a letter or digit");
+    patch.consumer = v;
+  }
   if ("models" in r) {
     const v = r.models;
     if (v !== null && !(Array.isArray(v) && v.every((m) => typeof m === "string" && m.trim() !== ""))) throw new HttpError(400, "models must be a list of model ids, or null for any model");
@@ -212,7 +259,8 @@ export async function updateGatewayApp(name: string, patch: GatewayAppPatch, dep
   try {
     const { json: cur } = await admin.call("GET", `/apps/${checkName(name)}`);
     const body: Record<string, unknown> = { owner: cur.owner, namespace: cur.namespace, provider: cur.provider, style: cur.style, target: cur.target };
-    for (const k of ["models", "dailyTokens", "reservePercent"] as const) if (cur[k] !== undefined && cur[k] !== null) body[k] = cur[k];
+    for (const k of ["models", "dailyTokens", "reservePercent", "consumer"] as const) if (cur[k] !== undefined && cur[k] !== null) body[k] = cur[k];
+    if (patch.consumer !== undefined) body.consumer = patch.consumer;
     for (const k of ["models", "dailyTokens", "reservePercent"] as const) {
       if (!(k in patch)) continue;
       const v = patch[k];

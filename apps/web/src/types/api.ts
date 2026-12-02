@@ -555,6 +555,8 @@ export interface UsageResult {
 
 export interface GatewayAppUsage {
   app: string;
+  /** The app group of the key. */
+  consumer: string;
   provider: string;
   days: number;
   tokens: number;
@@ -586,6 +588,8 @@ export interface GatewayAppDto {
   reservePercent?: number;
   effectiveReservePercent: number;
   state: "active" | "revoked";
+  /** The app group of this key. */
+  consumer: string;
   createdAt?: string;
   lastUsedAt?: string;
   tokens: GatewayAppTokenDto[];
@@ -593,9 +597,20 @@ export interface GatewayAppDto {
   usage7d: number | null;
 }
 
+/** One consumer (app group). Usage sums the known key figures; null only when every key's figure is null. */
+export interface GatewayConsumerDto {
+  name: string;
+  keys: string[];
+  providers: string[];
+  usage1d: number | null;
+  usage7d: number | null;
+  lastUsedAt?: string;
+}
+
 export interface GatewayAppsResponse {
   configured: boolean;
   apps: GatewayAppDto[];
+  consumers: GatewayConsumerDto[];
   defaultReservePercent: number;
   error?: string;
   usageError?: string;
@@ -605,6 +620,7 @@ export interface GatewayAppPatch {
   reservePercent?: number | null;
   models?: string[] | null;
   dailyTokens?: number | null;
+  consumer?: string;
 }
 
 export interface GatewayRotateResult {

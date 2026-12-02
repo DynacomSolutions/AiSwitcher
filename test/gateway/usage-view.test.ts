@@ -29,7 +29,7 @@ describe("formatGatewayUsageSection", () => {
     expect(formatGatewayUsageSection({ configured: false, rows: [] })).toBe("");
   });
   test("table with a Gateway apps heading", () => {
-    const out = formatGatewayUsageSection({ configured: true, rows: [{ app: "e2e-claude", provider: "claude", days: 7, tokens: 1234 }] });
+    const out = formatGatewayUsageSection({ configured: true, rows: [{ app: "e2e-claude", consumer: "e2e", provider: "claude", days: 7, tokens: 1234 }] });
     expect(out).toContain("Gateway apps");
     expect(out).toContain("e2e-claude");
     expect(out).toContain("1,234");
@@ -67,7 +67,7 @@ describe("loadGatewayUsage", () => {
     }) as unknown as typeof fetch;
     const view = await loadGatewayUsage(3, { fetch: fake, secretsPath: secrets("AIS_GATEWAY_ADMIN_URL=http://x:1/\nAIS_GATEWAY_ADMIN_TOKEN=tok\n") });
     expect(seen).toEqual({ url: "http://x:1/usage?days=3", auth: "Bearer tok" });
-    expect(view.rows).toEqual([{ app: "a", provider: "claude", days: 3, tokens: 5 }]);
+    expect(view.rows).toEqual([{ app: "a", consumer: "a", provider: "claude", days: 3, tokens: 5 }]);
   });
   test("failures become a short error without the token", async () => {
     const path = secrets("AIS_GATEWAY_ADMIN_URL=http://x:1\nAIS_GATEWAY_ADMIN_TOKEN=sekrit\n");

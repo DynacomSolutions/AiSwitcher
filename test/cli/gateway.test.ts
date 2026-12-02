@@ -104,6 +104,14 @@ describe("ais gateway app add", () => {
     expect(calls).toHaveLength(0);
   });
 
+  test("--consumer is sent to the admin and checked first", async () => {
+    await run(`${ADD} --consumer=team-a`);
+    expect(calls.find((c) => c.method === "PUT")!.body).toMatchObject({ consumer: "team-a" });
+    calls.length = 0;
+    await expect(run(`${ADD} --consumer=Bad_Name`)).rejects.toThrow(/--consumer must be/);
+    expect(calls).toHaveLength(0);
+  });
+
   test("style required for kimi and zai", async () => {
     await expect(run("gateway app add b --namespace=shop --provider=kimi --pool")).rejects.toThrow(/--style is required for kimi/);
     await expect(run("gateway app add b --namespace=shop --provider=zai --pool")).rejects.toThrow(/--style is required for zai/);
