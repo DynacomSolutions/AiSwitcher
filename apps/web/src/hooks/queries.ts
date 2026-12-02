@@ -15,7 +15,6 @@ export const qk = {
   permissions: ["permissions"] as const,
   limits: ["limits"] as const,
   autoReset: ["auto-reset"] as const,
-  localModels: ["local-models"] as const,
   usage: ["usage"] as const,
   poolsUsage: ["pools-usage"] as const,
   browsers: ["browsers"] as const,
@@ -95,14 +94,6 @@ export function usePermissionsQuery() {
     queryKey: qk.permissions,
     queryFn: () => api.getPermissions(),
     refetchInterval: POLL.slow,
-  });
-}
-
-export function useLocalModelsQuery() {
-  return useQuery({
-    queryKey: qk.localModels,
-    queryFn: api.getLocalModels,
-    refetchInterval: POLL.registry,
   });
 }
 

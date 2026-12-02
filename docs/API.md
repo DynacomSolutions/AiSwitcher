@@ -388,9 +388,9 @@ suppresses the metadata writes only. `focused` mirrors herdr's own
 pane-focus flag (threaded from `herdr pane list`) and is the consumer-side
 highlight source for `aistui --overview`; at most one pane carries it.
 
-### Local models
+### Local models (TUI only)
 
-`GET /api/local-models` (read-only; same guard as every `/api` route)
+`GET /api/local-models` (read-only; read by the TUI only, the web console has no page for it; same guard as every `/api` route)
 
 ```jsonc
 {
