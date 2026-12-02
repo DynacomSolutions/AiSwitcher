@@ -242,9 +242,11 @@ describe("breakdown rollup child", () => {
 
   test("nice and ionice go in front of the command, each only when its binary exists", () => {
     const both = withLowPriority(["setsid", "ais"], (name) => `/usr/bin/${name}`);
-    expect(both).toEqual(["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "19", "setsid", "ais"]);
+    expect(both).toEqual(["/usr/bin/ionice", "-c3", "-t", "/usr/bin/nice", "-n", "19", "setsid", "ais"]);
     expect(withLowPriority(["ais"], (name) => (name === "nice" ? "/usr/bin/nice" : null))).toEqual(["/usr/bin/nice", "-n", "19", "ais"]);
     expect(withLowPriority(["ais"], () => null)).toEqual(["ais"]);
+    // ionice alone, with -t so a refused I/O class (a container without the right) does not stop the rollup.
+    expect(withLowPriority(["ais"], (name) => (name === "ionice" ? "/usr/bin/ionice" : null))).toEqual(["/usr/bin/ionice", "-c3", "-t", "ais"]);
   });
 
   test("the shared limiter keeps its plain FIFO behaviour: a held slot delays every later job in order", async () => {

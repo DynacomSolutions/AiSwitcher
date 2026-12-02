@@ -20,7 +20,7 @@ import {
 import { defaultOpencodeProfileDbPath } from "../cli/usage/opencode-usage.ts";
 import { requestStaleUsageBreakdowns, refreshQueuedUsageBreakdowns } from "../cli/usage/breakdown-snapshot.ts";
 import { runBreakdownQuery } from "../cli/usage/breakdown.ts";
-import { breakdownRollupBudgetMs } from "../cli/usage/breakdown-daily.ts";
+import { breakdownRollupBudgetMs, installRollupTermHandler } from "../cli/usage/breakdown-daily.ts";
 
 /** Child-process runner for expensive scans. Every scan executes in a fresh
  * `ais __scan_worker` child (same entrypoint trick as the web daemon:
@@ -570,7 +570,8 @@ let scanWorkersStopped = false;
 export function withLowPriority(args: string[], which: (name: string) => string | null = Bun.which): string[] {
   const prefix: string[] = [];
   const ionice = which("ionice");
-  if (ionice) prefix.push(ionice, "-c3");
+  // -t: go on when the kernel refuses the I/O class (a container without the right). A refused class must not stop the rollup.
+  if (ionice) prefix.push(ionice, "-c3", "-t");
   const nice = which("nice");
   if (nice) prefix.push(nice, "-n", "19");
   return [...prefix, ...args];
@@ -671,6 +672,8 @@ export async function runScanWorkerStdio(): Promise<void> {
     process.stdout.write(`${JSON.stringify({ ok: false, error: "invalid scan request", status: 400 })}\n`);
     return;
   }
+  // A planned stop of the rollup child must not look like a crash: it clears its attempt mark and lock first.
+  if (req.kind === "breakdownRollups") installRollupTermHandler();
   const result = await runScan(req);
   result.readerMetrics = sessionsReaderMetrics.drain();
   if (takeProbeFailed()) result.dbProbeFailed = true;
