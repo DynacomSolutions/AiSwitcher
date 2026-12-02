@@ -95,7 +95,7 @@ src/
                         zai's real binary is "crush", not "zai"
     herdr-bin.ts           resolveHerdrBinary(): AIS_HERDR_BIN override, then PATH,
                         then ~/.local/bin/herdr. Shared by the
-                        `ais herdr` wrapper; herdr is
+                        `ais herdr` wrapper and `ais upgrade`'s herdr row; herdr is
                         never bundled, vendored, or installed by ais
     release-assets.ts    the one release-download layer: platformKeyFrom/platformKey
                         ("<os>-<cpu>" mapping), downloadAsset/downloadAssetAtomic

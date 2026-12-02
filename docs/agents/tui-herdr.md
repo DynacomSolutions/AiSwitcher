@@ -32,16 +32,17 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 33
 
 The owner removed these on 2 Dec 2026: the console Herdr tab, the server
 endpoint `GET /api/herdr-bridge` and its scheduler, the Herdr tab titles set by
-the session sidecar and the Pi extension, the `herdr` row of `ais upgrade`, and
-the Herdr-driven `ais claude-swap continue` step. See `history.md`.
+the session sidecar and the Pi extension, the overview panel's bridge poll and
+highlight markers, and the Herdr-driven `ais claude-swap continue` step. See `history.md`.
 
 `ais herdr` and `apps/tui/src/herdr.rs` stay for now. The live image tty1 boot
 runs `exec /usr/bin/ais herdr` (`image/archiso/airootfs/etc/profile.d/ais-live-boot.sh`)
 and Herdr stays installed in the live image. In live mode the command only execs
-the raw herdr client. Outside live mode the right-hand overview panel no longer has
-a highlight source: it shows "no highlight source: bridge unreachable". An open
-owner question decides whether to cut `ais herdr` down to the raw launcher and drop
-the overview mode.
+the raw herdr client. Outside live mode the right-hand overview panel still works
+(cost, limit bars, resets, breach marker). It polls only `/api/limits`, `/api/usage`
+and `/api/spend-guard`, and it no longer marks which identities have open herdr
+panes. `ais upgrade` keeps its herdr row. An open owner question decides whether to
+cut `ais herdr` down to the raw launcher and drop the overview mode.
 
 ## `ais herdr` wrapper (2026-09-11, task-ais-herdr-wrapper)
 
@@ -51,9 +52,9 @@ REAL herdr client on the LEFT pane and `aistui --overview` on the RIGHT
 pane, landing focus on herdr. The overview is a MODE of aistui (same
 binary, `--overview` argv flag), not a second binary: a compact,
 width-responsive single screen (per identity: estimated cost, session/week
-(/month) limit bars, next reset, spend-guard breach marker) that highlights
-the identities whose herdr panes are open on the left, formerly driven by
-`/api/herdr-bridge` (removed; the panel now shows no highlights).
+(/month) limit bars, next reset, spend-guard breach marker). It once
+highlighted the identities whose herdr panes were open, driven by
+`/api/herdr-bridge`; the endpoint and the highlights were removed on 2 Dec 2026.
 
 - **herdr is never bundled, vendored, or installed by ais.** The wrapper
   only LOCATES the user's own binary through `resolveHerdrBinary()`
@@ -82,9 +83,8 @@ the identities whose herdr panes are open on the left, formerly driven by
   never-print-the-token discipline as everywhere else.
 - **Remote mode.** `--remote=<ssh-target>` runs `herdr --remote <target>`
   on the left (herdr's own documented form, verified against 0.8.2). The
-  right panel then defaults to LOCAL ais data with
-  `AIS_OVERVIEW_BRIDGE=off`: the local bridge describes LOCAL panes, which
-  are not the ones on screen, so highlighting from it would be fabricated.
+  right panel then defaults to LOCAL ais data and shows an
+  AIS_OVERVIEW_NOTE line that says so.
   `--remote-ais` additionally mirrors the remote machine's console: the
   hidden `ais __herdr_panel --remote=<target>` subcommand (running INSIDE
   the right pane, so the tunnel's lifetime is exactly the pane's) reads
@@ -94,6 +94,4 @@ the identities whose herdr panes are open on the left, formerly driven by
   console answers, and execs `aistui --overview` against it with the
   remote token. ANY failure (no server.json, ssh refused, tunnel dead)
   tears the tunnel down and falls back to the LOCAL console with
-  AIS_OVERVIEW_NOTE explaining it - the panel never fakes a remote view,
-  and the bridge stays off in that case for the same
-  wrong-highlight-source reason as above.
+  AIS_OVERVIEW_NOTE explaining it - the panel never fakes a remote view.

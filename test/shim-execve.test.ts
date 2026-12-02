@@ -2,6 +2,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// Static import: keeps run-wrapper.ts in this file's dependency closure, so the CI test selector
+// runs these process-level tests whenever the launch path changes. The shims run it as a subprocess.
+import "../src/shared/run-wrapper.ts";
 
 // End to end: a real shim entrypoint (bun run AND bun build --compile) against
 // a fake "real" CLI. After execve the fake must be a direct child of whoever

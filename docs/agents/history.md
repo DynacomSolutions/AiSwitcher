@@ -372,11 +372,12 @@ billing-plane APIs:
 
 - Removed: the console Herdr tab and its API client, `GET /api/herdr-bridge`
   with `src/server/herdr-bridge.ts`, Herdr tab titles (session sidecar and Pi
-  extension, `herdr-tab-title.ts`, `herdr-chat-source.ts`), the `herdr` row of
-  `ais upgrade`, and the Herdr-driven swap continue step
+  extension, `herdr-tab-title.ts`, `herdr-chat-source.ts`), the overview panel's bridge poll and highlight markers
+  (`AIS_OVERVIEW_BRIDGE`, `HerdrBridgeResponse`), and the Herdr-driven swap continue step
   (`src/identities/claude-swap-continue.ts`, `ais claude-swap continue`).
 - Kept: `ais herdr`, `src/shared/herdr-bin.ts` and the TUI Herdr mode. The live
   image tty1 boot runs `ais herdr`, and the live image keeps Herdr. The overview
-  panel shows "no highlight source" without the endpoint.
+  panel keeps cost, limits and breach markers but no longer highlights open panes.
 - Kept: the console idle-shutdown option (`idleShutdownMs`). `ais herdr` still uses it.
 - Kept: the local gateway unit `Before=herdr-host.service` lines.
+- Kept: the `herdr` row of `ais upgrade`. The owner scope did not name it.

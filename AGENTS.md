@@ -172,10 +172,12 @@ Console, reporting and credentials:
 - pi uses its shared single instance when no identity resolves; when active
   pools exist, an unresolved interactive launch offers the identity/pool picker.
   With no pools and no match it still omits `AI_PROFILE_SWITCHER_SESSION`.
-- herdr is never bundled or installed by ais. Herdr tab titles, the console
-  bridge and the swap continue step were removed on 2 Dec 2026 (owner decision).
-  `ais herdr` stays only because the live image tty1 boot runs it
-  (`docs/agents/tui-herdr.md`).
+- herdr is never bundled or installed by ais, and ais never kills or signals herdr
+  processes (except our own timed-out CLI client spawn). The `ais herdr` launcher
+  and its overview panel only start the user's herdr client; `ais upgrade` only
+  updates an installed herdr. The Herdr tab titles, console bridge and swap continue
+  step were removed on 2 Dec 2026 (owner decision). `ais herdr` stays because the
+  live image tty1 boot runs it (`docs/agents/tui-herdr.md`).
 - Secrets never reach argv, logs or output tails; identify credentials by
   fingerprint only. Never kill processes this project does not own; take no
   unrequested destructive action.
