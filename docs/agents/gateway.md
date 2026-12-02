@@ -1399,6 +1399,15 @@ The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for
   keeps its resume: the resume goes to the child itself, and the parent gets the child's real result when the child finishes. Only a
   provider-native subagent (made by the agent itself, creation source `provider`) loses the resume, because that resume would wake the parent.
 
+**Orphaned question cards (2 Dec 2026).** T3 can close an `elicitation/create` card (or a permission card) without a response and without
+`session/cancel`, for example when a delegated child ends while the card is open. agy then waits for the answer and rejects every later
+`session/prompt` with `-32603` ("the running prompt is waiting for a permission or question answer"). T3 shows only "Provider turn failed.",
+so the thread stays stuck. The relay option `cancelOrphanedAsks` (on for agy only) keeps each ask it passed to the client until the client
+answers it, sends `session/cancel` for the session, or the prompt ends. A new `session/prompt` for a session with unanswered asks first sends
+the agent `{"result":{"action":"cancel"}}` per elicitation (`{"result":{"outcome":{"outcome":"cancelled"}}}` per permission request), then
+`session/cancel`, then the prompt. The relay logs `acp-relay: cancelled orphaned elicitation <id> ... before new prompt`. A late client answer
+to a cancelled id is dropped (`fromClient` returns null).
+
 Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
 (`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
 the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.

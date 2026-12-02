@@ -659,3 +659,91 @@ describe("a usage limit shown as the final chat message (agy, board 24.507)", ()
     expect(limitTextAtEnd(undefined)).toBeUndefined();
   });
 });
+
+describe("asks the client never answers (agy, 2 Dec 2026)", () => {
+  const elicit = (id: number | string, sessionId = "s1") =>
+    JSON.stringify({ jsonrpc: "2.0", id, method: "elicitation/create", params: { sessionId, mode: "form", message: "SYNTHETIC_FIXTURE question", requestedSchema: { type: "object", properties: { q: { type: "string" } } } } });
+  const elicitAnswer = (id: number | string, action = "accept") => JSON.stringify({ jsonrpc: "2.0", id, result: { action, content: { q: "a" } } });
+  const cancelNote = (sessionId = "s1") => ({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+
+  function setup(opts: { cancelOrphanedAsks?: boolean } = {}) {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({ log: (l) => logs.push(l), toAgent: (l) => toAgent.push(l), ...(opts.cancelOrphanedAsks === false ? {} : { cancelOrphanedAsks: true }) });
+    return { r, toAgent, logs };
+  }
+
+  test("an unanswered elicitation is cancelled, with session/cancel, before the next prompt; the late answer is dropped", async () => {
+    const { r, toAgent, logs } = setup();
+    expect(r.fromClient(prompt(1))).toBeUndefined();
+    expect(await r.fromAgent(elicit("5"))).toEqual([elicit("5")]); // the client gets the card unchanged
+    expect(toAgent).toEqual([]);
+    // T3 closed the card without a response; the next message arrives.
+    expect(r.fromClient(prompt(2))).toBeUndefined(); // the prompt itself passes unchanged
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "5", result: { action: "cancel" } }, cancelNote()]);
+    expect(logs).toContain("acp-relay: cancelled orphaned elicitation 5 of session s1 before new prompt");
+    // A late answer to the cancelled id is dropped, once.
+    expect(r.fromClient(elicitAnswer("5"))).toBeNull();
+    expect(r.fromClient(elicitAnswer("5"))).toBeUndefined();
+    expect(toAgent.length).toBe(2);
+  });
+
+  test("an unanswered permission request is cancelled the same way", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(1));
+    await r.fromAgent(askPermission(9));
+    r.fromClient(prompt(2));
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: 9, result: { outcome: { outcome: "cancelled" } } }, cancelNote()]);
+    expect(r.fromClient(answer(9, "approve"))).toBeNull();
+  });
+
+  test("an ask the client answered is left alone: no cancel and no dropped line", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(1));
+    await r.fromAgent(elicit("5"));
+    expect(r.fromClient(elicitAnswer("5"))).toBeUndefined();
+    r.fromClient(prompt(2));
+    expect(toAgent).toEqual([]);
+  });
+
+  test("an ask of a finished prompt, or of a cancelled session, is not cancelled later", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(1));
+    await r.fromAgent(elicit("5"));
+    await r.fromAgent(endTurn(1));
+    r.fromClient(prompt(2));
+    expect(toAgent).toEqual([]);
+    await r.fromAgent(elicit("6"));
+    r.fromClient(JSON.stringify(cancelNote()));
+    r.fromClient(prompt(3));
+    expect(toAgent).toEqual([]);
+  });
+
+  test("asks are cancelled per session only", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(1, "a"));
+    await r.fromAgent(elicit("5", "a"));
+    r.fromClient(prompt(2, "b"));
+    expect(toAgent).toEqual([]);
+    r.fromClient(prompt(3, "a"));
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "5", result: { action: "cancel" } }, cancelNote("a")]);
+  });
+
+  test("an elicitation with no session id belongs to the only open prompt's session", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(1));
+    const noSession = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "elicitation/create", params: { mode: "form", message: "SYNTHETIC_FIXTURE" } });
+    await r.fromAgent(noSession);
+    r.fromClient(prompt(2));
+    expect(JSON.parse(toAgent[0]!)).toEqual({ jsonrpc: "2.0", id: 5, result: { action: "cancel" } });
+  });
+
+  test("without the option (every other agent) nothing is cancelled and no answer is dropped", async () => {
+    const { r, toAgent } = setup({ cancelOrphanedAsks: false });
+    r.fromClient(prompt(1));
+    await r.fromAgent(elicit("5"));
+    r.fromClient(prompt(2));
+    expect(toAgent).toEqual([]);
+    expect(r.fromClient(elicitAnswer("5"))).toBeUndefined();
+  });
+});
