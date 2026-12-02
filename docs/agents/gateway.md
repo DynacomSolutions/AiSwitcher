@@ -259,7 +259,7 @@ already holds the admin credential and uses the same token delivery as `ais gate
 
 - One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login). For
   each eligible identity it makes a pin app. For each provider with at least one eligible pool member it makes a pool app.
-  Gemini has no swap pools, so its pool app exists when at least one eligible login exists.
+  Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
 - Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
   codex login with a `login-revoked.json` marker for its current refresh token gets no app. A gemini login that is
   `blocked` (Google block) or `needs_signin` (dead refresh token) gets none (`src/identities/gemini-eligibility.ts`). A
@@ -659,12 +659,35 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   and gives the request to the next member (30 Nov 2026)
   (`loggedOut` is true, so `select.ts`, `models-union.ts` and the hold code treat it like a dead login). Other replicas and the
   keep-alive see the marker through the store. A later sign-in (a grant minted after the marker) ends it.
-- **Members.** Gemini has no CLI and no registry file. `loadRegistryFor("gemini")` lists the folders under
-  `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. The console
-  checks the name against the AIS registries at sign-in, and the pool member list uses the same eligibility rule
-  (`src/identities/gemini-eligibility.ts`): a name retired (or only a pool) in every registry that holds it, or held by no registry while at least one registry file exists (deleted), is retired here, and a
-  blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
+- **Members.** Gemini has no CLI. `loadRegistryFor("gemini")` lists the folders under
+  `<members root>/gemini/` that hold a grant (`listGeminiIdentities`), so the members are the identities that signed in. A Gemini
+  account is a name in the **Gemini account registry** (2 Dec 2026, see "Gemini account registry" below), never a name that a wrapped
+  tool registry holds. The console checks the name against that registry at sign-in, and the pool member list uses the same eligibility
+  rule (`src/identities/gemini-eligibility.ts`): a name that the registry holds retired, or that it does not hold while its file exists
+  (deleted), is retired here, and a blocked member is not listed (`geminiPoolMemberNames`). A Gemini app can pin one member or use all of them (`--pool`); a swap pool
   of the AIS registries does not apply, and an alias is not resolved (the sign-in stores the canonical name).
+- **Gemini account registry (owner decision, 2 Dec 2026).** The owner adds a new Gemini account in the Console (`POST
+  /api/gateway/identities/gemini`), signs it in on the Identities page, and it joins the derived `agent-pool`.
+  - **Where it lives: the gateway credential store only.** One row, path `.ais/gemini/identities.json`, kind `derived`, shape of every
+    registry (`{ version: 1, identities: [...], deleted?: [...] }`). The console writes it over the gateway admin API with a version check
+    (`editRegistry` in `src/server/gateway-identities.ts`, the same code as the claude and codex add). The first add makes the row (`expectedVersion: null`).
+    No host file, no file under the console host's AIS home. Kind `derived` is the reason: a host mirror (`fileStore`) keeps a `derived` row off the host
+    (`home-mirror.ts`), and `collectImportEntries` never names the path. A scratch replica (a gateway pod, the console pod) writes the row
+    into its own home (`aisGeminiRegistryPath`) so the eligibility rule can read it. Why not a tool registry row: Gemini has no wrapped tool, and a
+    name borrowed from another registry made "add a Gemini-only account" impossible. Why not a new table: the row reuses the encrypted
+    store, its compare-and-swap, its replica mirror and the `ais gateway store` tools, with no migration.
+  - **Eligibility reads only this registry** (`defaultGeminiRegistryPaths`). A live entry makes a login eligible. A retired entry, or a
+    name with no entry while the file exists, excludes it from the pool, the pin apps and the keep-alive. With no registry file at all
+    (a replica that has not yet received the row) nothing is excluded for being unknown, as before.
+  - **Migration (`migrateGeminiRegistry`, `src/server/gemini-registry-migrate.ts`).** Names that already hold a login (and every Google
+    block marker) join the row, so no current pool member drops out. The old rule decides each entry (`legacyGeminiRegistryPaths`, the wrapped
+    tools' registries): a name it excluded joins as `retired`, so the migration never makes an excluded login live. A name a tombstone
+    covers is skipped. Idempotent: an existing entry is never changed, and a run with nothing to add writes nothing. It runs at console start-up and
+    before each add. With no stored login it makes no store call.
+  - **Console.** Add (`POST /api/gateway/identities/gemini`; name rule `IDENTITY_NAME_PATTERN`; `agent-pool`, a taken name or alias, and a pool name are
+    refused), then the Google sign-in (`POST /api/auth/login`, tool `gemini`). A registry account with no login yet has an Auth row in state `missing`,
+    so its card offers the sign-in. Retire and delete go through the registry entry (`retired: true`, or removal); a console route for them is a later change.
+  - Tests: `test/gateway/gemini-account-registry.test.ts`, `test/web/gateway-identity.test.ts`.
 - **Pool entity (`agent-pool`, row 24.445).** Gemini has the pool app `agents-gemini` (made by `ensureGatewayApps`) but no registry, so
   no pool record existed and the pool showed nowhere. The pool is now derived, never stored: `src/identities/pool/gemini-pool.ts`
   (`GEMINI_POOL_NAME`, `geminiPoolRow`, `withGeminiPoolRow`). Its members are `geminiPoolMemberNames` (the same list the app serves). It is

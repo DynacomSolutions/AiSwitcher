@@ -4,6 +4,9 @@ import { HttpHomeStore, StoreApiError } from "../gateway/home-store-http.ts";
 import type { HomeFileMeta, HomeStoreClient } from "../gateway/home-store.ts";
 import { hostStoreConfig } from "../gateway/host-sync.ts";
 import { isValidIdentityKey } from "../identities/match.ts";
+import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
+import { aisGeminiRegistryPath } from "../shared/ais-home.ts";
+import { migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
 import { markAdded } from "../identities/tombstones.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, parseIdentitiesFile } from "../identities/store.ts";
@@ -21,13 +24,15 @@ import { HttpError } from "./types.ts";
  */
 
 /**
- * Wrapped tools only: adding a login slot writes the tool's registry row in the store, and only claude and codex have a
- * gateway-held registry the console may edit. Gemini is deliberately absent: it has no registry. Its login belongs to an account
- * name that another registry holds, and the Auth page signs it in (POST /api/auth/login with tool "gemini"), which creates its
- * member folder. The Identities page lists gemini as a read-only registry (src/server/registries.ts `GATEWAY_ONLY_READERS`).
+ * Adding a login slot writes a registry row in the store. Claude and codex have a gateway-held tool registry the console may edit.
+ * Gemini has no wrapped tool, so it has its own small registry (`aisGeminiRegistryPath`, src/identities/gemini-registry.ts): an add
+ * creates its row when the store holds none. The new name is then eligible, and the Auth page signs it in (POST /api/auth/login
+ * with tool "gemini"), which stores the grant and makes the account a member of the derived `agent-pool`. The Identities page
+ * still lists gemini as a read-only registry (src/server/registries.ts `GATEWAY_ONLY_READERS`): no edit, retire or delete route.
  */
-export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex"] as const;
+export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex", "gemini"] as const;
 export type GatewayIdentityTool = (typeof GATEWAY_IDENTITY_TOOLS)[number];
+type WrappedGatewayTool = Exclude<GatewayIdentityTool, "gemini">;
 
 export interface GatewayIdentityInput {
   name: string;
@@ -83,10 +88,28 @@ export function parseGatewayIdentityInput(raw: unknown): GatewayIdentityInput {
   return { name, label, ...(description ? { description } : {}), ...(pool ? { pool } : {}) };
 }
 
+/** Where a registry row sits in the store (home-relative path) and how to find it. */
+interface RegistrySpec {
+  /** Name of the registry in messages. */
+  label: string;
+  pattern: RegExp;
+  /** The row kind in the store. Gemini is `derived`: a host mirror never writes it, only scratch replicas do. */
+  kind: "registry" | "derived";
+  /** Gemini only: the row is made when the store holds none. */
+  create?: { path: string };
+}
+
+const escapeRegExp = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** The store path of a tool's registry, as the host mirror writes it (home-relative). */
-const registryRowPattern = (tool: GatewayIdentityTool): RegExp => {
+const registrySpec = (tool: GatewayIdentityTool): RegistrySpec => {
+  if (tool === "gemini") {
+    // Home-relative, as the host mirror and the import key the row (an empty home gives `.ais/gemini/identities.json`).
+    const path = aisGeminiRegistryPath("");
+    return { label: "gemini", kind: "derived", pattern: new RegExp(`(^|/)${escapeRegExp(path)}$`), create: { path } };
+  }
   const dir = basename(dirname(TOOL_CONFIGS[tool].identitiesJsonPath));
-  return new RegExp(`(^|/)${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/identities\\.json$`);
+  return { label: tool, kind: "registry", pattern: new RegExp(`(^|/)${escapeRegExp(dir)}/identities\\.json$`) };
 };
 
 /** Replaces the last path segment equal to `from` with `to`; undefined when no segment matches. */
@@ -98,7 +121,7 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
   return parts.join("/");
 }
 
-async function openStore(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps): Promise<{ store: NonNullable<GatewayIdentitiesDeps["store"]>; own: boolean }> {
+export async function openStore(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps): Promise<{ store: NonNullable<GatewayIdentitiesDeps["store"]>; own: boolean }> {
   if (deps.store) return { store: deps.store, own: false };
   const admin = await gatewayAdminConfig(deps).catch(() => undefined);
   if (!admin) throw new HttpError(503, "gateway admin is not configured on this console");
@@ -112,34 +135,39 @@ async function openStore(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps)
   return { store: new HttpHomeStore({ url: admin.url, token: admin.token, key, ...(deps.fetch ? { fetch: deps.fetch } : {}), warn: () => {} }), own: true };
 }
 
-async function editRegistry<Result>(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps, edit: (file: Record<string, unknown>) => { changed: boolean; result: Result }): Promise<Result & { registryVersion: number }> {
+export async function editRegistry<Result>(tool: GatewayIdentityTool, deps: GatewayIdentitiesDeps, edit: (file: Record<string, unknown>) => { changed: boolean; result: Result }): Promise<Result & { registryVersion: number }> {
   const { store, own } = await openStore(tool, deps);
   try {
     let metas: HomeFileMeta[];
-    let rows: Awaited<ReturnType<typeof store.get>>;
-    const pattern = registryRowPattern(tool);
+    let rows: Awaited<ReturnType<typeof store.get>> = [];
+    const spec = registrySpec(tool);
     try {
-      metas = (await store.list(0)).filter((m) => m.kind === "registry" && pattern.test(m.path));
-      if (metas.length === 0) throw new HttpError(404, `the gateway store holds no ${tool} registry`);
-      if (metas.length !== 1) throw new HttpError(409, `ambiguous ${tool} registry`);
-      rows = await store.get([metas[0]!.path]);
+      metas = (await store.list(0)).filter((m) => m.kind === spec.kind && spec.pattern.test(m.path));
+      if (metas.length === 0 && !spec.create) throw new HttpError(404, `the gateway store holds no ${tool} registry`);
+      if (metas.length > 1) throw new HttpError(409, `ambiguous ${tool} registry`);
+      if (metas.length === 1) rows = await store.get([metas[0]!.path]);
     } catch (e) {
       throw storeFailure(e);
     }
     const row = rows[0];
-    if (!row) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
+    // The Gemini registry starts as an empty file: the first add makes its row (only while no row exists).
+    if (!row && !(metas.length === 0 && spec.create)) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
     let file: Record<string, unknown>;
-    try {
-      file = JSON.parse(row.content.toString("utf8")) as Record<string, unknown>;
-      parseIdentitiesFile(file);
-    } catch {
-      throw new HttpError(502, `the ${tool} registry in the gateway store is not valid`);
+    if (row) {
+      try {
+        file = JSON.parse(row.content.toString("utf8")) as Record<string, unknown>;
+        parseIdentitiesFile(file);
+      } catch {
+        throw new HttpError(502, `the ${tool} registry in the gateway store is not valid`);
+      }
+    } else {
+      file = { version: 1, identities: [] };
     }
     const { changed, result } = edit(file);
-    if (!changed) return { ...result, registryVersion: row.version };
+    if (!changed) return { ...result, registryVersion: row?.version ?? 0 };
     let put: Awaited<ReturnType<typeof store.put>>;
     try {
-      put = await store.put(row.path, Buffer.from(`${JSON.stringify(file, null, 2)}\n`), { account: row.account ?? null, kind: "registry", expectedVersion: row.version });
+      put = await store.put(row?.path ?? spec.create!.path, Buffer.from(`${JSON.stringify(file, null, 2)}\n`), { account: row?.account ?? null, kind: spec.kind, expectedVersion: row ? row.version : null });
     } catch (e) {
       throw storeFailure(e);
     }
@@ -151,7 +179,8 @@ async function editRegistry<Result>(tool: GatewayIdentityTool, deps: GatewayIden
 }
 
 export async function addGatewayPoolMember(tool: string, poolName: string, identityName: string, deps: GatewayIdentitiesDeps = {}) {
-  if (!isTool(tool) || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
+  // Gemini has one derived pool (`agent-pool`) that no registry stores: a member joins it by signing in.
+  if (!isTool(tool) || tool === "gemini" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
   return editRegistry(tool, deps, (file) => {
     const identities = file.identities as Identity[];
     const pool = identities.find((entry) => entry.name === poolName);
@@ -172,9 +201,10 @@ export async function addGatewayPoolMember(tool: string, poolName: string, ident
  * the write (retry), 502 gateway store failed, 503 the console has no gateway admin or store key.
  */
 export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: GatewayIdentitiesDeps = {}): Promise<GatewayIdentityAddResult> {
-  if (!isTool(toolRaw)) throw new HttpError(400, `identities can be added for ${GATEWAY_IDENTITY_TOOLS.join(" and ")} only`);
-  const tool = toolRaw;
+  if (!isTool(toolRaw)) throw new HttpError(400, `identities can be added for ${GATEWAY_IDENTITY_TOOLS.join(", ")} only`);
   const input = parseGatewayIdentityInput(raw);
+  if (toolRaw === "gemini") return addGeminiAccount(input, deps);
+  const tool: WrappedGatewayTool = toolRaw;
   return editRegistry(tool, deps, (file) => {
     const identities = file.identities as Identity[];
     if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already an identity name or alias`);
@@ -205,6 +235,37 @@ export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: Ga
     if (pool && !pool.swapPool!.accounts.includes(input.name)) pool.swapPool!.accounts.push(input.name);
 
     return { changed: true, result: { tool, identity: entry, ...(pool ? { pool: pool.name } : {}) } };
+  });
+}
+
+/**
+ * Adds a Gemini (Google One AI) account to the Gemini account registry. The account joins the derived `agent-pool` after its first
+ * sign-in, so a pool name is refused, and so are `agent-pool` itself and any taken name or alias. The entry holds no credential.
+ */
+async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
+  // The check order is cheap first: a refused name never touches the store.
+  if (input.pool) throw new HttpError(400, `Gemini has one pool, "${GEMINI_POOL_NAME}": an account joins it when it signs in, so no pool can be named`);
+  if (input.name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; an account cannot use it`);
+  // Accounts that already hold a login join the registry first, so the new row never hides a current pool member.
+  // A failed migration refuses the add: the new row must never replace or drop an existing member.
+  try {
+    await migrateGeminiRegistry(deps);
+  } catch (e) {
+    throw storeFailure(e);
+  }
+  return editRegistry("gemini", deps, (file) => {
+    const identities = file.identities as Identity[];
+    if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a Gemini account name or alias`);
+    const entry: Identity = {
+      name: input.name,
+      label: input.label,
+      ...(input.description ? { description: input.description } : {}),
+      // A folder name only: Gemini keeps its grant in the member store, and the console reads that folder, never this value.
+      configDir: `~/.ais/gateway-members/gemini/${input.name}`,
+    };
+    markAdded(file as { deleted?: Array<{ name: string; at: number }> }, entry);
+    identities.push(entry);
+    return { changed: true, result: { tool: "gemini" as const, identity: entry } };
   });
 }
 

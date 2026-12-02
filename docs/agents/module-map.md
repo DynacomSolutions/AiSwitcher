@@ -26,7 +26,8 @@ src/
                              exchange/refresh, loadCodeAssist (fetch injectable; no client secret in the repo)
     gemini-grant.ts         the stored gemini grant (`<member store>/gemini/<identity>/antigravity.json`),
                              ensureFreshGeminiGrant (lock, 401 rule, invalid_grant and blocked markers); see provider-first.md
-    gemini-eligibility.ts   which names may hold a gemini login (live in a registry; retired or pool excluded)
+    gemini-eligibility.ts   which names may hold a gemini login (live in the Gemini account registry; retired or unknown excluded)
+    gemini-registry.ts      reads the Gemini account registry (a store row that replicas write to `.ais/gemini/identities.json`)
     chrome-profile.ts       resolveChromeProfile(): override > identity-default chain (see below)
     tool-configs.ts          CLAUDE_CONFIG/CODEX_CONFIG/GROK_CONFIG/KIMI_CONFIG/ZAI_CONFIG/
                              PI_CONFIG, the one source of truth for each tool's
@@ -264,6 +265,8 @@ src/
                             daily keep-alive; claude: 1h window, no keep-alive), loud failures with escalation, skip/revoked
                             state persisted under the console state dir, and
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
+    gateway-identities.ts  adds a login slot (claude, codex) or a Gemini account to a store registry row (compare-and-swap)
+    gemini-registry-migrate.ts  migrateGeminiRegistry: names that hold a login join the store-held Gemini registry (idempotent)
     gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
                             paste-back flow (PKCE, single use, 15 min), stores the grant
                             and pushes it to the credential store; Identities page rows

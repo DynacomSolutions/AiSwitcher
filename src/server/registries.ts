@@ -24,8 +24,9 @@ import { isCodexLoginMethod, type ToolConfig } from "../identities/types.ts";
 import { geminiPoolMemberNames, loadRegistryFor } from "../gateway/credentials.ts";
 import { GEMINI_POOL_NAME, geminiPoolIdentity } from "../identities/pool/gemini-pool.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
-import { memberStoreRoot } from "../identities/gateway-members.ts";
 import { classifyGeminiIdentity, type GeminiEligibility } from "../identities/gemini-eligibility.ts";
+import { listGeminiRegistered } from "../identities/gemini-registry.ts";
+import { memberDir, memberStoreRoot } from "../identities/gateway-members.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
 import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
 
@@ -71,7 +72,19 @@ export type GatewayOnlyReaders = Record<GatewayOnlyProvider, () => Promise<{ pat
 export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
   gemini: async () => {
     const root = memberStoreRoot();
-    return { path: join(root, "gemini"), file: await loadRegistryFor("gemini", root), poolMembers: await geminiPoolMemberNames(root).catch(() => undefined) };
+    const stored = await loadRegistryFor("gemini", root);
+    // An account the Console added is listed before its first sign-in, so its card can offer the sign-in. A signed-in account takes the
+    // label and description of its registry entry. Retired entries are not listed; a retired login stays listed as excluded.
+    const registered = await listGeminiRegistered().catch(() => []);
+    const byName = new Map(registered.map((r) => [r.name, r]));
+    const identities = stored.identities.map((i) => {
+      const r = byName.get(i.name);
+      return r ? { ...i, label: r.label, ...(r.description !== undefined ? { description: r.description } : {}) } : i;
+    });
+    for (const r of registered) {
+      if (!stored.identities.some((i) => i.name === r.name)) identities.push({ name: r.name, label: r.label, ...(r.description !== undefined ? { description: r.description } : {}), configDir: memberDir("gemini", r.name, root) });
+    }
+    return { path: join(root, "gemini"), file: { ...stored, identities }, poolMembers: await geminiPoolMemberNames(root).catch(() => undefined) };
   },
 };
 

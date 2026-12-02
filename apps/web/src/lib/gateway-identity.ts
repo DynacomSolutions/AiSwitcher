@@ -1,7 +1,13 @@
 import type { AddGatewayIdentityBody } from "../types/api";
 
-/** Tools the console can add a login slot for through the gateway store. Gemini is absent on purpose: it has no registry, and the Auth page signs it in (same list as the server). */
-export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex"] as const;
+/**
+ * Tools the console can add a login slot for through the gateway store (same list as the server). Gemini has no wrapped tool: its
+ * accounts live in a small registry of their own, and the new account joins the derived `agent-pool` when it signs in.
+ */
+export const GATEWAY_IDENTITY_TOOLS = ["claude", "codex", "gemini"] as const;
+
+/** The name of the derived Gemini pool. An account cannot use it (same rule as the server). */
+export const GEMINI_POOL_NAME = "agent-pool";
 
 /** Same grammar the server holds names to: lowercase letters, digits and single hyphens. */
 export const IDENTITY_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -19,10 +25,11 @@ export interface AddIdentityFormInput {
 }
 
 /** A short reason the form cannot be sent yet, or undefined when it can. */
-export function addIdentityProblem(input: AddIdentityFormInput, taken: readonly string[]): string | undefined {
+export function addIdentityProblem(input: AddIdentityFormInput, taken: readonly string[], tool?: string): string | undefined {
   const name = input.name.trim();
   if (!name) return "Enter a name.";
   if (!IDENTITY_NAME_PATTERN.test(name)) return "Use lowercase letters, digits and single hyphens only, for example identity-a.";
+  if (tool === "gemini" && name === GEMINI_POOL_NAME) return `"${GEMINI_POOL_NAME}" is the name of the Gemini pool.`;
   if (taken.includes(name)) return `"${name}" is already in use.`;
   return undefined;
 }
