@@ -233,7 +233,7 @@ interface SeenRequest { method: string; url: string; host?: string; auth?: strin
  * Runs account, model and other calls through the preload with the given base URL.
  * Every request is wired to one local server (createConnection), so the Host header shows where the call was aimed.
  */
-async function runBaseCase(baseUrl: string): Promise<SeenRequest[]> {
+async function runBaseCase(baseUrl: string, transport: "http" | "https" = "http"): Promise<SeenRequest[]> {
   const requests: SeenRequest[] = [];
   const server = createServer((request, response) => {
     requests.push({ method: request.method ?? "", url: request.url ?? "", host: request.headers.host?.replace(/:80$/, ""), auth: request.headers.authorization });
@@ -252,15 +252,17 @@ async function runBaseCase(baseUrl: string): Promise<SeenRequest[]> {
     await writeFile(join(config, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "aisg_SYNTHETIC_FIXTURE" } }));
     const preload = await installClaudeAccountPreload(root);
     const script = [
-      "const http = require('node:http'); const net = require('node:net');",
+      "const http = require('node:http'); const https = require('node:https'); const net = require('node:net');",
       `const createConnection = () => net.connect(${address.port}, '127.0.0.1');`,
-      "const call = (transport, options) => new Promise((resolve) => { const req = transport.request({ ...options, createConnection, method: 'GET' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }); req.on('error', () => resolve(0)); req.end(); });",
+      "const call = (transport, options) => new Promise((resolve) => { const req = transport.request({ ...options, createConnection, method: 'GET' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }); req.on('error', (error) => { console.error(error.code); resolve(0); }); req.end(); });",
       "const auth = { authorization: 'Bearer aisg_SYNTHETIC_FIXTURE' };",
+      // Claude Code's own HTTP client passes its https Agent with every call. That is the shape of a real request.
+      `const t = ${transport}; const extra = ${JSON.stringify(transport)} === 'https' ? { agent: new https.Agent() } : {};`,
       "(async () => {",
-      "  await call(http, { hostname: 'api.anthropic.com', path: '/api/oauth/profile?x=1', headers: auth });",
-      "  await call(http, { hostname: 'api.anthropic.com', path: '/api/oauth/usage', headers: auth });",
-      "  await call(http, { hostname: 'api.anthropic.com', path: '/v1/messages', headers: auth });",
-      "  await call(http, { hostname: 'other.example.test', path: '/api/oauth/profile', headers: auth });",
+      "  await call(t, { hostname: 'api.anthropic.com', path: '/api/oauth/profile?x=1', headers: auth, ...extra });",
+      "  await call(t, { hostname: 'api.anthropic.com', path: '/api/oauth/usage', headers: auth, ...extra });",
+      "  await call(t, { hostname: 'api.anthropic.com', path: '/v1/messages', headers: auth, ...extra });",
+      "  await call(t, { hostname: 'other.example.test', path: '/api/oauth/profile', headers: auth, ...extra });",
       "})().catch((error) => { console.error(error); process.exitCode = 1; });",
     ].join("\n");
     const child = Bun.spawn([process.execPath, "--preload", preload, "-e", script], {
@@ -289,6 +291,18 @@ test("accepts plain HTTP on a cluster service host and redirects only the accoun
       { method: "GET", url: "/api/oauth/profile", host: "other.example.test", auth: "Bearer aisg_SYNTHETIC_FIXTURE" },
     ]);
   }
+});
+
+test("redirects an https request that carries an https Agent to a plain HTTP cluster gateway", async () => {
+  // Claude Code 2.1.326 passes its https.Agent on every account call. Node refuses an https Agent for an http: request
+  // (ERR_INVALID_PROTOCOL), so the usage read never left the process and T3 showed "Could not read limits." on every node.
+  const requests = await runBaseCase("http://ais-gateway.dev.svc.cluster.local:47130/agent-app", "https");
+  const host = "ais-gateway.dev.svc.cluster.local:47130";
+  // The model call and the other host stay on native https: they try a TLS handshake with the plain test server and never arrive as http.
+  expect(requests).toEqual([
+    { method: "GET", url: "/agent-app/api/oauth/profile?x=1", host, auth: "Bearer aisg_SYNTHETIC_FIXTURE" },
+    { method: "GET", url: "/agent-app/api/oauth/usage", host, auth: "Bearer aisg_SYNTHETIC_FIXTURE" },
+  ]);
 });
 
 test("rejects plain HTTP on any other host, so the account calls stay native", async () => {

@@ -1165,6 +1165,12 @@ with the launcher. It redirects only the profile and plan-usage reads to the gat
 3. Claude must have `ANTHROPIC_BASE_URL` (environment or the folder `settings.json`) set to the in-cluster gateway app
    URL, and `CLAUDE_CONFIG_DIR/.credentials.json` must hold the `aisg_` app token as `claudeAiOauth.accessToken`.
 
+Claude Code passes its own `https.Agent` with every account call. The preload drops an `agent` whose protocol differs
+from the gateway URL's (a plain HTTP cluster gateway): Node throws `ERR_INVALID_PROTOCOL` for an HTTPS Agent on an
+`http:` request, and Claude Code then reports `rate_limits: null`. T3 Code shows that as "Could not read limits." on
+every Claude instance (2 Dec 2026, all six T3 nodes). `test/identities/claude-account-preload.test.ts` keeps a case
+with an HTTPS Agent against the cluster URL.
+
 The preload does nothing when `AIS_CLAUDE_ACCOUNT_PRELOAD` is not `1`, when the base URL is not accepted, or when the
 stored token does not start with `aisg_`. It removes its own marker and its own Bun option before child processes start.
 
