@@ -27,7 +27,7 @@ import { zaiAuthContent } from "../identities/zai-auth.ts";
 import { CliUsageError } from "../cli/errors.ts";
 import { BEDROCK_KEY_FILE, bedrockFingerprint, bedrockKeyContent, isBedrockApiKey, isBedrockIdentityName, isBedrockRegion, parseBedrockKey } from "../identities/bedrock-key.ts";
 import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
-import { subqKeyContent, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
+import { parseSubqKey, subqKeyContent, subqKeyFingerprint, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { checkUpdateBody, GATEWAY_ONLY_READERS, listRegistries, registryDtoOf, updateInputOf, type CreateBody, type UpdateBody } from "./registries.ts";
 import { HttpError, type AuthEntryDto, type RegistriesDto, type RegistryDto } from "./types.ts";
@@ -522,21 +522,33 @@ export async function gatewayMutateAlias(toolRaw: string, name: string, alias: s
 /* --------------------------------- reading -------------------------------- */
 
 /**
- * GET /api/identities in gateway mode: the registries come from the store rows, not from this pod's files, so a registry the console
- * just wrote is what the next read shows. A tool without a row is an empty registry. Gemini keeps its read-only member-store view
- * (the sign-ins), as outside gateway mode.
+ * Gateway-only providers whose account registries are `derived` rows in the PostgreSQL store (never on a pod's local disk).
+ * `listGatewayRegistries` reads these directly from the store alongside the wrapped tools instead of the disk `GATEWAY_ONLY_READERS`.
+ */
+const GATEWAY_STORE_ONLY_TOOLS = ["subq", "bedrock"] as const;
+const isGatewayStoreOnlyTool = (tool: string): boolean => (GATEWAY_STORE_ONLY_TOOLS as readonly string[]).includes(tool);
+
+/**
+ * GET /api/identities in gateway mode: the wrapped tool registries and the store-backed gateway-only registries (`subq`, `bedrock`)
+ * come from the store rows, not from this pod's files, so a registry the console just wrote is what the next read shows. A tool
+ * without a row is an empty registry. Gemini keeps its read-only member-store view (the sign-ins), as outside gateway mode.
  */
 export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Promise<RegistriesDto> {
+  const storeTools: readonly GatewayEditableTool[] = [...GATEWAY_REGISTRY_TOOLS, ...GATEWAY_STORE_ONLY_TOOLS];
   const registries = await withGatewayStore(deps, async (store) => {
     try {
-      const metas = (await store.list(0)).filter((m) => m.kind === "registry");
-      const wanted = GATEWAY_REGISTRY_TOOLS.map((tool) => ({ tool, meta: metas.find((m) => registryRowPattern(tool).test(m.path)) }));
+      const metas = (await store.list(0)).filter((m) => m.kind === "registry" || m.kind === "derived");
+      const wanted = storeTools.map((tool) => ({
+        tool,
+        meta: metas.find((m) => m.kind === registryKind(tool) && registryRowPattern(tool).test(m.path)),
+      }));
       const rows = await store.get(wanted.flatMap((w) => (w.meta ? [w.meta.path] : [])));
       return wanted.map(({ tool, meta }): RegistryDto => {
         const row = meta ? rows.find((r) => r.path === meta.path) : undefined;
         if (meta && !row) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
         const file = row ? parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))) : { version: 1 as const, identities: [] };
         const dto = registryDtoOf(tool, row?.path ?? registryStorePath(tool), file);
+        if (isGatewayStoreOnlyTool(tool)) dto.readOnly = true;
         // A folder on another machine: this console cannot check it.
         for (const identity of dto.identities) identity.configDirExists = true;
         return dto;
@@ -545,8 +557,13 @@ export async function listGatewayRegistries(deps: GatewayRegistryDeps = {}): Pro
       throw storeFailure(e);
     }
   });
-  const gatewayOnly = (await listRegistries([], { gatewayOnly: GATEWAY_ONLY_READERS })).registries;
-  return { registries: [...registries, ...gatewayOnly] };
+  const emptyReader = async () => ({ path: "", file: { version: 1 as const, identities: [] } });
+  const gatewayOnly = (await listRegistries([], { gatewayOnly: { ...GATEWAY_ONLY_READERS, subq: emptyReader, bedrock: emptyReader } })).registries.filter(
+    (r) => !isGatewayStoreOnlyTool(r.toolName),
+  );
+  const wrapped = registries.filter((r) => !isGatewayStoreOnlyTool(r.toolName));
+  const storeOnly = registries.filter((r) => isGatewayStoreOnlyTool(r.toolName));
+  return { registries: [...wrapped, ...gatewayOnly, ...storeOnly] };
 }
 
 /* ------------------------------- credentials ------------------------------ */
@@ -651,6 +668,51 @@ export async function gatewayWriteZaiKey(identityName: string, apiKey: string, d
     return zaiAuthContent(existing, apiKey);
   });
   return { ok: true };
+}
+
+/**
+ * Reads the SubQ registry row and each live identity's key row (`subqKeyRowPath`) from the PostgreSQL gateway store.
+ * Used by both `gatewaySubqAuthEntries` (GET /api/auth) and `subqCandidates` (ensureGatewayApps) in gateway mode.
+ */
+export async function readGatewaySubqState(deps: GatewayRegistryDeps = {}): Promise<{ file: IdentitiesFile; keys: Map<string, string> }> {
+  return withGatewayStore(deps, async (store) => {
+    const read = await readRegistry(store, SUBQ_PROVIDER, true);
+    const live = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool);
+    const paths = live.map((i) => subqKeyRowPath(i.name));
+    const rows = paths.length > 0 ? await store.get(paths) : [];
+    const byPath = new Map(rows.map((r) => [r.path, r] as const));
+    const keys = new Map<string, string>();
+    for (const identity of live) {
+      const row = byPath.get(subqKeyRowPath(identity.name));
+      if (!row || row.kind !== "login") continue;
+      const key = parseSubqKey(row.content.toString("utf8"));
+      if (key !== undefined) keys.set(identity.name, key);
+    }
+    return { file: read.file, keys };
+  });
+}
+
+/**
+ * The Auth page rows of the SubQ accounts, from the store: one row per registry account that is not retired. `ok` when its key row
+ * holds a non-empty API key (the detail names the key by fingerprint only), `missing` when the account has no key yet.
+ * A store that cannot be read gives no rows (the page must still load).
+ */
+export async function gatewaySubqAuthEntries(deps: GatewayRegistryDeps = {}): Promise<AuthEntryDto[]> {
+  try {
+    const { file, keys } = await readGatewaySubqState(deps);
+    const names = file.identities
+      .filter((i) => !isRetired(i) && !i.swapPool)
+      .map((i) => i.name)
+      .sort((a, b) => a.localeCompare(b));
+    return names.map((identity): AuthEntryDto => {
+      const key = keys.get(identity);
+      return key
+        ? { toolName: SUBQ_PROVIDER, identity, kind: "apikey", state: "ok", detail: `SubQ API key stored (${subqKeyFingerprint(key)})`, fixable: ["subq-key"] }
+        : { toolName: SUBQ_PROVIDER, identity, kind: "apikey", state: "missing", detail: "no SubQ API key yet: set it to let the gateway use this account", fixable: ["subq-key"] };
+    });
+  } catch {
+    return [];
+  }
 }
 
 /**
