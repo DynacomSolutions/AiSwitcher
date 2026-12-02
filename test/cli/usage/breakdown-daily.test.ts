@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collectIdentityBreakdown, type BreakdownCategory, type BreakdownDeps } from "../../../src/cli/usage/breakdown.ts";
@@ -7,7 +7,10 @@ import { dayKeyFormatter, refreshBreakdownRollups, refreshIdentityRollup, type R
 import { breakdownRollupKey, clearBreakdownRollupRequest, readBreakdownRollupRequests, requestBreakdownRollupFromPartition } from "../../../src/cli/usage/breakdown-rollup-requests.ts";
 import {
   acquireRollupLock,
+  breakdownRollupAttemptPath,
   breakdownRollupLockPath,
+  rollupTestHooks,
+  writeRollupAttempt,
   breakdownRollupPath,
   breakdownRollupShardDir,
   clearBreakdownRollupCache,
@@ -285,6 +288,47 @@ describe("an update costs only the files that changed", () => {
     expect(rollupCells(join(dir, "rollup"), "claude", identity()).out.get("conversation/conversation")!.input).toBe(100 + 10 + 200 + 5 + 1_000);
   });
 
+  test("a subtotal write that fails once leaves no wrong sum: the next run sums the shard again and equals a full rescan", async () => {
+    const dir = scratch();
+    const files = claudeFiles();
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    await refreshIdentityRollup("claude", identity(), deps);
+
+    files[FILE_A] = { ...files[FILE_A]!, fingerprint: "a2", lines: [...files[FILE_A]!.lines, claudeLine({ at: at(0, 10), input: 7, output: 3, id: "m9" })] };
+    let thrown = 0;
+    rollupTestHooks.beforeWrite = (path) => { if (path.endsWith(".sub.json") && thrown === 0) { thrown++; throw new Error("synthetic ENOSPC"); } };
+    try {
+      expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("failed");
+    } finally {
+      rollupTestHooks.beforeWrite = undefined;
+    }
+    expect(thrown).toBe(1);
+    // The shard on disk is new, its subtotal is old, the rollup still holds the old subtotal. The retry must not trust the subtotal.
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    const incremental = rollupCells(join(dir, "rollup"), "claude", identity()).out;
+    expect(incremental.get("conversation/conversation")!.input).toBe(100 + 10 + 200 + 5 + 1_000 + 7);
+
+    const fresh2 = scratch();
+    await refreshIdentityRollup("claude", identity(), { ...sourceDeps(files, fresh(), fresh2), rollupRoot: join(fresh2, "rollup"), zone: "UTC" });
+    expect(incremental).toEqual(rollupCells(join(fresh2, "rollup"), "claude", identity()).out);
+  });
+
+  test("a shard hash mismatch is found even when no source file of that shard changed again", async () => {
+    const dir = scratch();
+    const files = claudeFiles();
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    await refreshIdentityRollup("claude", identity(), deps);
+    const shardDir = breakdownRollupShardDir(join(dir, "rollup"), "claude", "fixture", CONFIG);
+    const subName = readdirSync(shardDir).find((name) => name.endsWith(".sub.json"))!;
+    const subPath = join(shardDir, subName);
+    const sub = JSON.parse(readFileSync(subPath, "utf8")) as { h: string };
+    writeFileSync(subPath, JSON.stringify({ ...sub, h: "stale-hash" }));
+    // Same fingerprints, a manifest that is behind: the shard is visited, its hash disagrees with the subtotal, and it is summed again.
+    rmSync(join(dir, "rollup", readdirSync(join(dir, "rollup")).find((name) => name.endsWith(".manifest.json"))!));
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    expect(JSON.parse(readFileSync(subPath, "utf8")).h).not.toBe("stale-hash");
+  });
+
   test("a one-file change on a big identity rewrites one shard, its subtotal, the rollup and the manifest, not the other shards", async () => {
     const dir = scratch();
     const files: Record<string, FakeFile> = {};
@@ -442,11 +486,20 @@ describe("collector", () => {
     const first = refreshBreakdownRollups(slow);
     await inside;
     // The first collector is inside target b (a is done, c is waiting). A second collector may take c but must skip b.
-    const second = await refreshBreakdownRollups({ ...slow, readLines: base.readLines });
+    const bAttempt = breakdownRollupAttemptPath(root, "claude", "b", `${CONFIG}-b`);
+    expect(existsSync(bAttempt)).toBe(true);
+    const secondReads: string[] = [];
+    const second = await refreshBreakdownRollups({ ...slow, readLines: base.readLines, onSourceFileRead: (path: string) => secondReads.push(path) });
+    // The second collector must not read target b at all, must not give it a strike, and must leave the first collector's mark alone.
+    expect(secondReads.some((path) => path.includes("config-b/"))).toBe(false);
     expect(second.deferred).toBeGreaterThanOrEqual(1);
+    expect(readRollupProgress(root).strikes).toEqual({});
+    expect(readRollupProgress(root).holdUntil).toEqual({});
+    expect(existsSync(bAttempt)).toBe(true);
     release();
     const done = await first;
     expect(done.updated + done.unchanged).toBeGreaterThanOrEqual(2);
+    expect(existsSync(bAttempt)).toBe(false);
     const third = await refreshBreakdownRollups({ ...slow, readLines: base.readLines });
     expect(third.failed).toBe(0);
     expect(readdirSync(root).filter((n) => /^[a-f0-9]{64}\.json$/u.test(n)).length).toBe(names.length);
@@ -460,12 +513,12 @@ describe("collector", () => {
     const poisonKey = breakdownRollupKey("claude", "poison", poisonTarget.identity.configDir);
     // What a SIGKILLed child leaves: the attempt mark, written before the work started.
     mkdirSync(root, { recursive: true });
-    writeRollupProgress(root, { checked: {}, strikes: {}, holdUntil: {}, attempt: { key: poisonKey, at: 1 } });
+    writeRollupAttempt(breakdownRollupAttemptPath(root, "claude", "poison", poisonTarget.identity.configDir));
     const order: string[] = [];
     const base = sourceDeps(files, fresh(), dir);
     const deps = {
       ...base,
-      readdir: (path: string) => { const m = /config-(a|b|poison)\/projects$/u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); return base.readdir!(path); },
+      onSourceFileRead: (path: string) => { const m = /config-(a|b|poison)\//u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); },
       rollupRoot: root,
       zone: "UTC",
       targets: async () => [poisonTarget, target("a"), target("b")],
@@ -475,7 +528,7 @@ describe("collector", () => {
     expect(summary.updated).toBe(2);
     expect(summary.deferred).toBe(1);
     const progress = readRollupProgress(root);
-    expect(progress.attempt).toBeUndefined();
+    expect(existsSync(breakdownRollupAttemptPath(root, "claude", "poison", poisonTarget.identity.configDir))).toBe(false);
     expect(progress.strikes[poisonKey]).toBe(1);
     expect(progress.holdUntil[poisonKey]).toBeGreaterThan(Date.now());
     expect(readRollupStatus(root).entries[poisonKey]!.failedSince).toBeDefined();
@@ -494,13 +547,13 @@ describe("collector", () => {
     writeFileSync(join(config, "projects", "p", "a.jsonl"), `${claudeLine({ at: at(2), input: 5, output: 0, id: "k1" })}\n`);
     const child = Bun.spawn(["bun", "run", join(import.meta.dir, "../../support/rollup-child.ts"), root, config, join(dir, "cache")], { stdout: "pipe", stderr: "pipe" });
     const started = Date.now();
-    while (!existsSync(join(root, "progress.json")) && Date.now() - started < 20_000) await Bun.sleep(50);
-    const progressText = existsSync(join(root, "progress.json")) ? readFileSync(join(root, "progress.json"), "utf8") : "";
-    expect(progressText).toContain("attempt");
+    const attemptFile = breakdownRollupAttemptPath(root, "claude", "killed", config);
+    while (!existsSync(attemptFile) && Date.now() - started < 20_000) await Bun.sleep(50);
+    expect(existsSync(attemptFile)).toBe(true);
     child.kill("SIGKILL");
     await child.exited;
     const killedKey = breakdownRollupKey("claude", "killed", config);
-    expect(readRollupProgress(root).attempt?.key).toBe(killedKey);
+    expect(existsSync(attemptFile)).toBe(true);
     // The next run strikes it, holds it back and still builds the healthy target.
     const healthy = join(dir, "healthy-config");
     mkdirSync(join(healthy, "projects", "p"), { recursive: true });
@@ -516,6 +569,46 @@ describe("collector", () => {
     expect(readRollupProgress(root).strikes[killedKey]).toBe(1);
     // The dead child's lock is stale (its pid is gone), so it never blocks a later run.
     expect(acquireRollupLock(breakdownRollupLockPath(root, "claude", "killed", config))).toBeDefined();
+  });
+
+  test("a child stopped with SIGTERM clears its attempt mark and lock: no strike and no failedSince on the next run", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const config = join(dir, "term-config");
+    mkdirSync(join(config, "projects", "p"), { recursive: true });
+    writeFileSync(join(config, "projects", "p", "a.jsonl"), `${claudeLine({ at: at(2), input: 5, output: 0, id: "t1" })}\n`);
+    const child = Bun.spawn(["bun", "run", join(import.meta.dir, "../../support/rollup-child.ts"), root, config, join(dir, "cache")], { stdout: "pipe", stderr: "pipe" });
+    const attemptFile = breakdownRollupAttemptPath(root, "claude", "killed", config);
+    const started = Date.now();
+    while (!existsSync(attemptFile) && Date.now() - started < 20_000) await Bun.sleep(50);
+    expect(existsSync(attemptFile)).toBe(true);
+    child.kill("SIGTERM");
+    await child.exited;
+    expect(existsSync(attemptFile)).toBe(false);
+    expect(existsSync(breakdownRollupLockPath(root, "claude", "killed", config))).toBe(false);
+    const killedKey = breakdownRollupKey("claude", "killed", config);
+    await refreshBreakdownRollups({
+      rollupRoot: root, zone: "UTC", projectionCacheDir: join(dir, "cache2"),
+      targets: async () => [{ toolName: "claude", identity: identity("killed", config) }],
+    });
+    expect(readRollupProgress(root).strikes[killedKey]).toBeUndefined();
+    expect(readRollupStatus(root).entries[killedKey]).toBeUndefined();
+  });
+
+  test("a partial run is progress: it clears an earlier strike and hold", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files: Record<string, FakeFile> = {};
+    for (let i = 0; i < 4; i++) files[`${CONFIG}-a/projects/p/f${i}.jsonl`] = { mtimeMs: NOW_MS, fingerprint: `f${i}`, lines: [claudeLine({ at: at(2), input: 1, output: 0, id: `m${i}` })] };
+    const aTarget = target("a");
+    const key = breakdownRollupKey("claude", "a", aTarget.identity.configDir);
+    mkdirSync(root, { recursive: true });
+    writeRollupProgress(root, { checked: {}, strikes: { [key]: 2 }, holdUntil: { [key]: 1 } });
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: root, zone: "UTC", rss: () => 10_000, maxRssBytes: 1, targets: async () => [aTarget] };
+    await refreshBreakdownRollups(deps);
+    const progress = readRollupProgress(root);
+    expect(progress.strikes[key]).toBeUndefined();
+    expect(progress.holdUntil[key]).toBeUndefined();
   });
 
   test("the child stops cleanly between files above the memory ceiling and resumes on the next call", async () => {
@@ -544,7 +637,7 @@ describe("collector", () => {
     requestBreakdownRollupFromPartition("target:claude:b", root);
     const deps = {
       ...base,
-      readdir: (path: string) => { const m = /config-(a|old|b)\/projects$/u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); return base.readdir!(path); },
+      onSourceFileRead: (path: string) => { const m = /config-(a|old|b)\//u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); },
       rollupRoot: root,
       zone: "UTC",
       targets: async () => [old, target("a"), target("b")],
@@ -570,6 +663,56 @@ describe("collector", () => {
     expect(readBreakdownRollupRequests(root)).toEqual([]);
   });
 
+  test("a session that moves from one target to another is counted once, not on both", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files: Record<string, FakeFile> = {
+      [`${CONFIG}-a/projects/p/sess-1.jsonl`]: { mtimeMs: NOW_MS, fingerprint: "s1", lines: [claudeLine({ at: at(2), input: 40, output: 0, id: "s1" })] },
+      [`${CONFIG}-b/projects/p/other.jsonl`]: { mtimeMs: NOW_MS, fingerprint: "o1", lines: [claudeLine({ at: at(2), input: 5, output: 0, id: "o1" })] },
+    };
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: root, zone: "UTC", targets: async () => [target("a"), target("b")] };
+    await refreshBreakdownRollups(deps);
+    const total = () => ["a", "b"].reduce((sum, name) => sum + (rollupCells(root, "claude", identity(name, `${CONFIG}-${name}`)).out.get("conversation/conversation")?.input ?? 0), 0);
+    expect(total()).toBe(45);
+
+    // The session file moves to target b (same name, same content).
+    delete files[`${CONFIG}-a/projects/p/sess-1.jsonl`];
+    files[`${CONFIG}-b/projects/p/sess-1.jsonl`] = { mtimeMs: NOW_MS, fingerprint: "s1b", lines: [claudeLine({ at: at(2), input: 40, output: 0, id: "s1" })] };
+    await refreshBreakdownRollups(deps);
+    // Target a keeps nothing for it any more: the session is a current file of target b.
+    expect(total()).toBe(45);
+    expect(rollupCells(root, "claude", identity("a", `${CONFIG}-a`)).out.get("conversation/conversation")).toBeUndefined();
+  });
+
+  test("a session archived to another folder of the same target (a deduped copy) is counted once", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files: Record<string, FakeFile> = {
+      [`${CONFIG}-a/projects/p/sess-2.jsonl`]: { mtimeMs: NOW_MS, fingerprint: "s2", lines: [claudeLine({ at: at(2), input: 40, output: 0, id: "s2" })] },
+    };
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: root, zone: "UTC", targets: async () => [target("a")] };
+    await refreshBreakdownRollups(deps);
+    delete files[`${CONFIG}-a/projects/p/sess-2.jsonl`];
+    files[`${CONFIG}-a/projects/archive/sess-2.jsonl`] = { mtimeMs: NOW_MS, fingerprint: "s2-copy", lines: [claudeLine({ at: at(2), input: 40, output: 0, id: "s2" })] };
+    await refreshBreakdownRollups(deps);
+    expect(rollupCells(root, "claude", identity("a", `${CONFIG}-a`)).out.get("conversation/conversation")!.input).toBe(40);
+  });
+
+  test("a deleted session that no current file replaces is still kept", async () => {
+    const dir = scratch();
+    const root = join(dir, "rollup");
+    const files: Record<string, FakeFile> = {
+      [`${CONFIG}-a/projects/p/gone.jsonl`]: { mtimeMs: NOW_MS, fingerprint: "g1", lines: [claudeLine({ at: at(2), input: 40, output: 0, id: "g" })] },
+      [`${CONFIG}-a/projects/p/live.jsonl`]: { mtimeMs: NOW_MS, fingerprint: "l1", lines: [claudeLine({ at: at(2), input: 2, output: 0, id: "l" })] },
+    };
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: root, zone: "UTC", targets: async () => [target("a")] };
+    await refreshBreakdownRollups(deps);
+    delete files[`${CONFIG}-a/projects/p/gone.jsonl`];
+    files[`${CONFIG}-a/projects/p/live.jsonl`]!.fingerprint = "l2";
+    await refreshBreakdownRollups(deps);
+    expect(rollupCells(root, "claude", identity("a", `${CONFIG}-a`)).out.get("conversation/conversation")!.input).toBe(42);
+  });
+
   test("a pool folder is its own target, a retired identity is built once at the lowest priority", async () => {
     const dir = scratch();
     const pool = target("team", { swapPool: { accounts: ["a"] } });
@@ -579,7 +722,7 @@ describe("collector", () => {
     const base = sourceDeps(files, fresh(), dir);
     const deps = {
       ...base,
-      readdir: (path: string) => { const m = /config-(a|team|old)\/projects$/u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); return base.readdir!(path); },
+      onSourceFileRead: (path: string) => { const m = /config-(a|team|old)\//u.exec(path); if (m && !order.includes(m[1]!)) order.push(m[1]!); },
       rollupRoot: join(dir, "rollup"),
       zone: "UTC",
       targets: async () => [old, pool, target("a")],
@@ -592,9 +735,11 @@ describe("collector", () => {
     const retired = readBreakdownRollup(breakdownRollupPath(join(dir, "rollup"), "claude", "old", old.identity.configDir))!.rollup;
     expect(retired.retired).toBe(true);
     // A second run does not check the retired target again within the hour.
-    order.length = 0;
+    const retiredKey = breakdownRollupKey("claude", "old", old.identity.configDir);
+    const checkedBefore = readRollupProgress(join(dir, "rollup")).checked[retiredKey];
+    expect(checkedBefore).toBeDefined();
     await refreshBreakdownRollups(deps);
-    expect(order.sort()).toEqual(["a", "team"]);
+    expect(readRollupProgress(join(dir, "rollup")).checked[retiredKey]).toBe(checkedBefore);
   });
 
   test("a source-dirty marker moves its identity to the front", async () => {
@@ -604,13 +749,14 @@ describe("collector", () => {
     const base = sourceDeps(files, fresh(), dir);
     const deps = {
       ...base,
-      readdir: (path: string) => { const m = /config-(a|b)\/projects$/u.exec(path); if (m) order.push(m[1]!); return base.readdir!(path); },
+      onSourceFileRead: (path: string) => { const m = /config-(a|b)\//u.exec(path); if (m) order.push(m[1]!); },
       rollupRoot: join(dir, "rollup"),
       zone: "UTC",
       targets: async () => [target("a"), target("b")],
     };
     await refreshBreakdownRollups(deps);
     order.length = 0;
+    for (const name of ["a", "b"]) files[`${CONFIG}-${name}/projects/p/f.jsonl`]!.fingerprint = `${name}2`;
     requestBreakdownRollupFromPartition("target:claude:b", join(dir, "rollup"));
     await refreshBreakdownRollups(deps);
     expect(order[0]).toBe("b");
@@ -765,9 +911,56 @@ describe("per-target lock", () => {
     writeFileSync(path, `${process.pid}:old`);
     const old = new Date(Date.now() - 3_600_000);
     utimesSync(path, old, old);
-    expect(acquireRollupLock(path, 15 * 60_000)).toBeDefined();
+    expect(acquireRollupLock(path, { staleMs: 15 * 60_000 })).toBeDefined();
     // Our own process is still running: nothing was signalled.
     expect(process.kill(process.pid, 0)).toBe(true);
+  });
+
+  test("a lock from another host, boot or pid namespace counts as live until the timeout, even when its pid does not exist here", () => {
+    const dir = scratch();
+    const path = join(dir, "env.lock");
+    const mine = { host: "host-one", boot: "boot-one", ns: "pid:[1]" };
+    const deadPid = 4_194_999;
+    for (const other of [{ ...mine, host: "host-two" }, { ...mine, boot: "boot-two" }, { ...mine, ns: "pid:[2]" }]) {
+      writeFileSync(path, JSON.stringify({ pid: deadPid, id: "x", env: other }));
+      expect(acquireRollupLock(path, { env: mine })).toBeUndefined();
+      expect(existsSync(path)).toBe(true);
+      // Past the timeout it is replaced.
+      const old = new Date(Date.now() - 3_600_000);
+      utimesSync(path, old, old);
+      const taken = acquireRollupLock(path, { env: mine });
+      expect(taken).toBeDefined();
+      taken!.release();
+    }
+    // The same host, boot and namespace with a dead pid is replaced at once.
+    writeFileSync(path, JSON.stringify({ pid: deadPid, id: "x", env: mine }));
+    expect(acquireRollupLock(path, { env: mine })).toBeDefined();
+  });
+
+  test("the lock file records pid, host, boot id and pid namespace", () => {
+    const dir = scratch();
+    const path = join(dir, "rec.lock");
+    const lock = acquireRollupLock(path, { env: { host: "h", boot: "b", ns: "n" } })!;
+    const record = JSON.parse(readFileSync(path, "utf8")) as { pid: number; env: { host: string; boot: string; ns: string } };
+    expect(record.pid).toBe(process.pid);
+    expect(record.env).toEqual({ host: "h", boot: "b", ns: "n" });
+    lock.release();
+  });
+
+  test("a stale takeover that claims a lock another collector just replaced puts it back and fails", () => {
+    const dir = scratch();
+    const path = join(dir, "race.lock");
+    const env = { host: "h", boot: "b", ns: "n" };
+    writeFileSync(path, JSON.stringify({ pid: 4_194_999, id: "dead", env }));
+    const fresh = JSON.stringify({ pid: process.pid, id: "winner", env });
+    const result = acquireRollupLock(path, {
+      env,
+      // After this collector judged the lock stale and before it claims it, another collector replaces it with a live one.
+      beforeClaim: () => { unlinkSync(path); writeFileSync(path, fresh); },
+    });
+    expect(result).toBeUndefined();
+    expect(readFileSync(path, "utf8")).toBe(fresh);
+    expect(readdirSync(dir).filter((name) => name.endsWith(".stale"))).toEqual([]);
   });
 
   test("two lock attempts at once give the lock to exactly one", () => {

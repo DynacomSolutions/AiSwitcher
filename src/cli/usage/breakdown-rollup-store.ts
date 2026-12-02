@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { breakdownRollupKey } from "./breakdown-rollup-requests.ts";
 
@@ -9,12 +10,15 @@ import { breakdownRollupKey } from "./breakdown-rollup-requests.ts";
  *   <key>.json         the served rollup of one target (columnar sums). Readers parse it. Rewritten when the sums change.
  *   <key>.d/<xx>.json      one shard (256, by the first two hex digits of the source key): the cells of its source files with a
  *                          fingerprint each. Collector only; only the shards that changed are rewritten.
- *   <key>.d/<xx>.sub.json  the pre-summed subtotal of one shard, with a revision. The served rollup records which revision it holds.
+ *   <key>.d/<xx>.sub.json  the pre-summed subtotal of one shard, with a revision and the hash of the shard text it was summed from. The
+ *                          served rollup records which revision it holds. A shard whose hash does not match is summed again.
  *   <key>.manifest.json    the fingerprint of every source file (current and retained), the zone and flags. Small: an
  *                          unchanged tick reads only this.
- *   <key>.lock             one collector per target at a time (owner pid, stale timeout; never signals the owner).
+ *   <key>.lock             one collector per target at a time (owner pid, host, boot id, pid namespace; stale timeout; never signals).
+ *   <key>.attempt          written by the collector that works on the target, removed when it stops (also on SIGTERM). One left
+ *                          behind with no live lock means the collector died mid-target.
  *   status.json        failures and files that lag behind, for readers. Rewritten only when its content changes.
- *   progress.json      when the collector last checked each target, the attempt in flight, strikes and holds. Collector only.
+ *   progress.json      when the collector last checked each target, strikes and holds. Collector only.
  *   requests/          coalesced refresh markers (breakdown-rollup-requests.ts).
  */
 
@@ -73,6 +77,13 @@ export function breakdownRollupLockPath(root: string, tool: string, identityName
   return join(root, `${breakdownRollupKey(tool, identityName, configDir)}.lock`);
 }
 
+export function breakdownRollupAttemptPath(root: string, tool: string, identityName: string, configDir: string): string {
+  return join(root, `${breakdownRollupKey(tool, identityName, configDir)}.attempt`);
+}
+
+/** Test seam: called before every atomic write with its path. A test makes a write throw by throwing here. */
+export const rollupTestHooks: { beforeWrite?: (path: string) => void } = {};
+
 /** Counts of atomic writes since the last reset, for tests and benchmarks. */
 export const rollupWriteStats = { files: 0, bytes: 0, paths: [] as string[] };
 export function resetRollupWriteStats(): void {
@@ -83,6 +94,7 @@ export function resetRollupWriteStats(): void {
 
 /** Atomic write: a temporary file named by this code, fsync, rename. */
 export function atomicWriteJson(path: string, value: unknown): void {
+  rollupTestHooks.beforeWrite?.(path);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(temporary, "wx", 0o600);
@@ -137,19 +149,65 @@ function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
+/** Where a process runs. Two processes share a pid space only when all three fields are equal. */
+export interface RollupOwnerEnv {
+  host: string;
+  /** Kernel boot id; "" where it cannot be read. */
+  boot: string;
+  /** Inode of the pid namespace; "" where it cannot be read. */
+  ns: string;
+}
+
+export function currentRollupEnv(): RollupOwnerEnv {
+  let boot = "";
+  let ns = "";
+  try { boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { /* not Linux, or hidden */ }
+  try { ns = readlinkSync("/proc/self/ns/pid"); } catch { /* not Linux, or hidden */ }
+  return { host: hostname(), boot, ns };
+}
+
+interface LockRecord { pid: number; id: string; env?: RollupOwnerEnv }
+
+/** The current JSON record, or the older `pid:uuid` text (written before the environment was recorded). */
+function parseLock(text: string): LockRecord | undefined {
+  try {
+    const value = JSON.parse(text) as Partial<LockRecord>;
+    if (typeof value.pid === "number" && typeof value.id === "string") return { pid: value.pid, id: value.id, ...(value.env ? { env: value.env } : {}) };
+  } catch { /* older format */ }
+  const pid = Number.parseInt(text.split(":")[0] ?? "", 10);
+  return Number.isFinite(pid) ? { pid, id: text } : undefined;
+}
+
+const sameEnv = (a: RollupOwnerEnv, b: RollupOwnerEnv): boolean => a.host === b.host && a.boot === b.boot && a.ns === b.ns;
+
 export interface RollupLock {
   /** Keeps the lock fresh. Call between files. */
   touch(): void;
   release(): void;
 }
 
+export interface RollupLockOptions {
+  staleMs?: number;
+  now?: number;
+  /** Test seam: this process's environment. */
+  env?: RollupOwnerEnv;
+  /** Test seam: called after the stale lock was read and before it is claimed. */
+  beforeClaim?: () => void;
+}
+
 /**
- * One collector per target. Created with O_EXCL and the owner's pid. A lock is stale when its owner pid is gone or when it was not
- * touched for `staleMs`; a stale lock is replaced. The owner is never signalled. Returns undefined when another live collector holds it.
+ * One collector per target. Created with O_EXCL; the file holds the owner's pid, host, boot id and pid namespace. A lock is stale when it
+ * was not touched for `staleMs`, or, only when the owner runs in this same host, boot and pid namespace, when its pid is gone. A lock
+ * from another host or namespace counts as live until the timeout (its pid means nothing here). A stale lock is claimed by a rename;
+ * if what the rename took is not what was judged stale (another collector replaced it in between), it is put back and the takeover
+ * fails. The owner is never signalled. Returns undefined when another live collector holds the lock.
  */
-export function acquireRollupLock(path: string, staleMs = ROLLUP_LOCK_STALE_MS, now = Date.now()): RollupLock | undefined {
+export function acquireRollupLock(path: string, options: RollupLockOptions = {}): RollupLock | undefined {
+  const staleMs = options.staleMs ?? ROLLUP_LOCK_STALE_MS;
+  const now = options.now ?? Date.now();
+  const env = options.env ?? currentRollupEnv();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const mine = `${process.pid}:${randomUUID()}`;
+  const mine = JSON.stringify({ pid: process.pid, id: randomUUID(), env } satisfies LockRecord);
   const create = (): boolean => {
     try {
       const fd = openSync(path, "wx", 0o600);
@@ -161,21 +219,48 @@ export function acquireRollupLock(path: string, staleMs = ROLLUP_LOCK_STALE_MS, 
     }
   };
   if (!create()) {
+    let judged: string | undefined;
     let stale = false;
     try {
-      const owner = Number.parseInt(readFileSync(path, "utf8").split(":")[0] ?? "", 10);
-      stale = !Number.isFinite(owner) || !pidAlive(owner) || now - statSync(path).mtimeMs > staleMs;
+      judged = readFileSync(path, "utf8");
+      const owner = parseLock(judged);
+      const timedOut = now - statSync(path).mtimeMs > staleMs;
+      // An older lock has no environment: its owner is assumed to be on this host.
+      const local = owner !== undefined && (owner.env === undefined || sameEnv(owner.env, env));
+      stale = owner === undefined || timedOut || (local && !pidAlive(owner.pid));
     } catch { stale = true; }
     if (!stale) return undefined;
-    // Replace through a rename: of two collectors that find the same stale lock, only one create wins afterwards.
+    options.beforeClaim?.();
     const claim = `${path}.${process.pid}.${randomUUID()}.stale`;
-    try { renameSync(path, claim); unlinkSync(claim); } catch { /* another collector replaced it first */ }
+    try { renameSync(path, claim); } catch { /* another collector replaced it first */ }
+    let claimed: string | undefined;
+    try { claimed = readFileSync(claim, "utf8"); } catch { claimed = undefined; }
+    if (claimed !== undefined && judged !== undefined && claimed !== judged) {
+      // We took a lock that is not the stale one: put it back, and leave the target to its owner.
+      try { linkSync(claim, path); } catch { /* a newer lock already exists: that one wins */ }
+      try { unlinkSync(claim); } catch { /* gone */ }
+      return undefined;
+    }
+    try { unlinkSync(claim); } catch { /* gone */ }
     if (!create()) return undefined;
   }
   return {
     touch() { try { const t = new Date(); utimesSync(path, t, t); } catch { /* lock replaced */ } },
     release() { try { if (readFileSync(path, "utf8") === mine) unlinkSync(path); } catch { /* already gone */ } },
   };
+}
+
+/* ----------------------------------- attempt mark ---------------------------------- */
+
+export function writeRollupAttempt(path: string): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, String(Date.now()), { mode: 0o600 });
+  } catch { /* a missing mark only costs the strike of a killed child */ }
+}
+
+export function clearRollupAttempt(path: string): void {
+  try { unlinkSync(path); } catch { /* none */ }
 }
 
 /* ------------------------------ file change marker ----------------------------- */
@@ -210,40 +295,59 @@ function validRollup(value: unknown): value is BreakdownRollup {
  * and the response arrays built from a rollup. The bound counts heap, not file size. */
 export const PARSED_HEAP_FACTOR = 2;
 
-/** Parsed rollups kept for readers, evicted least recently used first once their file bytes pass `maxBytes`. */
+/** Parsed rollups and recent built answers kept for readers, evicted least recently used first once their bytes pass `maxBytes`. */
 export class RollupCache {
-  private readonly entries = new Map<string, RollupFile>();
+  private readonly entries = new Map<string, { rev: string; bytes: number; value: unknown }>();
   private total = 0;
 
   constructor(public maxBytes: number) {}
 
-  get(path: string, rev: string): RollupFile | undefined {
-    const hit = this.entries.get(path);
+  private lookup(key: string, rev: string): unknown {
+    const hit = this.entries.get(key);
     if (!hit) return undefined;
-    if (hit.rev !== rev) { this.drop(path); return undefined; }
-    this.entries.delete(path);
-    this.entries.set(path, hit);
-    return hit;
+    if (hit.rev !== rev) { this.drop(key); return undefined; }
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit.value;
   }
 
-  set(path: string, file: RollupFile): void {
-    this.drop(path);
-    if (file.bytes > this.maxBytes) return;
-    this.entries.set(path, file);
-    this.total += file.bytes;
+  private store(key: string, rev: string, bytes: number, value: unknown): void {
+    this.drop(key);
+    if (bytes > this.maxBytes) return;
+    this.entries.set(key, { rev, bytes, value });
+    this.total += bytes;
     for (const [oldest, entry] of this.entries) {
       if (this.total <= this.maxBytes) break;
-      if (oldest === path) continue;
+      if (oldest === key) continue;
       this.entries.delete(oldest);
       this.total -= entry.bytes;
     }
   }
 
-  drop(path: string): void {
-    const entry = this.entries.get(path);
-    if (!entry) return;
-    this.entries.delete(path);
-    this.total -= entry.bytes;
+  get(path: string, rev: string): RollupFile | undefined {
+    return this.lookup(`file:${path}`, rev) as RollupFile | undefined;
+  }
+
+  set(path: string, file: RollupFile): void {
+    this.store(`file:${path}`, file.rev, file.bytes, file);
+  }
+
+  /** A built series answer by its ETag. Counted inside the same bound as the parsed rollups. */
+  getBody<T>(etag: string): T | undefined {
+    return this.lookup(`body:${etag}`, etag) as T | undefined;
+  }
+
+  setBody(etag: string, bytes: number, body: unknown): void {
+    this.store(`body:${etag}`, etag, bytes, body);
+  }
+
+  drop(key: string): void {
+    for (const name of [key, `file:${key}`]) {
+      const entry = this.entries.get(name);
+      if (!entry) continue;
+      this.entries.delete(name);
+      this.total -= entry.bytes;
+    }
   }
 
   clear(): void {
@@ -345,8 +449,6 @@ const progressPath = (root: string): string => join(root, "progress.json");
 export interface RollupProgress {
   /** key -> ms of the last check of that target. */
   checked: Record<string, number>;
-  /** Written before a target does work, removed when it finishes. A child killed mid-target leaves it behind. */
-  attempt?: { key: string; at: number };
   /** key -> consecutive attempts that did not finish. */
   strikes: Record<string, number>;
   /** key -> ms before which the target is not tried again. */
@@ -357,8 +459,7 @@ export function readRollupProgress(root: string): RollupProgress {
   try {
     const value = JSON.parse(readFileSync(progressPath(root), "utf8")) as Partial<RollupProgress>;
     const object = (x: unknown): Record<string, number> => (x && typeof x === "object" ? (x as Record<string, number>) : {});
-    const attempt = value.attempt && typeof value.attempt.key === "string" && typeof value.attempt.at === "number" ? value.attempt : undefined;
-    return { checked: object(value.checked), ...(attempt ? { attempt } : {}), strikes: object(value.strikes), holdUntil: object(value.holdUntil) };
+    return { checked: object(value.checked), strikes: object(value.strikes), holdUntil: object(value.holdUntil) };
   } catch {
     return { checked: {}, strikes: {}, holdUntil: {} };
   }
