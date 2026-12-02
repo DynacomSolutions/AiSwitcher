@@ -13,7 +13,7 @@ import type { Account, PoolModel, SectionState } from "@/features/accounts/model
 import { IDENTITIES_PATH } from "@/features/accounts/paths";
 import { PoolAutoReset, PoolSummaryBlock } from "@/features/accounts/pool-parts";
 import { PoolResetReviewSection } from "@/features/accounts/pool-reset-review";
-import { CARD_GRID } from "@/features/accounts/views";
+import { PANEL_CARD_GRID } from "@/features/accounts/views";
 
 export function BackToIdentities({ search, linkRef }: { search: string; linkRef?: React.Ref<HTMLAnchorElement> }) {
   return (
@@ -100,7 +100,7 @@ export function PoolDetail({ pool, sections, poolState, search, backRef }: {
       <PoolResetReviewSection tool={pool.provider} pool={pool.name} fallbackFocus={backRef} />
       <PoolSummaryBlock pool={pool} state={poolState} />
       {pool.members.length > 0 ? (
-        <div className={CARD_GRID}>
+        <div className={PANEL_CARD_GRID} data-slot="pool-member-grid">
           {pool.members.map((m) => (
             <AccountCard key={m.key} account={m} sections={sections} search={search} />
           ))}

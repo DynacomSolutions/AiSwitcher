@@ -20,6 +20,12 @@ import { autoResetProviderFor } from "@/lib/auto-reset";
 import type { AutoResetResponse } from "@/types/api";
 
 /** One grid for every card list, so a skeleton and the loaded list have the same columns. */
+/**
+ * The card grid of a side panel. The columns follow the width of the panel, never the window: a card is never narrower than
+ * 18rem, so a name, its icons and a window label always have room.
+ */
+export const PANEL_CARD_GRID = "grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] gap-grid";
+
 export const CARD_GRID = "grid grid-cols-1 gap-grid md:grid-cols-2 xl:grid-cols-3";
 
 export interface ViewProps {

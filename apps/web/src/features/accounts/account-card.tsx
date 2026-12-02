@@ -313,13 +313,13 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             ) : nameLink ? (
               <Link
                 to={{ pathname: accountPath(account.provider, account.name), search }}
-                className="w-0 min-w-16 grow break-words font-medium underline-offset-4 hover:underline"
+                className="min-w-0 grow truncate font-medium underline-offset-4 hover:underline"
                 title={account.name}
               >
                 {account.name}
               </Link>
             ) : (
-              <span className="w-0 min-w-16 grow break-words font-medium" title={account.name}>{account.name}</span>
+              <span className="min-w-0 grow truncate font-medium" title={account.name}>{account.name}</span>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">

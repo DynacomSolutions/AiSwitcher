@@ -35,6 +35,11 @@ export function parseAccountRoute(splat: string | undefined): AccountRoute {
   return { kind: "list" };
 }
 
+/** The view the page shows behind a detail. A pool address always sits on the Pools view; others keep the chosen view. */
+export function viewBehindDetail<V extends string>(route: AccountRoute, chosen: V): V | "pools" {
+  return route.kind === "pool" ? "pools" : chosen;
+}
+
 /** The provider a legacy Limits tab named, as a tool name. The old tabs used upstream provider names. */
 const LEGACY_PROVIDER: Record<string, string> = { anthropic: "claude", openai: "codex", xai: "grok", google: "gemini", "aws-bedrock": "codex" };
 /** The tool name of a provider name from an old link (`openai` is `codex`). A tool name stays as it is. */
