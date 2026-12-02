@@ -369,13 +369,14 @@ src/
                                row, output split evenly across a turn's tool calls) and
                                explicit unavailable results for tools without per-call
                                local data; see the case study below before touching
-      breakdown-daily.ts        per-file daily cells (parts file), manifest and the per-target rollup under
-                               <cache>/usage/breakdown-daily/; refreshIdentityRollup() re-parses only
-                               changed files; refreshBreakdownRollups() is the collector entry (runs in the
-                               breakdownRollups scan child, time budget, resumable); day zone =
-                               usageDayZone() (Tokscale's pinned zone, else local)
+      breakdown-daily.ts        sharded per-file daily cells (256 shards + subtotals), manifest and the
+                               per-target rollup under <cache>/usage/breakdown-daily/;
+                               refreshIdentityRollup() re-parses only changed files and rewrites only their
+                               shards; removed sources are retained; refreshBreakdownRollups() is the
+                               collector entry (breakdownRollups scan child: time and memory budget,
+                               attempt mark, strikes, per-target lock); day zone = usageDayZone()
       breakdown-rollup-store.ts rollup types, atomic writes, temp cleanup, fileRev, byte-bounded RollupCache,
-                               status.json (stale, failed) and progress.json
+                               per-target lock, status.json (stale, failed) and progress.json
       breakdown-rollup-requests.ts  rollup root, key, and coalesced refresh markers (source-dirty
                                partitions and series reads leave them; the collector takes them)
       breakdown-series.ts       reader behind GET /api/usage/breakdown/series: selection (identity,

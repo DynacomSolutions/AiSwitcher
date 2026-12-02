@@ -1085,6 +1085,7 @@ in `notes`. Rows name their target through the `identity` column (index into
       "members": ["..."],               // pool only
       "state": "ready",                 // ready | stale | building | missing
       "generatedAt": "...", "filesRead": 41,
+      "filesRetained": 3,               // source files that are gone but still count (see below)
       "retired": true,                  // only for a retired identity
       "staleSince": "...", "filesBehind": 2,   // stale only
       "failedSince": "...",             // missing only
@@ -1121,8 +1122,18 @@ one coalesced marker for the collector. Retired targets are built too, at the
 lowest priority, and only read again when their files change. `missing` has no
 rollup and its build failed (`failedSince`).
 
+Recorded usage is never lost: a source transcript that no longer exists (Claude
+deletes old ones after `cleanupPeriodDays`) KEEPS its contribution to the rollup
+and is never read again (`filesRetained`). A source that is replaced (same path,
+new content) updates its own cells. A file that moved to a new path with the same
+device, inode, size and mtime replaces its retained entry. So an all-time answer
+never shrinks. After a zone change the retained cells keep the day keys of the
+old zone, because their events are gone.
+
 Size cap: an answer holds at most 100,000 rows. Past that the days coarsen to
-weeks, then months (`grain`, `days` then hold the first day of each bucket). If
+weeks (Monday start), then months (`grain`, `days` then hold the first day of each
+bucket). A week or month bucket can start before `from`: it holds only the days
+inside the range, but its label is the first day of the bucket. If
 months still pass the cap, the most expensive rows are kept and `truncated` is
 true. `totals` always cover everything in range.
 

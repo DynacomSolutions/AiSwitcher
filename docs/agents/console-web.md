@@ -198,7 +198,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `ready|stale|building|missing`; `status.json` in the rollup folder carries stale and failed marks. Answers are capped at
   100,000 rows (coarser grain, then `truncated`). The answer has an `ETag` and honours `If-None-Match`. The `usage-breakdown`
   console topic (file stats only, 20 s) fires when a rollup or the status file is rewritten, so the page revalidates the series
-  instead of polling. The rollup refresh runs in a low-priority scan child, not in this process. The web page still reads the
+  instead of polling. The rollup refresh runs in its own background scan child (own slot outside the shared limiter, nice and ionice), not in this process. The series request itself reads rollup files synchronously in this process (measured in `usage-tokscale.md`: 21 ms for a 10,000 file identity, about 0.5 s for 20 identities cold); repeats are served from a small cache by ETag. Sources that no longer exist keep their contribution, so all time never shrinks. The web page still reads the
   old endpoint until the redesign page change lands; `apps/web/src/types/api.ts` only mirrors the new response type. Tests of
   this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
   `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.

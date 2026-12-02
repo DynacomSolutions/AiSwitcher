@@ -366,46 +366,74 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   series (follow-up). The new path: `breakdown.ts` exports the attribution walk
   (`attributeClaudeEvents`, `attributeCodexEvents` over an `AttributionSink`),
   so the query accumulator and the daily accumulator share ONE rule.
-  `breakdown-daily.ts` keeps three files per target under
-  `<cache>/usage/breakdown-daily/`: `<key>.parts.json` (the day cells of each
-  source file with its fingerprint; collector only), `<key>.manifest.json`
-  (file fingerprints, zone, flags; an unchanged tick reads only this and stats
-  the sources) and `<key>.json` (the served columnar sum). A change re-reads and
-  re-parses ONLY changed, new and removed files: events come from the projection
-  cache when its fingerprint matches (`projectSourceFile`), the other files'
-  cells come from the parts file. The rollup is written first, then the parts,
-  then the manifest, so a crash only costs a recompute. A moving file (changed
-  during both reads) never fails the target: its second read is used uncached
-  and it counts as "behind"; an unreadable file keeps its last cells. Both show
-  as `stale` through `status.json`. Targets are every claude and codex
-  identity AND every swap pool folder (pooled sessions land in the pool folder
-  and are counted on the pool, never split per member), retired identities
-  included at the lowest priority (checked at most hourly; reading local files
-  is not a live probe). Cost is priced per (day, kind, name, model) cell at
-  rollup time, an ESTIMATE like everything else here. DAY KEYS follow the usage
-  snapshot zone rule (`usageDayZone()`: Tokscale's pinned `bucketTimezone`, else
-  local); a zone change recomputes from the projection cache. Where it runs: the
-  collector tick starts ONE `__scan_worker` child (`breakdownRollups`) at low
-  priority, never in the server event loop. The child has a time budget
-  (`AIS_BREAKDOWN_ROLLUP_BUDGET_MS`, default 45 s) and a hard deadline (budget
-  plus 3 minutes); it works one target at a time, ordered by source-dirty
-  markers, then targets with no rollup, then least recently checked
-  (`progress.json`), and resumes on the next tick. `ConcurrencyLimiter` has a low
-  lane: limits, sessions, tree and usage jobs queued behind a rollup child wait
-  for that one job only, and a low job that waited 10 minutes goes first so it
-  cannot starve. A source-dirty event leaves a coalesced marker in
-  `<root>/requests/` (`breakdown-rollup-requests.ts`). `breakdown-series.ts` is
-  the reader behind `GET /api/usage/breakdown/series`: rollup files only, never
-  a scan, parsed rollups in a byte-bounded LRU (`AIS_BREAKDOWN_ROLLUP_CACHE_MB`,
-  default 64). Temporary files this code names (`<key>.json.<pid>.<uuid>.tmp`
-  and the same for parts, manifest, status, progress) older than an hour are
-  removed on each tick, in the rollup folder only. For Codex at the window
-  edge the rollup gives output to the tool where the old query gives it to the
-  conversation (see `docs/API.md`). Junk model ids fold under
-  `(no model reported)` (`src/shared/model-id.ts`) in the rollup as everywhere.
-  Benchmark: `bun run scripts/bench-breakdown-rollup.ts --dir=<scratch>`
-  (500 files, 20 identities, 12 months; `--files=10000 --identities=1 --lines=100
-  --old=0` for one huge identity); it is not part of `bun test`.
+  **Files.** `breakdown-daily.ts` keeps, per target, under
+  `<cache>/usage/breakdown-daily/`: 256 SHARDS `<key>.d/<xx>.json` (the day cells
+  of the source files whose key starts with `xx`, one fingerprint each; collector
+  only), a pre-summed subtotal `<key>.d/<xx>.sub.json` per shard,
+  `<key>.manifest.json` (fingerprint of every current and retained source, zone,
+  flags; an unchanged tick reads only this and stats the sources) and `<key>.json`
+  (the served columnar sum, which records the revision of each subtotal it holds).
+  A change re-reads and re-parses ONLY changed and new files (events from the
+  projection cache when its fingerprint matches, `projectSourceFile`) and rewrites
+  ONLY the shards that hold them: the served rollup is updated by subtracting the
+  old subtotal of those shards and adding the new one. A crash costs a rebuild
+  from the subtotals, never a wrong sum (write order: shard, subtotal, rollup,
+  manifest). Measured in a REAL child process (`scripts/bench-breakdown-rollup-child.ts`):
+  one big identity, 10,000 files, a one-file update writes 5 files and 1.7 MiB (2.0
+  MiB when every file spans the year) at peak RSS 79-90 MiB; the old single parts
+  file peaked at 1.2 GiB. **Recorded usage is never lost** (the same idea as
+  `retained-sessions.ts`): a source file that no longer exists KEEPS its cells and
+  is never re-read, because Claude deletes old transcripts (`cleanupPeriodDays`) and
+  Breakdown defaults to all time. A replaced source (same path, new content)
+  updates its cells; a moved file replaces its retained entry. A moving file
+  (changed during both reads) never fails the target: its second read is used
+  uncached and it counts as "behind"; an unreadable file keeps its last cells. Both
+  show as `stale` through `status.json`. **Targets** are every claude and codex
+  identity AND every swap pool folder (pooled sessions land in the pool folder and
+  are counted on the pool, never split per member), retired identities included at
+  the lowest priority (checked at most hourly; a request marker does not move a
+  retired target up; reading local files is not a live probe). Cost is priced per
+  (day, kind, name, model) cell at rollup time, an ESTIMATE like everything else
+  here. DAY KEYS follow the usage snapshot zone rule (`usageDayZone()`: Tokscale's
+  pinned `bucketTimezone`, else local); a zone change re-cuts every current file
+  from the projection cache (retained cells keep the old zone's day keys).
+  **Where it runs.** The collector tick starts ONE `breakdownRollups` child through
+  `runScanIsolated(..., { background: true })`: its own slot OUTSIDE the shared
+  `ConcurrencyLimiter` (so with the default concurrency of 1 it never holds the
+  slot of limits, usage or sessions jobs), started under `nice -n 19` and
+  `ionice -c3` where those binaries exist (never an error when missing), one child
+  at a time per process, never in the server event loop. The child has a time budget
+  (`AIS_BREAKDOWN_ROLLUP_BUDGET_MS`, default 45 s), a hard deadline (budget plus 3
+  minutes) and a memory ceiling (`AIS_BREAKDOWN_ROLLUP_RSS_MB`, default 1024: above
+  it the child stops cleanly between files and the next tick resumes in a fresh
+  process). It works one target at a time, under a per-target lock file
+  (`<key>.lock`, O_EXCL, owner host and pid, replaced when the owner pid is gone
+  on the same host or when it was not touched for 15 minutes; the owner is never
+  signalled; a busy target is skipped). Order: active targets named by source-dirty
+  markers, targets with no rollup, least recently checked (`progress.json`), then
+  retired. Before a target does work the child writes an attempt mark; a child that
+  was killed leaves it behind, and the next run gives that target a strike and holds
+  it back (5 minutes, then 4 times longer per strike, 6 hours at most) while the
+  others run. A request marker (`<root>/requests/`, written by source-dirty events
+  and by series reads) is deleted only when its target finished.
+  `breakdown-series.ts` is the reader behind `GET /api/usage/breakdown/series`:
+  rollup files only, never a scan. It reads and parses rollups synchronously in the
+  server process: measured, a 10,000 file identity answers in 21 ms and 20
+  identities (28,000 rows) in about 530 ms with cold files and 380 ms with the
+  rollups in memory. Parsed rollups sit in a byte-bounded LRU
+  (`AIS_BREAKDOWN_ROLLUP_CACHE_MB`, default 64; a parsed rollup counts 2 heap bytes
+  per JSON byte, measured 1.16), and the last 8 built answers are kept by ETag, so a
+  repeat of a query never reads or parses a rollup again, also when its rollup is
+  too big for the LRU. Temporary files this code names (rollup, manifest, shard,
+  subtotal, status, progress) older than an hour are removed on each tick, in the
+  rollup folder and its shard folders only. For Codex at the window edge the rollup
+  gives output to the tool where the old query gives it to the conversation (see
+  `docs/API.md`). Junk model ids fold under `(no model reported)`
+  (`src/shared/model-id.ts`) in the rollup as everywhere. Benchmarks (not part of
+  `bun test`): `bun run scripts/bench-breakdown-rollup.ts --dir=<scratch>` (500
+  files, 20 identities, in process, with the old path for comparison) and
+  `bun run scripts/bench-breakdown-rollup-child.ts --dir=<scratch>` (one big
+  identity, real child processes, peak RSS and bytes written).
   **Per-project rows (`projects`) follow a second, simpler rule:** each
   usage event's full tokens go to the project of its session cwd (claude:
   top-level `cwd` on the usage line; codex: `session_meta`/`turn_context`
