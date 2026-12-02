@@ -1536,17 +1536,21 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
 
       // The Pools view of the same page: its pool card carries the setting and the last claim.
       await page.eval(`[...document.querySelectorAll('main [role=radio]')].find(r => r.textContent.trim() === 'Pools').click()`);
+      // The text below also shows in the Per provider view, which stays until the view change commits. Wait for the Pools view itself,
+      // else the card is taken from the old view (no card there) and the identity check below fails at random.
+      await waitFor("the Pools view", 5_000, () => page.eval<boolean>(`!!document.querySelector('main section[aria-label=Pools] [data-slot=card]')`));
       await waitText("Last claim: reset");
       await waitText("Automatic reset on");
       await page.eval(`(() => {
-        const link = document.querySelector('main a[href*="/identities/pools/codex/${pool}"]');
+        const link = document.querySelector('main section[aria-label=Pools] a[href*="/identities/pools/codex/${pool}"]');
         window.__aisLivePoolCard = link.closest('[data-slot=card]');
         const rule = window.__aisLive.answers['/api/limits/auto-reset'].providers[0].pools[0];
         rule.enabled = false;
         window.__aisLive.send('change', ['auto-reset']);
       })()`);
       await waitText("Automatic reset off");
-      expect(await page.eval<boolean>(`window.__aisLivePoolCard === document.querySelector('main a[href*="/identities/pools/codex/${pool}"]').closest('[data-slot=card]')`)).toBe(true);
+      expect(await page.eval<boolean>(`window.__aisLivePoolCard !== null`)).toBe(true);
+      expect(await page.eval<boolean>(`window.__aisLivePoolCard === document.querySelector('main section[aria-label=Pools] a[href*="/identities/pools/codex/${pool}"]').closest('[data-slot=card]')`)).toBe(true);
       await waitFor("initial usage figure", 5_000, () => page.eval<boolean>(`
         Array.from(document.querySelectorAll('main [data-slot=card-title]')).some(node => node.textContent === '30')
       `));
