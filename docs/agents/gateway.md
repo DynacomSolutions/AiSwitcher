@@ -1629,7 +1629,7 @@ A machine joins a gateway by scanning or pasting a QR code. No tunnel, no kubect
 `AIS_GATEWAY_PROXY_URL` and `AIS_GATEWAY_DEVICE_TOKEN` in `~/.secrets` (mode 0600). With the device token it asks for
 24 hour app tokens (`POST /api/device/apps/:app/token`) for the apps that the console user chose. The device token never reaches
 the proxy path and never sits in the database in clear (SHA-256 hash only, like an app token). Revoking a device stops new
-app tokens at once. A token the device already holds ends at its own expiry, at most 24 hours later.
+app tokens and ends every token it minted, at once (each minted token record names its device).
 
 Two modes, one QR text `ais-pair:1:<base64url JSON>` (at most 512 bytes; `src/pair/payload.ts`, no Node imports, so the console
 can read it):
@@ -1657,24 +1657,38 @@ can read it):
   response read up to 1 KiB, and the device acknowledgement must verify. The caller gets `ok` or `unreachable`, nothing else.
   A failed push revokes the binding that was made for it.
 - Gateway routes. Public (proxy port, mounted before `/:app`; `api`, `pair` and `device` are reserved app names):
-  `POST /api/pair/start` (10 a minute per client), `POST /api/pair/poll` (60 a minute), `POST /api/device/apps/:app/token`
-  (device bearer; 60 a minute). Admin: `POST /pair/sessions/:id/approve {apps, sas, gateway?}`, `POST /pair/lan/preview {qr}`
+  `POST /api/pair/start` (10 a minute per client, and at most 200 pairings waiting for everyone: more get 429), `POST /api/pair/poll`
+  (60 a minute), `POST /api/device/apps/:app/token` (device bearer; 60 a minute), `POST /api/device/revoke` (device bearer; the device
+  gives up its own binding, which `ais gateway pair` uses when it replaces an old pairing). Admin: `POST /pair/sessions/:id/approve {apps, sas, gateway?}`, `POST /pair/lan/preview {qr}`
   (whether the target would pass; no code), `POST /pair/lan/push {qr, apps, label?, gateway?}` (5 a minute; answers the code),
   `GET /devices`, `POST /devices/:name/revoke`. The grant holds the gateway URL from the request or from
-  `AIS_GATEWAY_PAIR_PROXY_URL`. A session lives 5 minutes and is claimed once (the claim deletes the row).
-- Tables (migration 0029): `device_bindings` (hashed device token, `apps`, `state`) and `device_pairings` (sealed grant, never a plain token).
+  `AIS_GATEWAY_PAIR_PROXY_URL`. A session lives 5 minutes and is claimed once (the claim deletes the row). An approved grant that
+  nobody collects leaves an active binding: the expiry sweep (on `/api/pair/start`, `GET /devices`, and a late poll or approval)
+  revokes the binding of every expired approved pairing.
+- Rate limit key (`clientIp()` in `src/gateway/pair-common.ts`, shared with browser pairing): the TCP peer address is the client, and the
+  rightmost `X-Forwarded-For` entry counts only when that peer is a trusted proxy. Default trusted peers: private, shared (CGNAT),
+  link-local and loopback addresses (the in-cluster ingress); a public peer can never forge its key. `AIS_GATEWAY_TRUSTED_PROXIES`
+  (addresses and ranges, or `none`) replaces that default. The global cap on pending pairings is the real bound: the per-client limit
+  alone cannot bound the table when the client controls its key.
+- Tables (migrations 0031 and 0032): `device_bindings` (hashed device token, `apps`, `state`), `device_pairings` (sealed grant, never a
+  plain token) and a `device` column on `gateway_tokens`. The column is the only marker of a device-minted token; the prefix says nothing.
 - Metric `ais_gateway_device_pair_total{event,outcome}`: events `start`, `approval`, `claim`, `lan_push`, `revocation`, `app_token`; fixed
   outcome labels only (no device name, no text).
 - CLI (`src/cli/gateway/pair.ts`, QR renderer `qr-terminal.ts` on the pinned `uqr` package): `ais gateway pair [--gateway=<url>] [--label=]
-  [--lan-port=] [--timeout=] [--invert]`. LAN mode binds one socket per private LAN address (never a wildcard), shows QR and code, and
-  waits for the push, then shows the code from the received grant. The user presses Enter after comparing it with the code in the
-  console push answer, and only then are the secrets saved. Remote
-  mode polls every 2 s. No secret is printed.
-- Minted app tokens are plain rows that expire after 24 hours. Their prefix starts with `y` (`DEVICE_PREFIX_MARK`; `generateToken()` never
-  makes one by chance). Each mint prunes the expired ones of the app (`pruneMarkedTokens`) and refuses with 429 at 500 live ones, so the
-  proxy token scan stays bounded. They do not count in the instance-token generation. `putDeviceBinding` inserts only: a name clash fails
-  and never overwrites another device's token hash. Known limit: a revoke stops new app tokens, but cannot cut tokens already minted
-  (they carry no device link and end at their own expiry).
+  [--lan-port=] [--timeout=] [--invert]`. LAN mode binds one socket per private LAN address (never a wildcard), shows the QR (no code
+  yet: the code binds the sender key of the grant) and waits for the push, then shows the code from the received grant. The user must
+  type that code (or `y`) after comparing it with the code in the console push answer; Enter alone, `n` and any other text refuse, and
+  only then are the secrets saved. A refused grant is revoked with its own token (`POST /api/device/revoke`), else the CLI names the
+  device to revoke in the console. When `AIS_GATEWAY_PROXY_URL` already holds another gateway, the CLI shows both and needs an explicit `y`
+  before it replaces it. After a save that replaces an old device token, the CLI revokes the old binding with the old token (best
+  effort; it says how to do it by hand when that fails). Remote mode polls every 2 s. No secret is printed.
+- Minted app tokens are plain rows that expire after 24 hours and carry `device` (the binding name). Each mint prunes the expired ones
+  of the app (`pruneDeviceTokens`) and refuses with 429 at 20 live ones for the device (`MAX_DEVICE_TOKENS_PER_DEVICE`, per app) or at
+  500 live ones for the app, so one device cannot fill the app for the others and the proxy token scan stays bounded. They do not
+  count in the instance-token generation. `putDeviceBinding` inserts only: a name clash fails and never overwrites another device's
+  token hash. A device revoke caps every token of the device at once (`capDeviceTokens`); a mint that races a revoke re-reads the state
+  after its insert and caps its own token. `ais gateway app rotate` caps the device tokens of the app at the overlap too (overlap 0
+  ends them now). The binding survives a rotation: the device may mint a new token of the new generation, so revoke the device to cut it off.
 
 ## Operations notes
 

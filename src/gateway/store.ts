@@ -46,6 +46,13 @@ export interface GatewayStore {
   capMarkedTokens(app: string, mark: string, at: string): Promise<void>;
   /** Deletes the tokens of the app whose prefix starts with `mark` and whose expiry is before `before`. */
   pruneMarkedTokens(app: string, mark: string, before: string): Promise<void>;
+  /**
+   * Caps the expiry (no expiry, or one after `at`) to `at` for every device-minted token (record with `device` set) that matches the
+   * filter: one app, one device, or both. An empty filter matches every device token.
+   */
+  capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void>;
+  /** Deletes the device-minted tokens of the app whose expiry is before `before`. */
+  pruneDeviceTokens(app: string, before: string): Promise<void>;
   /** Marks the app revoked and stops every token of it now (expiresAt set to the revoke time). */
   revokeApp(name: string): Promise<void>;
   /** Calls `onApp` with the app name whenever any replica changes an app or its tokens. Returns an unlisten function. Optional: a store without it relies on the periodic refresh. */
@@ -120,7 +127,10 @@ export interface GatewayStore {
   /** Atomically deletes an approved, unexpired pairing and returns it; undefined otherwise (so only one poll gets the grant). */
   claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined>;
   deleteDevicePairing(id: string): Promise<void>;
-  deleteExpiredDevicePairings(now: Date): Promise<void>;
+  /** Deletes the expired pairings. Returns the device bindings that expired approved grants named (never collected), so the caller can revoke them. */
+  deleteExpiredDevicePairings(now: Date): Promise<string[]>;
+  /** How many pairings the table holds, expired ones included (call deleteExpiredDevicePairings first). */
+  countDevicePairings(): Promise<number>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -211,6 +221,26 @@ export class MemoryGatewayStore implements GatewayStore {
 
   async pruneMarkedTokens(app: string, mark: string, before: string): Promise<void> {
     const keep = this.tokens.filter((t) => !(t.app === app && t.prefix.startsWith(mark) && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before)));
+    if (keep.length === this.tokens.length) return;
+    this.tokens.length = 0;
+    this.tokens.push(...keep);
+    this.changed(app);
+  }
+
+  async capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void> {
+    const apps = new Set<string>();
+    for (const t of this.tokens) {
+      if (t.device === undefined || (filter.app !== undefined && t.app !== filter.app) || (filter.device !== undefined && t.device !== filter.device)) continue;
+      if (t.expiresAt === undefined || Date.parse(t.expiresAt) > Date.parse(at)) {
+        t.expiresAt = at;
+        apps.add(t.app);
+      }
+    }
+    for (const a of apps) this.changed(a);
+  }
+
+  async pruneDeviceTokens(app: string, before: string): Promise<void> {
+    const keep = this.tokens.filter((t) => !(t.app === app && t.device !== undefined && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before)));
     if (keep.length === this.tokens.length) return;
     this.tokens.length = 0;
     this.tokens.push(...keep);
@@ -578,7 +608,17 @@ export class MemoryGatewayStore implements GatewayStore {
     this.devicePairings.delete(id);
   }
 
-  async deleteExpiredDevicePairings(now: Date): Promise<void> {
-    for (const [id, p] of this.devicePairings) if (Date.parse(p.expiresAt) <= now.getTime()) this.devicePairings.delete(id);
+  async deleteExpiredDevicePairings(now: Date): Promise<string[]> {
+    const orphans: string[] = [];
+    for (const [id, p] of this.devicePairings) {
+      if (Date.parse(p.expiresAt) > now.getTime()) continue;
+      this.devicePairings.delete(id);
+      if (p.approvedBinding !== undefined) orphans.push(p.approvedBinding);
+    }
+    return orphans;
+  }
+
+  async countDevicePairings(): Promise<number> {
+    return this.devicePairings.size;
   }
 }

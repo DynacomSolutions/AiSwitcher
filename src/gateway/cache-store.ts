@@ -279,6 +279,26 @@ export class CachedGatewayStore implements GatewayStore {
     );
   }
 
+  async capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void> {
+    await this.inner.capDeviceTokens(filter, at);
+    for (const [app, list] of [...this.tokens]) {
+      if (filter.app !== undefined && app !== filter.app) continue;
+      const hit = (t: TokenRecord): boolean => t.device !== undefined && (filter.device === undefined || t.device === filter.device) && (t.expiresAt === undefined || Date.parse(t.expiresAt) > Date.parse(at));
+      if (!list.some(hit)) continue;
+      this.bump(app);
+      this.tokens.set(app, list.map((t) => (hit(t) ? { ...t, expiresAt: at } : t)));
+    }
+  }
+
+  async pruneDeviceTokens(app: string, before: string): Promise<void> {
+    await this.inner.pruneDeviceTokens(app, before);
+    this.bump(app);
+    this.tokens.set(
+      app,
+      (this.tokens.get(app) ?? []).filter((t) => !(t.device !== undefined && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before))),
+    );
+  }
+
   async revokeApp(name: string): Promise<void> {
     await this.inner.revokeApp(name);
     this.bump(name);
@@ -445,7 +465,11 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.deleteDevicePairing(id);
   }
 
-  deleteExpiredDevicePairings(now: Date): Promise<void> {
+  deleteExpiredDevicePairings(now: Date): Promise<string[]> {
     return this.inner.deleteExpiredDevicePairings(now);
+  }
+
+  countDevicePairings(): Promise<number> {
+    return this.inner.countDevicePairings();
   }
 }

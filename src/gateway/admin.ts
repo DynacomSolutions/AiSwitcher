@@ -14,7 +14,7 @@ import type { FavouritesService } from "./chat/favourites.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import type { LoginRenewal } from "./renewal.ts";
 import { adapterFor } from "./providers/index.ts";
-import { generateToken, INSTANCE_PREFIX_MARK, isDevicePrefix, isInstancePrefix } from "./tokens.ts";
+import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
@@ -677,7 +677,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     await store.pruneMarkedTokens(name, INSTANCE_PREFIX_MARK, deps.now().toISOString());
     const records = await read.tokensFor(name);
     // One token per app, rotation generation and window. An app rotation changes the generation (the number of the app's own tokens) and caps the minted tokens at its overlap.
-    const generation = records.filter((r) => !isInstancePrefix(r.prefix) && !(isDevicePrefix(r.prefix) && r.expiresAt !== undefined)).length;
+    const generation = records.filter((r) => !isInstancePrefix(r.prefix) && r.device === undefined).length;
     const t = instanceAppToken(deps.adminToken, name, generation, window);
     const found = records.some((r) => r.prefix === t.prefix && r.hash === t.hash);
     if (!found) {
@@ -775,6 +775,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // The store refuses the new token for a revoked app.
     await store.expireTokens(name, previousExpiresAt);
     await store.capMarkedTokens(name, INSTANCE_PREFIX_MARK, previousExpiresAt);
+    // Device-minted tokens end with the overlap too. A paired device keeps its binding and may mint a fresh token afterwards; revoke the device to stop that.
+    await store.capDeviceTokens({ app: name }, previousExpiresAt);
     const t = generateToken();
     try {
       await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: now.toISOString() });

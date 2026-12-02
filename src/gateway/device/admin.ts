@@ -7,6 +7,7 @@ import { BodyTooLarge, PairRateLimiter, readJson } from "../pair-common.ts";
 import { generateToken } from "../tokens.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { GatewayStore } from "../store.ts";
+import { revokeDevice, sweepExpiredPairings } from "./revoke.ts";
 import type { DeviceBinding } from "./types.ts";
 
 export interface DeviceAdminDeps {
@@ -25,6 +26,8 @@ const MAX_APPS = 16;
 const APP_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** A LAN QR may live this long at most, whatever its own expiry says. */
 const MAX_QR_LIFE_MS = 10 * 60_000;
+/** The device clock may run ahead of the gateway clock by this much before a QR at the longest life counts as too long-lived. */
+export const QR_CLOCK_SKEW_MS = 60_000;
 export const PUSH_LIMIT = 5;
 
 const err = (status: 400 | 403 | 404 | 409 | 410 | 413 | 429 | 502, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "12" } } : {}) });
@@ -94,6 +97,7 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     if (!pairing) return err(404, "no such pairing");
     if (Date.parse(pairing.expiresAt) <= deps.now().getTime()) {
       await store.deleteDevicePairing(id);
+      if (pairing.approvedBinding !== undefined) await revokeDevice(store, pairing.approvedBinding, deps.now());
       deps.metrics?.devicePair?.("approval", "expired");
       return err(410, "pairing expired");
     }
@@ -127,7 +131,7 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     const { sealed } = sealGrant({ mode: "remote", nonce: pairing.nonce, devicePub: pairing.devicePub, plaintext: grantBytes(proxyUrl, token, binding.name) });
     if (!(await store.approveDevicePairing(id, binding.name, JSON.stringify(sealed), deps.now()))) {
       // Lost a race (another approval or the expiry): the binding made for this call must not stay.
-      await store.revokeDeviceBinding(binding.name);
+      await revokeDevice(store, binding.name, deps.now());
       deps.metrics?.devicePair?.("approval", "conflict");
       return err(409, "pairing already approved or expired");
     }
@@ -166,7 +170,7 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
       return err(400, "not a LAN pairing QR");
     }
     const nowMs = deps.now().getTime();
-    if (!payloadLive(p, nowMs) || p.exp * 1000 - nowMs > MAX_QR_LIFE_MS) {
+    if (!payloadLive(p, nowMs) || p.exp * 1000 - nowMs > MAX_QR_LIFE_MS + QR_CLOCK_SKEW_MS) {
       deps.metrics?.devicePair?.("lan_push", "expired");
       return err(410, "pairing QR expired or too long-lived");
     }
@@ -201,7 +205,7 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     const outcome = await pushToDevice({ ips: p.ips, port: p.port, policy, nonce: p.nonce, sealed: sealed as SealedGrant, expectedAck, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
     if (outcome !== "ok") {
       // The device did not confirm: the binding made for it must not stay usable.
-      await store.revokeDeviceBinding(binding.name);
+      await revokeDevice(store, binding.name, deps.now());
       deps.metrics?.devicePair?.("lan_push", "unreachable");
       return err(502, "device unreachable");
     }
@@ -210,13 +214,17 @@ export function registerDeviceAdmin(hono: Hono, deps: DeviceAdminDeps): void {
     return c.json({ device: binding.name, apps, sas: lanSasCode(p.pub, p.nonce, sealed.epk) });
   });
 
-  hono.get("/devices", async (c) => c.json({ devices: (await store.listDeviceBindings()).map(view) }));
+  hono.get("/devices", async (c) => {
+    // Approvals that nobody collected are revoked here too, so the list never shows one as active after its pairing expired.
+    await sweepExpiredPairings(store, deps.now());
+    return c.json({ devices: (await store.listDeviceBindings()).map(view) });
+  });
 
   hono.post("/devices/:name/revoke", async (c) => {
     const name = c.req.param("name");
     const binding = await store.getDeviceBinding(name);
     if (!binding) return err(404, "no such device");
-    await store.revokeDeviceBinding(name);
+    await revokeDevice(store, name, deps.now());
     deps.metrics?.devicePair?.("revocation", "ok");
     return c.json({ device: name, state: "revoked" });
   });

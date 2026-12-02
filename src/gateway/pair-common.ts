@@ -3,6 +3,8 @@
  * No identity or store logic lives here.
  */
 
+import { classifyAddress, inDenyList, parseCidrList, parseConnectHost } from "./connect-guard.ts";
+
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN = 8;
 export const PAIR_LIMIT = 10;
@@ -77,14 +79,49 @@ export async function readJson(req: Request, maxBytes = MAX_BODY_BYTES): Promise
   }
 }
 
+/** Env: the proxy peers whose X-Forwarded-For is trusted (comma or space separated addresses and ranges, or `none`). Unset means every private, shared or loopback peer. */
+export const TRUSTED_PROXIES_ENV = "AIS_GATEWAY_TRUSTED_PROXIES";
+
+const TRUSTED_CLASSES: ReadonlySet<string> = new Set(["private", "unique-local", "shared-address-space", "loopback", "link-local"]);
+
+/** The peer address as bytes: an IPv4-mapped IPv6 text (`::ffff:a.b.c.d`) reads as the IPv4 address. */
+function peerBytes(peer: string): Uint8Array | undefined {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(peer);
+  const parsed = parseConnectHost(mapped?.[1] ?? peer.replace(/^\[|\]$/g, ""));
+  return parsed.kind === "ip" ? parsed.bytes : undefined;
+}
+
 /**
- * The rightmost x-forwarded-for entry (the proxy in front appends the real peer; earlier entries are client
- * controlled), else the connection's remote address (`env.ip`, set by the server).
+ * True when `peer` (the address of the TCP connection) is a proxy that appends the real client to X-Forwarded-For. Any other peer
+ * is the client itself and may send a forged header. Unset env: only private, shared (CGNAT), link-local and loopback peers, which
+ * a public client can never be; the in-cluster ingress is one. Set env: only the listed addresses and ranges; `none` trusts no peer.
+ * An unreadable list trusts nobody.
+ */
+export function trustedProxyPeer(peer: string, envText: string | undefined = process.env[TRUSTED_PROXIES_ENV]): boolean {
+  const bytes = peerBytes(peer);
+  if (!bytes) return false;
+  const text = envText?.trim();
+  if (text === undefined || text === "") return TRUSTED_CLASSES.has(classifyAddress(bytes).class);
+  if (text.toLowerCase() === "none") return false;
+  try {
+    return inDenyList(bytes, parseCidrList(text));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The key a rate limit uses for one request. The connection's remote address (`env.ip`, set by the server) is the client, unless
+ * that peer is a trusted proxy (`trustedProxyPeer`): then the rightmost x-forwarded-for entry (the proxy appends the real peer;
+ * earlier entries are client controlled). A request without any `env.ip` key is an in-process call with no network peer (tests):
+ * its header is used as sent. A server that cannot name the peer sets `ip` to "" and the header is then ignored.
  */
 export function clientIp(req: Request, env: unknown): string {
-  const hops = req.headers.get("x-forwarded-for")?.split(",");
-  const last = hops?.[hops.length - 1]?.trim();
-  if (last) return last;
-  const ip = isObj(env) && typeof env.ip === "string" ? env.ip : "";
-  return ip || "unknown";
+  const peer = isObj(env) && "ip" in env ? (typeof env.ip === "string" ? env.ip : "") : undefined;
+  if (peer === undefined || trustedProxyPeer(peer)) {
+    const hops = req.headers.get("x-forwarded-for")?.split(",");
+    const last = hops?.[hops.length - 1]?.trim();
+    if (last) return last;
+  }
+  return peer || "unknown";
 }

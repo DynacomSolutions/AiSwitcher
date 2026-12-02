@@ -5,6 +5,7 @@ import { fromBase64Url, KEY_TEXT_LENGTH, NONCE_TEXT_LENGTH } from "../../pair/pa
 import { hashSecret, sameHash } from "../tokens.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { GatewayStore } from "../store.ts";
+import { revokeDevice, sweepExpiredPairings } from "./revoke.ts";
 import { DEVICE_PAIRING_TTL_MS, type DevicePairing } from "./types.ts";
 
 export interface DevicePairDeps {
@@ -16,6 +17,8 @@ export interface DevicePairDeps {
 const MAX_LABEL = 80;
 export const START_LIMIT = 10;
 export const POLL_LIMIT = 60;
+/** The most pairings (pending or approved and not yet collected) the gateway holds at once. More starts get 429, whoever asks. */
+export const MAX_PENDING_PAIRINGS = 200;
 
 const randomText = (bytes: number): string => Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64url");
 
@@ -55,7 +58,12 @@ export function createDevicePairRoutes(deps: DevicePairDeps): Hono {
     if (typeof pub !== "string" || pub.length !== KEY_TEXT_LENGTH || fromBase64Url(pub)?.length !== 32) return bad("pub must be a 32-byte key in base64url");
     if (!validDevicePub(pub)) return bad("pub must be a usable X25519 public key (not a low-order point)");
     if (typeof nonce !== "string" || nonce.length !== NONCE_TEXT_LENGTH || fromBase64Url(nonce)?.length !== 16) return bad("nonce must be 16 bytes in base64url");
-    await deps.store.deleteExpiredDevicePairings(deps.now());
+    await sweepExpiredPairings(deps.store, deps.now());
+    // A global cap: the per-client limit above keys on a header that a client may forge, so it cannot bound the table alone.
+    if ((await deps.store.countDevicePairings()) >= MAX_PENDING_PAIRINGS) {
+      deps.metrics?.devicePair?.("start", "rate_limited");
+      return c.json({ error: "too many pairings are waiting; try again in a few minutes" }, 429, { "retry-after": "60" });
+    }
     const now = deps.now();
     const id = randomText(24);
     const pollSecret = randomText(32);
@@ -98,6 +106,8 @@ export function createDevicePairRoutes(deps: DevicePairDeps): Hono {
     }
     if (Date.parse(pairing.expiresAt) <= deps.now().getTime()) {
       await deps.store.deleteDevicePairing(id);
+      // An approved grant that was never collected leaves an active binding behind: end it.
+      if (pairing.approvedBinding !== undefined) await revokeDevice(deps.store, pairing.approvedBinding, deps.now());
       deps.metrics?.devicePair?.("claim", "expired");
       return c.json({ error: "pairing expired" }, 410);
     }

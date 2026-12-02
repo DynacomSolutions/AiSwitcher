@@ -92,10 +92,53 @@ export function deviceStoreContract(make: () => Promise<GatewayStore>): void {
     const s = await make();
     await s.putDevicePairing(pairing);
     await s.putDevicePairing({ ...pairing, id: "live-session-0123456789", expiresAt: "2026-12-02T12:00:00.000Z" });
-    await s.deleteExpiredDevicePairings(after);
+    expect(await s.countDevicePairings()).toBe(2);
+    expect(await s.deleteExpiredDevicePairings(after)).toEqual([]);
+    expect(await s.countDevicePairings()).toBe(1);
     expect(await s.getDevicePairing(pairing.id)).toBeUndefined();
     expect(await s.getDevicePairing("live-session-0123456789")).toBeDefined();
     await s.deleteDevicePairing("live-session-0123456789");
     expect(await s.getDevicePairing("live-session-0123456789")).toBeUndefined();
+  });
+
+  test("the sweep names the bindings of expired approvals, and only those", async () => {
+    const s = await make();
+    await s.putDevicePairing(pairing);
+    await s.approveDevicePairing(pairing.id, binding.name, '{"v":1}', before);
+    await s.putDevicePairing({ ...pairing, id: "plain-expired-0123456789" });
+    await s.putDevicePairing({ ...pairing, id: "live-approved-0123456789", expiresAt: "2026-12-02T12:00:00.000Z" });
+    await s.approveDevicePairing("live-approved-0123456789", "live-device", '{"v":1}', before);
+    expect(await s.deleteExpiredDevicePairings(after)).toEqual([binding.name]);
+    expect(await s.countDevicePairings()).toBe(1);
+  });
+
+  const tokenOf = (app: string, prefix: string, over: { device?: string; expiresAt?: string } = {}) => ({ app, prefix, hash: prefix.charCodeAt(0).toString(16).padStart(2, "0").repeat(32), createdAt: "2026-12-02T10:00:00.000Z", ...over });
+  const appRecord = (name: string) => ({ name, owner: "o", namespace: "ns", provider: "claude" as const, style: "anthropic" as const, target: { kind: "pin" as const, identity: "id1" }, state: "active" as const, createdAt: "2026-12-02T10:00:00.000Z" });
+
+  test("device tokens keep their device, and the cap and the prune touch device tokens only", async () => {
+    const s = await make();
+    await s.putApp(appRecord("app-a"));
+    await s.putApp(appRecord("app-b"));
+    const later = "2026-12-03T10:00:00.000Z";
+    await s.addToken(tokenOf("app-a", "yown00001"));
+    // An ordinary token whose prefix starts with y is not a device token.
+    await s.addToken(tokenOf("app-a", "ydev00001", { device: "dev-1", expiresAt: later }));
+    await s.addToken(tokenOf("app-a", "bdev00002", { device: "dev-2", expiresAt: later }));
+    await s.addToken(tokenOf("app-b", "cdev00003", { device: "dev-1", expiresAt: later }));
+    const records = await s.tokensFor("app-a");
+    expect(records.find((r) => r.prefix === "yown00001")?.device).toBeUndefined();
+    expect(records.find((r) => r.prefix === "ydev00001")?.device).toBe("dev-1");
+    const cap = "2026-12-02T11:00:00.000Z";
+    await s.capDeviceTokens({ device: "dev-1" }, cap);
+    expect((await s.tokensFor("app-a")).map((r) => [r.prefix, r.expiresAt])).toEqual([["yown00001", undefined], ["ydev00001", cap], ["bdev00002", later]]);
+    expect((await s.tokensFor("app-b"))[0]!.expiresAt).toBe(cap);
+    await s.capDeviceTokens({ app: "app-a" }, cap);
+    expect((await s.tokensFor("app-a")).map((r) => r.expiresAt)).toEqual([undefined, cap, cap]);
+    expect((await s.tokensFor("app-b"))[0]!.expiresAt).toBe(cap);
+    // Prune deletes expired device tokens only, never an ordinary token (expired or not).
+    await s.addToken(tokenOf("app-a", "yold00004", { expiresAt: "2026-12-01T10:00:00.000Z" }));
+    await s.pruneDeviceTokens("app-a", "2026-12-02T12:00:00.000Z");
+    expect((await s.tokensFor("app-a")).map((r) => r.prefix)).toEqual(["yown00001", "yold00004"]);
+    expect(await s.tokensFor("app-b")).toHaveLength(1);
   });
 }

@@ -57,7 +57,7 @@ export interface GatewayMetrics {
   browserMcpRequest(method: string, outcome: string): void;
   /** A browser pairing completed (token delivered). */
   browserPairing(): void;
-  /** A device pairing event (`start`, `approval`, `claim`, `revocation`, `lan_push`). `outcome` comes from DEVICE_PAIR_OUTCOMES; any other value counts as "other". */
+  /** A device pairing event (`start`, `approval`, `claim`, `lan_push`, `revocation`, `app_token`). `outcome` comes from DEVICE_PAIR_OUTCOMES; any other value counts as "other". */
   devicePair?(event: DevicePairEvent, outcome: string): void;
   /** A chat session event. Unknown values are counted as "other". */
   chatSession(event: string): void;

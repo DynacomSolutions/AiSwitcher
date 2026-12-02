@@ -5,7 +5,11 @@ import { DEVICE_APP_TOKEN_TTL_MS, DEVICE_PAIRING_TTL_MS } from "../../src/gatewa
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken, verifyToken } from "../../src/gateway/tokens.ts";
-import { MAX_DEVICE_TOKENS_PER_APP } from "../../src/gateway/device/app-token.ts";
+import { MAX_DEVICE_TOKENS_PER_APP, MAX_DEVICE_TOKENS_PER_DEVICE } from "../../src/gateway/device/app-token.ts";
+import { QR_CLOCK_SKEW_MS } from "../../src/gateway/device/admin.ts";
+import { MAX_PENDING_PAIRINGS } from "../../src/gateway/device/pair.ts";
+import { clientIp, trustedProxyPeer } from "../../src/gateway/pair-common.ts";
+import { instanceAppToken, instanceTokenWindow, instancesToken } from "../../src/gateway/instances-token.ts";
 import { generateKeyPair, keyText, lanSasCode, newNonce, openGrant, sasCode, type DeviceKeyPair, type SealedGrant } from "../../src/pair/crypto.ts";
 import type { LanPolicy } from "../../src/pair/lan-target.ts";
 import { encodePayload } from "../../src/pair/payload.ts";
@@ -241,21 +245,96 @@ describe("device app tokens", () => {
     expect((await mint(grant.token, "app-a")).status).toBe(401);
   });
 
-  test("minted tokens carry the device mark, expired ones are pruned and the live count is capped", async () => {
-    const { grant } = await approvedGrant(await start(), ["app-a"]);
-    const first = ((await (await mint(grant.token, "app-a")).json()) as { token: string }).token;
-    expect(first.startsWith("aisg_y")).toBe(true);
+  test("minted tokens name their device, expired ones are pruned and the live count is capped per app", async () => {
+    const { grant, device } = await approvedGrant(await start(), ["app-a"]);
+    await mint(grant.token, "app-a");
+    expect((await store.tokensFor("app-a")).filter((t) => t.device === device)).toHaveLength(1);
     // 24 hours and a second later the first token is expired; the next mint removes its row.
     nowMs += DEVICE_APP_TOKEN_TTL_MS + 1000;
     expect((await mint(grant.token, "app-a")).status).toBe(200);
-    expect((await store.tokensFor("app-a")).filter((t) => t.prefix.startsWith("y"))).toHaveLength(1);
+    expect((await store.tokensFor("app-a")).filter((t) => t.device === device)).toHaveLength(1);
     // A full app refuses more, and a refusal is counted as rate_limited.
-    for (let i = 0; i < MAX_DEVICE_TOKENS_PER_APP; i++) await store.addToken({ app: "app-a", prefix: `y${String(i).padStart(7, "a")}`, hash: "00".repeat(32), createdAt: now().toISOString(), expiresAt: new Date(nowMs + 3600_000).toISOString() });
+    for (let i = 0; i < MAX_DEVICE_TOKENS_PER_APP; i++) await store.addToken({ app: "app-a", prefix: `q${String(i).padStart(7, "a")}`, hash: "00".repeat(32), createdAt: now().toISOString(), expiresAt: new Date(nowMs + 3600_000).toISOString(), device: `other-${i % 40}` });
     expect((await mint(grant.token, "app-a")).status).toBe(429);
   });
 
-  test("tokens made without a mark never start with a reserved mark", () => {
-    for (let i = 0; i < 2000; i++) expect(generateToken().prefix).not.toMatch(/^[yz]/);
+  test("a device is capped on its own: it cannot fill the app for the others", async () => {
+    const a = await approvedGrant(await start("Device A"), ["app-a"]);
+    const b = await approvedGrant(await start("Device B"), ["app-a"]);
+    for (let i = 0; i < MAX_DEVICE_TOKENS_PER_DEVICE; i++) {
+      nowMs += 1000;
+      expect((await mint(a.grant.token, "app-a")).status).toBe(200);
+    }
+    expect((await mint(a.grant.token, "app-a")).status).toBe(429);
+    expect((await store.tokensFor("app-a")).filter((t) => t.device === a.device)).toHaveLength(MAX_DEVICE_TOKENS_PER_DEVICE);
+    // The other device still gets its token, and the first one is free again once its tokens expire.
+    expect((await mint(b.grant.token, "app-a")).status).toBe(200);
+    nowMs += DEVICE_APP_TOKEN_TTL_MS + 60_000;
+    expect((await mint(a.grant.token, "app-a")).status).toBe(200);
+    expect(MAX_DEVICE_TOKENS_PER_DEVICE).toBeLessThan(MAX_DEVICE_TOKENS_PER_APP);
+  });
+
+  test("revoking a device ends every token it minted at once, and no other device's token", async () => {
+    const a = await approvedGrant(await start("Device A"), ["app-a", "app-b"]);
+    const b = await approvedGrant(await start("Device B"), ["app-a"]);
+    const tokenOf = async (g: { token: string }, app: string) => ((await (await mint(g.token, app)).json()) as { token: string }).token;
+    const a1 = await tokenOf(a.grant, "app-a");
+    const a2 = await tokenOf(a.grant, "app-b");
+    const b1 = await tokenOf(b.grant, "app-a");
+    expect(await verifyToken(store, "app-a", a1, now())).toBe(true);
+    expect((await admPost(`/devices/${a.device}/revoke`, {})).status).toBe(200);
+    expect(await verifyToken(store, "app-a", a1, now())).toBe(false);
+    expect(await verifyToken(store, "app-b", a2, now())).toBe(false);
+    expect(await verifyToken(store, "app-a", b1, now())).toBe(true);
+    expect((await mint(a.grant.token, "app-a")).status).toBe(401);
+  });
+
+  test("a device revokes itself with its own token, and a wrong token cannot", async () => {
+    const a = await approvedGrant(await start("Device A"), ["app-a"]);
+    const t1 = ((await (await mint(a.grant.token, "app-a")).json()) as { token: string }).token;
+    const revoke = (token: string) => proxy.request("http://gw.test/api/device/revoke", { method: "POST", headers: { authorization: `Bearer ${token}`, "x-forwarded-for": "client-m" } });
+    expect((await revoke("aisg_garbage")).status).toBe(401);
+    expect((await store.getDeviceBinding(a.device))?.state).toBe("active");
+    expect((await revoke(a.grant.token)).status).toBe(200);
+    expect((await store.getDeviceBinding(a.device))?.state).toBe("revoked");
+    expect(await verifyToken(store, "app-a", t1, now())).toBe(false);
+    expect((await revoke(a.grant.token)).status).toBe(401);
+  });
+
+  test("rotating the app with overlap 0 ends the device tokens at once; the device may mint a new one", async () => {
+    const a = await approvedGrant(await start("Device A"), ["app-a"]);
+    const t1 = ((await (await mint(a.grant.token, "app-a")).json()) as { token: string }).token;
+    expect(await verifyToken(store, "app-a", t1, now())).toBe(true);
+    const rot = await admPost("/apps/app-a/tokens", { overlapHours: 0 });
+    expect(rot.status).toBe(201);
+    expect(await verifyToken(store, "app-a", t1, new Date(nowMs + 1))).toBe(false);
+    // The binding is not an app token: it follows the app, so the device asks again and gets a token of the new generation.
+    const t2 = ((await (await mint(a.grant.token, "app-a")).json()) as { token: string }).token;
+    expect(await verifyToken(store, "app-a", t2, new Date(nowMs + 1))).toBe(true);
+  });
+
+  test("rotating with an overlap caps the device tokens at the overlap, not before", async () => {
+    const a = await approvedGrant(await start("Device A"), ["app-a"]);
+    const t1 = ((await (await mint(a.grant.token, "app-a")).json()) as { token: string }).token;
+    const rot = (await (await admPost("/apps/app-a/tokens", { overlapHours: 2 })).json()) as { previousTokensExpireAt: string };
+    expect(await verifyToken(store, "app-a", t1, new Date(nowMs + 3600_000))).toBe(true);
+    expect(await verifyToken(store, "app-a", t1, new Date(Date.parse(rot.previousTokensExpireAt) + 1))).toBe(false);
+  });
+
+  test("the instance-token generation counts every ordinary token, a y prefix included, and no device token", async () => {
+    const instAdmin = createAdminApp({ store, now, adminToken: ADMIN, instances: { namespaces: ["ns"], log: () => undefined } });
+    await store.putApp({ name: "agents-claude", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: now().toISOString() });
+    await store.addToken({ app: "agents-claude", prefix: "yaaaaaaa", hash: "00".repeat(32), createdAt: now().toISOString(), expiresAt: new Date(nowMs + 3600_000).toISOString() });
+    await store.addToken({ app: "agents-claude", prefix: "bbbbbbbb", hash: "11".repeat(32), createdAt: now().toISOString() });
+    const mintInstance = async () => (await (await instAdmin.request("http://admin.test/apps/agents-claude/instance-token", { method: "POST", headers: { authorization: `Bearer ${instancesToken(ADMIN)}` } })).json()) as { token: string };
+    // Two ordinary tokens: an older one that a rotation ended (its prefix happens to start with y) and a current one.
+    const expected = instanceAppToken(ADMIN, "agents-claude", 2, instanceTokenWindow(nowMs)).token;
+    expect((await mintInstance()).token).toBe(expected);
+    // A paired device mints too: the generation must not move.
+    const a = await approvedGrant(await start("Device A"), ["agents-claude"]);
+    expect((await mint(a.grant.token, "agents-claude")).status).toBe(200);
+    expect((await store.tokensFor("agents-claude")).filter((t) => t.device !== undefined)).toHaveLength(1);
+    expect((await mintInstance()).token).toBe(expected);
   });
 
   test("a revoked app gets no token", async () => {
@@ -268,6 +347,95 @@ describe("device app tokens", () => {
     const { grant } = await approvedGrant(await start(), ["app-a"]);
     const minted = ((await (await mint(grant.token, "app-a")).json()) as { token: string }).token;
     expect((await mint(minted, "app-a")).status).toBe(401);
+  });
+});
+
+describe("remote pairing: abuse limits", () => {
+  const good = () => ({ label: "x", pub: keyText(generateKeyPair().pub), nonce: newNonce() });
+  const startFrom = (peer: string, forwarded: string) =>
+    proxy.request("http://gw.test/api/pair/start", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": forwarded }, body: JSON.stringify(good()) }, { ip: peer });
+
+  test("pending pairings are capped for everyone: 429 above the cap, and room returns when they expire", async () => {
+    const fill = Date.parse(now().toISOString());
+    for (let i = 0; i < MAX_PENDING_PAIRINGS; i++) {
+      await store.putDevicePairing({ id: `fill-${String(i).padStart(4, "0")}-0123456789`, label: "x", devicePub: keyText(generateKeyPair().pub), nonce: newNonce(), createdAt: now().toISOString(), expiresAt: new Date(fill + DEVICE_PAIRING_TTL_MS).toISOString(), pollSecretHash: "00".repeat(32) });
+    }
+    const res = await post("/api/pair/start", good(), "fresh-client");
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("60");
+    expect(await store.countDevicePairings()).toBe(MAX_PENDING_PAIRINGS);
+    nowMs += DEVICE_PAIRING_TTL_MS + 1000;
+    expect((await post("/api/pair/start", good(), "fresh-client")).status).toBe(200);
+    expect(await store.countDevicePairings()).toBe(1);
+  });
+
+  test("a client that talks to the gateway directly cannot pick its own limit key with X-Forwarded-For", async () => {
+    const publicPeer = ip(198, 51, 100, 7);
+    for (let i = 0; i < 10; i++) expect((await startFrom(publicPeer, `forged-${i}`)).status).toBe(200);
+    expect((await startFrom(publicPeer, "forged-new")).status).toBe(429);
+    // Another direct client has its own count.
+    expect((await startFrom(ip(198, 51, 100, 8), "forged-new")).status).toBe(200);
+  });
+
+  test("behind a proxy on a private address the rightmost entry is the client, so browsers keep their own limits", async () => {
+    const proxyPeer = ip(10, 1, 2, 3);
+    for (let i = 0; i < 10; i++) expect((await startFrom(proxyPeer, `spoof-${i}, client-one`)).status).toBe(200);
+    expect((await startFrom(proxyPeer, "spoof-x, client-one")).status).toBe(429);
+    expect((await startFrom(proxyPeer, "spoof-y, client-two")).status).toBe(200);
+  });
+
+  test("clientIp and trustedProxyPeer: private, loopback and mapped peers are proxies; public, unreadable and empty are not; the env list overrides", () => {
+    const req = (xff?: string) => new Request("http://gw.test/x", { headers: xff ? { "x-forwarded-for": xff } : {} });
+    expect(clientIp(req("a, b"), { ip: ip(10, 0, 0, 1) })).toBe("b");
+    expect(clientIp(req("a, b"), { ip: ip(127, 0, 0, 1) })).toBe("b");
+    expect(clientIp(req("a, b"), { ip: `::ffff:${ip(10, 0, 0, 1)}` })).toBe("b");
+    expect(clientIp(req("a, b"), { ip: "fd00::1" })).toBe("b");
+    expect(clientIp(req("a, b"), { ip: ip(198, 51, 100, 7) })).toBe(ip(198, 51, 100, 7));
+    expect(clientIp(req("a, b"), { ip: "" })).toBe("unknown");
+    expect(clientIp(req("a, b"), { ip: "not an address" })).toBe("not an address");
+    // No env at all is an in-process call: the header is used as sent.
+    expect(clientIp(req("a, b"), undefined)).toBe("b");
+    expect(clientIp(req(), { ip: ip(10, 0, 0, 1) })).toBe(ip(10, 0, 0, 1));
+    expect(trustedProxyPeer(ip(10, 0, 0, 1), `${ip(10, 0, 0, 0)}/24`)).toBe(true);
+    expect(trustedProxyPeer(ip(10, 0, 1, 1), `${ip(10, 0, 0, 0)}/24`)).toBe(false);
+    expect(trustedProxyPeer(ip(10, 0, 0, 1), "none")).toBe(false);
+    expect(trustedProxyPeer(ip(10, 0, 0, 1), "garbage")).toBe(false);
+  });
+});
+
+describe("remote pairing: approvals nobody collected", () => {
+  test("an approved grant that expires uncollected revokes its binding when the device polls late", async () => {
+    const s = await start();
+    expect((await admPost(`/pair/sessions/${s.id}/approve`, { apps: ["app-a"], sas: sasOf(s), gateway: GATEWAY_URL })).status).toBe(200);
+    const name = (await store.listDeviceBindings())[0]!.name;
+    expect((await store.getDeviceBinding(name))?.state).toBe("active");
+    nowMs += DEVICE_PAIRING_TTL_MS + 1000;
+    expect((await poll(s)).status).toBe(410);
+    expect((await store.getDeviceBinding(name))?.state).toBe("revoked");
+  });
+
+  test("the device list and the next start sweep expired approvals and revoke their bindings", async () => {
+    const s = await start();
+    await admPost(`/pair/sessions/${s.id}/approve`, { apps: ["app-a"], sas: sasOf(s), gateway: GATEWAY_URL });
+    const name = (await store.listDeviceBindings())[0]!.name;
+    nowMs += DEVICE_PAIRING_TTL_MS + 1000;
+    const list = ((await (await adm("/devices")).json()) as { devices: Array<{ name: string; state: string }> }).devices;
+    expect(list.find((d) => d.name === name)?.state).toBe("revoked");
+    expect(await store.getDevicePairing(s.id)).toBeUndefined();
+    // The start path sweeps too.
+    const s2 = await start("Other");
+    await admPost(`/pair/sessions/${s2.id}/approve`, { apps: ["app-a"], sas: sasOf(s2), gateway: GATEWAY_URL });
+    const name2 = (await store.listDeviceBindings()).find((d) => d.name !== name)!.name;
+    nowMs += DEVICE_PAIRING_TTL_MS + 1000;
+    await start("Third");
+    expect((await store.getDeviceBinding(name2))?.state).toBe("revoked");
+  });
+
+  test("a collected grant keeps its binding active after the pairing row is gone", async () => {
+    const { device } = await approvedGrant(await start(), ["app-a"]);
+    nowMs += DEVICE_PAIRING_TTL_MS + 1000;
+    await adm("/devices");
+    expect((await store.getDeviceBinding(device))?.state).toBe("active");
   });
 });
 
@@ -387,6 +555,17 @@ describe("admin: LAN push", () => {
     nowMs += 61_000;
     expect((await admPost("/pair/lan/push", { apps: ["app-a"] })).status).toBe(400);
     expect((await admPost("/pair/lan/push", { qr: lanQr({ exp: expSeconds() }).qr, apps: ["nope"] })).status).toBe(400);
+  });
+
+  test("a QR at the longest life is accepted with a device clock a little ahead, and refused beyond the margin", async () => {
+    const max = 10 * 60;
+    const c = lanQr({ exp: Math.floor(nowMs / 1000) + max + Math.floor(QR_CLOCK_SKEW_MS / 2000) });
+    pushFetch = goodDevice(c);
+    expect((await admPost("/pair/lan/push", { qr: c.qr, apps: ["app-a"] })).status).toBe(200);
+    nowMs += 61_000;
+    const far = lanQr({ exp: Math.floor(nowMs / 1000) + max + Math.floor(QR_CLOCK_SKEW_MS / 1000) + 5 });
+    expect((await admPost("/pair/lan/push", { qr: far.qr, apps: ["app-a"] })).status).toBe(410);
+    expect(QR_CLOCK_SKEW_MS).toBe(60_000);
   });
 
   test("a remote QR is not a LAN QR", async () => {

@@ -38,6 +38,7 @@ import providerHolds0028 from "./migrations/0028_provider_holds.sql" with { type
 import appConsumer0029 from "./migrations/0029_app_consumer.sql" with { type: "text" };
 import appConsumerNumbered0030 from "./migrations/0030_app_consumer_numbered.sql" with { type: "text" };
 import devicePairing0031 from "./migrations/0031_device_pairing.sql" with { type: "text" };
+import deviceTokens0032 from "./migrations/0032_device_tokens.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -75,6 +76,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0029_app_consumer", sql: appConsumer0029 },
   { version: "0030_app_consumer_numbered", sql: appConsumerNumbered0030 },
   { version: "0031_device_pairing", sql: devicePairing0031 },
+  { version: "0032_device_tokens", sql: deviceTokens0032 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -380,8 +382,8 @@ export class PgGatewayStore implements GatewayStore {
   async addToken(t: TokenRecord): Promise<void> {
     // FOR SHARE blocks a concurrent revoke until this insert commits, so the revoke then expires the new token too.
     const rows = await this.sql`
-      INSERT INTO gateway_tokens (app, prefix, hash, created_at, expires_at)
-      SELECT name, ${t.prefix}::text, ${t.hash}::text, ${t.createdAt}::timestamptz, ${t.expiresAt ?? null}::timestamptz
+      INSERT INTO gateway_tokens (app, prefix, hash, created_at, expires_at, device)
+      SELECT name, ${t.prefix}::text, ${t.hash}::text, ${t.createdAt}::timestamptz, ${t.expiresAt ?? null}::timestamptz, ${t.device ?? null}::text
       FROM gateway_apps WHERE name = ${t.app} AND state = 'active' FOR SHARE OF gateway_apps
       RETURNING id`;
     if (rows.length === 0) throw new AppRevokedError(t.app);
@@ -394,6 +396,7 @@ export class PgGatewayStore implements GatewayStore {
       const rec: TokenRecord = { app: r.app, prefix: r.prefix, hash: r.hash, createdAt: iso(r.created_at) };
       const exp = isoOpt(r.expires_at);
       if (exp !== undefined) rec.expiresAt = exp;
+      if (r.device !== null && r.device !== undefined) rec.device = r.device;
       return rec;
     });
   }
@@ -416,6 +419,23 @@ export class PgGatewayStore implements GatewayStore {
     await this.sql`
       DELETE FROM gateway_tokens
       WHERE app = ${app} AND starts_with(prefix, ${mark}::text) AND expires_at IS NOT NULL AND expires_at < ${before}::timestamptz`;
+    await this.notifyApp(app);
+  }
+
+  async capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void> {
+    const rows = await this.sql`
+      UPDATE gateway_tokens SET expires_at = ${at}::timestamptz
+      WHERE device IS NOT NULL AND (${filter.app ?? null}::text IS NULL OR app = ${filter.app ?? null}::text)
+        AND (${filter.device ?? null}::text IS NULL OR device = ${filter.device ?? null}::text)
+        AND (expires_at IS NULL OR expires_at > ${at}::timestamptz)
+      RETURNING app`;
+    for (const app of new Set<string>(rows.map((r: Row) => r.app))) await this.notifyApp(app);
+  }
+
+  async pruneDeviceTokens(app: string, before: string): Promise<void> {
+    await this.sql`
+      DELETE FROM gateway_tokens
+      WHERE app = ${app} AND device IS NOT NULL AND expires_at IS NOT NULL AND expires_at < ${before}::timestamptz`;
     await this.notifyApp(app);
   }
 
@@ -1134,7 +1154,13 @@ export class PgGatewayStore implements GatewayStore {
     await this.sql`DELETE FROM device_pairings WHERE id = ${id}`;
   }
 
-  async deleteExpiredDevicePairings(now: Date): Promise<void> {
-    await this.sql`DELETE FROM device_pairings WHERE expires_at <= ${now.toISOString()}::timestamptz`;
+  async deleteExpiredDevicePairings(now: Date): Promise<string[]> {
+    const rows = await this.sql`DELETE FROM device_pairings WHERE expires_at <= ${now.toISOString()}::timestamptz RETURNING approved_binding`;
+    return rows.map((r: Row) => r.approved_binding).filter((b: unknown): b is string => typeof b === "string");
+  }
+
+  async countDevicePairings(): Promise<number> {
+    const rows = await this.sql`SELECT count(*)::int AS n FROM device_pairings`;
+    return Number(rows[0]?.n ?? 0);
   }
 }
