@@ -261,7 +261,7 @@ src/
                             lastRefreshFailure()/lastRefreshState() for the CLI consumers
     gemini-login.ts        GeminiLoginManager: console-run Google One AI (Antigravity) OAuth
                             paste-back flow (PKCE, single use, 15 min), stores the grant
-                            and pushes it to the credential store; Auth page rows
+                            and pushes it to the credential store; Identities page rows
     login-flows.ts         LoginFlowManager: daemon-managed per-identity logins — spawns
                             the REAL CLI's own flow (resolveRealBinary, never the shim)
                             with piped stdio or a script-allocated PTY, surfaces the
@@ -574,6 +574,16 @@ its own (every `ais identities` mutation is I/O glue in `cli/identities/*`
 around `identities/store.ts`'s existing load/save/validate). This keeps the
 resolution engine pure and unit-testable (see `test/`) without any
 process/TTY/filesystem mocking beyond a plain `ResolveDeps` object.
+
+## Console WebUI: Identities page
+
+`apps/web/src/features/accounts` holds the page that replaced Identities, Limits and Auth. `model.ts` (pure join of the reads, pool
+summaries), `view.ts` (filters, sort and grouping per view), `url.ts` (query schema) and `paths.ts` (detail routes, old-address
+redirects) have no React import, so `test/web/accounts-model.test.ts` runs them from the root. `use-accounts.ts` runs the seven reads.
+`account-card.tsx` is the one card for every view, `account-actions.tsx` its buttons and menu, `limit-parts.tsx` and `reset-credits.tsx`
+the limit windows and reset credits, `pool-parts.tsx` and `views.tsx` the pool group, pool card and the three views, `detail.tsx` and
+`detail-sheet.tsx` the detail routes, `refresh-context.tsx` the shared limits refresh state, `legacy-redirect.tsx` the redirect and
+`pool-reset-review.tsx` the pool reset review. `dialogs/` holds the identity, login-flow and reset dialogs. Design: `console-web.md`.
 
 ## Portable host app
 

@@ -34,7 +34,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 
 - **WebUI logins run the real CLIs' own flows with piped stdio (or a
   script PTY), surfaced to a remote browser — never a second auth
-  implementation.** The console's Auth page can start a per-identity login
+  implementation.** The console's Identities page can start a per-identity login
   for claude/codex/grok/kimi (`POST /api/auth/login` -> LoginFlowManager,
   src/server/login-flows.ts). The design constraints, all verified live on
   this machine (2026-09-10): the user's browser is on a DIFFERENT device
@@ -89,13 +89,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `unavailable`, missing review or a review that throws) nothing is sent and no episode is saved, so a reset that appears later in
   the same stay above 90% still gets one alert. A "below" or "verified" follow-up exists only for an alerted episode. Trigger: a zai
   pool at 92% pushed an alert whose `?reset=1` link opened "This provider has no supported pool reset credit." The review is asked
-  for every provider, not only codex: the gateway decides. The pool page shows the `Review reset` button and opens the dialog only
+  for every provider, not only codex: the gateway decides. The pool detail (`/identities/pools/<provider>/<pool>`) shows the `Review reset` button and opens the dialog only
   for `available`; `?reset=1` without a reset is removed with history replace and the card says "No reset is available for this
   pool." Loading and error never claim that no reset exists; an error shows `Try again`.
   New episodes carry `alerted: 1`; `loadPoolEpisodes` drops older ones (old code saved every crossing, so a zai pool would get a
   "Pool usage update"). A "not available" review is held 30 minutes per pool in memory (`POOL_REVIEW_RECHECK_MS`; the review
   makes live provider calls); `available` is never held and a failed review is retried on the next tick. The pool page
-  invalidates the review after a confirmed reset and focuses "Back to Limits" when the review button is gone.
+  invalidates the review after a confirmed reset and focuses "Back to Identities" when the review button is gone.
 - Running agents (owner fault 30 Nov): the console pod sees only its own `/proc`, but agent sessions run in other pods. So the count of
   running agents is the gateway session ledger (`src/server/gateway-agents.ts`, admin `GET /usage/sessions`): a session with a request
   in the last `AGENT_ACTIVE_WINDOW_MS` (10 min). `/api/processes` (`gateway`) and the widget panel `agents` use that one source; the
@@ -168,7 +168,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 - Google One AI (Antigravity) sign-in (`src/server/gemini-login.ts`, `src/identities/gemini-oauth.ts`, `gemini-grant.ts`,
   `src/gateway/gemini-renewal.ts`): the gateway provider "gemini" has no CLI, so the console runs the OAuth code flow
   itself. Thomas chose this route against Google's terms (29 Nov 2026); the console says so beside the button. It reuses the
-  login routes: `POST /api/auth/login {tool:"gemini", identity}`, `/api/auth/flows*` and the Auth page dialog (flow
+  login routes: `POST /api/auth/login {tool:"gemini", identity}`, `/api/auth/flows*` and the login dialog of the Identities page (flow
   `toolName` "gemini", `mode` "oauth", failed flows carry `errorCode`). PKCE S256, redirect
   `http://localhost:51121/oauth-callback`, no listener: the owner pastes the address the browser lands on, or the bare code.
   A bad paste (state mismatch, foreign address) is a 400 and leaves the flow open. The first valid paste claims the flow
@@ -221,3 +221,27 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `ViewSwitch`); each has a skeleton with the same frame. Account filters use the tokens `identity=<provider>.<name>` and
   `pool=<provider>.<name>` (`lib/account-tree.ts`; a fully selected pool is one pool token). Pages load with `React.lazy`.
   The type scale tokens (`text-title`, `text-section`, `text-body`, `text-meta`, `text-caption`; minimum 12 px) live in `index.css`.
+
+- **Identities page (`/identities`, `apps/web/src/features/accounts`, `pages/identities.tsx`).** One page replaced Identities, Limits and
+  Auth (merged 2 Dec 2026): they showed the same (provider, identity) pairs three times. `buildAccountsModel` (`features/accounts/model.ts`,
+  pure, no React) joins the existing reads: `/api/identities`, `/api/auth` with `/api/auth/refresh` (the renewal report), `/api/limits`,
+  `/api/pools/usage`, `/api/limits/auto-reset` and `/api/usage` (7-day tokens of pool members). No server route was added. An account is
+  `<provider>/<identity>` where provider is the tool name; a pool row is a pool, never an account. Every account keeps all its limit rows
+  (a Pi login or a Bedrock budget adds rows of other upstream providers; the row of its own provider heads the card).
+  - Views (`?view=provider|identity|pools`, default `provider`): per provider, each pool is a group box and its member identities are cards
+    inside it (a pooled account is not shown again outside its pool; the others follow as "Direct", retired ones last); per identity, one card
+    per name with a row per provider login; pools, one card per pool with pooled usage, automatic reset and compact member rows (the
+    push toggle and the global usage cards sit above it). The header, view switch and filter bar always render; filters are `provider`,
+    `status`, `q`, `sort` in the query string (history replace; an unknown provider reads as "all" and is corrected with replace).
+  - One `AccountCard` (with `AccountCard.Skeleton` of the same frame) serves all views. Its login part and limits part each have their own
+    loading state, so a slow read holds only its part. Actions: Log in, Refresh token, Set API key and Run host renewal are buttons on the
+    card; edit, directory patterns, aliases, the Google One AI sign-in, retire and delete are in its menu. The dialogs live in
+    `features/accounts/dialogs/`. The provider of a new identity is chosen inside the "New identity" and "Add identity" dialogs.
+  - Detail routes are path segments (history push): `/identities/<provider>/<identity>` and `/identities/pools/<provider>/<pool>`. A wide
+    screen shows a side sheet over the list, a phone shows a page, from the same route (`identities/*` is one route, so the list stays mounted).
+    The pool detail holds the reset review (`?reset=1`).
+  - Old addresses redirect with replace (`legacyRedirect` in `features/accounts/paths.ts`, `LegacyRedirect` in `App.tsx`): `/limits`,
+    `/limits/overview` and `/auth` to `/identities` (the old Auth filters `tool`, `state`, `sort`, `q` map to `provider`, `status`, `sort`, `q`);
+    `/limits/<upstream provider>` (`anthropic`, `openai`, ...) to `/identities?provider=<tool>`; `/limits/pools/<tool>/<pool>` to
+    `/identities/pools/<tool>/<pool>` keeping `reset`. The server still sends push links as `/limits` and `/limits/pools/...`; the redirect
+    opens them. `poolApiPath` in `lib/api.ts` is the server route of the pool review, not a page.
