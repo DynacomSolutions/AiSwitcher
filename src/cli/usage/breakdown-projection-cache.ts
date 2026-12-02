@@ -10,11 +10,23 @@ export interface BreakdownProjectionCacheDeps {
   fingerprint?: (path: string) => string;
 }
 
+/** Day-keyed aggregate of one file's events, cut in `zone`. Optional: a cache file without it stays valid. */
+export interface BreakdownProjectionDaily {
+  zone: string;
+  cells: unknown[][];
+}
+
 export interface BreakdownProjectionCache {
   schemaVersion: 3;
   path: string;
   fingerprint: string;
   events: BreakdownProjection[];
+  daily?: BreakdownProjectionDaily;
+}
+
+function validDaily(value: unknown): value is BreakdownProjectionDaily {
+  const daily = value as Partial<BreakdownProjectionDaily> | undefined;
+  return !!daily && typeof daily.zone === "string" && Array.isArray(daily.cells) && daily.cells.every((cell) => Array.isArray(cell));
 }
 
 function sha256(value: string): string {
@@ -48,19 +60,30 @@ export function readBreakdownProjectionCache(
       value.schemaVersion !== 3 || typeof value.fingerprint !== "string" ||
       !Array.isArray(value.events) || !validateEvents(value.events)
     ) return undefined;
-    return { schemaVersion: 3, path, fingerprint: value.fingerprint, events: value.events };
+    return {
+      schemaVersion: 3,
+      path,
+      fingerprint: value.fingerprint,
+      events: value.events,
+      ...(validDaily(value.daily) ? { daily: value.daily } : {}),
+    };
   } catch {
     return undefined;
   }
 }
 
-export function writeBreakdownProjectionCache(path: string, fingerprint: string, events: BreakdownProjection[]): void {
+export function writeBreakdownProjectionCache(
+  path: string,
+  fingerprint: string,
+  events: BreakdownProjection[],
+  daily?: BreakdownProjectionDaily,
+): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   let fd: number | undefined;
   try {
     fd = openSync(temporary, "wx", 0o600);
-    writeFileSync(fd, JSON.stringify({ schemaVersion: 3, fingerprint, events }), "utf8");
+    writeFileSync(fd, JSON.stringify({ schemaVersion: 3, fingerprint, events, ...(daily ? { daily } : {}) }), "utf8");
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
