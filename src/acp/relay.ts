@@ -27,6 +27,14 @@
  * turn never ends, so the thread looks running for days. While a prompt is open the relay watches the agent's log for a
  * 429 retry whose reset is over two minutes away. It snoozes the thread, sends the client a notice and cancels the turn.
  *
+ * A question or permission card that T3 Code drops without an answer (agy, measured 2 Dec 2026): a delegated child ended while an
+ * `elicitation/create` card was open. T3 closed the card in its UI and sent neither a response nor `session/cancel`. agy kept
+ * waiting and rejected every later `session/prompt` with -32603 ("the running prompt is waiting for a permission or question
+ * answer"), so the thread was stuck. With `cancelOrphanedAsks` the relay remembers each ask it passed to the client until the
+ * client answers it, cancels the session or the prompt ends. When a new `session/prompt` arrives for a session that still has
+ * unanswered asks, the relay answers each with a cancel and sends `session/cancel`, before the prompt reaches the agent. A late
+ * client answer to an ask the relay cancelled is dropped.
+ *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
 import { redactText } from "../gateway/upstream-error.ts";
@@ -93,6 +101,11 @@ export interface RelayOptions {
    * completed) and the thread is snoozed and woken at the reset (limit-snooze.ts). On for agy only.
    */
   limitInMessage?: boolean;
+  /**
+   * An `elicitation/create` or `session/request_permission` request that the client never answers is cancelled towards the
+   * agent when the next `session/prompt` of its session arrives (see the header). Needs `toAgent`. On for agy only.
+   */
+  cancelOrphanedAsks?: boolean;
 }
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
@@ -202,6 +215,17 @@ export function failureMessage(f: TurnFailure): string {
 
 const idKey = (id: unknown): string | undefined => (typeof id === "number" || typeof id === "string" ? `${typeof id}:${id}` : undefined);
 
+/** An agent request (a question form or a permission request) that waits for the client's answer. */
+interface PendingAsk {
+  sessionId: string;
+  kind: "elicitation" | "permission";
+  /** The id as the agent sent it. */
+  id: string | number;
+}
+
+/** Most late-answer ids kept. Older ones are forgotten. */
+const STALE_ASKS_MAX = 200;
+
 interface PermissionAsked {
   sessionId: string;
   /** Option id -> kind (`allow_once`, `allow_always`, `reject_once`, ...). */
@@ -245,6 +269,11 @@ export class AcpRelay {
   /** Question forms rewritten for the client, by request id, until the client answers. */
   private readonly forms = new Map<string, FormMap>();
 
+  /** Agent requests the client got and has not answered (`cancelOrphanedAsks`), by request id. */
+  private readonly pendingAsks = new Map<string, PendingAsk>();
+  /** Ids of asks the relay cancelled itself: the client's late answer is dropped, once. */
+  private readonly staleAsks = new Set<string>();
+
   constructor(private readonly opts: RelayOptions = {}) {}
 
   private now(): number {
@@ -259,9 +288,11 @@ export class AcpRelay {
   /**
    * A line the client sends to the agent, seen before the agent gets it. It is unchanged, except the client's answer to
    * a rewritten question form, which is returned with the agent's own field names. A `session/prompt` request is
-   * remembered, and the client's answer to a permission request is noted.
+   * remembered, and the client's answer to a permission request is noted. Null means the line is dropped: it is the client's
+   * late answer to an ask the relay already cancelled.
    */
-  fromClient(line: string): string | undefined {
+  fromClient(line: string): string | null | undefined {
+    if (this.noteClientAsk(line)) return null;
     if (this.forms.size > 0) {
       if (line.includes('"result"')) {
         const answer = this.formAnswer(line);
@@ -272,6 +303,76 @@ export class AcpRelay {
     const injected = this.opts.browserEntry && /"session\/(new|load|resume)"/.test(line) ? this.injectBrowser(line, this.opts.browserEntry) : undefined;
     this.trackClient(injected ?? line);
     return injected;
+  }
+
+  /**
+   * `cancelOrphanedAsks`: notes the client's answer to a pending ask, or a cancel of its request or its session. Returns true
+   * for a late answer to an ask the relay cancelled itself: that line must not reach the agent, which already got its answer.
+   */
+  private noteClientAsk(line: string): boolean {
+    if (this.pendingAsks.size === 0 && this.staleAsks.size === 0) return false;
+    if (!line.includes('"result"') && !line.includes('"error"') && !line.includes("cancel")) return false;
+    let msg: Json | undefined;
+    try {
+      msg = obj(JSON.parse(line));
+    } catch {
+      return false;
+    }
+    if (!msg) return false;
+    if (msg.method === undefined) {
+      const key = idKey(msg.id);
+      if (key === undefined || (msg.result === undefined && msg.error === undefined)) return false;
+      this.pendingAsks.delete(key);
+      return this.staleAsks.delete(key);
+    }
+    if (msg.method === "session/cancel") {
+      const sessionId = str(obj(msg.params)?.sessionId);
+      if (sessionId !== undefined) this.dropPendingAsks(sessionId);
+    } else if (msg.method === "$/cancel_request") {
+      const key = idKey(obj(msg.params)?.requestId);
+      if (key !== undefined) this.pendingAsks.delete(key);
+    }
+    return false;
+  }
+
+  private dropPendingAsks(sessionId: string): void {
+    for (const [key, ask] of this.pendingAsks) if (ask.sessionId === sessionId) this.pendingAsks.delete(key);
+  }
+
+  /**
+   * A new prompt for `sessionId` while the client left asks of an earlier prompt unanswered: each ask is answered with a cancel
+   * and the earlier prompt gets `session/cancel`, all before the new prompt is passed. Without them agy rejects the new prompt.
+   */
+  private cancelOrphans(sessionId: string): void {
+    const toAgent = this.opts.toAgent;
+    if (this.pendingAsks.size === 0 || !toAgent) return;
+    const orphans = [...this.pendingAsks].filter(([, ask]) => ask.sessionId === sessionId);
+    if (orphans.length === 0) return;
+    for (const [key, ask] of orphans) {
+      this.pendingAsks.delete(key);
+      this.forms.delete(key);
+      this.asked.delete(key);
+      this.staleAsks.add(key);
+      if (this.staleAsks.size > STALE_ASKS_MAX) this.staleAsks.delete(this.staleAsks.values().next().value as string);
+      const result = ask.kind === "elicitation" ? { action: "cancel" } : { outcome: { outcome: "cancelled" } };
+      toAgent(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result }));
+      this.opts.log?.(`acp-relay: cancelled orphaned ${ask.kind === "elicitation" ? "elicitation" : "permission request"} ${String(ask.id)} of session ${sessionId} before new prompt`);
+    }
+    toAgent(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }));
+  }
+
+  /** Remembers an ask passed to the client (`cancelOrphanedAsks`). */
+  private trackAsk(msg: Json, kind: PendingAsk["kind"], sessionId: string | undefined): void {
+    if (!this.opts.cancelOrphanedAsks || !this.opts.toAgent) return;
+    const key = idKey(msg.id);
+    if (key === undefined) return;
+    let sid = sessionId;
+    if (sid === undefined) {
+      // An elicitation may name no session: with exactly one open prompt it belongs to that prompt's session.
+      const sessions = new Set([...this.prompts.values()].map((p) => p.sessionId));
+      if (sessions.size === 1) sid = [...sessions][0];
+    }
+    if (sid !== undefined) this.pendingAsks.set(key, { sessionId: sid, kind, id: msg.id as string | number });
   }
 
   /** The setup request with the browser server added to its `mcpServers`, or undefined when nothing changes. */
@@ -346,6 +447,7 @@ export class AcpRelay {
     const key = idKey(msg.id);
     const sessionId = str(obj(msg.params)?.sessionId);
     if (key === undefined || sessionId === undefined) return;
+    this.cancelOrphans(sessionId);
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
@@ -448,7 +550,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !(this.opts.questionForms && line.includes('"elicitation/create"'))) return [line];
+    if (this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -480,6 +582,7 @@ export class AcpRelay {
     }
     if (typeof msg.method === "string" && /(^|\/)session\/prompt_complete$|session_notification$|session\/update$/.test(msg.method) && this.opts.limit) this.xaiPromptComplete(msg);
     if (msg.method === "session/request_permission") return this.permissionRequest(msg, line);
+    if (msg.method === "elicitation/create") this.trackAsk(msg, "elicitation", str(obj(msg.params)?.sessionId));
     if (msg.method === "elicitation/create" && this.opts.questionForms) {
       const key = idKey(msg.id);
       const form = key !== undefined ? toButtonForm(obj(msg.params) ?? {}) : undefined;
@@ -500,6 +603,7 @@ export class AcpRelay {
     const prompt = key !== undefined ? this.prompts.get(key) : undefined;
     if (key === undefined || !prompt) return [line];
     this.prompts.delete(key);
+    if (!this.promptOpen(prompt.sessionId)) this.dropPendingAsks(prompt.sessionId);
     const held = this.held.get(prompt.sessionId);
     this.held.delete(prompt.sessionId);
     this.inMessage.delete(prompt.sessionId);
@@ -613,6 +717,7 @@ export class AcpRelay {
     const kinds = optionKinds(params);
     if (this.promptOpen(sessionId) || !this.opts.toAgent || this.opts.answerIdlePermissions === false) {
       this.asked.set(key, { sessionId, kinds, at: this.now() });
+      this.trackAsk(msg, "permission", sessionId);
       return [line];
     }
     const want = this.autoAnswer.get(sessionId);

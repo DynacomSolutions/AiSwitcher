@@ -140,6 +140,8 @@ export interface RelayProcessOptions {
   browserEntry?: RelayOptions["browserEntry"];
   /** See RelayOptions.limitInMessage. */
   limitInMessage?: boolean;
+  /** See RelayOptions.cancelOrphanedAsks. */
+  cancelOrphanedAsks?: boolean;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** The agent's name in error messages. Default: the executable's file name. */
@@ -200,7 +202,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     flushHeld();
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log }));
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -242,12 +244,13 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       // Whole lines go to the agent, so the relay can change the answer to a question form. A partial line waits.
       const out: Buffer[] = [];
       for (const line of fromClient.push(bytes)) {
-        let changed: string | undefined;
+        let changed: string | null | undefined;
         try {
           changed = relay.fromClient(line.toString("utf8"));
         } catch {
           // Tracking a prompt must never stop it from being sent.
         }
+        if (changed === null) continue; // a late answer to an ask the relay cancelled: the agent already got its answer
         out.push(changed !== undefined ? Buffer.from(`${changed}\n`) : Buffer.concat([line, NEWLINE]));
       }
       scheduleWatch(); // a prompt may have opened
