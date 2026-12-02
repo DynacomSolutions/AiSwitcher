@@ -28,6 +28,8 @@ export interface Row {
   fraction?: number;
   status: PanelStatus;
   link?: string;
+  /** Gateway usage rows only: the consumer (app group) the key belongs to. The label stays the key name. */
+  group?: string;
   /** Agent rows only: the tool, the swap pool it runs through (null for a direct login), the real login now and how it was found. */
   tool?: string;
   pool?: string | null;
@@ -147,7 +149,7 @@ export interface ProcessLike {
 export interface GatewayUsageLike {
   configured: boolean;
   error?: string;
-  rows: Array<{ app: string; provider: string; days: number; tokens: number }>;
+  rows: Array<{ app: string; consumer?: string; provider: string; days: number; tokens: number }>;
 }
 export interface SwapPoolLike {
   pool: string;
@@ -495,6 +497,7 @@ async function gatewayUsagePanel(sources: WidgetSources): Promise<PanelBody> {
     .sort((a, b) => b.tokens - a.tokens)
     .map((r) => ({
       label: r.app,
+      ...(r.consumer ? { group: r.consumer } : {}),
       detail: `${r.provider ? usageProviderLabel(r.provider) : "unknown"}, ${r.days || GATEWAY_DAYS} days`,
       value: compactNumber(r.tokens),
       ...(total > 0 ? { fraction: clamp01(r.tokens / total) } : {}),

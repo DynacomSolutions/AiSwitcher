@@ -70,6 +70,31 @@ describe("loadGatewayApps", () => {
     expect(calls.every((c) => c.auth === `Bearer ${ADMIN.token}`)).toBe(true);
   });
 
+  test("groups keys by consumer: derived when absent, stored when present, usage summed over known figures", async () => {
+    const apps = [
+      { ...APPS[0], name: "agents-claude", consumer: "agents", lastUsedAt: "2026-11-03T00:00:00.000Z" },
+      { ...APPS[1], name: "agents-codex", provider: "codex", target: { kind: "pool" } },
+      { ...APPS[1], name: "t3-codex-synthetic-id", provider: "codex" },
+    ];
+    const { doFetch } = fakeAdmin({
+      "GET /apps": () => Response.json({ apps }),
+      "GET /usage?days=1": () => usage(1, { "agents-claude": 1, "agents-codex": 2, "t3-codex-synthetic-id": 9 }),
+      "GET /usage?days=7": () => usage(7, { "agents-claude": 10, "agents-codex": 20 }),
+    });
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    expect(view.apps.map((a) => [a.name, a.consumer])).toEqual([["agents-claude", "agents"], ["agents-codex", "agents"], ["t3-codex-synthetic-id", "t3"]]);
+    expect(view.consumers).toEqual([
+      { name: "agents", keys: ["agents-claude", "agents-codex"], providers: ["claude", "codex"], usage1d: 3, usage7d: 30, lastUsedAt: "2026-11-03T00:00:00.000Z" },
+      { name: "t3", keys: ["t3-codex-synthetic-id"], providers: ["codex"], usage1d: 9, usage7d: 0 },
+    ]);
+  });
+
+  test("consumer usage is null only when every key figure is null", async () => {
+    const { doFetch } = fakeAdmin({ "GET /apps": () => Response.json({ apps: APPS }), "GET /usage": () => Response.json({ error: "x" }, { status: 503 }) });
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    expect(view.consumers.every((c) => c.usage1d === null && c.usage7d === null)).toBe(true);
+  });
+
   test("usage failure keeps the apps; list failure and no config are honest", async () => {
     const { doFetch } = fakeAdmin({ "GET /apps": () => Response.json({ apps: APPS }), "GET /usage": () => Response.json({ error: "x" }, { status: 503 }) });
     const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
@@ -104,6 +129,19 @@ describe("updateGatewayApp", () => {
     const put = calls.find((c) => c.method === "PUT")!;
     expect(put.body).toEqual({ owner: "bob", namespace: "ops", provider: "codex", style: "openai", target: { kind: "pin", identity: "m3" }, dailyTokens: 900 });
     expect(app).toMatchObject({ name: "reports", effectiveReservePercent: 100, dailyTokens: 900 });
+  });
+
+  test("a consumer patch is validated and sent; an existing consumer is kept", async () => {
+    expect(parseGatewayAppPatch({ consumer: "team-a" })).toEqual({ consumer: "team-a" });
+    for (const bad of ["", "Up", "-x", null, 3]) expect(() => parseGatewayAppPatch({ consumer: bad })).toThrow();
+    const { doFetch, calls } = fakeAdmin({
+      "GET /apps/reports": () => Response.json({ ...APPS[1], consumer: "old" }),
+      "PUT /apps/reports": (body) => Response.json({ ...(body as object), name: "reports", state: "active", tokens: [] }),
+    });
+    await updateGatewayApp("reports", { dailyTokens: 5 }, { admin: ADMIN, fetch: doFetch });
+    expect((calls.find((c) => c.method === "PUT")!.body as { consumer: string }).consumer).toBe("old");
+    await updateGatewayApp("reports", { consumer: "new" }, { admin: ADMIN, fetch: doFetch });
+    expect((calls.filter((c) => c.method === "PUT")[1]!.body as { consumer: string }).consumer).toBe("new");
   });
 
   test("an admin refusal keeps its reason; a missing app is 404", async () => {
@@ -194,13 +232,13 @@ describe("/api/gateway/apps routes", () => {
     const seen: string[] = [];
     const app = appWith({
       gatewayApps: {
-        list: async () => ({ configured: true, apps: [], defaultReservePercent: 100 }),
+        list: async () => ({ configured: true, apps: [], consumers: [], defaultReservePercent: 100 }),
         update: async (name, patch) => (seen.push(`update ${name} ${JSON.stringify(patch)}`), { name } as never),
         rotate: async (name) => (seen.push(`rotate ${name}`), { app: name, token: "tok-SYNTHETIC_FIXTURE", url: "u", previousTokensExpireAt: "", messages: [] }),
         revoke: async (name) => (seen.push(`revoke ${name}`), { app: name, state: "revoked" as const }),
       },
     });
-    expect(await (await app.request("/api/gateway/apps", { headers })).json()).toEqual({ configured: true, apps: [], defaultReservePercent: 100 });
+    expect(await (await app.request("/api/gateway/apps", { headers })).json()).toEqual({ configured: true, apps: [], consumers: [], defaultReservePercent: 100 });
     expect((await app.request("/api/gateway/apps/billing", { method: "PUT", headers: mutating, body: JSON.stringify({ reservePercent: 50 }) })).status).toBe(200);
     expect((await app.request("/api/gateway/apps/billing", { method: "PUT", headers: mutating, body: JSON.stringify({ reservePercent: 500 }) })).status).toBe(400);
     expect((await app.request("/api/gateway/apps/billing/rotate", { method: "POST", headers: mutating })).status).toBe(200);

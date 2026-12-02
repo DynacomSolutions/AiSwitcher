@@ -19,9 +19,41 @@ export interface GatewayApp {
   dailyTokens?: number;
   reservePercent?: number;
   state: "active" | "revoked";
+  /** The app group this key belongs to. Absent on old rows: read it with `appConsumer`. */
+  consumer?: string;
   createdAt: string;
   lastUsedAt?: string;
 }
+
+/**
+ * The consumer (app group) of a key: the name without the first `-<provider>` part and all that follows.
+ * `agents-claude` gives `agents`; `t3-codex-main` gives `t3`. A name with no provider part is its own consumer.
+ * Never returns an empty string. The migration backfill (0029) applies the same rule in SQL.
+ */
+export function consumerOf(name: string, provider: string): string {
+  const marker = `-${provider}`;
+  let from = 0;
+  for (;;) {
+    const at = name.indexOf(marker, from);
+    if (at < 0) return name;
+    // A match at index 0 would leave an empty consumer: the SQL backfill (`.+?`) searches further, so this does too.
+    if (at === 0) {
+      from = 1;
+      continue;
+    }
+    const end = at + marker.length;
+    if (end === name.length || name[end] === "-") return name.slice(0, at);
+    from = at + 1;
+  }
+}
+
+/** The stored consumer, or the derived one for a row written before the field existed. */
+export function appConsumer(app: Pick<GatewayApp, "name" | "provider" | "consumer">): string {
+  return app.consumer && app.consumer.length > 0 ? app.consumer : consumerOf(app.name, app.provider);
+}
+
+/** A valid stored consumer: 1 to 64 characters, lower case letters, digits and hyphens, starting with a letter or digit. */
+export const CONSUMER_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export interface TokenRecord {
   app: string;

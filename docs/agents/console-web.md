@@ -147,7 +147,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   headers and is off unless the variable is set. The main-listener routes keep the full console guard. Both listeners share
   one `WidgetService` cache, built in `serve.ts`. A failed build is remembered for up to 60 seconds, and the last good model
   is served while a refresh fails. Panel `link` values are empty unless `AIS_WIDGETS_LINK_BASE` is set. Headlamp cannot resolve
-  console-relative paths. Contract: docs/API.md (Widget panels).
+  console-relative paths. Contract: docs/API.md (Widget panels). The `gateway-usage` rows add the optional `group` (the consumer of the key); the label stays the key and the panel version stays 1.
 
 - Models page (`/models`, `/models/<provider>.<identity>`, `/models/pool.<provider>`; `src/gateway/models-check.ts`,
   `src/server/gateway-models.ts`, `apps/web/src/pages/models.tsx`): for every identity and pool it shows the models the

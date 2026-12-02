@@ -381,3 +381,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   Only the retired `ali` name is hidden; `alibaba` through a live tool stays. A named model with no tokens on a real account stays. (3) A group
   with no entries makes no row. Request counts of refusals belong on the agents
   and sessions views (board row 463), never in the usage table.
+
+## Placeholder model ids
+
+`src/shared/model-id.ts` holds the one check, `isReportableModel`. Placeholder ids are empty, `unknown`, `<synthetic>` (Claude Code's locally made messages) and any id wholly in angle brackets. A row with such an id and real tokens or cost is folded under `(no model reported)`, so every total stays equal. The web model filters leave that label out. A placeholder row with no tokens and no cost is dropped. The check applies in `reportEntriesFromMessages`, `parseEntries`, `providerReportsFromTokscale`, the gateway merge, the breakdown tallies, the pricing model lists and the Claude session indexer.

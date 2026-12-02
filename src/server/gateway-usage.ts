@@ -1,3 +1,4 @@
+import { reportableModelOrLabel } from "../shared/model-id.ts";
 import { canonicalUsageProvider, isRemovedUsageProvider } from "../cli/usage/providers.ts";
 import type { UsageResult } from "../cli/usage/run.ts";
 import type { TokscaleEntry, TokscaleReport } from "../cli/usage/tokscale.ts";
@@ -94,7 +95,7 @@ function isNoUsageRow(r: UsageFigures): boolean {
 /**
  * Builds one usage row per provider and identity from the ledger's per-model rows, summing each model
  * across apps. The tool and identity filters apply here, so a filtered read never gains rows outside its
- * filter. A null model becomes an "(unknown)" bucket: its tokens are never dropped. Rows with no usage at all
+ * filter. A null or junk model becomes a "(no model reported)" bucket: its tokens are never dropped. Rows with no usage at all
  * (isNoUsageRow) and rows of a removed provider (isRemovedUsageProvider) build nothing. Returns nothing when
  * the gateway is unconfigured or errored.
  */
@@ -119,7 +120,7 @@ export function gatewayUsageResults(view: GatewayModelUsageView, filters: { tool
     if (isRemovedUsageProvider(row.provider) || noUsage.has(bucketKey(row))) continue;
     const g = groupFor(row.provider, row.identity);
     const provider = g.provider;
-    const model = row.model ?? "(unknown)";
+    const model = reportableModelOrLabel(row.model);
     let e = g.models.get(model);
     if (!e) {
       e = { client: "gateway", model, provider, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 0, cost: 0 };
@@ -553,7 +554,7 @@ export function historyHostRows(view: GatewayUsageHistoryView, filters: { tool?:
     if (isRemovedUsageProvider(r.provider)) continue;
     if (r.source === "host-snapshot-models") {
       const g = groupFor(r);
-      const model = r.model ?? "(unknown)";
+      const model = reportableModelOrLabel(r.model);
       let e = g.entries.get(model);
       if (!e) {
         e = { client: "host", model, provider: g.provider, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messageCount: 0, cost: 0 };

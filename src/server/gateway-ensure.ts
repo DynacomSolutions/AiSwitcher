@@ -15,7 +15,7 @@ import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { isInstancePrefix, parseToken } from "../gateway/tokens.ts";
-import { instanceIdsForApp } from "../t3/instances/plan.ts";
+import { PIN_CONSUMER, POOL_CONSUMER, instanceIdsForApp } from "../t3/instances/plan.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -588,7 +588,7 @@ export class GatewayAppsEnsurer {
       const owner = process.env.AIS_GATEWAY_APPS_OWNER || mostCommon(same.map((a) => a.owner).filter(Boolean)) || mostCommon(apps.map((a) => a.owner).filter(Boolean)) || userInfo().username;
       const url = await proxyUrl(cli, {}, name);
       // Create-only: a name that exists is never changed, so two replicas cannot both create it or re-point an app made in between.
-      const put = await admin.call("PUT", `/apps/${name}`, { owner, namespace, provider, style: ENSURE_PROVIDERS[provider]!.style, target }, [409], { "if-none-match": "*" });
+      const put = await admin.call("PUT", `/apps/${name}`, { owner, namespace, provider, style: ENSURE_PROVIDERS[provider]!.style, target, consumer: target.kind === "pin" ? PIN_CONSUMER : POOL_CONSUMER }, [409], { "if-none-match": "*" });
       if (put.status !== 201) {
         // Another replica created the name between the read and the write (409): it also mints the token. Check what it made.
         const now = await find(parseApps((await admin.call("GET", "/apps")).json));

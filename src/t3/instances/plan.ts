@@ -71,6 +71,10 @@ const lookupKinds = (provider: string, shape: ProviderShape): ProviderShape["kin
 
 const baseId = (provider: string, shape: ProviderShape, who: string): string => (who === "pool" && shape.barePool ? `${provider}-pool` : `t3-${provider}-${who}`);
 
+/** The consumer (app group) of the planned apps: the pool app `agents-<provider>` and the pin apps `t3-<provider>-<identity>`. Equals `consumerOf` of those names. */
+export const POOL_CONSUMER = "agents";
+export const PIN_CONSUMER = "t3";
+
 /** Who the app serves, or undefined when it is not a T3 app of a known provider. */
 function appWho(app: GatewayApp, opts: PlanOptions = {}): string | undefined {
   const shape = shapeOf(app.provider, opts);
