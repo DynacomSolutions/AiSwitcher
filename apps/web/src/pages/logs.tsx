@@ -1,21 +1,24 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Navigate, useLocation, useSearchParams } from "react-router-dom";
 
-import { DataTable } from "@/components/data";
+import type { AccountTree } from "@/lib/account-tree";
+
+import { DataTable, FilterBar, IdentityTreeSelect, MultiSelect, useAccountTree } from "@/components/data";
 import { ToolBadge } from "@/components/badges";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useResetLogQuery } from "@/hooks/queries";
 import { relTime } from "@/lib/format";
 import {
   afterView,
+  hasLegacyIdentity,
   hasResetLogFilters,
   isCompleteDate,
   isoMs,
+  mapLegacyResetLogIdentities,
   needsCanonicalSearch,
   percentText,
   readResetLogFilters,
@@ -26,9 +29,11 @@ import {
   RESET_LOG_PROVIDERS,
   RESET_LOG_TRIGGER_LABELS,
   RESET_LOG_TRIGGERS,
+  resetLogScope,
   resetLogSearch,
   windowName,
   withResetLogFilter,
+  withResetLogFilters,
   type ResetLogFilterKey,
   type ResetLogFilters,
 } from "@/lib/reset-log";
@@ -36,8 +41,19 @@ import { formatResetTimes } from "@/lib/reset-time";
 import { cn } from "@/lib/utils";
 import type { ResetLogRow, ResetLogWindow } from "@/types/api";
 
-// An identity may be named "all", so the "no filter" item uses a value that no identity name can have.
-const ALL = "__all__";
+const PROVIDER_OPTIONS = RESET_LOG_PROVIDERS.map((value) => ({ value, label: RESET_LOG_PROVIDER_LABELS[value] }));
+const TRIGGER_OPTIONS = RESET_LOG_TRIGGERS.map((value) => ({ value, label: RESET_LOG_TRIGGER_LABELS[value] }));
+const OUTCOME_OPTIONS = RESET_LOG_OUTCOMES.map((value) => ({ value, label: RESET_LOG_OUTCOME_LABELS[value] }));
+
+/** The tree of the reset log: only the providers that write a log row, and no retired identity. */
+function logTree(tree: AccountTree): AccountTree {
+  return {
+    providers: tree.providers
+      .filter((p) => (RESET_LOG_PROVIDERS as readonly string[]).includes(p.provider))
+      .map((p) => ({ ...p, retired: [] }))
+      .filter((p) => p.pools.length + p.direct.length > 0),
+  };
+}
 
 /** `/logs` is not a page of its own: it opens the reset log and keeps the query string. */
 export function LogsIndexRedirect() {
@@ -146,40 +162,6 @@ function ResetLogTableRow({ row }: { row: ResetLogRow }) {
   );
 }
 
-function FilterSelect<T extends string>({
-  label,
-  value,
-  allLabel,
-  options,
-  onChange,
-  width,
-}: {
-  label: string;
-  value: T | "";
-  allLabel: string;
-  options: readonly { value: T; label: string }[];
-  onChange: (value: T | "") => void;
-  width: string;
-}) {
-  return (
-    <Select value={value || ALL} onValueChange={(v) => onChange(v === ALL ? "" : (v as T))}>
-      <SelectTrigger className={cn("h-8 text-xs", width)} aria-label={label}>
-        <SelectValue placeholder={allLabel} />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value={ALL} className="text-xs">
-          {allLabel}
-        </SelectItem>
-        {options.map((o) => (
-          <SelectItem key={o.value} value={o.value} className="text-xs">
-            {o.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-}
-
 /**
  * A date filter. The address changes only for a whole valid date, or when the field is emptied on purpose.
  * While the user types, a half-written date stays in the field and the address and the query keep the last good value.
@@ -188,7 +170,7 @@ function FilterSelect<T extends string>({
 function DateFilter({ label, value, min, max, onCommit }: { label: string; value: string; min?: string | undefined; max?: string | undefined; onCommit: (value: string) => void }) {
   const [draft, setDraft] = useState<string | null>(null);
   return (
-    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+    <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
       {label} (ICT)
       <Input
         type="date"
@@ -211,27 +193,33 @@ function DateFilter({ label, value, min, max, onCommit }: { label: string; value
 }
 
 function ResetLog({ filters }: { filters: ResetLogFilters }) {
-  const [, setParams] = useSearchParams();
-  const query = useResetLogQuery(filters);
+  const [params, setParams] = useSearchParams();
+  const { tree: fullTree } = useAccountTree();
+  const tree = useMemo(() => (fullTree ? logTree(fullTree) : undefined), [fullTree]);
+  // Old links (`?identity=<name>`) become identity tokens once the tree is known, with history replace.
+  useEffect(() => {
+    const mapped = mapLegacyResetLogIdentities(params, tree);
+    if (mapped) setParams(mapped, { replace: true });
+  }, [params, setParams, tree]);
+  const needsTree = filters.identity.length + filters.pool.length > 0 && tree === undefined;
+  const scope = useMemo(() => resetLogScope(filters, tree), [filters, tree]);
+  const legacy = hasLegacyIdentity(filters, tree);
+  const query = useResetLogQuery(filters, tree, !scope.empty && !needsTree && !legacy);
   // Two edits can land before the next render (From, then To). The render's `params` would hold neither, so the second edit would
   // drop the first. The address bar is updated at once by the history call, so the next query is built from it.
-  const setFilter = (key: ResetLogFilterKey, value: string) => setParams(withResetLogFilter(new URLSearchParams(window.location.search), key, value), { replace: true });
+  const setFilter = (key: ResetLogFilterKey, value: string | readonly string[]) => setParams(withResetLogFilter(new URLSearchParams(window.location.search), key, value), { replace: true });
 
   const rows = useMemo(() => {
+    // A disabled query keeps the previous answer: a selection that names no account must show nothing.
+    if (scope.empty || legacy) return [];
     const seen = new Map<string, ResetLogRow>();
     // A refetch can move a cursor, so one row can come in two pages: keep the first.
     for (const page of query.data?.pages ?? []) for (const row of page.rows) if (!seen.has(row.id)) seen.set(row.id, row);
     return [...seen.values()];
-  }, [query.data]);
-  // The filter stays selectable while its own answer loads, and also for an identity that has no log row yet.
-  const identities = useMemo(() => {
-    const names = new Set(query.data?.pages[0]?.identities ?? []);
-    if (filters.identity) names.add(filters.identity);
-    return [...names].sort((a, b) => a.localeCompare(b));
-  }, [query.data, filters.identity]);
-
+  }, [query.data, scope.empty, legacy]);
   const filtered = hasResetLogFilters(filters);
-  const loading = query.isPending;
+  const activeFilters = (filters.identity.length + filters.pool.length > 0 ? 1 : 0) + [filters.provider, filters.trigger, filters.outcome].filter((l) => l.length > 0).length + [filters.from, filters.to].filter(Boolean).length;
+  const loading = legacy || (!scope.empty && (query.isPending || needsTree));
   const stale = query.isPlaceholderData;
   const failedFirst = query.isError && !query.data;
   // No gateway admin: the log is unavailable. That is not the same as an empty log.
@@ -245,47 +233,18 @@ function ResetLog({ filters }: { filters: ResetLogFilters }) {
         updatedAt={query.dataUpdatedAt}
       />
 
-      <div role="group" aria-label="Filters" className="flex flex-wrap items-center gap-2">
-        <FilterSelect
-          label="Identity"
-          value={filters.identity}
-          allLabel="All identities"
-          options={identities.map((name) => ({ value: name, label: name }))}
-          onChange={(v) => setFilter("identity", v)}
-          width="w-56"
+      <FilterBar activeCount={activeFilters} onClear={() => setParams(new URLSearchParams(), { replace: true })}>
+        <IdentityTreeSelect
+          tree={tree}
+          selection={{ identity: filters.identity, pool: filters.pool }}
+          onChange={(selection) => setParams(withResetLogFilters(new URLSearchParams(window.location.search), { identity: selection.identity, pool: selection.pool }), { replace: true })}
         />
-        <FilterSelect
-          label="Provider"
-          value={filters.provider}
-          allLabel="All providers"
-          options={RESET_LOG_PROVIDERS.map((value) => ({ value, label: RESET_LOG_PROVIDER_LABELS[value] }))}
-          onChange={(v) => setFilter("provider", v)}
-          width="w-36"
-        />
-        <FilterSelect
-          label="Trigger"
-          value={filters.trigger}
-          allLabel="All triggers"
-          options={RESET_LOG_TRIGGERS.map((value) => ({ value, label: RESET_LOG_TRIGGER_LABELS[value] }))}
-          onChange={(v) => setFilter("trigger", v)}
-          width="w-36"
-        />
-        <FilterSelect
-          label="Outcome"
-          value={filters.outcome}
-          allLabel="All outcomes"
-          options={RESET_LOG_OUTCOMES.map((value) => ({ value, label: RESET_LOG_OUTCOME_LABELS[value] }))}
-          onChange={(v) => setFilter("outcome", v)}
-          width="w-44"
-        />
+        <MultiSelect label="Provider" options={PROVIDER_OPTIONS} selected={filters.provider} onChange={(v) => setFilter("provider", v)} allLabel="All providers" />
+        <MultiSelect label="Trigger" options={TRIGGER_OPTIONS} selected={filters.trigger} onChange={(v) => setFilter("trigger", v)} allLabel="All triggers" />
+        <MultiSelect label="Outcome" options={OUTCOME_OPTIONS} selected={filters.outcome} onChange={(v) => setFilter("outcome", v)} allLabel="All outcomes" />
         <DateFilter label="From" value={filters.from} max={filters.to || undefined} onCommit={(v) => setFilter("from", v)} />
         <DateFilter label="To" value={filters.to} min={filters.from || undefined} onCommit={(v) => setFilter("to", v)} />
-        {filtered ? (
-          <Button variant="outline" size="sm" onClick={() => setParams(new URLSearchParams(), { replace: true })}>
-            Clear filters
-          </Button>
-        ) : null}
-      </div>
+      </FilterBar>
 
       {failedFirst ? <ErrorBanner message={query.error.message} /> : null}
       {query.isError && query.data ? <ErrorBanner message={`The log could not be refreshed. ${query.error.message}`} /> : null}

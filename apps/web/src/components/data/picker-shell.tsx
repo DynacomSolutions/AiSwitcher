@@ -63,6 +63,16 @@ export function PickerSearch({ value, onChange, onArrowDown, label }: {
   );
 }
 
+/**
+ * Focus returns to the trigger when its list closes, unless the user already moved on. A list that closes with an exit animation
+ * unmounts late. On a slow device the user can have opened the next list by then, and a late focus return would pull focus out
+ * of it and close it.
+ */
+function keepFocusIfMoved(event: Event) {
+  const active = document.activeElement;
+  if (active && active !== document.body) event.preventDefault();
+}
+
 /** A popover on desktop and a bottom sheet on mobile, with one trigger button. */
 export function PickerShell({ label, summary, active, disabled, title, children, className }: {
   label: string;
@@ -100,6 +110,7 @@ export function PickerShell({ label, summary, active, disabled, title, children,
           <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
           <DialogPrimitive.Content
             aria-describedby={undefined}
+            onCloseAutoFocus={(e) => { if (!e.currentTarget || !(e.currentTarget as HTMLElement).contains(document.activeElement)) keepFocusIfMoved(e); }}
             className="bg-popover text-popover-foreground fixed inset-x-0 bottom-0 z-50 flex max-h-[85dvh] flex-col gap-3 rounded-t-xl border-t p-4 shadow-lg outline-none data-[state=open]:animate-in data-[state=open]:slide-in-from-bottom"
           >
             <DialogPrimitive.Title className="text-section font-semibold">{title}</DialogPrimitive.Title>
@@ -113,7 +124,7 @@ export function PickerShell({ label, summary, active, disabled, title, children,
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-      <PopoverContent align="start" aria-label={title} className="flex max-h-96 w-80 flex-col gap-2 p-2">
+      <PopoverContent align="start" aria-label={title} onCloseAutoFocus={(e) => keepFocusIfMoved(e)} className="flex max-h-96 w-80 flex-col gap-2 p-2">
         {children}
       </PopoverContent>
     </Popover>

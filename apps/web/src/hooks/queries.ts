@@ -1,10 +1,11 @@
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "@/lib/api";
+import type { AccountTree } from "@/lib/account-tree";
 import { adjustRefreshCounts, applyRefreshedLimits, isIdentityRefreshing, limitsRefetchInterval, POLL, reconcileLimits } from "@/lib/limits-reconciliation";
 import { resetLogPollMs, resetLogRequest, type ResetLogFilters } from "@/lib/reset-log";
 import { MODELS_POLL_MS } from "@/lib/models-check";
-import type { LimitsResponse, LoginFlowStatus, ResetLogResponse } from "@/types/api";
+import type { LimitsResponse, LoginFlowStatus, ResetLogQuery, ResetLogResponse } from "@/types/api";
 
 export { POLL, reconcileLimits, limitsRefetchInterval } from "@/lib/limits-reconciliation";
 
@@ -24,7 +25,7 @@ export const qk = {
   breakdownSeries: ["breakdown-series"] as const,
   breakdownSeriesFor: (params: Record<string, string>) => ["breakdown-series", params] as const,
   usageProjects: ["usage", "projects"] as const,
-  resetLog: (filters: ResetLogFilters) => ["reset-log", filters] as const,
+  resetLog: (query: ResetLogQuery) => ["reset-log", query] as const,
   modelsIndex: ["models-index"] as const,
   modelsDetail: (id: string) => ["models-detail", id] as const,
   pricing: ["pricing"] as const,
@@ -364,10 +365,12 @@ export function useFileContentQuery(root: string, path: string | null) {
 }
 
 /** The reset log, one page at a time: each page asks for the rows older than the cursor of the page before. */
-export function useResetLogQuery(filters: ResetLogFilters) {
+export function useResetLogQuery(filters: ResetLogFilters, tree: AccountTree | undefined, enabled = true) {
+  const first = resetLogRequest(filters, tree);
   return useInfiniteQuery({
-    queryKey: qk.resetLog(filters),
-    queryFn: ({ pageParam, signal }) => api.getResetLog(resetLogRequest(filters, pageParam), signal),
+    queryKey: qk.resetLog(first),
+    enabled,
+    queryFn: ({ pageParam, signal }) => api.getResetLog(resetLogRequest(filters, tree, pageParam), signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last: ResetLogResponse) => last.nextBefore ?? undefined,
     // A log must not show an old copy: ask again on mount. The poll refreshes the first page only: a refetch of an

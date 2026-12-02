@@ -1,5 +1,5 @@
 /** Filters and view options of the Identities page. They live in the query string (history replace). Pure. */
-import { enumField, listField, textField, type UrlState } from "../../lib/url-state-core";
+import { enumField, sortedListField, textField, type UrlState } from "../../lib/url-state-core";
 import type { AuthState } from "../../types/api";
 
 export const ACCOUNT_VIEWS = ["provider", "identity", "pools"] as const;
@@ -35,8 +35,8 @@ export const ACCOUNT_STATUS_LABELS: Record<AccountStatus, string> = {
 
 export const accountsSchema = {
   view: enumField(ACCOUNT_VIEWS, "provider"),
-  provider: listField(),
-  status: listField(ACCOUNT_STATUSES),
+  provider: sortedListField(),
+  status: sortedListField(ACCOUNT_STATUSES),
   q: textField(),
   sort: enumField(ACCOUNT_SORTS, "name"),
 } as const;

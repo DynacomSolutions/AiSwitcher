@@ -190,7 +190,7 @@ export function PricingPage() {
 
   const rows = useMemo(
     () => (data ? filterAndSortPricingRows(data.models, query) : []),
-    [data, query.provider, query.q, query.unpriced, query.usedOnly, query.sort, query.dir],
+    [data, query.provider.join(","), query.q, query.unpriced, query.usedOnly, query.sort, query.dir],
   );
 
   const fetchedLabel = data?.fetchedAt ? `LiteLLM cache updated ${relTime(data.fetchedAt)}` : "Using built-in fallback rates";
@@ -238,23 +238,24 @@ export function PricingPage() {
             <Button
               type="button"
               size="sm"
-              variant={query.provider === "" && !query.unpriced ? "default" : "outline"}
+              variant={query.provider.length === 0 && !query.unpriced ? "default" : "outline"}
               className="h-7 px-2.5 text-xs"
-              onClick={() => updateQuery({ provider: "", unpriced: false })}
+              onClick={() => updateQuery({ provider: [], unpriced: false })}
             >
               All
               <span className="ml-1 opacity-70 tabular-nums">{data.models.length}</span>
             </Button>
             {baseProviders.map((provider) => {
-              const active = query.provider === provider;
+              const active = query.provider.includes(provider);
               return (
                 <Button
                   key={provider}
                   type="button"
                   size="sm"
                   variant={active ? "default" : "outline"}
+                  aria-pressed={active}
                   className="h-7 gap-1.5 px-2.5 text-xs"
-                  onClick={() => updateQuery({ provider: active ? "" : provider })}
+                  onClick={() => updateQuery({ provider: active ? query.provider.filter((p) => p !== provider) : [...query.provider, provider] })}
                 >
                   <ProviderIcon provider={provider} size={12} />
                   <span>{providerDisplayLabel(provider)}</span>

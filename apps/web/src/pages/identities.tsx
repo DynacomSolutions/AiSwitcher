@@ -43,7 +43,7 @@ export function IdentitiesPage() {
   const search = kept.size > 0 ? `?${kept.toString()}` : "";
   const navigate = useNavigate();
   const narrow = useIsNarrow();
-  const [state, setState] = useUrlState(accountsSchema);
+  const [state, setState] = useUrlState(accountsSchema, { canonical: true });
   const data = useAccounts();
   const [creating, setCreating] = useState(false);
   const [adding, setAdding] = useState(false);
