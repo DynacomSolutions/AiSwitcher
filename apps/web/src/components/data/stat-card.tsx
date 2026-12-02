@@ -32,7 +32,8 @@ function StatCardSkeleton({ className, withSub = true }: { className?: string; w
     <Card data-slot="stat-card-skeleton" aria-hidden className={cn("gap-1 py-4 md:py-5", className)}>
       <CardHeader className="px-4 md:px-5">
         <Skeleton className="h-5 w-24" />
-        <Skeleton className="h-7 w-32" />
+        {/* The value line is 16 px (20 px from sm up) with no extra leading, so the skeleton matches it. */}
+        <Skeleton className="h-4 w-32 sm:h-5" />
         {withSub ? <Skeleton className="h-4 w-40 max-w-full" /> : null}
       </CardHeader>
     </Card>
