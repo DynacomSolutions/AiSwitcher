@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Circle } from "lucide-react";
 
 import { IdentityChip } from "@/components/badges";
@@ -23,14 +24,21 @@ export function GatewaySessionsCard({
   identity,
   days,
   activeOnly,
+  match,
 }: {
   provider: string;
   identity: string;
   days: number;
   activeOnly: boolean;
+  /** Client filter for a selection that the server read cannot take (several providers or identities). */
+  match?: (provider: string, identity: string) => boolean;
 }) {
   const query = useGatewaySessionsQuery(provider, identity, Math.min(days, MAX_DAYS), activeOnly);
-  const data = query.data;
+  const data = useMemo(() => {
+    const raw = query.data;
+    if (!raw || !match) return raw;
+    return { ...raw, sessions: raw.sessions.filter((s) => match(s.provider, s.identity)) };
+  }, [query.data, match]);
   return (
     <Card className="gap-4">
       <CardHeader>

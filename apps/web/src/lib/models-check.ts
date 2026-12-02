@@ -1,3 +1,4 @@
+import { boolField, listField, writeUrlState } from "./url-state-core";
 import type { ModelsCheckApp, ModelsCheckEntry, ModelsIndexRow, ModelsList, ModelsStage } from "../types/api";
 
 /** Pure model of the Models page: the filters in the URL, what they keep and the text of a stage. */
@@ -17,60 +18,38 @@ export const MODELS_PROVIDER_LABELS: Record<(typeof MODELS_PROVIDERS)[number], s
   gemini: "Gemini",
 };
 
+/** Everything the Models page keeps in the query string. Providers and apps are lists. An old single value still reads. */
+export const MODELS_SCHEMA = {
+  provider: listField(MODELS_PROVIDERS),
+  diff: boolField(false),
+  app: listField(),
+};
+
 export interface ModelsFilters {
-  /** One provider, or "" for all. */
-  provider: string;
+  /** Providers to keep. Empty means all. */
+  provider: string[];
   /** Only identities, pools and apps whose lists differ or fail. */
   diff: boolean;
-  /** One app name on a detail page, or "". */
-  app: string;
+  /** App names to keep on a detail page. Empty means all. */
+  app: string[];
 }
 
-export type ModelsFilterKey = keyof ModelsFilters;
-export const EMPTY_MODELS_FILTERS: ModelsFilters = { provider: "", diff: false, app: "" };
-/** The URL of a view is always written in this key order. */
-const KEYS: readonly ModelsFilterKey[] = ["provider", "diff", "app"];
+export const EMPTY_MODELS_FILTERS: ModelsFilters = { provider: [], diff: false, app: [] };
 
-/** Reads the filters from the address. An unknown provider is ignored, so a bad link shows the whole list. */
-export function readModelsFilters(params: URLSearchParams): ModelsFilters {
-  const provider = params.get("provider") ?? "";
-  return {
-    provider: (MODELS_PROVIDERS as readonly string[]).includes(provider) ? provider : "",
-    diff: params.get("diff") === "1",
-    app: params.get("app")?.trim() ?? "",
-  };
-}
+export const hasModelsFilters = (f: ModelsFilters): boolean => f.provider.length > 0 || f.diff || f.app.length > 0;
 
-export function modelsSearch(filters: ModelsFilters): URLSearchParams {
-  const out = new URLSearchParams();
-  for (const key of KEYS) {
-    if (key === "diff") {
-      if (filters.diff) out.set("diff", "1");
-    } else if (filters[key]) out.set(key, filters[key] as string);
-  }
-  return out;
-}
-
-/** The address query after one filter changes. Other keys of the address stay. */
-export function withModelsFilter(params: URLSearchParams, key: ModelsFilterKey, value: string | boolean): URLSearchParams {
-  const next = readModelsFilters(params);
-  const merged: ModelsFilters = { ...next, [key]: value } as ModelsFilters;
-  return modelsSearch(merged);
-}
-
-export const hasModelsFilters = (f: ModelsFilters): boolean => f.provider !== "" || f.diff || f.app !== "";
-
-/** True when the address is not in the form `modelsSearch` writes, so the page can replace it. */
-export function needsCanonicalModelsSearch(params: URLSearchParams): boolean {
-  return modelsSearch(readModelsFilters(params)).toString() !== params.toString();
+/** The query string (with its `?`, or empty) that a link between the index and a detail page keeps. */
+export function modelsLinkSearch(f: ModelsFilters): string {
+  const text = writeUrlState(MODELS_SCHEMA, { ...EMPTY_MODELS_FILTERS, provider: f.provider, diff: f.diff }).toString();
+  return text ? `?${text}` : "";
 }
 
 export function filterIndexRows(rows: readonly ModelsIndexRow[], f: ModelsFilters): ModelsIndexRow[] {
-  return rows.filter((r) => (f.provider === "" || r.provider === f.provider) && (!f.diff || r.mismatches > 0 || !r.upstreamOk));
+  return rows.filter((r) => (f.provider.length === 0 || f.provider.includes(r.provider)) && (!f.diff || r.mismatches > 0 || !r.upstreamOk));
 }
 
 export function filterApps(apps: readonly ModelsCheckApp[], f: ModelsFilters): ModelsCheckApp[] {
-  return apps.filter((a) => (f.app === "" || a.app === f.app) && (!f.diff || (a.verdict !== "match" && a.verdict !== "revoked")));
+  return apps.filter((a) => (f.app.length === 0 || f.app.includes(a.app)) && (!f.diff || (a.verdict !== "match" && a.verdict !== "revoked")));
 }
 
 export const STAGE_LABELS: Record<ModelsStage["stage"], string> = {

@@ -60,6 +60,8 @@ export interface TokenRecord {
   createdAt: string;
   /** Set on the previous token when it is rotated. */
   expiresAt?: string;
+  /** The paired device that minted this token (src/gateway/device/app-token.ts). Marks a device token; never inferred from the prefix. */
+  device?: string;
 }
 
 /** Ledger totals for one provider, identity and app over a window (the admin `GET /usage/identities` row). */
