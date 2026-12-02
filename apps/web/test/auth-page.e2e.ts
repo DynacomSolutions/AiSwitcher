@@ -216,7 +216,6 @@ beforeAll(async () => {
       AIS_WEB_STATE_DIR: join(runDir, "state"),
       AIS_WEB_DIST: distDir,
       AIS_SPEND_GUARD: "0",
-      AIS_HERDR_BRIDGE: "0",
       AIS_AUTH_REFRESH_INTERVAL_MS: "0",
     },
   });

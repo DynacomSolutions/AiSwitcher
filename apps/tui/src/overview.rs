@@ -1,15 +1,13 @@
 //! Compact overview panel for `ais herdr`: every identity's estimated cost,
 //! limit windows and next reset, laid out responsively for a narrow side
-//! panel, with the identities whose herdr panes are open highlighted (the
-//! focused pane's identity most strongly). Rendered two ways from one
-//! implementation:
+//! panel. Rendered two ways from one implementation:
 //! - `aistui --overview`: the standalone single-screen variant (its own
 //!   event loop in run()),
 //! - `aistui herdr`: the same draw_in() into the wrapper's right region,
 //!   driven by the wrapper's event loop (see herdr.rs).
 //!
 //! Deliberately separate from app.rs's tabbed dashboard: this screen owns a
-//! smaller polling set (limits, usage, herdr bridge, spend guard) and a
+//! smaller polling set (limits, usage, spend guard) and a
 //! layout whose only input is the panel's current size. Everything that
 //! shapes the screen is pure and unit-tested below.
 
@@ -22,7 +20,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use tokio::sync::{Notify, mpsc};
@@ -37,16 +35,12 @@ use crate::ui::widgets;
 
 /// Presentation overrides the `ais herdr` wrapper passes through the
 /// environment. All optional; the bare `aistui --overview` default is a
-/// local console with bridge highlighting on.
+/// local console.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverviewEnv {
     /// Dim note line under the header: an honest degradation notice from
     /// the wrapper (e.g. the remote has no reachable ais console).
     pub note: Option<String>,
-    /// `AIS_OVERVIEW_BRIDGE=off` disables bridge polling entirely: the
-    /// panes on screen belong to a different machine than the console
-    /// answers for, so highlighting from it would be fabricated.
-    pub bridge_on: bool,
     /// Short label shown at the header's right (e.g. "remote:box").
     pub label: Option<String>,
     /// True when drawn INSIDE the `aistui herdr` wrapper (its key hints
@@ -60,13 +54,11 @@ impl OverviewEnv {
         let note = std::env::var("AIS_OVERVIEW_NOTE")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let bridge_on = std::env::var("AIS_OVERVIEW_BRIDGE").ok().as_deref() != Some("off");
         let label = std::env::var("AIS_OVERVIEW_LABEL")
             .ok()
             .filter(|v| !v.trim().is_empty());
         Self {
             note,
-            bridge_on,
             label,
             embedded: false,
         }
@@ -79,16 +71,12 @@ impl OverviewEnv {
 enum Endpoint {
     Limits,
     Usage,
-    Bridge,
     Spend,
 }
 
 impl Endpoint {
     const fn interval(self) -> Duration {
         match self {
-            // Focus changes must reach the panel quickly; the bridge DTO is
-            // a cheap local read.
-            Self::Bridge => Duration::from_secs(5),
             Self::Spend => Duration::from_secs(60),
             // The console itself caches both scans for 45s (docs/API.md).
             Self::Limits | Self::Usage => Duration::from_secs(60),
@@ -109,7 +97,6 @@ impl Endpoint {
         match self {
             Self::Limits => "/api/limits",
             Self::Usage => "/api/usage",
-            Self::Bridge => "/api/herdr-bridge",
             Self::Spend => "/api/spend-guard",
         }
     }
@@ -121,7 +108,6 @@ impl Endpoint {
 pub enum OverviewMsg {
     Limits(Result<models::LimitsResponse, ApiError>),
     Usage(Result<models::UsageResponse, ApiError>),
-    Bridge(Result<models::HerdrBridgeResponse, ApiError>),
     Spend(Result<models::SpendGuardResponse, ApiError>),
 }
 
@@ -143,9 +129,6 @@ async fn fetch_loop(
             }
             Endpoint::Usage => {
                 OverviewMsg::Usage(client.get_json(endpoint.path(), endpoint.timeout()).await)
-            }
-            Endpoint::Bridge => {
-                OverviewMsg::Bridge(client.get_json(endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::Spend => {
                 OverviewMsg::Spend(client.get_json(endpoint.path(), endpoint.timeout()).await)
@@ -174,8 +157,8 @@ impl OverviewPoller {
     }
 }
 
-pub fn spawn_poller(client: Arc<ConsoleClient>, env: &OverviewEnv) -> OverviewPoller {
-    let endpoints = endpoints_for(env);
+pub fn spawn_poller(client: Arc<ConsoleClient>) -> OverviewPoller {
+    let endpoints = endpoints_for();
     let (msg_tx, msg_rx) = mpsc::unbounded_channel::<OverviewMsg>();
     let notifies: Vec<Arc<Notify>> = endpoints.iter().map(|_| Arc::new(Notify::new())).collect();
     for (index, endpoint) in endpoints.iter().enumerate() {
@@ -194,17 +177,6 @@ pub fn spawn_poller(client: Arc<ConsoleClient>, env: &OverviewEnv) -> OverviewPo
 
 /* ------------------------------ pure data model ---------------------------- */
 
-/// Highlight level for an identity in the overview list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Highlight {
-    #[default]
-    None,
-    /// At least one open herdr pane maps to this identity.
-    Open,
-    /// herdr's currently focused pane maps to this identity.
-    Focused,
-}
-
 /// One identity's merged overview row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentityOverview {
@@ -219,7 +191,6 @@ pub struct IdentityOverview {
     pub reset: Option<String>,
     /// A spend-guard breach covers this identity's AWS account.
     pub breach: bool,
-    pub highlight: Highlight,
 }
 
 impl IdentityOverview {
@@ -235,34 +206,6 @@ impl IdentityOverview {
             }
         }
         best
-    }
-}
-
-/// Which pane a highlight match came from; identity matches are the real
-/// signal, the herdr agent label is the documented degradation path.
-fn pane_matches(pane: &models::HerdrBridgePane, identity: &str) -> bool {
-    pane.identity.as_deref() == Some(identity) || pane.agent.as_deref() == Some(identity)
-}
-
-/// Highlight level for one identity given the bridge's attributed panes.
-/// A focused match wins immediately; otherwise any match counts as open.
-/// Without a bridge there is nothing to match (the caller renders the
-/// honest "no highlight source" note instead of faking one).
-pub fn highlight_for_identity(panes: &[models::HerdrBridgePane], identity: &str) -> Highlight {
-    let mut open = false;
-    for pane in panes {
-        if !pane_matches(pane, identity) {
-            continue;
-        }
-        if pane.focused == Some(true) {
-            return Highlight::Focused;
-        }
-        open = true;
-    }
-    if open {
-        Highlight::Open
-    } else {
-        Highlight::None
     }
 }
 
@@ -284,7 +227,6 @@ pub fn breached_identities(response: &models::SpendGuardResponse) -> BTreeSet<St
 pub fn build_rows(
     limits: &models::LimitsResponse,
     usage: &models::UsageResponse,
-    bridge: Option<&models::HerdrBridgeResponse>,
     breached: &BTreeSet<String>,
 ) -> Vec<IdentityOverview> {
     let mut names: BTreeSet<String> = BTreeSet::new();
@@ -304,16 +246,12 @@ pub fn build_rows(
         }
     }
 
-    let panes = bridge
-        .map(|response| response.panes.as_slice())
-        .unwrap_or(&[]);
     names
         .into_iter()
         .map(|name| {
             let results = limit_rows.get(name.as_str()).cloned().unwrap_or_default();
             let (session, week, month, reset) = merge_windows(&results);
             IdentityOverview {
-                highlight: highlight_for_identity(panes, &name),
                 breach: breached.contains(&name),
                 est_cost: costs.get(name.as_str()).copied(),
                 name,
@@ -328,7 +266,7 @@ pub fn build_rows(
 
 /// Worst (max) window percent per category across every provider reporting
 /// for one identity, plus the reset text of the single worst window. This
-/// mirrors the bridge's own rule: the sidebar shows the window that would
+/// keeps the window that would
 /// block the session, not a friendly average.
 fn merge_windows(
     results: &[&models::LimitResult],
@@ -413,16 +351,6 @@ fn trim_tenth(formatted: String) -> String {
     formatted
 }
 
-/// Marker cell for one identity: filled dot when a herdr pane maps to it
-/// (yellow when that pane is focused, cyan otherwise), hollow dot when not.
-pub fn highlight_marker(highlight: Highlight) -> (&'static str, Color) {
-    match highlight {
-        Highlight::Focused => ("●", Color::Yellow),
-        Highlight::Open => ("●", Color::Cyan),
-        Highlight::None => ("○", Color::DarkGray),
-    }
-}
-
 /// The lines for one identity at the given width. Always fits within
 /// `width` cells; the split into 1 or 2 lines follows the mode.
 pub fn identity_lines(row: &IdentityOverview, mode: Mode, width: usize) -> Vec<Line<'static>> {
@@ -441,11 +369,6 @@ fn name_style(row: &IdentityOverview) -> Style {
     }
 }
 
-fn marker_span(row: &IdentityOverview) -> Span<'static> {
-    let (glyph, color) = highlight_marker(row.highlight);
-    Span::from(glyph.to_string()).fg(color)
-}
-
 fn cost_text(row: &IdentityOverview) -> String {
     row.est_cost
         .map(compact_money)
@@ -454,10 +377,8 @@ fn cost_text(row: &IdentityOverview) -> String {
 
 fn full_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
     let cost = cost_text(row);
-    let name_budget = width.saturating_sub(cost.chars().count() + 4).max(4);
+    let name_budget = width.saturating_sub(cost.chars().count() + 2).max(4);
     let mut head = vec![
-        marker_span(row),
-        Span::from(" "),
         Span::from(widgets::ellipsize(&row.name, name_budget)).style(name_style(row)),
     ];
     if row.breach {
@@ -526,10 +447,8 @@ fn full_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
 
 fn compact_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
     let cost = cost_text(row);
-    let name_budget = width.saturating_sub(cost.chars().count() + 4).max(4);
+    let name_budget = width.saturating_sub(cost.chars().count() + 2).max(4);
     let mut head = vec![
-        marker_span(row),
-        Span::from(" "),
         Span::from(widgets::ellipsize(&row.name, name_budget)).style(name_style(row)),
     ];
     if row.breach {
@@ -566,9 +485,9 @@ fn compact_lines(row: &IdentityOverview, width: usize) -> Vec<Line<'static>> {
 }
 
 fn bars_line(row: &IdentityOverview, width: usize) -> Line<'static> {
-    // Pure-bar mode: marker + worst bar + percent, no text labels.
-    let bar_width = width.saturating_sub(7).clamp(2, 40);
-    let mut spans = vec![marker_span(row), Span::from(" ")];
+    // Pure-bar mode: worst bar + percent, no text labels.
+    let bar_width = width.saturating_sub(5).clamp(2, 40);
+    let mut spans: Vec<Span<'static>> = Vec::new();
     match row.worst_window() {
         Some((_, pct)) => {
             let color = widgets::pct_color(pct);
@@ -584,24 +503,6 @@ fn span_width(span: &Span<'_>) -> usize {
     span.content.chars().count()
 }
 
-/// Honest bridge-source note shown above the list when highlighting cannot
-/// be trusted; None when the bridge is on and healthy.
-fn bridge_note(app: &OverviewApp) -> Option<String> {
-    if !app.env.bridge_on {
-        return Some("no highlight source: herdr panes not visible from this console".to_string());
-    }
-    if let Some(error) = &app.bridge.error {
-        return Some(format!("no highlight source: bridge unreachable ({error})"));
-    }
-    let data = app.bridge.data.as_ref()?;
-    let state = data.state.clone().unwrap_or_else(|| "unknown".to_string());
-    if state == "active" {
-        None
-    } else {
-        Some(format!("no highlight source: herdr bridge {state}"))
-    }
-}
-
 fn overview_body(app: &OverviewApp, width: usize) -> Vec<Line<'static>> {
     let mode = mode_for_width(width);
     match (&app.limits.data, &app.usage.data) {
@@ -612,7 +513,7 @@ fn overview_body(app: &OverviewApp, width: usize) -> Vec<Line<'static>> {
                 .as_ref()
                 .map(breached_identities)
                 .unwrap_or_default();
-            let rows = build_rows(limits, usage, app.bridge.data.as_ref(), &breached);
+            let rows = build_rows(limits, usage, &breached);
             if rows.is_empty() {
                 return vec![Line::from(
                     Span::from("no identities reported yet").dark_gray(),
@@ -634,10 +535,6 @@ fn overview_body(app: &OverviewApp, width: usize) -> Vec<Line<'static>> {
 
 fn legend_line(app: &OverviewApp) -> Line<'static> {
     let mut spans = vec![
-        Span::from("●").cyan(),
-        Span::from(" open  ").dark_gray(),
-        Span::from("●").yellow(),
-        Span::from(" focused  ").dark_gray(),
         Span::from("⚠").red(),
         Span::from(" breach").dark_gray(),
     ];
@@ -657,7 +554,6 @@ pub struct OverviewApp {
     pub env: OverviewEnv,
     pub limits: FetchState<models::LimitsResponse>,
     pub usage: FetchState<models::UsageResponse>,
-    pub bridge: FetchState<models::HerdrBridgeResponse>,
     pub spend: FetchState<models::SpendGuardResponse>,
     /// When the most recent completed fetch failed: the instant its
     /// endpoint polls again (drives the unreachable banner countdown).
@@ -674,7 +570,6 @@ impl OverviewApp {
             env,
             limits: FetchState::default(),
             usage: FetchState::default(),
-            bridge: FetchState::default(),
             spend: FetchState::default(),
             next_retry: None,
             scroll: 0,
@@ -692,10 +587,6 @@ impl OverviewApp {
             OverviewMsg::Usage(result) => {
                 let ok = self.usage.record(result);
                 self.finish(Endpoint::Usage, ok);
-            }
-            OverviewMsg::Bridge(result) => {
-                let ok = self.bridge.record(result);
-                self.finish(Endpoint::Bridge, ok);
             }
             OverviewMsg::Spend(result) => {
                 let ok = self.spend.record(result);
@@ -727,13 +618,8 @@ impl OverviewApp {
     }
 }
 
-fn endpoints_for(env: &OverviewEnv) -> Vec<Endpoint> {
-    let mut endpoints = vec![Endpoint::Limits, Endpoint::Usage];
-    if env.bridge_on {
-        endpoints.push(Endpoint::Bridge);
-    }
-    endpoints.push(Endpoint::Spend);
-    endpoints
+fn endpoints_for() -> Vec<Endpoint> {
+    vec![Endpoint::Limits, Endpoint::Usage, Endpoint::Spend]
 }
 
 fn handle_key(app: &mut OverviewApp, key: KeyEvent, notifies: &[Arc<Notify>]) {
@@ -853,10 +739,6 @@ fn render_banner(f: &mut Frame<'_>, app: &OverviewApp, area: ratatui::layout::Re
 fn render_body(f: &mut Frame<'_>, app: &mut OverviewApp, area: ratatui::layout::Rect) {
     let width = usize::from(area.width);
     let mut lines = Vec::new();
-    if let Some(note) = bridge_note(app) {
-        lines.push(Line::from(Span::from(note).dark_gray()));
-        lines.push(Line::default());
-    }
     lines.extend(overview_body(app, width));
 
     let visible = usize::from(area.height);
@@ -874,7 +756,7 @@ pub async fn run(mut terminal: DefaultTerminal, settings: Settings) -> Result<()
     let client =
         Arc::new(ConsoleClient::new(settings.clone()).context("failed to build HTTP client")?);
 
-    let mut poller = spawn_poller(Arc::clone(&client), &env);
+    let mut poller = spawn_poller(Arc::clone(&client));
     let mut app = OverviewApp::new(&settings, env);
 
     // Blocking reader thread bridged into the async world; it dies with the
@@ -923,10 +805,11 @@ pub async fn run(mut terminal: DefaultTerminal, settings: Settings) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
     use std::path::PathBuf;
 
     use crate::models::{
-        HerdrBridgePane, HerdrBridgeResponse, IdentityRef, LimitResult, LimitWindow,
+        IdentityRef, LimitResult, LimitWindow,
         SpendGuardAccount, SpendGuardResponse, TokscaleReport, UsageResult,
     };
 
@@ -974,14 +857,6 @@ mod tests {
         }
     }
 
-    fn pane(identity: Option<&str>, agent: Option<&str>, focused: bool) -> HerdrBridgePane {
-        HerdrBridgePane {
-            agent: agent.map(str::to_string),
-            focused: Some(focused),
-            identity: identity.map(str::to_string),
-        }
-    }
-
     #[test]
     fn compact_money_scales_for_narrow_panels() {
         assert_eq!(compact_money(0.0), "$0.00");
@@ -1001,43 +876,6 @@ mod tests {
         assert_eq!(mode_for_width(22), Mode::Compact);
         assert_eq!(mode_for_width(21), Mode::Bars);
         assert_eq!(mode_for_width(12), Mode::Bars);
-    }
-
-    #[test]
-    fn highlight_identity_match_with_focused_winning() {
-        let panes = vec![
-            pane(Some("workco"), Some("codex"), false),
-            pane(Some("other"), Some("claude"), false),
-        ];
-        assert_eq!(highlight_for_identity(&panes, "workco"), Highlight::Open);
-        assert_eq!(highlight_for_identity(&panes, "other"), Highlight::Open);
-        assert_eq!(highlight_for_identity(&panes, "missing"), Highlight::None);
-
-        let mut focused = panes.clone();
-        focused[0].focused = Some(true);
-        assert_eq!(
-            highlight_for_identity(&focused, "workco"),
-            Highlight::Focused
-        );
-    }
-
-    #[test]
-    fn highlight_degrades_to_the_herdr_agent_label() {
-        let panes = vec![pane(None, Some("codex"), false)];
-        assert_eq!(highlight_for_identity(&panes, "codex"), Highlight::Open);
-        assert_eq!(highlight_for_identity(&panes, "workco"), Highlight::None);
-
-        let mut focused = panes.clone();
-        focused[0].focused = Some(true);
-        assert_eq!(
-            highlight_for_identity(&focused, "codex"),
-            Highlight::Focused
-        );
-    }
-
-    #[test]
-    fn empty_bridge_highlights_nothing() {
-        assert_eq!(highlight_for_identity(&[], "workco"), Highlight::None);
     }
 
     #[test]
@@ -1061,7 +899,7 @@ mod tests {
             pending: false,
         };
 
-        let rows = build_rows(&limits, &usage, None, &BTreeSet::new());
+        let rows = build_rows(&limits, &usage, &BTreeSet::new());
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["personal", "solo", "workco"]);
 
@@ -1101,29 +939,8 @@ mod tests {
             results: vec![limit_result("acme-bedrock", vec![("week", 10.0, None)])],
         };
         let usage = models::UsageResponse { results: vec![], pending: false };
-        let rows = build_rows(&limits, &usage, None, &breached);
+        let rows = build_rows(&limits, &usage, &breached);
         assert!(rows[0].breach);
-    }
-
-    #[test]
-    fn bridge_panes_drive_the_highlight_column() {
-        let limits = models::LimitsResponse {
-            results: vec![
-                limit_result("workco", vec![("session", 18.0, None)]),
-                limit_result("personal", vec![("session", 3.0, None)]),
-            ],
-        };
-        let usage = models::UsageResponse { results: vec![], pending: false };
-        let bridge = HerdrBridgeResponse {
-            state: Some("active".to_string()),
-            panes: vec![pane(Some("workco"), Some("codex"), true)],
-        };
-
-        let rows = build_rows(&limits, &usage, Some(&bridge), &BTreeSet::new());
-        assert_eq!(rows[0].name, "personal");
-        assert_eq!(rows[0].highlight, Highlight::None);
-        assert_eq!(rows[1].name, "workco");
-        assert_eq!(rows[1].highlight, Highlight::Focused);
     }
 
     #[test]
@@ -1136,7 +953,6 @@ mod tests {
             month: None,
             reset: Some("Sep 14, 3:00 PM".to_string()),
             breach: false,
-            highlight: Highlight::Open,
         };
         for width in [30, 34, 38, 42, 44, 60] {
             let lines = identity_lines(&row, Mode::Full, width);
@@ -1187,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn full_mode_marks_breach_and_focus() {
+    fn full_mode_marks_breach() {
         let mut row = IdentityOverview {
             name: "acme-bedrock".to_string(),
             est_cost: Some(12.0),
@@ -1196,7 +1012,6 @@ mod tests {
             month: None,
             reset: None,
             breach: true,
-            highlight: Highlight::Focused,
         };
         let lines = identity_lines(&row, Mode::Full, 38);
         let head: String = lines[0]
@@ -1207,16 +1022,11 @@ mod tests {
         assert!(head.contains("⚠"), "breach marker present: {head:?}");
         let styles: Vec<_> = lines[0].spans.iter().map(|s| s.style).collect();
         assert!(
-            styles.iter().any(|s| s.fg == Some(Color::Yellow)),
-            "focused marker yellow"
-        );
-        assert!(
             styles.iter().any(|s| s.fg == Some(Color::Red)),
             "breach name red"
         );
 
         row.breach = false;
-        row.highlight = Highlight::None;
         let lines = identity_lines(&row, Mode::Full, 38);
         let head: String = lines[0]
             .spans
@@ -1236,7 +1046,6 @@ mod tests {
             month: None,
             reset: Some("Sep 14".to_string()),
             breach: false,
-            highlight: Highlight::None,
         };
         for width in [22, 26, 29] {
             let lines = identity_lines(&row, Mode::Compact, width);
@@ -1279,7 +1088,6 @@ mod tests {
             month: None,
             reset: None,
             breach: false,
-            highlight: Highlight::Focused,
         };
         for width in [12, 18, 21] {
             let lines = identity_lines(&row, Mode::Bars, width);
@@ -1360,7 +1168,6 @@ mod tests {
             month: None,
             reset: None,
             breach: false,
-            highlight: Highlight::None,
         };
         let full = identity_lines(&row, Mode::Full, 38);
         let full_text: String = full[1]
@@ -1420,7 +1227,7 @@ mod tests {
             text.chars().count() <= 42,
             "legend overflows the 42-col panel: {text}"
         );
-        assert!(text.contains("open") && text.contains("focused") && text.contains("breach"));
+        assert!(text.contains("breach") && !text.contains("focused"));
 
         app.env.embedded = false;
         let standalone = legend_line(&app);
@@ -1436,18 +1243,44 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_bridge_polling_follows_the_wrapper_switch() {
-        let env_on = OverviewEnv {
-            note: None,
-            bridge_on: true,
-            label: None,
-            embedded: false,
+    fn the_overview_never_requests_the_removed_herdr_bridge() {
+        let paths: Vec<&str> = endpoints_for().iter().map(|e| e.path()).collect();
+        assert_eq!(paths, vec!["/api/limits", "/api/usage", "/api/spend-guard"]);
+        assert!(paths.iter().all(|path| !path.contains("herdr")));
+    }
+
+    #[test]
+    fn a_healthy_console_shows_no_unreachable_banner() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let settings = Settings {
+            base_url: String::new(),
+            token: None,
+            token_path: PathBuf::from("/synthetic/SYNTHETIC_FIXTURE/server.json"),
         };
-        let env_off = OverviewEnv {
-            bridge_on: false,
-            ..Default::default()
-        };
-        assert!(endpoints_for(&env_on).contains(&Endpoint::Bridge));
-        assert!(!endpoints_for(&env_off).contains(&Endpoint::Bridge));
+        let mut app = OverviewApp::new(&settings, OverviewEnv::default());
+        // Every endpoint the poller uses answers: nothing may mark the console down.
+        app.apply(OverviewMsg::Limits(Ok(models::LimitsResponse {
+            results: vec![limit_result("workco", vec![("session", 18.0, None)])],
+        })));
+        app.apply(OverviewMsg::Usage(Ok(models::UsageResponse {
+            results: vec![usage_result("workco", 4.5)],
+            pending: false,
+        })));
+        app.apply(OverviewMsg::Spend(Ok(SpendGuardResponse::default())));
+        assert!(!app.console_down());
+
+        let mut terminal = Terminal::new(TestBackend::new(42, 16)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!text.contains("unreachable"), "banner shown: {text}");
+        assert!(text.contains("workco"));
     }
 }

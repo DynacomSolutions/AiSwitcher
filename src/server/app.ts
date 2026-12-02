@@ -15,7 +15,6 @@ import { ConsoleEvents } from "./console-events.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import { type AuthRefreshScheduler, type RefreshStatusDto } from "./auth-refresh.ts";
 import { type SpendGuardScheduler } from "./spend-guard.ts";
-import { type HerdrBridgeScheduler } from "./herdr-bridge.ts";
 import { claudeSchedulerView, type ClaudeSwapStatusDto } from "./claude-swap-auto.ts";
 import type { PoolSwapStatusDto } from "../identities/pool/scheduler.ts";
 import { poolStatus } from "../identities/claude-swap-ops.ts";
@@ -112,9 +111,6 @@ export interface ConsoleAppDeps extends GuardDeps {
   /** Daemon-side spend guard (breach killer + cache writer); absent in
    * bare-app tests, where /api/spend-guard answers 503. */
   spendGuard?: SpendGuardScheduler;
-  /** Daemon-side herdr metadata bridge (per-pane limit tokens); absent in
-   * bare-app tests, where /api/herdr-bridge answers 503. */
-  herdrBridge?: HerdrBridgeScheduler;
   /** Daemon-side claude swap auto scheduler; absent in bare-app tests. */
   claudeSwap?: { status(): Promise<ClaudeSwapStatusDto | PoolSwapStatusDto> };
   /** Daemon-managed per-identity login flows; absent in bare-app tests. */
@@ -385,13 +381,6 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/spend-guard", (c) => {
     if (!deps.spendGuard) throw new HttpError(503, "spend guard scheduler not running");
     return c.json(deps.spendGuard.status());
-  });
-
-  /* --------------------------- herdr metadata bridge ------------------------ */
-
-  app.get("/api/herdr-bridge", (c) => {
-    if (!deps.herdrBridge) throw new HttpError(503, "herdr bridge scheduler not running");
-    return c.json(deps.herdrBridge.status());
   });
 
   /* ------------------------------ AIS Browser ------------------------------ */

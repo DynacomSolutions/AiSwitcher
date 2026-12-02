@@ -12,7 +12,6 @@ import type {
   FileContentResponse,
   FileRoot,
   FileTreeResponse,
-  HerdrBridgeResponse,
   LimitsResponse,
   LoginFlow,
   LoginFlowsResponse,
@@ -139,7 +138,6 @@ export const api = {
 
   getSpendGuard: () => request<SpendGuardResponse>("/api/spend-guard"),
 
-  getHerdrBridge: () => request<HerdrBridgeResponse>("/api/herdr-bridge"),
 
   getPermissions: (refresh = false) => request<PermissionsDto>(refresh ? "/api/permissions?refresh=1" : "/api/permissions"),
 

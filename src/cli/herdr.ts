@@ -21,8 +21,8 @@ import { isAisLive } from "../shared/live-mode.ts";
  * no wrapper-side magic). The overview then defaults to LOCAL ais data with
  * highlighting honestly disabled; `--remote-ais` additionally mirrors the
  * remote machine's console through an `ssh -L` tunnel owned by THIS process
- * (started before aistui, killed after it exits), so the panel and
- * highlights reflect the remote ais. When the remote turns out to have no
+ * (started before aistui, killed after it exits), so the panel
+ * reflects the remote ais. When the remote turns out to have no
  * reachable console, the panel falls back to local data and says so in a
  * note line - never a fabricated remote view.
  *
@@ -374,7 +374,7 @@ export async function runHerdrCommand(
     const herdr = requireBinary(
       deps.herdrPath(),
       "herdr",
-      'Install it with "ais upgrade" (herdr is never bundled with ais), or point AIS_HERDR_BIN at it.',
+      'Install herdr from the herdrdev/herdr releases on GitHub (ais never bundles or installs it), or point AIS_HERDR_BIN at it.',
     );
     const code = await deps.execRaw(herdr, inv.remote ? ["--remote", inv.remote] : []);
     if (code !== 0) process.exit(code);
@@ -400,7 +400,7 @@ export async function runHerdrCommand(
   const herdr = requireBinary(
     deps.herdrPath(),
     "herdr",
-    'Install it with "ais upgrade" (herdr is never bundled with ais), or point AIS_HERDR_BIN at it.',
+    'Install herdr from the herdrdev/herdr releases on GitHub (ais never bundles or installs it), or point AIS_HERDR_BIN at it.',
   );
   const tui = await requireTuiBinary(deps);
 
@@ -415,11 +415,8 @@ export async function runHerdrCommand(
   if (inv.remote && inv.remoteAis) {
     tunnel = await mirrorRemoteConsole(deps, inv.remote, env);
   } else if (inv.remote) {
-    // Honest degradation: the local bridge describes LOCAL panes, which
-    // are not the ones on screen, so highlighting would be fabricated.
-    env.AIS_OVERVIEW_BRIDGE = "off";
     env.AIS_OVERVIEW_NOTE =
-      `herdr is showing ${inv.remote}; this console is local, so there is no highlight source (use --remote-ais to mirror the remote console)`;
+      `herdr is showing ${inv.remote}; this panel shows the LOCAL console (use --remote-ais to mirror the remote console)`;
   }
 
   const argv = [tui, ...wrapperArgv({ herdrPath: herdr, inv })];
@@ -469,8 +466,6 @@ async function mirrorRemoteConsole(
       } else {
         delete env.AIS_CONSOLE_TOKEN;
       }
-      // Highlights come from the REMOTE bridge, which IS the server the
-      // embedded herdr client attaches to: no override needed.
       return tunnel;
     }
     tunnel.kill();
@@ -480,7 +475,6 @@ async function mirrorRemoteConsole(
   }
   delete env.AIS_CONSOLE_TOKEN;
   env.AIS_CONSOLE_URL = await deps.consoleUrl();
-  env.AIS_OVERVIEW_BRIDGE = "off";
   env.AIS_OVERVIEW_NOTE = `${remote} has no reachable ais console; showing LOCAL data`;
   return undefined;
 }
