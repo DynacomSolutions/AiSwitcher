@@ -21,7 +21,7 @@ import type { PoolSwapStatusDto } from "../identities/pool/scheduler.ts";
 import { poolStatus } from "../identities/claude-swap-ops.ts";
 import { HttpError } from "./types.ts";
 import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli/usage/breakdown-snapshot.ts";
-import { BreakdownSeriesError, breakdownSeriesRevision, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
+import { BreakdownSeriesError, breakdownSeriesRevision, normalizeBreakdownSeriesQuery, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
 import type { AgentInfoDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
@@ -45,8 +45,8 @@ import { addGatewayIdentity, addGatewayPoolMember, type GatewayIdentityAddResult
 import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
-import { buildLedgerSeries, ledgerEtag, ledgerViewRevision } from "./breakdown-ledger.ts";
-import { loadGatewayToolsDaily, type GatewayToolsView } from "./gateway-tools.ts";
+import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
+import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
 import { loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
@@ -165,7 +165,11 @@ export interface ConsoleAppDeps extends GuardDeps {
   /** Test seam for GET /api/usage/breakdown/series: the registries and the collector request. */
   breakdownSeries?: Pick<BreakdownSeriesDeps, "registries" | "requestBuild">;
   /** Test seam for the daily tool rollup of the gateway ledger (GET /usage/tools/daily on the admin API). */
-  gatewayToolsDaily?: () => Promise<GatewayToolsView>;
+  gatewayToolsDaily?: (query: GatewayToolsQuery) => Promise<GatewayToolsView>;
+  /** Test seam: the cheap revision of that rollup (the `usage-breakdown` topic reads only this). */
+  gatewayToolsRevision?: () => Promise<GatewayToolsRevision>;
+  /** Test seam: the zone of the console's usage views. Default `usageBucketZone()`. */
+  usageZone?: () => string;
   /** Test seam for GET /api/pools/usage. */
   poolsUsage?: () => Promise<PoolsUsageResponse>;
   /** Extension sign-in page config (gateway URLs and admin token); absent answers /browser/authorize with 503. */
@@ -249,14 +253,17 @@ async function loadUsagePayload(deps: ConsoleAppDeps, filters: { tool?: string; 
   return (await loadUsageSources(deps, filters)).payload;
 }
 
-/** Revision of the breakdown source: the ledger rollup when a gateway admin is configured, else the transcript rollup files. */
-type BreakdownSource = { source: "gateway-ledger"; revision: string; view: import("../gateway/types.ts").ToolsDailyView } | { source: "transcripts"; revision: string; files: number };
+/**
+ * Revision of the breakdown source: the ledger rollup revision (one cheap admin read) when a gateway admin is configured,
+ * else the transcript rollup files. Rows are never read here: the series route reads the range it needs.
+ */
+type BreakdownSource = { source: "gateway-ledger"; revision: string; rev: import("../gateway/types.ts").ToolsRevision } | { source: "transcripts"; revision: string; files: number };
 
 async function loadBreakdownSource(deps: ConsoleAppDeps): Promise<BreakdownSource> {
-  const gateway = await (deps.gatewayToolsDaily ?? (() => loadGatewayToolsDaily()))();
+  const gateway = await (deps.gatewayToolsRevision ?? (() => loadGatewayToolsRevision()))();
   if (!gateway.configured) return { source: "transcripts", ...breakdownSeriesRevision(deps.breakdownRollupRoot) };
-  if (gateway.error || !gateway.view) throw new HttpError(502, `gateway tool rollup unavailable: ${gateway.error ?? "empty answer"}`);
-  return { source: "gateway-ledger", revision: ledgerViewRevision(gateway.view), view: gateway.view };
+  if (gateway.error || !gateway.revision) throw new HttpError(gateway.outdated ? 503 : 502, `gateway tool rollup unavailable: ${gateway.error ?? "empty answer"}`);
+  return { source: "gateway-ledger", revision: ledgerRevisionKey(gateway.revision), rev: gateway.revision };
 }
 
 /** The day cube behind GET /api/usage/series: the same sources and merge as /api/usage, with the gateway day rows per app. */
@@ -675,6 +682,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   // Day rows of the breakdown from the collector's daily rollups. A request reads rollup files only and never scans;
   // an identity with no rollup answers `building` and leaves one marker for the collector.
+  const ledgerBodies = new Map<string, import("../cli/usage/breakdown-series.ts").BreakdownSeriesResponse>();
   app.get("/api/usage/breakdown/series", async (c) => {
     const list = (name: string): string[] => (c.req.queries(name) ?? []).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
     try {
@@ -689,13 +697,24 @@ export function createApp(deps: ConsoleAppDeps): Hono {
           ...(queryValue(c, "detail") === "1" ? { detail: true } : {}),
           ...(queryValue(c, "group") !== undefined ? { group: list("group") as SeriesDimension[] } : {}),
         };
-        const pools = list("pool").length > 0 ? await (deps.usagePools ?? (() => loadPoolsByProvider()))().catch(() => undefined) : undefined;
-        const etag = ledgerEtag(origin.view, query, pools);
+        // A pool filter needs the live pools. A failed load is a 502, never an "unknown pool" answer.
+        const pools = list("pool").length > 0 ? await (deps.usagePools ?? (() => loadPoolsByProvider()))().catch(() => { throw new HttpError(502, "pool list unavailable"); }) : undefined;
+        const consoleZone = (deps.usageZone ?? usageBucketZone)();
+        const etag = ledgerEtag(origin.rev, query, pools, consoleZone);
         c.header("ETag", etag);
         c.header("Cache-Control", "no-cache");
         const sent = c.req.header("If-None-Match");
         if (sent !== undefined && sent.split(",").some((candidate) => candidate.trim().replace(/^W\//u, "") === etag)) return c.body(null, 304);
-        return c.json(buildLedgerSeries(query, origin.view, { ...(pools ? { pools } : {}) }));
+        const kept = ledgerBodies.get(etag);
+        if (kept) return c.json(kept);
+        // Reads only the requested range, with apps summed. A bad query is a 400 before any read.
+        normalizeBreakdownSeriesQuery(query);
+        const rows = await (deps.gatewayToolsDaily ?? ((q: GatewayToolsQuery) => loadGatewayToolsDaily(q)))({ ...(query.from ? { from: query.from } : {}), ...(query.to ? { to: query.to } : {}) });
+        if (rows.error || !rows.view) throw new HttpError(rows.outdated ? 503 : 502, `gateway tool rollup unavailable: ${rows.error ?? "empty answer"}`);
+        const body = buildLedgerSeries(query, rows.view, { ...(pools ? { pools } : {}), consoleZone });
+        ledgerBodies.set(etag, body);
+        if (ledgerBodies.size > 16) ledgerBodies.delete(ledgerBodies.keys().next().value!);
+        return c.json(body);
       }
       const result = await readBreakdownSeries({
         identity: list("identity"),

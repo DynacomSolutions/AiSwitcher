@@ -1,7 +1,7 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
-import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
-import { attributeShapes, parseToolNames, type ToolShape } from "./tools-rollup.ts";
+import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -73,7 +73,9 @@ export interface GatewayStore {
   /** Rolls the ledger up into the daily tool rollup (idempotent; safe on every replica; see tools-rollup-pg.ts). The memory store has no rollup and computes on read. */
   rollupToolsDaily(zone: string, opts?: RollupToolsArgs): Promise<RollupToolsResult>;
   /** The daily tool rollup rows, or undefined when the rollup has never run. `zone` names the day zone the caller expects; the memory store cuts days in it. */
-  usageToolsDaily(filter: ToolsDailyFilter, zone: string): Promise<ToolsDailyView | undefined>;
+  usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows?: number): Promise<ToolsDailyView | undefined>;
+  /** The cheap revision of the served rollup (one row read), or undefined when the rollup has never run. */
+  usageToolsRevision(zone: string): Promise<ToolsRevision | undefined>;
   /**
    * Imports history rows. A row with the same key (source, generation, provider, identity, day, model) is replaced
    * exactly, so importing one generation again is idempotent. A new generation adds rows. Nothing is ever deleted.
@@ -406,23 +408,26 @@ export class MemoryGatewayStore implements GatewayStore {
     return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
   }
 
-  async usageToolsDaily(filter: ToolsDailyFilter, zone: string): Promise<ToolsDailyView | undefined> {
+  async usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ToolsDailyView | undefined> {
     const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
     const by = new Map<string, ToolShape>();
     let toolDataFrom: string | null = null;
     let last = "";
+    let lastTs = "";
     for (const r of this.usage) {
       const day = dayOf.format(new Date(r.ts));
       if (day > last) last = day;
+      if (r.ts > lastTs) lastTs = r.ts;
       if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue;
       if ((filter.app && r.app !== filter.app) || (filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
+      const ok = r.status === "ok";
       if (r.toolCalls !== undefined && (toolDataFrom === null || day < toolDataFrom)) toolDataFrom = day;
       const names = parseToolNames(r.toolNames ? JSON.stringify(r.toolNames) : null);
       const calls = r.toolCalls ?? null;
-      const key = [day, r.app, r.provider, r.identity, r.model ?? "\u0001", calls ?? "", names.join("\u0002")].join("\u0000");
+      const key = [day, ok, r.app, r.provider, r.identity, r.model ?? "\u0001", calls ?? "", names.join("\u0002")].join("\u0000");
       let a = by.get(key);
       if (!a) {
-        a = { day, app: r.app, provider: r.provider, identity: r.identity, model: r.model ?? null, toolCalls: calls, toolNames: names, toolErrors: 0, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costKnown: 0, nullInput: 0, nullOutput: 0, nullCacheRead: 0, nullCacheWrite: 0, nullRequests: 0 };
+        a = { day, ok, app: r.app, provider: r.provider, identity: r.identity, model: r.model ?? null, toolCalls: calls, toolNames: names, toolErrors: 0, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costKnown: 0, nullInput: 0, nullOutput: 0, nullCacheRead: 0, nullCacheWrite: 0, nullRequests: 0 };
         by.set(key, a);
       }
       a.requests += 1;
@@ -432,9 +437,16 @@ export class MemoryGatewayStore implements GatewayStore {
       else { a.nullInput += r.inputTokens; a.nullOutput += r.outputTokens; a.nullCacheRead += r.cacheReadTokens; a.nullCacheWrite += r.cacheWriteTokens; a.nullRequests += 1; }
     }
     if (this.usage.length === 0) return undefined;
-    const rows = attributeShapes([...by.values()]);
+    const attributed = attributeShapes([...by.values()]);
+    const all = (filter.byApp ? attributed : foldApps(attributed)).sort((x, y) => y.day.localeCompare(x.day));
+    const capped = capNewestDays(all, maxRows);
     const next = new Date(Date.parse(`${last}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
-    return { zone, rolledThrough: next, toolDataFrom, truncated: false, rows };
+    return { zone, rolledThrough: next, toolDataFrom, backfilled: true, updatedAt: lastTs, truncated: capped.truncatedBefore !== null, truncatedBefore: capped.truncatedBefore, rows: capped.rows.reverse() };
+  }
+
+  async usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {
+    const view = await this.usageToolsDaily({}, zone, 0);
+    return view ? { zone: view.zone, rolledThrough: view.rolledThrough, toolDataFrom: view.toolDataFrom, backfilled: view.backfilled, updatedAt: view.updatedAt } : undefined;
   }
 
   private history = new Map<string, UsageHistoryStored>();

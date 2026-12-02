@@ -899,9 +899,20 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const identity = text("identity");
     if (appName === null) return err(400, "app must be 1 to 256 characters with no control character");
     if (identity === null) return err(400, "identity must be 1 to 256 characters with no control character");
-    const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}) }, deps.toolsZone ?? "UTC");
+    // Apps are summed unless `by=app` (as GET /usage/models/daily): a smaller answer for a page that needs no app.
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "app") return err(400, "by must be app");
+    const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "app" ? { byApp: true } : {}) }, deps.toolsZone ?? "UTC");
     if (!view) return err(503, "the tool rollup has not run yet");
-    return c.json({ ...view, estimate: true });
+    return c.json({ ...view, ...(by === "app" ? { by: "app" } : {}), estimate: true });
+  });
+
+  // The cheap part of the rollup answer (one row read): zone, rolledThrough, toolDataFrom, backfilled, updatedAt. The console polls this
+  // and reads the rows only when the revision, or its own query, changed.
+  hono.get("/usage/tools/revision", async (c) => {
+    const rev = await store.usageToolsRevision(deps.toolsZone ?? "UTC");
+    if (!rev) return err(503, "the tool rollup has not run yet");
+    return c.json(rev);
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

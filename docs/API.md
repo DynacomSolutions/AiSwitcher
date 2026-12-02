@@ -1115,8 +1115,8 @@ codex produce rows; other tools return `unavailable` with a reason.
 **Source.** With a gateway admin configured (the cluster console), the answer comes from the gateway ledger, rolled up by the
 gateway pod (`"source": "gateway-ledger"`). No host collector and no file is read. Without a gateway (a plain host install) the
 collector's rollup files answer, as described below (`"source": "transcripts"`). Both sources use the same keys. In ledger mode:
-there is no `building` state (every identity is `ready`) and `complete` is true. A failed admin read answers 502, never a partial
-answer. `zone` is the zone of the gateway rollup (`AIS_USAGE_DAY_ZONE` on the gateway pods, default UTC). Set it equal to the zone
+there is no `building` state (every identity is `ready`) and `complete` is true only when the rollup is rolled through today in its zone (else a note says it is catching up).
+A failed admin read answers 502, never a partial answer; a gateway without the tool route answers 503 "gateway not yet updated". `zone` is the zone of the gateway rollup (`AIS_USAGE_DAY_ZONE` on the gateway pods, default UTC). Set it equal to the zone
 of the usage cube. `toolDataFrom` is the first day with tool data (migration 0023 and later). Earlier days count under kind
 `conversation` only. `attribution` and `notes` state the ledger limit: the ledger keeps the exact number of tool calls and the
 DISTINCT tool names of each request, so per-name call counts are a lower bound. The total of tool calls is exact. The `identity` and
@@ -1561,10 +1561,14 @@ the daily tool rollup that the gateway pod keeps in the database (`gateway_usage
 
 - `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone. A bad day or `from` after `to` answers 400. No bound reads all days.
 - `provider` must be a known provider (400 otherwise). `app` and `identity` are 1 to 256 characters with no control character.
-- 503 until the rollup has run once. Rows are capped at 200,000 (`truncated`).
+- `by=app` keeps the apps apart. Without it apps are summed and each row has `app: ""`. Any other `by` is a 400.
+- 503 until the rollup has run once. Rows are capped at 200,000: the NEWEST days are kept, `truncated` is true and `truncatedBefore` names the oldest kept day.
+- The answer also carries `backfilled` (a full pass reached today for the served zone) and `updatedAt`. While a new day zone is built, the old complete zone is served.
+
+`GET /usage/tools/revision` answers `{ zone, rolledThrough, toolDataFrom, backfilled, updatedAt }` from one row (same token, 503 before the first run).
 
 ```jsonc
-{ "estimate": true, "zone": "UTC", "rolledThrough": "2026-12-03", "toolDataFrom": "2026-11-02", "truncated": false,
+{ "estimate": true, "zone": "UTC", "rolledThrough": "2026-12-03", "toolDataFrom": "2026-11-02", "backfilled": true, "updatedAt": "2026-12-02T10:00:00.000Z", "truncated": false, "truncatedBefore": null,
   "rows": [ { "day": "2026-12-02", "app": "web", "provider": "claude", "identity": "example", "model": "claude-sonnet-5",
               "kind": "tool", "name": "Bash", "requests": 4, "toolCalls": 4, "toolErrors": 0,
               "inputTokens": 0, "outputTokens": 40, "cacheReadTokens": 0, "cacheWriteTokens": 0, "estCostUsd": 0.0006 } ] }

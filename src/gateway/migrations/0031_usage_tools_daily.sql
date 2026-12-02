@@ -1,9 +1,11 @@
 -- Daily tool rollup, built by the gateway pod from gateway_usage (src/gateway/tools-rollup-pg.ts). Plain tables, not a continuous aggregate:
 -- the rollup expands the distinct tool names of each request, which a continuous aggregate cannot do.
--- One row per day, app, provider, identity, model, kind and name. The key is the primary key, so a re-run of a day replaces its rows.
--- A null model is stored as an empty string, so the key stays total. The day is the day in the zone kept in gateway_usage_tools_state.
+-- One row per zone, day, app, provider, identity, model, kind and name. The zone is part of the key, so a rebuild under a new
+-- day zone writes next to the old rows and the old rows stay served until the new zone is complete (no empty history).
+-- The key is the primary key, so a re-run of a day replaces its rows. A null model is stored as an empty string, so the key stays total.
 -- No index on the hypertable: the rollup reads gateway_usage by ts only (chunk exclusion). These tables are small and have their own keys.
 CREATE TABLE IF NOT EXISTS gateway_usage_tools_daily (
+  zone text NOT NULL,
   day date NOT NULL,
   app text NOT NULL,
   provider text NOT NULL,
@@ -19,14 +21,14 @@ CREATE TABLE IF NOT EXISTS gateway_usage_tools_daily (
   cache_read_tokens bigint NOT NULL DEFAULT 0,
   cache_write_tokens bigint NOT NULL DEFAULT 0,
   est_cost_usd double precision NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, app, provider, identity, model, kind, name)
+  PRIMARY KEY (zone, day, app, provider, identity, model, kind, name)
 );
 
--- One row (id 1): the zone the days are cut in, the first day not yet rolled up, and the first day with tool data.
+-- One row per zone: the first day not yet rolled up, the first day with tool data, and whether a full pass reached today.
 CREATE TABLE IF NOT EXISTS gateway_usage_tools_state (
-  id smallint PRIMARY KEY CHECK (id = 1),
-  zone text NOT NULL,
+  zone text PRIMARY KEY,
   rolled_through date NOT NULL,
   tool_data_from date,
+  complete boolean NOT NULL DEFAULT false,
   updated_at timestamptz NOT NULL DEFAULT now()
 );

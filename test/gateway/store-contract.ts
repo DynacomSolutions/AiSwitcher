@@ -303,7 +303,7 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     ]);
     await s.rollupToolsDaily(zone, { now });
     await s.rollupToolsDaily(zone, { now });
-    const view = (await s.usageToolsDaily({}, zone))!;
+    const view = (await s.usageToolsDaily({ byApp: true }, zone))!;
     expect(view.zone).toBe(zone);
     expect(view.toolDataFrom).toBe("2026-11-03");
     const text = (d: string) => view.rows.filter((r) => r.day === d).map((r) => `${r.app}/${r.kind}/${r.name}/in${r.inputTokens}/out${r.outputTokens}/calls${r.toolCalls}/err${r.toolErrors}`).sort();
@@ -319,7 +319,33 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     const sumOf = (k: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "toolCalls") => view.rows.reduce((n, r) => n + r[k], 0);
     expect([sumOf("inputTokens"), sumOf("outputTokens"), sumOf("cacheReadTokens"), sumOf("cacheWriteTokens"), sumOf("toolCalls")]).toEqual([110, 22, 20, 5, 3]);
     expect((await s.usageToolsDaily({ identity: "nobody" }, zone))!.rows).toEqual([]);
-    expect((await s.usageToolsDaily({ from: "2026-11-03", app: "b" }, zone))!.rows.map((r) => r.app)).toEqual(["b"]);
+    expect((await s.usageToolsDaily({ from: "2026-11-03", app: "b", byApp: true }, zone))!.rows.map((r) => r.app)).toEqual(["b"]);
+    // Apps are summed unless asked: the total of every figure stays the same, and no row names an app.
+    const summed = (await s.usageToolsDaily({}, zone))!;
+    expect(summed.rows.every((r) => r.app === "")).toBe(true);
+    expect(summed.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(110);
+    expect(summed.rows.find((r) => r.day === "2026-11-03" && r.kind === "conversation")).toMatchObject({ requests: 2, inputTokens: 103 });
+    // The revision is the cheap part of the same answer.
+    expect(await s.usageToolsRevision(zone)).toMatchObject({ zone, toolDataFrom: "2026-11-03", backfilled: true });
+  });
+
+  test("the daily tool rollup counts only served requests, keeps failed tokens and cost, and its cost equals the ledger", async () => {
+    const s = await makeStore();
+    const zone = "UTC";
+    await s.appendUsage([
+      { ...row("a", "2026-11-02T01:00:00.000Z", 10, 10), identity: "m1", model: "ma", estCostUsd: 0.5, toolCalls: 2, toolNames: ["Bash", "Read"] },
+      // A failed request that carries tool columns: no request, no call, no error; its tokens and cost stay on conversation.
+      { ...row("a", "2026-11-02T02:00:00.000Z", 4, 6), identity: "m1", model: "ma", estCostUsd: 0.25, status: "error", httpStatus: 500, toolCalls: 5, toolNames: ["Bash"], toolErrors: 3 },
+    ]);
+    await s.rollupToolsDaily(zone, { now: new Date("2026-11-02T12:00:00.000Z") });
+    const rows = (await s.usageToolsDaily({}, zone))!.rows;
+    const sum = (k: "requests" | "toolCalls" | "toolErrors" | "inputTokens" | "outputTokens" | "estCostUsd") => rows.reduce((n, r) => n + r[k], 0);
+    expect(rows.filter((r) => r.kind === "conversation").reduce((n, r) => n + r.requests, 0)).toBe(1);
+    expect(sum("toolCalls")).toBe(2);
+    expect(sum("toolErrors")).toBe(0);
+    expect(sum("inputTokens")).toBe(14);
+    expect(sum("outputTokens")).toBe(16);
+    expect(Math.abs(sum("estCostUsd") - 0.75)).toBeLessThan(1e-9);
   });
 
   test("usageByModelDaily buckets per day in the zone, sums apps, prices null costs and bounds the window", async () => {

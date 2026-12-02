@@ -7,6 +7,7 @@ import { PgResetCreditInvalidations } from "../../src/gateway/reset-credit-cache
 import { PgHoldShare } from "../../src/gateway/hold-share.ts";
 import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
+import { TOOLS_ROLLUP_LOCK_KEY } from "../../src/gateway/tools-rollup-pg.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { consumerOf, type UsageRow } from "../../src/gateway/types.ts";
@@ -818,10 +819,10 @@ if (!url && process.env.CI && !optOut) {
       const s = await fresh();
       const rows = seed();
       await s.appendUsage(rows);
-      expect((await s.rollupToolsDaily(ZONE, { now: NOW })).skipped).toBe(false);
-      const first = (await s.usageToolsDaily({}, ZONE))!;
-      await s.rollupToolsDaily(ZONE, { now: NOW });
-      const second = (await s.usageToolsDaily({}, ZONE))!;
+      expect((await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 })).skipped).toBe(false);
+      const first = (await s.usageToolsDaily({ byApp: true }, ZONE))!;
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const second = (await s.usageToolsDaily({ byApp: true }, ZONE))!;
       expect(norm(second.rows)).toBe(norm(first.rows));
       const sum = (k: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "toolCalls" | "toolErrors") => first.rows.reduce((n, r) => n + r[k], 0);
       const raw = (f: (r: UsageRow) => number) => rows.reduce((n, r) => n + f(r), 0);
@@ -831,6 +832,9 @@ if (!url && process.env.CI && !optOut) {
       expect(sum("cacheWriteTokens")).toBe(raw((r) => r.cacheWriteTokens));
       expect(sum("toolCalls")).toBe(raw((r) => r.toolCalls ?? 0));
       expect(sum("toolErrors")).toBe(raw((r) => r.toolErrors ?? 0));
+      // Request count and cost equal the raw ledger (the rows without a cost are priced from tokens: here their model is null, so 0).
+      expect(first.rows.filter((r) => r.kind === "conversation").reduce((n, r) => n + r.requests, 0)).toBe(rows.length);
+      expect(Math.abs(first.rows.reduce((n, r) => n + r.estCostUsd, 0) - rows.reduce((n, r) => n + (r.estCostUsd ?? 0), 0))).toBeLessThan(1e-6);
       // Rows from before the tool columns (the oldest 5 days) are conversation only.
       expect(first.rows.filter((r) => r.day <= "2026-11-05").every((r) => r.kind === "conversation")).toBe(true);
       expect(first.toolDataFrom).toBe("2026-11-06");
@@ -840,61 +844,204 @@ if (!url && process.env.CI && !optOut) {
       expect([out("Edit"), out("mcp__srv__lookup"), out("Bash")]).toEqual([3, 3, 4 + 9]);
       const memory = new MemoryGatewayStore();
       await memory.appendUsage(rows);
-      expect(norm((await memory.usageToolsDaily({}, ZONE))!.rows)).toBe(norm(first.rows));
+      expect(norm((await memory.usageToolsDaily({ byApp: true }, ZONE))!.rows)).toBe(norm(first.rows));
     });
 
-    test("catch-up after downtime continues from the stored position and ends in the same rows", async () => {
+    test("catch-up after downtime continues from the stored position and ends in the same rows; backfilled turns true at the end", async () => {
       const s = await fresh();
       await s.appendUsage(seed());
       const partial = await s.rollupToolsDaily(ZONE, { now: NOW, chunkDays: 7, maxChunks: 1 });
       expect(partial).toMatchObject({ chunks: 1, behind: true });
-      const half = (await s.usageToolsDaily({}, ZONE))!;
+      const half = (await s.usageToolsDaily({ byApp: true }, ZONE))!;
       expect(half.rolledThrough < "2026-11-21").toBe(true);
+      expect(half.backfilled).toBe(false);
       let guard = 0;
       while ((await s.rollupToolsDaily(ZONE, { now: NOW, chunkDays: 7, maxChunks: 1 })).behind && guard++ < 10) { /* keep going */ }
-      const full = (await s.usageToolsDaily({}, ZONE))!;
+      const full = (await s.usageToolsDaily({ byApp: true }, ZONE))!;
       expect(full.rolledThrough).toBe("2026-11-21");
+      expect(full.backfilled).toBe(true);
       const once = await fresh();
       await once.appendUsage(seed());
-      await once.rollupToolsDaily(ZONE, { now: NOW });
-      expect(norm(full.rows)).toBe(norm((await once.usageToolsDaily({}, ZONE))!.rows));
+      await once.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      expect(norm(full.rows)).toBe(norm((await once.usageToolsDaily({ byApp: true }, ZONE))!.rows));
+      // The default call does at most 2 chunks.
+      const two = await fresh();
+      await two.appendUsage(seed());
+      expect(await two.rollupToolsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 2, behind: true });
     });
 
     test("a late row in the trailing days shows after the next run, and the repair option reaches older days", async () => {
       const s = await fresh();
       await s.appendUsage(seed());
-      await s.rollupToolsDaily(ZONE, { now: NOW });
-      const before = (await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0);
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const total = async () => (await s.usageToolsDaily({ byApp: true }, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0);
+      const before = await total();
       await s.appendUsage([{ ...base, ts: at(1), app: "web", identity: "m1", model: "ma", inputTokens: 1000, outputTokens: 0, toolCalls: 0 }]);
       await s.rollupToolsDaily(ZONE, { now: NOW });
-      expect((await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(before + 1000);
+      expect(await total()).toBe(before + 1000);
       await s.appendUsage([{ ...base, ts: at(12), app: "web", identity: "m1", model: "ma", inputTokens: 500, outputTokens: 0, toolCalls: 0 }]);
-      await s.rollupToolsDaily(ZONE, { now: NOW });
-      expect((await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(before + 1000);
-      await s.rollupToolsDaily(ZONE, { now: NOW, from: "2026-11-01" });
-      expect((await s.usageToolsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(before + 1500);
+      await s.rollupToolsDaily(ZONE, { now: NOW, trailDays: 3 });
+      expect(await total()).toBe(before + 1000);
+      await s.rollupToolsDaily(ZONE, { now: NOW, from: "2026-11-01", maxChunks: 20 });
+      expect(await total()).toBe(before + 1500);
     });
 
-    test("two replicas at once never double a row, and a changed zone rebuilds", async () => {
+    test("a call that finds the rollup lock held by another replica is skipped and writes nothing", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      const holder = new SQL(url as string);
+      let release!: () => void;
+      let locked!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      const gotLock = new Promise<void>((r) => { locked = r; });
+      const hold = holder.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${TOOLS_ROLLUP_LOCK_KEY})`;
+        locked();
+        await held;
+      });
+      try {
+        await gotLock;
+        const skipped = await s.rollupToolsDaily(ZONE, { now: NOW });
+        expect(skipped).toMatchObject({ skipped: true, chunks: 0 });
+        expect(await s.usageToolsDaily({ byApp: true }, ZONE)).toBeUndefined();
+      } finally {
+        release();
+        await hold;
+        await holder.close();
+      }
+      expect((await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 })).skipped).toBe(false);
+      expect((await s.usageToolsDaily({ byApp: true }, ZONE))!.rows.length).toBeGreaterThan(0);
+    });
+
+    test("two replicas at once never double a row", async () => {
       const a = await fresh();
       const b = new PgGatewayStore(url as string);
       stores.push(b);
       await a.appendUsage(seed());
-      await Promise.all([a.rollupToolsDaily(ZONE, { now: NOW }), b.rollupToolsDaily(ZONE, { now: NOW })]);
-      await a.rollupToolsDaily(ZONE, { now: NOW });
-      const rows = (await a.usageToolsDaily({}, ZONE))!.rows;
+      await Promise.all([a.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 }), b.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 })]);
+      await a.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const rows = (await a.usageToolsDaily({ byApp: true }, ZONE))!.rows;
       expect(rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(seed().reduce((n, r) => n + r.inputTokens, 0));
-      const utc = await a.rollupToolsDaily("UTC", { now: NOW });
-      expect(utc.skipped).toBe(false);
-      const view = (await a.usageToolsDaily({}, "UTC"))!;
-      expect(view.zone).toBe("UTC");
-      expect(view.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(seed().reduce((n, r) => n + r.inputTokens, 0));
+    });
+
+    test("a new day zone is built next to the old one: history stays served until the new zone is complete, then the old zone goes", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const oldRows = (await s.usageToolsDaily({ byApp: true }, ZONE))!.rows;
+      expect(oldRows.length).toBeGreaterThan(0);
+      // The console and gateway now ask for UTC: one chunk is built, and a read still answers the complete Bangkok history.
+      expect(await s.rollupToolsDaily("UTC", { now: NOW, chunkDays: 7, maxChunks: 1 })).toMatchObject({ behind: true });
+      const mid = (await s.usageToolsDaily({ byApp: true }, "UTC"))!;
+      expect(mid.zone).toBe(ZONE);
+      expect(norm(mid.rows)).toBe(norm(oldRows));
+      expect((await s.usageToolsRevision("UTC"))!.zone).toBe(ZONE);
+      let guard = 0;
+      while ((await s.rollupToolsDaily("UTC", { now: NOW, chunkDays: 7, maxChunks: 1 })).behind && guard++ < 10) { /* keep going */ }
+      const done = (await s.usageToolsDaily({ byApp: true }, "UTC"))!;
+      expect(done.zone).toBe("UTC");
+      expect(done.backfilled).toBe(true);
+      expect(done.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(seed().reduce((n, r) => n + r.inputTokens, 0));
+      // The Bangkok zone was written a moment ago, so it is kept until nobody has written it for an hour.
+      const sql = new SQL(url as string);
+      try {
+        expect((await sql`SELECT count(*)::int AS n FROM gateway_usage_tools_daily WHERE zone = ${ZONE}`)[0]!.n).toBeGreaterThan(0);
+        await sql`UPDATE gateway_usage_tools_state SET updated_at = now() - interval '2 hours' WHERE zone = ${ZONE}`;
+      } finally {
+        await sql.close();
+      }
+      await s.rollupToolsDaily("UTC", { now: NOW });
+      const check = new SQL(url as string);
+      try {
+        expect((await check`SELECT count(*)::int AS n FROM gateway_usage_tools_daily WHERE zone = ${ZONE}`)[0]!.n).toBe(0);
+        expect((await check`SELECT count(*)::int AS n FROM gateway_usage_tools_state`)[0]!.n).toBe(1);
+      } finally {
+        await check.close();
+      }
+    });
+
+    test("two runners with different zones never write each other's rows or state", async () => {
+      const a = await fresh();
+      const b = new PgGatewayStore(url as string);
+      stores.push(b);
+      await a.appendUsage(seed());
+      await Promise.all([a.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 }), b.rollupToolsDaily("UTC", { now: NOW, maxChunks: 20 })]);
+      const sql = new SQL(url as string);
+      try {
+        const want = seed().reduce((n, r) => n + r.inputTokens, 0);
+        for (const zone of [ZONE, "UTC"]) {
+          const sums = await sql`SELECT COALESCE(sum(input_tokens), 0)::bigint AS n FROM gateway_usage_tools_daily WHERE zone = ${zone}`;
+          // A zone that finished first may be removed only after an hour of silence, so each zone that still exists holds the full ledger.
+          expect([0, want]).toContain(Number(sums[0]!.n));
+        }
+        const states = await sql`SELECT zone FROM gateway_usage_tools_state ORDER BY zone`;
+        expect(states.map((r: { zone: string }) => r.zone)).toEqual(["Asia/Bangkok", "UTC"]);
+      } finally {
+        await sql.close();
+      }
+      expect((await a.usageToolsDaily({ byApp: true }, ZONE))!.zone).toBe(ZONE);
+      expect((await a.usageToolsDaily({ byApp: true }, "UTC"))!.zone).toBe("UTC");
+    });
+
+    test("a read over the row cap keeps the newest days and names the oldest kept day", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const all = (await s.usageToolsDaily({ byApp: true }, ZONE))!;
+      expect(all.truncated).toBe(false);
+      const cut = (await s.usageToolsDaily({ byApp: true }, ZONE, 12))!;
+      expect(cut.truncated).toBe(true);
+      expect(cut.truncatedBefore).not.toBeNull();
+      expect(cut.rows.length).toBeLessThanOrEqual(12);
+      expect(cut.rows[0]!.day).toBe(cut.truncatedBefore!);
+      expect(cut.rows[cut.rows.length - 1]!.day).toBe(all.rows[all.rows.length - 1]!.day);
+      // Every day after the cut is whole.
+      for (const day of new Set(cut.rows.map((r) => r.day))) expect(cut.rows.filter((r) => r.day === day).length).toBe(all.rows.filter((r) => r.day === day).length);
+    });
+
+    test("failed requests count no request or call but keep tokens and cost, and the rollup equals the memory store", async () => {
+      const s = await fresh();
+      const rows: UsageRow[] = [
+        { ...base, ts: at(1), app: "web", identity: "m1", model: "ma", inputTokens: 10, outputTokens: 10, estCostUsd: 0.4, toolCalls: 2, toolNames: ["Bash", "Read"], toolErrors: 1 },
+        { ...base, ts: at(1, 4), app: "web", identity: "m1", model: "ma", inputTokens: 3, outputTokens: 4, estCostUsd: 0.1, status: "error", httpStatus: 500, toolCalls: 7, toolNames: ["Bash"], toolErrors: 5 },
+      ];
+      await s.appendUsage(rows);
+      await s.rollupToolsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const view = (await s.usageToolsDaily({ byApp: true }, ZONE))!;
+      const sum = (k: "requests" | "toolCalls" | "toolErrors" | "inputTokens" | "estCostUsd") => view.rows.reduce((n, r) => n + r[k], 0);
+      expect(view.rows.filter((r) => r.kind === "conversation").reduce((n, r) => n + r.requests, 0)).toBe(1);
+      expect([sum("toolCalls"), sum("toolErrors"), sum("inputTokens")]).toEqual([2, 1, 13]);
+      expect(Math.abs(sum("estCostUsd") - 0.5)).toBeLessThan(1e-9);
+      const memory = new MemoryGatewayStore();
+      await memory.appendUsage(rows);
+      expect(norm((await memory.usageToolsDaily({ byApp: true }, ZONE))!.rows)).toBe(norm(view.rows));
+    });
+
+    test("a day around the autumn clock change in a non-UTC zone has 25 hours and matches the memory store, chunk edge included", async () => {
+      const s = await fresh();
+      const NY = "America/New_York";
+      const rows: UsageRow[] = [
+        // 2026-11-01 is the long day in New York: 04:00Z (00:00 EDT) to 05:00Z the next UTC day (00:00 EST) is 25 hours.
+        { ...base, ts: "2026-11-01T03:59:59.000Z", app: "web", identity: "m1", model: "ma", inputTokens: 1, outputTokens: 0, toolCalls: 0 },
+        { ...base, ts: "2026-11-01T04:30:00.000Z", app: "web", identity: "m1", model: "ma", inputTokens: 10, outputTokens: 0, toolCalls: 0 },
+        { ...base, ts: "2026-11-02T04:30:00.000Z", app: "web", identity: "m1", model: "ma", inputTokens: 100, outputTokens: 0, toolCalls: 0 },
+        { ...base, ts: "2026-11-02T05:00:00.000Z", app: "web", identity: "m1", model: "ma", inputTokens: 1000, outputTokens: 0, toolCalls: 0 },
+      ];
+      await s.appendUsage(rows);
+      // One-day chunks put a chunk edge on the long day.
+      await s.rollupToolsDaily(NY, { now: new Date("2026-11-02T18:00:00.000Z"), chunkDays: 1, maxChunks: 20 });
+      const view = (await s.usageToolsDaily({ byApp: true }, NY))!;
+      const byDay = (d: string) => view.rows.filter((r) => r.day === d).reduce((n, r) => n + r.inputTokens, 0);
+      expect([byDay("2026-10-31"), byDay("2026-11-01"), byDay("2026-11-02")]).toEqual([1, 110, 1000]);
+      const memory = new MemoryGatewayStore();
+      await memory.appendUsage(rows);
+      expect(norm((await memory.usageToolsDaily({ byApp: true }, NY))!.rows)).toBe(norm(view.rows));
     });
 
     test("an empty ledger rolls up nothing and the read answers undefined", async () => {
       const s = await fresh();
       expect(await s.rollupToolsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 0, rolledThrough: null });
-      expect(await s.usageToolsDaily({}, ZONE)).toBeUndefined();
+      expect(await s.usageToolsDaily({ byApp: true }, ZONE)).toBeUndefined();
     });
   });
 

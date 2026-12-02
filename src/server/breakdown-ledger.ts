@@ -13,7 +13,8 @@ import {
   type SeriesGrain,
 } from "../cli/usage/breakdown-series.ts";
 import { classifyToolCall } from "../cli/usage/breakdown.ts";
-import type { ToolsDailyRow, ToolsDailyView } from "../gateway/types.ts";
+import type { ToolsDailyRow, ToolsDailyView, ToolsRevision } from "../gateway/types.ts";
+import { addDays, dayInZone } from "../gateway/tools-rollup.ts";
 import type { PoolMembership } from "../gateway/usage-view.ts";
 import { GATEWAY_NO_ACCOUNT_NAME, NO_ACCOUNT_LEDGER_IDENTITY, TOOL_BY_PROVIDER } from "./gateway-usage.ts";
 
@@ -59,17 +60,21 @@ export interface LedgerSeriesDeps {
   pools?: ReadonlyMap<string, readonly PoolMembership[]>;
   /** Row cap override. */
   maxRows?: number;
+  /** The zone of the console's own usage views (`usageBucketZone()`). A different rollup zone adds a note. */
+  consoleZone?: string;
+  /** Test seam: the current instant. */
+  now?: Date;
 }
 
-/** Fingerprint of the rollup view: changes when any figure changes. For the console event topic and the ETag. */
-export function ledgerViewRevision(view: ToolsDailyView): string {
-  return createHash("sha256").update(JSON.stringify([view.zone, view.rolledThrough, view.toolDataFrom, view.rows])).digest("hex");
+/** Fingerprint of the rollup revision: changes when the rollup is rewritten. For the console event topic and the ETag. No row is read. */
+export function ledgerRevisionKey(rev: ToolsRevision): string {
+  return createHash("sha256").update(JSON.stringify([rev.zone, rev.rolledThrough, rev.toolDataFrom, rev.backfilled, rev.updatedAt])).digest("hex");
 }
 
-/** ETag of one answer: the rollup revision, the whole input query and the pool membership that a `pool` filter used. */
-export function ledgerEtag(view: ToolsDailyView, input: Partial<BreakdownSeriesQuery>, pools?: ReadonlyMap<string, readonly PoolMembership[]>): string {
+/** ETag of one answer: the rollup revision, the whole input query, the console zone and the pool membership that a `pool` filter used. */
+export function ledgerEtag(rev: ToolsRevision, input: Partial<BreakdownSeriesQuery>, pools?: ReadonlyMap<string, readonly PoolMembership[]>, consoleZone?: string): string {
   const members = pools ? [...pools.entries()].sort(([a], [b]) => a.localeCompare(b)) : null;
-  return `"${createHash("sha256").update(JSON.stringify([ledgerViewRevision(view), input, members])).digest("hex").slice(0, 32)}"`;
+  return `"${createHash("sha256").update(JSON.stringify([ledgerRevisionKey(rev), input, members, consoleZone ?? null])).digest("hex").slice(0, 32)}"`;
 }
 
 /** Builds the series answer from the rollup view. Throws a 400 `BreakdownSeriesError` for a bad query. */
@@ -194,10 +199,15 @@ export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: To
     ...(group.has("model") ? { model: col.model } : {}),
     calls: col.calls, input: col.input, output: col.output, cacheRead: col.cacheRead, cacheWrite: col.cacheWrite, costUsd: col.costUsd,
   };
+  const today = dayInZone(deps.now ?? new Date(), view.zone);
+  // `rolledThrough` is the first day not yet rolled up: the answer is complete once it passes today in the rollup zone.
+  const complete = view.rolledThrough > today;
   const notes = [
+    ...(complete ? [] : [`The gateway rollup is still catching up: it is rolled through ${addDays(view.rolledThrough, -1)}, so newer days are missing or partial.`]),
+    ...(deps.consoleZone !== undefined && deps.consoleZone !== view.zone ? [`The gateway rollup cuts days in ${view.zone}, but the console usage views use ${deps.consoleZone}. Day keys can differ by one day. Set AIS_USAGE_DAY_ZONE=${deps.consoleZone} on the gateway pods.`] : []),
+    ...(view.truncatedBefore ? [`The rollup had more rows than one read returns: days before ${view.truncatedBefore} are missing. Narrow the range.`] : []),
     "Days before the first day with tool data count under kind conversation only. Per-name call counts are a lower bound.",
     ...(poolsUsed.length > 0 ? ["A pool filter selects the ledger rows of its member accounts."] : []),
-    ...(view.truncated ? ["The gateway rollup read hit its row cap: only the first rows are listed."] : []),
   ];
   return {
     estimate: true,
@@ -217,7 +227,7 @@ export function buildLedgerSeries(input: Partial<BreakdownSeriesQuery>, view: To
     totals,
     grain,
     truncated,
-    complete: true,
+    complete,
     notes,
   };
 }

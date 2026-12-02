@@ -3,9 +3,9 @@ import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browse
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
-import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
-import { readToolsDaily, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
+import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
 import { planRollupRange, rollupAggregateSql, rollupSource } from "./usage-rollup.ts";
 import init0001 from "./migrations/0001_init.sql" with { type: "text" };
 import browser0002 from "./migrations/0002_browser.sql" with { type: "text" };
@@ -852,8 +852,12 @@ export class PgGatewayStore implements GatewayStore {
     return rollupToolsDaily(this.sql, { zone, ...opts });
   }
 
-  usageToolsDaily(filter: ToolsDailyFilter, _zone: string): Promise<ToolsDailyView | undefined> {
-    return readToolsDaily(this.sql, filter);
+  usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows?: number): Promise<ToolsDailyView | undefined> {
+    return readToolsDaily(this.sql, filter, zone, maxRows);
+  }
+
+  usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {
+    return readToolsRevision(this.sql, zone);
   }
 
   private dailyRows(rows: Record<string, unknown>[], byApp = false): ModelDailyUsageRow[] {

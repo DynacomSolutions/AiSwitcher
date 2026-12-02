@@ -303,16 +303,28 @@ export interface ToolsDailyFilter {
   app?: string;
   provider?: string;
   identity?: string;
+  /** Keep the apps apart. Default: apps are summed, so a row has no distinct app and the answer is smaller. */
+  byApp?: boolean;
 }
 
-export interface ToolsDailyView {
-  /** The IANA zone of every day key. */
+/** The cheap part of a rollup answer: enough to tell whether anything changed. One row read. */
+export interface ToolsRevision {
+  /** The IANA zone of every day key of the served rollup. */
   zone: string;
   /** First day not yet rolled up. Days before it are final apart from late rows. */
   rolledThrough: string;
   /** First day that has a request with a tool column (migration 0023 and later), or null when none was seen. Earlier days count as `conversation` only. */
   toolDataFrom: string | null;
+  /** True once a full pass reached today for this zone (the first backfill, or a rebuild after a zone change, is done). */
+  backfilled: boolean;
+  /** Latest write of the served rollup (ISO instant). */
+  updatedAt: string;
+}
+
+export interface ToolsDailyView extends ToolsRevision {
   rows: ToolsDailyRow[];
-  /** True when more rows matched than the row cap. */
+  /** True when more rows matched than the row cap. The NEWEST days are kept. */
   truncated: boolean;
+  /** When truncated: the oldest day kept. Days before it are missing. */
+  truncatedBefore: string | null;
 }

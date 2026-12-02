@@ -30,7 +30,10 @@ export interface ToolShape {
   toolCalls: number | null;
   toolNames: string[];
   toolErrors: number;
+  /** Requests with status `ok`; a shape of failed requests has `ok` false and counts none. */
   requests: number;
+  /** False for failed requests (status not `ok`). They keep their tokens and cost on `conversation`, and count no request, call or error. */
+  ok: boolean;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -67,6 +70,48 @@ export function splitEvenly(total: number, parts: number): number[] {
 const keyOf = (r: Pick<ToolsDailyRow, "day" | "app" | "provider" | "identity" | "model" | "kind" | "name">): string =>
   [r.day, r.app, r.provider, r.identity, r.model ?? "\u0001", r.kind, r.name].join("\u0000");
 
+/** Adds `n` days to a "YYYY-MM-DD" day. */
+export const addDays = (day: string, n: number): string => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
+/** The "YYYY-MM-DD" day of an instant in an IANA zone. */
+export function dayInZone(at: Date, zone: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at);
+}
+
+/** Most rows one read returns. */
+export const TOOLS_DAILY_MAX_ROWS = 200_000;
+
+/**
+ * Keeps the NEWEST days when more than `max` rows match. `rows` must be sorted by day, newest first.
+ * The oldest day that fits only in part is dropped whole, so a kept day is never partial. Returns the rows (still newest first)
+ * and `truncatedBefore`, the oldest kept day, or null when nothing was cut. One day over the cap is kept whole: a day is never split.
+ */
+export function capNewestDays<T extends { day: string }>(rows: T[], max: number): { rows: T[]; truncatedBefore: string | null } {
+  if (max <= 0) return { rows: [], truncatedBefore: null };
+  if (rows.length <= max) return { rows, truncatedBefore: null };
+  const cut = rows.slice(0, max);
+  const edge = cut[cut.length - 1]!.day;
+  if (rows[max]!.day !== edge) return { rows: cut, truncatedBefore: edge };
+  const kept = cut.filter((r) => r.day !== edge);
+  if (kept.length === 0) return { rows: rows.filter((r) => r.day === edge), truncatedBefore: edge };
+  return { rows: kept, truncatedBefore: kept[kept.length - 1]!.day };
+}
+
+/** Sums the rows that differ only by app. Used for reads that do not ask for apps. The row keeps the first app seen, so callers drop it. */
+export function foldApps(rows: ToolsDailyRow[]): ToolsDailyRow[] {
+  const by = new Map<string, ToolsDailyRow>();
+  for (const r of rows) {
+    const key = [r.day, r.provider, r.identity, r.model ?? "\u0001", r.kind, r.name].join("\u0000");
+    const at = by.get(key);
+    if (!at) by.set(key, { ...r, app: "" });
+    else {
+      at.requests += r.requests; at.toolCalls += r.toolCalls; at.toolErrors += r.toolErrors; at.inputTokens += r.inputTokens; at.outputTokens += r.outputTokens;
+      at.cacheReadTokens += r.cacheReadTokens; at.cacheWriteTokens += r.cacheWriteTokens; at.estCostUsd += r.estCostUsd;
+    }
+  }
+  return [...by.values()];
+}
+
 /** Turns shapes into daily rows, merged by key and sorted. */
 export function attributeShapes(shapes: ToolShape[]): ToolsDailyRow[] {
   const out = new Map<string, ToolsDailyRow>();
@@ -82,38 +127,46 @@ export function attributeShapes(shapes: ToolShape[]): ToolsDailyRow[] {
     return r;
   };
   for (const s of shapes) {
-    const calls = s.toolCalls ?? 0;
+    // A failed request counts no request, call or error (the rule of usageBySession). Its tokens and cost stay on `conversation`,
+    // as in the existing usage rollup, so day totals equal GET /usage/models/daily.
+    const requests = s.ok ? s.requests : 0;
+    const calls = s.ok ? s.toolCalls ?? 0 : 0;
     const names = calls > 0 ? s.toolNames : [];
     const groupCost = s.costKnown + priceNullCostGroup({
       provider: s.provider, identity: s.identity, app: s.app, model: s.model, inputTokens: s.nullInput, outputTokens: s.nullOutput,
       cacheReadTokens: s.nullCacheRead, cacheWriteTokens: s.nullCacheWrite, requests: s.nullRequests,
     }).cost;
     const toolOutputCost = (output: number): number => (s.model ? estimateCost(s.provider, { model: s.model, inputTokens: 0, outputTokens: output, cacheReadTokens: 0, cacheWriteTokens: 0 }) ?? 0 : 0);
-    let movedOutput = 0;
-    let movedCost = 0;
+    // The tool rows of this shape: [kind, name, calls, output tokens].
+    const parts: Array<[string, string, number, number]> = [];
     if (calls > 0) {
       if (names.length > 0) {
         const shares = splitEvenly(s.outputTokens, names.length);
-        names.forEach((name, i) => {
-          const cost = toolOutputCost(shares[i]!);
-          add(s, classifyToolCall(name).kind, name, { requests: s.requests, toolCalls: s.requests, outputTokens: shares[i]!, estCostUsd: cost });
-          movedCost += cost;
-        });
-        movedOutput = s.outputTokens;
-        const extra = s.requests * (calls - names.length);
-        if (extra > 0) add(s, "tool", UNATTRIBUTED_TOOL, { toolCalls: extra });
+        names.forEach((name, i) => parts.push([classifyToolCall(name).kind, name, requests, shares[i]!]));
       } else {
-        const cost = toolOutputCost(s.outputTokens);
-        add(s, "tool", UNNAMED_TOOL, { requests: s.requests, toolCalls: s.requests * calls, outputTokens: s.outputTokens, estCostUsd: cost });
-        movedOutput = s.outputTokens;
-        movedCost = cost;
+        parts.push(["tool", UNNAMED_TOOL, requests * calls, s.outputTokens]);
       }
     }
-    if (s.toolErrors > 0) add(s, "tool", UNATTRIBUTED_TOOL, { toolErrors: s.toolErrors });
+    const listCost = parts.map(([, , , out]) => toolOutputCost(out));
+    const listTotal = listCost.reduce((n, c) => n + c, 0);
+    // The list price of the moved output can pass the stored group cost (a discount, a cached price). Scale the tool shares down,
+    // so the cost over all rows of the shape equals the ledger cost.
+    const scale = listTotal > groupCost && listTotal > 0 ? groupCost / listTotal : 1;
+    let movedCost = 0;
+    parts.forEach(([kind, name, callCount, out], i) => {
+      const cost = listCost[i]! * scale;
+      movedCost += cost;
+      add(s, kind, name, { requests, toolCalls: callCount, outputTokens: out, estCostUsd: cost });
+    });
+    if (calls > 0 && names.length > 0) {
+      const extra = requests * (calls - names.length);
+      if (extra > 0) add(s, "tool", UNATTRIBUTED_TOOL, { toolCalls: extra });
+    }
+    if (s.ok && s.toolErrors > 0) add(s, "tool", UNATTRIBUTED_TOOL, { toolErrors: s.toolErrors });
     add(s, "conversation", "", {
-      requests: s.requests,
+      requests,
       inputTokens: s.inputTokens,
-      outputTokens: s.outputTokens - movedOutput,
+      outputTokens: s.outputTokens - (parts.length > 0 ? s.outputTokens : 0),
       cacheReadTokens: s.cacheReadTokens,
       cacheWriteTokens: s.cacheWriteTokens,
       estCostUsd: Math.max(0, groupCost - movedCost),

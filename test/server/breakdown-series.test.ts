@@ -295,7 +295,7 @@ describe("breakdown series reader", () => {
 });
 
 describe("GET /api/usage/breakdown/series", () => {
-  const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), gatewayToolsDaily: async () => ({ configured: false }) };
+  const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), gatewayToolsRevision: async () => ({ configured: false }) };
   const headers = { Host: "127.0.0.1:47129" };
   const route = "/api/usage/breakdown/series";
 

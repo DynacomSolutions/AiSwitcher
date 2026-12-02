@@ -2,11 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import { attributeShapes, parseToolNames, splitEvenly, UNATTRIBUTED_TOOL, UNNAMED_TOOL, usageDayZoneFromEnv, type ToolShape } from "../../src/gateway/tools-rollup.ts";
+import { attributeShapes, capNewestDays, parseToolNames, splitEvenly, UNATTRIBUTED_TOOL, UNNAMED_TOOL, usageDayZoneFromEnv, type ToolShape } from "../../src/gateway/tools-rollup.ts";
 import type { UsageRow } from "../../src/gateway/types.ts";
 
 const shape = (over: Partial<ToolShape>): ToolShape => ({
-  day: "2026-11-02", app: "web", provider: "claude", identity: "m1", model: "sonnet", toolCalls: 0, toolNames: [], toolErrors: 0, requests: 1,
+  day: "2026-11-02", app: "web", provider: "claude", identity: "m1", model: "sonnet", toolCalls: 0, toolNames: [], toolErrors: 0, requests: 1, ok: true,
   inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costKnown: 0, nullInput: 0, nullOutput: 0, nullCacheRead: 0, nullCacheWrite: 0, nullRequests: 0, ...over,
 });
 const sum = (rows: ReturnType<typeof attributeShapes>, key: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "toolCalls" | "toolErrors" | "estCostUsd"): number => rows.reduce((n, r) => n + r[key], 0);
@@ -52,9 +52,8 @@ describe("attributeShapes", () => {
     expect(sum(rows, "outputTokens")).toBe(10);
     expect(sum(rows, "inputTokens")).toBe(100);
     expect(sum(rows, "toolCalls")).toBe(3);
-    // The cost of the group is kept in total: tool rows get the list price of their output, conversation keeps the rest.
-    expect(sum(rows, "estCostUsd")).toBeGreaterThanOrEqual(1);
-    expect(byName.conversation!.estCostUsd).toBeLessThanOrEqual(1);
+    // The cost of the group is kept exactly: tool rows get the list price of their output, conversation keeps the rest.
+    expect(Math.abs(sum(rows, "estCostUsd") - 1)).toBeLessThan(1e-9);
   });
 
   test("calls beyond the distinct names and errors go to (unattributed) with no tokens; the call total stays exact", () => {
@@ -79,6 +78,37 @@ describe("attributeShapes", () => {
     expect(priced[0]!.estCostUsd).toBeGreaterThan(0);
     const unknown = attributeShapes([shape({ model: null, toolCalls: 0, inputTokens: 5, nullInput: 5, nullRequests: 1 })]);
     expect(unknown[0]!.estCostUsd).toBe(0);
+  });
+});
+
+describe("attributeShapes cost cap and failed requests", () => {
+  test("a stored cost below the list price of the tool output is never exceeded: shares scale down and the sum equals the ledger", () => {
+    // 1,000,000 output tokens of a priced model list at far more than 0.001 USD, so the tool shares must scale to fit.
+    const rows = attributeShapes([shape({ model: "claude-sonnet-4-5", toolCalls: 2, toolNames: ["Bash", "Read"], inputTokens: 5, outputTokens: 1_000_000, costKnown: 0.001 })]);
+    expect(Math.abs(sum(rows, "estCostUsd") - 0.001)).toBeLessThan(1e-9);
+    expect(rows.find((r) => r.kind === "conversation")!.estCostUsd).toBeGreaterThanOrEqual(0);
+    expect(rows.every((r) => r.estCostUsd >= 0)).toBe(true);
+  });
+
+  test("a failed request counts no request, call or error and keeps its tokens and cost on conversation", () => {
+    const rows = attributeShapes([shape({ ok: false, toolCalls: 4, toolNames: ["Bash"], toolErrors: 2, requests: 3, inputTokens: 9, outputTokens: 7, costKnown: 0.2 })]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "conversation", requests: 0, toolCalls: 0, toolErrors: 0, inputTokens: 9, outputTokens: 7, estCostUsd: 0.2 });
+  });
+});
+
+describe("capNewestDays", () => {
+  const rows = (days: string[]) => days.map((day) => ({ day }));
+  test("keeps the newest days whole and names the oldest kept day", () => {
+    const newestFirst = rows(["d5", "d5", "d4", "d4", "d3", "d2"]);
+    expect(capNewestDays(newestFirst, 10)).toEqual({ rows: newestFirst, truncatedBefore: null });
+    // Cap of 3 cuts day d4 in half: the half day is dropped whole.
+    expect(capNewestDays(newestFirst, 3)).toEqual({ rows: rows(["d5", "d5"]), truncatedBefore: "d5" });
+    // A cap that ends on a day edge keeps both days.
+    expect(capNewestDays(newestFirst, 4)).toEqual({ rows: rows(["d5", "d5", "d4", "d4"]), truncatedBefore: "d4" });
+  });
+  test("one day over the cap is kept whole rather than dropped", () => {
+    expect(capNewestDays(rows(["d2", "d2", "d2", "d1"]), 2).rows).toHaveLength(3);
   });
 });
 
@@ -126,6 +156,30 @@ describe("MemoryGatewayStore.usageToolsDaily and the admin route", () => {
     expect(old[0]).toMatchObject({ kind: "conversation", outputTokens: 4 });
     const filtered = (await (await call("/usage/tools/daily?provider=codex&app=other&identity=c1&from=2026-11-02&to=2026-11-02")).json()) as any;
     expect(filtered.rows.map((r: any) => r.identity)).toEqual(["c1"]);
+    store.stop();
+  });
+
+  test("apps are summed unless by=app, and a bad by is a 400", async () => {
+    const { inner, store, call } = await setup();
+    await inner.appendUsage([row("2026-11-02T05:00:00.000Z", { app: "a1" }), row("2026-11-02T06:00:00.000Z", { app: "a2" })]);
+    const summed = (await (await call("/usage/tools/daily")).json()) as any;
+    expect(summed.rows).toHaveLength(1);
+    expect(summed.rows[0]).toMatchObject({ app: "", requests: 2, inputTokens: 20 });
+    const apart = (await (await call("/usage/tools/daily?by=app")).json()) as any;
+    expect(apart.by).toBe("app");
+    expect(apart.rows.map((r: any) => r.app).sort()).toEqual(["a1", "a2"]);
+    expect((await call("/usage/tools/daily?by=model")).status).toBe(400);
+    store.stop();
+  });
+
+  test("GET /usage/tools/revision is cheap, needs the token and answers 503 before the first run", async () => {
+    const { inner, store, call } = await setup();
+    expect((await call("/usage/tools/revision", null)).status).toBe(401);
+    expect((await call("/usage/tools/revision")).status).toBe(503);
+    await inner.appendUsage([row("2026-11-02T05:00:00.000Z", { toolCalls: 1, toolNames: ["Bash"] })]);
+    const rev = (await (await call("/usage/tools/revision")).json()) as any;
+    expect(rev).toMatchObject({ zone: "Asia/Bangkok", toolDataFrom: "2026-11-02", backfilled: true });
+    expect(rev.rows).toBeUndefined();
     store.stop();
   });
 
