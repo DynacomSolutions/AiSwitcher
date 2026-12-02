@@ -74,12 +74,26 @@ describe("query", () => {
     expect(parse({
       identity: "a", provider: "claude", trigger: "auto", outcome: "error", from: "2026-11-01", to: "2026-11-02", limit: "9999", before: encodeResetLogCursor({ at: "2026-11-27T08:00:00.000Z", id: "42" }),
     })).toEqual({
-      identity: "a", provider: "claude", trigger: "auto", outcome: "error", from: "2026-11-01T00:00:00.000Z",
+      identity: ["a"], provider: ["claude"], trigger: ["auto"], outcome: ["error"], from: "2026-11-01T00:00:00.000Z",
       toExclusive: "2026-11-03T00:00:00.000Z", limit: 500, before: { at: "2026-11-27T08:00:00.000Z", id: "42" },
     });
     expect(parse({ from: "2026-11-01T10:00:00Z", to: "2026-11-02T10:00:00.000Z" })).toEqual({
       from: "2026-11-01T10:00:00.000Z", toExclusive: "2026-11-02T10:00:00.001Z",
     });
+  });
+
+  test("a comma list is sorted, has no repeat and an empty item or list is no filter", () => {
+    expect(parse({ provider: "codex,claude,codex", trigger: "auto, manual", outcome: "error,reset", identity: "b,a, ,b", account: "codex.x,claude.y" })).toEqual({
+      provider: ["claude", "codex"], trigger: ["auto", "manual"], outcome: ["error", "reset"], identity: ["a", "b"], account: ["claude.y", "codex.x"],
+    });
+    expect(parse({ provider: ",", identity: " , " })).toEqual({});
+  });
+
+  test("one bad item in a list is a 400 message, and a list has a size limit", () => {
+    expect(parse({ provider: "claude,kimi" })).toContain("provider");
+    expect(parse({ outcome: "reset,nope" })).toContain("outcome");
+    expect(parse({ account: "noprovider" })).toContain("account");
+    expect(parse({ identity: Array.from({ length: 65 }, (_, i) => `n${i}`).join(",") })).toContain("too many");
   });
 
   test("ICT day bounds from the web page: the first and last instants of the day belong to it", () => {
@@ -120,13 +134,19 @@ describe("memory store", () => {
   test("filters by identity, provider, trigger, outcome and time", async () => {
     const store = await seeded();
     const ids = async (filters: Parameters<ResetLogStore["list"]>[0]) => (await store.list(filters)).rows.map((row) => row.id);
-    expect(await ids({ identity: "beta" })).toEqual(["2"]);
-    expect(await ids({ provider: "codex" })).toEqual(["2"]);
-    expect(await ids({ trigger: "auto" })).toEqual(["2"]);
-    expect(await ids({ outcome: "error" })).toEqual(["3"]);
+    expect(await ids({ identity: ["beta"] })).toEqual(["2"]);
+    expect(await ids({ provider: ["codex"] })).toEqual(["2"]);
+    expect(await ids({ trigger: ["auto"] })).toEqual(["2"]);
+    expect(await ids({ outcome: ["error"] })).toEqual(["3"]);
+    // Several values in one filter match any of them. Different filters combine.
+    expect(await ids({ identity: ["alpha", "beta"] })).toEqual(["4", "3", "2", "1"]);
+    expect(await ids({ outcome: ["error", "no_credit"] })).toEqual(["3", "2"]);
+    expect(await ids({ provider: ["claude", "codex"], trigger: ["auto"] })).toEqual(["2"]);
+    expect(await ids({ account: ["claude.alpha", "codex.beta"] })).toEqual(["4", "3", "2", "1"]);
+    expect(await ids({ account: ["codex.alpha"] })).toEqual([]);
     expect(await ids({ from: iso(NOW + 1_000), toExclusive: iso(NOW + 3_000) })).toEqual(["3", "2"]);
     // A page keeps the filters of the menu: identities list the whole table.
-    expect((await store.list({ identity: "beta" })).identities).toEqual(["alpha", "beta"]);
+    expect((await store.list({ identity: ["beta"] })).identities).toEqual(["alpha", "beta"]);
   });
 
   test("pages with a cursor", async () => {
@@ -401,6 +421,12 @@ describe("manual resets through the gateway admin API", () => {
     expect(calls).toEqual(["/reset-log?provider=codex"]);
     expect((await get("?outcome=nonsense")).status).toBe(400);
     expect(calls).toHaveLength(1);
+    // A comma list reaches the gateway and matches any item. One bad item is a 400 at the console.
+    const several = await (await get("?provider=claude,codex&account=codex.beta,claude.alpha")).json() as ResetLogPage;
+    expect(several.rows.map((row) => row.identity).sort()).toEqual(["alpha", "beta"]);
+    expect((await get("?account=claude.alpha")).status).toBe(200);
+    expect((await get("?provider=claude,kimi")).status).toBe(400);
+    expect(calls).toHaveLength(3);
     expect((await consoleApp.request("/api/logs/resets", { headers: { Host: "localhost" } })).status).toBe(401);
   });
 
@@ -768,21 +794,21 @@ if (!url) {
       await store.insert(a, attempt);
       await store.insert(b);
       await store.insert(c);
-      const all = await store.list({ identity });
+      const all = await store.list({ identity: [identity] });
       expect(all.rows.map((row) => row.outcome)).toEqual(["reset", "error", "reset"]);
       expect(all.rows[2]).toMatchObject({ ...a, after: null, afterAt: null });
       expect(all.identities).toContain(identity);
-      const first = await store.list({ identity, limit: 1 });
+      const first = await store.list({ identity: [identity], limit: 1 });
       expect(decodeResetLogCursor(first.nextBefore!)?.id).toBe(first.rows[0]?.id as string);
-      expect((await store.list({ identity, limit: 1, before: decodeResetLogCursor(first.nextBefore!)! })).rows.map((row) => row.outcome)).toEqual(["error"]);
-      expect((await store.list({ identity, trigger: "auto" })).rows).toHaveLength(1);
-      expect((await store.list({ identity, from: iso(NOW + 500), toExclusive: iso(NOW + 2_000) })).rows).toHaveLength(2);
+      expect((await store.list({ identity: [identity], limit: 1, before: decodeResetLogCursor(first.nextBefore!)! })).rows.map((row) => row.outcome)).toEqual(["error"]);
+      expect((await store.list({ identity: [identity], trigger: ["auto"] })).rows).toHaveLength(1);
+      expect((await store.list({ identity: [identity], from: iso(NOW + 500), toExclusive: iso(NOW + 2_000) })).rows).toHaveLength(2);
       const after = resetLogWindows(claudeUsage(1));
       // At NOW + 500 only row a is older than the reading. Row c still waits.
       expect(await store.fillAfter("claude", identity, after, iso(NOW + 500))).toEqual({ filled: 1, pending: true });
       expect(await store.fillAfter("claude", identity, after, iso(NOW + 2_000))).toEqual({ filled: 1, pending: false });
       expect(await store.fillAfter("claude", identity, after, iso(NOW + 3_000))).toEqual({ filled: 0, pending: false });
-      const filled = (await store.list({ identity })).rows;
+      const filled = (await store.list({ identity: [identity] })).rows;
       expect(filled.map((row) => row.afterAt)).toEqual([iso(NOW + 2_000), null, iso(NOW + 500)]);
       // The error row b keeps `after` and `after_at` null for good.
       expect(filled[1]).toMatchObject({ outcome: "error", after: null, afterAt: null });
