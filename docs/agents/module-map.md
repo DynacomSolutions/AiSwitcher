@@ -369,6 +369,15 @@ src/
                                row, output split evenly across a turn's tool calls) and
                                explicit unavailable results for tools without per-call
                                local data; see the case study below before touching
+      breakdown-daily.ts        per-file daily aggregate (day, kind, name, model) and the per-identity
+                               rollup file under <cache>/usage/breakdown-daily/; refreshIdentityRollup()
+                               and the collector entry refreshBreakdownRollups(); day zone =
+                               usageDayZone() (Tokscale's pinned zone, else local)
+      breakdown-rollup-requests.ts  rollup root, key, and coalesced refresh markers (source-dirty
+                               partitions and series reads leave them; the collector takes them)
+      breakdown-series.ts       reader behind GET /api/usage/breakdown/series: selection (identity,
+                               pool, tool), range, columnar answer, ETag, console topic revision;
+                               reads rollup files only, never scans
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked

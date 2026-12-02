@@ -765,6 +765,62 @@ export interface BreakdownResponse {
   pending?: boolean;
 }
 
+/** GET /api/usage/breakdown/series: day rows of the breakdown from the collector's daily rollups. Every figure is an ESTIMATE. */
+export type BreakdownSeriesState = "ready" | "building" | "missing";
+
+export interface BreakdownSeriesIdentity {
+  /** `<tool>.<name>` */
+  id: string;
+  tool: string;
+  identity: string;
+  state: BreakdownSeriesState;
+  generatedAt?: string;
+  filesRead?: number;
+  retired?: true;
+  /** Models with tokens and no list price; their tokens are not in costUsd. */
+  unpricedModels?: string[];
+}
+
+export interface BreakdownSeriesColumns {
+  /** Index into `days`; -1 is an undated event (all-time answers only). */
+  day: number[];
+  /** Index into `kinds`. */
+  kind: number[];
+  /** Index into `identities`; present when `group` keeps identity. */
+  identity?: number[];
+  /** Index into `names`; present when `group` keeps name. */
+  name?: number[];
+  /** Index into `models`; present when `group` keeps model. */
+  model?: number[];
+  calls: number[];
+  input: number[];
+  output: number[];
+  cacheRead: number[];
+  cacheWrite: number[];
+  /** ESTIMATED USD at chat list rates. */
+  costUsd: number[];
+}
+
+export interface BreakdownSeriesResponse {
+  estimate: true;
+  label: string;
+  attribution: string;
+  generatedAt?: string;
+  /** IANA zone the day keys were cut in. */
+  zone?: string;
+  range: { from: string | null; to: string | null };
+  identities: BreakdownSeriesIdentity[];
+  days: string[];
+  kinds: string[];
+  names: string[];
+  models: string[];
+  columns: BreakdownSeriesColumns;
+  rows: number;
+  totals: { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd: number };
+  /** False while any identity is not ready. */
+  complete: boolean;
+}
+
 /** One row of GET /api/usage/projects: a workspace's usage on one local day for one provider, identity and tool. */
 export interface UsageProjectRow {
   path: string;

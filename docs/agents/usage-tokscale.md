@@ -357,6 +357,35 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   isolated scan worker behind `/api/usage/breakdown` (60s server cache,
   240s child ceiling; a 12GB codex store needs minutes), and the CLI is
   `ais usage breakdown [identity] [--tool=] [--days=30] [--json]`.
+  **Daily rollup and series API (2026-12-02).** The per-query path
+  above stays for `ais usage breakdown` and `GET /api/usage/breakdown`. It
+  is NOT served from the rollup, on purpose: its answer has per-project rows,
+  `lastUsedAt` and `filesRead`, and its window cuts at an exact instant, none
+  of which a day-keyed sum can reproduce byte for byte. Its request queue,
+  cold keys and 15 minute key TTL stay until the CLI and the page read the
+  series (follow-up). The new path: `breakdown.ts` exports the attribution walk
+  (`attributeClaudeEvents`, `attributeCodexEvents` over an `AttributionSink`),
+  so the query accumulator and the daily accumulator share ONE rule.
+  `breakdown-projection-cache.ts` stores an optional `daily` block (zone plus
+  day, kind, name, model cells with calls and tokens) beside each file's
+  events, with no schema bump. `breakdown-daily.ts` sums those blocks into one
+  columnar rollup per identity (`<cache>/usage/breakdown-daily/<key>.json`,
+  atomic write) with a manifest of file fingerprints. Only a changed or new
+  file is parsed. A deleted file leaves the sum at the next refresh. Cost is
+  priced per (day, kind, name, model) cell at rollup time, an ESTIMATE like
+  everything else here. DAY KEYS follow the usage snapshot zone rule
+  (`usageDayZone()`: Tokscale's pinned `bucketTimezone`, else local); a zone
+  change recomputes from cached events. The collector refreshes every
+  non-retired claude and codex identity on each tick, before the old queue
+  drain, through `scanWorkerLimiter` (`refreshBreakdownRollups` in
+  `src/server/workers.ts`). A source-dirty event also leaves a coalesced
+  marker in `<root>/requests/` (`breakdown-rollup-requests.ts`), so the
+  changed identity is first in line. `breakdown-series.ts` is the reader behind
+  `GET /api/usage/breakdown/series`: rollup files only, never a scan. Junk
+  model ids fold under `(no model reported)` (`src/shared/model-id.ts`) in the
+  rollup as everywhere. Benchmark: `bun run scripts/bench-breakdown-rollup.ts
+  --dir=<scratch>` (500 files, 20 identities, 12 months); it is not part of
+  `bun test`.
   **Per-project rows (`projects`) follow a second, simpler rule:** each
   usage event's full tokens go to the project of its session cwd (claude:
   top-level `cwd` on the usage line; codex: `session_meta`/`turn_context`
