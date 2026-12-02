@@ -531,11 +531,11 @@ export function AddGatewayIdentityDialog({
   onClose,
 }: {
   registries: readonly RegistryDto[];
-  initialTool: ToolName;
+  initialTool: ToolName | "gemini";
   onClose: () => void;
 }) {
-  // Only a wrapped tool reaches this dialog (the page offers no add action on a read-only registry).
-  const [tool, setTool] = useState<ToolName>(initialTool);
+  // Claude, codex and gemini reach this dialog. A gemini account joins the derived agent-pool when it signs in, so it has no pool field.
+  const [tool, setTool] = useState<ToolName | "gemini">(initialTool);
   const registry = registries.find((r) => r.toolName === tool) ?? registries[0]!;
   const navigate = useNavigate();
   const invalidate = useInvalidateIdentities();
@@ -548,13 +548,15 @@ export function AddGatewayIdentityDialog({
   const [added, setAdded] = useState<string | null>(null);
 
   const input = { name, label, description, pool };
+  const gemini = tool === "gemini";
   const problem = addIdentityProblem(
-    input,
+    { ...input, pool: gemini ? "" : pool },
     registry.identities.map((i) => i.name),
+    tool,
   );
 
   const mutation = useMutation({
-    mutationFn: () => api.addGatewayIdentity(tool, addIdentityBody(input)),
+    mutationFn: () => api.addGatewayIdentity(tool, addIdentityBody({ ...input, pool: gemini ? "" : pool })),
     onSuccess: (result) => {
       invalidate();
       // The console picks the new entry up from the gateway store a few seconds later; look again then.
@@ -577,6 +579,7 @@ export function AddGatewayIdentityDialog({
                   {tool}/{added}
                 </span>{" "}
                 is in the gateway store. It has no login yet. Open its card and press Log in.
+                {gemini ? " After the Google sign-in it joins the agent-pool." : ""}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -596,7 +599,7 @@ export function AddGatewayIdentityDialog({
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>Add {tool} identity</DialogTitle>
+              <DialogTitle>{gemini ? "Add Gemini account" : `Add ${tool} identity`}</DialogTitle>
               <DialogDescription>
                 Adds a login slot to the gateway store. No file on this host changes. Sign it in
                 afterwards with Log in on its card.
@@ -617,7 +620,7 @@ export function AddGatewayIdentityDialog({
                   className="h-9 w-full rounded-md border bg-background px-2 text-sm"
                   value={tool}
                   onChange={(e) => {
-                    setTool(registries.find((r) => r.toolName === e.target.value)?.toolName as ToolName ?? initialTool);
+                    setTool(registries.find((r) => r.toolName === e.target.value)?.toolName ?? initialTool);
                     setPool("");
                   }}
                 >
@@ -658,6 +661,11 @@ export function AddGatewayIdentityDialog({
                 />
                 <p className="text-xs text-muted-foreground">Stored in the gateway store only.</p>
               </div>
+              {gemini ? (
+                <p className="text-xs text-muted-foreground sm:col-span-2">
+                  The account joins the agent-pool when it signs in with Google One AI.
+                </p>
+              ) : (
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="add-pool">Add to pool (optional)</Label>
                 <select
@@ -674,6 +682,7 @@ export function AddGatewayIdentityDialog({
                   ))}
                 </select>
               </div>
+              )}
               {name.trim() && problem ? (
                 <p className="text-xs text-destructive sm:col-span-2">{problem}</p>
               ) : null}

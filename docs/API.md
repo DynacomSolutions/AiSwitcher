@@ -440,8 +440,10 @@ The list holds one registry per wrapped tool, then one per gateway-only provider
 config, today `gemini`). A gateway-only registry has `"readOnly": true`, a `path` of the gateway member store folder and one identity
 per stored login (`configDir` is its member folder), then the derived pool `agent-pool` (an identity with `swapPool: {"accounts": [...]}`
 that lists the logins the gateway pool app `agents-gemini` offers; `configDir` is the registry `path`; it is not stored and holds no
-credential). No mutation below applies to it: the routes answer 404 for tool `gemini`.
-Sign-in is `POST /api/auth/login` with tool `gemini`.
+credential). No mutation below applies to it: the routes answer 404 for tool `gemini`. Gemini accounts are added in the Gemini account registry instead (see "Gemini accounts" under "Gateway identities").
+A registry account with no login
+is listed too (its `configDir` is the member folder it will use). Sign-in is `POST /api/auth/login` with tool `gemini`, for a
+name in that registry only.
 
 Mutations (all return the updated registry entry; body is JSON):
 
@@ -863,7 +865,7 @@ name that exists, active or revoked, and changes nothing. The same run happens a
 `PUT /api/gateway/pools/:tool/:pool/members/:member` adds an existing Claude or Codex identity by canonical name. It uses the console mutation guard and a version-checked registry write. Repeating it returns `changed: false` without a write. It neither creates a login nor changes the active account. A missing pool or member returns 404; retired, nested, Bedrock or disallowed members and concurrent edits return 409.
 
 `POST /api/gateway/identities/:tool` adds a login slot (an identity) for tool
-`claude` or `codex` through the gateway credential store. Body `{ name, label,
+`claude`, `codex` or `gemini` through the gateway credential store (for `gemini` see "Gemini accounts" below). Body `{ name, label,
 description?, pool? }`. `name` is a slug (lowercase letters, digits, single
 hyphens) that no identity name or alias uses. `description` (for example an
 email) stays in the store. `pool` names an existing swap pool of the tool: the
@@ -883,6 +885,21 @@ Answers 201 `{ tool, identity, pool?, registryVersion }`. Errors: 400 bad body
 or name, 404 no such pool or no registry in the store, 409 name taken or the
 row changed during the write (retry), 502 gateway store failed, 503 gateway
 admin or store key missing.
+
+#### Gemini accounts
+
+A Gemini (Google One AI, Antigravity) account is a name in the Gemini account registry. The registry is one row of the gateway
+credential store (path `.ais/gemini/identities.json`, kind `derived`). The console writes it over the gateway admin API with a version
+check. It is never a host file: a host mirror does not write it, and the host import does not carry it. Replica pods write the row into their own
+home, so the gateway and the console judge eligibility from the same list.
+
+- `POST /api/gateway/identities/gemini`, body `{ name, label, description? }`. The first call makes the row. Names that already hold a
+  login join the row first (migration, idempotent), so no pool member drops out. `name` follows the rule above. `agent-pool` (the name
+  of the derived pool) and a name or alias that the registry holds are refused, and so is a `pool` field: the account joins the
+  `agent-pool` when it signs in. Answers 201 `{ tool: "gemini", identity, registryVersion }`. The entry holds no credential.
+  Errors: 400 bad body, name, `agent-pool` or `pool`; 409 name taken or the row changed during the write (retry); 502, 503 as above.
+- Then `POST /api/auth/login` with tool `gemini` and the name starts the Google sign-in. After it the account is a member of the
+  `agent-pool`. `GET /api/auth` lists the account with state `missing` until it has a login.
 
 ### Models
 
@@ -1729,7 +1746,7 @@ works on a headless machine. Per tool:
   `precondition_failed`, `project_missing`, `exchange_failed`, `unreachable`,
   `store_failed`. Start answers 503 when the OAuth client is not configured
   (`AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET`), 404 for
-  an identity that is in no registry, and 409 for a retired identity, a swap
+  a name that is not in the Gemini account registry, and 409 for a retired account, a swap
   pool, or a flow that already runs for the identity. A completed flow sets
   `gateway.outcome` "adopted" (the store holds the login) or "error" (signed in
   but the store push failed; `note` says why). `GET /api/auth` adds one row per

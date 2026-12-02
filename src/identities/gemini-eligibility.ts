@@ -1,4 +1,5 @@
 import { stat } from "node:fs/promises";
+import { aisGeminiRegistryPath } from "../shared/ais-home.ts";
 import { isRetired } from "./retired.ts";
 import { isSwapPool } from "./pool/swap-pool.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "./store.ts";
@@ -7,11 +8,11 @@ import { CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, OPENCODE_CONFIG,
 /**
  * Which identity names may hold a Google One AI login (provider "gemini").
  *
- * There is no gemini registry: the login belongs to an account name that any tool registry may hold. The rule follows the
- * per-registry retirement of every other provider: retiring "work" in one registry does not retire "work" in another. A name is
- * usable when at least one registry holds it (by name or alias) as a live identity (not retired, not a swap pool). When every
- * registry that holds it has it retired, or as a pool, it is not usable. A name that no registry holds is "unknown": the identity was
- * deleted (every gateway replica imports all registries, so a live name is in at least one of them). An unknown name is excluded
+ * A Gemini account is a name in the Gemini account registry (`aisGeminiRegistryPath`, kept in the gateway credential store, added
+ * through the Console). It is never a name borrowed from the registry of a wrapped tool. The rule is the same one every provider
+ * uses, over the registries it is given: a name is usable when at least one registry holds it (by name or alias) as a live identity
+ * (not retired, not a swap pool). When every registry that holds it has it retired, or as a pool, it is not usable. A name that no
+ * registry holds is "unknown": the account was deleted (every replica reads the same row). An unknown name is excluded
  * whenever at least one registry file exists. Only when no registry file exists at all (a process that has no registries to judge by)
  * is it left alone, so a renewal is not refused for lack of a registry.
  */
@@ -22,8 +23,14 @@ export type GeminiEligibility =
   | { verdict: "pool" }
   | { verdict: "unknown" };
 
-/** The registry files of every tool, read at call time. */
-export const defaultGeminiRegistryPaths = (): string[] =>
+/** The Gemini account registry, read at call time. It is the only source of Gemini account names. */
+export const defaultGeminiRegistryPaths = (): string[] => [aisGeminiRegistryPath()];
+
+/**
+ * The registry files of every wrapped tool. Before the Gemini registry existed a Gemini name was judged by these. Only the migration
+ * (src/server/gemini-registry-migrate.ts) reads them, to carry the old verdict of each stored login into the new registry.
+ */
+export const legacyGeminiRegistryPaths = (): string[] =>
   [CLAUDE_CONFIG, CODEX_CONFIG, GROK_CONFIG, KIMI_CONFIG, ZAI_CONFIG, PI_CONFIG, OPENCODE_CONFIG].map((c) => c.identitiesJsonPath);
 
 /** Classifies `name` over the registry files. An unreadable registry is skipped (it can only make the answer "unknown"). */

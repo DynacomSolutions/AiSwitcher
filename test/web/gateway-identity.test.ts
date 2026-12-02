@@ -4,10 +4,17 @@ import { addIdentityBody, addIdentityProblem, canAddGatewayIdentity } from "../.
 const form = (over: Partial<Parameters<typeof addIdentityBody>[0]> = {}) => ({ name: "identity-a", label: "", description: "", pool: "", ...over });
 
 describe("add identity form", () => {
-  test("only claude and codex can be added through the gateway", () => {
+  test("only claude, codex and gemini can be added through the gateway", () => {
     expect(canAddGatewayIdentity("claude")).toBe(true);
     expect(canAddGatewayIdentity("codex")).toBe(true);
+    expect(canAddGatewayIdentity("gemini")).toBe(true);
     expect(canAddGatewayIdentity("grok")).toBe(false);
+  });
+
+  test("the Gemini form refuses agent-pool and a taken name", () => {
+    expect(addIdentityProblem(form({ name: "agent-pool" }), [], "gemini")).toContain("Gemini pool");
+    expect(addIdentityProblem(form({ name: "agent-pool" }), [], "claude")).toBeUndefined();
+    expect(addIdentityProblem(form({ name: "taken" }), ["taken"], "gemini")).toContain("already in use");
   });
 
   test("problems: empty, bad slug, taken name", () => {

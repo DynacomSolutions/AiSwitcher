@@ -310,7 +310,7 @@ export interface AddGatewayIdentityBody {
 }
 
 export interface AddGatewayIdentityResponse {
-  tool: "claude" | "codex";
+  tool: "claude" | "codex" | "gemini";
   identity: { name: string; label: string; description?: string; configDir: string };
   pool?: string;
   registryVersion: number;

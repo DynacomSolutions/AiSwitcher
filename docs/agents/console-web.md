@@ -187,7 +187,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   sync never puts the old account's token back. A 403 TOS_VIOLATION or 412 at sign-in writes `login-blocked.json` (see
   provider-first.md) and pushes it. `GET /api/auth` appends one `gemini` row per stored login, and per blocked identity with no
   login. A dead login, a login past its expiry and a blocked account read "expired" with a sign-in action and the reason in
-  `detail`. Retired identities and swap pools are not listed (`gemini-eligibility.ts`). The status is read from THIS host's
+  `detail`. Retired identities and swap pools are not listed (`gemini-eligibility.ts`). A Gemini registry account with no login has a `missing` row, so its card offers the sign-in. The status is read from THIS host's
   member-store copy (no gateway admin API call): it is as current as the store sync, so a stale copy can read "expired" while
   the gateway renews. A past-expiry row means: check `AIS_GEMINI_OAUTH_CLIENT_ID` and `AIS_GEMINI_OAUTH_CLIENT_SECRET` (or
   `~/.ais/config/gemini-oauth.json`) on the GATEWAY pods too, not only on the console host: the keep-alive cannot renew without
@@ -212,7 +212,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   (`retired`, `pool`, `unknown` or `unreadable`, from `classifyGeminiIdentity`) and only a real retirement also sets `retired`, so a
   failed registry read shows as "Unreadable", not "Retired" (`exclusionBadge` in `apps/web/src/lib/exclusion.ts`). The Breakdown
   page skips read-only registries (no breakdown source). A new gateway provider with no wrapper fails to compile until
-  it has a reader. `GATEWAY_IDENTITY_TOOLS`, `DB_SESSION_TOOLS` and `GATEWAY_REFRESH_TOOLS` stay wrapped-tool lists on purpose; each
+  it has a reader. Gemini accounts are added in the Console (`POST /api/gateway/identities/gemini`) into a registry that lives in the gateway store only
+  (`docs/agents/gateway.md`, "Gemini account registry"). `GATEWAY_IDENTITY_TOOLS` is `claude`, `codex` and `gemini` (a Gemini add has no pool field). `DB_SESSION_TOOLS` and `GATEWAY_REFRESH_TOOLS` stay wrapped-tool lists on purpose; each
   carries a comment that says why gemini is not in it. `GATEWAY_PROVIDERS` also feeds `GET /api/models` and the pool limits routes.
 
 ## Console image

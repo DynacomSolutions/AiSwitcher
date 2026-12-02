@@ -147,8 +147,8 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini">, ToolConfig> = {
 /**
  * The identity registry of a provider, as the gateway reads it.
  *
- * A wrapped tool has its `identities.json`. Gemini has no CLI and no registry file of its own: the console sign-in
- * (src/server/gemini-login.ts) checks the name against the AIS registries and stores the grant under
+ * A wrapped tool has its `identities.json`. Gemini has no CLI: the console sign-in
+ * (src/server/gemini-login.ts) checks the name against the Gemini account registry (a store row) and stores the grant under
  * `<member store>/gemini/<identity>/`. So the Gemini members are the folders that hold a grant, and this view is built from
  * them (one source: the folders the login writes). It holds no swap pool and no alias.
  */
