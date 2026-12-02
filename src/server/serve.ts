@@ -35,7 +35,8 @@ export interface ServeOptions {
    * `ais web stop`" — unchanged, explicit-daemon behaviour. Only a caller
    * that spawns the daemon IMPLICITLY on someone's behalf (see
    * cli/web.ts's ensureConsoleRunning) should ever pass this: it is what
-   * keeps a console daemon spawned as a side effect (e.g. a TUI launch) from outliving the session that incidentally needed
+   * keeps a console daemon spawned as a side effect (e.g. `ais herdr`'s
+   * overview panel) from outliving the session that incidentally needed
    * it, without the client having to track/kill a pid it may not even be
    * the sole user of (another consumer's own request resets the timer). */
   idleShutdownMs?: number;
@@ -214,8 +215,8 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   const lifecycle = new ServerLifecycle();
 
   // Tracks the last time ANY request hit this daemon, for idleShutdownMs
-  // below. Every request counts, from every consumer (WebUI, TUI, another
-  // client sharing this same daemon) - the
+  // below. Every request counts, from every consumer (WebUI, TUI, herdr's
+  // overview panel, another herdr session sharing this same daemon) - the
   // point is "is anything still using this console", not "did the caller
   // that spawned it exit".
   let lastActivityMs = Date.now();

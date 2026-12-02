@@ -2,7 +2,6 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { resolveRealBinary, MANAGED_REAL_BIN_DIR } from "../shared/resolve-binary.ts";
-import { resolveHerdrBinary } from "../shared/herdr-bin.ts";
 import { spawnCaptured, spawnCapturedBounded, type BoundedSpawnResult, type CapturedRunResult } from "../shared/exec.ts";
 import { BinaryResolutionError } from "../identities/errors.ts";
 import {
@@ -17,7 +16,6 @@ import {
 import type { ToolConfig } from "../identities/types.ts";
 import { cyan, dim, green, red, yellow } from "./colors.ts";
 import { spinnerChar, withLiveRender } from "./live.ts";
-import { insideHerdrPane } from "./herdr.ts";
 import { hasGeminiT3Instance, hasZaiT3Instance } from "../t3/instances/present.ts";
 import { AGY_VERSION, defaultAgyInstallDeps, installAgyRelease } from "./upgrade-agy.ts";
 import {
@@ -30,7 +28,6 @@ import {
   ZCODE_BINARY,
   ZCODE_CLI_VERSION,
 } from "./upgrade-zcode.ts";
-import { isAisLive } from "../shared/live-mode.ts";
 import {
   applyUpgradeEvent,
   createUpgradeRows,
@@ -242,17 +239,6 @@ export interface UpgradeDeps {
   shimExists(toolName: string): Promise<boolean>;
   which(command: string): string | null;
   resolve(binaryName: UpgradeCfg["realBinaryName"]): string;
-  /** herdr is not an AIS shim and has no installer spec: it rides the
-   * upgrade list ONLY when already installed (the resolver returns its
-   * path). Null = not installed = no row and never an install, so ais
-   * keeps out of herdr's "updates are independent" contract. */
-  herdrBinary?(): string | null;
-  /** True when this process runs inside a herdr pane (herdr sets HERDR_*
-   * env in its panes). `herdr update` refuses in that situation, so the
-   * runner pre-checks it and skips the row instead of counting a failure
-   * herdr's own contract guarantees. */
-  insideHerdr?(): boolean;
-  liveImage?(): boolean;
   /** Fully-captured installer run (see spawnCaptured): output is buffered
    * per tool and only surfaced on failure or in non-TTY failure reports,
    * never streamed into the live status list. */
@@ -447,9 +433,6 @@ function defaultDeps(log: (message: string) => void = console.log): UpgradeDeps 
     shimExists: async (toolName) => await Bun.file(join(SHIM_DIR, toolName)).exists(),
     which: (command) => Bun.which(command),
     resolve: (binaryName) => resolveRealBinary(binaryName),
-    herdrBinary: () => resolveHerdrBinary() ?? null,
-    insideHerdr: () => insideHerdrPane(process.env),
-    liveImage: () => isAisLive(),
     spawn: async (command, args) => await spawnCaptured(command, args, {}),
     capture: async (command, args) => await spawnCapturedBounded(command, args, {}, 10_000),
     managedBinaryExists: async (binaryName) =>
@@ -527,11 +510,6 @@ function describeVersionChange(before: string | undefined, after: string | undef
   return `${before} -> ${after}`;
 }
 
-/** Row id for herdr, which is not a ToolConfig and has no UpgradeSpec:
- * it rides the status list as its own row when (and only when) the binary
- * is already installed. */
-export const HERDR_UPGRADE_ID = "herdr";
-
 /** Probe a binary's --version and return the first semver it prints
  * ("herdr 0.8.2" -> "0.8.2", "2.1.268 (Claude Code)" -> "2.1.268"); any
  * failure is simply no version (the row then shows the generic "updated"
@@ -547,50 +525,6 @@ async function capturedBinaryVersion(
   } catch {
     return undefined;
   }
-}
-
-/** herdr update's own refusal while a herdr client is attached (verified
- * live: "update failed: run `herdr update` outside herdr after detaching
- * from the session"). Tolerant of the backtick quoting style. */
-const HERDR_ATTACHED_REFUSAL = /run [`"']?herdr update[`"']? outside herdr/i;
-
-/** Thrown when herdr's updater refuses because a herdr client is attached.
- * herdr's contract guarantees this outcome, so it is a skip, not a failure
- * — the pre-check (insideHerdr) normally catches it first; this is the
- * defensive net for any other attachment shape the env check misses. */
-export class HerdrAttachedError extends Error {
-  constructor() {
-    super("herdr update refused: herdr is running");
-    this.name = "HerdrAttachedError";
-  }
-}
-
-function herdrRefusedBecauseAttached(result: { stdout: string; stderr: string }): boolean {
-  return HERDR_ATTACHED_REFUSAL.test(`${result.stdout}\n${result.stderr}`);
-}
-
-/** herdr's own updater: `herdr update` (verified against herdr 0.8.2's
- * documented CLI; it has no --yes-style flag and never prompts). Output is
- * captured like every other installer child. */
-async function upgradeHerdr(
-  deps: UpgradeDeps,
-  herdr: string,
-  prefix: string,
-  log: (line: string) => void,
-): Promise<UpgradeInstallResult> {
-  const before = await capturedBinaryVersion(deps, herdr);
-  log(`${prefix} running ${cyan("herdr update")} (${herdr})`);
-  const update = await awaitUpgradeStep(deps.spawn(herdr, ["update"]), "herdr updater", log);
-  const cancelled = cancellationFor(update.exitCode);
-  if (cancelled) throw cancelled;
-  if (update.exitCode !== 0) {
-    if (herdrRefusedBecauseAttached(update)) throw new HerdrAttachedError();
-    throw new Error(`herdr update exited with code ${update.exitCode}`);
-  }
-  const after = await capturedBinaryVersion(deps, herdr);
-  if (!after) return { ok: true };
-  if (before === after) return { ok: true, detail: `already ${after}` };
-  return { ok: true, detail: describeVersionChange(before, after) };
 }
 
 async function runNativeFallback(spec: UpgradeSpec, deps: UpgradeDeps, prefix: string): Promise<UpgradeInstallResult> {
@@ -998,89 +932,7 @@ export async function runUpgradeWithDeps(
     }
   };
 
-  const herdrTask = async (): Promise<void> => {
-    const herdr = deps.herdrBinary?.() ?? null;
-    // Not installed: no row was seeded either (runUpgrade consults the same
-    // resolver), and AIS must never install herdr on its own.
-    if (!herdr) return;
-    const name = HERDR_UPGRADE_ID;
-    const skipDetail =
-      "skipped (herdr is running; detach and rerun ais upgrade, or run herdr update yourself)";
-    const skipHerdr = (logReason: string) => {
-      summary.skipped++;
-      deps.log(`${prefix} ${yellow(logReason)}`);
-      emit(hooks, { type: "skip", id: name, detail: skipDetail });
-    };
-    if (deps.liveImage?.()) {
-      summary.skipped++;
-      const detail = "skipped (herdr is managed by the live image)";
-      deps.log(`${prefix} herdr update skipped: herdr is managed by the live image`);
-      emit(hooks, { type: "skip", id: name, detail });
-      return;
-    }
-    // Pre-check: herdr's updater refuses while this process sits in a herdr
-    // pane (HERDR_* env), and that refusal is herdr's contract, not an
-    // upgrade failure. Skip before spawning anything.
-    if (deps.insideHerdr?.()) {
-      skipHerdr(
-        "herdr update skipped: herdr is running in this session (detach and rerun ais upgrade, or run herdr update yourself)",
-      );
-      return;
-    }
-    const logLines: string[] = [];
-    const spawned: CapturedRunResult[] = [];
-    const log = (line: string) => {
-      logLines.push(line);
-      deps.log(line);
-    };
-    const taskDeps: UpgradeDeps = {
-      ...deps,
-      log,
-      spawn: async (command, args) => {
-        const result = await deps.spawn(command, args);
-        spawned.push(result);
-        return result;
-      },
-    };
-    emit(hooks, { type: "start", id: name });
-    const startedAt = Date.now();
-    let outcome: { ok: boolean; detail?: string; reason?: string };
-    try {
-      const result = await upgradeHerdr(taskDeps, herdr, prefix, log);
-      outcome = { ok: result.ok, detail: result.detail };
-    } catch (err) {
-      if (err instanceof UpgradeCancelledError) {
-        cancellation = cancellation ?? err;
-        outcome = { ok: false, reason: "cancelled" };
-      } else if (err instanceof HerdrAttachedError) {
-        // Defensive net: the updater's own refusal if the env pre-check
-        // missed the attachment (same skip row, never a failed count).
-        skipHerdr(
-          "herdr update refused because herdr is running (detach and rerun ais upgrade, or run herdr update yourself)",
-        );
-        return;
-      } else {
-        outcome = { ok: false, reason: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    const elapsed = formatSeconds(Date.now() - startedAt);
-    if (outcome.ok) {
-      emit(hooks, { type: "finish", id: name, ok: true, detail: `${outcome.detail ?? "updated"} (${elapsed})` });
-      summary.checked++;
-    } else {
-      const reason = outcome.reason ?? "update failed";
-      emit(hooks, { type: "finish", id: name, ok: false, detail: `${reason} (${elapsed})` });
-      summary.failed++;
-      hooks.onFailure?.({
-        toolName: name,
-        reason,
-        logLines,
-        output: combineOutput(spawned),
-      });
-    }
-  };
-
-  await Promise.all([Promise.all(planned.filter((task) => !task.followerOf).map(runTask)), herdrTask()]);
+  await Promise.all(planned.filter((task) => !task.followerOf).map(runTask));
   if (cancellation) throw cancellation;
   return summary;
 }
@@ -1141,13 +993,7 @@ export async function runUpgrade(): Promise<void> {
   // or CI output falls back to plain sequential-style start/finish lines.
   const live = process.stdout.isTTY === true;
   const startedAt = Date.now();
-  // herdr only gets a row when it is already installed (same resolver the
-  // runner consults), matching the "only installed tools" spirit.
-  const herdrInstalled = resolveHerdrBinary() !== undefined;
-  let rows: UpgradeRow[] = createUpgradeRows([
-    ...UPGRADE_SPECS.map((spec) => spec.cfg.toolName),
-    ...(herdrInstalled ? [HERDR_UPGRADE_ID] : []),
-  ]);
+  let rows: UpgradeRow[] = createUpgradeRows(UPGRADE_SPECS.map((spec) => spec.cfg.toolName));
   const failures: UpgradeFailure[] = [];
 
   const run = () =>

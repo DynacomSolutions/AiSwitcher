@@ -5,8 +5,8 @@ import { createConsoleWarmRequest, idleCheckIntervalMs, isIdleTooLong } from "..
  * The idle-shutdown timer's decision logic, tested as a pure function
  * rather than by booting a real Bun.serve instance: the real path ends in
  * `process.exit(0)`, which is not something a test process can safely
- * trigger. See src/cli/web.ts for the plumbing that turns this on for an
- * implicitly spawned console daemon.
+ * trigger. See src/cli/herdr.ts and src/cli/web.ts for the plumbing that
+ * turns this on for a console daemon `ais herdr` spawns implicitly.
  */
 describe("isIdleTooLong", () => {
   test("false while inside the idle window", () => {
