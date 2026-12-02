@@ -30,9 +30,10 @@ import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
 import { accountKey, collectAccounts } from "../identities/account-info.ts";
 import { invalidateLimitsCache, runScanIsolated, scanTimeoutAboveTokscale } from "./workers.ts";
-import { loadGatewayModelUsage, loadGatewayUsage, loadGatewayUsageHistory, type GatewayModelUsageView, type GatewayUsageHistoryView, type GatewayUsageView } from "../gateway/usage-view.ts";
+import { loadGatewayModelUsage, loadGatewayUsage, loadGatewayUsageHistory, type PoolMembership, type GatewayModelUsageView, type GatewayUsageHistoryView, type GatewayUsageView } from "../gateway/usage-view.ts";
 import { loadGatewayLimits, mergeGatewayLimits, useClaudeResetViaGateway, useCodexResetViaGateway, type GatewayLimitsView } from "./gateway-limits.ts";
 import { GATEWAY_USAGE_WINDOW_DAYS, mergeGatewayUsageWithHistory, usageBucketZone } from "./gateway-usage.ts";
+import { buildUsageSeries, encodeUsageSeries, etagMatches, type UsageSeriesCube } from "./usage-series.ts";
 import * as gatewayApps from "./gateway-apps.ts";
 import { createGatewayAutoResetRequest, registerGatewayAutoReset, type GatewayAutoResetDeps } from "./gateway-auto-reset.ts";
 import { registerGatewayPoolReset } from "./gateway-pool-reset.ts";
@@ -106,6 +107,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   geminiLogins?: GeminiLoginManagerLike;
   /** Test seam for GET /api/local-models; defaults to the real discovery and probe. */
   localModels?: () => Promise<LocalModelsDto>;
+  /** Test seam for the pool names on GET /api/usage/series; defaults to the live pools of the registries. */
+  usagePools?: () => Promise<Map<string, PoolMembership[]>>;
   /** Test seam for GET /api/gateway/usage; defaults to the gateway admin API. */
   gatewayUsage?: (days: number) => Promise<GatewayUsageView>;
   /** The agent processes of this pod, attributed to logins. Default: the /proc scan (`server/agent-identity.ts`). */
@@ -221,21 +224,32 @@ async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string;
   return withRowAccounts(payload);
 }
 
-/** The host usage snapshot or the gateway ledger merged with imported history. */
-async function loadUsagePayload(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }): Promise<unknown> {
+/** The host usage snapshot or the gateway ledger merged with imported history, and the gateway view behind it (absent for a host scan). */
+async function loadUsageSources(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, byApp = false): Promise<{ payload: unknown; gateway?: GatewayModelUsageView }> {
   // With a gateway admin configured, everything comes from the gateway: the ledger plus the imported host history
   // for the days before the ledger. The host scan never runs. A failed gateway read is an honest 502, never host numbers.
-  const gateway = await (deps.gatewayModelUsage ?? (() => loadGatewayModelUsage(GATEWAY_USAGE_WINDOW_DAYS, { zone: usageBucketZone() })))().catch((): GatewayModelUsageView => ({ configured: true, rows: [], error: "admin unreachable" }));
+  const gateway = await (deps.gatewayModelUsage ?? (() => loadGatewayModelUsage(GATEWAY_USAGE_WINDOW_DAYS, { zone: usageBucketZone(), ...(byApp ? { byApp: true } : {}) })))().catch((): GatewayModelUsageView => ({ configured: true, rows: [], error: "admin unreachable" }));
   if (gateway.configured) {
     if (gateway.error) throw new HttpError(502, `gateway usage unavailable: ${gateway.error}`);
     const history = await (deps.gatewayUsageHistory ?? (() => loadGatewayUsageHistory()))().catch((): GatewayUsageHistoryView => ({ configured: true, rows: [], error: "admin unreachable" }));
     if (history.configured && history.error) throw new HttpError(502, `gateway usage history unavailable: ${history.error}`);
-    return mergeGatewayUsageWithHistory(gateway, history, filters);
+    return { payload: await mergeGatewayUsageWithHistory(gateway, history, filters), gateway };
   }
   // No gateway admin (local development): the host scan is the only source.
   const result = await runScanIsolated("usage", filters, scanTimeoutAboveTokscale(60_000));
   if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "usage scan failed");
-  return result.payload;
+  return { payload: result.payload };
+}
+
+async function loadUsagePayload(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }): Promise<unknown> {
+  return (await loadUsageSources(deps, filters)).payload;
+}
+
+/** The day cube behind GET /api/usage/series: the same sources and merge as /api/usage, with the gateway day rows per app. */
+async function loadUsageSeriesCube(deps: ConsoleAppDeps): Promise<UsageSeriesCube> {
+  const { payload, gateway } = await loadUsageSources(deps, {}, true);
+  const pools = await (deps.usagePools ?? (() => loadPoolsByProvider()))().catch(() => undefined);
+  return buildUsageSeries({ payload, ...(gateway ? { gateway } : {}), ...(pools ? { pools } : {}), zone: usageBucketZone() });
 }
 
 /** The widget panel service over the same engines the `/api/*` routes use. serve.ts creates one and shares it with the widgets listener. */
@@ -424,6 +438,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   const events = new ConsoleEvents({
     limits: { load: () => loadLimitsPayload(deps, {}, 45), intervalMs: 45_000 },
     usage: { load: () => loadUsagePayload(deps, {}), intervalMs: 60_000, pendingIntervalMs: 3_000 },
+    "usage-series": { load: () => loadUsageSeriesCube(deps), intervalMs: 60_000 },
     "pools-usage": { load: deps.poolsUsage ?? poolsUsage, intervalMs: 60_000 },
     "gateway-usage": { load: () => gatewayUsage(7), intervalMs: 60_000 },
     "usage-projects": { load: () => (deps.usageProjects ?? readUsageProjects)() ?? { pending: true, rows: [] }, intervalMs: 120_000, pendingIntervalMs: 5_000 },
@@ -456,6 +471,26 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
     };
     return c.json(filters.tool || filters.identity ? await loadUsagePayload(deps, filters) : await events.read("usage"));
+  });
+  // The day cube for exact client-side filters. Same cache and refresh path as /api/usage (topic usage-series), never a scan per request.
+  // Query: from, to (YYYY-MM-DD, inclusive, both optional). Strong ETag, 304 on If-None-Match, gzip when accepted.
+  app.get("/api/usage/series", async (c) => {
+    const day = (name: string): string | undefined => {
+      const v = queryValue(c, name);
+      if (v === undefined) return undefined;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) throw new HttpError(400, `${name} must be a day as YYYY-MM-DD`);
+      return v;
+    };
+    const from = day("from");
+    const to = day("to");
+    if (from !== undefined && to !== undefined && from > to) throw new HttpError(400, "from must not be after to");
+    const encoded = encodeUsageSeries((await events.read("usage-series")) as UsageSeriesCube, { ...(from ? { from } : {}), ...(to ? { to } : {}) });
+    const headers: Record<string, string> = { ETag: encoded.etag, "Cache-Control": "private, no-cache", Vary: "Accept-Encoding" };
+    if (etagMatches(c.req.header("if-none-match"), encoded.etag)) return new Response(null, { status: 304, headers });
+    headers["Content-Type"] = "application/json; charset=utf-8";
+    const gzip = /\bgzip\b/i.test(c.req.header("accept-encoding") ?? "");
+    if (gzip) headers["Content-Encoding"] = "gzip";
+    return new Response(gzip ? encoded.gzip : encoded.body, { status: 200, headers });
   });
   // Per-app gateway tokens from the admin API; "configured: false" when this
   // process has no admin URL and token, so the console can hide the section.

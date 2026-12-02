@@ -17,7 +17,7 @@ import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
 import { bodyHasNoSessionLimit, redactUsageBody } from "../identities/claude-usage-api.ts";
 import type { PoolUsage } from "../identities/pool/adapter.ts";
-import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
+import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
@@ -862,8 +862,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
     const tz = c.req.query("tz") ?? "UTC";
     if (!TOKSCALE_TIME_ZONE_NAMES.has(tz) && tz !== "UTC") return err(400, "tz must be an IANA time zone name");
-    const rows = (await store.usageByModelDaily(win.since, win.until, tz)).filter((r) => provider === undefined || r.provider === provider);
-    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, days: rows });
+    // `by=app` keeps the keys apart (each row names its app and the app group). Without it apps are summed, as before.
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "app") return err(400, "by must be app");
+    const byApp = by === "app";
+    const found = (await store.usageByModelDaily(win.since, win.until, tz, byApp)).filter((r) => provider === undefined || r.provider === provider);
+    const consumers = byApp ? new Map((await read.listApps()).map((a) => [a.name, appConsumer(a)])) : undefined;
+    const rows = consumers ? found.map((r) => (r.app === undefined ? r : { ...r, consumer: consumers.get(r.app) ?? consumerOf(r.app, r.provider) })) : found;
+    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), tz, ...(byApp ? { by: "app" } : {}), days: rows });
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

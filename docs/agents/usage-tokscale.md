@@ -462,3 +462,26 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
 ## Placeholder model ids
 
 `src/shared/model-id.ts` holds the one check, `isReportableModel`. Placeholder ids are empty, `unknown`, `<synthetic>` (Claude Code's locally made messages) and any id wholly in angle brackets. A row with such an id and real tokens or cost is folded under `(no model reported)`, so every total stays equal. The web model filters leave that label out. A placeholder row with no tokens and no cost is dropped. The check applies in `reportEntriesFromMessages`, `parseEntries`, `providerReportsFromTokscale`, the gateway merge, the breakdown tallies, the pricing model lists and the Claude session indexer.
+
+- **Usage day cube, `GET /api/usage/series` (2 Dec 2026, `src/server/usage-series.ts`).** The Usage page filters on the
+  client, so it needs one data shape with day x provider x identity x pool x app x consumer x model x source. Read this
+  before changing it.
+  - **Real grain of each source.** Gateway ledger: day x provider x identity x model (admin `/usage/models/daily`), and
+    x app with `by=app` (the console asks for it; an older admin ignores it and the cube then has `app` null, flagged by
+    `gatewayAppGrain: false`). Host transcripts and imported host history: day x provider x identity only
+    (`dailyTotals`). The host has per-model TOTALS but no per-day model split, so host rows keep `model` null. The old
+    splice (`spliceHostWithGateway`) scales pre-coverage model entries by a day ratio; the cube never does that, because
+    a filter must be exact, not proportional.
+  - **No double count.** The cube is built from the merged `/api/usage` payload (`mergeGatewayUsageWithHistory` or the host
+    scan) and the same gateway view behind it. The merge already cuts each provider and identity at its first gateway day.
+    The cube follows that cut: a day with gateway rows takes them from the gateway, any other day is a host row. So the
+    sum of the cube equals `dailyTotals` of `/api/usage` per provider and identity, tested in `test/server/usage-series.test.ts`.
+    Reuse this rule. Do not read the host or the ledger a second time for the cube.
+  - **Estimates and real spend.** Rows carry `costKind`. The cube holds estimates only. Real spend (`realCost`, Bedrock)
+    never enters it, and a client never adds the two kinds.
+  - **Models.** Ids pass through `src/shared/model-id.ts` (`reportableModelOrLabel`). Junk ids fold under the fixed label
+    and `noModelLabel` names it in the response. A model filter leaves it out (`modelOptions`).
+  - **Cache and size.** Topic `usage-series` in `ConsoleEvents` (60 s), strong ETag from the data (not `generatedAt`),
+    gzip on request. Above 200,000 rows for all time, days older than 180 days go out at week grain, and `segments` says so.
+  - **Client helper.** `apps/web/src/lib/usage-cube.ts` decodes the columns and filters, buckets and totals them. It
+    imports no React, so the root typecheck and `test/web/usage-cube.test.ts` run without the web dependencies.
