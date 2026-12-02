@@ -528,9 +528,12 @@ Rows are newest first. The log is append-only and never pruned.
 Only resets that go through the gateway write a row. The local console with no gateway admin writes none.
 The console checks the query, then asks the gateway admin API (`GET /reset-log`). `configured` is `true` when it asked the gateway.
 Without a gateway admin it answers an empty page with `configured: false`, and the web page says that the log is unavailable.
-Query keys (all optional): `identity`, `provider` (`claude`, `codex`), `trigger` (`manual`, `auto`), `outcome` (`reset`, `no_credit`, `already_redeemed`, `rejected`, `error`),
+Query keys (all optional): `identity`, `account`, `provider` (`claude`, `codex`), `trigger` (`manual`, `auto`), `outcome` (`reset`, `no_credit`, `already_redeemed`, `rejected`, `error`),
 `from` and `to` (ISO date or date-time; both inclusive, and a date-only `to` ends at the end of that day, UTC), `limit` (default 100; a larger value is cut to 500) and `before` (the opaque cursor from `nextBefore`).
 The web page sends the dates as ICT (UTC+07:00) day bounds: `from` is `<date>T00:00:00+07:00` and `to` is `<date>T23:59:59.999+07:00`. Its URL keeps `YYYY-MM-DD`.
+`identity`, `account`, `provider`, `trigger` and `outcome` take a comma list (at most 64 items). A row matches when it equals any item of a list. Different keys combine with AND.
+The server sorts a list and drops repeats and empty items. An empty list is no filter. One bad item answers 400 for the whole list.
+`identity` holds bare identity names. `account` holds `<provider>.<identity>` tokens, for an identity name that two providers share. The web page sends a pool as the `account` tokens of its members.
 A bad value answers 400. The web page polls the first page only (see the polling table).
 
 ```json

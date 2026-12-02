@@ -9,7 +9,7 @@ export interface GatewayResetLogDeps {
 }
 
 /** The query keys that the console passes to the gateway. Any other key is dropped. */
-const QUERY_KEYS = ["identity", "provider", "trigger", "outcome", "from", "to", "limit", "before"] as const;
+const QUERY_KEYS = ["identity", "account", "provider", "trigger", "outcome", "from", "to", "limit", "before"] as const;
 
 /**
  * GET /api/logs/resets: the reset log of the gateway (every reset attempt, newest first).
