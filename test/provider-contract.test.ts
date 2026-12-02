@@ -184,7 +184,7 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return namedOrNoList("src/gateway/admin-sessions.ts", p) ? yes("generic over the session rows") : no("a provider list without it");
     case "page-auth": {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
-      return wrapped || has("apps/web/src/pages/auth.tsx", `api.startLogin("${p}"`) ? yes("Auth page row") : no("no Auth page row");
+      return wrapped || has("apps/web/src/features/accounts/account-actions.tsx", `useStartLogin("${p}"`) ? yes("Auth page row") : no("no Auth page row");
     }
     case "browser":
       return browserCell(p, BROWSER_CLIENTS[p], p in BROWSER_REGISTRIES);

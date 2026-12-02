@@ -1,4 +1,4 @@
-// End-to-end: the Reset log page and the Limits links to it, in the built WebUI, driven in real Chromium over CDP.
+// End-to-end: the Reset log page and the links to it from the Identities page, in the built WebUI, driven in real Chromium over CDP.
 //
 // Not picked up by plain `bun test` (the file name has no .test. part). Run from the repo root with:
 //   (cd apps/web && pnpm install --frozen-lockfile && pnpm build) && bun test ./apps/web/test/reset-log.e2e.ts
@@ -7,7 +7,7 @@
 // No daemon runs here. A small static server serves apps/web/dist with the single-page fallback and answers the few
 // API routes with synthetic data, and it records every request to /api/logs/resets. The page must show the rows, load the
 // next page with the cursor, write every filter to the URL with history replace, rebuild the view from a URL alone, drop
-// invalid values, redirect /logs, and the Limits page must link each identity to its filtered log.
+// invalid values, redirect /logs, and the Identities page must link each identity to its filtered log.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -107,6 +107,12 @@ async function serve(req: Request): Promise<Response> {
   }
   if (url.pathname === "/api/limits") return json(LIMITS);
   if (url.pathname === "/api/limits/auto-reset") return json({ configured: false });
+  // The Identities page also reads these. Empty answers keep it from waiting on a failed read.
+  if (url.pathname === "/api/identities") return json({ registries: [] });
+  if (url.pathname === "/api/auth") return json({ entries: [] });
+  if (url.pathname === "/api/auth/refresh") return json({ results: [], rows: [], gateway: { state: "ok" } });
+  if (url.pathname === "/api/pools/usage") return json({ todayKey: "2026-01-02", weekStartKey: "2025-12-27", pools: [], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } });
+  if (url.pathname === "/api/usage") return json({ results: [], generatedAt: iso(0), cached: true });
   if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
   if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
   const file = normalize(join(distDir, url.pathname));
@@ -319,7 +325,7 @@ describe("Reset log page", () => {
   }, 60_000);
 
   test("the main navigation has a Logs entry, and Back and Forward restore the filtered view", async () => {
-    await open("/limits", null);
+    await open("/identities", null);
     expect(await page.eval<string>(`document.querySelector('nav[aria-label=Main] a[href="/logs"]').textContent.trim()`)).toBe("Logs");
     await clickAt(`document.querySelector('nav[aria-label=Main] a[href="/logs"]')`);
     await waitFor("the log page", 10_000, async () => (await pathname()) === "/logs/resets" && (await rowIds()).length === 3);
@@ -327,7 +333,7 @@ describe("Reset log page", () => {
     await choose("Identity", B);
     await waitFor("the filter", 5_000, async () => (await search()) === `?identity=${B}`);
     await page.eval("history.back()");
-    await waitFor("the Limits page", 5_000, async () => (await pathname()) === "/limits");
+    await waitFor("the Identities page", 5_000, async () => (await pathname()) === "/identities");
     await page.eval("history.forward()");
     await waitFor("the log page again", 5_000, async () => (await pathname()) === "/logs/resets");
     expect(await search()).toBe(`?identity=${B}`);
@@ -420,8 +426,9 @@ describe("Reset log page", () => {
   }
 });
 
-describe("Limits page links to the reset log", () => {
+describe("Identities page links to the reset log", () => {
   test("each identity card has a Reset log link filtered by that identity", async () => {
+    // The old Limits address redirects to the provider filter of the Identities page.
     await open("/limits/anthropic", null);
     await waitFor("the cards", 20_000, async () => page.eval<boolean>(`!!document.querySelector('a[aria-label="Reset log for ${A}"]')`));
     const hrefs = await page.eval<Record<string, string | null>>(`Object.fromEntries([${JSON.stringify(A)}, ${JSON.stringify(B)}].map(n => [n, document.querySelector('a[aria-label="Reset log for ' + n + '"]')?.getAttribute('href') ?? null]))`);
@@ -437,6 +444,6 @@ describe("Limits page links to the reset log", () => {
     expect(requests).toEqual([`?identity=${B}&limit=50`]);
     expect(await selectText("Identity")).toBe(B);
     await page.eval("history.back()");
-    await waitFor("the Limits page", 5_000, async () => (await pathname()) === "/limits/anthropic");
+    await waitFor("the Identities page", 5_000, async () => (await pathname()) === "/identities" && (await search()) === "?provider=claude");
   }, 60_000);
 });

@@ -611,7 +611,7 @@ needs `tool=claude` (otherwise 400), skips the shared 45 second event cache and 
 answer never carries `providerBody`, and no web page shows it.
 
 A Claude row has `noSessionLimit: true` when the provider body shows no 5-hour window (`five_hour` is null or missing, and `limits[]` has no
-`session` entry). The Limits page then shows a `session (5h)` row with the text "No session limit on this plan" and no percentage. The row
+`session` entry). The Identities page then shows a `session (5h)` row with the text "No session limit on this plan" and no percentage. The row
 adds no entry to `windows[]`. An older gateway sends no body, so the flag is absent.
 
 When the gateway admin API is configured (`AIS_GATEWAY_ADMIN_URL` and
@@ -796,9 +796,10 @@ The pool must fall below 90% before a new crossing. `AIS_RESET_PUSH=0` also
 turns off these pool alerts.
 
 An alert carries the `Use reset` and `Dismiss` actions. `Dismiss` closes the
-notification. `Use reset` opens `/limits/pools/:tool/:pool?reset=1`.
+notification. `Use reset` opens `/limits/pools/:tool/:pool?reset=1`, which the WebUI redirects to
+`/identities/pools/:tool/:pool?reset=1`.
 A notification tap opens the same review on iOS Home Screen installations.
-The pool page shows the `Review reset` button only when the review says
+The pool detail page shows the `Review reset` button only when the review says
 `available`. `?reset=1` on a pool with no available reset opens no dialog:
 the page removes the parameter (history replace) and shows "No reset is
 available for this pool." After a failed review the page shows the error
@@ -873,7 +874,7 @@ The route reads the tool's registry row from the store over the gateway admin
 API (`/store/files`), adds the entry, and writes the row back with the version
 check. It writes no host identity file and no host login file. The gateway and
 console pick the entry up from the store on their own. Sign it in afterwards
-with Login on the Auth page. It needs `AIS_GATEWAY_ADMIN_URL`,
+with Log in on its card of the Identities page. It needs `AIS_GATEWAY_ADMIN_URL`,
 `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` (environment or
 `~/.secrets`).
 

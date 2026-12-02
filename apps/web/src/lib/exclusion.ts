@@ -1,4 +1,4 @@
-import type { Identity } from "@/types/api";
+import type { Identity } from "../types/api";
 
 /** The badge of an identity that is left out of selection: a retirement, or one of the reasons a gateway-only login is excluded. */
 export interface ExclusionBadge {

@@ -79,7 +79,7 @@ tokens cannot be shown: the gateway keeps only prefixes and hashes.
   specific account.
 - `--pool` lets the gateway pick among the provider's swap pool members by headroom. The
   members are the allowed accounts of the provider's swap pools in the registry (the pool
-  `ais swap` and the limits page show), never every login the gateway holds: an account
+  `ais swap` and the Identities page show), never every login the gateway holds: an account
   kept for its own threads (a pinned `t3-claude-<id>` app) stays out unless a swap pool
   lists it. A registry with no swap pool uses every real login that is not retired.
   The app follows the live pool: a new member is used at once. There is no member list, and
@@ -684,7 +684,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   claude and codex `refreshIdentityOAuthGrant` path, so a refresh token never forks. The leader keep-alive (`gemini-renewal.ts`) is the
   only other caller. A refresh that fails while the old token still has over 30 seconds left serves the old token. A missing grant
   or `invalid_grant` (`login_dead`, the revoked marker) is `login-dead`: the client gets a 502 that says to sign in again on the
-  console Auth page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, blocked, failed).
+  console Identities page. Request-time refreshes count in `ais_gateway_refresh_total{provider="gemini"}` (refreshed, shared, dead, blocked, failed).
 - **Google block (hard stop).** A refresh answered 403 TOS_VIOLATION or 412 (`ensureFreshGeminiGrant` writes `login-blocked.json` first), or
   a Code Assist call answered with a suspension (`isGeminiSuspension` on the 403 or 412 body, then `CredentialCache.markBlocked` writes the same
   marker at once), makes the member `login-blocked`: no retry, no refresh, no later upstream call for it, the pool skips it at once
@@ -789,7 +789,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   - *Call headers and refusals.* The summary request sends the CLI `User-Agent`, bearer token, JSON content type and gzip encoding.
     The gateway reads up to 64 KiB from an error body. The public error and `gemini-quota-summary-refused` log use reviewed status
     and reason codes. The `gemini-quota-refused-details` log adds reviewed reason codes and numeric quota durations.
-    A missing scope adds the fixed instruction to sign in again on the console Auth page.
+    A missing scope adds the fixed instruction to sign in again on the console Identities page.
     The account validation error is `Google refused the quota read (HTTP 403 VALIDATION_REQUIRED)`.
     Logs and quota errors omit provider text, account IDs and links.
     A client call still receives the original Google response.
@@ -798,7 +798,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     so a full third-party window never stops a Gemini request and the reverse. The reading has no `maxUtilization` for that reason, and its status follows the Gemini windows when they exist.
   - *Read-out.* `ais limits` shows a "Google One AI" provider section (`src/cli/limits/gemini-limits.ts`: the gateway admin `GET /limits?provider=gemini`
     only, as there is no wrapper or registry; `--tool=gemini` selects it; without a gateway admin there is no row unless `--tool=gemini` asks).
-    The console Limits page shows two Gemini quota rows per identity in the "google" tab.
+    The console Identities page shows two Gemini quota rows on each gemini card.
     Each available row shows a whole percent and a popover with two decimal places.
     An absent Gemini window shows "Unavailable". Third-party windows stay in the API and CLI.
     The page also shows the credit balance, holds and errors that the gateway reports.
@@ -870,7 +870,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     `model_capacity:backoff`, `upstream_suspended`, `upstream_validation_required`, `credential:login-dead`, `credential:login-blocked`, `no-headroom:exhausted`. The client
     always gets a Gemini-shaped error (`{error:{code,status,message}}`) with an "AIS gateway" message for the gateway's own answers. The
     limits row of `GET /limits` carries `holds` (`kind` rate, quota or model_capacity, `until`, `reason`, `model`, `family` for a quota hold, `replica`), `loginRevoked`, and
-    the failure text of a failed read; a blocked login also shows on the console Auth page (row 24.422).
+    the failure text of a failed read; a blocked login also shows on the console Identities page (row 24.422).
 ### Gemini fixed vendor API surface (30 Nov 2026)
 
 Owner decision (30 Nov 2026): Gemini model API calls use the AIS base URL. Everything else goes direct. The pods hold no proxy
@@ -1473,7 +1473,7 @@ ais gateway auto-reset set pool <pool-name> on|off [--provider codex|claude]
 ```
 
 The commands use `AIS_GATEWAY_ADMIN_URL` and `AIS_GATEWAY_ADMIN_TOKEN`. Add `--provider` when two providers use one pool name.
-The console has the control on each pool card of the Limits page. `ais limits` shows the pool settings and the last claims.
+The console has the control on each pool of the Identities page. `ais limits` shows the pool settings and the last claims.
 
 The gateway spends a reset only when all of these are true:
 - The pool setting is on for the provider of the request.
@@ -1890,7 +1890,7 @@ CLIProxyAPI's refresh journal):
   maps both forms onto the row's `plan` display label (`mapGatewayLimitRow`).
   The reads come from the same 45 s cache the proxy selects on: a request never waits on a fresh fetch
   and never refreshes a token. An identity with no reading yet answers `status: "unavailable"` and fills
-  in behind. The console Limits page merges these rows over its host scan (`src/server/gateway-limits.ts`).
+  in behind. The console Identities page merges these rows over its host scan (`src/server/gateway-limits.ts`).
 
 ## Credential store and replicas
 

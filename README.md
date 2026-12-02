@@ -625,8 +625,9 @@ one API:
 
 - **Web**: `ais web start` runs a loopback-only HTTP server (default port
   47129) and serves the shadcn/ui dashboard from `apps/web/dist`. Pages:
-  dashboard with live agent processes, identity editing, rate limits, token
-  usage, resumable sessions, auth status and fixes, and a config-file editor
+  dashboard with live agent processes, one Identities page (identity editing, rate limits, login status
+  and renewal, pools and automatic reset, per provider, per identity or per pool), token
+  usage, resumable sessions, and a config-file editor
   for skills/agents/hooks/rules/memory inside whitelisted roots. Every page
   live-polls; nothing is a stale snapshot. The WebUI installs as a PWA
   (browser menu "Install AIS Console", or "Add to Home Screen" on mobile) on
