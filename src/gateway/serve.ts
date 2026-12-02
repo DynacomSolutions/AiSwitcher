@@ -1401,6 +1401,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     readStore: inner,
     adminToken: opts.adminToken,
     now,
+    devicePair: { ...(process.env.AIS_GATEWAY_PAIR_PROXY_URL?.trim() ? { proxyUrl: process.env.AIS_GATEWAY_PAIR_PROXY_URL.trim() } : {}) },
     ...(opts.instances ? { instances: { namespaces: opts.instances.namespaces, log: (line: string) => console.info(line) } } : {}),
     renewal: () => buildRenewalReport({ tools: GATEWAY_REFRESH_TOOLS, accounts: renewalAccounts, summary: () => refreshBackend.summary?.() ?? Promise.resolve([]), isRevoked: (tool, name, fingerprint) => fingerprint !== undefined && deadLogins.get(`${tool}/${name}`)?.fingerprint === fingerprint, now }),
     ...(homeStore

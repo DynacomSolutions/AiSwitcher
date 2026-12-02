@@ -1,7 +1,7 @@
 {
   "name": "ai-profile-switcher",
   "type": "module",
-  "version": "0.5.176",
+  "version": "0.5.177",
   "scripts": {
     "test": "bun test",
     "test:e2e": "bun test ./apps/chrome-extension/test/e2e/extension.e2e.ts ./apps/chrome-extension/test/e2e/chat.e2e.ts",
@@ -37,6 +37,7 @@
     "@clack/prompts": "^1.0.0",
     "age-encryption": "0.3.1",
     "hono": "^4.13.5",
-    "smol-toml": "^1.8.0"
+    "smol-toml": "^1.8.0",
+    "uqr": "0.1.3"
   }
 }

@@ -1,5 +1,6 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
+import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 
@@ -279,6 +280,26 @@ export class CachedGatewayStore implements GatewayStore {
     );
   }
 
+  async capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void> {
+    await this.inner.capDeviceTokens(filter, at);
+    for (const [app, list] of [...this.tokens]) {
+      if (filter.app !== undefined && app !== filter.app) continue;
+      const hit = (t: TokenRecord): boolean => t.device !== undefined && (filter.device === undefined || t.device === filter.device) && (t.expiresAt === undefined || Date.parse(t.expiresAt) > Date.parse(at));
+      if (!list.some(hit)) continue;
+      this.bump(app);
+      this.tokens.set(app, list.map((t) => (hit(t) ? { ...t, expiresAt: at } : t)));
+    }
+  }
+
+  async pruneDeviceTokens(app: string, before: string): Promise<void> {
+    await this.inner.pruneDeviceTokens(app, before);
+    this.bump(app);
+    this.tokens.set(
+      app,
+      (this.tokens.get(app) ?? []).filter((t) => !(t.device !== undefined && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before))),
+    );
+  }
+
   async revokeApp(name: string): Promise<void> {
     await this.inner.revokeApp(name);
     this.bump(name);
@@ -411,5 +432,57 @@ export class CachedGatewayStore implements GatewayStore {
 
   revokeAgentTokens(identity: string, provider?: string): Promise<void> {
     return this.inner.revokeAgentTokens(identity, provider);
+  }
+
+  putDeviceBinding(b: DeviceBinding): Promise<void> {
+    return this.inner.putDeviceBinding(b);
+  }
+
+  getDeviceBinding(name: string): Promise<DeviceBinding | undefined> {
+    return this.inner.getDeviceBinding(name);
+  }
+
+  deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined> {
+    return this.inner.deviceBindingByPrefix(prefix);
+  }
+
+  listDeviceBindings(): Promise<DeviceBinding[]> {
+    return this.inner.listDeviceBindings();
+  }
+
+  revokeDeviceBinding(name: string): Promise<void> {
+    return this.inner.revokeDeviceBinding(name);
+  }
+
+  touchDeviceBinding(name: string, at: string): Promise<void> {
+    return this.inner.touchDeviceBinding(name, at);
+  }
+
+  putDevicePairing(p: DevicePairing): Promise<void> {
+    return this.inner.putDevicePairing(p);
+  }
+
+  getDevicePairing(id: string): Promise<DevicePairing | undefined> {
+    return this.inner.getDevicePairing(id);
+  }
+
+  approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean> {
+    return this.inner.approveDevicePairing(id, binding, sealed, now);
+  }
+
+  claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined> {
+    return this.inner.claimDevicePairing(id, now);
+  }
+
+  deleteDevicePairing(id: string): Promise<void> {
+    return this.inner.deleteDevicePairing(id);
+  }
+
+  deleteExpiredDevicePairings(now: Date): Promise<string[]> {
+    return this.inner.deleteExpiredDevicePairings(now);
+  }
+
+  countDevicePairings(): Promise<number> {
+    return this.inner.countDevicePairings();
   }
 }

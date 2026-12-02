@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { AppRevokedError, revokedMessage, type GatewayStore } from "./store.ts";
 import { registerBrowserAdmin } from "./browser/admin.ts";
+import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
 import { registerSessionsAdmin, type SessionsAdminDeps } from "./admin-sessions.ts";
@@ -43,7 +44,7 @@ export const LIMITS_PROVIDERS: readonly GatewayProvider[] = ["claude", "codex", 
 /** Providers with a Gateway usage reader. Other providers must not replace host-derived rows with empty Gateway data. */
 const STYLES: readonly ApiStyle[] = ["anthropic", "openai", "gemini"];
 /** Paths the proxy port answers itself; an app of this name could never be reached. */
-const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser"]);
+const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser", "api", "pair", "device"]);
 /** A DNS-1123 label: the name becomes a URL path segment and may become a Kubernetes label. */
 const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** Providers that speak one API style only; the others (kimi, zai) offer both. */
@@ -76,7 +77,9 @@ export interface AdminDeps {
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
   favourites?(): FavouritesService | undefined;
-  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest">;
+  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair">;
+  /** Device pairing (src/gateway/device/admin.ts): the proxy URL that goes into a grant, the LAN policy and test hooks. Absent fields use the environment. */
+  devicePair?: Pick<DeviceAdminDeps, "proxyUrl" | "lanPolicy" | "fetch">;
   /**
    * The t3-instances scope (instances-token.ts): a derived read-only token that lists apps in a reduced view and hands out one
    * derived app token per active app. `namespaces` limits which apps get a token. Absent: the scope is off. `log` gets one JSON line per token read.
@@ -393,6 +396,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
   hono.onError(() => err(503, "store unavailable"));
   registerBrowserAdmin(hono, { store, now: deps.now, ...(deps.browserHub ? { hub: deps.browserHub } : {}), ...(deps.onBindingRevoked ? { onBindingRevoked: deps.onBindingRevoked } : {}), ...(deps.browserPoolMembers ? { browserPoolMembers: deps.browserPoolMembers } : {}), ...(deps.browserIdentityExists ? { browserIdentityExists: deps.browserIdentityExists } : {}) });
 
+  registerDeviceAdmin(hono, { store, now: deps.now, ...(deps.metrics ? { metrics: deps.metrics } : {}), ...deps.devicePair });
+
   registerStoreAdmin(hono, deps.storeAdmin, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
   if (deps.poolReset) registerPoolResetAdmin(hono, deps.poolReset, LIMITS_PROVIDERS);
   registerFavouritesAdmin(hono, deps.favourites, err, deps.metrics);
@@ -674,7 +679,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     await store.pruneMarkedTokens(name, INSTANCE_PREFIX_MARK, deps.now().toISOString());
     const records = await read.tokensFor(name);
     // One token per app, rotation generation and window. An app rotation changes the generation (the number of the app's own tokens) and caps the minted tokens at its overlap.
-    const generation = records.filter((r) => !isInstancePrefix(r.prefix)).length;
+    const generation = records.filter((r) => !isInstancePrefix(r.prefix) && r.device === undefined).length;
     const t = instanceAppToken(deps.adminToken, name, generation, window);
     const found = records.some((r) => r.prefix === t.prefix && r.hash === t.hash);
     if (!found) {
@@ -772,6 +777,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // The store refuses the new token for a revoked app.
     await store.expireTokens(name, previousExpiresAt);
     await store.capMarkedTokens(name, INSTANCE_PREFIX_MARK, previousExpiresAt);
+    // Device-minted tokens end with the overlap too. A paired device keeps its binding and may mint a fresh token afterwards; revoke the device to stop that.
+    await store.capDeviceTokens({ app: name }, previousExpiresAt);
     const t = generateToken();
     try {
       await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: now.toISOString() });

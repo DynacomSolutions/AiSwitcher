@@ -13,6 +13,7 @@ import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { consumerOf, type UsageRow } from "../../src/gateway/types.ts";
 import { generateToken, verifyToken } from "../../src/gateway/tokens.ts";
 import { browserStoreContract } from "./browser-store-contract.ts";
+import { deviceStoreContract } from "./device-store-contract.ts";
 import { storeContract } from "./store-contract.ts";
 
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
@@ -70,7 +71,7 @@ if (!url && process.env.CI && !optOut) {
     const sql = new SQL(url as string);
     try {
       // One statement per table: TimescaleDB refuses to drop a hypertable together with other objects.
-      for (const t of ["browser_tokens", "browser_pairings", "browser_agent_tokens", "browser_bindings"]) {
+      for (const t of ["device_pairings", "device_bindings", "browser_tokens", "browser_pairings", "browser_agent_tokens", "browser_bindings"]) {
         await sql.unsafe(`DROP TABLE IF EXISTS ${t} CASCADE`);
       }
       await sql`DROP TABLE IF EXISTS gateway_chat_events CASCADE`;
@@ -1047,6 +1048,12 @@ if (!url && process.env.CI && !optOut) {
 
   describe("PgGatewayStore browser contract", () => {
     browserStoreContract(async () => {
+      return fresh();
+    });
+  });
+
+  describe("PgGatewayStore device contract", () => {
+    deviceStoreContract(async () => {
       return fresh();
     });
   });

@@ -1,4 +1,5 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
+import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
@@ -47,6 +48,13 @@ export interface GatewayStore {
   capMarkedTokens(app: string, mark: string, at: string): Promise<void>;
   /** Deletes the tokens of the app whose prefix starts with `mark` and whose expiry is before `before`. */
   pruneMarkedTokens(app: string, mark: string, before: string): Promise<void>;
+  /**
+   * Caps the expiry (no expiry, or one after `at`) to `at` for every device-minted token (record with `device` set) that matches the
+   * filter: one app, one device, or both. An empty filter matches every device token.
+   */
+  capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void>;
+  /** Deletes the device-minted tokens of the app whose expiry is before `before`. */
+  pruneDeviceTokens(app: string, before: string): Promise<void>;
   /** Marks the app revoked and stops every token of it now (expiresAt set to the revoke time). */
   revokeApp(name: string): Promise<void>;
   /** Calls `onApp` with the app name whenever any replica changes an app or its tokens. Returns an unlisten function. Optional: a store without it relies on the periodic refresh. */
@@ -110,6 +118,27 @@ export interface GatewayStore {
   revokeAgentTokens(identity: string, provider?: string): Promise<void>;
   /** Revokes only the agent tokens of the identity that have no provider (stored before tokens were per provider). */
   revokeUnscopedAgentTokens(identity: string): Promise<void>;
+  putDeviceBinding(b: DeviceBinding): Promise<void>;
+  getDeviceBinding(name: string): Promise<DeviceBinding | undefined>;
+  /** The device whose token has this prefix (any state), or undefined. */
+  deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined>;
+  listDeviceBindings(): Promise<DeviceBinding[]>;
+  /** Marks the device revoked. Its token and every later app token request stop at once. */
+  revokeDeviceBinding(name: string): Promise<void>;
+  /** Records the last time a device authenticated; changes nothing else (so it cannot undo a revoke). */
+  touchDeviceBinding(name: string, at: string): Promise<void>;
+  putDevicePairing(p: DevicePairing): Promise<void>;
+  /** Returns expired pairings too; the caller enforces expiry. */
+  getDevicePairing(id: string): Promise<DevicePairing | undefined>;
+  /** Attaches the sealed grant and the binding to a pairing that is not yet approved and not expired. False, and no change, otherwise (so only one approval wins). */
+  approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean>;
+  /** Atomically deletes an approved, unexpired pairing and returns it; undefined otherwise (so only one poll gets the grant). */
+  claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined>;
+  deleteDevicePairing(id: string): Promise<void>;
+  /** Deletes the expired pairings. Returns the device bindings that expired approved grants named (never collected), so the caller can revoke them. */
+  deleteExpiredDevicePairings(now: Date): Promise<string[]>;
+  /** How many pairings the table holds, expired ones included (call deleteExpiredDevicePairings first). */
+  countDevicePairings(): Promise<number>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -120,6 +149,8 @@ export class MemoryGatewayStore implements GatewayStore {
   private browserTokens: TokenRecord[] = [];
   private pairings = new Map<string, BrowserPairing>();
   private agentTokens: AgentTokenRecord[] = [];
+  private deviceBindings = new Map<string, DeviceBinding>();
+  private devicePairings = new Map<string, DevicePairing>();
 
   async getApp(name: string): Promise<GatewayApp | undefined> {
     const app = this.apps.get(name);
@@ -198,6 +229,26 @@ export class MemoryGatewayStore implements GatewayStore {
 
   async pruneMarkedTokens(app: string, mark: string, before: string): Promise<void> {
     const keep = this.tokens.filter((t) => !(t.app === app && t.prefix.startsWith(mark) && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before)));
+    if (keep.length === this.tokens.length) return;
+    this.tokens.length = 0;
+    this.tokens.push(...keep);
+    this.changed(app);
+  }
+
+  async capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void> {
+    const apps = new Set<string>();
+    for (const t of this.tokens) {
+      if (t.device === undefined || (filter.app !== undefined && t.app !== filter.app) || (filter.device !== undefined && t.device !== filter.device)) continue;
+      if (t.expiresAt === undefined || Date.parse(t.expiresAt) > Date.parse(at)) {
+        t.expiresAt = at;
+        apps.add(t.app);
+      }
+    }
+    for (const a of apps) this.changed(a);
+  }
+
+  async pruneDeviceTokens(app: string, before: string): Promise<void> {
+    const keep = this.tokens.filter((t) => !(t.app === app && t.device !== undefined && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before)));
     if (keep.length === this.tokens.length) return;
     this.tokens.length = 0;
     this.tokens.push(...keep);
@@ -551,5 +602,77 @@ export class MemoryGatewayStore implements GatewayStore {
     for (const t of this.agentTokens) {
       if (t.identity === identity && (provider === undefined || t.provider === provider) && t.revokedAt === undefined) t.revokedAt = at;
     }
+  }
+
+  /** Insert only: a name that exists throws and never overwrites another device's token hash. */
+  async putDeviceBinding(b: DeviceBinding): Promise<void> {
+    if (this.deviceBindings.has(b.name)) throw new Error(`device binding "${b.name}" already exists`);
+    this.deviceBindings.set(b.name, { ...b, apps: [...b.apps] });
+  }
+
+  async getDeviceBinding(name: string): Promise<DeviceBinding | undefined> {
+    const b = this.deviceBindings.get(name);
+    return b ? { ...b, apps: [...b.apps] } : undefined;
+  }
+
+  async deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined> {
+    for (const b of this.deviceBindings.values()) if (b.tokenPrefix === prefix) return { ...b, apps: [...b.apps] };
+    return undefined;
+  }
+
+  async listDeviceBindings(): Promise<DeviceBinding[]> {
+    return [...this.deviceBindings.values()].sort((a, b) => a.name.localeCompare(b.name)).map((b) => ({ ...b, apps: [...b.apps] }));
+  }
+
+  async revokeDeviceBinding(name: string): Promise<void> {
+    const b = this.deviceBindings.get(name);
+    if (b) b.state = "revoked";
+  }
+
+  async touchDeviceBinding(name: string, at: string): Promise<void> {
+    const b = this.deviceBindings.get(name);
+    if (b) b.lastSeenAt = at;
+  }
+
+  async putDevicePairing(p: DevicePairing): Promise<void> {
+    this.devicePairings.set(p.id, { ...p });
+  }
+
+  async getDevicePairing(id: string): Promise<DevicePairing | undefined> {
+    const p = this.devicePairings.get(id);
+    return p ? { ...p } : undefined;
+  }
+
+  async approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean> {
+    const p = this.devicePairings.get(id);
+    if (!p || p.sealed !== undefined || Date.parse(p.expiresAt) <= now.getTime()) return false;
+    p.approvedBinding = binding;
+    p.sealed = sealed;
+    return true;
+  }
+
+  async claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined> {
+    const p = this.devicePairings.get(id);
+    if (!p || p.sealed === undefined || Date.parse(p.expiresAt) <= now.getTime()) return undefined;
+    this.devicePairings.delete(id);
+    return { ...p };
+  }
+
+  async deleteDevicePairing(id: string): Promise<void> {
+    this.devicePairings.delete(id);
+  }
+
+  async deleteExpiredDevicePairings(now: Date): Promise<string[]> {
+    const orphans: string[] = [];
+    for (const [id, p] of this.devicePairings) {
+      if (Date.parse(p.expiresAt) > now.getTime()) continue;
+      this.devicePairings.delete(id);
+      if (p.approvedBinding !== undefined) orphans.push(p.approvedBinding);
+    }
+    return orphans;
+  }
+
+  async countDevicePairings(): Promise<number> {
+    return this.devicePairings.size;
   }
 }
