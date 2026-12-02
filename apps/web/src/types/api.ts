@@ -1125,12 +1125,6 @@ export interface PermissionsDto {
   tools: PermissionToolNode[];
 }
 
-export interface LocalModelsResponse {
-  online: boolean;
-  runner: string | null;
-  models: Array<{ name: string; path: string; sizeBytes: number }>;
-}
-
 /** GET /api/push: the daemon's VAPID public key and reset-expiry reminder state. */
 export interface PushStatusResponse {
   publicKey: string;
