@@ -105,7 +105,7 @@ function sources(overrides: Partial<WidgetSources> = {}): WidgetSources & { call
       return {
         configured: true,
         rows: [
-          { app: "app-a", provider: "claude", days: 7, tokens: 3_000_000 },
+          { app: "app-a", consumer: "grp", provider: "claude", days: 7, tokens: 3_000_000 },
           { app: "app-b", provider: "codex", days: 7, tokens: 1_000_000 },
         ],
       };
@@ -329,6 +329,9 @@ describe("panel mapping", () => {
     expect(model.rows.map((r) => [r.label, r.value, r.fraction])).toEqual([["app-a", "3M", 0.75], ["app-b", "1M", 0.25]]);
     expect(model.stats).toEqual([{ label: "Apps", value: "2", status: "ok" }, { label: "Tokens", value: "4M", status: "ok" }]);
     expect(model.series).toBeUndefined();
+    // The row label stays the key; the optional group carries the consumer, and a row without one has no group.
+    expect(model.rows.map((r) => r.group)).toEqual(["grp", undefined]);
+    expect(model.rows.map((r) => r.label)).toEqual(["app-a", "app-b"]);
     const off = await panel("gateway-usage", sources({ gatewayUsage: async () => ({ configured: false, rows: [] }) }));
     expect(off).toMatchObject({ status: "unknown", summary: "Gateway not configured", rows: [] });
   });

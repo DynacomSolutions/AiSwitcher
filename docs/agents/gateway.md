@@ -202,6 +202,25 @@ members that have a weekly figure, so a missing reading never counts as headroom
 replica sets them every 60 s from the shared usage readings, with the other gateway gauges, and the cluster's scrape of
 `/metrics` takes them into VictoriaMetrics. The .cluster alert fires when the claude figure is under 2 for 15 minutes.
 
+## Consumer (app group, migration 0029)
+
+A gateway app is one key. The `consumer` field joins the keys of one consumer: `agents-claude`, `agents-codex` and
+`agents-gemini` have consumer `agents`; `t3-claude-<identity>` has consumer `t3`. `consumerOf(name, provider)` in
+`src/gateway/types.ts` derives it: the name without the first `-<provider>` part and all that follows. A name with no
+provider part is its own consumer. Migration `0029_app_consumer.sql` adds a nullable column and backfills it with the
+same rule in SQL. A null value reads as `consumerOf(...)` (`appConsumer`), so old rows and a replica that is not yet
+migrated still work.
+
+- Admin: `GET /apps` returns `consumer`. `PUT /apps/<name>` accepts an optional `consumer` (1 to 64 characters,
+  `[a-z0-9][a-z0-9-]*`). A PUT without it keeps the stored value. `GET /usage` rows carry `consumer`.
+- CLI: `ais gateway app add|update --consumer=<group>`. `GatewayAppsEnsurer` sets `agents` for pool apps and `t3` for pin
+  apps of new apps (names in `src/t3/instances/plan.ts`). It still never changes an existing app.
+- Console: `GET /api/gateway/apps` adds `consumers[]` (usage is the sum of known key figures, null only when all are null).
+- Metrics: `ais_gateway_app_info{app,consumer,provider,target} 1` for each active app (`target` is `pool` or `pin`, never an
+  identity name). The `app` label of every other series still means the key. Dashboards join with
+  `* on(app) group_left(consumer)`. A revoked or removed app drops its series at the next 60 s gauge tick.
+- Widget panel `gateway-usage`: each row adds the optional `group` (the consumer). The row label stays the key.
+
 ## Add, update, rotate and revoke
 
 What each command does to tokens:

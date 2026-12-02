@@ -686,7 +686,7 @@ empty string.
 `GET /api/widgets/<id>` answers one `PanelModel`: `{ version: 1, id, title,
 generatedAt, link, status, summary, stats[], rows[] }`. `status` is `ok`,
 `warn`, `crit` or `unknown`. A `stat` is `{ label, value, status }`. A `row` is
-`{ label, detail, value, fraction?, status, link? }`, where `fraction` is 0 to 1.
+`{ label, detail, value, fraction?, status, link?, group? }`, where `fraction` is 0 to 1. `group` is set on `gateway-usage` rows only: the consumer (app group) of the key. The `label` stays the key name. The field is additive, so the panel version stays 1 and a client that ignores `group` works as before.
 An unknown id gives 404 `{ "error": "unknown panel" }`. A failing backend gives
 502 `{ "error": "<short reason>" }`. The server caches each panel for its
 `refreshSeconds` and runs one build for concurrent requests. Email-shaped and
@@ -818,19 +818,23 @@ All gateway reads and writes go through the gateway admin API server-side
 (`AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` from `~/.secrets` or the
 environment); the admin token never reaches the page. Reads time out after 15s.
 
-`GET /api/gateway/usage?days=7` answers `{ configured, rows: [{ app, provider,
-days, tokens }], error? }`; `configured: false` means no admin URL and token.
+`GET /api/gateway/usage?days=7` answers `{ configured, rows: [{ app, consumer, provider,
+days, tokens }], error? }` (`app` is the key; `consumer` is its app group); `configured: false` means no admin URL and token.
 
-`GET /api/gateway/apps` answers `{ configured, defaultReservePercent, apps[],
-error?, usageError? }`. Each app: `name, owner, namespace, provider, style,
+`GET /api/gateway/apps` answers `{ configured, defaultReservePercent, apps[], consumers[],
+error?, usageError? }`. Each app is one key: `name, owner, namespace, provider, style, consumer (stored, else derived from the name),
 target ({ kind: "pin", identity } or { kind: "pool" }; a pool app uses every live pool member of its provider), models?,
 dailyTokens?, reservePercent?, effectiveReservePercent, state, createdAt?,
 lastUsedAt?, tokens[] ({ prefix, createdAt, expiresAt? }, newest first),
 usage1d, usage7d` (usage is null when the usage read failed). Full tokens are
 never listed: the gateway stores only prefixes and hashes.
 
-`PUT /api/gateway/apps/:name` body `{ reservePercent?, models?, dailyTokens? }`
-merges over the current app like `ais gateway app update`; `null` (or an empty
+`consumers[]` groups the keys: `{ name, keys[], providers[], usage1d, usage7d, lastUsedAt? }`, most used first (7 days),
+then by name. Usage is the sum of the known key figures. It is null only when every key figure is null (the usage read
+failed). `lastUsedAt` is the newest key use.
+
+`PUT /api/gateway/apps/:name` body `{ reservePercent?, models?, dailyTokens?, consumer? }`
+(`consumer`: 1 to 64 characters, `[a-z0-9][a-z0-9-]*`) merges over the current app like `ais gateway app update`; `null` (or an empty
 `models` list) clears a field. Answers the updated app.
 
 `POST /api/gateway/apps/:name/rotate` runs the CLI's rotate path (kube Secret
