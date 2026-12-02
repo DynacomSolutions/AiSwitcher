@@ -177,7 +177,7 @@ export function localInterfaceRanges(): Cidr[] {
   return out;
 }
 
-function inDenyList(addr: ArrayLike<number>, deny: readonly Cidr[]): boolean {
+export function inDenyList(addr: ArrayLike<number>, deny: readonly Cidr[]): boolean {
   return deny.some((d) => d.bytes.length === addr.length && prefixMatch(addr, d.bytes, d.prefix));
 }
 
@@ -187,8 +187,28 @@ function classifyV4(b: ArrayLike<number>, deny: readonly Cidr[]): string | undef
   return undefined;
 }
 
+/** The coarse class of one address: the names the range tables use, `public` when no table refuses it, `other` for every other refusal. */
+export type AddressClass = "public" | "private" | "unique-local" | "shared-address-space" | "loopback" | "link-local" | "other";
+
+const NAMED_CLASSES: ReadonlySet<string> = new Set(["private", "unique-local", "shared-address-space", "loopback", "link-local"]);
+
+/**
+ * Classifies a parsed address (4 or 16 bytes). `reason` is why it may not be a CONNECT destination (undefined when it may);
+ * `class` is the coarse class, so a caller with another policy (the LAN pairing target allows only `private` and `unique-local`)
+ * reads the same tables instead of repeating them. A forwarded IPv4 form (mapped, NAT64, 6to4) is class `other` or `public`.
+ */
+export function classifyAddress(b: Uint8Array, deny: readonly Cidr[] = []): { reason: string | undefined; class: AddressClass } {
+  const reason = rangeReason(b, deny);
+  if (reason === undefined) return { reason, class: "public" };
+  return { reason, class: NAMED_CLASSES.has(reason) ? (reason as AddressClass) : "other" };
+}
+
 /** Why a parsed address may not be a destination, or undefined when it may. `b` is 4 or 16 bytes. */
 export function refusalReason(b: Uint8Array, deny: readonly Cidr[] = []): string | undefined {
+  return classifyAddress(b, deny).reason;
+}
+
+function rangeReason(b: Uint8Array, deny: readonly Cidr[]): string | undefined {
   if (b.length === 4) return classifyV4(b, deny);
   const zeros = (n: number): boolean => b.subarray(0, n).every((x) => x === 0);
   // Loopback is named before the operator list: the proxy's own `::1` interface is in that list, and the label must still say loopback.
