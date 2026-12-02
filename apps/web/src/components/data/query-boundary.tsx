@@ -30,7 +30,7 @@ export function QueryBoundary<T>({
   if (state === "skeleton") return <>{skeleton}</>;
   if (state === "error" && query.data === undefined) {
     return (
-      <div role="alert" className={cn("rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-secondary", className)}>
+      <div role="alert" className={cn("rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-meta", className)}>
         {errorLabel} <span className="text-muted-foreground">{messageOf(query.error)}</span>
       </div>
     );

@@ -39,7 +39,7 @@ export function ViewSwitch<V extends string>({ options, value, onChange, label, 
             onClick={() => onChange(o.value)}
             onKeyDown={(e) => move(e, i)}
             className={cn(
-              "min-h-10 rounded-md px-3 text-secondary font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:outline-none md:min-h-8",
+              "min-h-10 rounded-md px-3 text-meta font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:outline-none md:min-h-8",
               active ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
             )}
           >

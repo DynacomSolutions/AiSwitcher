@@ -220,4 +220,4 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `StatCard`, `ShareBar`, `SegmentBar`, `DataTable`, `FilterBar`, `MultiSelect`, `IdentityTreeSelect`, `PeriodSelect`,
   `ViewSwitch`); each has a skeleton with the same frame. Account filters use the tokens `identity=<provider>.<name>` and
   `pool=<provider>.<name>` (`lib/account-tree.ts`; a fully selected pool is one pool token). Pages load with `React.lazy`.
-  The type scale tokens (`text-title`, `text-section`, `text-body`, `text-secondary`, `text-caption`; minimum 12 px) live in `index.css`.
+  The type scale tokens (`text-title`, `text-section`, `text-body`, `text-meta`, `text-caption`; minimum 12 px) live in `index.css`.

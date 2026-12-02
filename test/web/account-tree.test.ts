@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  identityToken as tk,
   buildAccountTree, checkState, collapseSelection, expandSelection, poolTokens, splitToken, toggleTokens,
 } from "../../apps/web/src/lib/account-tree.ts";
 import type { PoolsUsageResponse, RegistryDto } from "../../apps/web/src/types/api.ts";
@@ -22,26 +23,26 @@ describe("account tree", () => {
   });
 
   test("tokens split at the first dot", () => {
-    expect(splitToken("claude.a.b")).toEqual({ provider: "claude", name: "a.b" });
+    expect(splitToken(tk("claude", "a.b"))).toEqual({ provider: "claude", name: "a.b" });
     expect(splitToken("nodot")).toBeNull();
   });
 
   test("a pool token expands to its members", () => {
-    expect([...expandSelection(tree, { identity: [], pool: ["claude.team"] })].sort()).toEqual(["claude.alpha", "claude.beta"]);
+    expect([...expandSelection(tree, { identity: [], pool: [tk("claude", "team")] })].sort()).toEqual([tk("claude", "alpha"), tk("claude", "beta")]);
   });
 
   test("a fully selected pool collapses to one pool token", () => {
-    expect(collapseSelection(tree, new Set(["claude.alpha", "claude.beta", "claude.gamma"]))).toEqual({ identity: ["claude.gamma"], pool: ["claude.team"] });
+    expect(collapseSelection(tree, new Set([tk("claude", "alpha"), tk("claude", "beta"), tk("claude", "gamma")]))).toEqual({ identity: [tk("claude", "gamma")], pool: [tk("claude", "team")] });
   });
 
   test("a partly selected pool stays as identity tokens", () => {
-    expect(collapseSelection(tree, new Set(["claude.alpha"]))).toEqual({ identity: ["claude.alpha"], pool: [] });
+    expect(collapseSelection(tree, new Set([tk("claude", "alpha")]))).toEqual({ identity: [tk("claude", "alpha")], pool: [] });
   });
 
   test("ticking a pool selects all members, ticking again clears", () => {
     const pool = tree.providers[0]!.pools[0]!;
-    const on = toggleTokens(tree, { identity: ["claude.alpha"], pool: [] }, poolTokens(pool));
-    expect(on).toEqual({ identity: [], pool: ["claude.team"] });
+    const on = toggleTokens(tree, { identity: [tk("claude", "alpha")], pool: [] }, poolTokens(pool));
+    expect(on).toEqual({ identity: [], pool: [tk("claude", "team")] });
     expect(toggleTokens(tree, on, poolTokens(pool))).toEqual({ identity: [], pool: [] });
   });
 

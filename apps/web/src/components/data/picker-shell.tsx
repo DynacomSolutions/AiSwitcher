@@ -82,7 +82,7 @@ export function PickerShell({ label, summary, active, disabled, title, children,
       aria-label={`${label}: ${summary}`}
       aria-haspopup="dialog"
       className={cn(
-        "border-input flex h-10 max-w-full shrink-0 items-center gap-2 rounded-md border px-3 text-secondary whitespace-nowrap shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 md:h-9",
+        "border-input flex h-10 max-w-full shrink-0 items-center gap-2 rounded-md border px-3 text-meta whitespace-nowrap shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-50 md:h-9",
         active ? "bg-accent text-accent-foreground" : "bg-transparent",
         className,
       )}
@@ -104,7 +104,7 @@ export function PickerShell({ label, summary, active, disabled, title, children,
           >
             <DialogPrimitive.Title className="text-section font-semibold">{title}</DialogPrimitive.Title>
             {children}
-            <DialogPrimitive.Close className="bg-primary text-primary-foreground min-h-10 rounded-md px-4 text-secondary font-medium">Done</DialogPrimitive.Close>
+            <DialogPrimitive.Close className="bg-primary text-primary-foreground min-h-10 rounded-md px-4 text-meta font-medium">Done</DialogPrimitive.Close>
           </DialogPrimitive.Content>
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>

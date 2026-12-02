@@ -34,7 +34,7 @@ export function DataTable<R>({
   className?: string;
   onRowClick?: (row: R) => void;
 }) {
-  if (rows.length === 0) return <p className="py-6 text-center text-secondary text-muted-foreground">{empty}</p>;
+  if (rows.length === 0) return <p className="py-6 text-center text-meta text-muted-foreground">{empty}</p>;
   const primary = columns.find((c) => c.primary) ?? columns[0];
   return (
     <div className={className}>
@@ -66,7 +66,7 @@ export function DataTable<R>({
             className="flex flex-col gap-2 rounded-lg border bg-card p-4"
           >
             {primary ? <div className="text-body font-medium">{primary.cell(row)}</div> : null}
-            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-secondary">
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-meta">
               {columns.filter((c) => c !== primary).map((c) => (
                 <div key={c.key} className="contents">
                   <dt className="text-muted-foreground">{c.cardLabel === undefined ? c.header : c.cardLabel}</dt>

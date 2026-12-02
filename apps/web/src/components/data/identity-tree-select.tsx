@@ -110,7 +110,7 @@ export function IdentityTreeSelect({ tree, selection, onChange, disabled, label 
           if (e.key.length === 1 && e.key !== " ") root.current?.parentElement?.querySelector<HTMLElement>("[data-picker-search]")?.focus();
         }}
       >
-        {rows.length === 0 ? <p className="p-3 text-secondary text-muted-foreground">No match.</p> : null}
+        {rows.length === 0 ? <p className="p-3 text-meta text-muted-foreground">No match.</p> : null}
         {rows.map((r) => {
           const state = checkState(r.tokens, selected);
           const toggle = () => onChange(toggleTokens(safe, selection, r.tokens));
@@ -157,7 +157,7 @@ export function IdentityTreeSelect({ tree, selection, onChange, disabled, label 
         })}
       </div>
       {selected.size > 0 ? (
-        <button type="button" onClick={() => onChange({ identity: [], pool: [] })} className="min-h-10 self-start rounded-md px-2 text-secondary text-muted-foreground hover:text-foreground md:min-h-8">
+        <button type="button" onClick={() => onChange({ identity: [], pool: [] })} className="min-h-10 self-start rounded-md px-2 text-meta text-muted-foreground hover:text-foreground md:min-h-8">
           Clear selection
         </button>
       ) : null}

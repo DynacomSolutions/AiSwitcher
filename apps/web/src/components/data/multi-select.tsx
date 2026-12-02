@@ -46,7 +46,7 @@ export function MultiSelect({ label, options, selected, onChange, disabled, allL
           if (e.key.length === 1 && e.key !== " ") list.current?.parentElement?.querySelector<HTMLElement>("[data-picker-search]")?.focus();
         }}
       >
-        {shown.length === 0 ? <p className="p-3 text-secondary text-muted-foreground">No match.</p> : null}
+        {shown.length === 0 ? <p className="p-3 text-meta text-muted-foreground">No match.</p> : null}
         {shown.map((o) => {
           const on = picked.has(o.value);
           return (
@@ -74,7 +74,7 @@ export function MultiSelect({ label, options, selected, onChange, disabled, allL
         })}
       </div>
       {selected.length > 0 ? (
-        <button type="button" onClick={() => onChange([])} className="min-h-10 self-start rounded-md px-2 text-secondary text-muted-foreground hover:text-foreground md:min-h-8">
+        <button type="button" onClick={() => onChange([])} className="min-h-10 self-start rounded-md px-2 text-meta text-muted-foreground hover:text-foreground md:min-h-8">
           Clear selection
         </button>
       ) : null}
