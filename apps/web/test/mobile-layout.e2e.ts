@@ -38,6 +38,8 @@ const LONG = "VeryLongUnbrokenTokenVeryLongUnbrokenTokenVeryLongUnbrokenTokenVer
 // The e2e identities have no credentials, so the daemon never reports reset times. This synthetic answer does.
 // 12 days and 17 hours give a long countdown text, so a reset line wraps at 360 px and on the desktop grid.
 const RESET_AT = Date.now() + 12 * 86_400_000 + 17 * 3_600_000 + 23 * 60_000;
+const CREDIT_EXPIRY_1 = new Date(Date.now() + 2 * 86_400_000).toISOString();
+const CREDIT_EXPIRY_2 = new Date(Date.now() + 3 * 86_400_000).toISOString();
 const SYNTHETIC_IDENTITY = { label: "Synthetic identity", configDir: "synthetic" };
 const SYNTHETIC_LIMITS: LimitsResponse = {
   cached: false,
@@ -57,8 +59,8 @@ const SYNTHETIC_LIMITS: LimitsResponse = {
       manualReset: {
         availableCount: 2,
         grants: [
-          { id: "SYNTHETIC_FIXTURE-claude-full", label: "Full reset", kind: "full", resetsLeft: 1, usableNow: true, paused: false, endsAt: "2026-12-01T22:27:07.649Z" },
-          { id: "SYNTHETIC_FIXTURE-claude-fable", label: "Fable reset", kind: "fable", resetsLeft: 1, usableNow: false, paused: false, endsAt: "2026-12-02T22:27:07.649Z" },
+          { id: "SYNTHETIC_FIXTURE-claude-full", label: "Full reset", kind: "full", resetsLeft: 1, usableNow: true, paused: false, endsAt: CREDIT_EXPIRY_1 },
+          { id: "SYNTHETIC_FIXTURE-claude-fable", label: "Fable reset", kind: "fable", resetsLeft: 1, usableNow: false, paused: false, endsAt: CREDIT_EXPIRY_2 },
         ],
       },
     },
@@ -82,8 +84,8 @@ const SYNTHETIC_LIMITS: LimitsResponse = {
         availableCount: 2,
         label: "Full reset",
         creditExpiries: [
-          { id: "RateLimitResetCredit_SYNTHETIC_FIXTURE_003", label: "Full reset", endsAt: "2026-12-01T22:27:07.649Z" },
-          { id: "RateLimitResetCredit_SYNTHETIC_FIXTURE_004", label: "Full reset", endsAt: "2026-12-02T22:27:07.649Z" },
+          { id: "RateLimitResetCredit_SYNTHETIC_FIXTURE_003", label: "Full reset", endsAt: CREDIT_EXPIRY_1 },
+          { id: "RateLimitResetCredit_SYNTHETIC_FIXTURE_004", label: "Full reset", endsAt: CREDIT_EXPIRY_2 },
         ],
       },
     },
@@ -651,7 +653,7 @@ for (const vp of VIEWPORTS) {
             zero: text.includes('No reset credits available'),
             expiryCount: (openaiText.match(/Full reset: expires/g) ?? []).length,
             stale: text.includes('Reset status may be out of date.'),
-            repeatedFirstExpiry: (() => { const date = new Date('2026-12-01T22:27:07.649Z').toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }); return openaiText.indexOf(date) !== openaiText.lastIndexOf(date); })(),
+            repeatedFirstExpiry: (() => { const date = new Date(CREDIT_EXPIRY_1).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }); return openaiText.indexOf(date) !== openaiText.lastIndexOf(date); })(),
             kindBadge: [...(openaiCard?.querySelectorAll('[data-slot="badge"]') ?? [])].some(b => b.textContent?.trim() === 'Full'),
           };
         })()`);
@@ -1053,7 +1055,7 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
     const limitPoolOnly = "fixture-pool-without-usage";
     const lastClaim = {
       pool: codexPool, identity: unknown, status: "unknown" as const,
-      startedAt: "2026-11-27T08:00:00.000Z", creditExpiresAt: "2026-12-01T08:00:00.000Z",
+      startedAt: "2026-11-27T08:00:00.000Z", creditExpiresAt: CREDIT_EXPIRY_1,
     };
     const claudeClaim = { pool: claudePool, identity: claudeMember, status: "reset" as const, startedAt: "2026-11-27T09:00:00.000Z" };
     const settings: Extract<AutoResetResponse, { configured: true }> = {
