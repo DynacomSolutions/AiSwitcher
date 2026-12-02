@@ -293,10 +293,23 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
     per name with a row per provider login; pools, one card per pool with pooled usage, automatic reset and compact member rows (the
     push toggle and the global usage cards sit above it). The header, view switch and filter bar always render; filters are `provider`,
     `status`, `q`, `sort` in the query string (history replace; an unknown provider reads as "all" and is corrected with replace).
-  - One `AccountCard` (with `AccountCard.Skeleton` of the same frame) serves all views. Its login part and limits part each have their own
-    loading state, so a slow read holds only its part. Actions: Log in, Refresh token, Set API key and Run host renewal are buttons on the
-    card; edit, directory patterns, aliases, the Google One AI sign-in, retire and delete are in its menu. The dialogs live in
-    `features/accounts/dialogs/`. The provider of a new identity is chosen inside the "New identity" and "Add identity" dialogs.
+  - One `AccountCard` (with `AccountCard.Skeleton` of the same frame) serves all views, in two variants (2 Dec 2026). `compact` (the list
+    views) shows the name, colour, provider, login state badge (and a Cached or Unavailable badge only when the reading is not live), one
+    bar per limit window with the percentage and the reset countdown, at most one reset credit line, the refresh button and the menu. The
+    primary login action (the first of Log in, Refresh token, Set API key, Run host renewal) shows on a compact card only when the account
+    needs attention. `full` (the detail sheet and page, `variant="full"`) adds the plan, auth and renewal detail, notes, overage, holds, the
+    per-credit reset detail with its spend buttons, the last claim and every login action. The skeleton of each variant has the height of its
+    card (`COMPACT_MIN`, `LOGIN_MIN`, `LIMITS_MIN`), so a read arriving moves nothing. Edit, directory patterns, aliases, the Google One AI
+    sign-in, retire and delete are in the menu. The dialogs live in `features/accounts/dialogs/`. The provider of a new identity is chosen
+    inside the "New identity" and "Add identity" dialogs.
+  - Reset lines (owner rule, 2 Dec 2026: "We should also not show reset lines if we don't have any of that specific type"). One pure
+    function, `visibleResetLines` (`features/accounts/reset-lines.ts`), decides every reset line of an account; the compact summary, the
+    detail block (`ResetCreditsDetail`) and the last claim all read it. A Claude grant with `resetsLeft` 0, an empty grant list, a Codex
+    count of 0 with no credit list, a cooldown in the past or none, a claim that never happened, and a provider without automatic reset
+    render no line and no heading. The heading "Reset credits (N)" renders only when at least one credit line does. States that carry
+    information stay: a listed credit whose expiry passed, a stale list (flagged), a future cooldown. A failed read is an honest row of its
+    own, not a reset line. The automatic reset control of a pool shows "Last claim" only when the pool made a claim. A limit window's own
+    "resets in" countdown stays: the window exists. Do not add a reset line outside this function.
   - Detail routes are path segments (history push): `/identities/<provider>/<identity>` and `/identities/pools/<provider>/<pool>`. A wide
     screen shows a side sheet over the list, a phone shows a page, from the same route (`identities/*` is one route, so the list stays mounted).
     The pool detail holds the reset review (`?reset=1`).

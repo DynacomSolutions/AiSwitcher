@@ -13,8 +13,7 @@ import type { AutoResetLastClaim, AutoResetProvider, AutoResetResponse, AutoRese
 
 const CREDIT_NAME: Record<AutoResetProvider, string> = { codex: "Codex reset credit", claude: "Claude reset grant" };
 
-function ClaimText({ claim, where }: { claim: AutoResetLastClaim | undefined; where: "pool" | "member" }) {
-  if (!claim) return <>None</>;
+function ClaimText({ claim, where }: { claim: AutoResetLastClaim; where: "pool" | "member" }) {
   return (
     <>
       {claim.status} at <time dateTime={claim.startedAt} title={claim.startedAt}>{formatResetTimes(Date.parse(claim.startedAt), { roundUp: false })}</time>
@@ -76,13 +75,14 @@ export function AutoResetControl({ provider, setting }: { provider: AutoResetPro
           </AlertDialogContent>
         </AlertDialog>
       </div>
-      <p className="break-words text-muted-foreground">Last claim: <ClaimText claim={setting.lastClaim} where="pool" /></p>
+      {/* No claim ever made: no line. */}
+      {setting.lastClaim ? <p className="break-words text-muted-foreground">Last claim: <ClaimText claim={setting.lastClaim} where="pool" /></p> : null}
     </div>
   );
 }
 
 /** The last claim that a pool made on one account. It has no control: the setting belongs to the pool. */
-export function AutoResetMemberClaim({ claim }: { claim: AutoResetLastClaim | undefined }) {
+export function AutoResetMemberClaim({ claim }: { claim: AutoResetLastClaim }) {
   return (
     <p className="break-words text-xs text-muted-foreground">
       Last automatic reset: <ClaimText claim={claim} where="member" />

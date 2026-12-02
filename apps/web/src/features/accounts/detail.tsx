@@ -75,7 +75,7 @@ export function AccountDetail({ account, sections, search }: { account: Account;
   return (
     <div className="space-y-4" data-slot="account-detail">
       <RegistryBlock account={account} />
-      <AccountCard account={account} sections={sections} search={search} nameLink={false} />
+      <AccountCard account={account} sections={sections} search={search} nameLink={false} variant="full" />
     </div>
   );
 }
@@ -114,7 +114,7 @@ export function DetailSkeleton() {
   return (
     <div role="status" aria-label="Loading details" className="space-y-4">
       <Skeleton className="h-16 w-full" />
-      <AccountCard.Skeleton />
+      <AccountCard.Skeleton variant="full" />
     </div>
   );
 }

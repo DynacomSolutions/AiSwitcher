@@ -3,11 +3,11 @@ import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import { GRANT_KIND, UseCodexResetDialog, UseResetDialog } from "@/features/accounts/dialogs/reset-dialogs";
+import { visibleResetLines, type ResetCreditLine, type ResetLinesInput } from "@/features/accounts/reset-lines";
 import { canSpendCodexReset, creditReadAt, creditsAreLastKnown } from "@/lib/codex-reset";
 import { relTime } from "@/lib/format";
-import type { ManualResetInfo, ResetGrant, ToolLimitResult } from "@/types/api";
+import type { ResetGrant } from "@/types/api";
 
 function ResetCreditsHeading({ count, capturedAt, stale }: { count: number; capturedAt?: string; stale?: boolean }) {
   return (
@@ -39,88 +39,67 @@ function formatCreditExpiry(endsAt: string): string {
 }
 
 function grantState(grant: ResetGrant, cooldown: boolean): string {
-  if (grant.resetsLeft <= 0) return "used up";
   if (grant.paused) return "paused";
   if (cooldown) return "cooling down";
   return grant.usableNow ? "usable now" : "not usable now";
 }
 
-export function ManualResetBlock({ reset, result }: { reset: ManualResetInfo; result: ToolLimitResult }) {
-  const [using, setUsing] = useState<ResetGrant | null>(null);
-  const [usingCodex, setUsingCodex] = useState(false);
-  if (!reset.grants) {
-    // Codex has account-level credits, so it has one action and one summary row.
-    const available = reset.availableCount > 0;
-    const canSpendCodex = canSpendCodexReset(result);
-    const expiries = reset.creditExpiries ?? [];
-    const kind = /\bfull\b/i.test(reset.label ?? "") ? "full" : /\bfable\b/i.test(reset.label ?? "") ? "fable" : undefined;
-    return (
-      <>
-        <Separator />
-        <div className="space-y-2 text-xs">
-          <ResetCreditsHeading count={reset.availableCount} />
-          {reset.stale ? <p className="text-muted-foreground">Reset status may be out of date.</p> : null}
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0 space-y-0.5">
-              {available && reset.label ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {kind ? <ResetKindBadge kind={kind} /> : null}
-                  <span className="min-w-0 break-words">{reset.label}</span>
-                </div>
-              ) : null}
-              <div className="text-muted-foreground">
-                {available ? `${reset.availableCount} available` : "No reset credits available"}
-              </div>
-              {expiries.length === 0 && reset.expiresAt ? <div className="text-muted-foreground">expires {reset.expiresAt}</div> : null}
-              {expiries.map((credit) => (
-                <div key={credit.id} className="break-words text-muted-foreground">
-                  {credit.label ?? credit.id}: {formatCreditExpiry(credit.endsAt)}
-                </div>
-              ))}
-            </div>
-            {canSpendCodex ? <ResetCreditAction ariaLabel={`Use reset on ${result.identity.name}`} onClick={() => setUsingCodex(true)} /> : null}
-          </div>
-        </div>
-        {usingCodex ? <UseCodexResetDialog identity={result.identity.name} availableCount={reset.availableCount} lastKnown={creditsAreLastKnown(result)} {...(creditReadAt(result) ? { readAt: creditReadAt(result)! } : {})} onClose={() => setUsingCodex(false)} /> : null}
-      </>
-    );
-  }
-  const cooldown = reset.cooldownUntil !== undefined && Date.parse(reset.cooldownUntil) > Date.now();
-  // A spend is offered only on a live list for a real claude identity (a pool row mirrors a member's login).
-  const canSpend = result.toolName === "claude" && !reset.stale && !cooldown;
+/**
+ * The per-credit detail of one account, for the detail view. Every line comes from `visibleResetLines`:
+ * a type the account does not have has no line, and no heading appears when no line does.
+ */
+export function ResetCreditsDetail({ account }: { account: ResetLinesInput }) {
+  const [using, setUsing] = useState<{ grant: ResetGrant; identity: string } | null>(null);
+  const [usingCodex, setUsingCodex] = useState<ResetCreditLine | null>(null);
+  const lines = visibleResetLines(account);
+  if (lines.credits.length === 0) return null;
+  const cooldown = lines.cooldownUntil !== undefined;
+  const hasGrants = lines.credits.some((c) => c.grant);
   return (
-    <>
-      <Separator />
-      <div className="space-y-2 text-xs">
-        <ResetCreditsHeading count={reset.grants.length} capturedAt={reset.grantsCapturedAt} stale={reset.stale} />
-        {reset.stale ? (
-          <p className="text-muted-foreground">Anthropic lists reset credits only near a limit; this is the last list it sent.</p>
-        ) : null}
-        {cooldown ? <p className="text-amber-600 dark:text-amber-400">Cooling down until {new Date(reset.cooldownUntil!).toLocaleString()}.</p> : null}
-        {reset.grants.length === 0 ? <p className="text-muted-foreground">No reset credits.</p> : null}
-        <ul className="space-y-2">
-          {reset.grants.map((g) => (
-            <li key={g.id} className="flex items-start justify-between gap-2">
+    <div data-slot="reset-credits" className="space-y-2 text-xs">
+      <ResetCreditsHeading count={lines.credits.reduce((n, c) => n + c.left, 0)} {...(lines.capturedAt ? { capturedAt: lines.capturedAt } : {})} stale={lines.stale} />
+      {lines.stale ? (
+        <p className="text-muted-foreground">
+          {hasGrants ? "Anthropic lists reset credits only near a limit; this is the last list it sent." : "Reset status may be out of date."}
+        </p>
+      ) : null}
+      {cooldown ? <p className="text-amber-600 dark:text-amber-400">Cooling down until {new Date(lines.cooldownUntil!).toLocaleString()}.</p> : null}
+      <ul className="space-y-2">
+        {lines.credits.map((c) => {
+          const canSpend = c.grant !== undefined && c.result.toolName === "claude" && !lines.stale && !cooldown && c.grant.usableNow && c.grant.resetsLeft > 0;
+          const canSpendCodex = c.grant === undefined && canSpendCodexReset(c.result);
+          return (
+            <li key={`${c.result.identity.name}/${c.id}`} data-slot="reset-credit-line" data-kind={c.kind} className="flex items-start justify-between gap-2">
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <ResetKindBadge kind={g.kind} />
-                  <span className="min-w-0 break-words" title={g.id}>
-                    {g.label ?? g.id}
-                  </span>
+                  {c.kind !== "credit" ? <ResetKindBadge kind={c.kind} /> : null}
+                  <span className="min-w-0 break-words" title={c.id}>{c.label}</span>
                 </div>
                 <div className="text-muted-foreground">
-                  {g.resetsLeft} left · {grantState(g, cooldown)}
-                  {g.endsAt ? ` · ${formatCreditExpiry(g.endsAt)}` : ""}
+                  {c.grant ? `${c.left} left · ${grantState(c.grant, cooldown)}` : `${c.left} available`}
+                  {c.endsAt ? ` · ${formatCreditExpiry(c.endsAt)}` : ""}
                 </div>
+                {c.expiresText ? <div className="text-muted-foreground">expires {c.expiresText}</div> : null}
+                {c.expiries?.map((credit) => (
+                  <div key={credit.id} className="break-words text-muted-foreground">{credit.label ?? credit.id}: {formatCreditExpiry(credit.endsAt)}</div>
+                ))}
               </div>
-              {canSpend && g.usableNow && g.resetsLeft > 0 ? (
-                <ResetCreditAction onClick={() => setUsing(g)} />
-              ) : null}
+              {canSpend ? <ResetCreditAction onClick={() => setUsing({ grant: c.grant!, identity: c.result.identity.name })} /> : null}
+              {canSpendCodex ? <ResetCreditAction ariaLabel={`Use reset on ${c.result.identity.name}`} onClick={() => setUsingCodex(c)} /> : null}
             </li>
-          ))}
-        </ul>
-      </div>
-      {using ? <UseResetDialog identity={result.identity.name} grant={using} onClose={() => setUsing(null)} /> : null}
-    </>
+          );
+        })}
+      </ul>
+      {using ? <UseResetDialog identity={using.identity} grant={using.grant} onClose={() => setUsing(null)} /> : null}
+      {usingCodex ? (
+        <UseCodexResetDialog
+          identity={usingCodex.result.identity.name}
+          availableCount={usingCodex.result.manualReset?.availableCount ?? usingCodex.left}
+          lastKnown={creditsAreLastKnown(usingCodex.result)}
+          {...(creditReadAt(usingCodex.result) ? { readAt: creditReadAt(usingCodex.result)! } : {})}
+          onClose={() => setUsingCodex(null)}
+        />
+      ) : null}
+    </div>
   );
 }

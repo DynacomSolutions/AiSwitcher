@@ -12,11 +12,12 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AccountMenu, LoginActions } from "@/features/accounts/account-actions";
-import { GeminiWindows, HoldList, NoSessionLimitRow, OverageBlock, RefreshButton, StatusBadge, WindowRow } from "@/features/accounts/limit-parts";
+import { CompactWindow, GeminiWindows, HoldList, NoSessionLimitRow, OverageBlock, RefreshButton, StatusBadge, WindowRow } from "@/features/accounts/limit-parts";
 import type { Account, SectionState } from "@/features/accounts/model";
 import { accountPath } from "@/features/accounts/paths";
 import { useAccountRefresh } from "@/features/accounts/refresh-context";
-import { ManualResetBlock } from "@/features/accounts/reset-credits";
+import { ResetCreditsDetail } from "@/features/accounts/reset-credits";
+import { visibleResetLines } from "@/features/accounts/reset-lines";
 import { creditsNote } from "@/lib/credits-note";
 import { relTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -31,6 +32,8 @@ export interface AccountSections {
 /** Minimum heights of the two body parts: the skeleton and the loaded card use the same frame, so a read arriving moves nothing. */
 const LOGIN_MIN = "min-h-[9.5rem]";
 const LIMITS_MIN = "min-h-[8rem]";
+/** Only the compact skeleton reserves room (two bars). The loaded card is as tall as its content, so a card with few rows has no empty area. */
+const COMPACT_SKELETON_MIN = "min-h-[3.75rem]";
 
 const TONE_VARIANT = { ok: "success", warning: "warning", destructive: "destructive", muted: "secondary" } as const;
 
@@ -115,7 +118,7 @@ function LoginSkeleton() {
   );
 }
 
-/** The body of one limits row: windows, notes, overage, credits, holds and reset credits. */
+/** The body of one limits row: windows, notes, overage, credits and holds. Reset credits are per account: see `ResetCreditsDetail`. */
 function LimitBlock({ result }: { result: ToolLimitResult }) {
   const unavailable = result.status === "unavailable" || result.status === "pending";
   const gemini = result.toolName === "gemini";
@@ -155,7 +158,6 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
         </div>
       ) : null}
       {result.holds?.length ? <HoldList holds={result.holds} /> : null}
-      {result.manualReset ? <ManualResetBlock reset={result.manualReset} result={result} /> : null}
     </div>
   );
 }
@@ -164,6 +166,7 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
 function LimitsSection({ account, state }: { account: Account; state: SectionState }) {
   if (state === "loading") return <LimitsSkeleton />;
   const rows = account.limits;
+  const resetLines = visibleResetLines(account);
   return (
     <div data-slot="limits-section" className={cn("space-y-4", LIMITS_MIN)}>
       {rows.length === 0 ? (
@@ -178,10 +181,16 @@ function LimitsSection({ account, state }: { account: Account; state: SectionSta
           </div>
         ))
       )}
-      {account.autoResetSupported && !account.leftOut ? (
+      {resetLines.credits.length > 0 ? (
         <>
           <Separator />
-          <AutoResetMemberClaim claim={account.claim} />
+          <ResetCreditsDetail account={account} />
+        </>
+      ) : null}
+      {resetLines.lastClaim ? (
+        <>
+          <Separator />
+          <AutoResetMemberClaim claim={resetLines.lastClaim} />
         </>
       ) : null}
     </div>
@@ -227,24 +236,72 @@ function ColourDot({ account }: { account: Account }) {
   );
 }
 
+/** The limit windows of a compact card: one bar each. Notes, overage, holds and credits stay in the detail. */
+function CompactLimits({ account, state }: { account: Account; state: SectionState }) {
+  if (state === "loading") return <CompactSkeleton />;
+  const lines = visibleResetLines(account);
+  const windows = account.limits.flatMap((row) => {
+    if (row.status === "unavailable" || row.status === "pending") return [];
+    if (row.toolName === "gemini" && !row.identity.swapPool) {
+      return row.windows.filter((w) => w.usedPercent >= 0 && w.usedPercent <= 100 && (w.category === "session" || w.category === "week") && (w.model === "Gemini" || w.model === undefined));
+    }
+    return row.windows;
+  });
+  const noSession = account.limits.some((r) => r.noSessionLimit && !r.windows.some((w) => w.category === "session"));
+  const unavailable = account.limits.find((r) => r.status === "unavailable" || r.status === "pending");
+  return (
+    <div data-slot="limits-section" className="space-y-2">
+      {windows.length > 0 ? (
+        <div className="space-y-2">
+          {noSession ? <p data-slot="no-session-limit" className="text-caption text-muted-foreground">No session limit on this plan</p> : null}
+          {windows.map((w, i) => <CompactWindow key={`${w.label}/${i}`} window={w} />)}
+        </div>
+      ) : account.limits.length === 0 ? (
+        <p className="text-meta text-muted-foreground">{state === "error" ? "Limits could not be loaded." : "No limit data."}</p>
+      ) : (
+        <p className="text-meta text-muted-foreground">{unavailable?.error ?? "No quota windows reported."}</p>
+      )}
+      {lines.compact ? <p data-slot="reset-credit-summary" className="text-caption text-muted-foreground">{lines.compact}</p> : null}
+    </div>
+  );
+}
+
+function CompactSkeleton() {
+  return (
+    <div data-slot="limits-section" aria-busy="true" className={cn("space-y-2", COMPACT_SKELETON_MIN)}>
+      {[0, 1].map((i) => (
+        <div key={i} className="space-y-1">
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-1.5 w-full" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
  * One account for every view: name and colour, provider, login state, limit windows, reset credits and the actions.
+ * `variant="compact"` (the list views) shows the name, colour, provider, login state, one bar per window, at most one reset
+ * credit line and the primary action with the menu. `variant="full"` (the detail) adds auth and renewal, notes, overage, holds,
+ * the per-credit detail and the last claim.
  * `embedded` drops the card frame and the name, for a row inside an identity group.
  * `search` keeps the filters of the page on the link to the detail.
  */
-export function AccountCard({ account, sections, search, embedded = false, nameLink = true }: {
+export function AccountCard({ account, sections, search, embedded = false, nameLink = true, variant = "compact" }: {
   account: Account;
   sections: AccountSections;
   search?: string;
   embedded?: boolean;
   nameLink?: boolean;
+  variant?: "compact" | "full";
 }) {
   const refresh = useAccountRefresh();
+  const compact = variant === "compact";
   const result = account.primaryLimit;
   const frame = (children: React.ReactNode) => embedded ? (
-    <div data-key={account.key} data-slot="account-row" className={cn("space-y-4 py-4 first:pt-0 last:pb-0", account.leftOut && "opacity-70")}>{children}</div>
+    <div data-key={account.key} data-slot="account-row" className={cn(compact ? "space-y-3 py-3 first:pt-0 last:pb-0" : "space-y-4 py-4 first:pt-0 last:pb-0", account.leftOut && "opacity-70")}>{children}</div>
   ) : (
-    <Card data-key={account.key} className={cn("gap-4", account.leftOut && "opacity-70")}>{children}</Card>
+    <Card data-key={account.key} data-variant={variant} className={cn(compact ? "gap-3 py-4" : "gap-4", account.leftOut && "opacity-70")}>{children}</Card>
   );
   return frame(<>
       <CardHeader className={cn("space-y-0", embedded && "px-0")}>
@@ -278,31 +335,55 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
         {/* The badges wrap under the name, so a long plan text never shares a line with the buttons. */}
         <div className="mt-1.5 flex min-h-6 flex-wrap items-center gap-1.5">
           {embedded ? null : <ToolBadge tool={account.provider} />}
-          {result?.plan ? <Badge variant="secondary" title="Account plan">{result.plan}</Badge> : null}
-          {result ? <StatusBadge status={result.status} /> : null}
+          {compact ? (
+            <>
+              {sections.login === "loading" ? <Skeleton className="h-5 w-20" /> : <AuthStateBadge state={account.state} />}
+              {/* A live reading is the normal state and needs no badge. A cached or missing one tells the reader why a bar may be old. */}
+              {result && result.status !== "live" ? <StatusBadge status={result.status} /> : null}
+            </>
+          ) : (
+            <>
+              {result?.plan ? <Badge variant="secondary" title="Account plan">{result.plan}</Badge> : null}
+              {result ? <StatusBadge status={result.status} /> : null}
+            </>
+          )}
           {account.exclusion ? <Badge variant="muted" title={account.exclusion.title}>{account.exclusion.label}</Badge> : null}
           {account.pools.length > 0 ? (
             <Badge variant="secondary" title={`Member of ${account.pools.join(", ")}`}>Pool member</Badge>
           ) : null}
           {embedded && account.label !== account.name ? <span className="min-w-0 break-all text-caption text-muted-foreground">{account.label}</span> : null}
+          {compact && account.attention && sections.login !== "loading" ? (
+            <div className="ml-auto"><LoginActions account={account} primary /></div>
+          ) : null}
         </div>
-        {account.accountInfo ? <div className="mt-1"><AccountLine account={account.accountInfo} /></div> : null}
-        <CardDescription className="mt-1 text-meta">
-          {result?.capturedAt ? `Captured ${relTime(result.capturedAt)}` : sections.limits === "loading" ? "Reading limits" : "No capture timestamp"}
-        </CardDescription>
+        {compact ? null : (
+          <>
+            {account.accountInfo ? <div className="mt-1"><AccountLine account={account.accountInfo} /></div> : null}
+            <CardDescription className="mt-1 text-meta">
+              {result?.capturedAt ? `Captured ${relTime(result.capturedAt)}` : sections.limits === "loading" ? "Reading limits" : "No capture timestamp"}
+            </CardDescription>
+          </>
+        )}
       </CardHeader>
-      <CardContent className={cn("space-y-4", embedded && "px-0")}>
-        <LoginSection account={account} state={sections.login} />
-        <Separator />
-        <LimitsSection account={account} state={sections.limits} />
+      <CardContent className={cn(compact ? "space-y-3" : "space-y-4", embedded && "px-0")}>
+        {compact ? (
+          <CompactLimits account={account} state={sections.limits} />
+        ) : (
+          <>
+            <LoginSection account={account} state={sections.login} />
+            <Separator />
+            <LimitsSection account={account} state={sections.limits} />
+          </>
+        )}
       </CardContent>
   </>);
 }
 
-/** The loading frame of a card: the same header, login part and limits part, at the same sizes. */
-function AccountCardSkeleton() {
+/** The loading frame of a compact card: the same header, badge row and bars, at the same sizes. */
+function AccountCardSkeleton({ variant = "compact" }: { variant?: "compact" | "full" }) {
+  const compact = variant === "compact";
   return (
-    <Card data-slot="card" aria-busy="true" className="gap-4">
+    <Card data-slot="card" aria-busy="true" className={compact ? "gap-3 py-4" : "gap-4"}>
       <CardHeader className="space-y-0">
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 grow items-center gap-2">
@@ -316,12 +397,16 @@ function AccountCardSkeleton() {
           </div>
         </div>
         <div className="mt-1.5 min-h-6" />
-        <Skeleton className="mt-1 h-4 w-40" />
+        {compact ? null : <Skeleton className="mt-1 h-4 w-40" />}
       </CardHeader>
-      <CardContent className="space-y-4">
-        <LoginSkeleton />
-        <Separator />
-        <LimitsSkeleton />
+      <CardContent className={compact ? "space-y-3" : "space-y-4"}>
+        {compact ? <CompactSkeleton /> : (
+          <>
+            <LoginSkeleton />
+            <Separator />
+            <LimitsSkeleton />
+          </>
+        )}
       </CardContent>
     </Card>
   );
