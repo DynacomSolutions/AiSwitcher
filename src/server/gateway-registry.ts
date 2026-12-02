@@ -21,7 +21,7 @@ import { expandPath, translateHostPath } from "../identities/match.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, parseIdentitiesFile } from "../identities/store.ts";
 import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
-import { isRefreshableLogin } from "../gateway/home-mirror.ts";
+import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from "../gateway/home-mirror.ts";
 import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
 import { zaiAuthContent } from "../identities/zai-auth.ts";
 import { CliUsageError } from "../cli/errors.ts";
@@ -342,7 +342,7 @@ async function casRow(
   store: Store,
   path: string,
   account: string,
-  next: (row: Awaited<ReturnType<Store["get"]>>[number] | undefined) => { content: string; kind: "login" | "marker" } | undefined,
+  next: (row: Awaited<ReturnType<Store["get"]>>[number] | undefined) => { content: string; kind: "login" | "hostfile" | "marker" } | undefined,
 ): Promise<boolean> {
   for (let i = 0; i < ATTEMPTS; i++) {
     const row = (await store.get([path]))[0];
@@ -380,6 +380,21 @@ function stripPiProvider(text: string, provider: string): string | undefined {
   }
 }
 
+/** Adds `fingerprints` to the `login-replaced.json` marker row beside `loginPath`, keeping the ones already recorded. */
+async function recordReplacedFingerprints(store: Store, loginPath: string, account: string, fingerprints: string[], now: Date): Promise<void> {
+  const markerPath = `${loginPath.slice(0, loginPath.lastIndexOf("/") + 1)}${REPLACED_MARKER_FILE}`;
+  await casRow(store, markerPath, account, (row) => {
+    let earlier: string[] = [];
+    try {
+      const parsed = row ? (JSON.parse(row.content.toString("utf8")) as { fingerprints?: unknown }) : undefined;
+      if (Array.isArray(parsed?.fingerprints)) earlier = parsed.fingerprints.filter((f): f is string => typeof f === "string");
+    } catch {
+      // An unreadable marker is replaced.
+    }
+    return { content: `${JSON.stringify({ at: now.toISOString(), fingerprints: [...new Set([...earlier, ...fingerprints])] })}\n`, kind: "marker" };
+  });
+}
+
 /**
  * Removes the credentials of a retired identity from the store (hard rule: a retired identity loses its credentials, and `unretire`
  * never restores them). The store client has no delete, and the gateway refuses to blank a `login` row, so each login row of the
@@ -392,15 +407,25 @@ async function purgeGatewayCredentials(tool: GatewayEditableTool, identity: Iden
   const account = `${tool}/${identity.name}`;
   await withGatewayStore(deps, async (store) => {
     try {
-      const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.account === account);
+      const metas = (await store.list(0)).filter((m) => (m.kind === "login" || m.kind === "hostfile") && m.account === account);
       for (const meta of metas) {
         const crush = tool === "zai" && basename(meta.path) === "crush.json";
+        const hostfile = meta.kind === "hostfile";
+        // The refresh tokens of the row go to `login-replaced.json` first, so an offline host that still holds the retired token
+        // can never upload it over the tombstone. A fresh sign-in after `unretire` has another fingerprint and passes the guard.
+        const current = (await store.get([meta.path]))[0];
+        if (current && (current.kind === "login" || current.kind === "hostfile")) {
+          const fps = refreshFingerprints(current.content.toString("utf8"));
+          if (fps.length > 0) await recordReplacedFingerprints(store, meta.path, account, fps, now);
+        }
         const done = await casRow(store, meta.path, account, (row) => {
-          // A row that is gone, or no longer a login, has nothing left to remove.
-          if (!row || row.kind !== "login") return undefined;
+          // A row that is gone, or no longer a login or host file, has nothing left to remove.
+          if (!row || (row.kind !== "login" && row.kind !== "hostfile")) return undefined;
           if (crush) {
+            // Only the key goes; the rest of the file holds no secret.
             const next = stripApiKey(row.content.toString("utf8"), "zai");
-            if (next !== undefined) return { content: next, kind: "login" };
+            if (next !== undefined) return { content: next, kind: hostfile ? "hostfile" : "login" };
+            if (hostfile) return undefined;
           }
           return { content: REVOKED_ROW, kind: "marker" };
         });

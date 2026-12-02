@@ -5,7 +5,8 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOOL_CONFIGS } from "../../src/cli/identities/resolve-tool.ts";
-import type { HomeFileKind, HomeFileMeta, HomeFileRow, PutResult } from "../../src/gateway/home-store.ts";
+import { importHome } from "../../src/gateway/home-import.ts";
+import type { HomeFileKind, HomeFileMeta, HomeFileRow, PgHomeStore, PutResult } from "../../src/gateway/home-store.ts";
 import { gatewayAdoptLogin } from "../../src/server/gateway-login.ts";
 import { GEMINI_PROVIDER, geminiGrantPath } from "../../src/identities/gemini-grant.ts";
 import { GATEWAY_REGISTRY_TOOLS, gatewayModeActive, registryStorePath, type GatewayRegistryDeps } from "../../src/server/gateway-registry.ts";
@@ -391,6 +392,60 @@ describe("retiring an identity removes its credentials from the store", () => {
     const res = await call(createApp({ ...base, gatewayRegistry: { store: m.store } }), "POST", "/api/identities/zai/z1/retire");
     expect(res.status).toBe(200);
     expect(m.text(".zai/identities/z1/crush.json")).not.toContain(SYNTHETIC_KEY);
+  });
+
+  test("an offline host with a stale registry cannot re-upload the retired token, and a fresh sign-in after unretire can", async () => {
+    const m = seeded();
+    const app = createApp({ ...base, gatewayRegistry: { store: m.store } });
+    expect((await call(app, "POST", "/api/identities/claude/c1/retire")).status).toBe(200);
+    // The marker beside the login lists only fingerprints, never the token.
+    const marker = JSON.parse(m.text(`${MEMBER}/login-replaced.json`)!) as { fingerprints: string[] };
+    expect(marker.fingerprints).toHaveLength(1);
+    expect(m.text(`${MEMBER}/login-replaced.json`)).not.toContain("SYNTHETIC_FIXTURE");
+    expect(m.rows.get(`${MEMBER}/login-replaced.json`)!.kind).toBe("marker");
+
+    const home = await mkdtemp(join(tmpdir(), "ais-gw-retire-import-"));
+    try {
+      const entry = (content: string) => ({ abs: join(home, MEMBER, ".credentials.json"), account: "claude/c1", kind: "login" as const, content: Buffer.from(content) });
+      const stale = await importHome(m.store as unknown as PgHomeStore, { home, entries: [entry(loginText)] });
+      expect(stale.skipped.some((x) => x.path === `${MEMBER}/.credentials.json` && x.why.includes("replaced"))).toBe(true);
+      expect(usableLogins(m, "claude/c1")).toEqual([]);
+      expect(m.text(`${MEMBER}/.credentials.json`)).not.toContain("SYNTHETIC_FIXTURE");
+
+      // A fresh sign-in (another refresh token) is not blocked.
+      expect((await call(app, "POST", "/api/identities/claude/c1/unretire")).status).toBe(200);
+      const fresh = JSON.stringify({ claudeAiOauth: { accessToken: "a2-SYNTHETIC_FIXTURE", refreshToken: "r2-SYNTHETIC_FIXTURE", expiresAt: 2 } });
+      await importHome(m.store as unknown as PgHomeStore, { home, entries: [entry(fresh)] });
+      expect(m.text(`${MEMBER}/.credentials.json`)).toBe(fresh);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("hostfile rows of zai and opencode are purged on retire", async () => {
+    const zdir = join(homedir(), ".zai", "identities", "z1");
+    const zm = memStore({
+      ".zai/identities.json": { content: registry([{ name: "z1", label: "Z1", configDir: zdir }]) },
+      ".zai/identities/z1/crush.json": { content: JSON.stringify({ options: { keep: true }, providers: { zai: { api_key: SYNTHETIC_KEY, name: "z" } } }), kind: "hostfile", account: "zai/z1" },
+    });
+    expect((await call(createApp({ ...base, gatewayRegistry: { store: zm.store } }), "POST", "/api/identities/zai/z1/retire")).status).toBe(200);
+    expect(zm.text(".zai/identities/z1/crush.json")).not.toContain(SYNTHETIC_KEY);
+    expect(JSON.parse(zm.text(".zai/identities/z1/crush.json")!)).toMatchObject({ options: { keep: true }, providers: { zai: { name: "z" } } });
+    expect(zm.rows.get(".zai/identities/z1/crush.json")!.kind).toBe("hostfile");
+
+    const odir = join(homedir(), ".opencode", "identities", "o1");
+    const auth = JSON.stringify({ anthropic: { type: "oauth", access: "a-SYNTHETIC_FIXTURE", refresh: "r-SYNTHETIC_FIXTURE", expires: 1 } });
+    const om = memStore({
+      ".opencode/identities.json": { content: registry([{ name: "o1", label: "O1", configDir: odir }]) },
+      ".opencode/identities/o1/data/opencode/auth.json": { content: auth, kind: "hostfile", account: "opencode/o1" },
+    });
+    const res = await call(createApp({ ...base, gatewayRegistry: { store: om.store } }), "POST", "/api/identities/opencode/o1/retire");
+    expect(res.status).toBe(200);
+    const row = om.rows.get(".opencode/identities/o1/data/opencode/auth.json")!;
+    expect(row.kind).toBe("marker");
+    expect(row.content.toString("utf8")).toBe("{}\n");
+    expect(om.text(".opencode/identities/o1/data/opencode/login-replaced.json")).toContain("fingerprints");
+    expect(om.text(".opencode/identities/o1/data/opencode/login-replaced.json")).not.toContain("SYNTHETIC_FIXTURE");
   });
 
   test("a store failure during the purge is an error, not a silent success", async () => {
