@@ -205,6 +205,7 @@ export const api = {
   getResetLog: (query: ResetLogQuery, signal?: AbortSignal) =>
     request<ResetLogResponse>(withParams("/api/logs/resets", {
       identity: query.identity,
+      account: query.account,
       provider: query.provider,
       trigger: query.trigger,
       outcome: query.outcome,

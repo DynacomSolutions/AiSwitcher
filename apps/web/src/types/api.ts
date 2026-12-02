@@ -1261,11 +1261,15 @@ export interface ResetLogResponse {
   configured?: boolean;
 }
 
+/** Each filter below is a comma list: a row matches any item. */
 export interface ResetLogQuery {
+  /** Bare identity names. */
   identity?: string;
-  provider?: ResetLogProvider;
-  trigger?: ResetLogTrigger;
-  outcome?: ResetLogOutcome;
+  /** `<provider>.<identity>` tokens. */
+  account?: string;
+  provider?: string;
+  trigger?: string;
+  outcome?: string;
   /** First instant, ICT day start: `<date>T00:00:00+07:00`. */
   from?: string;
   /** Last instant, ICT day end: `<date>T23:59:59.999+07:00`. */
