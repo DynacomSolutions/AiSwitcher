@@ -202,6 +202,8 @@ export function createLocalGateway(deps: LocalGatewayDeps): LocalGateway {
         init.body = body.stream;
         init.duplex = "half";
       }
+      // Bun's own 300 s fetch timeout must not abort a slow upstream LLM call; the caller's signal still cancels it.
+      (init as { timeout?: boolean }).timeout = false;
       return deps.fetch(upstreamUrl, init);
     };
     const attempt = async (identity: string): Promise<Response> => {
