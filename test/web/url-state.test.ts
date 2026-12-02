@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { boolField, enumField, listField, numberEnumField, parseUrlState, textField, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
+import { boolField, enumField, listField, sortedListField, numberEnumField, parseUrlState, textField, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 
 const schema = {
   provider: listField(),
@@ -44,5 +44,17 @@ describe("url state", () => {
   test("a default of true that is turned off writes 0", () => {
     const out = writeUrlState(schema, { provider: [], since: 30, q: "", metric: "cost", used: false });
     expect(out.toString()).toBe("used=0");
+  });
+
+  test("a sorted list: one value, several, repeats, unknown items, the old single form and an empty list", () => {
+    const schema = { provider: sortedListField(), status: sortedListField(["ok", "expired"]) };
+    const read = (query: string) => parseUrlState(schema, new URLSearchParams(query));
+    expect(read("provider=b")).toEqual({ provider: ["b"], status: [] });
+    expect(read("provider=c%2Ca%2Cb%2Ca").provider).toEqual(["a", "b", "c"]);
+    expect(read("status=ok%2Cnope%2Cexpired").status).toEqual(["expired", "ok"]);
+    expect(read("provider=").provider).toEqual([]);
+    // The address is one stable form whatever the click order, and an empty list removes the key.
+    expect(writeUrlState(schema, { provider: ["b", "a", "b"], status: ["ok"] }).toString()).toBe("provider=a%2Cb&status=ok");
+    expect(writeUrlState(schema, { provider: [], status: [] }, new URLSearchParams("provider=a&keep=1")).toString()).toBe("keep=1");
   });
 });
