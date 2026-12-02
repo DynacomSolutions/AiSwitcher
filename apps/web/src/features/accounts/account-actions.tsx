@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Ellipsis } from "lucide-react";
+import type * as React from "react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -42,7 +43,7 @@ function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) 
  * The login actions of one account: Log in, Refresh token, Set API key and the host renewal. They stay visible on the card
  * because a login that needs a fix needs an obvious button. A retired account offers none.
  */
-export function LoginActions({ account }: { account: Account }) {
+export function LoginActions({ account, primary = false }: { account: Account; primary?: boolean }) {
   const qc = useQueryClient();
   const entry = account.auth?.entry ?? null;
   const row = account.auth;
@@ -70,42 +71,34 @@ export function LoginActions({ account }: { account: Account }) {
   const running = row?.renewal?.host?.running ?? false;
 
   if (account.retired || (!entry && !row?.canRefreshHere)) return null;
+  // The first action is the primary one. A compact card shows only it; the detail shows all.
+  const actions: { key: string; node: React.ReactNode }[] = [];
+  if (entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh")) {
+    actions.push({ key: "refresh", node: (
+      <Button key="refresh" variant="outline" size="sm" disabled={refreshToken.isPending}
+        title="Read the quota now. This renews the token only when it has expired. It does not force a refresh."
+        onClick={() => refreshToken.mutate(account.name)}>Refresh token</Button>) });
+  }
+  if (entry && supportsFix(entry, "login")) {
+    actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>Log in</Button> });
+  }
+  if (entry && supportsFix(entry, "zai-key")) {
+    actions.push({ key: "zai-key", node: <Button key="zai-key" variant="outline" size="sm" onClick={() => setKeyDialog(true)}>Set API key</Button> });
+  }
+  for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key"].includes(f.toLowerCase())) ?? []) {
+    actions.push({ key: fix, node: <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">{fix}</Button> });
+  }
+  if (row?.canRefreshHere) {
+    actions.push({ key: "host", node: (
+      <Button key="host" variant="outline" size="sm" title="Run the renewal pass of this host for this login now" disabled={hostRenewal.isPending || running} onClick={() => hostRenewal.mutate()}>
+        {running || hostRenewal.isPending ? "Renewing…" : "Run host renewal"}
+      </Button>) });
+  }
+  if (actions.length === 0) return null;
   return (
     <>
-      <div data-slot="login-actions" className="flex flex-wrap justify-start gap-1.5">
-        {entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh") ? (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={refreshToken.isPending}
-            title="Read the quota now. This renews the token only when it has expired. It does not force a refresh."
-            onClick={() => refreshToken.mutate(account.name)}
-          >
-            Refresh token
-          </Button>
-        ) : null}
-        {entry && supportsFix(entry, "login") ? (
-          <Button variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate()}>
-            Log in
-          </Button>
-        ) : null}
-        {entry && supportsFix(entry, "zai-key") ? (
-          <Button variant="outline" size="sm" onClick={() => setKeyDialog(true)}>
-            Set API key
-          </Button>
-        ) : null}
-        {entry?.fixable
-          .filter((fix) => !["refresh", "login", "zai-key"].includes(fix.toLowerCase()))
-          .map((fix) => (
-            <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">
-              {fix}
-            </Button>
-          ))}
-        {row?.canRefreshHere ? (
-          <Button variant="outline" size="sm" title="Run the renewal pass of this host for this login now" disabled={hostRenewal.isPending || running} onClick={() => hostRenewal.mutate()}>
-            {running || hostRenewal.isPending ? "Renewing…" : "Run host renewal"}
-          </Button>
-        ) : null}
+      <div data-slot="login-actions" className={primary ? "flex shrink-0 justify-end" : "flex flex-wrap justify-start gap-1.5"}>
+        {(primary ? actions.slice(0, 1) : actions).map((action) => action.node)}
       </div>
       {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => setFlowId(null)} /> : null}
       {keyDialog ? <ZaiKeyDialog identity={account.name} onClose={() => setKeyDialog(false)} /> : null}

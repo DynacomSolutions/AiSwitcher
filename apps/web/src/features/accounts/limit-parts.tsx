@@ -91,6 +91,27 @@ export function WindowRow({ window, showPrecision = false }: { window: LimitWind
   );
 }
 
+/** One limit window of a compact card: the label, the percentage and the countdown on one line, then the bar. */
+export function CompactWindow({ window }: { window: LimitWindow }) {
+  const pct = clampPercent(window.usedPercent);
+  return (
+    <div data-slot="compact-window" className="space-y-1">
+      <div className="flex items-baseline justify-between gap-3 text-meta">
+        <span className="min-w-0 truncate" title={window.label}>{window.label}</span>
+        <span className="flex shrink-0 items-baseline gap-2 whitespace-nowrap tabular-nums">
+          <span className="font-medium">{`${pct.toFixed(0)}%`}</span>
+          {window.resetsAtMs !== undefined ? (
+            <span className="text-caption text-muted-foreground" data-slot="reset-times">resets <ResetCountdown ms={window.resetsAtMs} /></span>
+          ) : window.resetsAt ? (
+            <span className="text-caption text-muted-foreground" data-slot="reset-times">{window.resetsAt}</span>
+          ) : null}
+        </span>
+      </div>
+      <Progress value={pct} aria-label={window.label} className="h-1.5" indicatorClassName={windowTone(pct)} />
+    </div>
+  );
+}
+
 const GEMINI_WINDOWS = [
   { category: "session", label: "Current usage (5 hours)" },
   { category: "week", label: "Weekly limit" },
