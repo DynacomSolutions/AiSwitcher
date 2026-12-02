@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { boolField, enumField, listField, numberEnumField, parseUrlState, textField, writeUrlState } from "../../apps/web/src/lib/url-state.ts";
+import { boolField, enumField, listField, numberEnumField, parseUrlState, textField, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
 
 const schema = {
   provider: listField(),
