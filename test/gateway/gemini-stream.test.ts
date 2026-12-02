@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createGatewayApp, REPLAY_LIMIT_BYTES, type GatewayDeps } from "../../src/gateway/app.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
 import { rewriteGeminiBody, type RewriteOptions, type StreamFault } from "../../src/gateway/gemini-stream.ts";
-import { generateEnvelopeHead, wrapGenerate } from "../../src/gateway/gemini-wire.ts";
+import { generateEnvelopeHead, generateEnvelopeStart, levelModelId, wrapGenerate } from "../../src/gateway/gemini-wire.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
@@ -179,6 +179,98 @@ describe("streaming public wrap", () => {
   });
 });
 
+describe("streaming public wrap: the model follows the request, with the thinking level", () => {
+  const known = new Set(["gemini-4-neon", "gemini-4-neon-medium", "gemini-4-neon-low"]);
+  const start = generateEnvelopeStart(PROJECT, "agent/SYNTHETIC_FIXTURE-rid");
+  const wrap = (over: Partial<RewriteOptions> = {}): Partial<RewriteOptions> => ({ mode: "public", head: start, model: { base: "gemini-4-neon", known }, ...over });
+  const modelOf = (r: string | StreamFault): unknown => (typeof r === "string" ? (JSON.parse(r) as { model?: unknown }).model : r);
+  const big = "A".repeat(5000);
+
+  test("the level before and after a large payload, at every split, picks the level model", async () => {
+    const before = `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}},"contents":[{"parts":[{"inlineData":{"data":"${big}"}}]}]}`;
+    const after = `{"contents":[{"parts":[{"inlineData":{"data":"${big}"}}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}}}`;
+    for (const body of [before, after]) {
+      const seen: string[] = [];
+      const results = [await run(enc.encode(body), [1], wrap({ onModel: (m) => seen.push(m) }))];
+      for (const cut of [1, 7, 33, 2500, 5100]) results.push(await run(enc.encode(body), [cut, body.length], wrap({ onModel: (m) => seen.push(m) })));
+      for (const r of results) {
+        expect(modelOf(r)).toBe("gemini-4-neon-medium");
+        expect(r as string).toEndWith('},"model":"gemini-4-neon-medium"}');
+      }
+      expect(seen).toEqual(results.map(() => "gemini-4-neon-medium"));
+    }
+  });
+
+  test("snake case keys, an upper case level, escapes and a repeated key follow levelModelId", async () => {
+    const cases: Array<[string, string]> = [
+      ['{"generation_config":{"thinking_config":{"thinking_level":"LOW"}}}', "gemini-4-neon-low"],
+      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}},"generation_config":{"thinking_config":{"thinking_level":"low"}}}', "gemini-4-neon-medium"],
+      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":null,"thinking_level":"low"}}}', "gemini-4-neon-low"],
+      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medi\u0075m"}}}', "gemini-4-neon-medium"],
+      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}},"generationConfig":{"temperature":1}}', "gemini-4-neon"],
+      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low","thinkingLevel":"medium"}}}', "gemini-4-neon-medium"],
+    ];
+    for (const [body, expected] of cases) for (const r of await everySplit(body, wrap())) expect(modelOf(r)).toBe(expected);
+  });
+
+  test("no level, an unlisted level, a level that is not a word, a nested level and a non-object config keep the base model", async () => {
+    const bodies = [
+      '{"contents":[]}',
+      '{"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"}}}',
+      '{"generationConfig":{"thinkingConfig":{"thinkingLevel":"me dium"}}}',
+      '{"generationConfig":{"thinkingConfig":{"thinkingLevel":5}}}',
+      `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"${"m".repeat(400)}"}}}`,
+      '{"generationConfig":{"thinkingConfig":{"includeThoughts":true}}}',
+      '{"generationConfig":"x","contents":[]}',
+      '{"generationConfig":{"thinkingConfig":[]}}',
+      '{"contents":[{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}}}]}',
+      '{"tools":[{"x":{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}}}}]}',
+    ];
+    for (const body of bodies) for (const r of await run(enc.encode(body), [3], wrap()).then((x) => [x])) expect(modelOf(r)).toBe("gemini-4-neon");
+  });
+
+  test("it agrees with the buffered levelModelId on every case", async () => {
+    const bodies = [
+      '{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}}}',
+      '{"generation_config":{"thinking_config":{"thinking_level":"Low"}}}',
+      '{"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"}}}',
+      '{"contents":[]}',
+    ];
+    for (const body of bodies) expect(modelOf(await run(enc.encode(body), [2], wrap()))).toBe(levelModelId("gemini-4-neon", enc.encode(body), known));
+  });
+
+  test("a client model key is still dropped; the closing brace is held back until the body is sound", async () => {
+    expect(modelOf(await run('{"model":"evil","generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}}', [4], wrap()))).toBe("gemini-4-neon-low");
+    const r = await run('{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}},"contents":[', [5], wrap());
+    expect(r).toEqual({ kind: "invalid" });
+    // Nothing that ends the envelope has been written when the body breaks.
+    const out: string[] = [];
+    const reader = rewriteGeminiBody(chunked(enc.encode('{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}'), [5]), opts(wrap())).getReader();
+    try {
+      for (;;) {
+        const x = await reader.read();
+        if (x.done) break;
+        out.push(dec.decode(x.value));
+      }
+    } catch {
+      /* the stream fails */
+    }
+    expect(out.join("")).not.toContain('"model"');
+  });
+
+  test("the thinking level is read in bounded memory", async () => {
+    const body = `{"contents":[{"parts":[{"inlineData":{"data":"${"A".repeat(2_000_000)}"}}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}}`;
+    expect(modelOf(await run(enc.encode(body), [65536], wrap()))).toBe("gemini-4-neon-low");
+  });
+
+  test("Code Assist: the top-level model of the body is reported, without the models/ prefix", async () => {
+    const seen: string[] = [];
+    const r = await run('{"project":"p","request":{"model":"inner"},"model":"models/gemini-synthetic-1"}', [3], { onModel: (m) => seen.push(m) });
+    expect(typeof r).toBe("string");
+    expect(seen).toEqual(["gemini-synthetic-1"]);
+  });
+});
+
 describe("gemini adapter prepareStream", () => {
   const cred = { identity: "a", accessToken: "tok-SYNTHETIC_FIXTURE", projectId: PROJECT };
   const read = async (s: ReadableStream<Uint8Array>): Promise<string> => dec.decode(await new Response(s).arrayBuffer());
@@ -224,6 +316,7 @@ describe("gemini adapter prepareStream", () => {
     expect(p.ownHeaders?.["content-type"]).toBe("application/json");
     const out = JSON.parse(await read(p.body)) as Record<string, unknown>;
     expect(out).toMatchObject({ project: PROJECT, model: "gemini-synthetic-1", request: { contents: [{ parts: [{ text: "hi" }] }] } });
+    expect(Object.keys(out).at(-1)).toBe("model"); // the model follows the request
     expect(String(out.requestId)).toStartWith("agent/");
     expect(geminiAdapter.prepareStream!({ cred, method: "POST", rest: "/v1beta/models/gemini-synthetic-1:countTokens", search: "", body: chunked(enc.encode("{}"), [1]) })).toMatchObject({ refuse: { status: 413, slug: "body_too_large" } });
     expect(geminiAdapter.prepareStream!({ cred, method: "GET", rest: "/v1beta/models/gemini-synthetic-1:streamGenerateContent", search: "", body: chunked(enc.encode("{}"), [1]) })).toBeUndefined();
@@ -231,7 +324,7 @@ describe("gemini adapter prepareStream", () => {
 });
 
 /** A one-member pool gateway whose fake upstream reads each request body to the end (as a real upstream does). */
-async function rig() {
+async function rig(known?: ReadonlySet<string>) {
   const calls: Array<{ url: string; headers: Headers; body: string; failed?: true }> = [];
   const store = new MemoryGatewayStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
@@ -241,7 +334,7 @@ async function rig() {
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-29T08:00:00.000Z" });
   class OpenModels extends GeminiState {
     override async liveModels(): Promise<Set<string> | undefined> {
-      return { has: () => true } as unknown as Set<string>;
+      return (known as Set<string> | undefined) ?? ({ has: () => true } as unknown as Set<string>);
     }
   }
   const deps: GatewayDeps = {
@@ -355,8 +448,33 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
     expect(res.status).toBe(200);
     expect(r.calls[0]!.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
     expect(r.calls[0]!.body).toContain(`{"project":"${PROJECT}","requestId":"agent/`);
-    expect(r.calls[0]!.body).toContain('"model":"gemini-synthetic-1","request":{"contents":[{"parts":[{"inlineData"');
-    expect(r.calls[0]!.body.endsWith('"}}]}]}}')).toBe(true);
+    expect(r.calls[0]!.body).toContain('"request":{"contents":[{"parts":[{"inlineData"');
+    expect(r.calls[0]!.body.endsWith('"}}]}]},"model":"gemini-synthetic-1"}')).toBe(true);
+  }, 60_000);
+
+  test("public /v1beta call: the thinking level picks the listed level model, 200 (agy capture of 1 Dec 2026, thread aafc573a)", async () => {
+    const known = new Set(["gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium"]);
+    for (const [prefix, suffix] of [
+      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}},"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}]}'],
+      ['{"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"MEDIUM"}}}'],
+    ] as const) {
+      const r = await rig(known);
+      const res = await r.call("/gem/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", streamed(bigBody(prefix, suffix, over)));
+      expect(res.status).toBe(200);
+      expect(r.calls).toHaveLength(1);
+      expect(Number(r.calls[0]!.body.split("|")[0])).toBeGreaterThan(REPLAY_LIMIT_BYTES);
+      expect(r.calls[0]!.body.endsWith('"model":"gemini-4-neon-medium"}')).toBe(true);
+    }
+  }, 60_000);
+
+  test("public /v1beta call: no level, or a level that the list does not hold, keeps the base model", async () => {
+    const known = new Set(["gemini-4-neon", "gemini-4-neon-low"]);
+    for (const config of ["", ',"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}}']) {
+      const r = await rig(known);
+      const res = await r.call("/gem/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", streamed(bigBody('{"contents":[{"parts":[{"inlineData":{"data":"', `"}}]}]${config}}`, over)));
+      expect(res.status).toBe(200);
+      expect(r.calls[0]!.body.endsWith('"model":"gemini-4-neon"}')).toBe(true);
+    }
   }, 60_000);
 
   test("a duplicate project in a streamed body is refused with 400 and no complete body reaches Google", async () => {

@@ -637,7 +637,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   closing brace of the top-level object until the whole body has passed, so Google never gets a complete body that failed a check
   (the upstream call ends on a broken body, and the client gets the refusal from `fault()`); (4) a public `/v1beta/models/<m>:countTokens`
   body is rebuilt from parsed fields, so it cannot stream: it keeps the 413 `body_too_large`. A public generate body is wrapped
-  as `{"project":..,"requestId":..,"model":..,"request":<the body without its envelope keys>}`. Tests: `test/gateway/gemini-stream.test.ts`.
+  as `{"project":..,"requestId":..,"request":<the body without its envelope keys>,"model":..}`. The `model` member goes AFTER the
+  request because the level model id (`<base>-<level>`, the same rule as `levelModelId`) depends on `generationConfig.thinkingConfig.thinkingLevel`,
+  which the reader keeps (a few bytes) while the body passes. Without it Code Assist answers 404 to the base id (live bug on v0.5.173).
+  The resolved model is written to the ledger row (`onModel`). Tests: `test/gateway/gemini-stream.test.ts`.
 - **Models.** Each member's list is `POST /v1internal:fetchAvailableModels {project}` on the daily host (a read, no quota). It maps to
   `{models: [{name: "models/<id>", displayName, supportedGenerationMethods}]}`. A model's `quotaInfo` rides on its entry as `aisQuota`
   (`remainingFraction`, `resetTime`) inside the gateway only. `withoutAisQuota` removes it before any client answer. The console reads

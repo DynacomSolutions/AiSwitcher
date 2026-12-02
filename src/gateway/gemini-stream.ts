@@ -1,4 +1,4 @@
-import { DROPPED_KEYS, FILE_SCAN_LIMIT_SLUG, STORED_URI, UNOWNED_FILE_SLUG, norm, type StoredFamily } from "./gemini-wire.ts";
+import { DROPPED_KEYS, FILE_SCAN_LIMIT_SLUG, STORED_URI, UNOWNED_FILE_SLUG, norm, pickLevelModel, type StoredFamily } from "./gemini-wire.ts";
 
 /**
  * The streaming form of the Gemini body rewrite (gemini-wire.ts: `withMemberProject`, `wrapGenerate`, `checkCodeAssistFileRefs`).
@@ -16,6 +16,11 @@ import { DROPPED_KEYS, FILE_SCAN_LIMIT_SLUG, STORED_URI, UNOWNED_FILE_SLUG, norm
  * Top-level members are written again as `,"key":value` with no space between them; every nested value passes byte for byte. A Code
  * Assist model call with no `project` gets `"project":"<id>"` as the LAST member (the order of members in a JSON object is not
  * significant, RFC 8259; the buffered path writes it first, which streaming cannot do before it has read the whole object).
+ *
+ * A public call names the base model in its path and the level in the body (`generationConfig.thinkingConfig.thinkingLevel`), but Code
+ * Assist knows a level model only by its listed id `<base>-<level>`. The envelope `model` therefore goes AFTER the `request` member
+ * (the level is only known once the request has passed): `{"project":..,"requestId":..,"request":{..},"model":".."}`. The reader keeps
+ * the level (a few bytes) while the body passes and picks the id with the same rule as the buffered `levelModelId`.
  */
 
 /** Why a streamed body is refused. `stored` is a stored resource (or a body too deeply nested to check, `slug` `file_scan_limit`). */
@@ -28,8 +33,15 @@ export interface RewriteOptions {
   project: string;
   /** Code Assist: add `project` when the body names none (a model method). */
   insert?: boolean;
-  /** Public: the bytes that go before the client's object (see `generateEnvelopeHead`). */
+  /** Public: the bytes that go before the client's object (see `generateEnvelopeStart`). */
   head?: string;
+  /**
+   * Public: the base model of the call and the live list ids. When set, the envelope `model` is written after the request, as the
+   * listed level id (`<base>-<level>`) when the body names a level and the list holds that id, else the base. When unset, `head` holds the model.
+   */
+  model?: { base: string; known?: ReadonlySet<string> };
+  /** Called once, when the whole body has passed, with the model that goes upstream (public: the envelope model; Code Assist: the body's top-level `model`, when it names one). */
+  onModel?: (model: string) => void;
   /** Builds the error that fails the stream (the caller maps it to its answer). */
   fail: (fault: StreamFault) => Error;
 }
@@ -55,6 +67,10 @@ const TOOLS = 7;
 const TOOL_OBJ = 8;
 const GCR_IF_OBJ = 9; // the value of `generateContentRequest`: read only when it is an object
 const FR_IF_OBJ = 10; // the value of `functionResponse`: read only when it is an object
+const GC_IF_OBJ = 11; // the top-level `generationConfig` / `generation_config`: read only when it is an object
+const GC = 12;
+const TC_IF_OBJ = 13; // its `thinkingConfig` / `thinking_config`
+const TC = 14;
 
 // What the reader does with the current top-level member.
 const KEEP = 0;
@@ -67,6 +83,22 @@ const S_KEY_CAP = 1;
 const S_KEY_SKIP = 2;
 const S_VAL_SKIP = 3;
 const S_VAL_CAP = 4;
+const S_VAL_SMALL = 5; // a short value (the thinking level, the Code Assist model): held up to `SMALL_LIMIT` bytes, longer is "some other string"
+
+/** The longest raw `thinkingLevel` or top-level `model` value that is held. A level has at most 20 letters (6 bytes each when escaped). */
+const SMALL_LIMIT = 256;
+/** A level or model value that is not a string (or a string too long to be a level). */
+const OTHER = Symbol("other");
+type LevelValue = string | null | typeof OTHER | undefined;
+/** The spelling of a config key: camel (`thinkingConfig`) or snake (`thinking_config`). Same precedence as `levelModelId`: camel first. */
+type Spell = "c" | "s";
+interface TcSlot {
+  level: { c?: LevelValue; s?: LevelValue };
+}
+interface GcSlot {
+  /** `null`: the key was seen, its value is not an object. */
+  tc: { c?: TcSlot | null; s?: TcSlot | null };
+}
 
 interface Frame {
   obj: boolean;
@@ -79,6 +111,14 @@ interface Frame {
   nextDepth: number;
   /** Code Assist: the key just read is `fileUri`, so a string value is held and checked. */
   fileUri: boolean;
+  /** GC frame: its slot. TC frame: its slot. */
+  slot?: GcSlot | TcSlot;
+  /** The spelling of the config key just read (the value, when an object, goes to that slot). */
+  spell?: Spell;
+  /** TC frame: the level key just read. */
+  lvlKey?: Spell;
+  /** Code Assist top-level frame: the key just read is `model`. */
+  modelKey?: boolean;
 }
 
 const ws = (c: number): boolean => c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09;
@@ -116,6 +156,11 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
   private ctrl!: TransformStreamDefaultController<Uint8Array>;
   private readonly dec = new TextDecoder("utf-8", { fatal: true });
   private readonly publicMode: boolean;
+  /** Public: the `generationConfig` slots of the top-level object (a repeated key replaces the earlier one, as `JSON.parse` does). */
+  private readonly gc: { c?: GcSlot | null; s?: GcSlot | null } = {};
+  /** Code Assist: the top-level `model` string. */
+  private envModel: string | undefined;
+  private smallOver = false;
 
   constructor(private readonly opts: RewriteOptions) {
     this.publicMode = opts.mode === "public";
@@ -207,11 +252,25 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       return; // an empty Code Assist body passes as it came
     }
     if (this.phase !== 2 || this.inTok || this.sMode !== S_NONE) throw this.fault({ kind: "invalid" });
-    if (this.publicMode) this.emit("}}");
-    else {
+    if (this.publicMode) {
+      const m = this.opts.model;
+      if (m) {
+        const id = pickLevelModel(m.base, this.level(), m.known ?? new Set<string>());
+        this.opts.onModel?.(id);
+        this.emit(`},"model":${JSON.stringify(id)}}`);
+      } else this.emit("}}");
+    } else {
+      if (this.envModel !== undefined) this.opts.onModel?.(this.envModel.replace(/^models\//, ""));
       if (this.opts.insert && this.projectSeen === 0) this.emit(`${this.members > 0 ? "," : ""}"project":${JSON.stringify(this.opts.project)}`);
       this.emit("}");
     }
+  }
+
+  /** The thinking level of the request, resolved as `levelModelId` does (camel before snake at each step, `??` on the level). */
+  private level(): LevelValue {
+    const g = this.gc.c ?? this.gc.s;
+    const t = g ? (g.tc.c ?? g.tc.s) : undefined;
+    return t ? (t.level.c ?? t.level.s) : undefined;
   }
 
   /** One structural byte: the delimiter or the start of a value, an object key or a colon. Returns the next index. */
@@ -271,10 +330,16 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     this.cap[this.capLen++] = c;
   }
 
+  private pushSmall(c: number): void {
+    if (this.capLen < SMALL_LIMIT) this.cap[this.capLen++] = c;
+    else this.smallOver = true;
+  }
+
   /** Reads string bytes from index `i`; returns the next index. The closing quote ends the string. */
   private scanString(i: number, n: number): number {
     const chunk = this.chunk;
-    const capture = this.sMode === S_KEY_CAP || this.sMode === S_VAL_CAP;
+    const small = this.sMode === S_VAL_SMALL;
+    const capture = this.sMode === S_KEY_CAP || this.sMode === S_VAL_CAP || small;
     while (i < n) {
       if (this.sEsc === 0 && !capture) {
         // The bulk of a body (base64 media) is plain string bytes: skip them in a tight loop.
@@ -287,7 +352,8 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       const c = chunk[i] as number;
       if (this.sEsc === 0) {
         if (c === 0x22) {
-          if (capture) this.push(c);
+          if (small) this.pushSmall(c);
+          else if (capture) this.push(c);
           this.endString(i + 1);
           return i + 1;
         }
@@ -305,7 +371,8 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
         if (!isHex(c)) throw this.fault({ kind: "invalid" });
         if (--this.hexLeft === 0) this.sEsc = 0;
       }
-      if (capture) this.push(c);
+      if (small) this.pushSmall(c);
+      else if (capture) this.push(c);
       i++;
     }
     return i;
@@ -331,6 +398,13 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       f.st = 2;
     } else if (mode === S_KEY_SKIP) {
       f.st = 2;
+    } else if (mode === S_VAL_SMALL) {
+      const over = this.smallOver;
+      this.smallOver = false;
+      const value = over ? OTHER : this.captured();
+      if (f.lvlKey) (f.slot as TcSlot).level[f.lvlKey] = value;
+      else if (f.modelKey && typeof value === "string") this.envModel = value;
+      this.valueDone(end);
     } else {
       if (mode === S_VAL_CAP && STORED_URI.test(this.captured().trim())) throw this.fault({ kind: "stored", family: "files", slug: UNOWNED_FILE_SLUG });
       this.valueDone(end);
@@ -341,8 +415,14 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     f.fileUri = false;
     f.nextRole = IGN;
     f.nextDepth = f.depth;
+    f.lvlKey = undefined;
+    f.modelKey = false;
     const nk = norm(key);
     if (!this.publicMode && nk === "fileuri") f.fileUri = true;
+    if (!this.publicMode && this.stack.length === 1 && key === "model") {
+      f.modelKey = true;
+      this.envModel = undefined; // a repeated key: the last one wins, as in `JSON.parse`
+    }
     if (this.stack.length === 1) {
       this.action = KEEP;
       if (this.publicMode ? DROPPED_KEYS.has(nk) : key === "project") this.action = this.publicMode ? DROP : PROJECT;
@@ -355,12 +435,33 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     if (!this.publicMode) return;
     switch (f.role) {
       case ROOT:
+        if (this.stack.length === 1 && (key === "generationConfig" || key === "generation_config")) {
+          const spell: Spell = key === "generationConfig" ? "c" : "s";
+          this.gc[spell] = null; // a repeated key replaces the earlier value, whatever it was
+          f.spell = spell;
+          f.nextRole = GC_IF_OBJ;
+        }
         if (nk === "cachedcontent") throw this.fault({ kind: "stored", family: "cachedContents" });
         if (nk === "contents" || nk === "systeminstruction") f.nextRole = CONTENTS;
         else if (nk === "tools") f.nextRole = TOOLS;
         else if (nk === "generatecontentrequest") {
           f.nextRole = GCR_IF_OBJ;
           f.nextDepth = f.depth + 1;
+        }
+        break;
+      case GC:
+        if (key === "thinkingConfig" || key === "thinking_config") {
+          const spell: Spell = key === "thinkingConfig" ? "c" : "s";
+          (f.slot as GcSlot).tc[spell] = null;
+          f.spell = spell;
+          f.nextRole = TC_IF_OBJ;
+        }
+        break;
+      case TC:
+        if (key === "thinkingLevel" || key === "thinking_level") {
+          const spell: Spell = key === "thinkingLevel" ? "c" : "s";
+          (f.slot as TcSlot).level[spell] = OTHER; // until the value shows a string or null
+          f.lvlKey = spell;
         }
         break;
       case CONTENT_OBJ:
@@ -409,16 +510,31 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
           else if (depth > 2) throw this.fault({ kind: "stored", family: "files", slug: FILE_SCAN_LIMIT_SLUG });
           else role = ROOT;
         } else if (role === FR_IF_OBJ) role = isObj ? FR : IGN;
+        else if (role === GC_IF_OBJ) role = isObj ? GC : IGN;
+        else if (role === TC_IF_OBJ) role = isObj ? TC : IGN;
         else if (isObj) role = role === CONTENTS ? CONTENT_OBJ : role === PARTS ? PART_OBJ : role === TOOLS ? TOOL_OBJ : role;
       }
       let nextRole = IGN;
       if (!isObj) nextRole = role === CONTENTS ? CONTENT_OBJ : role === PARTS ? PART_OBJ : role === TOOLS ? TOOL_OBJ : IGN;
-      this.stack.push({ obj: isObj, st: 0, role, depth, nextRole, nextDepth: depth, fileUri: false });
+      const frame: Frame = { obj: isObj, st: 0, role, depth, nextRole, nextDepth: depth, fileUri: false };
+      if (role === GC) {
+        const slot: GcSlot = { tc: {} };
+        this.gc[f.spell as Spell] = slot;
+        frame.slot = slot;
+      } else if (role === TC) {
+        const slot: TcSlot = { level: {} };
+        (f.slot as GcSlot).tc[f.spell as Spell] = slot;
+        frame.slot = slot;
+      }
+      this.stack.push(frame);
       return i + 1;
     }
     if (c === 0x22) {
-      this.beginString(!f.obj || !f.fileUri ? S_VAL_SKIP : S_VAL_CAP);
+      const small = f.obj && (f.lvlKey !== undefined || f.modelKey === true);
+      this.beginString(small ? S_VAL_SMALL : !f.obj || !f.fileUri ? S_VAL_SKIP : S_VAL_CAP);
+      this.smallOver = false;
       if (this.sMode === S_VAL_CAP) this.push(0x22);
+      else if (small) this.pushSmall(0x22);
       return i + 1;
     }
     if (c === 0x2d || isDigit(c) || c === 0x74 || c === 0x66 || c === 0x6e) {
@@ -441,6 +557,8 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     this.inTok = false;
     this.tok = "";
     if (!(t === "true" || t === "false" || t === "null" || NUMBER.test(t))) throw this.fault({ kind: "invalid" });
+    const f = this.stack[this.stack.length - 1] as Frame;
+    if (t === "null" && f.obj && f.lvlKey) (f.slot as TcSlot).level[f.lvlKey] = null; // `null ?? snake`: the snake level counts
     this.valueDone(i);
   }
 
