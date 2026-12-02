@@ -4,6 +4,8 @@ import { runKubectl } from "../cli/gateway/kube-secret.ts";
 import { DEFAULT_RESERVE_PERCENT } from "../gateway/select.ts";
 import { CONSUMER_PATTERN, consumerOf } from "../gateway/types.ts";
 import { mapGatewayUsage } from "../gateway/usage-view.ts";
+import { loadPoolsByProvider } from "./pools-usage.ts";
+import type { PoolMembership } from "../gateway/usage-view.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -36,6 +38,10 @@ export interface GatewayAppDto {
   state: "active" | "revoked";
   /** The app group of this key (stored, else derived from the name). */
   consumer: string;
+  /** What `consumer` is when none is stored: the rule's result for this key name. The edit form shows it as a placeholder. */
+  defaultConsumer: string;
+  /** The pool a pool key targets, as GET /api/pools/usage names it. Absent on a pinned key, and when the provider has no pool or more than one. */
+  pool?: string;
   createdAt?: string;
   lastUsedAt?: string;
   tokens: GatewayAppTokenDto[];
@@ -99,6 +105,8 @@ export interface GatewayAppsDeps {
   kubectl?: GatewayCliDeps["kubectl"];
   codexHomesPath?: string;
   now?: () => number;
+  /** The live pools of each provider (tests); defaults to the registries and the derived Gemini pool, as GET /api/pools/usage reads them. */
+  pools?: () => Promise<Map<string, readonly PoolMembership[]>>;
 }
 
 // The admin `GET /usage` used to take several seconds with ~60 apps; give reads room.
@@ -142,8 +150,13 @@ function adminError(e: unknown): HttpError {
 const strOf = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
 const numOf = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
+/** A pool target names no pool: it follows the live pools of its provider. The name is shown only when that is exactly one pool. */
+function poolField(list: readonly PoolMembership[] | undefined): { pool?: string } {
+  return list?.length === 1 ? { pool: list[0]!.name } : {};
+}
+
 /** Maps one admin app view, or undefined when it is malformed. */
-export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undefined, usage7d: Map<string, number> | undefined): GatewayAppDto | undefined {
+export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undefined, usage7d: Map<string, number> | undefined, pools?: ReadonlyMap<string, readonly PoolMembership[]>): GatewayAppDto | undefined {
   const r = raw as Record<string, unknown> | null;
   if (!r || typeof r.name !== "string" || r.name === "") return undefined;
   const t = r.target as Record<string, unknown> | null | undefined;
@@ -174,7 +187,9 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
     ...(reservePercent !== undefined ? { reservePercent } : {}),
     effectiveReservePercent: reservePercent ?? DEFAULT_RESERVE_PERCENT,
     state: r.state === "revoked" ? "revoked" : "active",
-    consumer: strOf(r.consumer) ?? consumerOf(r.name, strOf(r.provider) ?? ""),
+    consumer: strOf(r.consumer) ?? consumerOf(r.name),
+    defaultConsumer: consumerOf(r.name),
+    ...(target.kind === "pool" ? poolField(pools?.get(strOf(r.provider) ?? "")) : {}),
     ...(strOf(r.createdAt) ? { createdAt: strOf(r.createdAt)! } : {}),
     ...(strOf(r.lastUsedAt) ? { lastUsedAt: strOf(r.lastUsedAt)! } : {}),
     tokens,
@@ -219,7 +234,8 @@ export async function loadGatewayApps(deps: GatewayAppsDeps = {}): Promise<Gatew
   const d = day.status === "fulfilled" ? day.value : undefined;
   const w = week.status === "fulfilled" ? week.value : undefined;
   const list = Array.isArray(apps.value.json.apps) ? apps.value.json.apps : [];
-  const out = list.flatMap((a) => mapGatewayApp(a, d, w) ?? []);
+  const pools = await (deps.pools ?? (() => loadPoolsByProvider()))().catch(() => undefined);
+  const out = list.flatMap((a) => mapGatewayApp(a, d, w, pools) ?? []);
   out.sort((a, b) => Number(a.state === "revoked") - Number(b.state === "revoked") || a.name.localeCompare(b.name));
   const failed = [day, week].find((x) => x.status === "rejected") as PromiseRejectedResult | undefined;
   return { ...base, configured: true, apps: out, consumers: groupConsumers(out), ...(failed ? { usageError: adminError(failed.reason).message } : {}) };

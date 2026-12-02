@@ -155,6 +155,17 @@ describe("gateway model usage", () => {
     expect(okView).toMatchObject({ configured: true, rows: [], dailyZone: "Asia/Bangkok" });
     expect(okView.daily).toEqual([{ day: "2026-11-19", provider: "claude", identity: "m1", model: null, inputTokens: 3, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 1 }]);
   });
+  test("byApp asks the daily route for by=app and maps the app and consumer; the default read sends no by", async () => {
+    const urls: string[] = [];
+    const daily = { days: [{ day: "2026-11-19", provider: "claude", identity: "m1", app: "t3-claude-m1", consumer: "t3", model: "sonnet", inputTokens: 3, outputTokens: 1, requests: 1 }] };
+    const fetchFake = (async (u: string) => { urls.push(u); return Response.json(u.includes("/daily") ? daily : { models: [] }); }) as unknown as typeof fetch;
+    const by = await loadGatewayModelUsage(90, { secretsPath: secretsFile(creds), fetch: fetchFake, byApp: true });
+    expect(urls.find((u) => u.includes("/daily"))).toContain("&by=app");
+    expect(by.daily?.[0]).toMatchObject({ app: "t3-claude-m1", consumer: "t3", inputTokens: 3 });
+    urls.length = 0;
+    await loadGatewayModelUsage(90, { secretsPath: secretsFile(creds), fetch: fetchFake });
+    expect(urls.find((u) => u.includes("/daily"))).not.toContain("by=");
+  });
   test("a failed daily route keeps the totals and names the reason; a failed totals route is the error", async () => {
     const onlyTotals = async (u: string) => (u.includes("/daily") ? new Response("", { status: 404 }) : Response.json({ models: [] }));
     const partial = await loadGatewayModelUsage(90, { secretsPath: secretsFile(creds), fetch: onlyTotals as unknown as typeof fetch });

@@ -52,6 +52,7 @@ import type {
   PoolResetReview,
   PricingResponse,
   UsageResponse,
+  UsageSeriesResponse,
 } from "@/types/api";
 
 const TOKEN_STORAGE_KEY = "ais_console_token";
@@ -217,6 +218,8 @@ export const api = {
   getModelsDetail: (id: string, signal?: AbortSignal) => request<ModelsDetailResponse>(`/api/models/${encodeURIComponent(id)}`, { signal }),
 
   getUsage: (signal?: AbortSignal) => request<UsageResponse>("/api/usage", { signal }),
+
+  getUsageSeries: (signal?: AbortSignal) => request<UsageSeriesResponse>("/api/usage/series", { signal }),
 
   getPoolsUsage: (signal?: AbortSignal) => request<PoolsUsageResponse>("/api/pools/usage", { signal }),
 

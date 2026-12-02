@@ -31,7 +31,7 @@ const liveBaseline = process.env.AIS_E2E_LIVE_BASELINE === "1";
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 
 const ROUTES = [
-  "/", "/identities", "/limits", "/usage", "/usage/gateway", "/gateway", "/gateway/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
+  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway", "/gateway/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers",
   "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
   // The merged page: the other views, a detail page on a phone, and the old addresses (they redirect).
   "/identities?view=identity", "/identities?view=pools", "/identities/claude/claude-name-1-verylongunbrokentokenverylongunbrokentokenverylongunbrokentokenverylong",
@@ -612,7 +612,7 @@ for (const vp of VIEWPORTS) {
         const m = await page.eval<{ scrollWidth: number; clientWidth: number; bodyScrollWidth: number; offenders: string[] }>(MEASURE);
         if (evidence) {
           await mkdir(evidence, { recursive: true });
-          await writeFile(join(evidence, `${vp.width}${route === "/" ? "-dashboard" : route.replaceAll("/", "-")}.png`), await page.screenshot());
+          await writeFile(join(evidence, `${vp.width}${route === "/" ? "-dashboard" : route.replaceAll(/[^a-z0-9]+/gi, "-")}.png`), await page.screenshot());
         }
         const detail = `${route}: scrollWidth ${m.scrollWidth} > clientWidth ${m.clientWidth}\n${m.offenders.join("\n")}`;
         expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);

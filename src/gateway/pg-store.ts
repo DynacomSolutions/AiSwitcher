@@ -35,6 +35,7 @@ import transcriptEncryption0026 from "./migrations/0026_transcript_encryption.sq
 import browserAgentProvider0027 from "./migrations/0027_browser_agent_provider.sql" with { type: "text" };
 import providerHolds0028 from "./migrations/0028_provider_holds.sql" with { type: "text" };
 import appConsumer0029 from "./migrations/0029_app_consumer.sql" with { type: "text" };
+import appConsumerNumbered0030 from "./migrations/0030_app_consumer_numbered.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
 
@@ -70,6 +71,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0027_browser_agent_provider", sql: browserAgentProvider0027 },
   { version: "0028_provider_holds", sql: providerHolds0028 },
   { version: "0029_app_consumer", sql: appConsumer0029 },
+  { version: "0030_app_consumer_numbered", sql: appConsumerNumbered0030 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -809,14 +811,15 @@ export class PgGatewayStore implements GatewayStore {
     }));
   }
 
-  async usageByModelDaily(since: Date, until: Date | undefined, tz: string): Promise<ModelDailyUsageRow[]> {
+  async usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp = false): Promise<ModelDailyUsageRow[]> {
     const viaRollup = await this.viaRollup(since, until, async (plan) => {
       // A 15-minute bucket sits in one local day only when the zone's offset is a whole number of 15 minutes.
       if (!(await this.zoneFitsBuckets(tz, since, until))) return undefined;
-      const q = rollupAggregateSql(rollupSource(plan, tz), "day, provider, identity, model", "day, provider, identity, model");
-      return this.dailyRows((await this.sql.unsafe(q.text, q.params)) as Record<string, unknown>[]);
+      const cols = byApp ? "day, provider, identity, app, model" : "day, provider, identity, model";
+      const q = rollupAggregateSql(rollupSource(plan, tz), cols, cols);
+      return this.dailyRows((await this.sql.unsafe(q.text, q.params)) as Record<string, unknown>[], byApp);
     });
-    return viaRollup ?? this.usageByModelDailyRaw(since, until, tz);
+    return viaRollup ?? this.usageByModelDailyRaw(since, until, tz, byApp);
   }
 
   /**
@@ -842,7 +845,7 @@ export class PgGatewayStore implements GatewayStore {
     }
   }
 
-  private dailyRows(rows: Record<string, unknown>[]): ModelDailyUsageRow[] {
+  private dailyRows(rows: Record<string, unknown>[], byApp = false): ModelDailyUsageRow[] {
     return rows.map((r) => {
       const nullRequests = Number(r.n_requests);
       const priced = nullRequests > 0
@@ -862,6 +865,7 @@ export class PgGatewayStore implements GatewayStore {
         day: String(r.day),
         provider: String(r.provider),
         identity: String(r.identity),
+        ...(byApp ? { app: String(r.app) } : {}),
         model: r.model === null || r.model === undefined ? null : String(r.model),
         inputTokens: Number(r.input_tokens),
         outputTokens: Number(r.output_tokens),
@@ -874,8 +878,27 @@ export class PgGatewayStore implements GatewayStore {
     });
   }
 
-  private async usageByModelDailyRaw(since: Date, until: Date | undefined, tz: string): Promise<ModelDailyUsageRow[]> {
+  private async usageByModelDailyRaw(since: Date, until: Date | undefined, tz: string, byApp = false): Promise<ModelDailyUsageRow[]> {
     const to = until ? until.toISOString() : null;
+    if (byApp) {
+      // The by-app read has its own static text with bound parameters, so the default read below keeps its exact query.
+      const text = `
+        SELECT to_char(ts AT TIME ZONE $1::text, 'YYYY-MM-DD') AS day, provider, identity, app, model,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens,
+          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+          COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+          COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
+          COUNT(*) AS requests,
+          COALESCE(SUM(input_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_input,
+          COALESCE(SUM(output_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_output,
+          COALESCE(SUM(cache_read_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_cache_read,
+          COALESCE(SUM(cache_write_tokens) FILTER (WHERE est_cost_usd IS NULL), 0) AS n_cache_write,
+          COUNT(*) FILTER (WHERE est_cost_usd IS NULL) AS n_requests
+        FROM gateway_usage WHERE ts >= $2::timestamptz AND ($3::timestamptz IS NULL OR ts < $3::timestamptz)
+        GROUP BY 1, provider, identity, app, model ORDER BY 1, provider, identity, app, model`;
+      return this.dailyRows((await this.sql.unsafe(text, [tz, since.toISOString(), to])) as Record<string, unknown>[], true);
+    }
     // One pass over the ts range: rows with a cost sum it, rows without one are priced from their tokens below.
     const rows = await this.sql`
       SELECT to_char(ts AT TIME ZONE ${tz}, 'YYYY-MM-DD') AS day, provider, identity, model,
@@ -892,7 +915,7 @@ export class PgGatewayStore implements GatewayStore {
         COUNT(*) FILTER (WHERE est_cost_usd IS NULL) AS n_requests
       FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
       GROUP BY 1, provider, identity, model ORDER BY 1, provider, identity, model`;
-    return this.dailyRows(rows);
+    return this.dailyRows(rows, byApp);
   }
 
   async putBrowserBinding(b: BrowserBinding): Promise<void> {

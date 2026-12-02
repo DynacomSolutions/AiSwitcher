@@ -1,11 +1,17 @@
-import { StatCard } from "@/components/data/stat-card";
 import type * as React from "react";
-import { isReportableModel } from "@/lib/model-id";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
-import { ResponsiveBar } from "@nivo/bar";
-import type { ComputedDatum } from "@nivo/bar";
+import { useMemo } from "react";
+import { Link, useLocation } from "react-router-dom";
 
+import { TimeSeriesChart, ChartSkeleton, CHART_HEIGHT } from "@/components/charts/TimeSeriesChart";
+import { FilterBar } from "@/components/data/filter-bar";
+import { IdentityTreeSelect } from "@/components/data/identity-tree-select";
+import { MultiSelect } from "@/components/data/multi-select";
+import { PeriodSelect } from "@/components/data/period-select";
+import { QueryBoundary } from "@/components/data/query-boundary";
+import { SegmentBar } from "@/components/data/segment-bar";
+import { ShareBar } from "@/components/data/share-bar";
+import { StatCard } from "@/components/data/stat-card";
+import { useAccountTree } from "@/components/data/use-account-tree";
 import { IdentityChip } from "@/components/badges";
 import { ProviderIcon, ProviderLabel } from "@/components/provider-icon";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
@@ -14,45 +20,31 @@ import { UsageDataStatus } from "@/components/usage-data-status";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { useGatewayUsageQuery, useUsageQuery } from "@/hooks/queries";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hooks/queries";
+import { useUrlState } from "@/lib/url-state";
+import { expandSelection, type AccountTree } from "@/lib/account-tree";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { applyPeriod, buildBuckets, periodLabel, providersByTokens, type Bucket, type ChartMetric, type Granularity, type SinceDays } from "@/lib/usage-period";
-import { classifyUsageError, hasPartialUsageCoverage, usageErrorLabel } from "@/lib/usage-summary";
+import { applyPeriod, periodLabel } from "@/lib/usage-period";
+import { decodeUsageSeries } from "@/lib/usage-cube";
+import {
+  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
+  type UsageMetric, type UsageState, type UsageView,
+} from "@/lib/usage-view";
+import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
 import { exclusionBadge } from "@/lib/exclusion";
-import { placeTooltip } from "@/lib/tooltip-position";
-import { cn } from "@/lib/utils";
-import type { GatewayUsageResponse, RealCostInfo, TokscaleEntry, UsageResult } from "@/types/api";
+import type { BucketGranularity } from "@/lib/usage-cube";
+import type { GatewayUsageResponse, RealCostInfo, UsageResult } from "@/types/api";
 
-
-const GRANULARITIES: { value: Granularity; label: string }[] = [
+const GRANULARITIES: { value: BucketGranularity; label: string }[] = [
   { value: "day", label: "Daily" },
   { value: "week", label: "Weekly" },
   { value: "month", label: "Monthly" },
 ];
 
-const METRICS: { value: ChartMetric; label: string }[] = [
+const METRICS: { value: UsageMetric; label: string }[] = [
   { value: "tokens", label: "Tokens" },
   { value: "cost", label: "Cost" },
 ];
@@ -60,227 +52,11 @@ const METRICS: { value: ChartMetric; label: string }[] = [
 /** Compact dollar ticks for the cost axis: $0.50, $12, $1.2K. */
 const AXIS_MONEY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2 });
 
-const SINCE_OPTIONS: { value: SinceDays; label: string }[] = [
-  { value: 7, label: "Last 7 days" },
-  { value: 30, label: "Last 30 days" },
-  { value: 90, label: "Last 90 days" },
-  { value: 0, label: "All time" },
-];
+/** The four token types of the total card, with their colours. */
+const SEGMENT_COLOURS = { input: "var(--chart-1)", cacheWrite: "var(--chart-4)", output: "var(--chart-3)", cacheRead: "var(--chart-2)" } as const;
 
-const CHART_PALETTE = ["#8b5cf6", "#22d3ee", "#f59e0b", "#34d399", "#f472b6", "#94a3b8", "#ef4444", "#3b82f6", "#a3e635", "#14b8a6", "#d946ef", "#fb923c"];
-
-/** Colour of the provider at `index` (biggest first). The palette comes first; any
- * further provider gets a golden-angle hue, so no two providers share a colour. */
-function chartColour(index: number): string {
-  if (index < CHART_PALETTE.length) return CHART_PALETTE[index]!;
-  const step = index - CHART_PALETTE.length;
-  return `hsl(${Math.round((step * 137.508 + 20) % 360)} ${62 + (step % 3) * 8}% ${48 + (step % 2) * 10}%)`;
-}
-
-function uniqueSorted(values: Iterable<string>): string[] {
-  return [...new Set(values)].sort((a, b) => a.localeCompare(b));
-}
-
-function sumReport(results: UsageResult[], pick: (report: NonNullable<UsageResult["report"]>) => number): number {
-  let total = 0;
-  for (const result of results) if (result.report) total += pick(result.report);
-  return total;
-}
-
-function filterResults(
-  results: UsageResult[],
-  filters: { provider: string; identity: string; model: string },
-): UsageResult[] {
-  return results.filter((result) => {
-    if (filters.provider !== "all" && result.provider !== filters.provider) return false;
-    if (filters.identity !== "all" && result.identity.name !== filters.identity) return false;
-    if (filters.model !== "all" && !result.report?.entries.some((e) => e.model === filters.model)) return false;
-    return true;
-  });
-}
-
-interface ModelRow {
-  model: string;
-  providers: Set<string>;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  messages: number;
-  cost: number;
-}
-
-function buildModelRows(results: UsageResult[]): ModelRow[] {
-  const rows = new Map<string, ModelRow>();
-  for (const result of results) {
-    const entries: TokscaleEntry[] = result.report?.entries ?? [];
-    for (const entry of entries) {
-      let row = rows.get(entry.model);
-      if (!row) rows.set(entry.model, (row = { model: entry.model, providers: new Set(), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, messages: 0, cost: 0 }));
-      row.providers.add(result.provider);
-      row.input += entry.input;
-      row.output += entry.output;
-      row.cacheRead += entry.cacheRead;
-      row.cacheWrite += entry.cacheWrite;
-      row.messages += entry.messageCount;
-      row.cost += entry.cost;
-    }
-  }
-  return [...rows.values()].sort((a, b) => b.cost - a.cost || b.input + b.cacheWrite + b.output - (a.input + a.cacheWrite + a.output));
-}
-
-function FilterSelect({ label, value, onChange, options, className = "sm:w-40" }: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  options: { value: string; label: string; provider?: boolean }[];
-  /** Width from the sm breakpoint up; below it the control fills its grid cell. */
-  className?: string;
-}) {
-  return (
-    <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className={cn("h-8 w-full text-xs", className)} aria-label={label}>
-        <SelectValue placeholder={label} />
-      </SelectTrigger>
-      <SelectContent>
-        {options.map((option) => (
-          <SelectItem key={option.value} value={option.value} className="text-xs">
-            {option.provider ? <ProviderLabel provider={option.label} /> : option.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-}
-
-/** Theme-aware chart colours. nivo draws axis text as SVG <text>, which is
- * painted with `fill` (not CSS `color`), so the theme must set `fill`; the
- * CSS variables follow the light/dark class on <html>. */
-const CHART_THEME = {
-  text: { fill: "var(--muted-foreground)", fontSize: 11 },
-  axis: {
-    ticks: {
-      line: { stroke: "var(--border)" },
-      text: { fill: "var(--muted-foreground)", fontSize: 11 },
-    },
-    legend: { text: { fill: "var(--muted-foreground)", fontSize: 11 } },
-  },
-  grid: { line: { stroke: "var(--border)", strokeWidth: 1 } },
-};
-
-/** Where the pointer touched a bar, in viewport coordinates, and which bar segment it was. */
-interface ChartHover {
-  x: number;
-  y: number;
-  datum: ComputedDatum<Bucket>;
-}
-
-/** A tooltip that stays inside the viewport at every width. nivo's own tooltip
- * is absolutely placed inside the chart and never checks the screen edge, so the
- * chart draws its tooltip here: fixed to the viewport, measured, then clamped or
- * flipped by `placeTooltip` before the browser paints it. */
-function ChartTooltip({ x, y, children }: { x: number; y: number; children: React.ReactNode }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const { width, height } = el.getBoundingClientRect();
-    const { left, top } = placeTooltip({ x, y }, { width, height }, { width: document.documentElement.clientWidth, height: window.innerHeight });
-    el.style.left = `${left}px`;
-    el.style.top = `${top}px`;
-    el.style.visibility = "visible";
-  });
-  return (
-    <div
-      ref={ref}
-      role="tooltip"
-      style={{ left: 0, top: 0, visibility: "hidden" }}
-      className="pointer-events-none fixed z-50 w-max max-w-[calc(100vw-1rem)] rounded-lg border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md"
-    >
-      {children}
-    </div>
-  );
-}
-
-function UsageChart({ buckets, providers, metric }: { buckets: Bucket[]; providers: string[]; metric: ChartMetric }) {
-  const formatValue = metric === "cost" ? formatMoney : formatTokens;
-  const [hover, setHover] = useState<ChartHover | null>(null);
-  // New data can remove the hovered bar without a mouseleave, so a data change clears the tooltip.
-  const [hoverData, setHoverData] = useState(buckets);
-  if (hoverData !== buckets) {
-    setHoverData(buckets);
-    setHover(null);
-  }
-  // The tooltip is fixed to the viewport, so a scroll would leave it behind its bar.
-  useEffect(() => {
-    if (!hover) return;
-    const hide = () => setHover(null);
-    window.addEventListener("scroll", hide, { capture: true, passive: true });
-    return () => window.removeEventListener("scroll", hide, { capture: true });
-  }, [hover]);
-  const tickValues = useMemo(() => {
-    if (buckets.length <= 12) return buckets.map((b) => b.date);
-    const step = Math.ceil(buckets.length / 12);
-    return buckets.filter((_, i) => i % step === 0).map((b) => b.date);
-  }, [buckets]);
-  const colourOf = (key: string) => chartColour(providers.indexOf(key));
-
-  const rows = hover
-    ? providers.map((key) => ({ key, value: Number(hover.datum.data[key] ?? 0) })).filter((row) => row.value > 0)
-    : [];
-  const total = rows.reduce((sum, row) => sum + row.value, 0);
-
-  return (
-    <div className="h-72 w-full">
-      <ResponsiveBar
-        data={buckets}
-        keys={providers}
-        indexBy="date"
-        margin={{ top: 8, right: 8, bottom: 52, left: 56 }}
-        padding={0.2}
-        colors={({ id }) => colourOf(String(id))}
-        borderRadius={3}
-        axisTop={null}
-        axisRight={null}
-        axisBottom={{
-          tickSize: 4,
-          tickPadding: 6,
-          tickRotation: -45,
-          tickValues,
-          format: (value: string) => value.slice(5),
-        }}
-        axisLeft={{ tickSize: 4, tickPadding: 6, format: (value: number) => (metric === "cost" ? AXIS_MONEY.format(value) : formatTokens(value)) }}
-        enableGridY
-        enableLabel={false}
-        theme={CHART_THEME}
-        tooltip={() => null}
-        onMouseEnter={(datum, event) => setHover({ x: event.clientX, y: event.clientY, datum })}
-        onMouseLeave={() => setHover(null)}
-      />
-      {hover ? (
-        <ChartTooltip x={hover.x} y={hover.y}>
-          <p className="whitespace-nowrap font-mono font-medium">{hover.datum.data.date}</p>
-          <ul className="mt-1.5 space-y-0.5">
-            {rows.map((row) => (
-              <li
-                key={row.key}
-                className={`flex min-w-0 items-center gap-2 ${row.key === String(hover.datum.id) ? "font-semibold" : "text-muted-foreground"}`}
-              >
-                <span className="size-2.5 shrink-0 rounded-sm" style={{ background: colourOf(row.key) }} />
-                <span className="min-w-0 truncate">{row.key}</span>
-                <span className="ml-auto shrink-0 whitespace-nowrap pl-4 tabular-nums">{formatValue(row.value)}</span>
-              </li>
-            ))}
-          </ul>
-          <div className="mt-1.5 flex items-center gap-2 whitespace-nowrap border-t pt-1.5 font-bold">
-            <span>Total</span>
-            <span className="ml-auto pl-4 tabular-nums">{metric === "cost" ? `${formatMoney(total)} est.` : `${formatTokens(total)} tokens`}</span>
-          </div>
-        </ChartTooltip>
-      ) : null}
-    </div>
-  );
-}
+/** Rows of the By model skeleton. */
+const MODEL_SKELETON_ROWS = 6;
 
 function spanText(result: UsageResult): string {
   if (!result.dateSpan) return "-";
@@ -414,47 +190,209 @@ function GatewayAppsCard({ data, days }: { data: GatewayUsageResponse; days: num
 }
 
 const USAGE_BASE = "/usage";
+const EMPTY_TREE: AccountTree = { providers: [] };
 
-export function UsagePage() {
+const TABS: PageTab[] = [
+  { segment: "overview", label: "Overview" },
+  { segment: "models", label: "Models" },
+  { segment: "sources", label: "Sources" },
+  { segment: "projects", label: "Projects" },
+  { segment: "repos", label: "Repos" },
+  { segment: "orgs", label: "Orgs" },
+  { segment: "gateway", label: "Gateway apps" },
+];
+
+function sumReport(results: UsageResult[], pick: (report: NonNullable<UsageResult["report"]>) => number): number {
+  let total = 0;
+  for (const result of results) if (result.report) total += pick(result.report);
+  return total;
+}
+
+/** The text of the reserved note slot. Empty when there is nothing to say. */
+function noteText(view: UsageView, errorCount: number): string {
+  const parts: string[] = [];
+  if (view.modelLeftOut !== null) {
+    parts.push(`Model filter on: host usage has no per-model split and is left out (${formatCount(view.modelLeftOut)} tokens).`);
+  }
+  if (view.appLeftOut !== null) {
+    parts.push(`App filter on: host usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
+  }
+  if (errorCount > 0) parts.push(`${errorCount} usage ${errorCount === 1 ? "source" : "sources"} could not be read, so totals may be partial.`);
+  return parts.join(" ");
+}
+
+/** The cards row: the Total tokens card with its stacked bar, then the other figures. */
+function SummaryCards({ view, period }: { view: UsageView; period: string }) {
+  const { totals } = view;
+  const segments = tokenSegments(totals).map((s) => ({ ...s, colour: SEGMENT_COLOURS[s.key], display: formatTokens(s.value) }));
+  return (
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <StatCard label={`Total tokens (${period})`} value={formatCount(totals.tokens)} sub="input, cache write, output and cache read" className="col-span-2 min-h-36 lg:col-span-5">
+        <SegmentBar segments={segments} />
+      </StatCard>
+      <StatCard label="Input tokens" value={formatCount(totals.input + totals.cacheWrite)} sub={`incl. cache writes, ${period}`} />
+      <StatCard label="Output tokens" value={formatCount(totals.output)} sub={period} />
+      <StatCard label="Cache read" value={formatCount(totals.cacheRead)} sub={period} />
+      <StatCard label="Messages" value={formatCount(totals.messages)} sub={period} />
+      <StatCard label={`Est. cost (${period})`} value={formatMoney(totals.costEstimate)} sub="estimate, not real spend" />
+    </div>
+  );
+}
+
+function SummarySkeleton() {
+  return (
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5" aria-hidden>
+      <StatCard.Skeleton className="col-span-2 min-h-36 lg:col-span-5" />
+      {Array.from({ length: 5 }, (_, i) => (
+        <StatCard.Skeleton key={i} />
+      ))}
+    </div>
+  );
+}
+
+/** A box with the height of the chart, for the states with no chart. */
+function ChartBox({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex items-center justify-center rounded-md border border-dashed text-meta text-muted-foreground" style={{ height: CHART_HEIGHT + 32 }}>
+      {children}
+    </div>
+  );
+}
+
+function ChartCard({ view, failed, metric, granularity, range, onMetric, onGranularity, onRange }: {
+  view: UsageView | undefined;
+  failed: boolean;
+  metric: UsageMetric;
+  granularity: BucketGranularity;
+  range: { from: string; to: string } | null;
+  onMetric: (metric: UsageMetric) => void;
+  onGranularity: (granularity: BucketGranularity) => void;
+  onRange: (range: { from: string; to: string } | null) => void;
+}) {
+  const cost = metric === "cost";
+  return (
+    <Card className="gap-3">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
+        <div className="space-y-1">
+          <CardTitle className="text-section">{cost ? "Est. cost over time" : "Tokens over time"}</CardTitle>
+          <CardDescription>
+            {cost ? "Estimated USD, stacked by provider. Not real spend." : "All token types, stacked by provider."} Scroll sideways, zoom with the buttons, pinch or ctrl and wheel.
+          </CardDescription>
+        </div>
+        <div className="flex flex-wrap gap-3">
+          <div className="flex gap-1" role="group" aria-label="Chart metric">
+            {METRICS.map((m) => (
+              <Button key={m.value} variant={metric === m.value ? "secondary" : "ghost"} size="sm" className="h-10 md:h-8" aria-pressed={metric === m.value} onClick={() => onMetric(m.value)}>
+                {m.label}
+              </Button>
+            ))}
+          </div>
+          <div className="flex gap-1" role="group" aria-label="Chart granularity">
+            {GRANULARITIES.map((g) => (
+              <Button key={g.value} variant={granularity === g.value ? "secondary" : "ghost"} size="sm" className="h-10 md:h-8" aria-pressed={granularity === g.value} onClick={() => onGranularity(g.value)}>
+                {g.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {view === undefined ? (
+          failed ? <ChartBox>The chart could not load.</ChartBox> : <ChartSkeleton />
+        ) : view.chart.buckets.length === 0 ? (
+          <ChartBox>No {cost ? "cost" : "token"} figures for these filters.</ChartBox>
+        ) : (
+          <TimeSeriesChart
+            buckets={view.chart.buckets}
+            series={view.chart.series}
+            colourOf={(s) => chartColour(view.chart.series.indexOf(s))}
+            granularity={granularity}
+            formatValue={cost ? formatMoney : formatTokens}
+            formatAxis={cost ? (v) => AXIS_MONEY.format(v) : formatTokens}
+            totalSuffix={cost ? "est." : "tokens"}
+            ariaLabel={cost ? "Estimated cost over time, stacked by provider" : "Tokens over time, stacked by provider"}
+            range={range}
+            onRangeChange={onRange}
+          />
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function ModelsTab({ view, failed }: { view: UsageView | undefined; failed: boolean }) {
+  const total = view?.totals.tokens ?? 0;
+  return (
+    <Card className="gap-3">
+      <CardHeader>
+        <CardTitle className="text-section">By model</CardTitle>
+        <CardDescription>
+          Per-model totals for the selected filters and period. Host usage has no per-model split, so it shows on the last row.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-0">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Model</TableHead>
+              <TableHead>Providers</TableHead>
+              <TableHead className="text-right">Input</TableHead>
+              <TableHead className="text-right">Output</TableHead>
+              <TableHead className="text-right">Cache</TableHead>
+              <TableHead className="text-right">Messages</TableHead>
+              <TableHead className="text-right">Est. cost</TableHead>
+              <TableHead className="w-40">Share</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {view === undefined
+              ? Array.from({ length: MODEL_SKELETON_ROWS }, (_, i) => (
+                  <TableRow key={i} className="hover:bg-transparent" aria-hidden>
+                    {Array.from({ length: 8 }, (__, c) => (
+                      <TableCell key={c}>
+                        <Skeleton className="h-4 w-full" />
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))
+              : view.models.map((row) => (
+                  <TableRow key={row.model ?? "none"}>
+                    <TableCell className={row.model === null ? "max-w-72 truncate text-meta italic text-muted-foreground" : "max-w-72 truncate font-mono text-meta"} title={row.label}>
+                      {row.label}
+                    </TableCell>
+                    <TableCell>
+                      <span className="flex flex-wrap items-center gap-2">
+                        {row.providers.map((p) => (
+                          <ProviderIcon key={p} provider={p} size={13} />
+                        ))}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{formatCount(row.totals.input)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{formatCount(row.totals.output)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{formatCount(row.totals.cacheRead + row.totals.cacheWrite)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{formatCount(row.totals.messages)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{formatMoney(row.totals.costEstimate)}</TableCell>
+                    <TableCell>
+                      <ShareBar share={total > 0 ? row.totals.tokens / total : 0} />
+                    </TableCell>
+                  </TableRow>
+                ))}
+          </TableBody>
+        </Table>
+        {view !== undefined && view.models.length === 0 ? <p className="px-6 pt-3 text-meta text-muted-foreground">No usage for these filters.</p> : null}
+        {failed ? <p className="px-6 pt-3 text-meta text-muted-foreground">Usage data could not be loaded.</p> : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+function SourcesTab({ state, tree }: { state: UsageState; tree: AccountTree }) {
   const query = useUsageQuery();
-  const gateway = useGatewayUsageQuery(7);
-  const gatewayData = gateway.data?.configured ? gateway.data : undefined;
-  // The tab stays unless the server says this console has no gateway admin: hiding it while the query
-  // loads (or after a failed poll) made /usage/gateway redirect away and the tab vanish.
-  const gatewayTab = gateway.data?.configured !== false;
   const results = query.data?.results ?? [];
-
-  const [provider, setProvider] = useState("all");
-  const [identity, setIdentity] = useState("all");
-  const [model, setModel] = useState("all");
-  const [since, setSince] = useState<SinceDays>(0);
-  const [granularity, setGranularity] = useState<Granularity>("day");
-  const [metric, setMetric] = useState<ChartMetric>("tokens");
-
-  const filtered = useMemo(
-    () => filterResults(results, { provider, identity, model }),
-    [results, provider, identity, model],
-  );
-
-  const providerOptions = useMemo(() => uniqueSorted(results.map((r) => r.provider)), [results]);
-  const identityOptions = useMemo(() => uniqueSorted(results.map((r) => r.identity.name)), [results]);
-  const modelOptions = useMemo(
-    () => uniqueSorted(results.flatMap((r) => r.report?.entries.map((e) => e.model).filter(isReportableModel) ?? [])),
-    [results],
-  );
-
-  const tokenBuckets = useMemo(() => buildBuckets(filtered, granularity, since), [filtered, granularity, since]);
-  const costBuckets = useMemo(() => buildBuckets(filtered, granularity, since, Date.now(), "cost"), [filtered, granularity, since]);
-  const buckets = metric === "cost" ? costBuckets : tokenBuckets;
-  const bucketProviders = useMemo(() => providersByTokens(filtered, since, Date.now(), metric), [filtered, since, metric]);
-
-  // Every figure below follows the selected period. "All time" leaves the
-  // reports untouched, so it matches the CLI's TOTAL row exactly.
-  const { rows: shown, withoutHistory } = useMemo(() => applyPeriod(filtered, since), [filtered, since]);
-  const period = periodLabel(since);
-  // Per-model figures exist only for the whole history, so this card is always all time.
-  const modelRows = useMemo(() => buildModelRows(filtered), [filtered]);
-  const modelTotal = modelRows.reduce((sum, row) => sum + row.input + row.cacheWrite + row.output, 0);
+  const loading = query.isLoading || (query.data?.pending === true && results.length === 0);
+  const filtered = useMemo(() => filterSources(results, state, tree), [results, state, tree]);
+  const { rows: shown } = useMemo(() => applyPeriod(filtered, state.since), [filtered, state.since]);
+  const period = periodLabel(state.since);
   const totalCost = sumReport(shown, (r) => r.totalCost);
   const totalInput = sumReport(shown, (r) => r.totalInput);
   const totalOutput = sumReport(shown, (r) => r.totalOutput);
@@ -462,341 +400,218 @@ export function UsagePage() {
   const totalCacheWrite = sumReport(shown, (r) => r.totalCacheWrite);
   const totalMessages = sumReport(shown, (r) => r.totalMessages);
   const hasAnyReport = shown.some((r) => r.report !== undefined);
-  const hasPartialCoverage = hasPartialUsageCoverage(results, { provider, tool: "all", identity });
-  // Real AWS spend is summarised separately from the estimate total: only
-  // rows whose Cost Explorer query actually answered contribute (an
-  // unavailable figure must not read as a confirmed zero).
+  const hasPartialCoverage = useMemo(
+    () => filterSources(results, { ...state, model: [] }, tree).some((r) => Boolean(r.error || r.pending)),
+    [results, state, tree],
+  );
+  // Real AWS spend is summarised separately from the estimate total: only rows whose Cost Explorer query
+  // actually answered contribute (an unavailable figure must not read as a confirmed zero).
   const realTotal = shown.reduce((sum, r) => (typeof r.realCost?.monthToDateUsd === "number" ? sum + r.realCost.monthToDateUsd : sum), 0);
   const hasRealTotal = shown.some((r) => typeof r.realCost?.monthToDateUsd === "number");
 
-  const reset = () => {
-    setProvider("all");
-    setIdentity("all");
-    setModel("all");
-  };
-  const hasActiveFilter = provider !== "all" || identity !== "all" || model !== "all";
-
-  const ready = !(query.isLoading || (query.data?.pending && results.length === 0)) && !(query.isError && !query.data) && results.length > 0;
-  const tabs = useMemo<PageTab[]>(
-    () => [
-      { segment: "overview", label: "Overview" },
-      { segment: "models", label: "Models" },
-      { segment: "sources", label: "Sources" },
-      { segment: "projects", label: "Projects" },
-      { segment: "repos", label: "Repos" },
-      { segment: "orgs", label: "Orgs" },
-      ...(gatewayTab ? [{ segment: "gateway", label: "Gateway apps" }] : []),
-    ],
-    [gatewayTab],
+  if (query.isError && !query.data) return <ErrorBanner message="Usage data could not be loaded. Try again shortly." />;
+  if (loading) return <Skeleton className="h-64 w-full rounded-xl" />;
+  if (results.length === 0) {
+    return <EmptyState title="No usage recorded" description="Token usage appears once identities have local session history." />;
+  }
+  return (
+    <>
+      <UsageDataStatus response={query.data} refreshFailed={query.isError} />
+      {state.app.length > 0 ? <p className="text-meta text-muted-foreground">The app filter does not apply here: a source row has no app.</p> : null}
+      <div className="overflow-hidden rounded-xl border">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Provider</TableHead>
+              <TableHead>Identity</TableHead>
+              <TableHead>Span</TableHead>
+              <TableHead className="text-right">Input</TableHead>
+              <TableHead className="text-right">Output</TableHead>
+              <TableHead className="text-right">Cache read</TableHead>
+              <TableHead className="text-right">Cache write</TableHead>
+              <TableHead className="text-right">Messages</TableHead>
+              <TableHead className="text-right">Est. cost ({period})</TableHead>
+              <TableHead>Notes</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {shown.flatMap((r, index) => [
+              <TableRow key={`${r.provider}/${r.identity.name}/${index}`}>
+                <TableCell className="font-medium">
+                  <ProviderLabel provider={r.provider} />
+                </TableCell>
+                <TableCell>
+                  <span className="flex items-center gap-1.5">
+                    <IdentityChip name={r.identity.name} />
+                    {exclusionBadge(r.identity) ? <Badge variant="muted" title={exclusionBadge(r.identity)!.title}>{exclusionBadge(r.identity)!.label}</Badge> : null}
+                  </span>
+                </TableCell>
+                <TableCell className="font-mono text-xs text-muted-foreground">{spanText(r)}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.report ? formatCount(r.report.totalInput) : "-"}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.report ? formatCount(r.report.totalOutput) : "-"}</TableCell>
+                <TableCell className="text-right tabular-nums text-muted-foreground">{r.report ? formatCount(r.report.totalCacheRead) : "-"}</TableCell>
+                <TableCell className="text-right tabular-nums text-muted-foreground">{r.report ? formatCount(r.report.totalCacheWrite) : "-"}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.report ? formatCount(r.report.totalMessages) : "-"}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.report ? formatMoney(r.report.totalCost) : "-"}</TableCell>
+                <TableCell>
+                  <NotesCell result={r} />
+                </TableCell>
+              </TableRow>,
+              // Real-cost sub-row: a genuine row in the same column grid (label under Identity, dashes across the
+              // numeric columns), with the real dollars ONLY in the Notes cell, so real AWS spend never sits in
+              // the Est. cost column.
+              r.realCost ? (
+                <TableRow key={`${r.provider}/${r.identity.name}/${index}/real`} className="hover:bg-transparent">
+                  <TableCell className="border-none py-1" />
+                  <TableCell className="border-none py-1 text-xs text-muted-foreground">└ {r.realCost.label}</TableCell>
+                  <TableCell className="border-none py-1" />
+                  <RealSubDashCells />
+                  <TableCell className="border-none py-1" />
+                  <TableCell className="border-none py-1 text-right font-mono text-xs tabular-nums text-muted-foreground">{realCostValue(r.realCost)}</TableCell>
+                </TableRow>
+              ) : null,
+            ])}
+            <TableRow className="border-t-2 hover:bg-transparent">
+              <TableCell colSpan={3} className="font-semibold">
+                {hasPartialCoverage ? `PARTIAL TOTAL (${period} estimate)` : `TOTAL (${period} estimate)`}
+              </TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalInput)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalOutput)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalCacheRead)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalCacheWrite)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalMessages)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{formatMoney(totalCost)}</TableCell>
+              <TableCell />
+            </TableRow>
+            {hasRealTotal ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell className="border-none py-1" />
+                <TableCell className="border-none py-1 text-xs text-muted-foreground">└ real AWS total</TableCell>
+                <TableCell className="border-none py-1" />
+                <RealSubDashCells />
+                <TableCell className="border-none py-1" />
+                <TableCell className="border-none py-1 text-right font-mono text-xs tabular-nums text-muted-foreground">real {formatMoney(realTotal)}</TableCell>
+              </TableRow>
+            ) : null}
+          </TableBody>
+        </Table>
+      </div>
+      {!hasAnyReport ? <p className="text-xs text-muted-foreground">No provider returned a usage report for this filter; see the notes column for errors.</p> : null}
+    </>
   );
-  const { active, invalid } = usePageTab(tabs);
-  if (invalid && !gateway.isLoading) return <PageTabRedirect to={USAGE_BASE} />;
+}
 
+/** The one provider and one identity name that a project tab can follow. With several selected it follows none. */
+function singleScope(state: UsageState, tree: AccountTree): { provider: string; identity: string } {
+  const tokens = [...expandSelection(tree, { identity: state.identity, pool: state.pool })].map(cubeToken);
+  const only = tokens.length === 1 ? tokens[0]! : undefined;
+  return {
+    provider: state.provider.length === 1 ? state.provider[0]! : "all",
+    identity: only ? only.slice(only.indexOf(".") + 1) : "all",
+  };
+}
 
-  const stateBlock = query.isLoading || (query.data?.pending && results.length === 0) ? (
-    <div className="space-y-4">
-      <div className="h-72 animate-pulse rounded-xl bg-muted" />
-      <div className="h-64 animate-pulse rounded-xl bg-muted" />
-    </div>
-  ) : query.isError && !query.data ? (
-    <ErrorBanner message="Usage data could not be loaded. Try again shortly." />
-  ) : results.length === 0 ? (
-    <EmptyState
-      title="No usage recorded"
-      description="Token usage appears once identities have local session history."
-    />
-  ) : null;
+export function UsagePage() {
+  const [state, update] = useUrlState(USAGE_SCHEMA);
+  const series = useUsageSeriesQuery();
+  const gateway = useGatewayUsageQuery(7);
+  const { tree } = useAccountTree();
+  const { search } = useLocation();
+
+  const cube = useMemo(() => (series.data ? decodeUsageSeries(series.data) : undefined), [series.data]);
+  const today = useMemo(() => (cube ? dayInZone(Date.now(), cube.zone) : ""), [cube]);
+  const needsTree = state.pool.length + state.identity.length > 0 && tree === undefined;
+  const view = useMemo(
+    () => (cube && !needsTree ? buildUsageView(cube, state, tree ?? EMPTY_TREE, today) : undefined),
+    [cube, needsTree, state, tree, today],
+  );
+  const options = useMemo(() => (cube ? usageOptions(cube.rows) : undefined), [cube]);
+  const errorCount = series.data?.errors.length ?? 0;
+
+  const { active, invalid } = usePageTab(TABS);
+  if (invalid) return <PageTabRedirect to={`${USAGE_BASE}${search}`} />;
+
+  // A filter, the period or the granularity change what the buckets are, so the chart opens at the newest bucket again.
+  const change = (patch: Partial<UsageState>) => update({ ...patch, from: "", to: "" });
+  const onRange = (range: { from: string; to: string } | null) => {
+    const next = range ?? { from: "", to: "" };
+    if (next.from !== state.from || next.to !== state.to) update(next);
+  };
+  const period = periodLabel(state.since);
+  const scope = tree ? singleScope(state, tree) : { provider: "all", identity: "all" };
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Usage"
         description="Local token and cost estimates per upstream provider, aggregated by the server."
-        updatedAt={query.dataUpdatedAt}
+        updatedAt={series.dataUpdatedAt}
       />
 
-      {query.data ? (
-        <UsageDataStatus response={query.data} refreshFailed={query.isError} />
+      <FilterBar
+        activeCount={activeFilterCount(state)}
+        onClear={() => update({ provider: [], identity: [], pool: [], model: [], app: [], since: 0, from: "", to: "" })}
+      >
+        <MultiSelect label="Provider" options={(options?.providers ?? []).map((p) => ({ value: p, label: p }))} selected={state.provider} onChange={(provider) => change({ provider })} />
+        <IdentityTreeSelect tree={tree} selection={{ identity: state.identity, pool: state.pool }} onChange={(s) => change({ identity: s.identity, pool: s.pool })} />
+        <MultiSelect label="Model" options={(options?.models ?? []).map((m) => ({ value: m, label: m }))} selected={state.model} onChange={(model) => change({ model })} />
+        <MultiSelect label="App" options={(options?.apps ?? []).map((a) => ({ value: a, label: a }))} selected={state.app} onChange={(app) => change({ app })} />
+        <PeriodSelect value={state.since} onChange={(since) => change({ since })} disabled={cube === undefined} />
+      </FilterBar>
+
+      <PageTabs tabs={TABS} active={active} base={USAGE_BASE} search={search} />
+
+      {active === "overview" ? (
+        <>
+          <QueryBoundary query={series} skeleton={<SummarySkeleton />} errorLabel="Usage data could not be loaded.">
+            {() => (view ? <SummaryCards view={view} period={period} /> : <SummarySkeleton />)}
+          </QueryBoundary>
+          <p className="min-h-10 text-meta text-muted-foreground" aria-live="polite">
+            {view ? noteText(view, errorCount) : ""}
+          </p>
+          <ChartCard
+            view={view}
+            failed={series.isError && !series.data}
+            metric={state.metric}
+            granularity={state.g}
+            range={state.from && state.to ? { from: state.from, to: state.to } : null}
+            onMetric={(metric) => update({ metric })}
+            onGranularity={(g) => change({ g })}
+            onRange={onRange}
+          />
+        </>
       ) : null}
 
-      {ready ? (
-        <div className="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap">
-          <FilterSelect label="Provider" value={provider} onChange={setProvider} options={[{ value: "all", label: "All providers" }, ...providerOptions.map((p) => ({ value: p, label: p, provider: true }))]} />
-          <FilterSelect label="Identity" value={identity} onChange={setIdentity} options={[{ value: "all", label: "All identities" }, ...identityOptions.map((i) => ({ value: i, label: i }))]} />
-          <FilterSelect label="Model" value={model} onChange={setModel} options={[{ value: "all", label: "All models" }, ...modelOptions.map((m) => ({ value: m, label: m }))]} className="col-span-2 sm:col-span-1 sm:w-52" />
-          <FilterSelect label="Period" value={String(since)} onChange={(v) => setSince(Number(v) as SinceDays)} options={SINCE_OPTIONS.map((o) => ({ value: String(o.value), label: o.label }))} className="sm:w-32" />
-          {hasActiveFilter ? (
-            <Button variant="ghost" size="sm" className="h-8 justify-self-start text-xs" onClick={reset}>
-              Reset filters
-            </Button>
+      {active === "models" ? <ModelsTab view={view} failed={series.isError && !series.data} /> : null}
+
+      {active === "sources" ? <SourcesTab state={state} tree={tree ?? EMPTY_TREE} /> : null}
+
+      {active === "projects" || active === "repos" || active === "orgs" ? (
+        <>
+          {state.provider.length > 1 || state.identity.length + state.pool.length > 1 ? (
+            <p className="text-meta text-muted-foreground">This tab follows one provider and one identity. With several selected it shows all of them.</p>
           ) : null}
-          <span className="col-span-2 px-1 text-xs tabular-nums text-muted-foreground sm:ml-auto sm:px-0">
-            {shown.length} of {results.length} series
-          </span>
-        </div>
-
+          <UsageProjects
+            grouping={active === "projects" ? "project" : active === "repos" ? "repo" : "org"}
+            since={state.since}
+            provider={scope.provider}
+            identity={scope.identity}
+            usageCost={view?.totals.costEstimate ?? 0}
+          />
+        </>
       ) : null}
-
-      {ready || gatewayTab ? <PageTabs tabs={tabs} active={active} base={USAGE_BASE} /> : null}
 
       {active === "gateway" ? (
-        gatewayData ? (
-          <GatewayAppsCard data={gatewayData} days={7} />
+        gateway.data?.configured ? (
+          <GatewayAppsCard data={gateway.data} days={7} />
+        ) : gateway.data?.configured === false ? (
+          <EmptyState title="Gateway not configured" description="This console has no gateway admin access, so per-app usage is not available." />
         ) : gateway.isError ? (
           <ErrorBanner message={`Gateway usage could not be loaded: ${gateway.error.message}`} />
         ) : (
-          <div className="h-64 animate-pulse rounded-xl bg-muted" />
+          <Skeleton className="h-64 w-full rounded-xl" />
         )
-      ) : !ready ? (
-        stateBlock
-      ) : (
-        <>
-          {active === "overview" ? (
-            <>
-              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-                <StatCard label="Input tokens" value={formatCount(totalInput + totalCacheWrite)} sub={`incl. cache writes, ${period}`} />
-                <StatCard label="Output tokens" value={formatCount(totalOutput)} sub={period} />
-                <StatCard label="Cache read" value={formatCount(totalCacheRead)} sub={period} />
-                <StatCard label="Messages" value={formatCount(totalMessages)} sub={period} />
-                <StatCard label={`Est. cost (${period})`} value={formatMoney(totalCost)} sub={since === 0 ? "for selected sources" : "sum of per-day costs"} />
-              </div>
-              {since !== 0 ? (
-                <p className="text-xs text-muted-foreground">
-                  Totals are exact sums of per-day figures for the {period}.
-                  {withoutHistory > 0
-                    ? ` ${withoutHistory} ${withoutHistory === 1 ? "series has" : "series have"} no daily history and only count under All time, because their source has no per-day split.`
-                    : ""}
-                </p>
-              ) : null}
-
-              {tokenBuckets.length > 0 || costBuckets.length > 0 ? (
-                <Card className="gap-3">
-                  <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
-                    <div className="space-y-1">
-                      <CardTitle className="text-base">{metric === "cost" ? "Est. cost over time" : "Tokens over time"}</CardTitle>
-                      <CardDescription>
-                        {metric === "cost"
-                          ? "Estimated USD from per-day totals, stacked by provider. Not real spend."
-                          : "Input, cache writes and output, stacked by provider."}
-                      </CardDescription>
-                    </div>
-                    <div className="flex flex-wrap gap-3">
-                      <div className="flex gap-1" role="group" aria-label="Chart metric">
-                        {METRICS.map((m) => (
-                          <Button
-                            key={m.value}
-                            variant={metric === m.value ? "secondary" : "ghost"}
-                            size="sm"
-                            className="h-8 text-xs"
-                            aria-pressed={metric === m.value}
-                            onClick={() => setMetric(m.value)}
-                          >
-                            {m.label}
-                          </Button>
-                        ))}
-                      </div>
-                      <div className="flex gap-1" role="group" aria-label="Chart granularity">
-                        {GRANULARITIES.map((g) => (
-                          <Button
-                            key={g.value}
-                            variant={granularity === g.value ? "secondary" : "ghost"}
-                            size="sm"
-                            className="h-8 text-xs"
-                            onClick={() => setGranularity(g.value)}
-                          >
-                            {g.label}
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
-                  </CardHeader>
-                  <CardContent>
-                    {buckets.length > 0 ? (
-                      <UsageChart buckets={buckets} providers={bucketProviders} metric={metric} />
-                    ) : (
-                      <p className="py-12 text-center text-sm text-muted-foreground">
-                        No per-day {metric === "cost" ? "cost" : "token"} figures for this period.
-                      </p>
-                    )}
-                  </CardContent>
-                </Card>
-              ) : null}
-            </>
-          ) : null}
-
-          {active === "models" ? (
-            modelRows.length > 0 ? (
-              (
-                <Card className="gap-3">
-                  <CardHeader>
-                    <CardTitle className="text-base">By model</CardTitle>
-                    <CardDescription>Per-model totals across the filtered set, always all time (the API has no per-day model split).</CardDescription>
-                  </CardHeader>
-                  <CardContent className="px-0">
-                    <Table>
-                      <TableHeader>
-                        <TableRow className="hover:bg-transparent">
-                          <TableHead>Model</TableHead>
-                          <TableHead>Providers</TableHead>
-                          <TableHead className="text-right">Input</TableHead>
-                          <TableHead className="text-right">Output</TableHead>
-                          <TableHead className="text-right">Messages</TableHead>
-                          <TableHead className="text-right">Est. cost (all time)</TableHead>
-                          <TableHead className="w-40">Share</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {modelRows.map((row) => {
-                          const share = modelTotal > 0 ? (row.input + row.cacheWrite + row.output) / modelTotal : 0;
-                          return (
-                            <TableRow key={row.model}>
-                              <TableCell className="max-w-72 truncate font-mono text-xs" title={row.model}>
-                                {row.model}
-                              </TableCell>
-                              <TableCell>
-                                <span className="flex flex-wrap items-center gap-2">
-                                  {[...row.providers].map((p) => (
-                                    <ProviderIcon key={p} provider={p} size={13} />
-                                  ))}
-                                </span>
-                              </TableCell>
-                              <TableCell className="text-right tabular-nums">{formatCount(row.input)}</TableCell>
-                              <TableCell className="text-right tabular-nums">{formatCount(row.output)}</TableCell>
-                              <TableCell className="text-right tabular-nums">{formatCount(row.messages)}</TableCell>
-                              <TableCell className="text-right tabular-nums">{formatMoney(row.cost)}</TableCell>
-                              <TableCell>
-                                <span className="flex items-center gap-2">
-                                  <span className="h-1.5 w-20 overflow-hidden rounded-full bg-muted">
-                                    <span className="block h-full rounded-full bg-violet-500" style={{ width: `${Math.round(share * 100)}%` }} />
-                                  </span>
-                                  <span className="text-xs tabular-nums text-muted-foreground">{Math.round(share * 100)}%</span>
-                                </span>
-                              </TableCell>
-                            </TableRow>
-                          );
-                        })}
-                      </TableBody>
-                    </Table>
-                  </CardContent>
-                </Card>
-              )
-            ) : (
-              <EmptyState title="No per-model figures" description="No model breakdown is available for this filter." />
-            )
-          ) : null}
-
-          {active === "sources" ? (
-            <>
-              <div className="overflow-hidden rounded-xl border">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="hover:bg-transparent">
-                      <TableHead>Provider</TableHead>
-                      <TableHead>Identity</TableHead>
-                      <TableHead>Span</TableHead>
-                      <TableHead className="text-right">Input</TableHead>
-                      <TableHead className="text-right">Output</TableHead>
-                      <TableHead className="text-right">Cache read</TableHead>
-                      <TableHead className="text-right">Cache write</TableHead>
-                      <TableHead className="text-right">Messages</TableHead>
-                      <TableHead className="text-right">Est. cost ({period})</TableHead>
-                      <TableHead>Notes</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {shown.flatMap((r, index) => [
-                      <TableRow key={`${r.provider}/${r.identity.name}/${index}`}>
-                        <TableCell className="font-medium">
-                          <ProviderLabel provider={r.provider} />
-                        </TableCell>
-                        <TableCell>
-                          <span className="flex items-center gap-1.5">
-                            <IdentityChip name={r.identity.name} />
-                            {exclusionBadge(r.identity) ? <Badge variant="muted" title={exclusionBadge(r.identity)!.title}>{exclusionBadge(r.identity)!.label}</Badge> : null}
-                          </span>
-                        </TableCell>
-                        <TableCell className="font-mono text-xs text-muted-foreground">
-                          {spanText(r)}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums">
-                          {r.report ? formatCount(r.report.totalInput) : "-"}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums">
-                          {r.report ? formatCount(r.report.totalOutput) : "-"}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums text-muted-foreground">
-                          {r.report ? formatCount(r.report.totalCacheRead) : "-"}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums text-muted-foreground">
-                          {r.report ? formatCount(r.report.totalCacheWrite) : "-"}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums">
-                          {r.report ? formatCount(r.report.totalMessages) : "-"}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums">
-                          {r.report ? formatMoney(r.report.totalCost) : "-"}
-                        </TableCell>
-                        <TableCell>
-                          <NotesCell result={r} />
-                        </TableCell>
-                      </TableRow>,
-                      // Real-cost sub-row: a genuine row in the same column grid
-                      // (label under Identity, dashes across the numeric columns),
-                      // with the real dollars ONLY in the Notes cell, so real AWS
-                      // spend never sits in the Est. cost column.
-                      r.realCost ? (
-                        <TableRow key={`${r.provider}/${r.identity.name}/${index}/real`} className="hover:bg-transparent">
-                          <TableCell className="border-none py-1" />
-                          <TableCell className="border-none py-1 text-xs text-muted-foreground">└ {r.realCost.label}</TableCell>
-                          <TableCell className="border-none py-1" />
-                          <RealSubDashCells />
-                          <TableCell className="border-none py-1" />
-                          <TableCell className="border-none py-1 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                            {realCostValue(r.realCost)}
-                          </TableCell>
-                        </TableRow>
-                      ) : null,
-                    ])}
-                    <TableRow className="border-t-2 hover:bg-transparent">
-                      <TableCell colSpan={3} className="font-semibold">
-                        {hasPartialCoverage ? `PARTIAL TOTAL (${period} estimate)` : `TOTAL (${period} estimate)`}
-                      </TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalInput)}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalOutput)}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalCacheRead)}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalCacheWrite)}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">{formatCount(totalMessages)}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">{formatMoney(totalCost)}</TableCell>
-                      <TableCell />
-                    </TableRow>
-                    {hasRealTotal ? (
-                      <TableRow className="hover:bg-transparent">
-                        <TableCell className="border-none py-1" />
-                        <TableCell className="border-none py-1 text-xs text-muted-foreground">└ real AWS total</TableCell>
-                        <TableCell className="border-none py-1" />
-                        <RealSubDashCells />
-                        <TableCell className="border-none py-1" />
-                        <TableCell className="border-none py-1 text-right font-mono text-xs tabular-nums text-muted-foreground">
-                          real {formatMoney(realTotal)}
-                        </TableCell>
-                      </TableRow>
-                    ) : null}
-                  </TableBody>
-                </Table>
-              </div>
-              {!hasAnyReport && buckets.length === 0 ? (
-                <p className="text-xs text-muted-foreground">
-                  No provider returned a usage report for this filter; see the notes column for errors.
-                </p>
-              ) : null}
-            </>
-          ) : null}
-
-          {active === "projects" ? <UsageProjects grouping="project" since={since} provider={provider} identity={identity} usageCost={totalCost} /> : null}
-          {active === "repos" ? <UsageProjects grouping="repo" since={since} provider={provider} identity={identity} usageCost={totalCost} /> : null}
-          {active === "orgs" ? <UsageProjects grouping="org" since={since} provider={provider} identity={identity} usageCost={totalCost} /> : null}
-        </>
-      )}
+      ) : null}
     </div>
   );
 }
