@@ -211,3 +211,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
 - Any new setting for the console or the gateway comes from the deployment (chart values or a Secret). Never add an `ENV`, a `COPY` of config or a build argument that carries a value to the Dockerfile.
 - When you add a `COPY` line, update the `git archive` list in the workflow and `IMAGE_PREFIXES` in `scripts/ci/affected.ts`. `test/ci/console-image.test.ts` fails until the three agree.
 - Transcript archive (board row 23.451): `GET /api/transcripts/status|sessions|transcript` (`src/server/transcripts/`) read the Postgres index and the object store for every node, joined with the gateway ledger. The Sessions page shows the archive panel under the tree, with "import x of y files" per node until its history is in. No route reads a local folder for it. Settings and contract: `docs/agents/gateway.md` ("Transcript archive") and `docs/API.md`. The deployment sets the `AIS_TRANSCRIPT_*` values on the console; the image holds none.
+
+- **WebUI foundations (`apps/web/src`).** Query defaults are stale-while-revalidate: `staleTime` 30 s, `gcTime` 30 min,
+  refetch on mount and reconnect, held in memory only (no browser storage of API data). SSE-fed and heavy reads set their own
+  `staleTime` (`hooks/queries.ts`) so mounting a page never asks the server more often than the poll. Filters live in the
+  query string through `lib/url-state.ts` (`useUrlState`, history replace, defaults removed, sorted keys, lists as one
+  comma-separated key); content identity stays a path segment. Shared parts live in `components/data/` (`QueryBoundary`,
+  `StatCard`, `ShareBar`, `SegmentBar`, `DataTable`, `FilterBar`, `MultiSelect`, `IdentityTreeSelect`, `PeriodSelect`,
+  `ViewSwitch`); each has a skeleton with the same frame. Account filters use the tokens `identity=<provider>.<name>` and
+  `pool=<provider>.<name>` (`lib/account-tree.ts`; a fully selected pool is one pool token). Pages load with `React.lazy`.
+  The type scale tokens (`text-title`, `text-section`, `text-body`, `text-meta`, `text-caption`; minimum 12 px) live in `index.css`.

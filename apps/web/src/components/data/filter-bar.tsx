@@ -1,0 +1,35 @@
+import type * as React from "react";
+
+import { cn } from "@/lib/utils";
+
+/**
+ * The row of filters. It always renders, with its controls disabled while options load, so the page
+ * does not move. On a narrow screen it scrolls sideways in one row. Active count shows on the right.
+ */
+export function FilterBar({
+  children,
+  activeCount = 0,
+  onClear,
+  className,
+}: {
+  children: React.ReactNode;
+  activeCount?: number;
+  onClear?: () => void;
+  className?: string;
+}) {
+  return (
+    <div role="group" aria-label="Filters" className={cn("flex min-h-10 items-center gap-2", className)}>
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto pb-1 [scrollbar-width:none] md:flex-wrap md:overflow-visible md:pb-0 [&::-webkit-scrollbar]:hidden">
+        {children}
+      </div>
+      <div className="flex h-10 shrink-0 items-center gap-2 text-caption text-muted-foreground">
+        <span className="tabular-nums" aria-live="polite">{activeCount > 0 ? `${activeCount} active` : "No filters"}</span>
+        {onClear && activeCount > 0 ? (
+          <button type="button" onClick={onClear} className="min-h-10 rounded-md px-2 text-foreground underline-offset-2 hover:underline">
+            Clear
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}

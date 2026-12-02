@@ -87,7 +87,7 @@ export function GatewaySessionsCard({
                   </TableCell>
                   <TableCell>
                     <IdentityChip name={s.identity} />
-                    {s.identities.length > 1 ? <Badge variant="outline" className="ml-1 text-[10px]">+{s.identities.length - 1}</Badge> : null}
+                    {s.identities.length > 1 ? <Badge variant="outline" className="ml-1 text-caption">+{s.identities.length - 1}</Badge> : null}
                   </TableCell>
                   <TableCell className="font-mono text-xs" title={s.sessionId}>
                     {shortId(s.sessionId)}

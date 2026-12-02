@@ -1,3 +1,5 @@
+import { ShareBar } from "@/components/data/share-bar";
+import { StatCard } from "@/components/data/stat-card";
 import { ProviderIcon } from "@/components/provider-icon";
 import { useMemo, useState } from "react";
 
@@ -75,29 +77,6 @@ function summariseEdits(categories: BreakdownCategory[]): BreakdownCategory | un
   }));
 }
 
-function StatCard({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return (
-    <Card className="gap-1 py-4">
-      <CardHeader className="px-4">
-        <CardDescription>{label}</CardDescription>
-        <CardTitle className="text-xl tabular-nums">{value}</CardTitle>
-        {sub ? <p className="text-xs text-muted-foreground">{sub}</p> : null}
-      </CardHeader>
-    </Card>
-  );
-}
-
-function ShareBar({ share }: { share: number }) {
-  const pct = Math.round(share * 100);
-  return (
-    <span className="flex items-center gap-2">
-      <span className="h-1.5 w-24 overflow-hidden rounded-full bg-muted">
-        <span className="block h-full rounded-full bg-violet-500" style={{ width: `${pct}%` }} />
-      </span>
-      <span className="w-9 text-right text-xs tabular-nums text-muted-foreground">{pct}%</span>
-    </span>
-  );
-}
 
 function KindBadge({ kind }: { kind: BreakdownCategory["kind"] }) {
   return <Badge variant={KIND_BADGE_VARIANT[kind]}>{KIND_LABELS[kind]}</Badge>;

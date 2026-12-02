@@ -1,3 +1,4 @@
+import { StatCard } from "@/components/data/stat-card";
 import type * as React from "react";
 import { isReportableModel } from "@/lib/model-id";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -126,18 +127,6 @@ function buildModelRows(results: UsageResult[]): ModelRow[] {
     }
   }
   return [...rows.values()].sort((a, b) => b.cost - a.cost || b.input + b.cacheWrite + b.output - (a.input + a.cacheWrite + a.output));
-}
-
-function StatCard({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return (
-    <Card className="gap-1 py-4">
-      <CardHeader className="px-4">
-        <CardDescription>{label}</CardDescription>
-        <CardTitle className="text-lg tabular-nums sm:text-xl">{value}</CardTitle>
-        {sub ? <p className="text-xs text-muted-foreground">{sub}</p> : null}
-      </CardHeader>
-    </Card>
-  );
 }
 
 function FilterSelect({ label, value, onChange, options, className = "sm:w-40" }: {
