@@ -92,7 +92,7 @@ function deriveConfigDir(configDir: string, from: string, to: string): string | 
 
 export async function addGatewayPoolMember(tool: string, poolName: string, identityName: string, deps: GatewayIdentitiesDeps = {}) {
   // Gemini has one derived pool (`agent-pool`) that no registry stores: a member joins it by signing in.
-  if (!isTool(tool) || tool === "gemini" || tool === "subq" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
+  if (!isTool(tool) || tool === "gemini" || tool === "subq" || tool === "bedrock" || !isValidIdentityKey(poolName) || !isValidIdentityKey(identityName)) throw new HttpError(400, "invalid tool, pool or identity");
   const edit = await editGatewayRegistry(tool, deps, (file) => {
     const identities = file.identities as Identity[];
     const pool = identities.find((entry) => entry.name === poolName);
@@ -119,7 +119,8 @@ export async function addGatewayIdentity(toolRaw: string, raw: unknown, deps: Ga
   if (!isTool(toolRaw)) throw new HttpError(400, `identities can be added for ${GATEWAY_IDENTITY_TOOLS.join(", ")} only`);
   const input = parseGatewayIdentityInput(raw);
   if (toolRaw === "gemini") return addGeminiAccount(input, deps);
-  if (toolRaw === "subq") return addSubqAccount(input, deps);
+  if (toolRaw === "subq") return addKeyAccount("subq", "SubQ", input, deps);
+  if (toolRaw === "bedrock") return addKeyAccount("bedrock", "Bedrock", input, deps);
   const tool: WrappedGatewayTool = toolRaw;
   const edit = await editGatewayRegistry(
     tool,
@@ -197,27 +198,28 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
 }
 
 /**
- * Adds a SubQ account to the SubQ account registry (a `derived` store row, edited with compare-and-swap). SubQ has no swap pools, so a
- * pool name is refused. The entry holds no credential: the owner sets the API key afterwards (`POST /api/auth/subq-key`), which
- * stores it as an encrypted row under the member store folder of the identity.
+ * Adds an account to the account registry of an API-key provider (SubQ or Bedrock: a `derived` store row, edited with compare-and-swap).
+ * Neither has swap pools, so a pool name is refused. The entry holds no credential: the owner sets the key afterwards
+ * (`POST /api/auth/subq-key`, `POST /api/auth/bedrock-key`), which stores it as an encrypted row under the member store folder of the
+ * identity. Only an identity that this registry lists is ever a member of the gateway pool of the provider.
  */
-async function addSubqAccount(input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
-  if (input.pool) throw new HttpError(400, "SubQ has no swap pools: an account is a plain API key");
+async function addKeyAccount(tool: "subq" | "bedrock", label: string, input: GatewayIdentityInput, deps: GatewayIdentitiesDeps): Promise<GatewayIdentityAddResult> {
+  if (input.pool) throw new HttpError(400, `${label} has no swap pools: an account is a plain API key`);
   const edit = await editGatewayRegistry(
-    "subq",
+    tool,
     deps,
     (file) => {
       const identities = file.identities as Identity[];
-      if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a SubQ account name or alias`);
+      if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a ${label} account name or alias`);
       const entry: Identity = {
         name: input.name,
         label: input.label,
         ...(input.description ? { description: input.description } : {}),
-        configDir: defaultIdentityFolder("subq", input.name),
+        configDir: defaultIdentityFolder(tool, input.name),
       };
       markAdded(file as { deleted?: Array<{ name: string; at: number }> }, entry);
       identities.push(entry);
-      return { tool: "subq" as const, identity: entry };
+      return { tool, identity: entry };
     },
     { create: true },
   );

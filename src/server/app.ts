@@ -23,7 +23,7 @@ import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli
 import { BreakdownSeriesError, breakdownSeriesRevision, normalizeBreakdownSeriesQuery, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
 import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
-import type { AgentInfoDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
+import type { AgentInfoDto, AuthEntryDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
 import type { GatewayEnsureLike } from "./gateway-ensure.ts";
 import * as authApi from "./auth.ts";
@@ -51,6 +51,8 @@ import {
   gatewayRetireIdentity,
   gatewayUnretireIdentity,
   gatewayUpdateIdentity,
+  gatewayBedrockAuthEntries,
+  gatewayWriteBedrockKey,
   gatewayWriteSubqKey,
   gatewayWriteZaiKey,
   listGatewayRegistries,
@@ -119,6 +121,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   loginFlows?: LoginFlowManagerLike;
   /** Console-run Google One AI (Antigravity) sign-in; shares the /api/auth/login and /api/auth/flows routes under tool "gemini". Absent in bare-app tests. */
   geminiLogins?: GeminiLoginManagerLike;
+  /** Test seam for the Bedrock rows of GET /api/auth. */
+  bedrockAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for GET /api/local-models; defaults to the real discovery and probe. */
   localModels?: () => Promise<LocalModelsDto>;
   /** Test seam for the pool names on GET /api/usage/series; defaults to the live pools of the registries. */
@@ -829,7 +833,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
     // SubQ API keys are not a tool config either: one row per identity of the SubQ registry. A read problem leaves them out.
     const subq = await subqAuthEntries().catch(() => []);
-    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq] });
+    // Bedrock keys live in the gateway store (gateway mode): write-only, so a row shows the region and a fingerprint only.
+    const bedrock = await (deps.bedrockAuthEntries?.() ?? ((await gatewayMode()) ? gatewayBedrockAuthEntries(gw) : Promise.resolve([]))).catch(() => []);
+    return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq, ...bedrock] });
   });
 
   // SubQ (API key, no CLI): write-only. The key becomes an encrypted row of the gateway store and is never echoed. SubQ exists in gateway
@@ -854,6 +860,16 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // Gateway mode: the key becomes a row of the PostgreSQL store; a store that fails is an error, never a key left on this disk.
     if (await gatewayMode()) return c.json(await gatewayWriteZaiKey(identity, String(body.apiKey ?? ""), gw));
     return c.json(await authApi.writeProviderKey(tool, identity, String(body.apiKey ?? "")));
+  });
+
+  // Bedrock API key and region, write-only. Gateway mode only: a key never lands on this console's disk, so a console without the gateway
+  // store refuses the call. The answer holds the region and a fingerprint, never the key.
+  app.post("/api/auth/bedrock-key", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "body must be a JSON object");
+    const identity = requireString(body.identity, "identity");
+    if (!(await gatewayMode())) throw new HttpError(503, "Bedrock keys are stored in the gateway store only, and this console has none configured");
+    return c.json(await gatewayWriteBedrockKey(identity, body.apiKey, body.region, gw));
   });
 
   app.post("/api/auth/kimi-refresh", async (c) => {

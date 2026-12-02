@@ -40,7 +40,8 @@ import {
 import type { Identity, IdentitiesFile, ToolConfig } from "../identities/types.ts";
 import { readZaiApiKey } from "../identities/zai-auth.ts";
 import { readSubqKey, SUBQ_KEY_FILE, SUBQ_PROVIDER, subqDir } from "../identities/subq-key.ts";
-import { aisSubqRegistryPath } from "../shared/ais-home.ts";
+import { aisBedrockRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
+import { BEDROCK_KEY_FILE, BEDROCK_PROVIDER, parseBedrockKey } from "../identities/bedrock-key.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderCredential } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
@@ -115,6 +116,8 @@ export function loginCommand(provider: GatewayProvider, identity: string): strin
       return `sign in to Google again on the console Auth page (Google One AI login for "${identity}")`;
     case "subq":
       return `set the SubQ API key of "${identity}" again on the console Identities page (Set API key)`;
+    case "bedrock":
+      return `set the Bedrock API key and region of "${identity}" again on the console Auth page`;
   }
 }
 
@@ -139,7 +142,7 @@ export class GatewayCredentialError extends Error {
   }
 }
 
-const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq">, ToolConfig> = {
+const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq" | "bedrock">, ToolConfig> = {
   claude: CLAUDE_CONFIG,
   codex: CODEX_CONFIG,
   grok: GROK_CONFIG,
@@ -157,7 +160,9 @@ const TOOL_CONFIGS: Record<Exclude<GatewayProvider, "gemini" | "subq">, ToolConf
  * them (one source: the folders the login writes). It holds no swap pool and no alias.
  */
 export async function loadRegistryFor(provider: GatewayProvider, root: string = memberStoreRoot(), registryPaths?: readonly string[]): Promise<IdentitiesFile> {
-  if (provider === SUBQ_PROVIDER) return loadSubqRegistry(root, registryPaths?.[0]);
+  if (provider === SUBQ_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisSubqRegistryPath(), subqDir);
+  // Bedrock is registry-governed like SubQ: the members are the entries of `.ais/bedrock/identities.json` (retired ones stay listed as retired).
+  if (provider === BEDROCK_PROVIDER) return loadAccountRegistry(root, registryPaths?.[0] ?? aisBedrockRegistryPath(), (name, r) => memberDir(BEDROCK_PROVIDER, name, r));
   if (provider !== GEMINI_PROVIDER) return loadIdentitiesFile(TOOL_CONFIGS[provider].identitiesJsonPath);
   const names = await listGeminiIdentities(root);
   const identities = await Promise.all(
@@ -171,18 +176,23 @@ export async function loadRegistryFor(provider: GatewayProvider, root: string = 
 }
 
 /**
- * The SubQ identities, as the gateway reads them: the entries of the SubQ account registry (`.ais/subq/identities.json`, a `derived`
- * store row that a replica writes into its own home), each with its key folder in the member store. SubQ has no CLI, so the registry
- * row is the only list of accounts. A missing registry lists none. A retired entry stays listed as retired (its name stays taken).
+ * The identities of a registry-governed API-key provider (SubQ, Bedrock), as the gateway reads them: the entries of the provider's account
+ * registry (`.ais/<provider>/identities.json`, a `derived` store row that a replica writes into its own home), each with its key folder in
+ * the member store. These providers have no CLI, so the registry row is the only list of accounts. A missing registry lists none. A retired
+ * entry stays listed as retired (its name stays taken). A key folder with no registry entry is never a member.
  */
-async function loadSubqRegistry(root: string, registryPath: string = aisSubqRegistryPath()): Promise<IdentitiesFile> {
+async function loadAccountRegistry(
+  root: string,
+  registryPath: string,
+  dirOf: (name: string, root: string) => string,
+): Promise<IdentitiesFile> {
   let file: IdentitiesFile;
   try {
     file = await loadIdentitiesFile(registryPath);
   } catch {
     return { version: 1, identities: [] };
   }
-  return { ...file, identities: file.identities.map((i) => ({ ...i, configDir: subqDir(i.name, root) })) };
+  return { ...file, identities: file.identities.map((i) => ({ ...i, configDir: dirOf(i.name, root) })) };
 }
 
 const ELIGIBILITY_TTL_MS = 30_000;
@@ -249,6 +259,7 @@ function watchedFiles(provider: GatewayProvider, dir: string): string[] {
     return [join(base, "opencode.db"), join(base, "opencode.db-wal"), join(base, "auth.json"), join(base, "ais-gateway-key.json")];
   }
   if (provider === "gemini") return [join(dir, GEMINI_GRANT_FILE), join(dir, GEMINI_REVOKED_FILE), join(dir, GEMINI_BLOCKED_FILE)];
+  if (provider === "bedrock") return [join(dir, BEDROCK_KEY_FILE)];
   return [primaryFile(provider, dir)];
 }
 
@@ -284,6 +295,8 @@ function primaryFile(provider: GatewayProvider, dir: string): string {
       return join(dir, GEMINI_GRANT_FILE);
     case "subq":
       return join(dir, SUBQ_KEY_FILE);
+    case "bedrock":
+      return join(dir, BEDROCK_KEY_FILE);
   }
 }
 
@@ -331,6 +344,12 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
       // The key folder is `<member store>/subq/<identity>`: the root is two levels up.
       const key = await readSubqKey(identity, dirname(dirname(dir)));
       return key ? { identity, accessToken: key } : undefined;
+    }
+    case "bedrock": {
+      // The folder is `<member store>/bedrock/<identity>`: its key file holds the API key and the region of the key. The region is
+      // checked by the reader (an invalid one is no credential), so the adapter never builds a host from an unchecked value.
+      const key = parseBedrockKey(await readFile(join(dir, BEDROCK_KEY_FILE), "utf8").catch(() => ""));
+      return key ? { identity, accessToken: key.apiKey, region: key.region } : undefined;
     }
     case "opencode": {
       const v2 = (await readOpencodeV2Credentials(dir))?.find((c) => c.provider === "opencode-go")?.entry.key;

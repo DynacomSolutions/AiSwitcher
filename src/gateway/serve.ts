@@ -437,7 +437,7 @@ async function defaultPoolMembers(provider: GatewayProvider): Promise<string[]> 
 
 /**
  * Whether a pool may offer an identity's login: the gateway must manage it. The refresh management check decides for the
- * tools it covers. OpenCode and SubQ have no refresh, so an identity is managed only while the gateway holds a credential (a key) for it.
+ * tools it covers. OpenCode, SubQ and Bedrock have no refresh, so an identity is managed only while the gateway holds a credential (a key) for it.
  * This gate runs even without a credential store, so a non-gateway identity is never a pool candidate.
  */
 export function poolManagementCheck(
@@ -446,7 +446,7 @@ export function poolManagementCheck(
 ): (tool: string, identity: string) => Promise<boolean> {
   return async (tool, identity) => {
     if ((GATEWAY_REFRESH_TOOLS as readonly string[]).includes(tool)) return isManaged ? isManaged(tool, identity) : true;
-    if (tool === "opencode" || tool === "subq") {
+    if (tool === "opencode" || tool === "subq" || tool === "bedrock") {
       const dead = creds.loggedOut ? await creds.loggedOut(tool, identity).catch(() => false) : false;
       return !dead;
     }

@@ -1,4 +1,5 @@
 import type { GatewayProvider } from "../types.ts";
+import { bedrockAdapter } from "./bedrock.ts";
 import { claudeAdapter } from "./claude.ts";
 import { codexAdapter } from "./codex.ts";
 import { geminiAdapter } from "./gemini.ts";
@@ -20,6 +21,7 @@ const ADAPTERS: Record<GatewayProvider, ProviderAdapter> = {
   opencode: opencodeAdapter,
   gemini: geminiAdapter,
   subq: subqAdapter,
+  bedrock: bedrockAdapter,
 };
 
 export function adapterFor(provider: GatewayProvider): ProviderAdapter {
