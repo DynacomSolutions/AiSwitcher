@@ -424,8 +424,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (or any header the gateway accepts). `?key=` is never read.
 - **T3 Code (owner rule 29 Nov 2026: every T3 provider goes through the gateway with its gateway app token, never direct).** A
   gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
-  (pin app `t3-gemini-<identity>`). With `AIS_GATEWAY_AGY_NATIVE_BIN` set it gives the native instance of T3's own `antigravity`
-  driver instead, with the same ids and no `-acp` suffix (see "Gemini on T3's `antigravity` driver" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
+  (pin app `t3-gemini-<identity>`), and no other form (see "Gemini has one T3 form" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
   An ACP entry starts the configured cluster adapter at `<binary-dir>/agy`. The adapter starts the Antigravity CLI in an agent pod.
   **Forms.** A pod always gets the gateway form (see below). The Google form needs a proxy that confines the Google user-info call, and the sync never
   writes a proxy variable, so the sync never writes a Google-form entry (owner rule, 30 Nov 2026). `AIS_GATEWAY_AGY_PASSTHROUGH` no longer selects a form.
@@ -486,57 +485,26 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
   To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
   Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
-- **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
-  always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
-  `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
-  with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
-  **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
-  Either explicit disable flag takes precedence. A disabled replacement cannot displace an enabled twin.
+- **Gemini has one T3 form (owner decision 2 Dec 2026).** The only Gemini instance is the `acpRegistry` entry `t3-gemini-pool-acp`
+  or `t3-gemini-<identity>-acp`, on every node. It always starts the cluster adapter, which starts `agy` in an agent pod behind the
+  AIS relay (`agent-shim agy-acp`, `acp-relay`, `ais __acp_relay agy`). So a usage limit is always a JSON-RPC `usage_limit` error with
+  `resetAt`, and the thread snoozes and wakes (see "Gemini (agy) usage limit"). The entry shows one model per base with a reasoning
+  drop-down, which T3's own `antigravity` driver does not. Gemini instances are the Gemini identity and the Gemini pool through
+  the gateway only. The native `antigravity` form, its switch `AIS_GATEWAY_AGY_NATIVE_BIN` and the `geminiNative` plan option are
+  removed. The variable has no effect any more, also when a node still sets it, and the sync no longer writes
+  `enableProviderUpdateChecks`. A value that an earlier run wrote stays.
+  **Migration.** An entry of the retired form (`driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP`,
+  `isNativeGeminiEntry`) is removed once its `-acp` entry was made or is current (`twinOf`, `replaced` in `sync.ts`). An `-acp` entry that
+  failed or was skipped keeps the old entry, and the audit reports it as outside the plan. A hand-made `t3-gemini-<x>` entry with another
+  driver is never removed or changed. A thread that used a native id has no instance after the removal: T3 keeps no link from the old id to
+  the `-acp` id. The lookups (`parseInstanceId`, `instanceIdsFor`) still resolve the old id to the same pool or identity, so a
+  favourite of the old id maps to the new instance.
   Pod Gemini sync requires the token directory that the launcher reads. A malformed scoped token reply or empty app list leaves
   the previous settings and mounts intact. Gemini and Kimi profile writes and token mounts roll back if the settings write fails.
   Pruning requires a successful sync. If another sync holds the settings, profiles or token mount lock, retry after it completes.
   If a managed setting changes during sync, the write stops and the profile rolls back. A retry starts from the current settings.
   If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
-  On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
-  **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
-  including the host profile-sync daemon tick (`src/sync/t3-instances-ticker.ts`). Pods use the container environment.
-  The rollback leaves `enableProviderUpdateChecks` as it is: the earlier value is not known, so AIS does not restore it.
-  **Adapter check.** Before any write, the sync makes the check that T3 0.1.7 makes: the path resolves (`realpath`), the real file
-  is a file with an execute bit, and an executable file `localharness_external` is in the folder of the REAL path. When one check
-  fails, the run goes on as if the switch were not set (the `-acp` entries are planned and kept, nothing native is written, no
-  top-level key is set) and reports one `failed` item named `AIS_GATEWAY_AGY_NATIVE_BIN` that gives the path and the failed check. It never
-  throws. The audit makes the same check and fails every native entry while it fails.
-  **Ownership.** With the switch on or off (the rollback needs it), an id `t3-gemini-<x>` without `-acp` is owned only when this run plans it, or when its entry has
-  `driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP` (`isNativeGeminiEntry`). A hand-made entry such as
-  `t3-gemini-mine` with another driver is never removed or changed.
-  With the switch set, the plan for `gemini` holds one kind, `antigravity` (`src/t3/instances/plan.ts`, `geminiNative`), with ids
-  `t3-gemini-pool` and `t3-gemini-<identity>`. The `acp-gemini` kind is not planned. The sync removes the old `t3-gemini-*-acp` entry of
-  an instance with the usual removal path, once its native twin is made or current. A twin that is skipped or failed keeps the old entry.
-  The entry is exactly:
-  `{driver: "antigravity", displayName, enabled: true, config: {authMethod: "oauth-personal", binaryPath: <the switch value>},
-  environment: [{name: "AIS_GATEWAY_AGY_APP", value: <gateway app name of the instance>, sensitive: false}]}`. `enabled: true` is
-  required, because the T3 schema default is false. The sync keeps the keys that T3 or the user own (`displayName`, `enabled`,
-  `accentColor`, other `config` keys). It removes `config.apiKey`, `gcpProject`, `gcpLocation`, `customModels` and every ACP key
-  (`command`, `commandPath`, `commandArgs`, `source`, `agentId`, `authMethodId`, `distribution`). The environment holds that one name only.
-  T3 starts `<binaryPath> --uid=` and speaks ACP. In a T3 pod that path is the cluster adapter, which starts the real `agy` in an
-  agent pod. That pod holds the gateway URL and the placeholder login. T3 sends `authenticate` with `oauth-personal` and `agy` answers
-  from the placeholder. The models and the `thought_level` option come from `agy` over ACP, so AIS holds no model list.
-  **No login file, no token and no proxy variable go into the T3 home.** The sync writes nothing in the instance folder: no
-  placeholder, no `antigravity-acp/settings.json`, no `.env`. It does not create the folder, and an old folder stays. The reason is the
-  T3 usage probe. After every provider health check it reads `<T3 base dir>/userdata/providers/antigravity/<sha256 hex of the
-  instance id>/antigravity-acp/acp_token.json`. When that file holds `client_id`, `client_secret` and `refresh_token`, the T3 server
-  calls Google with it (token refresh, user info, Code Assist). When the file does not exist, the probe is silent.
-  With the switch set, the sync also sets the top-level T3 setting `enableProviderUpdateChecks: false` in `settings.json`. T3 then makes
-  no hourly model-manifest fetch. Without the switch the key is not touched. Other top-level keys stay.
-  The audit judges a native entry by its shape (`judgeNative` in `audit.ts`): driver `antigravity`, `authMethod` `oauth-personal`, an
-  absolute `binaryPath` equal to the switch, and exactly one `AIS_GATEWAY_AGY_APP` that is non-empty and names the planned app, with
-  no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
-  `GOOGLE_API_KEY` or any proxy variable, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
-  exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
-  no token evidence in the entry: `host` and `token` read `none`. Audit requires the app token from the configured mount or host secrets store.
-  The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
-  `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes
-  `ais upgrade` install `agy`) treat both forms alike. The plan, the sync and the removal rule still choose one form by the switch.
+  On a host, unverified direct ACP fails.
 - **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
   source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
@@ -545,12 +513,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `[providers.gateway]`, gemini the login file `antigravity-cli/antigravity-oauth-token` of the instance folder (the base URL of a gemini
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
   Gemini ACP audit checks the saved driver, local command path, arguments, environment, and exact app URL against the selected form.
-  Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains its native twin and reports the mismatch.
+  Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains the retired native entry and reports the mismatch.
   Use the same `--flavour`, `--binary-dir`, and `--token-dir` for standalone audit as for sync.
   The gateway form takes its URL from `AGY_LLM_GATEWAY_URL` (the retired Google form took it from `--cloud_code_endpoint`).
   Both forms reject credential selectors and login files outside the expected placeholder rules.
   Gemini sync and the host ticker report audit failures. Missing app tokens fail the run for Gemini and do not suppress proxy cleanup.
-  A Gemini entry that fails validation for any reason (wrong app family, unknown login file, failed native audit, an error during the run) keeps no
+  A Gemini entry that fails validation for any reason (wrong app family, unknown login file, an error during the run) keeps no
   proxy variable: the run removes them from the retained entry, and still reports `failed`. The list also holds `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
   `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`.
   A Gemini entry that a user disabled in T3 is reported as `skipped` (detail `disabled in T3; ...`), never `failed`, because the cluster runs the sync
@@ -1396,7 +1364,7 @@ directory (`~/.ais/t3/acp-<hash>`). T3 Code itself is not changed.
 
 ### Gemini (agy) usage limit: snooze and wake (row 24.507)
 
-Fault, 1 Dec 2026: a T3 Gemini thread (native `antigravity` driver, a `delegate_task` child) ended its run as "completed". Its final
+Fault, 1 Dec 2026: a T3 Gemini thread (the native `antigravity` driver, since retired, a `delegate_task` child) ended its run as "completed". Its final
 message was the gateway limit text. Nothing snoozed the thread or woke it at the reset, and the parent got the limit text as the result.
 
 Where the text comes from (measured with the real `agy` 1.5.20 against a stub gateway, 1 Dec 2026):
@@ -1438,10 +1406,9 @@ the agent `{"result":{"action":"cancel"}}` per elicitation (`{"result":{"outcome
 `session/cancel`, then the prompt. The relay logs `acp-relay: cancelled orphaned elicitation <id> ... before new prompt`. A late client answer
 to a cancelled id is dropped (`fromClient` returns null).
 
-Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
-(`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
-the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
-That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
+Wiring (2 Dec 2026): every Gemini launch uses the relay. The only T3 form is the `-acp` registry entry. It starts the cluster adapter, which
+starts the agent pod, and the pod runs `agent-shim agy-acp` (`agent-runtime/bin/acp-relay`, `ais __acp_relay agy --fallback=<agy>`). The native
+`antigravity` driver, which had no relay of its own, is retired. `ais __acp_relay agy --binary=<launcher> [args]` also works with any launcher.
 
 ### Codex usage limits on a folder
 
@@ -1782,7 +1749,7 @@ Gateway. One list for the gateway owner, in `gateway_favourites` (migration `001
 
 Extension. The service worker owns the stars (`ChatHub`): the panel sends `ais-chat-favourite`, the worker sends the change to the gateway, saves the list in `chrome.storage.local` (`chatFavourites`, with `chatFavouritesSynced` for the last gateway list) and follows `chat.fav.list` live. After each connect the first list is merged once with the local one: a local star the gateway never reported goes up, and a star taken away offline is removed at the gateway. Offline the star stays local and goes up on the next connect.
 
-Gemini stars sync between native and ACP T3 instances through the gateway. AIS sends `scope=all` on daemon API requests and checks for `"scope": "all"` in the reply. The gateway shows only chat providers to Chrome clients and to daemon clients that omit this query parameter. A sync against an older gateway keeps Gemini stars and pending changes locally until the gateway supports them.
+Gemini stars sync between the Gemini instances (the `-acp` form, and the retired native ids that a favourite may still name) through the gateway. AIS sends `scope=all` on daemon API requests and checks for `"scope": "all"` in the reply. The gateway shows only chat providers to Chrome clients and to daemon clients that omit this query parameter. A sync against an older gateway keeps Gemini stars and pending changes locally until the gateway supports them.
 
 Host: `ais t3 favourites sync [--once] [--t3-home=<dir>]`. It reads the gateway list, sends the stars made in T3 since the last run, and makes T3's mapped favourites equal to the gateway list. It changes only the `favorites` key, writes next to the file and renames (mode and owner kept, the indent and the final newline kept), and does nothing when the file is already right, so the file event of its own write ends the loop. When T3 writes the file during a round, the round starts again: the write checks the text, then the size, inode and modification time, just before the rename (a rename cannot be made conditional, so a write inside the last microseconds can still be lost, and the next round sends the star again). A `settings.json` that is a symlink is written through: the temp file goes next to the link target and the link stays. The file goes through `JSON.parse` and `JSON.stringify`, which normalises CRLF, escapes, the key order of integer-like keys and number forms; T3 files carry none of these. The folder watch sees only writes in the `userdata` folder, so a target in another folder is picked up by the 60 s poll. A favourite whose instance AIS does not map stays where it is and is never sent. A removal in T3 is found by comparing with the last sync, kept in `~/.ais/state/t3-favourites/<home hash>.json`. The long-running mode watches the settings folder, holds a long poll at the gateway and polls every 60 s as a backup. The profile-sync daemon runs it for the T3 home of this host (`T3CODE_HOME`, else `~/.t3`) when `AIS_GATEWAY_ADMIN_URL` and `AIS_GATEWAY_ADMIN_TOKEN` are set (environment or `~/.secrets`). Cluster T3 pods run `ais t3 favourites sync` as a sidecar, as described in "Sidecar in a cluster T3 pod" below.
 
