@@ -52,6 +52,7 @@ import {
   gatewayUnretireIdentity,
   gatewayUpdateIdentity,
   gatewayBedrockAuthEntries,
+  gatewaySubqAuthEntries,
   gatewayWriteBedrockKey,
   gatewayWriteSubqKey,
   gatewayWriteZaiKey,
@@ -121,6 +122,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   loginFlows?: LoginFlowManagerLike;
   /** Console-run Google One AI (Antigravity) sign-in; shares the /api/auth/login and /api/auth/flows routes under tool "gemini". Absent in bare-app tests. */
   geminiLogins?: GeminiLoginManagerLike;
+  /** Test seam for the SubQ rows of GET /api/auth. */
+  subqAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for the Bedrock rows of GET /api/auth. */
   bedrockAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for GET /api/local-models; defaults to the real discovery and probe. */
@@ -832,7 +835,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     // Google One AI logins are not a tool config: their rows come from the member store. A read problem leaves them out.
     const gemini = await (deps.geminiLogins?.authEntries() ?? Promise.resolve([])).catch(() => []);
     // SubQ API keys are not a tool config either: one row per identity of the SubQ registry. A read problem leaves them out.
-    const subq = await subqAuthEntries().catch(() => []);
+    const subq = await (deps.subqAuthEntries?.() ?? ((await gatewayMode()) ? gatewaySubqAuthEntries(gw) : subqAuthEntries())).catch(() => []);
     // Bedrock keys live in the gateway store (gateway mode): write-only, so a row shows the region and a fingerprint only.
     const bedrock = await (deps.bedrockAuthEntries?.() ?? ((await gatewayMode()) ? gatewayBedrockAuthEntries(gw) : Promise.resolve([]))).catch(() => []);
     return c.json({ ...status, entries: [...status.entries, ...gemini, ...subq, ...bedrock] });
