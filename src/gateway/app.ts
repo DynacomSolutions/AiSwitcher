@@ -1803,6 +1803,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     checkShortWaitDrain();
     let headers = upstreamHeaders(adapter, cred, req.headers);
     const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, signal, redirect: "manual" };
+    // Bun's own 300 s fetch timeout must not abort a slow upstream LLM call (a long first-token wait).
+    // The client abort, the drain and the call budget still cancel it through `signal`.
+    (init as { timeout?: boolean }).timeout = false;
     if (body.kind === "buffered" && body.bytes.length > 0) init.body = body.bytes;
     else if (body.kind === "stream") {
       init.body = body.stream;
