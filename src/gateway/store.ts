@@ -1,6 +1,9 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
-import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { DeviceBinding, DevicePairing } from "./device/types.ts";
+import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
+import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
+import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -45,6 +48,13 @@ export interface GatewayStore {
   capMarkedTokens(app: string, mark: string, at: string): Promise<void>;
   /** Deletes the tokens of the app whose prefix starts with `mark` and whose expiry is before `before`. */
   pruneMarkedTokens(app: string, mark: string, before: string): Promise<void>;
+  /**
+   * Caps the expiry (no expiry, or one after `at`) to `at` for every device-minted token (record with `device` set) that matches the
+   * filter: one app, one device, or both. An empty filter matches every device token.
+   */
+  capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void>;
+  /** Deletes the device-minted tokens of the app whose expiry is before `before`. */
+  pruneDeviceTokens(app: string, before: string): Promise<void>;
   /** Marks the app revoked and stops every token of it now (expiresAt set to the revoke time). */
   revokeApp(name: string): Promise<void>;
   /** Calls `onApp` with the app name whenever any replica changes an app or its tokens. Returns an unlisten function. Optional: a store without it relies on the periodic refresh. */
@@ -60,6 +70,8 @@ export interface GatewayStore {
   usageSince(app: string, since: Date): Promise<number>;
   /** usageSince for every app at once (one ledger scan), keyed by app; apps with no rows are absent. */
   usageTotalsSince(since: Date): Promise<Map<string, number>>;
+  /** The newest ledger row time (ISO) per app for rows at or after `since`; apps with no rows are absent. */
+  lastUsedSince(since: Date): Promise<Map<string, string>>;
   /** Counts one side or served request for the app on `day` (YYYY-MM-DD, Bangkok day) and returns the day's count so far. Shared by every replica. */
   bumpSideCount(app: string, day: string, signal?: AbortSignal): Promise<number>;
   /** Ledger totals per provider and identity for rows at or after `since` (before `until` when given). */
@@ -68,6 +80,12 @@ export interface GatewayStore {
   usageByModel(since: Date, until?: Date): Promise<ModelUsageRow[]>;
   /** Ledger totals per day (bucketed in the IANA zone `tz`), provider, identity and model; apps are summed, or kept apart when `byApp` is true. Same window as usageByModel. */
   usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp?: boolean): Promise<ModelDailyUsageRow[]>;
+  /** Rolls the ledger up into the daily tool rollup (idempotent; safe on every replica; see tools-rollup-pg.ts). The memory store has no rollup and computes on read. */
+  rollupToolsDaily(zone: string, opts?: RollupToolsArgs): Promise<RollupToolsResult>;
+  /** The daily tool rollup rows, or undefined when the rollup has never run. `zone` names the day zone the caller expects; the memory store cuts days in it. */
+  usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows?: number): Promise<ToolsDailyView | undefined>;
+  /** The cheap revision of the served rollup (one row read), or undefined when the rollup has never run. */
+  usageToolsRevision(zone: string): Promise<ToolsRevision | undefined>;
   /**
    * Imports history rows. A row with the same key (source, generation, provider, identity, day, model) is replaced
    * exactly, so importing one generation again is idempotent. A new generation adds rows. Nothing is ever deleted.
@@ -102,6 +120,27 @@ export interface GatewayStore {
   revokeAgentTokens(identity: string, provider?: string): Promise<void>;
   /** Revokes only the agent tokens of the identity that have no provider (stored before tokens were per provider). */
   revokeUnscopedAgentTokens(identity: string): Promise<void>;
+  putDeviceBinding(b: DeviceBinding): Promise<void>;
+  getDeviceBinding(name: string): Promise<DeviceBinding | undefined>;
+  /** The device whose token has this prefix (any state), or undefined. */
+  deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined>;
+  listDeviceBindings(): Promise<DeviceBinding[]>;
+  /** Marks the device revoked. Its token and every later app token request stop at once. */
+  revokeDeviceBinding(name: string): Promise<void>;
+  /** Records the last time a device authenticated; changes nothing else (so it cannot undo a revoke). */
+  touchDeviceBinding(name: string, at: string): Promise<void>;
+  putDevicePairing(p: DevicePairing): Promise<void>;
+  /** Returns expired pairings too; the caller enforces expiry. */
+  getDevicePairing(id: string): Promise<DevicePairing | undefined>;
+  /** Attaches the sealed grant and the binding to a pairing that is not yet approved and not expired. False, and no change, otherwise (so only one approval wins). */
+  approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean>;
+  /** Atomically deletes an approved, unexpired pairing and returns it; undefined otherwise (so only one poll gets the grant). */
+  claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined>;
+  deleteDevicePairing(id: string): Promise<void>;
+  /** Deletes the expired pairings. Returns the device bindings that expired approved grants named (never collected), so the caller can revoke them. */
+  deleteExpiredDevicePairings(now: Date): Promise<string[]>;
+  /** How many pairings the table holds, expired ones included (call deleteExpiredDevicePairings first). */
+  countDevicePairings(): Promise<number>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -112,6 +151,8 @@ export class MemoryGatewayStore implements GatewayStore {
   private browserTokens: TokenRecord[] = [];
   private pairings = new Map<string, BrowserPairing>();
   private agentTokens: AgentTokenRecord[] = [];
+  private deviceBindings = new Map<string, DeviceBinding>();
+  private devicePairings = new Map<string, DevicePairing>();
 
   async getApp(name: string): Promise<GatewayApp | undefined> {
     const app = this.apps.get(name);
@@ -196,6 +237,26 @@ export class MemoryGatewayStore implements GatewayStore {
     this.changed(app);
   }
 
+  async capDeviceTokens(filter: { app?: string; device?: string }, at: string): Promise<void> {
+    const apps = new Set<string>();
+    for (const t of this.tokens) {
+      if (t.device === undefined || (filter.app !== undefined && t.app !== filter.app) || (filter.device !== undefined && t.device !== filter.device)) continue;
+      if (t.expiresAt === undefined || Date.parse(t.expiresAt) > Date.parse(at)) {
+        t.expiresAt = at;
+        apps.add(t.app);
+      }
+    }
+    for (const a of apps) this.changed(a);
+  }
+
+  async pruneDeviceTokens(app: string, before: string): Promise<void> {
+    const keep = this.tokens.filter((t) => !(t.app === app && t.device !== undefined && t.expiresAt !== undefined && Date.parse(t.expiresAt) < Date.parse(before)));
+    if (keep.length === this.tokens.length) return;
+    this.tokens.length = 0;
+    this.tokens.push(...keep);
+    this.changed(app);
+  }
+
   async revokeApp(name: string): Promise<void> {
     const app = this.apps.get(name);
     if (!app) return;
@@ -235,6 +296,16 @@ export class MemoryGatewayStore implements GatewayStore {
     const out = new Map<string, number>();
     for (const r of this.usage) {
       if (Date.parse(r.ts) >= cutoff) out.set(r.app, (out.get(r.app) ?? 0) + r.inputTokens + r.outputTokens + r.cacheWriteTokens);
+    }
+    return out;
+  }
+
+  async lastUsedSince(since: Date): Promise<Map<string, string>> {
+    const cutoff = since.getTime();
+    const out = new Map<string, string>();
+    for (const r of this.usage) {
+      const t = Date.parse(r.ts);
+      if (t >= cutoff && (out.get(r.app) === undefined || t > Date.parse(out.get(r.app)!))) out.set(r.app, new Date(t).toISOString());
     }
     return out;
   }
@@ -395,6 +466,52 @@ export class MemoryGatewayStore implements GatewayStore {
     return [...by.values()].sort((x, y) => x.day.localeCompare(y.day) || x.provider.localeCompare(y.provider) || x.identity.localeCompare(y.identity) || (x.app ?? "").localeCompare(y.app ?? "") || (x.model === null ? 1 : 0) - (y.model === null ? 1 : 0) || (x.model ?? "").localeCompare(y.model ?? ""));
   }
 
+
+  async rollupToolsDaily(): Promise<RollupToolsResult> {
+    return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
+  }
+
+  async usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ToolsDailyView | undefined> {
+    const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
+    const by = new Map<string, ToolShape>();
+    let toolDataFrom: string | null = null;
+    let last = "";
+    let lastTs = "";
+    for (const r of this.usage) {
+      const day = dayOf.format(new Date(r.ts));
+      if (day > last) last = day;
+      if (r.ts > lastTs) lastTs = r.ts;
+      if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue;
+      if ((filter.app && r.app !== filter.app) || (filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
+      const ok = r.status === "ok";
+      if (r.toolCalls !== undefined && (toolDataFrom === null || day < toolDataFrom)) toolDataFrom = day;
+      const names = parseToolNames(r.toolNames ? JSON.stringify(r.toolNames) : null);
+      const calls = r.toolCalls ?? null;
+      const key = [day, ok, r.app, r.provider, r.identity, r.model ?? "\u0001", calls ?? "", names.join("\u0002")].join("\u0000");
+      let a = by.get(key);
+      if (!a) {
+        a = { day, ok, app: r.app, provider: r.provider, identity: r.identity, model: r.model ?? null, toolCalls: calls, toolNames: names, toolErrors: 0, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costKnown: 0, nullInput: 0, nullOutput: 0, nullCacheRead: 0, nullCacheWrite: 0, nullRequests: 0 };
+        by.set(key, a);
+      }
+      a.requests += 1;
+      a.toolErrors += r.toolErrors ?? 0;
+      a.inputTokens += r.inputTokens; a.outputTokens += r.outputTokens; a.cacheReadTokens += r.cacheReadTokens; a.cacheWriteTokens += r.cacheWriteTokens;
+      if (r.estCostUsd !== undefined) a.costKnown += r.estCostUsd;
+      else { a.nullInput += r.inputTokens; a.nullOutput += r.outputTokens; a.nullCacheRead += r.cacheReadTokens; a.nullCacheWrite += r.cacheWriteTokens; a.nullRequests += 1; }
+    }
+    if (this.usage.length === 0) return undefined;
+    const attributed = attributeShapes([...by.values()]);
+    const all = (filter.byApp ? attributed : foldApps(attributed)).sort((x, y) => y.day.localeCompare(x.day));
+    const capped = capNewestDays(all, maxRows);
+    const next = new Date(Date.parse(`${last}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+    return { zone, rolledThrough: next, toolDataFrom, backfilled: true, updatedAt: lastTs, truncated: capped.truncatedBefore !== null, truncatedBefore: capped.truncatedBefore, rows: capped.rows.reverse() };
+  }
+
+  async usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {
+    const view = await this.usageToolsDaily({}, zone, 0);
+    return view ? { zone: view.zone, rolledThrough: view.rolledThrough, toolDataFrom: view.toolDataFrom, backfilled: view.backfilled, updatedAt: view.updatedAt } : undefined;
+  }
+
   private history = new Map<string, UsageHistoryStored>();
 
   async upsertUsageHistory(rows: UsageHistoryRow[]): Promise<void> {
@@ -497,5 +614,77 @@ export class MemoryGatewayStore implements GatewayStore {
     for (const t of this.agentTokens) {
       if (t.identity === identity && (provider === undefined || t.provider === provider) && t.revokedAt === undefined) t.revokedAt = at;
     }
+  }
+
+  /** Insert only: a name that exists throws and never overwrites another device's token hash. */
+  async putDeviceBinding(b: DeviceBinding): Promise<void> {
+    if (this.deviceBindings.has(b.name)) throw new Error(`device binding "${b.name}" already exists`);
+    this.deviceBindings.set(b.name, { ...b, apps: [...b.apps] });
+  }
+
+  async getDeviceBinding(name: string): Promise<DeviceBinding | undefined> {
+    const b = this.deviceBindings.get(name);
+    return b ? { ...b, apps: [...b.apps] } : undefined;
+  }
+
+  async deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined> {
+    for (const b of this.deviceBindings.values()) if (b.tokenPrefix === prefix) return { ...b, apps: [...b.apps] };
+    return undefined;
+  }
+
+  async listDeviceBindings(): Promise<DeviceBinding[]> {
+    return [...this.deviceBindings.values()].sort((a, b) => a.name.localeCompare(b.name)).map((b) => ({ ...b, apps: [...b.apps] }));
+  }
+
+  async revokeDeviceBinding(name: string): Promise<void> {
+    const b = this.deviceBindings.get(name);
+    if (b) b.state = "revoked";
+  }
+
+  async touchDeviceBinding(name: string, at: string): Promise<void> {
+    const b = this.deviceBindings.get(name);
+    if (b) b.lastSeenAt = at;
+  }
+
+  async putDevicePairing(p: DevicePairing): Promise<void> {
+    this.devicePairings.set(p.id, { ...p });
+  }
+
+  async getDevicePairing(id: string): Promise<DevicePairing | undefined> {
+    const p = this.devicePairings.get(id);
+    return p ? { ...p } : undefined;
+  }
+
+  async approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean> {
+    const p = this.devicePairings.get(id);
+    if (!p || p.sealed !== undefined || Date.parse(p.expiresAt) <= now.getTime()) return false;
+    p.approvedBinding = binding;
+    p.sealed = sealed;
+    return true;
+  }
+
+  async claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined> {
+    const p = this.devicePairings.get(id);
+    if (!p || p.sealed === undefined || Date.parse(p.expiresAt) <= now.getTime()) return undefined;
+    this.devicePairings.delete(id);
+    return { ...p };
+  }
+
+  async deleteDevicePairing(id: string): Promise<void> {
+    this.devicePairings.delete(id);
+  }
+
+  async deleteExpiredDevicePairings(now: Date): Promise<string[]> {
+    const orphans: string[] = [];
+    for (const [id, p] of this.devicePairings) {
+      if (Date.parse(p.expiresAt) > now.getTime()) continue;
+      this.devicePairings.delete(id);
+      if (p.approvedBinding !== undefined) orphans.push(p.approvedBinding);
+    }
+    return orphans;
+  }
+
+  async countDevicePairings(): Promise<number> {
+    return this.devicePairings.size;
   }
 }

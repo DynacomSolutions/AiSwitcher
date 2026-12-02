@@ -120,7 +120,7 @@ const search = () => page.eval<string>("location.search");
 const pathname = () => page.eval<string>("location.pathname");
 const historyLength = () => page.eval<number>("history.length");
 const mainText = () => page.eval<string>("document.querySelector('main').innerText");
-const tableRows = () => page.eval<string[]>(`[...document.querySelectorAll('main tbody tr')].map(r => r.innerText.replace(/\\s+/g, ' ').trim())`);
+const tableRows = () => page.eval<string[]>(`[...document.querySelectorAll('main tbody tr')].filter(r => !r.closest('[data-slot=data-table-skeleton]')).map(r => r.innerText.replace(/\\s+/g, ' ').trim())`);
 const appCards = () => page.eval<string[]>(`[...document.querySelectorAll('main [data-app]')].map(c => c.getAttribute('data-app'))`);
 
 async function open(path: string, ready: () => Promise<unknown>): Promise<void> {
@@ -138,10 +138,13 @@ async function clickAt(expression: string): Promise<void> {
   await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1 });
 }
 
+/** Toggle one option of a multi-select filter, then close its list with Escape. */
 async function choose(label: string, option: string): Promise<void> {
-  await clickAt(`document.querySelector('main [role=combobox][aria-label=${JSON.stringify(label)}]')`);
+  await clickAt(`[...document.querySelectorAll('main button[aria-haspopup=dialog]')].find(b => b.getAttribute('aria-label').startsWith(${JSON.stringify(`${label}:`)}))`);
   await waitFor(`the ${label} list`, 5_000, async () => page.eval<boolean>(`!!document.querySelector('[role=option]')`));
   await clickAt(`[...document.querySelectorAll('[role=option]')].find(o => o.textContent.trim() === ${JSON.stringify(option)})`);
+  await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await waitFor(`the ${label} list to close`, 5_000, async () => page.eval<boolean>(`!document.querySelector('[role=option]')`));
 }
 
@@ -203,9 +206,9 @@ describe("Models page", () => {
     const before = await historyLength();
     await choose("Provider", "Z.AI");
     await waitFor("the provider URL", 5_000, async () => (await search()) === "?provider=zai");
-    expect(await tableRows()).toHaveLength(1);
+    await waitFor("one row", 5_000, async () => (await tableRows()).length === 1);
     await clickAt(`[...document.querySelectorAll('main label')].find(l => l.textContent.includes('Only mismatches')).querySelector('input')`);
-    await waitFor("the diff URL", 5_000, async () => (await search()) === "?provider=zai&diff=1");
+    await waitFor("the diff URL", 5_000, async () => (await search()) === "?diff=1&provider=zai");
     expect(await historyLength()).toBe(before);
     await open("/models?diff=1", async () => (await tableRows()).length === 4);
     expect((await tableRows()).join(" ")).not.toContain("synthetic-d");
@@ -236,7 +239,9 @@ describe("Models page", () => {
     await open("/models/zai.synthetic-a?diff=1&app=t3-zai-synthetic-claude", async () => (await appCards()).length === 1);
     expect(await appCards()).toEqual(["t3-zai-synthetic-claude"]);
     await open("/models/zai.synthetic-a?diff=1", async () => (await appCards()).length === 1);
-    await choose("App", "All apps");
+    await choose("App", "t3-zai-synthetic-claude");
+    await waitFor("the app in the URL", 5_000, async () => (await search()) === "?app=t3-zai-synthetic-claude&diff=1");
+    await choose("App", "t3-zai-synthetic-claude");
     await waitFor("the URL to drop app", 5_000, async () => (await search()) === "?diff=1");
     await open("/models/opencode.synthetic-b", async () => (await appCards()).length === 1);
     const card403 = await page.eval<string>(`document.querySelector('main [data-app]').innerText`);

@@ -5,7 +5,7 @@
 //   grok:          `t3-grok-<x>` on T3's native `grok` driver only (the earlier ACP twin `t3-grok-<x>-acp` is removed by the sync)
 //   kimi:          ACP only, `t3-kimi-<x>-acp`
 //   zai:           the ZCode CLI behind its ACP server, `t3-zai-<x>-acp` (an ACP entry of the `acpRegistry` driver with a local command; takes the anthropic-style app of its pool or identity)
-//   gemini:        ACP, `t3-gemini-<x>-acp`; with the native switch (`geminiNative`) one T3 `antigravity` entry, `t3-gemini-<x>` (no suffix)
+//   gemini:        ACP only, `t3-gemini-<x>-acp` (one form, always behind the AIS relay; the earlier native `antigravity` entry `t3-gemini-<x>` is removed by the sync)
 // where <x> is `pool` for a pool app and the pinned identity for a pin.
 
 /**
@@ -24,12 +24,7 @@ export interface GatewayApp {
   state: string;
 }
 
-export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini" | "antigravity";
-
-/** What changes the plan. `geminiNative`: Gemini is one T3 `antigravity` driver entry (no `-acp` twin). Off: nothing changes. */
-export interface PlanOptions {
-  geminiNative?: boolean;
-}
+export type InstanceKind = "claude" | "codex" | "opencode" | "grok" | "acp-kimi" | "acp-zai" | "acp-gemini";
 
 export interface PlannedInstance {
   id: string;
@@ -59,15 +54,13 @@ const PROVIDERS: Record<string, ProviderShape> = {
   gemini: { kinds: [{ kind: "acp-gemini", suffix: "-acp" }] },
 };
 
-const NATIVE_GEMINI: ProviderShape = { kinds: [{ kind: "antigravity", suffix: "" }] };
-const shapeOf = (provider: string, opts: PlanOptions): ProviderShape | undefined => (provider === "gemini" && opts.geminiNative ? NATIVE_GEMINI : PROVIDERS[provider]);
-
 /**
- * The kinds a LOOKUP accepts (id to provider, provider to ids). Gemini holds two id forms: the `-acp` twin and the native one
- * (no suffix). Nodes switch to the native form one at a time, so both must resolve. The plan never uses this list.
+ * The kinds a LOOKUP accepts (id to provider, provider to ids). Gemini has one form, the `-acp` entry. The retired native id (no
+ * suffix, T3's own `antigravity` driver) still resolves, so a favourite or a thread that names it finds the Gemini instance it stood
+ * for, also on a node where the sync has not yet removed the old entry. The plan never makes it.
  */
-const LOOKUP_KINDS: Record<string, ProviderShape["kinds"]> = { gemini: [...PROVIDERS.gemini!.kinds, ...NATIVE_GEMINI.kinds] };
-const lookupKinds = (provider: string, shape: ProviderShape): ProviderShape["kinds"] => LOOKUP_KINDS[provider] ?? shape.kinds;
+const RETIRED_GEMINI_KINDS: ProviderShape["kinds"] = [{ kind: "acp-gemini", suffix: "" }];
+const lookupKinds = (provider: string, shape: ProviderShape): ProviderShape["kinds"] => (provider === "gemini" ? [...shape.kinds, ...RETIRED_GEMINI_KINDS] : shape.kinds);
 
 const baseId = (provider: string, shape: ProviderShape, who: string): string => (who === "pool" && shape.barePool ? `${provider}-pool` : `t3-${provider}-${who}`);
 
@@ -76,8 +69,8 @@ export const POOL_CONSUMER = "agents";
 export const PIN_CONSUMER = "t3";
 
 /** Who the app serves, or undefined when it is not a T3 app of a known provider. */
-function appWho(app: GatewayApp, opts: PlanOptions = {}): string | undefined {
-  const shape = shapeOf(app.provider, opts);
+function appWho(app: GatewayApp): string | undefined {
+  const shape = PROVIDERS[app.provider];
   if (!shape || app.state !== "active") return undefined;
   const who = app.target.kind === "pool" ? "pool" : app.target.identity;
   if (!who || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(who)) return undefined;
@@ -100,16 +93,16 @@ export function instanceIdsForApp(app: GatewayApp): string[] {
  * A pin has the identity in the same place, and a pin can never be named `pool` (`appWho` refuses it).
  */
 export function isPoolInstanceId(id: string): boolean {
-  // The native Gemini pool id (`t3-gemini-pool`, no `-acp`) is a pool id too: it is a pool id like the others.
+  // The retired native Gemini pool id (`t3-gemini-pool`, no `-acp`) is a pool id too: the sync still has to recognise and remove it.
   return (isManagedInstanceId(id) || isNativeGeminiId(id)) && parseInstanceId(id)?.who === "pool";
 }
 
 /** The instances the live app list asks for. Sorted by id (T3 Code ignores this order and sorts by display name, see docs/agents/gateway.md, "Order in T3 Code"). */
-export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions = {}): PlannedInstance[] {
+export function planT3Instances(apps: readonly GatewayApp[]): PlannedInstance[] {
   const byId = new Map<string, PlannedInstance>();
   for (const app of apps) {
-    const who = appWho(app, opts);
-    const shape = shapeOf(app.provider, opts);
+    const who = appWho(app);
+    const shape = PROVIDERS[app.provider];
     if (!who || !shape) continue;
     const named = (a: string): boolean => a === baseId(app.provider, shape, who) || (who === "pool" && a === `agents-${app.provider}`);
     for (const k of shape.kinds) {
@@ -127,10 +120,10 @@ export function planT3Instances(apps: readonly GatewayApp[], opts: PlanOptions =
 
 const MANAGED = /^(?:(?:claude|codex)-pool|t3-(?:claude|codex|opencode|grok|kimi|zai|gemini)-[A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
-/** True for a Gemini id without `-acp` (the native form). A hand-made `t3-gemini-*` entry has such an id too, see `isNativeGeminiEntry`. */
+/** True for a Gemini id without `-acp` (the retired native form). A hand-made `t3-gemini-*` entry has such an id too, see `isNativeGeminiEntry`. */
 export const isNativeGeminiId = (id: string): boolean => /^t3-gemini-.+/.test(id) && !id.endsWith("-acp") && !id.endsWith("-usage");
 
-/** True for an entry that this sync made in the native form: driver `antigravity` and an environment item named `AIS_GATEWAY_AGY_APP`. */
+/** True for an entry that an earlier sync made in the retired native form: driver `antigravity` and an environment item named `AIS_GATEWAY_AGY_APP`. */
 export function isNativeGeminiEntry(entry: unknown): boolean {
   const o = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>) : undefined;
   if (o?.driver !== "antigravity" || !Array.isArray(o.environment)) return false;
@@ -166,8 +159,8 @@ export function grokTwinNative(id: string): string | undefined {
 }
 
 /**
- * The instance ids for a provider and a pool (`who` = "pool") or identity, best first. Empty for an unknown provider. Gemini lists
- * the `-acp` id and the native id (no suffix): a node holds one of them.
+ * The instance ids for a provider and a pool (`who` = "pool") or identity, best first. Empty for an unknown provider. Gemini lists the
+ * `-acp` id, then the retired native id (no suffix) that only a lookup still accepts.
  */
 export function instanceIdsFor(provider: string, who: string): string[] {
   const shape = PROVIDERS[provider];
@@ -176,7 +169,7 @@ export function instanceIdsFor(provider: string, who: string): string[] {
 
 /**
  * The provider and the pool or identity an instance id stands for, or undefined for an id that is not a gateway instance.
- * Inverse of `instanceIdsFor`; a gemini id parses with or without `-acp`. The Claude homes that route to Kimi or Z.ai models (`t3-claude-kimi-*`, `t3-claude-zai-*`)
+ * Inverse of `instanceIdsFor`; a gemini id parses with or without `-acp` (the id without it is retired). The Claude homes that route to Kimi or Z.ai models (`t3-claude-kimi-*`, `t3-claude-zai-*`)
  * are retired and map to nothing.
  */
 export function parseInstanceId(id: string): { provider: string; who: string } | undefined {

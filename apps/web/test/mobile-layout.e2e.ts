@@ -31,7 +31,7 @@ const liveBaseline = process.env.AIS_E2E_LIVE_BASELINE === "1";
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 
 const ROUTES = [
-  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway", "/gateway/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers", "/breakdown?tool=claude&kind=mcp&since=30&g=week&metric=calls", "/breakdown/consumers?days=30&identity=example",
+  "/", "/identities", "/limits", "/usage", "/usage?provider=anthropic&model=sonnet-x&since=30&g=week&metric=cost", "/usage/gateway", "/gateway-apps", "/gateway-apps/example", "/usage/models", "/usage/sources", "/usage/projects", "/usage/repos", "/usage/orgs", "/dashboard/herdr", "/dashboard/processes", "/breakdown", "/breakdown/consumers", "/breakdown?tool=claude&kind=mcp&since=30&g=week&metric=calls", "/breakdown/consumers?days=30&identity=example",
   "/models", "/models/pool.claude", "/pricing", "/sessions", "/auth", "/browsers", "/permissions", "/files", "/logs/resets", "/no-such-page",
   // The merged page: the other views, a detail page on a phone, and the old addresses (they redirect).
   "/identities?view=identity", "/identities?view=pools", "/identities/claude/claude-name-1-verylongunbrokentokenverylongunbrokentokenverylongunbrokentokenverylong",
@@ -617,6 +617,42 @@ for (const vp of VIEWPORTS) {
         const detail = `${route}: scrollWidth ${m.scrollWidth} > clientWidth ${m.clientWidth}\n${m.offenders.join("\n")}`;
         expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
         expect(m.bodyScrollWidth <= m.clientWidth, detail).toBe(true);
+      }, 40_000);
+    }
+
+    // The shared filter bar: its status line ("No filters" or the active count) must not cover any control.
+    for (const route of ["/usage", "/identities", "/gateway-apps"]) {
+      test(`${route} filter status covers no filter control`, async () => {
+        await setViewport(vp.width, vp.height);
+        await open(route);
+        await sleep(500);
+        const r = await page.eval<{ bars: number; overlaps: string[]; covered: string[] }>(`(() => {
+          const overlap = (a, b) => a['left'] < b['right'] && b['left'] < a['right'] && a['top'] < b['bottom'] && b['top'] < a['bottom'];
+          const bars = [...document.querySelectorAll('main [role=group][aria-label=Filters]')];
+          const overlaps = [], covered = [];
+          for (const bar of bars) {
+            const status = bar.querySelector('[aria-live=polite]');
+            const sr = status.getBoundingClientRect();
+            const scroller = bar.firstElementChild.getBoundingClientRect();
+            if (overlap(sr, scroller)) overlaps.push('status over the control row');
+            for (const c of bar.firstElementChild.querySelectorAll('button, input, select, [role=combobox]')) {
+              const cr = c.getBoundingClientRect();
+              if (cr.width === 0 || cr.height === 0) continue;
+              if (overlap(sr, cr)) overlaps.push((c.getAttribute('aria-label') || c.textContent || '').trim().slice(0, 30));
+              // A control that scrolls into view must be the top element at its visible centre.
+              const x = Math.min(Math.max(cr['left'] + cr.width / 2, scroller['left'] + 2), scroller['right'] - 2);
+              const y = cr['top'] + cr.height / 2;
+              if (x >= cr['left'] && x <= cr['right']) {
+                const top = document.elementFromPoint(x, y);
+                if (top && !c.contains(top) && !top.contains(c)) covered.push((c.getAttribute('aria-label') || c.textContent || '').trim().slice(0, 30));
+              }
+            }
+          }
+          return { bars: bars.length, overlaps, covered };
+        })()`);
+        expect(r.bars, `${route} has a filter bar`).toBeGreaterThan(0);
+        expect(r.overlaps, `${route} status overlaps`).toEqual([]);
+        expect(r.covered, `${route} covered controls`).toEqual([]);
       }, 40_000);
     }
 

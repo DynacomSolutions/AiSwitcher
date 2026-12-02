@@ -96,35 +96,35 @@ test("Gemini CLI sync and audit share the chosen runtime and the ticker reports 
   expect(log[0]).not.toContain(token);
 });
 
-test("a scoped pod without a token mount keeps the last working native instance", async () => {
+test("a scoped pod without a token mount keeps the last working native entry of an earlier release", async () => {
   const token = "aisg_SYNTHETIC_FIXTURE_mounted_gemini";
   const gemini = { apps: [{ name: "agents-gemini", provider: "gemini", state: "active", target: { kind: "pool" } }] };
   const tokens = join(home, "tokens");
   await writeFile(secrets, "AIS_GATEWAY_ADMIN_URL=https://admin.example\nAIS_GATEWAY_INSTANCES_TOKEN=SYNTHETIC_FIXTURE_scope\nAIS_GATEWAY_PROXY_URL=https://gw.example/gateway\n");
-  const bin = join(home, "adapter", "agy");
-  await mkdir(join(bin, ".."), { recursive: true });
-  for (const file of [bin, join(bin, "..", "localharness_external")]) {
-    await writeFile(file, "#!/bin/sh\n");
-    await chmod(file, 0o700);
-  }
   const fake = {
     ...deps(gemini, []),
     fetch: (async (req: string | URL | Request) => new Response(JSON.stringify(String(req).endsWith("/instance-token") ? { token } : gemini))) as typeof fetch,
   };
-  const native = { home, env: { AIS_GATEWAY_AGY_NATIVE_BIN: bin } };
-  const args = { flavour: "pod", "token-dir": tokens };
-  await runT3InstancesCommand(["sync"], args, fake, native);
   const file = join(home, ".t3", "userdata", "settings.json");
+  await mkdir(join(file, ".."), { recursive: true });
+  // The retired native entry that an earlier release wrote.
+  await writeFile(file, JSON.stringify({ providerInstances: { "t3-gemini-pool": {
+    driver: "antigravity", enabled: true, config: { authMethod: "oauth-personal", binaryPath: "/opt/t3-agents/antigravity/agy" },
+    environment: [{ name: "AIS_GATEWAY_AGY_APP", value: "agents-gemini", sensitive: false }],
+  } } }));
   const before = await readFile(file, "utf8");
-  const fallback = { home, env: { AIS_GATEWAY_AGY_NATIVE_BIN: "", AIS_GATEWAY_AGY_PASSTHROUGH: "0" } };
+  const run = { home, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0" } };
+  // No token mount: the `-acp` entry cannot be made, so the old entry stays and nothing is written.
   for (const check of [true, false]) {
-    await expect(runT3InstancesCommand(["sync"], { flavour: "pod", ...(check ? { check: true as const } : {}) }, fake, fallback)).rejects.toThrow("instance(s) failed");
+    await expect(runT3InstancesCommand(["sync"], { flavour: "pod", ...(check ? { check: true as const } : {}) }, fake, run)).rejects.toThrow("instance(s) failed");
     expect(await readFile(file, "utf8")).toBe(before);
   }
-  await runT3InstancesCommand(["sync"], { ...args, "only-missing": true }, fake, fallback);
+  // With the mount: the `-acp` entry is made and the old entry goes.
+  await runT3InstancesCommand(["sync"], { flavour: "pod", "token-dir": tokens }, fake, run);
   const entries = JSON.parse(await readFile(file, "utf8")).providerInstances;
   expect(entries["t3-gemini-pool"]).toBeUndefined();
   expect(entries["t3-gemini-pool-acp"].enabled).toBe(true);
+  expect(entries["t3-gemini-pool-acp"].driver).toBe("acpRegistry");
 });
 
 test("instances-token prints the derived scope token and refuses extra words", async () => {

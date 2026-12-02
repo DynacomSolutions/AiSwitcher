@@ -78,13 +78,17 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   static server marks only Vite's hashed `/assets/` as immutable; every other file (index.html, sw.js, the manifest,
   icons) is `no-cache` so installs pick up new releases. Static files sit outside the `/api` guard, so the browser can
   fetch the manifest and worker without the token.
-- Gateway page (`pages/gateway.tsx`, pure logic in `features/gateway/model.ts`, no react import): level 1 is one row per app (consumer) from `consumers[]`, level 2 is the key list of the open app, at route `/gateway/<app>` (history push). Filters `provider`, `state` (empty means active), `q` and `sort` are URL state (history replace). A key the `consumers` array does not list still shows under its own `consumer`. The key edit form has an "App" field (placeholder is the current app); it can be replaced, never cleared. A pin key links to `/identities/<provider>/<identity>`; a pool key names no pool in the API, so it links to `/identities?provider=<provider>`. "App" is the consumer, "Key" is the API `name`.
+- Gateway page (`pages/gateway.tsx`, pure logic in `features/gateway/model.ts`, no react import): level 1 is one row per app (consumer) from `consumers[]`, level 2 is the key list of the open app, at route `/gateway-apps/<app>` (history push). Filters `provider`, `state` (empty means active), `q` and `sort` are URL state (history replace). A key the `consumers` array does not list still shows under its own `consumer`. The key edit form has an "App" field (placeholder is the current app); it can be replaced, never cleared. A pin key links to `/identities/<provider>/<identity>`; a pool key links to `/identities/pools/<provider>/<pool>` when the API names its pool (`pool` in `GatewayAppDto`, set only when the provider has exactly one live pool), else to `/identities?provider=<provider>`. "App" is the consumer, "Key" is the API `name`.
 - Reset log: `GET /api/logs/resets` (`src/server/gateway-reset-log.ts`) is a read-only proxy of the gateway `GET /reset-log`. It checks the query with `parseResetLogQuery`, passes only known keys and answers an empty page when no gateway admin is set. The console sends `X-AIS-Actor: console` on reset calls so the gateway row names the console. Contract in `docs/API.md`; design in `docs/agents/gateway.md`.
 - Reset-expiry push (`src/server/reset-expiry-push.ts`, `src/server/web-push.ts`): the worker also handles `push` and
   `notificationclick` (still no Cache API). Web Push is implemented with `node:crypto` only (RFC 8291 aes128gcm, RFC 8292
   VAPID; a test pins the RFC 8291 Appendix A vector), no web-push dependency. The daemon checks hourly through the shared
   limits scan, only while a subscription exists, and records each grant's sent stage (7d, 3d, 24h) only after a device
   accepted it, so a push service outage retries. Pool rows are skipped. Contract in `docs/API.md` (Push notifications).
+  Gateway mode (owner rule, 2 Dec 2026): when `AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` are in
+  the environment, VAPID keys, subscriptions and the sent-stage and pool-episode state live in the PostgreSQL store (`src/server/push-state.ts`,
+  rows `console/push/*`, kind `derived` so host mirrors never pull them, compare-and-swap retried on 409) and nothing is written to
+  disk. Plain local `ais web` keeps the JSON files. An explicit `pushDir` or `statePath` always means file mode.
 - Pool threshold alerts (owner rule, 30 Nov 2026; `ResetExpiryNotifier.tickPools`, `apps/web/src/lib/pool-reset-view.ts`): a pool
   at 90% or more is alerted ONLY when the gateway review says `available`. For any other answer (`unsupported`, `no_credit`,
   `unavailable`, missing review or a review that throws) nothing is sent and no episode is saved, so a reset that appears later in
@@ -204,6 +208,17 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   this route live in `test/server/breakdown-series.test.ts` and must not import a web file. In tests, build dotted
   `<tool>.<name>` tokens with a helper: a literal such as that with a real top-level domain suffix fails the identifier scan.
 
+- Breakdown series from the ledger (2026-12-02): with a gateway admin configured, `GET /api/usage/breakdown/series` is built from the
+  gateway's daily tool rollup (`src/server/breakdown-ledger.ts`, loaders `src/server/gateway-tools.ts`), not from rollup files. The
+  response has the same keys plus `source: "gateway-ledger"` and `toolDataFrom`; there is no `building` state. `complete` is true only when
+  the rollup is rolled through today in its zone; otherwise a note says it is catching up. A failed admin read is a 502; a gateway that has no
+  tool route yet is a 503 "gateway not yet updated"; a pool list that cannot load is a 502. The `usage-breakdown` topic reads only the cheap
+  revision (`GET /usage/tools/revision`, 60 s). The route builds its ETag from that revision, the query, the console zone and the pool members,
+  answers 304 without reading rows, and on a change reads only the requested day range with apps summed (`GET /usage/tools/daily`), keeping
+  up to 16 built answers by ETag. A rollup zone that differs from `usageBucketZone()` adds a note that names `AIS_USAGE_DAY_ZONE`. Without a
+  gateway the file path above is unchanged (`source: "transcripts"`). The collector code stays for host installs. Contract: `docs/API.md`;
+  tests: `test/server/breakdown-ledger.test.ts`.
+
 - Breakdown page on the daily rollup (2 Dec 2026, redesign phase 4): `pages/breakdown.tsx` reads `GET /api/usage/breakdown/series` through
   `useBreakdownSeriesQuery`: ONE read per server filter set (identity set, pool set, tool, `from`), SWR with `keepPreviousData`, no polling.
   The SSE topic `usage-breakdown` invalidates the key prefix `breakdown-series` (the only topic that matches by prefix, because the key
@@ -282,3 +297,6 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
     opens them. `poolApiPath` in `lib/api.ts` is the server route of the pool review, not a page.
 
 - Local Models (owner decision, 2 Dec 2026): the web console has no Local Models page. `/local-models` and `/local-models/*` redirect (replace) to `/`. The CLI (`ais local`) and the TUI keep it, so `GET /api/local-models` stays (TUI only).
+
+- Route prefixes (2 Dec 2026): the SPA owns no path under a prefix that the server or the proxy owns. `/api/` is the console API. On the production host `/gateway/` is routed to the LLM gateway proxy (`/gateway/<app>/...` is each key's API base), `/v1/` is the provider API surface, and `/healthz` and `/metrics` belong to the servers. So the Gateway page lives at `/gateway-apps/:app?`. `/gateway` and `/gateway/:app` stay only as client redirects (replace) for old in-app links and bookmarks that reach the SPA. `test/web/page-url-state.test.ts` fails when another route uses a reserved prefix.
+- URL state on the remaining pages (2 Dec 2026): Sessions (`lib/sessions-view.ts`): `provider`, `identity`, `pool` (tree tokens), `view` (`active` or `all`), `days`, `flip` (rows whose fold differs from the default) in the query; the open chat is the path segment `/sessions/<tool:identity:id, encoded>`. Old keys `tool`, `show=all` and `?chat=` redirect with replace. Server reads take one provider and one identity, so with several chosen the page reads all and filters on the client. Models: `provider`, `diff`, `app` (lists). Browsers: `revoked`. Logs (reset log) keeps single-choice identity, provider, trigger and outcome filters: the endpoint pages by cursor and takes one value per filter, so a client filter would be wrong. The Dashboard has only its path tab.

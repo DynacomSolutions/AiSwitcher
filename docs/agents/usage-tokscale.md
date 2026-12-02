@@ -439,6 +439,12 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   A partial run is progress and clears the strike. A SIGTERM (a planned restart)
   clears the mark and the lock first, so it gives no strike and no `failedSince`. A request marker (`<root>/requests/`, written by source-dirty events
   and by series reads) is deleted only when its target finished.
+  Ledger source (2026-12-02): when the console has a gateway, the series is built from the gateway's daily tool rollup instead
+  (`src/server/breakdown-ledger.ts`; rollup in `src/gateway/tools-rollup*.ts`, see `gateway.md`). The attribution rule is applied as far as
+  the ledger allows: prompt tokens (input, cache read, cache write) stay on `conversation`; the output of a request with tool calls splits
+  evenly over its distinct `tool_names`; a request with no call is `conversation`. The ledger stores distinct names per request, not one
+  entry per call, so per-name call counts are a LOWER BOUND and only the `tool_calls` total is exact. Cost is the group's ledger cost less the
+  list-rate cost of the moved output (never below 0). Every figure is an ESTIMATE and says so in `label` and `attribution`.
   `breakdown-series.ts` is the reader behind `GET /api/usage/breakdown/series`:
   rollup files only, never a scan. It reads and parses rollups synchronously in the
   server process: measured, a 10,000 file identity answers in 21 ms and 20

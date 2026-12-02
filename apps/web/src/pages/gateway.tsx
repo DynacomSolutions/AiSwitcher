@@ -26,6 +26,7 @@ import {
   GATEWAY_SORTS,
   GATEWAY_SORT_LABELS,
   GATEWAY_STATES,
+  GATEWAY_PATH,
   gatewaySchema,
   groupApps,
   parseConsumerInput,
@@ -43,6 +44,12 @@ import { qk, useGatewayAppsQuery } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import type { GatewayAppDto, GatewayAppPatch, GatewayRotateResult } from "@/types/api";
+
+/** A time when the ledger has one. Without one the text says what the source knows: no use in 7 days, or unknown. It never says "never". */
+function lastUseCell(lastUsedAt: string | undefined, usage7d: number | null) {
+  if (lastUsedAt) return <RelativeTime iso={lastUsedAt} />;
+  return <span className="text-muted-foreground">{usage7d === 0 ? "None in 7 days" : "Unknown"}</span>;
+}
 
 function usage(value: number | null): string {
   return value === null ? "-" : formatTokens(value);
@@ -413,7 +420,7 @@ const APP_COLUMNS: DataColumn<AppRow>[] = [
     key: "last",
     header: "Last use",
     className: "w-32",
-    cell: (r) => (r.lastUsedAt ? <RelativeTime iso={r.lastUsedAt} /> : <span className="text-muted-foreground">never</span>),
+    cell: (r) => lastUseCell(r.lastUsedAt, r.usage7d),
   },
 ];
 
@@ -435,14 +442,14 @@ export function GatewayPage() {
   const open = openApp === undefined ? undefined : rows.find((r) => r.name === openApp);
   const activeCount = (filters.provider.length > 0 ? 1 : 0) + (filters.state.length > 0 ? 1 : 0) + (filters.q.trim() !== "" ? 1 : 0);
   const suffix = search.toString() === "" ? "" : `?${search.toString()}`;
-  const toggle = (name: string) => navigate(`/gateway${name === openApp ? "" : `/${encodeURIComponent(name)}`}${suffix}`);
+  const toggle = (name: string) => navigate(`${GATEWAY_PATH}${name === openApp ? "" : `/${encodeURIComponent(name)}`}${suffix}`);
   const columns = keyColumns({ onAction: (kind, app) => setPending({ kind, app }) });
   const appColumns: DataColumn<AppRow>[] = [
     {
       ...APP_COLUMNS[0]!,
       cell: (r) => (
         <Link
-          to={`/gateway${r.name === openApp ? "" : `/${encodeURIComponent(r.name)}`}${suffix}`}
+          to={`${GATEWAY_PATH}${r.name === openApp ? "" : `/${encodeURIComponent(r.name)}`}${suffix}`}
           aria-expanded={r.name === openApp}
           className="font-mono text-body underline-offset-2 hover:underline"
           onClick={(e) => e.stopPropagation()}
@@ -534,7 +541,7 @@ export function GatewayPage() {
                     Keys of <span className="font-mono">{open.name}</span>
                   </span>
                   <Button asChild variant="ghost" size="sm" className="min-h-10 text-meta md:min-h-8">
-                    <Link to={`/gateway${suffix}`}>Close</Link>
+                    <Link to={`${GATEWAY_PATH}${suffix}`}>Close</Link>
                   </Button>
                 </CardTitle>
               </CardHeader>
