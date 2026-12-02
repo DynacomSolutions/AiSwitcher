@@ -20,6 +20,7 @@ import {
 import { defaultOpencodeProfileDbPath } from "../cli/usage/opencode-usage.ts";
 import { requestStaleUsageBreakdowns, refreshQueuedUsageBreakdowns } from "../cli/usage/breakdown-snapshot.ts";
 import { runBreakdownQuery } from "../cli/usage/breakdown.ts";
+import { refreshBreakdownRollups } from "../cli/usage/breakdown-daily.ts";
 
 /** Child-process runner for expensive scans. Every scan executes in a fresh
  * `ais __scan_worker` child (same entrypoint trick as the web daemon:
@@ -315,9 +316,11 @@ function scheduleUsageSnapshotRefresh(run: typeof runScanIsolated): void {
     () => runUsageSnapshotRefreshCycle(
       () => run("usageSnapshotRefresh", {}, usageSnapshotRefreshTimeoutMs()),
     ),
-    () => refreshQueuedUsageBreakdowns(
-        (query) => scanWorkerLimiter.run(() => runBreakdownQuery(query)),
-    ),
+    async () => {
+      // The daily rollups come first: they are cheap when no source file changed and they feed the series API.
+      try { await refreshBreakdownRollups((job) => scanWorkerLimiter.run(job)); } catch { /* the queued drain below still runs */ }
+      return refreshQueuedUsageBreakdowns((query) => scanWorkerLimiter.run(() => runBreakdownQuery(query)));
+    },
   );
 }
 
