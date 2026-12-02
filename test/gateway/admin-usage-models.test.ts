@@ -95,6 +95,22 @@ describe("admin GET /usage/models/daily", () => {
     expect(bkk.days.map((r: any) => `${r.day}/${r.inputTokens}`)).toEqual(["2026-11-02/10", "2026-11-03/1"]);
   });
 
+  test("by=app keeps the keys apart with their app group; the default keeps apps summed", async () => {
+    await inner.appendUsage([
+      { ...base, ts: "2026-11-02T08:00:00.000Z", identity: "m1", model: "sonnet", inputTokens: 10, outputTokens: 5, estCostUsd: 0.5 },
+      { ...base, app: "t3-claude-m1", ts: "2026-11-02T09:00:00.000Z", identity: "m1", model: "sonnet", inputTokens: 1, outputTokens: 1, estCostUsd: 0.1 },
+    ]);
+    const summed = (await (await call("/usage/models/daily?days=7")).json()) as any;
+    expect(summed.by).toBeUndefined();
+    expect(summed.days.map((r: any) => [r.app, r.inputTokens])).toEqual([[undefined, 11]]);
+    const byApp = (await (await call("/usage/models/daily?days=7&by=app")).json()) as any;
+    expect(byApp.by).toBe("app");
+    expect(byApp.days.map((r: any) => [r.app, r.consumer, r.inputTokens]).sort()).toEqual([["t3-claude-m1", "t3", 1], ["web", "web", 10]]);
+    // The sum over apps equals the summed read.
+    expect(byApp.days.reduce((n: number, r: any) => n + r.inputTokens, 0)).toBe(summed.days[0].inputTokens);
+    expect((await call("/usage/models/daily?by=model")).status).toBe(400);
+  });
+
   test("validates the window, provider and zone like /usage/models", async () => {
     expect((await call("/usage/models/daily?days=0")).status).toBe(400);
     expect((await call("/usage/models/daily?days=91")).status).toBe(400);

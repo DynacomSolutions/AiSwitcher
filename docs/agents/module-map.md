@@ -189,6 +189,9 @@ src/
     app.ts                 Hono app assembly: every /api route, static serving of
                             apps/web/dist (hand-rolled, cwd-independent), uniform HttpError
                             mapping; createApp(deps) is fully injectable for tests
+    usage-series.ts        `GET /api/usage/series`: the usage day cube (rows by day, provider, identity, pool, app,
+                            consumer, model, source) built from the merged `/api/usage` payload and its gateway
+                            view, columnar with dictionaries, ETag and gzip, week grain over 200,000 rows
     gateway-models.ts      `GET /api/models` and `/api/models/:id`: read-only proxy of the gateway
                             `GET /models-check` (index counts and one entry; `configured: false`
                             without a gateway admin)
