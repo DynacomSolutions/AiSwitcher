@@ -244,3 +244,51 @@ test("UsageView includes undated legacy rows in all-time KPIs and breakdowns, om
   // When another filter leaves no undated rows, undatedLeftOut is null.
   expect(buildUsageView(withLegacy, state({ since: 30, model: ["sonnet-x"] }), TREE, TODAY).undatedLeftOut).toBeNull();
 });
+
+test("cubeToken maps Gemini, Grok, OpenCode, SubQ and Bedrock tool tokens to their upstream cube keys", () => {
+  expect(cubeToken(identityToken("claude", "a"))).toBe(identityKey("anthropic", "a"));
+  expect(cubeToken(identityToken("codex", "a"))).toBe(identityKey("openai", "a"));
+  expect(cubeToken(identityToken("gemini", "g1"))).toBe(identityKey("google", "g1"));
+  expect(cubeToken(identityToken("grok", "x1"))).toBe(identityKey("xai", "x1"));
+  expect(cubeToken(identityToken("opencode", "oc1"))).toBe(identityKey("opencode-go", "oc1"));
+  expect(cubeToken(identityToken("subq", "s1"))).toBe(identityKey("subq", "s1"));
+  expect(cubeToken(identityToken("bedrock", "b1"))).toBe(identityKey("bedrock", "b1"));
+
+  const multiTree: AccountTree = {
+    providers: [
+      {
+        provider: "gemini",
+        pools: [{ provider: "gemini", name: "agent-pool", members: [{ provider: "gemini", name: "g1", label: "g1", retired: false }] }],
+        direct: [],
+        retired: [],
+      },
+      { provider: "grok", pools: [], direct: [{ provider: "grok", name: "x1", label: "x1", retired: false }], retired: [] },
+      { provider: "opencode", pools: [], direct: [{ provider: "opencode", name: "oc1", label: "oc1", retired: false }], retired: [] },
+      { provider: "subq", pools: [], direct: [{ provider: "subq", name: "s1", label: "s1", retired: false }], retired: [] },
+      { provider: "bedrock", pools: [], direct: [{ provider: "bedrock", name: "b1", label: "b1", retired: false }], retired: [] },
+    ],
+  };
+  const multiCube = decodeUsageSeries(cube([
+    { day: "2026-11-19", provider: "google", identity: "g1", pool: "agent-pool", model: "gemini-2.5-pro", source: "gateway", input: 100, output: 50, cost: 0.2 },
+    { day: "2026-11-19", provider: "xai", identity: "x1", model: "grok-4", source: "gateway", input: 60, output: 40, cost: 0.1 },
+    { day: "2026-11-19", provider: "opencode-go", identity: "oc1", model: "go-1", source: "gateway", input: 30, output: 20, cost: 0.05 },
+    { day: "2026-11-19", provider: "subq", identity: "s1", model: "subq-1", source: "gateway", input: 15, output: 5, cost: 0.02 },
+    { day: "2026-11-19", provider: "bedrock", identity: "b1", model: "claude-bedrock", source: "gateway", input: 8, output: 2, cost: 0.01 },
+  ]));
+  const sources = [
+    { provider: "google", identity: { name: "g1" } },
+    { provider: "xai", identity: { name: "x1" } },
+    { provider: "opencode-go", identity: { name: "oc1" } },
+    { provider: "subq", identity: { name: "s1" } },
+    { provider: "bedrock", identity: { name: "b1" } },
+  ];
+
+  expect(buildUsageView(multiCube, state({ pool: [identityToken("gemini", "agent-pool")] }), multiTree, TODAY).totals.tokens).toBe(150);
+  expect(filterSources(sources, state({ pool: [identityToken("gemini", "agent-pool")] }), multiTree).map((r) => r.identity.name)).toEqual(["g1"]);
+  expect(buildUsageView(multiCube, state({ identity: [identityToken("grok", "x1")] }), multiTree, TODAY).totals.tokens).toBe(100);
+  expect(filterSources(sources, state({ identity: [identityToken("grok", "x1")] }), multiTree).map((r) => r.identity.name)).toEqual(["x1"]);
+  expect(buildUsageView(multiCube, state({ identity: [identityToken("opencode", "oc1")] }), multiTree, TODAY).totals.tokens).toBe(50);
+  expect(filterSources(sources, state({ identity: [identityToken("opencode", "oc1")] }), multiTree).map((r) => r.identity.name)).toEqual(["oc1"]);
+  expect(buildUsageView(multiCube, state({ identity: [identityToken("subq", "s1")] }), multiTree, TODAY).totals.tokens).toBe(20);
+  expect(buildUsageView(multiCube, state({ identity: [identityToken("bedrock", "b1")] }), multiTree, TODAY).totals.tokens).toBe(10);
+});
