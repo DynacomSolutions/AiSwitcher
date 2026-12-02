@@ -14,7 +14,8 @@ export type PricingSortKey =
 export type PricingSortDir = "asc" | "desc";
 
 export interface PricingQueryState {
-  provider: string;
+  /** Several providers can be on at once, in one sorted comma list in the URL. Empty means all. */
+  provider: string[];
   q: string;
   unpriced: boolean;
   /** "Used models only": absent from the URL means on, `?used=0` means off. */
@@ -34,7 +35,7 @@ const VALID_SORT_KEYS: readonly PricingSortKey[] = [
 ];
 
 export const DEFAULT_PRICING_QUERY: PricingQueryState = {
-  provider: "",
+  provider: [],
   q: "",
   unpriced: false,
   usedOnly: true,
@@ -81,6 +82,11 @@ export function providerDisplayLabel(provider: string): string {
   return key.length > 0 ? key.charAt(0).toUpperCase() + key.slice(1) : "Other";
 }
 
+/** A comma list of providers: trimmed, lower case, with no repeat, sorted. */
+function readProviderList(raw: string | null): string[] {
+  return [...new Set((raw ?? "").split(",").map((item) => item.trim().toLowerCase()).filter((item) => item !== ""))].sort();
+}
+
 export function readPricingQuery(params: URLSearchParams): PricingQueryState {
   const rawSort = params.get("sort") ?? "";
   const sort: PricingSortKey = (VALID_SORT_KEYS as readonly string[]).includes(rawSort)
@@ -88,7 +94,7 @@ export function readPricingQuery(params: URLSearchParams): PricingQueryState {
     : DEFAULT_PRICING_QUERY.sort;
   const dir: PricingSortDir = params.get("dir") === "desc" ? "desc" : "asc";
   return {
-    provider: params.get("provider")?.trim().toLowerCase() ?? "",
+    provider: readProviderList(params.get("provider")),
     q: params.get("q") ?? "",
     unpriced: params.get("unpriced") === "1",
     usedOnly: params.get("used") !== "0",
@@ -99,7 +105,7 @@ export function readPricingQuery(params: URLSearchParams): PricingQueryState {
 
 export function buildPricingSearch(state: PricingQueryState): URLSearchParams {
   const out = new URLSearchParams();
-  if (state.provider) out.set("provider", state.provider);
+  if (state.provider.length > 0) out.set("provider", [...new Set(state.provider)].sort().join(","));
   if (state.q.trim()) out.set("q", state.q);
   if (state.unpriced) out.set("unpriced", "1");
   if (!state.usedOnly) out.set("used", "0");
@@ -113,7 +119,7 @@ export function withPricingQuery(params: URLSearchParams, patch: Partial<Pricing
 }
 
 export function hasPricingFilters(state: PricingQueryState): boolean {
-  return state.provider !== "" || state.q.trim() !== "" || state.unpriced;
+  return state.provider.length > 0 || state.q.trim() !== "" || state.unpriced;
 }
 
 export function nextSortState(current: PricingQueryState, column: PricingSortKey): Pick<PricingQueryState, "sort" | "dir"> {
@@ -157,7 +163,7 @@ export function filterAndSortPricingRows(rows: readonly PricingModelRow[], query
   const needle = query.q.trim().toLowerCase();
   const filtered = rows.filter((row) => {
     if (query.usedOnly && !row.used) return false;
-    if (query.provider && row.provider !== query.provider) return false;
+    if (query.provider.length > 0 && !query.provider.includes(row.provider)) return false;
     if (query.unpriced && row.source !== "unpriced") return false;
     if (needle) {
       const hit =
