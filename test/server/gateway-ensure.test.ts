@@ -7,6 +7,7 @@ import { recordLoginRevoked } from "../../src/identities/gateway-revoked.ts";
 import { refreshFingerprint } from "../../src/identities/gateway-routed.ts";
 import { writeGeminiRevoked } from "../../src/identities/gemini-grant.ts";
 import { EMPTY_APP_GRACE_MS, ENSURE_PROVIDERS, GatewayAppsEnsurer, RETRY_MAX_MS, RETRY_MIN_MS, defaultCandidates, geminiCandidates, type EnsureDeps, type ProviderCandidates } from "../../src/server/gateway-ensure.ts";
+import { writeSubqKey } from "../../src/identities/subq-key.ts";
 import { GeminiLoginManager } from "../../src/server/gemini-login.ts";
 import { HttpError } from "../../src/server/types.ts";
 
@@ -564,8 +565,25 @@ describe("ensureGatewayApps", () => {
     expect(again.existing.map((x) => x.name)).toEqual(["t3-gemini-alice"]);
   });
 
-  test("ENSURE_PROVIDERS names claude, codex and gemini", () => {
-    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["claude", "codex", "gemini"]);
+  test("ENSURE_PROVIDERS names claude, codex, gemini and subq", () => {
+    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["claude", "codex", "gemini", "subq"]);
+    expect(ENSURE_PROVIDERS.subq).toEqual({ style: "openai" });
+  });
+
+  test("creates t3-subq-<identity> and agents-subq as OpenAI-style apps with the T3 consumers", async () => {
+    const r = await ensurer({ subq: { pins: ["dynacom"], pool: true } }).run();
+    expect(r.failed).toEqual([]);
+    expect(r.created).toEqual([
+      { name: "agents-subq", provider: "subq", target: { kind: "pool" } },
+      { name: "t3-subq-dynacom", provider: "subq", target: { kind: "pin", identity: "dynacom" } },
+    ]);
+    expect(apps.filter((a) => a.provider === "subq").map((a) => [a.name, a.style, a.consumer])).toEqual([
+      ["agents-subq", "openai", "agents"],
+      ["t3-subq-dynacom", "openai", "t3"],
+    ]);
+    // A second run finds both apps by target and makes nothing.
+    const again = await ensurer({ subq: { pins: ["dynacom"], pool: true } }).run();
+    expect(again.created).toEqual([]);
   });
 
   test("logs each created app by name, provider and target", async () => {
@@ -618,6 +636,19 @@ describe("default eligibility", () => {
     const refresh = (JSON.parse(cred(name)) as { claudeAiOauth: { refreshToken: string } }).claudeAiOauth.refreshToken;
     expect(await recordLoginRevoked("claude", name, "invalid_grant", refreshFingerprint(refresh).slice(0, 8), root)).toBe(true);
   };
+
+  test("the default SubQ source lists live accounts with a stored key, never a retired or keyless one", async () => {
+    const subqReg = join(dir, "subq-identities.json");
+    writeFileSync(subqReg, JSON.stringify({ version: 1, identities: [entry("dynacom"), entry("keyless"), entry("gone", { retired: true }), entry("Other")] }));
+    await writeSubqKey("dynacom", "key-dynacom-SYNTHETIC_FIXTURE", root);
+    await writeSubqKey("gone", "key-gone-SYNTHETIC_FIXTURE", root);
+    await writeSubqKey("Other", "key-other-SYNTHETIC_FIXTURE", root);
+    expect(await defaultCandidates("subq", { root, registryPath: subqReg })).toMatchObject({ pins: ["Other", "dynacom"], pool: true });
+    writeFileSync(subqReg, JSON.stringify({ version: 1, identities: [entry("keyless"), entry("gone", { retired: true })] }));
+    expect(await defaultCandidates("subq", { root, registryPath: subqReg })).toMatchObject({ pins: [], pool: false });
+    // No registry at all: no accounts, no pool.
+    expect(await defaultCandidates("subq", { root, registryPath: join(dir, "missing.json") })).toMatchObject({ pins: [], pool: false });
+  });
 
   test("a revoked claude login gets no pin app, and a pool of only revoked members gets no pool app", async () => {
     writeFileSync(reg, JSON.stringify({ version: 1, identities: [entry("alice"), entry("bob"), entry("pool1", { swapPool: { accounts: ["bob"] } })] }));

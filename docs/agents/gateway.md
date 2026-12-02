@@ -257,7 +257,7 @@ Agent pods hold no admin token, so the console does it (`src/server/gateway-ensu
 already holds the admin credential and uses the same token delivery as `ais gateway app add` (`deliverToken`: kube Secret
 `ais-gateway-<app>` and `~/.secrets`).
 
-- One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login). For
+- One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login), and subq (an account with a stored API key, see "SubQ (API key)"). For
   each eligible identity it makes a pin app. For each provider with at least one eligible pool member it makes a pool app.
   Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
 - Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
@@ -443,8 +443,22 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   credential headers are stripped (`BASE_STRIP_HEADERS`). The body is never changed: SubQ Savant takes `temperature` omitted or `1`, and
   the gateway adds none. A 401 from SubQ passes to the client (`refreshable: false`, so `NotRefreshableError`: replace the key).
 - **App.** `ais gateway app add <name> --provider=subq (--identity=<name> | --pool)`. The style is `openai` and is filled in. A pool app
-  uses every non-retired SubQ login (there are no swap pools, so `appPoolMemberNames` keeps every real login). There are no automatic apps
-  (`ensureGatewayApps` does not name subq: an allowlist row in `test/provider-contract.test.ts`).
+  uses every non-retired SubQ login (there are no swap pools, so `appPoolMemberNames` keeps every real login).
+- **Automatic apps (3 Dec 2026).** `ENSURE_PROVIDERS` names `subq` (style `openai`). `subqCandidates` (`src/server/gateway-ensure.ts`) lists the
+  non-retired accounts of the SubQ registry that hold a stored key: each gets the pin app `t3-subq-<identity>` (consumer `t3`), and the pool app
+  `agents-subq` (consumer `agents`) exists while at least one such account exists. Setting a key (`POST /api/auth/subq-key`) triggers the pass for
+  that account. Apps are matched by target, never renamed or revoked (same rules as "Automatic apps").
+- **T3 Code instance (3 Dec 2026).** `src/t3/instances/plan.ts` plans `t3-subq-<identity>` and `t3-subq-pool` (kind `opencode-subq`) from the
+  active SubQ apps; display names are `<Identity> (SubQ)` and `★ Pool (SubQ)`. The entry is an `acpRegistry` entry for the registry agent
+  `opencode` (`commandPath` = the `opencode` binary of the host shim folder, or of the pod binary folder), the same on a host and in a pod, with
+  `OPENCODE_CONFIG_DIR` = the instance folder and `XDG_DATA_HOME` = `<folder>/data`. `applyOpencodeSubq` (`sync.ts`) writes the folder
+  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `baseURL` = `<gateway root>/<app>`, `apiKey`
+  = `{file:token}`, and the models `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.2`, `subq-snap-latest`, each with `temperature: false`
+  (OpenCode then sends no temperature: SubQ Savant takes it omitted or `1`, and nothing here overrides that). The default model is
+  `subq/subq-savant-latest`. The token goes to the 0600 file `<folder>/token` only, never to argv, the log, `settings.json` or the entry
+  environment. On a host it comes from the app token source (`~/.secrets`), in a pod from `POST /apps/<app>/instance-token`. There is no
+  usage twin (`-usage`) and no OpenCode Go login: SubQ publishes no limits. A user key in the folder `opencode.json` stays; a file that is not
+  a JSON object fails that instance only and is left unchanged. The audit (`FILE_SPECS["opencode-subq"]`) reads the `subq` provider of that file.
 - **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
   `/systemone`) as `openai-chat`. For a streamed Chat Completions call the client must ask for usage (`stream_options.include_usage`, see
   "Per-provider notes"). Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
@@ -460,10 +474,11 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   (`POST /api/auth/subq-key`, write-only) and retires it (`gatewayRetireIdentity` tombstones the key row, so no key stays in the database).
   See `docs/API.md`, "SubQ accounts", and `console-web.md`.
 - **CLI.** SubQ ships none: its docs configure OpenCode and VS Code with a custom OpenAI-compatible endpoint. `PROVIDER_CLIS.subq` lists `opencode`
-  (the `opencode` shim and `ais upgrade opencode` carry it; no pod launches it for SubQ). There is no T3 driver, no browser client and no limits
-  endpoint: each is a dated allowlist row in `test/provider-contract.test.ts` (3 Dec 2026).
+  (the `opencode` shim and `ais upgrade opencode` carry it, and the T3 instance runs it: roles `wrapper` and `t3`). There is no browser client,
+  no limits endpoint and no pool entity: each is a dated allowlist row in `test/provider-contract.test.ts` (3 Dec 2026).
 - **Tests.** `test/gateway/subq.test.ts` (adapter, key store, credential loader, pricing), `test/gateway/subq-proxy.test.ts` (the proxy: URL, key
-  header, untouched body, ledger row and cost), `test/server/subq-gateway.test.ts` (create, set key, retire, unretire, delete; write-only key).
+  header, untouched body, ledger row and cost), `test/server/subq-gateway.test.ts` (create, set key, retire, unretire, delete; write-only key), `test/t3/instances-subq.test.ts` (plan, host and pod sync, audit),
+  `test/server/gateway-ensure.test.ts` (automatic apps).
 
 ### Gemini (Google One AI Ultra, Antigravity)
 
