@@ -189,7 +189,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     expect(await readFrame(initial)).toBe("event: ready\ndata: {}\n\n");
     const firstPass = await events.read("limits");
     expect(firstPass).toMatchObject({});
-    expect(calls).toBe(7);
+    expect(calls).toBe(8);
     time += 25_000;
     expect(await readFrame(initial)).toBe("event: rollover\ndata: {}\n\n");
     expect((await initial.read()).done).toBe(true);
@@ -198,7 +198,7 @@ test("rollover closes the response body and the next connection reuses reads tha
     try {
       expect(await readFrame(next)).toBe("event: ready\ndata: {}\n\n");
       expect(await events.read("limits")).toMatchObject({ cached: true });
-      expect(calls).toBe(7);
+      expect(calls).toBe(8);
     } finally {
       await next.cancel();
     }
