@@ -1,3 +1,5 @@
+import { REMOVED_PROVIDERS } from "../shared/removed-providers.ts";
+
 /**
  * Every provider the gateway serves: the one runtime list. Console pages and APIs that list providers derive from it, so a new
  * provider shows up everywhere at once. Add a provider here and the compiler lists every table that must answer for it.
@@ -26,30 +28,34 @@ export interface GatewayApp {
 }
 
 /**
- * The consumer (app group) of a key: the name without the first `-<provider>` part and all that follows.
- * `agents-claude` gives `agents`; `t3-codex-main` gives `t3`. A name with no provider part is its own consumer.
- * Never returns an empty string. The migration backfill (0029) applies the same rule in SQL.
+ * Provider names that end the app part of a key name: every gateway provider, plus the removed ones that old stored keys still carry.
+ * Migration 0030 holds the same list in SQL; a test fails when the two differ.
  */
-export function consumerOf(name: string, provider: string): string {
-  const marker = `-${provider}`;
-  let from = 0;
-  for (;;) {
-    const at = name.indexOf(marker, from);
-    if (at < 0) return name;
-    // A match at index 0 would leave an empty consumer: the SQL backfill (`.+?`) searches further, so this does too.
-    if (at === 0) {
-      from = 1;
-      continue;
-    }
-    const end = at + marker.length;
-    if (end === name.length || name[end] === "-") return name.slice(0, at);
-    from = at + 1;
-  }
+export const CONSUMER_PROVIDER_NAMES: readonly string[] = [...GATEWAY_PROVIDERS, ...REMOVED_PROVIDERS];
+
+const PROVIDER_PART = new RegExp(`^(.+?)-(?:${CONSUMER_PROVIDER_NAMES.join("|")})[0-9]*(?:-|$)`);
+
+/**
+ * The consumer (app group) of a key: the name up to the first `-<provider>` part, where the provider is ANY known provider name,
+ * with optional digits, followed by `-` or the end of the name. `agents-claude` gives `agents`; `e2e-claude2` gives `e2e`;
+ * `t3-claude-kimi-x` gives `t3`. A match at index 0 is skipped (it would leave an empty consumer). A name with no provider
+ * part is its own consumer. Never returns an empty string. Migration 0030 applies the same rule in SQL.
+ */
+export function consumerOf(name: string): string {
+  return PROVIDER_PART.exec(name)?.[1] ?? name;
+}
+
+/**
+ * The name of the pool a pool key targets. The stored target holds no name: a pool app follows the live pool of its provider,
+ * so the label is `<provider>-pool` (the same form as the `claude-pool` and `codex-pool` T3 instances).
+ */
+export function poolNameOf(provider: string): string {
+  return `${provider}-pool`;
 }
 
 /** The stored consumer, or the derived one for a row written before the field existed. */
 export function appConsumer(app: Pick<GatewayApp, "name" | "provider" | "consumer">): string {
-  return app.consumer && app.consumer.length > 0 ? app.consumer : consumerOf(app.name, app.provider);
+  return app.consumer && app.consumer.length > 0 ? app.consumer : consumerOf(app.name);
 }
 
 /** A valid stored consumer: 1 to 64 characters, lower case letters, digits and hyphens, starting with a letter or digit. */

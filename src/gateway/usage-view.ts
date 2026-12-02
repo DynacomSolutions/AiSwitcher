@@ -32,7 +32,7 @@ export function mapGatewayUsage(json: unknown): GatewayAppUsage[] {
     const provider = typeof r.provider === "string" ? r.provider : "";
     rows.push({
       app: r.app,
-      consumer: typeof r.consumer === "string" && r.consumer !== "" ? r.consumer : consumerOf(r.app, provider),
+      consumer: typeof r.consumer === "string" && r.consumer !== "" ? r.consumer : consumerOf(r.app),
       provider,
       days: Number.isFinite(days) ? days : 0,
       tokens: Number.isFinite(tokens) && tokens > 0 ? tokens : 0,
