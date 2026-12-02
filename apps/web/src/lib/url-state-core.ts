@@ -65,6 +65,16 @@ export function listField(allowed?: readonly string[], defaultValue: readonly st
   };
 }
 
+/**
+ * A list in one comma-separated key, kept sorted. A filter is a set, so one set has one address whatever the click order.
+ * Unknown items are dropped when `allowed` is set. An empty list removes the key.
+ */
+export function sortedListField(allowed?: readonly string[]): UrlField<string[]> {
+  const base = listField(allowed);
+  const sorted = (items: readonly string[]) => [...items].sort();
+  return { default: [], parse: (raw) => sorted(base.parse(raw) ?? []), format: (value) => sorted([...new Set(value)]).join(",") };
+}
+
 /** Read the state of a schema from search params. A missing or invalid key gives its default. */
 export function parseUrlState<S extends UrlSchema>(schema: S, params: URLSearchParams): UrlState<S> {
   const out: Record<string, unknown> = {};
