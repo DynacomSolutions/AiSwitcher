@@ -32,8 +32,8 @@ export interface AccountSections {
 /** Minimum heights of the two body parts: the skeleton and the loaded card use the same frame, so a read arriving moves nothing. */
 const LOGIN_MIN = "min-h-[9.5rem]";
 const LIMITS_MIN = "min-h-[8rem]";
-/** The compact card reserves room for two bars and the one reset line. */
-const COMPACT_MIN = "min-h-[5.75rem]";
+/** Only the compact skeleton reserves room (two bars). The loaded card is as tall as its content, so a card with few rows has no empty area. */
+const COMPACT_SKELETON_MIN = "min-h-[3.75rem]";
 
 const TONE_VARIANT = { ok: "success", warning: "warning", destructive: "destructive", muted: "secondary" } as const;
 
@@ -250,7 +250,7 @@ function CompactLimits({ account, state }: { account: Account; state: SectionSta
   const noSession = account.limits.some((r) => r.noSessionLimit && !r.windows.some((w) => w.category === "session"));
   const unavailable = account.limits.find((r) => r.status === "unavailable" || r.status === "pending");
   return (
-    <div data-slot="limits-section" className={cn("space-y-2", COMPACT_MIN)}>
+    <div data-slot="limits-section" className="space-y-2">
       {windows.length > 0 ? (
         <div className="space-y-2">
           {noSession ? <p data-slot="no-session-limit" className="text-caption text-muted-foreground">No session limit on this plan</p> : null}
@@ -268,7 +268,7 @@ function CompactLimits({ account, state }: { account: Account; state: SectionSta
 
 function CompactSkeleton() {
   return (
-    <div data-slot="limits-section" aria-busy="true" className={cn("space-y-2", COMPACT_MIN)}>
+    <div data-slot="limits-section" aria-busy="true" className={cn("space-y-2", COMPACT_SKELETON_MIN)}>
       {[0, 1].map((i) => (
         <div key={i} className="space-y-1">
           <Skeleton className="h-4 w-full" />

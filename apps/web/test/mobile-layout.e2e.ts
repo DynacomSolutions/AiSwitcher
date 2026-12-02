@@ -1574,11 +1574,13 @@ for (const width of [390, 1440]) {
   test(`provider view at ${width}px: card heights and screenshot`, async () => {
     await setViewport(width, width === 390 ? 844 : 900);
     const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(${limitsStub.toString()})(${JSON.stringify(LIMITS_ANSWERS)})`,
+      source: `(${limitsStub.toString()})(${JSON.stringify({ ...LIMITS_ANSWERS, "/api/usage": { results: [], generatedAt: new Date().toISOString(), cached: true } })})`,
     });
     try {
       await open("/identities?provider=claude");
       await waitFor("claude cards", 10_000, () => page.eval<boolean>(`!!document.querySelector('main [data-key="claude/SYNTHETIC_FIXTURE-long-plan"] [data-slot=compact-window], main [data-key="claude/SYNTHETIC_FIXTURE-long-plan"] [data-slot=limit-block]')`));
+      // The pool usage figures must have arrived: no skeleton may be left in the shot.
+      await waitFor("pool usage figures", 10_000, () => page.eval<boolean>(`!document.querySelector('main [data-slot=pool-usage-loading], main [data-slot=pool-summary-loading]')`));
       await sleep(400);
       const heights = await page.eval<Record<string, number>>(`Object.fromEntries(['long-plan', 'short-plan'].map((n) => [n, Math.round(document.querySelector('main [data-key="claude/SYNTHETIC_FIXTURE-' + n + '"]').getBoundingClientRect().height)]))`);
       console.log(`card height at ${width}px: ${JSON.stringify(heights)}`);
