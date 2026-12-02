@@ -1599,6 +1599,59 @@ unmodified official SDK, configured with `AIS_GATEWAY_URL` and `AIS_GATEWAY_TOKE
 only) and `test/gateway-e2e/run-in-cluster.sh <script>`, which runs one from a
 throwaway pod outside the `dev` namespace.
 
+## Device pairing (`src/pair/`, `src/gateway/device/`, `ais gateway pair`)
+
+A machine joins a gateway by scanning or pasting a QR code. No tunnel, no kubectl and no manual token copy. The machine ends up with
+`AIS_GATEWAY_PROXY_URL` and `AIS_GATEWAY_DEVICE_TOKEN` in `~/.secrets` (mode 0600). With the device token it asks for
+24 hour app tokens (`POST /api/device/apps/:app/token`) for the apps that the console user chose. The device token never reaches
+the proxy path and never sits in the database in clear (SHA-256 hash only, like an app token). Revoking a device stops new
+app tokens at once. A token the device already holds ends at its own expiry, at most 24 hours later.
+
+Two modes, one QR text `ais-pair:1:<base64url JSON>` (at most 512 bytes; `src/pair/payload.ts`, no Node imports, so the console
+can read it):
+
+| Mode | QR content | Who connects to whom |
+| --- | --- | --- |
+| `lan` | `{m, ips (max 4), port, pub, nonce, exp}` | The gateway (reverse push) posts the sealed grant to the device. |
+| `remote` | `{m, g, s, exp}`; no secret | The device polls the gateway (`POST /api/pair/poll`) until a console user approves. |
+
+- Crypto (`src/pair/crypto.ts`): X25519 ECDH between a fresh sender key and the device key, HKDF-SHA256 (salt = nonce, info
+  `ais-pair-v1`, 64 bytes: AES key and acknowledgement key), AES-256-GCM with AAD `v1|mode|nonce|devicePub|senderEphemeralPub`.
+  The device returns an HMAC acknowledgement that only the key holder can compute. The 6-digit verification code (SAS) is a hash
+  of public values. Remote: the device shows it and the console user types it in the approval; one wrong code ends the session.
+  LAN: the code binds the device key, the nonce AND the sender key `epk` of the grant (`lanSasCode()`), so it exists only after the
+  push. The push answer returns it (`{device, apps, sas}`) and the device shows it after it opened the grant. The user compares the two
+  and presses Enter on the device only when they match; on a mismatch the user revokes the device. A push that sends `sas` is refused (400).
+  `validDevicePub()` (trial DH, refuses all-zero and low-order points) runs before any binding is made, in `/api/pair/start`, approve and push.
+- Reverse-SSRF guard (`src/pair/lan-target.ts`, built on `classifyAddress()` of `connect-guard.ts`). The QR is untrusted input.
+  Only literal strict RFC 1918 and IPv6 unique-local (`fc00::/7`) addresses pass. At most 4 addresses, one port 1024 to 65535, fixed
+  path `/pair`. Loopback, link-local (the metadata address), IPv4-mapped IPv6, NAT64, 6to4, public and every name are refused.
+  The gateway's own interface addresses and `AIS_GATEWAY_PAIR_DENY_ADDRESSES` (the cluster pod, service and node ranges) are refused too.
+  In a cluster (`KUBERNETES_SERVICE_HOST` set) an unset deny list refuses EVERY target (fail closed); `none` opts out on purpose.
+  Shared address space (RFC 6598) needs `AIS_GATEWAY_PAIR_ALLOW_CGNAT=1`. Do not widen this list.
+- Push (`src/pair/lan-push.ts`): dials the checked literal address (no lookup, so no rebinding), `redirect: "error"`, 3 s per address,
+  response read up to 1 KiB, and the device acknowledgement must verify. The caller gets `ok` or `unreachable`, nothing else.
+  A failed push revokes the binding that was made for it.
+- Gateway routes. Public (proxy port, mounted before `/:app`; `api`, `pair` and `device` are reserved app names):
+  `POST /api/pair/start` (10 a minute per client), `POST /api/pair/poll` (60 a minute), `POST /api/device/apps/:app/token`
+  (device bearer; 60 a minute). Admin: `POST /pair/sessions/:id/approve {apps, sas, gateway?}`, `POST /pair/lan/preview {qr}`
+  (whether the target would pass; no code), `POST /pair/lan/push {qr, apps, label?, gateway?}` (5 a minute; answers the code),
+  `GET /devices`, `POST /devices/:name/revoke`. The grant holds the gateway URL from the request or from
+  `AIS_GATEWAY_PAIR_PROXY_URL`. A session lives 5 minutes and is claimed once (the claim deletes the row).
+- Tables (migration 0029): `device_bindings` (hashed device token, `apps`, `state`) and `device_pairings` (sealed grant, never a plain token).
+- Metric `ais_gateway_device_pair_total{event,outcome}`: events `start`, `approval`, `claim`, `lan_push`, `revocation`, `app_token`; fixed
+  outcome labels only (no device name, no text).
+- CLI (`src/cli/gateway/pair.ts`, QR renderer `qr-terminal.ts` on the pinned `uqr` package): `ais gateway pair [--gateway=<url>] [--label=]
+  [--lan-port=] [--timeout=] [--invert]`. LAN mode binds one socket per private LAN address (never a wildcard), shows QR and code, and
+  waits for the push, then shows the code from the received grant. The user presses Enter after comparing it with the code in the
+  console push answer, and only then are the secrets saved. Remote
+  mode polls every 2 s. No secret is printed.
+- Minted app tokens are plain rows that expire after 24 hours. Their prefix starts with `y` (`DEVICE_PREFIX_MARK`; `generateToken()` never
+  makes one by chance). Each mint prunes the expired ones of the app (`pruneMarkedTokens`) and refuses with 429 at 500 live ones, so the
+  proxy token scan stays bounded. They do not count in the instance-token generation. `putDeviceBinding` inserts only: a name clash fails
+  and never overwrites another device's token hash. Known limit: a revoke stops new app tokens, but cannot cut tokens already minted
+  (they carry no device link and end at their own expiry).
+
 ## Operations notes
 
 - The request log (one JSON line per request on stdout) says why a provider refused: an `upstream_error` line carries

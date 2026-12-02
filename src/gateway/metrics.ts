@@ -57,6 +57,8 @@ export interface GatewayMetrics {
   browserMcpRequest(method: string, outcome: string): void;
   /** A browser pairing completed (token delivered). */
   browserPairing(): void;
+  /** A device pairing event (`start`, `approval`, `claim`, `revocation`, `lan_push`). `outcome` comes from DEVICE_PAIR_OUTCOMES; any other value counts as "other". */
+  devicePair?(event: DevicePairEvent, outcome: string): void;
   /** A chat session event. Unknown values are counted as "other". */
   chatSession(event: string): void;
   /** A chat turn ended. Unknown values are counted as "other". */
@@ -101,6 +103,11 @@ export interface GatewayMetrics {
   /** A reset log row that could not be written. The reset itself was not blocked. */
   resetLogWriteFailure?(provider: string): void;
 }
+
+export const DEVICE_PAIR_EVENTS = ["start", "approval", "claim", "lan_push", "revocation", "app_token"] as const;
+export type DevicePairEvent = (typeof DEVICE_PAIR_EVENTS)[number];
+/** Fixed outcome labels of `ais_gateway_device_pair_total`: no free text, no device name, so the series count is small and fixed. */
+export const DEVICE_PAIR_OUTCOMES = ["ok", "rate_limited", "bad_request", "not_found", "expired", "sas_mismatch", "conflict", "refused", "unreachable", "revoked", "error"] as const;
 
 export const noopMetrics: GatewayMetrics = {
   request() {},
@@ -233,6 +240,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly streamErrorTypes = new Set<string>();
   private readonly browserCalls = new Counter("ais_gateway_browser_calls_total", "Browser tool calls by tool and outcome.");
   private readonly browserMcpRequests = new Counter("ais_gateway_browser_mcp_requests_total", "Browser MCP endpoint requests by JSON-RPC method and outcome.");
+  private readonly devicePairs = new Counter("ais_gateway_device_pair_total", "Device pairing events by event (start, approval, claim, lan_push, revocation, app_token) and outcome.");
   private readonly browserPairings = new Counter("ais_gateway_browser_pairings_total", "Browser pairings completed.");
   private readonly chatSessions = new Counter("ais_gateway_chat_sessions_total", "Chat session events by event.");
   private readonly chatTurns = new Counter("ais_gateway_chat_turns_total", "Chat turns by outcome.");
@@ -483,6 +491,11 @@ export class PrometheusMetrics implements GatewayMetrics {
   browserPairing(): void {
     this.browserPairings.inc({});
   }
+  devicePair(event: DevicePairEvent, outcome: string): void {
+    const e = (DEVICE_PAIR_EVENTS as readonly string[]).includes(event) ? event : "other";
+    const o = (DEVICE_PAIR_OUTCOMES as readonly string[]).includes(outcome) ? outcome : "other";
+    this.devicePairs.inc({ event: e, outcome: o });
+  }
 
   credentialUnreadable(app: string, provider: string, identity: string): void {
     this.unreadable.inc({ app, provider, identity });
@@ -553,7 +566,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
     for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge]) out.push(...g.render());

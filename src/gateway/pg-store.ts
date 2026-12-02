@@ -1,5 +1,6 @@
 import { SQL, type TransactionSQL } from "bun";
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
+import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
@@ -32,6 +33,7 @@ import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" wi
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
 import transcriptEncryption0026 from "./migrations/0026_transcript_encryption.sql" with { type: "text" };
+import devicePairing0029 from "./migrations/0029_device_pairing.sql" with { type: "text" };
 import browserAgentProvider0027 from "./migrations/0027_browser_agent_provider.sql" with { type: "text" };
 import providerHolds0028 from "./migrations/0028_provider_holds.sql" with { type: "text" };
 import type { PgListener } from "./pg-listen.ts";
@@ -68,6 +70,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0026_transcript_encryption", sql: transcriptEncryption0026 },
   { version: "0027_browser_agent_provider", sql: browserAgentProvider0027 },
   { version: "0028_provider_holds", sql: providerHolds0028 },
+  { version: "0029_device_pairing", sql: devicePairing0029 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -205,6 +208,36 @@ function toBinding(r: Row): BrowserBinding {
   const seen = isoOpt(r.last_seen_at);
   if (seen !== undefined) b.lastSeenAt = seen;
   return b;
+}
+
+function toDeviceBinding(r: Row): DeviceBinding {
+  const b: DeviceBinding = {
+    name: r.name,
+    label: r.label,
+    tokenPrefix: r.token_prefix,
+    tokenHash: r.token_hash,
+    apps: json(r.apps) as string[],
+    state: r.state,
+    createdAt: iso(r.created_at),
+  };
+  const seen = isoOpt(r.last_seen_at);
+  if (seen !== undefined) b.lastSeenAt = seen;
+  return b;
+}
+
+function toDevicePairing(r: Row): DevicePairing {
+  const p: DevicePairing = {
+    id: r.id,
+    label: r.label,
+    devicePub: r.device_pub,
+    nonce: r.nonce,
+    createdAt: iso(r.created_at),
+    expiresAt: iso(r.expires_at),
+    pollSecretHash: r.poll_secret_hash,
+  };
+  if (r.approved_binding !== null) p.approvedBinding = r.approved_binding;
+  if (r.sealed !== null) p.sealed = r.sealed;
+  return p;
 }
 
 /** NOTIFY channel carrying the name of an app that changed, so other replicas re-read it at once. */
@@ -1009,5 +1042,73 @@ export class PgGatewayStore implements GatewayStore {
     }
     await this.sql`
       UPDATE browser_agent_tokens SET revoked_at = now() WHERE identity = ${identity} AND provider = ${provider} AND revoked_at IS NULL`;
+  }
+
+  /** A plain insert: a name that exists fails (unique violation) and never overwrites another device's token hash. */
+  async putDeviceBinding(b: DeviceBinding): Promise<void> {
+    await this.sql`
+      INSERT INTO device_bindings (name, label, token_prefix, token_hash, apps, state, created_at, last_seen_at)
+      VALUES (${b.name}, ${b.label}, ${b.tokenPrefix}, ${b.tokenHash}, ${JSON.stringify(b.apps)}::jsonb, ${b.state},
+              ${b.createdAt}::timestamptz, ${b.lastSeenAt ?? null}::timestamptz)`;
+  }
+
+  async getDeviceBinding(name: string): Promise<DeviceBinding | undefined> {
+    const rows = await this.sql`SELECT * FROM device_bindings WHERE name = ${name}`;
+    return rows[0] ? toDeviceBinding(rows[0]) : undefined;
+  }
+
+  async deviceBindingByPrefix(prefix: string): Promise<DeviceBinding | undefined> {
+    const rows = await this.sql`SELECT * FROM device_bindings WHERE token_prefix = ${prefix} ORDER BY created_at LIMIT 1`;
+    return rows[0] ? toDeviceBinding(rows[0]) : undefined;
+  }
+
+  async listDeviceBindings(): Promise<DeviceBinding[]> {
+    const rows = await this.sql`SELECT * FROM device_bindings ORDER BY name`;
+    return rows.map(toDeviceBinding);
+  }
+
+  async revokeDeviceBinding(name: string): Promise<void> {
+    await this.sql`UPDATE device_bindings SET state = 'revoked' WHERE name = ${name}`;
+  }
+
+  async touchDeviceBinding(name: string, at: string): Promise<void> {
+    await this.sql`UPDATE device_bindings SET last_seen_at = ${at}::timestamptz WHERE name = ${name}`;
+  }
+
+  async putDevicePairing(p: DevicePairing): Promise<void> {
+    await this.sql`
+      INSERT INTO device_pairings (id, label, device_pub, nonce, created_at, expires_at, poll_secret_hash, approved_binding, sealed)
+      VALUES (${p.id}, ${p.label}, ${p.devicePub}, ${p.nonce}, ${p.createdAt}::timestamptz, ${p.expiresAt}::timestamptz,
+              ${p.pollSecretHash}, ${p.approvedBinding ?? null}, ${p.sealed ?? null})
+      ON CONFLICT (id) DO UPDATE SET
+        label = EXCLUDED.label, device_pub = EXCLUDED.device_pub, nonce = EXCLUDED.nonce, created_at = EXCLUDED.created_at,
+        expires_at = EXCLUDED.expires_at, poll_secret_hash = EXCLUDED.poll_secret_hash,
+        approved_binding = EXCLUDED.approved_binding, sealed = EXCLUDED.sealed`;
+  }
+
+  async getDevicePairing(id: string): Promise<DevicePairing | undefined> {
+    const rows = await this.sql`SELECT * FROM device_pairings WHERE id = ${id}`;
+    return rows[0] ? toDevicePairing(rows[0]) : undefined;
+  }
+
+  async approveDevicePairing(id: string, binding: string, sealed: string, now: Date): Promise<boolean> {
+    const rows = await this.sql`
+      UPDATE device_pairings SET approved_binding = ${binding}, sealed = ${sealed}
+      WHERE id = ${id} AND sealed IS NULL AND expires_at > ${now.toISOString()}::timestamptz RETURNING id`;
+    return rows.length > 0;
+  }
+
+  async claimDevicePairing(id: string, now: Date): Promise<DevicePairing | undefined> {
+    const rows = await this.sql`
+      DELETE FROM device_pairings WHERE id = ${id} AND sealed IS NOT NULL AND expires_at > ${now.toISOString()}::timestamptz RETURNING *`;
+    return rows[0] ? toDevicePairing(rows[0]) : undefined;
+  }
+
+  async deleteDevicePairing(id: string): Promise<void> {
+    await this.sql`DELETE FROM device_pairings WHERE id = ${id}`;
+  }
+
+  async deleteExpiredDevicePairings(now: Date): Promise<void> {
+    await this.sql`DELETE FROM device_pairings WHERE expires_at <= ${now.toISOString()}::timestamptz`;
   }
 }

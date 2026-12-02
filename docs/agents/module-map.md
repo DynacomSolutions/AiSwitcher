@@ -300,6 +300,14 @@ src/
                              age encryption of parts, index-store.ts Postgres index, object-store.ts S3 client,
                              serve.ts loop plus /healthz and /metrics; run by `ais gateway transcript-ship` in
                              src/cli/gateway/transcript-ship.ts; migrations 0025_transcripts and 0026_transcript_encryption). See gateway.md, "Transcript archive"
+                           Device pairing (QR, no tunnel or kubectl): src/pair/ (payload.ts pure QR text for LAN and remote
+                             modes, crypto.ts X25519 plus HKDF plus AES-GCM seal and verification code, lan-target.ts reverse-SSRF
+                             guard on top of `classifyAddress()` in gateway/connect-guard.ts, lan-push.ts), gateway side in
+                             src/gateway/device/ (pair.ts public start and poll, app-token.ts `POST /api/device/apps/:app/token`,
+                             admin.ts approve, LAN push, devices list and revoke, types.ts; shared helpers in gateway/pair-common.ts,
+                             also used by browser/pair.ts), tables in migration 0029_device_pairing, metric
+                             `ais_gateway_device_pair_total`, CLI `ais gateway pair` in src/cli/gateway/pair.ts and qr-terminal.ts.
+                             See gateway.md, "Device pairing"
                            Model list check: src/gateway/models-check.ts (per identity and pool: the
                              provider list against the list of each app, with the result of each
                              stage; reuses models-union.ts and routes.ts), admin route
