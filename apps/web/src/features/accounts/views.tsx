@@ -60,11 +60,14 @@ function AccountGrid({ accounts, sections, search }: { accounts: readonly Accoun
   );
 }
 
-/** A pool as a group: its title, setting and pooled figures, then each member as a card. A member is not shown outside it. */
+/**
+ * A pool as a group: its title, setting and pooled figures, then each member as a card. A member is not shown outside it.
+ * On a phone the group has no box (a divider only): a box would take 26 px from each card and wrap its reset times earlier.
+ */
 function PoolGroup({ section, sections, poolState, search }: { section: PoolSection; sections: AccountSections; poolState: SectionState; search: string }) {
   const { pool, members } = section;
   return (
-    <section data-slot="pool-group" aria-label={`Pool ${pool.name}`} className="space-y-3 rounded-xl border bg-muted/20 p-3 md:p-4">
+    <section data-slot="pool-group" aria-label={`Pool ${pool.name}`} className="space-y-3 border-t pt-3 md:rounded-xl md:border md:bg-muted/20 md:p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <PoolTitle pool={pool} search={search} />
         <ToolBadge tool={pool.provider} />

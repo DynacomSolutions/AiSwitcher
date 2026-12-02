@@ -169,10 +169,12 @@ export function useRefreshLimits() {
   return { refresh, isRefreshing, anyRefreshing: pending.size > 0 };
 }
 
-export function useUsageQuery() {
+/** `enabled: false` skips the read (the scan is heavy on the server). */
+export function useUsageQuery(enabled = true) {
   return useQuery({
     queryKey: qk.usage,
     queryFn: ({ signal }) => api.getUsage(signal),
+    enabled,
     staleTime: POLL.slow,
   });
 }

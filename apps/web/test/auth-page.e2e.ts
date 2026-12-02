@@ -53,7 +53,17 @@ const AUTH: AuthResponse = {
   ],
 };
 const REFRESH: AuthRefreshResponse = { results: [], rows: RENEWALS, gateway: { state: "ok" } };
-const ANSWERS: Record<string, unknown> = { "/api/auth": AUTH, "/api/auth/refresh": REFRESH };
+// Every read of the page is synthetic. The daemon here has an empty home, and its limits and usage scans can keep it busy for
+// longer than a test waits (it answered nothing for 20 s after the 45 s limits cache ran out), so no test may depend on its speed.
+const ANSWERS: Record<string, unknown> = {
+  "/api/auth": AUTH,
+  "/api/auth/refresh": REFRESH,
+  "/api/identities": { registries: [] },
+  "/api/limits": { results: [], cached: true, fetchedAt: new Date(NOW).toISOString() },
+  "/api/pools/usage": { todayKey: "2026-12-01", weekStartKey: "2026-11-25", pools: [], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } },
+  "/api/limits/auto-reset": { configured: false },
+  "/api/usage": { results: [], generatedAt: new Date(NOW).toISOString(), cached: true },
+};
 /** Identity keys the list must show, one row each. */
 const KEYS = AUTH.entries.map((e) => `${e.toolName}/${e.identity}`);
 

@@ -207,6 +207,10 @@ describe("routes and URL state", () => {
     expect(legacyRedirect("/limits/anthropic", "")).toBe("/identities?provider=claude");
     expect(legacyRedirect("/limits/openai", "?x=1")).toBe("/identities?provider=codex");
     expect(legacyRedirect("/limits/kimi", "")).toBe("/identities?provider=kimi");
+    // Every provider tab the old Limits page could show: the upstream names map to tool names (Bedrock budgets sit on codex rows).
+    expect(["anthropic", "openai", "xai", "google", "aws-bedrock", "zai"].map((t) => legacyRedirect(`/limits/${t}`, ""))).toEqual([
+      "/identities?provider=claude", "/identities?provider=codex", "/identities?provider=grok", "/identities?provider=gemini", "/identities?provider=codex", "/identities?provider=zai",
+    ]);
     expect(legacyRedirect("/limits/overview", "")).toBe("/identities");
     expect(legacyRedirect("/limits/pools/codex/p", "?reset=1")).toBe("/identities/pools/codex/p?reset=1");
     expect(legacyRedirect("/limits/pools/codex/p", "?junk=1")).toBe("/identities/pools/codex/p");

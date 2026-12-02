@@ -10,7 +10,10 @@ export interface AccountsData {
   model: AccountsModel;
   registries: RegistryDto[];
   autoReset: AutoResetResponse | undefined;
-  /** The registries and the pool list have answered, so a pool row cannot show as an account. */
+  /**
+   * The pool list has answered (so a pool row cannot show as an account) and at least one source has named an account, or every
+   * source has answered. A slow registry read then holds only the registry parts of a card (menu, colour), never the whole list.
+   */
   ready: boolean;
   /** Every read has answered (data or error). Then a name in the URL that no account bears is known to be unknown. */
   settled: boolean;
@@ -32,7 +35,9 @@ export function useAccounts(): AccountsData {
   const limits = useLimitsQuery();
   const pools = usePoolsUsageQuery();
   const settings = useAutoResetQuery();
-  const usage = useUsageQuery();
+  // The native usage read (a heavy scan on the server) only fills the token figures of pools. With no pool it is not asked.
+  const hasPools = (pools.data?.pools.length ?? 0) > 0 || (settings.data?.configured === true && settings.data.providers.some((p) => p.supported && p.pools.length > 0));
+  const usage = useUsageQuery(hasPools);
 
   const registries = identities.data?.registries;
   const authEntries = auth.data?.entries;
@@ -41,7 +46,7 @@ export function useAccounts(): AccountsData {
   const usageRows = usage.data?.results;
   const autoReset = settings.data?.configured ? settings.data : undefined;
   const limitsState = sectionState(limits);
-  const usageState = sectionState(usage);
+  const usageState = hasPools ? sectionState(usage) : "ready";
   // A failed read counts as "no rows" for the pool figures, as the old pool cards did. Only a pending read holds them.
   // The windows need only the limits: the token figures wait for the usage read on their own.
   const limitsForPools = limitRows ?? (limitsState === "loading" ? undefined : NONE);
@@ -57,7 +62,7 @@ export function useAccounts(): AccountsData {
     model,
     registries: registries ?? [],
     autoReset,
-    ready: !identities.isPending && !pools.isPending,
+    ready: !pools.isPending && (model.accounts.length > 0 || model.pools.length > 0 || (!identities.isPending && !auth.isPending && !limits.isPending)),
     settled: !identities.isPending && !pools.isPending && login !== "loading" && limitsState !== "loading",
     identitiesError: identities.isError && !identities.data ? identities.error.message : undefined,
     login,
