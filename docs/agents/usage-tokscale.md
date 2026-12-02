@@ -381,7 +381,13 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   subtotal, rollup, manifest. The manifest goes last, so a run that stopped early (a
   crash, ENOSPC) leaves it behind the files and the next run visits the same shards
   again. A shard written without its subtotal shows as a hash mismatch on that visit
-  and is summed again; a subtotal revision that the rollup does not hold makes the
+  and is summed again. A shard with files and NO readable subtotal (a first write that
+  failed, or a deleted or damaged file) counts as a mismatch too. Each tick lists the
+  shard folder once (no file reads): a shard file with no subtotal file makes the tick
+  visit that shard. A rebuild from all subtotals reads each shard once and sums again
+  any shard whose subtotal is missing, damaged or of other text. A damaged subtotal of a
+  shard that no tick visits stays unseen until the next rebuild; the served rollup stays
+  correct meanwhile. A subtotal revision that the rollup does not hold makes the
   next run rebuild the rollup from all subtotals. So a failed write leaves a late
   rollup, never a wrong one. Measured in a REAL child process (`scripts/bench-breakdown-rollup-child.ts`):
   one big identity, 10,000 files, a one-file update writes 5 files and 1.7 MiB (2.0

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -327,6 +328,62 @@ describe("an update costs only the files that changed", () => {
     rmSync(join(dir, "rollup", readdirSync(join(dir, "rollup")).find((name) => name.endsWith(".manifest.json"))!));
     expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
     expect(JSON.parse(readFileSync(subPath, "utf8")).h).not.toBe("stale-hash");
+  });
+
+  test("a subtotal write that fails for a new shard leaves no missing shard: the next run with no source change sums it and equals a full rescan", async () => {
+    const dir = scratch();
+    const files = claudeFiles();
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    await refreshIdentityRollup("claude", identity(), deps);
+    const shardDir = breakdownRollupShardDir(join(dir, "rollup"), "claude", "fixture", CONFIG);
+    const used = new Set(readdirSync(shardDir).map((name) => name.slice(0, 2)));
+    // A new file whose key falls in a shard that does not exist yet: its first write has no earlier subtotal and no revision.
+    let extra = "";
+    for (let i = 0; !extra; i++) {
+      const candidate = `${CONFIG}/projects/p/n${i}.jsonl`;
+      if (!used.has(createHash("sha256").update(candidate).digest("hex").slice(0, 2))) extra = candidate;
+    }
+    files[extra] = { mtimeMs: NOW_MS, fingerprint: "n1", lines: [claudeLine({ at: at(0, 10), input: 7, output: 3, id: "n1" })] };
+    let thrown = 0;
+    rollupTestHooks.beforeWrite = (path) => { if (path.endsWith(".sub.json") && thrown === 0) { thrown++; throw new Error("synthetic ENOSPC"); } };
+    try {
+      expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("failed");
+    } finally {
+      rollupTestHooks.beforeWrite = undefined;
+    }
+    expect(thrown).toBe(1);
+    // No source file changed. The shard text is on disk, its subtotal never was.
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    const healed = rollupCells(join(dir, "rollup"), "claude", identity()).out;
+    expect(healed.get("conversation/conversation")!.input).toBe(100 + 10 + 200 + 5 + 1_000 + 7);
+
+    const fresh2 = scratch();
+    await refreshIdentityRollup("claude", identity(), { ...sourceDeps(files, fresh(), fresh2), rollupRoot: join(fresh2, "rollup"), zone: "UTC" });
+    expect(healed).toEqual(rollupCells(join(fresh2, "rollup"), "claude", identity()).out);
+  });
+
+  test("a deleted or damaged subtotal is healed: an unchanged tick restores a deleted one, and a rebuild sums a damaged one from its shard", async () => {
+    const dir = scratch();
+    const files = claudeFiles();
+    const deps = { ...sourceDeps(files, fresh(), dir), rollupRoot: join(dir, "rollup"), zone: "UTC" };
+    await refreshIdentityRollup("claude", identity(), deps);
+    const expected = rollupCells(join(dir, "rollup"), "claude", identity()).out;
+    const shardDir = breakdownRollupShardDir(join(dir, "rollup"), "claude", "fixture", CONFIG);
+    const subs = readdirSync(shardDir).filter((name) => name.endsWith(".sub.json"));
+    expect(subs.length).toBeGreaterThan(0);
+
+    // Deleted: no source file changed, the shard is not otherwise visited, the tick still notices and writes it again.
+    unlinkSync(join(shardDir, subs[0]!));
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    expect(existsSync(join(shardDir, subs[0]!))).toBe(true);
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out).toEqual(expected);
+
+    // Damaged, then the rollup file is lost: the rebuild must not skip the shard.
+    writeFileSync(join(shardDir, subs[0]!), "{ not json");
+    rmSync(breakdownRollupPath(join(dir, "rollup"), "claude", "fixture", CONFIG));
+    expect((await refreshIdentityRollup("claude", identity(), deps)).outcome).toBe("updated");
+    expect(rollupCells(join(dir, "rollup"), "claude", identity()).out).toEqual(expected);
+    expect(() => JSON.parse(readFileSync(join(shardDir, subs[0]!), "utf8"))).not.toThrow();
   });
 
   test("a one-file change on a big identity rewrites one shard, its subtotal, the rollup and the manifest, not the other shards", async () => {

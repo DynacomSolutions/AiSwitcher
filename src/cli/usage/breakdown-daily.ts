@@ -222,6 +222,14 @@ function readSub(path: string): ShardSub | undefined {
   return value as ShardSub;
 }
 
+/** Shard ids that have a shard file but no subtotal file: one directory listing, no file reads. */
+function shardsWithoutSub(shardDir: string): string[] {
+  let names: string[] = [];
+  try { names = readdirSync(shardDir); } catch { return []; }
+  const subs = new Set(names.filter((name) => /^[a-f0-9]{2}\.sub\.json$/u.test(name)).map((name) => name.slice(0, 2)));
+  return names.filter((name) => /^[a-f0-9]{2}\.json$/u.test(name)).map((name) => name.slice(0, 2)).filter((id) => !subs.has(id));
+}
+
 function readManifest(path: string): RollupManifest | undefined {
   const value = readJson<Partial<RollupManifest>>(path);
   if (!value || value.schemaVersion !== ROLLUP_SCHEMA_VERSION || typeof value.zone !== "string" || !value.files ||
@@ -438,7 +446,8 @@ export async function refreshIdentityRollup(
   const supersededKeys = Object.entries(manifest?.ids ?? {})
     .filter(([key, id]) => !current.has(key) && !unstatable.includes(key) && (currentIds.has(id) || deps.foreignId?.(id) === true))
     .map(([key]) => key);
-  const upToDate = manifest !== undefined && zoneSame && manifest.kind === kind && manifest.retired === retired && manifest.moving.length === 0 &&
+  const subless = manifest !== undefined ? shardsWithoutSub(shardDir) : [];
+  const upToDate = manifest !== undefined && zoneSame && subless.length === 0 && manifest.kind === kind && manifest.retired === retired && manifest.moving.length === 0 &&
     unstatable.length === 0 && supersededKeys.length === 0 && fileRev(rollupPath) !== undefined &&
     [...current].every(([key, value]) => manifest.files[key] === value.fp);
   if (upToDate) return { outcome: "unchanged", behind: 0 };
@@ -461,6 +470,8 @@ export async function refreshIdentityRollup(
     const slot = (key: string) => { let w = work.get(shardOf(key)); if (!w) work.set(shardOf(key), (w = { parse: [], drop: [] })); return w; };
     const dropped = new Set<string>();
     const dropRetained = (key: string): void => { if (dropped.has(key)) return; dropped.add(key); slot(key).drop.push(key); };
+    // A shard whose subtotal is missing is visited even when none of its files changed (see `unsummed` below).
+    for (const id of subless) if (!work.has(id)) work.set(id, { parse: [], drop: [] });
     for (const key of supersededKeys) { dropRetained(key); const fp = known[key]; const mk = fp ? moveKeyOf(fp) : undefined; if (mk) retainedFps.delete(mk); }
     for (const [key, now] of current) {
       if (zoneSame && known[key] === now.fp && !manifest!.moving.includes(key)) continue;
@@ -504,7 +515,10 @@ export async function refreshIdentityRollup(
       for (const key of drop) delete shard.files[key];
       const index = new Map(shard.strings.map((value, i) => [value, i]));
       // A subtotal summed from other shard text (the previous run wrote the shard and died before its subtotal) is summed again.
-      let changed = drop.length > 0 || (oldSub !== undefined && oldSub.h !== shardHash);
+      // A shard with files and no readable subtotal (its first subtotal write failed, or the file was lost or damaged) is summed too:
+      // otherwise delta never holds its cells and the rollup misses the shard until one of its files changes.
+      const unsummed = shardHash !== "" && Object.keys(shard.files).length > 0 && oldSub === undefined;
+      let changed = drop.length > 0 || unsummed || (oldSub !== undefined && oldSub.h !== shardHash);
       for (const [key, now] of parse) {
         if (overBudget()) { partial = true; break; }
         processed++;
@@ -545,13 +559,23 @@ export async function refreshIdentityRollup(
     } else {
       const all = new Map<string, DailyCell>();
       for (const key of Object.keys(revs)) delete revs[key];
-      let names: string[] = [];
-      try { names = readdirSync(shardDir).filter((name) => /^[a-f0-9]{2}\.sub\.json$/u.test(name)); } catch { /* none */ }
-      for (const name of names) {
-        const sub = readSub(join(shardDir, name));
+      // Every shard that has a subtotal or a shard file. A shard whose subtotal is missing, damaged or summed from other text is summed
+      // again here (one shard in memory at a time), so a rebuild never misses a shard.
+      const ids = new Set<string>();
+      try { for (const name of readdirSync(shardDir)) { const m = /^([a-f0-9]{2})(?:\.sub)?\.json$/u.exec(name); if (m) ids.add(m[1]!); } } catch { /* none */ }
+      for (const id of [...ids].sort()) {
+        const subPath = join(shardDir, `${id}.sub.json`);
+        let sub = readSub(subPath);
+        const { shard, hash } = readShard(join(shardDir, `${id}.json`));
+        if (hash !== "" && (!sub || sub.h !== hash)) {
+          const strings: string[] = [];
+          const rev = randomUUID();
+          sub = { schemaVersion: ROLLUP_SCHEMA_VERSION, rev, h: hash, strings, c: encodeCells(sumShard(shard), strings, new Map()) };
+          atomicWriteJson(subPath, sub);
+        }
         if (!sub) continue;
         addCells(all, decodeCells(sub.strings, sub.c), 1);
-        revs[name.slice(0, 2)] = sub.rev;
+        revs[id] = sub.rev;
       }
       summed = [...all.values()];
     }
