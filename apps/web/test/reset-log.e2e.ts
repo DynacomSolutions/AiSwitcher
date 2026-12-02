@@ -171,8 +171,9 @@ async function choose(label: string, option: string): Promise<void> {
 
 const selectText = (label: string) => page.eval<string>(`document.querySelector('main [role=combobox][aria-label=${JSON.stringify(label)}]').textContent.trim()`);
 
-async function setDate(label: string, value: string): Promise<void> {
-  await page.eval(`(() => { const i = document.querySelector('input[aria-label=${JSON.stringify(label)}]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, ${JSON.stringify(value)}); i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+async function setDates(pairs: [string, string][]): Promise<void> {
+  const one = (label: string, value: string) => `(() => { const i = document.querySelector('input[aria-label=${JSON.stringify(label)}]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, ${JSON.stringify(value)}); i.dispatchEvent(new Event('input', { bubbles: true })); })();`;
+  await page.eval(`(() => { ${pairs.map(([l, v]) => one(l, v)).join(" ")} })()`);
 }
 
 async function shot(name: string, fullPage = true): Promise<void> {
@@ -270,11 +271,12 @@ describe("Reset log page", () => {
     await choose("Provider", "Codex");
     await choose("Trigger", "Manual");
     await waitFor("every key", 5_000, async () => (await search()) === `?identity=${C}&provider=codex&trigger=manual&outcome=rejected`);
-    await setDate("From date (ICT)", iso(-3 * D).slice(0, 10));
-    await setDate("To date (ICT)", iso(0).slice(0, 10));
+    // Both edits in one task, so no render lands between them. A quick user, or a slow machine, produces the same order.
+    await setDates([["From date (ICT)", iso(-3 * D).slice(0, 10)], ["To date (ICT)", iso(0).slice(0, 10)]]);
     await waitFor("the date URL", 5_000, async () => (await search()).includes("&from=") && (await search()).includes("&to="));
     expect(await historyLength()).toBe(before);
-    expect(requests.at(-1)).toContain("&from=");
+    // The request follows the URL after a render, so wait for it.
+    await waitFor("the dated request", 10_000, async () => requests.at(-1)?.includes("&from=") === true && requests.at(-1)?.includes("&to=") === true);
     // Clearing one filter removes its key and the others stay.
     await choose("Outcome", "All outcomes");
     await waitFor("the outcome key to go", 5_000, async () => !(await search()).includes("outcome"));

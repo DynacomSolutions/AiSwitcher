@@ -211,9 +211,11 @@ function DateFilter({ label, value, min, max, onCommit }: { label: string; value
 }
 
 function ResetLog({ filters }: { filters: ResetLogFilters }) {
-  const [params, setParams] = useSearchParams();
+  const [, setParams] = useSearchParams();
   const query = useResetLogQuery(filters);
-  const setFilter = (key: ResetLogFilterKey, value: string) => setParams(withResetLogFilter(params, key, value), { replace: true });
+  // Two edits can land before the next render (From, then To). The render's `params` would hold neither, so the second edit would
+  // drop the first. The address bar is updated at once by the history call, so the next query is built from it.
+  const setFilter = (key: ResetLogFilterKey, value: string) => setParams(withResetLogFilter(new URLSearchParams(window.location.search), key, value), { replace: true });
 
   const rows = useMemo(() => {
     const seen = new Map<string, ResetLogRow>();
