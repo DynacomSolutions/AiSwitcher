@@ -127,14 +127,16 @@ describe("ledger rows that report no usage", () => {
     expect(results.map((r) => `${r.provider}/${r.identity.name}`)).toEqual(["anthropic/m1"]);
   });
 
-  test("a probe row with no model and no tokens on a real account is dropped, a named model with no tokens stays", () => {
+  test("a probe row and a model id that only failed requests named are dropped, a model with tokens stays", () => {
     const rows = [
       modelRow("claude", "m1", "web", null, { requests: 40 }),
-      modelRow("claude", "m1", "web", "sonnet", { requests: 2 }),
+      modelRow("claude", "m1", "web", "SYNTHETIC_FIXTURE-no-such-model", { requests: 7 }),
+      modelRow("claude", "m1", "web", "sonnet", { inputTokens: 5, requests: 2 }),
     ];
     const [r] = gatewayUsageResults(view(rows));
     expect(r!.report!.entries.map((e) => e.model)).toEqual(["sonnet"]);
     expect(r!.report!.totalMessages).toBe(2);
+    expect(r!.report!.totalInput).toBe(5);
   });
 
   test("an identity with only probe rows has no row at all", () => {

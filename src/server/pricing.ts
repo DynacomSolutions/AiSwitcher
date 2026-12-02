@@ -13,6 +13,7 @@ import {
 } from "../identities/model-pricing.ts";
 import { MODEL_PRICES_URL, modelPriceSource, type ModelPriceSource } from "../identities/model-price-source.ts";
 import type { ModelsCheckReport } from "../gateway/models-check.ts";
+import { isNoUsageRow } from "./gateway-usage.ts";
 import type { GatewayModelUsageView } from "../gateway/usage-view.ts";
 
 export type PricingSource = "litellm" | "fallback" | "alias" | "unpriced";
@@ -163,10 +164,17 @@ export function extractUsageObservedModels(view: GatewayModelUsageView | undefin
   if (!view || !view.configured || view.error) return [];
   const seen = new Set<string>();
   const out: ObservedModel[] = [];
+  // A model counts as used only when its rows of one provider carry tokens or cost. A model id that every request failed
+  // for (it does not exist) has requests and nothing else, and is not a used model.
+  const used = new Set<string>();
+  for (const row of view.rows) {
+    if (isReportableModel(row.model) && !isNoUsageRow(row)) used.add(`${row.provider}\0${row.model.trim().toLowerCase()}`);
+  }
   for (const row of view.rows) {
     if (!isReportableModel(row.model)) continue;
     const model = row.model.trim();
     const key = `${row.provider}\0${model.toLowerCase()}`;
+    if (!used.has(key)) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ provider: row.provider, model });
