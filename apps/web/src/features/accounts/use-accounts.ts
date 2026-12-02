@@ -22,6 +22,8 @@ export interface AccountsData {
   updatedAt: number;
 }
 
+const NONE: never[] = [];
+
 /** The seven reads of the page and their one join. Each read keeps its own state, so a slow one holds only its part of a card. */
 export function useAccounts(): AccountsData {
   const identities = useIdentitiesQuery();
@@ -42,8 +44,8 @@ export function useAccounts(): AccountsData {
   const usageState = sectionState(usage);
   // A failed read counts as "no rows" for the pool figures, as the old pool cards did. Only a pending read holds them.
   // The windows need only the limits: the token figures wait for the usage read on their own.
-  const limitsForPools = limitRows ?? (limitsState === "loading" ? undefined : []);
-  const usageForPools = usageRows ?? (usageState === "loading" ? undefined : []);
+  const limitsForPools = limitRows ?? (limitsState === "loading" ? undefined : NONE);
+  const usageForPools = usageRows ?? (usageState === "loading" ? undefined : NONE);
   const model = useMemo(
     () => buildAccountsModel(registries, authEntries, limitsForPools, pools.data, autoReset, { renewals: renewalRows, usage: usageForPools }),
     [registries, authEntries, limitsForPools, pools.data, autoReset, renewalRows, usageForPools],
