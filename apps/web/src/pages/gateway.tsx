@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { ProviderLabel } from "@/components/provider-icon";
 import { RelativeTime } from "@/components/updated-ago";
+import { useTicker } from "@/hooks/use-ticker";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,6 +30,7 @@ import {
   GATEWAY_PATH,
   gatewaySchema,
   groupApps,
+  keyExpiryText,
   parseConsumerInput,
   providerOptions,
   sortRows,
@@ -282,6 +284,13 @@ type Pending = { kind: "edit" | "rotate" | "revoke"; app: GatewayAppDto } | null
 
 type Actions = { onAction: (kind: "edit" | "rotate" | "revoke", app: GatewayAppDto) => void };
 
+/** The expiry of a key. It keeps itself fresh, and shows nothing when the key has no expiry. */
+function KeyExpiry({ expiresAt }: { expiresAt: string | undefined }) {
+  const now = useTicker(1000);
+  const text = keyExpiryText(expiresAt, now);
+  return text ? <span className="text-muted-foreground" title={expiresAt}>{text}</span> : null;
+}
+
 function TokenList({ app }: { app: GatewayAppDto }) {
   if (app.tokens.length === 0) return <span className="text-meta text-muted-foreground">none</span>;
   return (
@@ -291,12 +300,7 @@ function TokenList({ app }: { app: GatewayAppDto }) {
           <KeyRound className="size-3 shrink-0 text-muted-foreground" aria-hidden />
           <span className="font-mono">{t.prefix}…</span>
           {t.createdAt ? <RelativeTime iso={t.createdAt} className="text-muted-foreground" /> : null}
-          {t.expiresAt ? (
-            <span className="text-muted-foreground">
-              {Date.parse(t.expiresAt) > Date.now() ? "expires " : "expired "}
-              <RelativeTime iso={t.expiresAt} />
-            </span>
-          ) : null}
+          <KeyExpiry expiresAt={t.expiresAt} />
         </li>
       ))}
     </ul>

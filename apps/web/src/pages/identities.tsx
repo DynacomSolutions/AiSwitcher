@@ -13,7 +13,7 @@ import { GlobalUsageCards } from "@/components/usage-counter";
 import { BackToIdentities, AccountDetail, DetailMissing, DetailSkeleton, PoolDetail } from "@/features/accounts/detail";
 import { CreateIdentityDialog, AddGatewayIdentityDialog } from "@/features/accounts/dialogs/identity-dialogs";
 import { DetailSheet } from "@/features/accounts/detail-sheet";
-import { IDENTITIES_PATH, parseAccountRoute, toolForProvider } from "@/features/accounts/paths";
+import { IDENTITIES_PATH, parseAccountRoute, toolForProvider, viewBehindDetail } from "@/features/accounts/paths";
 import { RefreshProvider } from "@/features/accounts/refresh-context";
 import { useAccounts } from "@/features/accounts/use-accounts";
 import {
@@ -40,6 +40,8 @@ export function IdentitiesPage() {
   // The reset review of a pool opens with `?reset=1`. It belongs to that pool, so links to other pages leave it out.
   const kept = new URLSearchParams(location.search);
   kept.delete("reset");
+  // A pool address always belongs to the Pools view, whatever `?view=` says, and so does the list it closes to.
+  if (route.kind === "pool") kept.set("view", "pools");
   const search = kept.size > 0 ? `?${kept.toString()}` : "";
   const navigate = useNavigate();
   const narrow = useIsNarrow();
@@ -68,7 +70,9 @@ export function IdentitiesPage() {
 
   const sections = { login: data.login, limits: data.limits };
   const view: ViewProps = { model, filters, sections, poolState: data.pool, autoReset: data.autoReset, search };
-  const closeDetail = () => navigate({ pathname: IDENTITIES_PATH, search });
+  // Closing a pool replaces its entry, so Back from the Pools list returns to the page that linked it (a Gateway app).
+  const closeDetail = () => navigate({ pathname: IDENTITIES_PATH, search }, { replace: route.kind === "pool" });
+  const pageView = viewBehindDetail(route, state.view);
 
   const account = route.kind === "account" ? model.accounts.find((a) => a.provider === route.provider && a.name === route.name) : undefined;
   const pool = route.kind === "pool" ? model.pools.find((p) => p.provider === route.provider && p.name === route.pool) : undefined;
@@ -84,9 +88,9 @@ export function IdentitiesPage() {
     <ViewSkeleton />
   ) : empty ? (
     data.identitiesError ? null : <EmptyState title="No identities" description="Create an identity first; its login and limits appear here." />
-  ) : state.view === "identity" ? (
+  ) : pageView === "identity" ? (
     <IdentityView {...view} />
-  ) : state.view === "pools" ? (
+  ) : pageView === "pools" ? (
     <div className="space-y-page">
       <ResetPushToggle />
       <GlobalUsageCards title="Global usage" />
@@ -142,7 +146,7 @@ export function IdentitiesPage() {
             }
           />
 
-          <ViewSwitch<AccountView> label="View" options={VIEW_OPTIONS} value={state.view} onChange={(view) => setState({ view })} />
+          <ViewSwitch<AccountView> label="View" options={VIEW_OPTIONS} value={pageView} onChange={(view) => setState({ view })} />
 
           <FilterBar
             activeCount={activeCount}
@@ -171,10 +175,12 @@ export function IdentitiesPage() {
             </Select>
           </FilterBar>
 
-          {/* A fixed line, so a failed read never moves the cards. */}
-          <p role="status" className="h-5 truncate text-caption text-destructive" title={data.identitiesError}>
-            {data.identitiesError && !loading ? `The identity registries could not be read. ${data.identitiesError}` : ""}
-          </p>
+          {/* Only a failed read takes room here. An empty reserved line left a blank band under the filters. */}
+          {data.identitiesError && !loading ? (
+            <p role="status" className="truncate text-caption text-destructive" title={data.identitiesError}>
+              {`The identity registries could not be read. ${data.identitiesError}`}
+            </p>
+          ) : null}
           {body}
 
           {route.kind !== "list" ? (

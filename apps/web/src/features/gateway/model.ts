@@ -1,5 +1,6 @@
 // Pure grouping, filtering and sorting for the Gateway page. No react import: root tests load this file.
 import { enumField, sortedListField, textField } from "../../lib/url-state-core";
+import { relTime, relUntil } from "../../lib/format";
 import { accountPath, poolPath } from "../accounts/paths";
 import type { GatewayAppDto, GatewayConsumerDto } from "../../types/api";
 
@@ -149,4 +150,17 @@ export function parseConsumerInput(raw: string, current: string): { value?: stri
   if (text === "" || text === current) return {};
   if (text.length > 64 || !CONSUMER_PATTERN.test(text)) return { error: "Use 1 to 64 characters: lower-case letters, digits and hyphens, starting with a letter or digit." };
   return { value: text };
+}
+
+/**
+ * The expiry text of a key: "expires in 3d" for a future time, "expired 2h ago" for a past one, nothing without an expiry
+ * (or with a date that does not parse). Pure.
+ */
+export function keyExpiryText(expiresAt: string | undefined, nowMs: number = Date.now()): string | null {
+  if (!expiresAt) return null;
+  const then = Date.parse(expiresAt);
+  if (Number.isNaN(then)) return null;
+  if (then <= nowMs) return `expired ${relTime(expiresAt, nowMs)}`;
+  const text = relUntil(expiresAt, nowMs);
+  return text === "now" ? "expires in under a minute" : `expires ${text}`;
 }

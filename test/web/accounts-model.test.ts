@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { buildAccountsModel, sectionState } from "../../apps/web/src/features/accounts/model.ts";
-import { accountPath, legacyRedirect, parseAccountRoute, poolPath } from "../../apps/web/src/features/accounts/paths.ts";
+import { accountPath, legacyRedirect, parseAccountRoute, poolPath, viewBehindDetail } from "../../apps/web/src/features/accounts/paths.ts";
 import { accountsSchema } from "../../apps/web/src/features/accounts/url.ts";
 import { activeFilterCount, effectiveProviders, identityGroups, providerSections, poolSectionsFor, type AccountFilters } from "../../apps/web/src/features/accounts/view.ts";
 import { parseUrlState, writeUrlState } from "../../apps/web/src/lib/url-state-core.ts";
@@ -190,6 +190,12 @@ describe("views", () => {
 });
 
 describe("routes and URL state", () => {
+  test("a pool address always shows the Pools view behind it, whatever view the query names", () => {
+    const pool = parseAccountRoute("pools/claude/p");
+    for (const chosen of ["provider", "identity", "pools"] as const) expect(viewBehindDetail(pool, chosen)).toBe("pools");
+    expect(viewBehindDetail(parseAccountRoute("claude/a"), "identity")).toBe("identity");
+    expect(viewBehindDetail(parseAccountRoute(undefined), "provider")).toBe("provider");
+  });
   test("detail routes are path segments", () => {
     expect(accountPath("claude", "a b")).toBe("/identities/claude/a%20b");
     expect(poolPath("codex", "p")).toBe("/identities/pools/codex/p");

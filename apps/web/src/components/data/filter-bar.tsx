@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 /**
  * The row of filters. It always renders, with its controls disabled while options load, so the page
  * does not move. On a narrow screen the controls scroll sideways in one row and the active count sits on its own line below them,
- * with reserved height, so it never covers a control. From `md` up the count sits on the right.
+ * with reserved height, so it never covers a control. From `md` up the controls take the free width of one row (they wrap only when they must) and the count sits at the right end.
  */
 export function FilterBar({
   children,
@@ -20,7 +20,7 @@ export function FilterBar({
 }) {
   return (
     <div role="group" aria-label="Filters" className={cn("flex min-h-10 flex-col gap-1 md:flex-row md:items-center md:gap-2", className)}>
-      <div className="flex w-full min-w-0 items-center gap-2 overflow-x-auto md:w-auto pb-1 [scrollbar-width:none] md:flex-wrap md:overflow-visible md:pb-0 [&::-webkit-scrollbar]:hidden">
+      <div className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pb-1 [scrollbar-width:none] md:w-auto md:flex-1 md:flex-wrap md:overflow-visible md:pb-0 [&::-webkit-scrollbar]:hidden">
         {children}
       </div>
       <div className="flex h-6 shrink-0 items-center gap-2 text-caption text-muted-foreground md:h-10">

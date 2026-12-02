@@ -82,14 +82,13 @@ export function noUsageBuckets(rows: Array<UsageFigures & { provider: string }>,
 }
 
 /**
- * True when a bucket reports no usage: no tokens and no cost, and either no model or no account.
- * The gateway writes such rows for refusals, health probes, model lists and account calls (usage, limits, billing).
- * They count requests, not consumption, so they never become a usage entry or a usage row. A bucket with a named model
- * and no tokens on a real account stays: that account did receive the request.
+ * True when a bucket reports no usage: no tokens and no cost, whatever the model and the account.
+ * The gateway writes such rows for refusals, health probes, model lists, account calls (usage, limits, billing) and
+ * requests for a model that does not exist (every one failed, so none made tokens). They count requests, not consumption,
+ * so they never become a usage entry, a usage row, a "used" model or a legend entry. No token and no cost leave a total.
  */
-function isNoUsageRow(r: UsageFigures): boolean {
-  if (r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0 || r.estCostUsd > 0) return false;
-  return r.model === null || r.identity === NO_ACCOUNT_LEDGER_IDENTITY;
+export function isNoUsageRow(r: UsageFigures): boolean {
+  return !(r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0 || r.estCostUsd > 0);
 }
 
 /**

@@ -156,8 +156,10 @@ const mainText = () => page.eval<string>("document.querySelector('main').innerTe
 
 /** Opens a route and waits until the log shows `count` rows, or any state when `count` is null. */
 async function open(path: string, count: number | null): Promise<void> {
-  requests.length = 0;
   await page.send("Page.navigate", { url: `${base}${path}` });
+  // Clear after the navigation starts, not before. The page that the last test left can still send one read until it unloads,
+  // and that read would land in the list of this route. The new page needs its script first, so it cannot ask before this line.
+  requests.length = 0;
   if (count !== null) await waitFor(`${count} rows`, 20_000, async () => (await rowIds()).length === count);
   await sleep(150);
 }
