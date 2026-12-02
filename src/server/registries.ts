@@ -27,6 +27,7 @@ import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { classifyGeminiIdentity, type GeminiEligibility } from "../identities/gemini-eligibility.ts";
 import { listGeminiRegistered } from "../identities/gemini-registry.ts";
 import { memberDir, memberStoreRoot } from "../identities/gateway-members.ts";
+import { BEDROCK_PROVIDER } from "../identities/bedrock-key.ts";
 import { SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import type { IdentitiesFile } from "../identities/types.ts";
 import { HttpError, type GatewayOnlyProvider, type IdentityDto, type IdentityExclusion, type RegistryDto, type RegistriesDto } from "./types.ts";
@@ -101,6 +102,11 @@ export const GATEWAY_ONLY_READERS: GatewayOnlyReaders = {
   subq: async () => {
     const root = memberStoreRoot();
     return { path: join(root, SUBQ_PROVIDER), file: await loadRegistryFor(SUBQ_PROVIDER, root) };
+  },
+  // Bedrock: the accounts of the Bedrock registry (a store row, mirrored into this process's home), each with its key folder. Same rule as SubQ.
+  bedrock: async () => {
+    const root = memberStoreRoot();
+    return { path: join(root, BEDROCK_PROVIDER), file: await loadRegistryFor(BEDROCK_PROVIDER, root) };
   },
 };
 

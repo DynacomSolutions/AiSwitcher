@@ -36,7 +36,7 @@ const DOMAIN_RE = /\b[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-
 
 export function isAllowedDomain(domain: string): boolean {
   const lower = domain.toLowerCase();
-  return ALLOWED_DOMAINS.some(entry => lower === entry.domain || lower.endsWith(`.${entry.domain}`));
+  return ALLOWED_DOMAINS.some(entry => lower === entry.domain || (entry.exact !== true && lower.endsWith(`.${entry.domain}`)));
 }
 
 // A narrow allowlist for a known three-part enum access shape. It is only

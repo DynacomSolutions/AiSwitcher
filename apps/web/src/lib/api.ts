@@ -319,6 +319,9 @@ export const api = {
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/submit`, { method: "POST", body: { code } }),
   cancelLoginFlow: (flowId: string) =>
     request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}/cancel`, { method: "POST", body: {} }),
+  /** Write-only: the key is never returned. The server checks the region (an AWS region id such as us-east-1). */
+  setBedrockKey: (identity: string, apiKey: string, region: string) =>
+    request<{ ok: true; fingerprint: string; region: string }>("/api/auth/bedrock-key", { method: "POST", body: { identity, apiKey, region } }),
   setZaiKey: (tool: "zai", identity: string, apiKey: string) =>
     request<unknown>("/api/auth/zai-key", { method: "POST", body: { tool, identity, apiKey } }),
   /** Write-only: the server stores the key encrypted in the gateway store and never returns it. */

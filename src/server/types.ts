@@ -278,8 +278,8 @@ export type AuthKind = "oauth" | "apikey" | "cookie" | "none";
 export type AuthState = "ok" | "expiring" | "expired" | "missing" | "unknown" | "retired" | "gateway";
 
 export interface AuthEntryDto {
-  /** "gemini" rows come from the Google One AI logins in the gateway member store (src/server/gemini-login.ts); "subq" rows from the SubQ account registry and its stored keys (src/server/subq-auth.ts). */
-  toolName: ToolConfig["toolName"] | "gemini" | "subq";
+  /** "bedrock" rows come from the Bedrock key rows of the gateway store (src/server/gateway-registry.ts `gatewayBedrockAuthEntries`). "gemini" rows come from the Google One AI logins in the gateway member store (src/server/gemini-login.ts); "subq" rows from the SubQ account registry and its stored keys (src/server/subq-auth.ts). */
+  toolName: ToolConfig["toolName"] | "gemini" | "subq" | "bedrock";
   identity: string;
   kind: AuthKind;
   state: AuthState;

@@ -45,6 +45,7 @@ const PROVIDER_ICONS: Record<string, IconEntry> = {
   pi: { monogram: "π", color: "#f472b6" },
   opencode: { monogram: "O", color: "#2dd4bf" },
   subq: { monogram: "S", color: "#fb923c" },
+  bedrock: { monogram: "B", color: "#ff9900" },
 };
 
 /** Tool name (as the console and the CLI use it) to the provider whose mark it

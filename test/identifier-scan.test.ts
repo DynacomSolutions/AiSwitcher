@@ -22,6 +22,13 @@ describe("domain allowlist", () => {
       expect(isAllowedDomain(domain)).toBe(false);
     }
   });
+
+  test("the AWS apex is exact-only: only the named Bedrock hosts pass, no other amazonaws.com host", () => {
+    for (const domain of ["amazonaws.com", "bedrock-runtime.us-east-1.amazonaws.com"]) expect(isAllowedDomain(domain)).toBe(true);
+    for (const domain of ["ec2.us-east-1.amazonaws.com", "some-bucket.s3.amazonaws.com", "bedrock-runtime.us-west-2.amazonaws.com"]) {
+      expect(isAllowedDomain(domain)).toBe(false);
+    }
+  });
 });
 
 describe("findDomains", () => {

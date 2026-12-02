@@ -25,11 +25,12 @@ import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from ".
 import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
 import { zaiAuthContent } from "../identities/zai-auth.ts";
 import { CliUsageError } from "../cli/errors.ts";
-import { aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
+import { BEDROCK_KEY_FILE, bedrockFingerprint, bedrockKeyContent, isBedrockApiKey, isBedrockIdentityName, isBedrockRegion, parseBedrockKey } from "../identities/bedrock-key.ts";
+import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { subqKeyContent, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { checkUpdateBody, GATEWAY_ONLY_READERS, listRegistries, registryDtoOf, updateInputOf, type CreateBody, type UpdateBody } from "./registries.ts";
-import { HttpError, type RegistriesDto, type RegistryDto } from "./types.ts";
+import { HttpError, type AuthEntryDto, type RegistriesDto, type RegistryDto } from "./types.ts";
 
 /**
  * Gateway mode: PostgreSQL (`HomeStore`, the gateway credential store) is the only source of truth for identity registries,
@@ -55,14 +56,15 @@ export const GATEWAY_REGISTRY_TOOLS = ["claude", "codex", "grok", "kimi", "zai",
 export type GatewayRegistryTool = (typeof GATEWAY_REGISTRY_TOOLS)[number];
 
 /**
- * Every tool whose registry row the console may edit: the wrapped tools, and the gateway-only providers (Gemini and SubQ). Gemini has no wrapped tool, so it keeps its own
+ * Every tool whose registry row the console may edit: the wrapped tools, and the gateway-only providers (Gemini, SubQ and Bedrock). Gemini has no wrapped tool, so it keeps its own
  * small account registry (`aisGeminiRegistryPath`, src/identities/gemini-registry.ts) as a `derived` store row: the console writes it
  * with compare-and-swap and a host mirror never does. Its Identities page entry stays a read-only registry listing
  * (src/server/registries.ts `GATEWAY_ONLY_READERS`), so `listGatewayRegistries` does not read it through this module.
- * SubQ (an API-key provider with no CLI) is the same: its account registry is a `derived` row at `aisSubqRegistryPath`, and its keys are
- * login rows under `<member store>/subq/<identity>/api-key.json`.
+ * SubQ and Bedrock (API-key providers with no CLI) are the same: their account registries are `derived` rows at `aisSubqRegistryPath` and
+ * `aisBedrockRegistryPath`, and their keys are login rows under `<member store>/<provider>/<identity>/api-key.json`. The Bedrock row also
+ * holds the AWS region of the key (src/identities/bedrock-key.ts).
  */
-export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini", "subq"] as const;
+export const GATEWAY_EDITABLE_TOOLS = [...GATEWAY_REGISTRY_TOOLS, "gemini", "subq", "bedrock"] as const;
 export type GatewayEditableTool = (typeof GATEWAY_EDITABLE_TOOLS)[number];
 
 export const isGatewayRegistryTool = (tool: string): tool is GatewayRegistryTool => (GATEWAY_REGISTRY_TOOLS as readonly string[]).includes(tool);
@@ -134,6 +136,7 @@ export function registryStorePath(tool: GatewayEditableTool): string {
   // Gemini's path is home-relative as the import keys the row (an empty home gives `.ais/gemini/identities.json`).
   if (tool === "gemini") return aisGeminiRegistryPath("");
   if (tool === "subq") return aisSubqRegistryPath("");
+  if (tool === "bedrock") return aisBedrockRegistryPath("");
   // Every other registry sits directly under HOME in its tool's dot folder.
   return `${basename(dirname(TOOL_CONFIGS[tool].identitiesJsonPath))}/identities.json`;
 }
@@ -144,13 +147,12 @@ const escapeRegExp = (v: string): string => v.replace(/[.*+?^${}()|[\]\\]/g, "\\
 const registryRowPattern = (tool: GatewayEditableTool): RegExp => new RegExp(`(^|/)${escapeRegExp(registryStorePath(tool))}$`);
 
 /** The row kind of a tool's registry: Gemini's is `derived` (a host mirror never writes it), every other is `registry`. */
-const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" || tool === "subq" ? "derived" : "registry");
+const registryKind = (tool: GatewayEditableTool): "registry" | "derived" => (tool === "gemini" || tool === "subq" || tool === "bedrock" ? "derived" : "registry");
 
 /** The default folder of an identity that has no sample to copy: where the tool keeps its identities on a host. */
 export function defaultIdentityFolder(tool: GatewayEditableTool, name: string): string {
   // A folder name only: Gemini keeps its grant in the member store, and the console reads that folder, never this value.
-  if (tool === "gemini") return `~/.ais/gateway-members/gemini/${name}`;
-  if (tool === "subq") return `~/.ais/gateway-members/subq/${name}`;
+  if (tool === "gemini" || tool === "subq" || tool === "bedrock") return `~/.ais/gateway-members/${tool}/${name}`;
   return join(dirname(TOOL_CONFIGS[tool].identitiesJsonPath), "identities", name);
 }
 
@@ -588,6 +590,48 @@ export async function readGatewayRow(path: string, deps: GatewayRegistryDeps): P
       return (await store.get([path]))[0]?.content.toString("utf8");
     } catch (e) {
       throw storeFailure(e);
+    }
+  });
+}
+
+/**
+ * POST /api/auth/bedrock-key in gateway mode: the API key and region go into the bedrock identity's member-store row
+ * (`.ais/gateway-members/bedrock/<identity>/api-key.json`, kind login, account `bedrock/<identity>`) by compare-and-swap. Nothing is written
+ * to disk, the key is never echoed or logged, and a retired or unknown identity is refused. The region must be a strict AWS region id, because
+ * the gateway builds the upstream host from it.
+ */
+export async function gatewayWriteBedrockKey(identityName: string, apiKey: unknown, region: unknown, deps: GatewayRegistryDeps = {}): Promise<{ ok: true; fingerprint: string; region: string }> {
+  if (!isBedrockApiKey(apiKey)) throw new HttpError(400, "apiKey must be one token of printable characters without spaces (at most 4096)");
+  if (!isBedrockRegion(region)) throw new HttpError(400, `region must be an AWS region id such as us-east-1 (letters, digits and hyphens only)`);
+  const { identity } = await gatewayRegistryIdentity("bedrock", identityName, deps);
+  if (!isBedrockIdentityName(identity.name)) throw new HttpError(400, "the identity name is not valid");
+  // The row path is the member store's: the same file a replica reads from its home.
+  const path = credentialRowPath(join(memberDir("bedrock", identity.name)), BEDROCK_KEY_FILE);
+  await putGatewayCredential("bedrock", identity.name, path, deps, () => bedrockKeyContent({ apiKey, region }));
+  return { ok: true, fingerprint: bedrockFingerprint(apiKey), region };
+}
+
+/**
+ * The Auth page rows of the Bedrock accounts, from the store: one row per registry account that is not retired. `ok` when its key row holds a
+ * usable key and region (the detail names the region and the key fingerprint, never the key), `missing` when the account has no key yet.
+ * A store that cannot be read gives no rows (the page must still load).
+ */
+export async function gatewayBedrockAuthEntries(deps: GatewayRegistryDeps = {}): Promise<AuthEntryDto[]> {
+  return withGatewayStore(deps, async (store) => {
+    try {
+      const read = await readRegistry(store, "bedrock", true);
+      const names = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
+      const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.path.endsWith(`/${BEDROCK_KEY_FILE}`) && names.some((n) => m.account === `bedrock/${n}`));
+      const rows = metas.length > 0 ? await store.get(metas.map((m) => m.path)) : [];
+      const keyOf = new Map(rows.map((r) => [r.account, parseBedrockKey(r.content.toString("utf8"))] as const));
+      return names.map((identity): AuthEntryDto => {
+        const key = keyOf.get(`bedrock/${identity}`);
+        return key
+          ? { toolName: "bedrock", identity, kind: "apikey", state: "ok", detail: `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}`, fixable: ["bedrock-key"] }
+          : { toolName: "bedrock", identity, kind: "apikey", state: "missing", detail: "no Bedrock API key yet: set the key and the AWS region", fixable: ["bedrock-key"] };
+      });
+    } catch {
+      return [];
     }
   });
 }
