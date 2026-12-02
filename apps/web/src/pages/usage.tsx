@@ -217,6 +217,9 @@ function noteText(view: UsageView, errorCount: number): string {
   if (view.appLeftOut !== null) {
     parts.push(`App filter on: host usage has no app and is left out (${formatCount(view.appLeftOut)} tokens).`);
   }
+  if (view.undatedLeftOut !== null) {
+    parts.push(`Period filter on: legacy host totals have no per-day split and are left out (${formatCount(view.undatedLeftOut)} tokens).`);
+  }
   if (errorCount > 0) parts.push(`${errorCount} usage ${errorCount === 1 ? "source" : "sources"} could not be read, so totals may be partial.`);
   return parts.join(" ");
 }

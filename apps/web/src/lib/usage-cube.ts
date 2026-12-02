@@ -10,10 +10,10 @@ import type { UsageSeriesResponse } from "../types/api";
 export type CubeGrain = "day" | "week";
 export type BucketGranularity = "day" | "week" | "month";
 
-/** One decoded cube row. `pool`, `app`, `consumer` and `model` are null when the source has none. */
+/** One decoded cube row. `day`, `pool`, `app`, `consumer` and `model` are null when the source has none. */
 export interface CubeRow {
-  /** "YYYY-MM-DD", or the Monday of the week on a week-grain row. */
-  day: string;
+  /** "YYYY-MM-DD", the Monday of the week on a week-grain row, or null for an undated legacy host row. */
+  day: string | null;
   grain: CubeGrain;
   provider: string;
   identity: string;
@@ -92,13 +92,15 @@ export function decodeUsageSeries(res: UsageSeriesResponse): DecodedCube {
   const grainOf = (day: string): CubeGrain => (segments.some((s) => s.grain === "week" && day >= s.from && day <= s["to"]) ? "week" : "day");
   const rows: CubeRow[] = [];
   for (let i = 0; i < n; i++) {
-    const day = at(dict.day, columns.day[i]);
+    const dayIdx = columns.day[i];
+    if (dayIdx === undefined || dayIdx >= dict.day.length) continue;
+    const day = dayIdx < 0 ? null : dict.day[dayIdx]!;
     const provider = at(dict.provider, columns.provider[i]);
     const identity = at(dict.identity, columns.identity[i]);
-    if (day === null || provider === null || identity === null) continue;
+    if (provider === null || identity === null) continue;
     rows.push({
       day,
-      grain: grainOf(day),
+      grain: day === null ? "day" : grainOf(day),
       provider,
       identity,
       pool: at(dict.pool, columns.pool[i]),
@@ -131,9 +133,12 @@ export function filterCube(rows: readonly CubeRow[], filter: CubeFilter): CubeRo
     if (active(filter.models) && (r.model === null || !filter.models.has(r.model))) return false;
     if (active(filter.apps) && (r.app === null || !filter.apps.has(r.app))) return false;
     if (active(filter.consumers) && (r.consumer === null || !filter.consumers.has(r.consumer))) return false;
-    const end = r.grain === "week" ? addDays(r.day, 6) : r.day;
-    if (from !== undefined && end < from) return false;
-    if (to !== undefined && r.day > to) return false;
+    if (from !== undefined || to !== undefined) {
+      if (r.day === null) return false;
+      const end = r.grain === "week" ? addDays(r.day, 6) : r.day;
+      if (from !== undefined && end < from) return false;
+      if (to !== undefined && r.day > to) return false;
+    }
     return true;
   });
 }
@@ -177,6 +182,7 @@ export function totalsOf(rows: readonly CubeRow[]): CubeTotals {
 export function bucketCube(rows: readonly CubeRow[], by: BucketGranularity): CubeBucket[] {
   const buckets = new Map<string, CubeBucket>();
   for (const r of rows) {
+    if (r.day === null) continue;
     const key = bucketStart(r.day, by);
     let b = buckets.get(key);
     if (!b) {
