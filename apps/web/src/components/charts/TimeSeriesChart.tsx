@@ -8,7 +8,7 @@ import {
   BAR_PADDING, bucketLabel, clampStep, estimateLabelWidth, isDefaultView, MAX_ZOOM_STEP, MIN_BAR_DESKTOP, MIN_BAR_TOUCH, niceScale, pinchStep,
   plotWidth, rangeIndexes, scrollForCentre, slotWidth, stepToFit, stepZoom, thinLabels, visibleIndexes, type ChartGranularity,
 } from "@/lib/chart-geometry";
-import { placeTooltip } from "@/lib/tooltip-position";
+import { placeTooltip, TOOLTIP_MARGIN } from "@/lib/tooltip-position";
 import { cn } from "@/lib/utils";
 
 /** The plot height in px. The skeleton uses the same number. */
@@ -106,8 +106,11 @@ function Tooltip({ x, y, children }: { x: number; y: number; children: React.Rea
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const viewportWidth = document.documentElement.clientWidth;
+    const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+    el.style.maxWidth = `${Math.max(0, viewportWidth - TOOLTIP_MARGIN * 2)}px`;
     const { width, height } = el.getBoundingClientRect();
-    const { left, top } = placeTooltip({ x, y }, { width, height }, { width: document.documentElement.clientWidth, height: window.innerHeight });
+    const { left, top } = placeTooltip({ x, y }, { width, height }, { width: viewportWidth, height: viewportHeight });
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
     el.style.visibility = "visible";
@@ -117,7 +120,7 @@ function Tooltip({ x, y, children }: { x: number; y: number; children: React.Rea
       ref={ref}
       role="tooltip"
       style={{ left: 0, top: 0, visibility: "hidden" }}
-      className="pointer-events-none fixed z-50 w-max max-w-[calc(100vw-1rem)] rounded-lg border bg-popover px-3 py-2 text-meta text-popover-foreground shadow-md"
+      className="pointer-events-none fixed z-50 w-max max-w-[calc(100%-1rem)] rounded-lg border bg-popover px-3 py-2 text-meta text-popover-foreground shadow-md"
     >
       {children}
     </div>
@@ -262,15 +265,20 @@ export function TimeSeriesChart({
   useEffect(() => {
     if (!hover) return;
     const hide = () => setHover(null);
+    const onScroll = (e: Event) => {
+      if (e.target === document || e.target === document.documentElement || e.target === scroller.current) {
+        hide();
+      }
+    };
     const press = (e: Event) => {
       if (pinned && !(e.target instanceof Element && e.target.closest("[data-slot=time-series-plot] rect"))) hide();
     };
     const key = (e: KeyboardEvent) => e.key === "Escape" && hide();
-    window.addEventListener("scroll", hide, { capture: true, passive: true });
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     document.addEventListener("pointerdown", press, true);
     document.addEventListener("keydown", key);
     return () => {
-      window.removeEventListener("scroll", hide, { capture: true });
+      window.removeEventListener("scroll", onScroll, { capture: true });
       document.removeEventListener("pointerdown", press, true);
       document.removeEventListener("keydown", key);
     };
@@ -329,7 +337,13 @@ export function TimeSeriesChart({
           onPointerUp={onPointerEnd}
           onPointerCancel={onPointerEnd}
         >
-          <div data-slot="time-series-plot" style={{ width: plot, height: CHART_HEIGHT }}>
+          <div
+            data-slot="time-series-plot"
+            style={{ width: plot, height: CHART_HEIGHT }}
+            onMouseMove={(event) =>
+              setHover((cur) => (cur && !cur.pinned ? { ...cur, x: event.clientX, y: event.clientY } : cur))
+            }
+          >
             {width > 0 && count > 0 ? (
               <Bar
                 data={data}
