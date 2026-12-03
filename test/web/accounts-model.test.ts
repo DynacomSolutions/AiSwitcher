@@ -221,6 +221,11 @@ describe("routes and URL state", () => {
     expect(legacyRedirect("/limits/pools/codex/p", "?reset=1")).toBe("/identities/pools/codex/p?reset=1");
     expect(legacyRedirect("/limits/pools/codex/p", "?junk=1")).toBe("/identities/pools/codex/p");
     expect(legacyRedirect("/auth", "?tool=codex&state=attention&sort=identity&dir=desc&q=x")).toBe("/identities?provider=codex&q=x&sort=name&status=attention");
+    // `usage` is a valid sort of the Identities page (name, attention, usage, expires, reset), so the old address keeps it.
+    expect(legacyRedirect("/limits", "?sort=usage")).toBe("/identities?sort=usage");
+    expect(legacyRedirect("/auth", "?sort=usage")).toBe("/identities?sort=usage");
+    expect(legacyRedirect("/limits/anthropic", "?sort=reset&q=x")).toBe("/identities?provider=claude&q=x&sort=reset");
+    expect(legacyRedirect("/limits", "?sort=nonsense")).toBe("/identities");
     expect(legacyRedirect("/identities", "")).toBeNull();
     expect(legacyRedirect("/usage", "")).toBeNull();
   });
