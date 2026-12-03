@@ -603,7 +603,9 @@ export function UsagePage() {
             since={state.since}
             provider={scope.provider}
             identity={scope.identity}
-            usageCost={view?.totals.costEstimate ?? 0}
+            usageCost={view?.totals.costEstimate}
+            usageSettled={view !== undefined || series.isError}
+            after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
           />
         </>
       ) : null}
@@ -622,7 +624,7 @@ export function UsagePage() {
 
       {/* Last on the page: the usage answer is the slowest, and its box wraps to a height nobody knows before it arrives.
           Above the tabs it pushed the tab row down by its own height when it came in. */}
-      <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />
+      {active === "projects" || active === "repos" || active === "orgs" ? null : <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
     </div>
   );
 }

@@ -22,7 +22,7 @@ import {
 } from "@/lib/sessions-view";
 import { expandSelection } from "@/lib/account-tree";
 import { useUrlState } from "@/lib/url-state";
-import { useGatewaySessionsQuery, useIdentitiesQuery, useSessionTreeQuery, useStatusQuery } from "@/hooks/queries";
+import { useArchiveSessionsQuery, useGatewaySessionsQuery, useIdentitiesQuery, useSessionTreeQuery, useStatusQuery } from "@/hooks/queries";
 import { autoIdentityColour } from "@/lib/colour";
 import { shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -333,6 +333,12 @@ export function SessionsPage() {
   const lists = serverLists(state.provider, picked);
   const gatewayQuery = useGatewaySessionsQuery(lists.provider, lists.identity, Math.min(days, GATEWAY_MAX_DAYS), !showAll, state.pool.length === 0 || accounts !== undefined);
   const gatewayRows = useMemo(() => gatewayQuery.data?.sessions.filter((s) => match(s.provider, s.identity)), [gatewayQuery.data, match]);
+  // The sections below the table join the page once the table has its final height. The skeleton cannot know how many rows
+  // the ledger holds, and the archive note under the table cannot know its length. Both would push these sections down by
+  // their difference when the answers come. The queries still run (the sections stay mounted, only hidden), and the card reads
+  // the same archive query, so a section shows the moment it joins.
+  const archiveWatch = useArchiveSessionsQuery("", "", Math.min(days, GATEWAY_MAX_DAYS));
+  const tableSettled = (!gatewayQuery.isPending || gatewayQuery.fetchStatus === "idle") && !archiveWatch.isPending;
   const identitiesQuery = useIdentitiesQuery();
 
   const openArchive = (target: ArchiveRef) => {
@@ -431,11 +437,11 @@ export function SessionsPage() {
 
       <GatewaySessionsCard query={gatewayQuery} rows={gatewayRows} days={days} activeOnly={!showAll} onOpenArchive={openArchive} />
 
-      <div id="transcript-archive">
+      <div id="transcript-archive" hidden={!tableSettled} data-settled={tableSettled ? "true" : "false"}>
         <TranscriptArchivePanel tool={tool} identity={identity} days={days} match={filtering ? match : undefined} cluster={cluster} />
       </div>
 
-      {cluster ? null : <section aria-labelledby="local-trees" className="space-y-3">
+      {cluster ? null : <section aria-labelledby="local-trees" className="space-y-3" hidden={!tableSettled}>
         <h2 id="local-trees" className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>
         {treeQuery.isPending ? (
           <Skeleton className="h-14 w-full rounded-xl" aria-busy="true" />

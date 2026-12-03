@@ -115,8 +115,10 @@ function breakdownDoc(): BreakdownSeriesResponse {
 }
 
 /** Each route answers late, at its own time, as the live console does. */
-const DELAYS: Record<string, number> = { "/api/usage": 4_000, "/api/usage/series": 1_200, "/api/usage/projects": 2_500, "/api/usage/breakdown/series": 1_500, "/api/identities": 300, "/api/pools/usage": 700 };
+let DELAYS: Record<string, number> = { "/api/usage": 4_000, "/api/usage/series": 1_200, "/api/usage/projects": 2_500, "/api/usage/breakdown/series": 1_500, "/api/identities": 300, "/api/pools/usage": 700 };
 const answered = new Set<string>();
+
+const BASE_DELAYS = { ...DELAYS };
 
 /* ----------------------------------- harness ----------------------------------- */
 
@@ -127,6 +129,7 @@ let chrome: ReturnType<typeof Bun.spawn> | undefined;
 let cdp: Cdp | undefined;
 let page: Session;
 let base = "";
+let statusDelay = 0;
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -153,7 +156,10 @@ async function serve(req: Request): Promise<Response> {
     return json(doc);
   }
   if (url.pathname === "/api/gateway/usage") return json({ configured: false, rows: [] });
-  if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
+  if (url.pathname === "/api/status") {
+    await sleep(statusDelay);
+    return json({ ok: true, version: "0.0.0-synthetic", ...(statusDelay > 0 ? { aisHome: "/synthetic/ais-home" } : {}) });
+  }
   if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
   const file = normalize(join(distDir, url.pathname));
   if (file.startsWith(distDir) && extname(file) && (await Bun.file(file).exists())) {
@@ -198,6 +204,15 @@ const TABLE_RECORDER = `(() => { window.__tab = []; window.__ls = 0;
     requestAnimationFrame(f); };
   requestAnimationFrame(f); })();`;
 
+// Third recorder (live fault of 3 Dec 2026): the top of the status box ("Estimate updated ...") and of the notes under the table, the top
+// of the sidebar footer, and whether any frame showed a "Covers ... of $0.00" line (a total that is not known yet).
+const STATUS_RECORDER = `(() => { window.__st = []; window.__zero = false; const r = (v) => Math.round(v * 10) / 10;
+  const f = () => { const m = document.querySelector('main'); if (m) { const box = [...m.querySelectorAll('[role=status]')].find((e) => /Estimate updated/.test(e.textContent)); const foot = m.querySelector('[data-testid=projects-footer]'); const side = document.querySelector('aside [class*=border-t] p'); const th = m.querySelector('table thead th');
+    if (/of \\$0\\.00/.test(m.innerText)) window.__zero = true;
+    window.__st.push({ s: box ? r(box.getBoundingClientRect().top) : null, n: foot ? r(foot.getBoundingClientRect().top) : null, f: side ? r(side.getBoundingClientRect().top) : null, h: th ? r(th.getBoundingClientRect().top) : null }); }
+    requestAnimationFrame(f); };
+  requestAnimationFrame(f); })();`;
+
 beforeAll(async () => {
   if (!chromium) throw new Error("no Chromium found; set AIS_E2E_CHROMIUM");
   if (!existsSync(join(distDir, "index.html"))) throw new Error(`apps/web is not built (${distDir}/index.html missing); run pnpm build in apps/web`);
@@ -225,6 +240,7 @@ beforeAll(async () => {
   await page.send("Runtime.enable");
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER });
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: TABLE_RECORDER });
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: STATUS_RECORDER });
 }, 120_000);
 
 afterAll(async () => {
@@ -319,6 +335,49 @@ describe("the table pages hold the table header, its columns and the note while 
           expect(spread(firstRows), "first row top").toBeLessThanOrEqual(1);
           if (route.note) expect(notes.length, "the note shows once the answer is in").toBeGreaterThan(0);
           expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+        }, 90_000);
+      }
+    }
+  }
+});
+
+describe("late total and late notes do not move what the reader sees (live fault of 3 Dec 2026)", () => {
+  // The live order: the status box (/api/usage) answers first, the ledger after it, and the Usage total (the series) last.
+  // Before the fix the "Covers ... of $0.00" line showed for the gap, and the notes pushed the status box down when they came in.
+  const spread = (v: number[]) => (v.length === 0 ? NaN : Math.max(...v) - Math.min(...v));
+  type St = { s: number | null; n: number | null; f: number | null; h: number | null };
+  for (const visit of ["first", "second"] as const) {
+    for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {
+      for (const path of ["/usage/projects", "/usage/repos", "/usage/orgs"]) {
+        test(`${visit} visit, ${width} px ${path}: no "of $0.00", status box moves at most 4 px, sidebar footer at most 1 px`, async () => {
+          shape = "long";
+          cubeCost = 1_234.56;
+          DELAYS = { ...BASE_DELAYS, "/api/usage/projects": 1_800, "/api/usage/series": 2_600, "/api/usage": 700 };
+          statusDelay = 1_200;
+          await setViewport(width, height, mobile);
+          await page.send("Page.navigate", { url: `${base}/api/status` });
+          await sleep(200);
+          if (visit === "first") await page.eval("sessionStorage.clear()");
+          answered.clear();
+          try {
+            await page.send("Page.navigate", { url: `${base}${path}` });
+            await waitFor("every answer", 40_000, async () => ["/api/usage", "/api/usage/series", "/api/usage/projects"].every((p) => answered.has(p)));
+            await waitFor("the status box", 10_000, async () => page.eval<boolean>("[...document.querySelectorAll('main [role=status]')].some((e) => /Estimate updated/.test(e.textContent))"));
+            await sleep(1_500);
+            const frames = await page.eval<St[]>("window.__st");
+            const zero = await page.eval<boolean>("window.__zero");
+            const col = (k: keyof St) => frames.map((f) => f[k]).filter((v): v is number => v !== null);
+            const status = col("s"); const foot = col("f"); const notes = col("n"); const heads = col("h");
+            console.log(`${visit} ${width}px ${path}: head ${Math.min(...heads)}..${Math.max(...heads)}, notes ${notes.length ? `${Math.min(...notes)}..${Math.max(...notes)}` : "none"}, status box ${status.length ? `${Math.min(...status)}..${Math.max(...status)}` : "none"}, footer ${foot.length ? `${Math.min(...foot)}..${Math.max(...foot)}` : "none"}, of-zero seen ${zero}`);
+            await shot(`usage-late-${visit}-${path.replaceAll("/", "-").slice(1)}-${width}.png`);
+            expect(zero, "a frame showed 'of $0.00'").toBe(false);
+            expect(status.length, "the status box shows").toBeGreaterThan(0);
+            expect(spread(status), "status box top, after it shows").toBeLessThanOrEqual(4);
+            expect(spread(notes), "notes top, after they show").toBeLessThanOrEqual(4);
+            if (width >= 768) expect(spread(foot), "sidebar footer top").toBeLessThanOrEqual(1);
+          } finally {
+            DELAYS = { ...BASE_DELAYS }; statusDelay = 0;
+          }
         }, 90_000);
       }
     }

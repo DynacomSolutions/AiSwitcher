@@ -46,20 +46,40 @@ function rememberRows(n: number): void {
   }
 }
 
+/**
+ * Column widths in px; the App column takes the rest (`null`). The table is fixed layout, so a column keeps its place from the
+ * skeleton to the loaded rows and never takes its width from the text of a row. A cell that is too long is cut with an
+ * ellipsis (its title holds the full text), so a row is always one line, `ROW_CLASS` high, in the skeleton and in the data.
+ */
+const COLUMNS = [
+  { head: "State", width: 80 },
+  { head: "App", width: null },
+  { head: "Provider", width: 112 },
+  { head: "Identity", width: 144 },
+  { head: "Session", width: 96 },
+  { head: "Started", width: 104 },
+  { head: "Last request", width: 112 },
+  { head: "Requests", width: 136, right: true },
+  { head: "Transcript", width: 144 },
+] as const;
+/** The fixed columns plus the narrowest App column. A narrower box scrolls the table sideways. */
+const TABLE_MIN_WIDTH_CLASS = "min-w-[1056px]";
+const ROW_CLASS = "h-11";
+const CELL_CLASS = "truncate";
+
 function TableFrame({ children }: { children: React.ReactNode }) {
   return (
-    <Table>
+    <Table className={`table-fixed ${TABLE_MIN_WIDTH_CLASS}`}>
+      <colgroup>
+        {COLUMNS.map((c) => (
+          <col key={c.head} style={c.width === null ? undefined : { width: c.width }} />
+        ))}
+      </colgroup>
       <TableHeader>
         <TableRow>
-          <TableHead className="w-20">State</TableHead>
-          <TableHead>App</TableHead>
-          <TableHead className="w-28">Provider</TableHead>
-          <TableHead className="w-36">Identity</TableHead>
-          <TableHead className="w-28">Session</TableHead>
-          <TableHead className="w-28">Started</TableHead>
-          <TableHead className="w-28">Last request</TableHead>
-          <TableHead className="w-24 text-right">Requests</TableHead>
-          <TableHead className="w-40">Transcript</TableHead>
+          {COLUMNS.map((c) => (
+            <TableHead key={c.head} className={"right" in c ? "text-right" : undefined}>{c.head}</TableHead>
+          ))}
         </TableRow>
       </TableHeader>
       <TableBody>{children}</TableBody>
@@ -72,9 +92,9 @@ function SkeletonRows({ rows }: { rows: number }) {
     <div aria-busy="true" aria-label="Loading agent sessions">
       <TableFrame>
         {Array.from({ length: rows }).map((_, i) => (
-          <TableRow key={i}>
-            {Array.from({ length: 9 }).map((__, j) => (
-              <TableCell key={j}>
+          <TableRow key={i} className={`${ROW_CLASS} hover:bg-transparent`}>
+            {COLUMNS.map((c) => (
+              <TableCell key={c.head}>
                 <div className="h-5 animate-pulse rounded bg-muted" />
               </TableCell>
             ))}
@@ -153,35 +173,35 @@ export function GatewaySessionsCard({
               {rows.map((s) => {
                 const ref = refs.get(s.sessionId) ?? null;
                 return (
-                  <TableRow key={`${s.provider}/${s.sessionId}`}>
-                    <TableCell>
+                  <TableRow key={`${s.provider}/${s.sessionId}`} className={ROW_CLASS}>
+                    <TableCell className={CELL_CLASS}>
                       <span className="inline-flex items-center gap-1 text-xs">
                         <Circle className={s.active ? "size-2 fill-emerald-500 text-emerald-500" : "size-2 text-muted-foreground"} aria-hidden />
                         {s.active ? "active" : "ended"}
                       </span>
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{s.app || "-"}</TableCell>
-                    <TableCell>
+                    <TableCell className={`${CELL_CLASS} font-mono text-xs`} title={s.app || undefined}>{s.app || "-"}</TableCell>
+                    <TableCell className={CELL_CLASS}>
                       <ProviderLabel provider={s.provider} />
                     </TableCell>
-                    <TableCell>
-                      <IdentityChip name={s.identity} />
+                    <TableCell className={CELL_CLASS}>
+                      <IdentityChip name={s.identity} className="max-w-full shrink" />
                       {s.identities.length > 1 ? <Badge variant="outline" className="ml-1 text-caption">+{s.identities.length - 1}</Badge> : null}
                     </TableCell>
-                    <TableCell className="font-mono text-xs" title={s.sessionId}>
+                    <TableCell className={`${CELL_CLASS} font-mono text-xs`} title={s.sessionId}>
                       {shortId(s.sessionId)}
                     </TableCell>
-                    <TableCell className="text-xs">
+                    <TableCell className={`${CELL_CLASS} text-xs`}>
                       <RelativeTime iso={s.startedAt} />
                     </TableCell>
-                    <TableCell className="text-xs">
+                    <TableCell className={`${CELL_CLASS} text-xs`}>
                       <RelativeTime iso={s.lastRequestAt} />
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell className={`${CELL_CLASS} text-right tabular-nums`} title={s.failedRequests > 0 ? `${s.requests} requests, ${s.failedRequests} failed` : undefined}>
                       {s.requests}
                       {s.failedRequests > 0 ? <span className="text-xs text-muted-foreground"> (+{s.failedRequests} failed)</span> : null}
                     </TableCell>
-                    <TableCell className="text-xs">
+                    <TableCell className={`${CELL_CLASS} text-xs`}>
                       {ref ? (
                         <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => onOpenArchive(ref)} title={`Read the archived transcript from node ${ref.node}`}>
                           Read · {ref.node}

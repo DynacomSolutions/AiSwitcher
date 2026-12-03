@@ -47,6 +47,7 @@ let archiveSessions: Record<string, unknown>[] = [];
 // A cluster console says `store` in /api/status: no host tree, the archive is the transcript source.
 let sessionsSource: "store" | undefined;
 let statusDelayMs = 0;
+let statusAisHome: string | undefined;
 let archiveNodes: Record<string, unknown>[] = [];
 let archiveMissing = false;
 let treeRequests = 0;
@@ -88,7 +89,7 @@ async function serve(req: Request): Promise<Response> {
   if (url.pathname === "/api/pools/usage") return json({ todayKey: "2026-11-25", weekStartKey: "2026-11-19", pools: [{ tool: "claude", name: "team", members: [{ name: "alpha" }, { name: "gamma" }] }], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } });
   if (url.pathname === "/api/status") {
     if (statusDelayMs > 0) await new Promise((r) => setTimeout(r, statusDelayMs));
-    return json({ ok: true, version: "0.0.0-synthetic", ...(sessionsSource ? { sessionsSource } : {}) });
+    return json({ ok: true, version: "0.0.0-synthetic", ...(statusAisHome ? { aisHome: statusAisHome } : {}), ...(sessionsSource ? { sessionsSource } : {}) });
   }
   if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
   const file = normalize(join(distDir, url.pathname));
@@ -179,6 +180,9 @@ beforeAll(async () => {
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__cls = 0; new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) { window.__cls += e.value; (window.__shifts ??= []).push([Math.round(e.startTime), e.value, (e.sources ?? []).map((x) => (x.node?.nodeName ?? '?') + '.' + String(x.node?.className ?? '').slice(0, 40) + '#' + (x.node?.getAttribute?.('data-slot') ?? ''))]); } }).observe({ type: 'layout-shift', buffered: true });` });
   // Top of the table head and of its first row, on every frame from the first paint (the gateway table is the first table).
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__tbl = []; (() => { const r = (v) => Math.round(v * 10) / 10; const f = () => { const m = document.querySelector('main'); const th = m?.querySelector('table thead th'); if (th) { const tr = m.querySelector('table tbody tr'); window.__tbl.push({ h: r(th.getBoundingClientRect().top), w: tr ? r(tr.getBoundingClientRect().top) : null, t: r(m.querySelector('h1')?.getBoundingClientRect().top ?? 0) }); } requestAnimationFrame(f); }; requestAnimationFrame(f); })();` });
+  // Layout recorder, every frame from the first paint: left edges of the gateway table head, its width, its bottom, the top of the
+  // transcript note, the top of the archive heading and the top of the sidebar footer.
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__lay = []; (() => { const r = (v) => Math.round(v * 10) / 10; const f = () => { const m = document.querySelector('main'); const t = m?.querySelector('table'); const th = t ? [...t.querySelectorAll('thead th')] : []; if (th.length) { const note = m.querySelector('[data-slot=transcript-note]'); const arch = [...m.querySelectorAll('h2, h3, [data-slot=card-title]')].find((e) => e.textContent.trim().startsWith('Archive')); const foot = document.querySelector('aside [class*=border-t] p'); window.__lay.push({ x: th.map((e) => r(e.getBoundingClientRect().left)), w: r(t.getBoundingClientRect().width), b: r(t.getBoundingClientRect().bottom), n: note ? r(note.getBoundingClientRect().top) : null, a: arch && arch.offsetParent !== null ? r(arch.getBoundingClientRect().top) : null, f: foot ? r(foot.getBoundingClientRect().top) : null }); } requestAnimationFrame(f); }; requestAnimationFrame(f); })();` });
   await setViewport(1440, 900, false);
 }, 120_000);
 
@@ -470,4 +474,60 @@ describe("Sessions page in a cluster console (the archive is the only transcript
     expect(treeRequests).toBeGreaterThan(0);
     expect(await mainText()).toContain("Session trees on this node");
   }, 60_000);
+});
+
+describe("Sessions table keeps its columns and its place when the list arrives (live fault of 3 Dec 2026)", () => {
+  // The live shape: the ledger holds 16 rows with long app and identity names, the skeleton reserves 20 (first visit) or 16 (later
+  // visit), the archive answers after the list, and the status answer (with the path in the sidebar footer) comes late.
+  const LONG = Array.from({ length: 16 }, (_, i) => {
+    const row = session(`66666666-aaaa-4aaa-8aaa-0000000000${String(i).padStart(2, "0")}`, i % 2 ? "codex" : "claude", `SYNTHETIC_FIXTURE-identity-with-a-long-name-${i}`, i + 3, i < 12);
+    return { ...row, app: `synthetic-application-with-a-very-long-name-${i}`, requests: 1_234_567 + i, failedRequests: i % 3, transcript: { status: "not-served", node: `synthetic-node-with-a-long-name-${i % 4}`, note: "n" } };
+  });
+  const ARCHIVED = LONG.slice(0, 10).map((row, i) => ({ node: "node-synthetic-1", tool: row.provider, identity: row.identity, projectKey: "p", sessionId: row.sessionId, generation: 0, bytes: 10, parts: 1, firstEventAt: null, lastEventAt: iso(i + 2), lastShippedAt: iso(i + 2), divergedGenerations: 0, ledger: null }));
+  const spread = (v: number[]) => (v.length === 0 ? NaN : Math.max(...v) - Math.min(...v));
+  type Lay = { x: number[]; w: number; b: number; n: number | null; a: number | null; f: number | null };
+  for (const visit of ["first", "second"] as const) {
+    for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {
+      test(`${visit} visit at ${width} px: head columns, table width, note and sidebar footer hold from the first frame`, async () => {
+        await setViewport(width, height, mobile);
+        gatewayDelayMs = 1_000; archiveDelayMs = 2_000; statusDelayMs = 1_300; treeDelayMs = 2_500;
+        statusAisHome = "/synthetic/ais-home";
+        archiveSessions = ARCHIVED;
+        gatewayRowsOut = LONG;
+        await page.send("Page.navigate", { url: `${base}/api/status` });
+        await sleep(200);
+        await page.eval("sessionStorage.clear()");
+        if (visit === "second") await page.eval("sessionStorage.setItem('ais.sessions.gateway-rows', '16')");
+        try {
+          await page.send("Page.navigate", { url: `${base}/sessions` });
+          await waitFor("the loaded rows", 20_000, async () => (await gatewayRows()) >= 16);
+          await waitFor("the archive note", 20_000, async () => page.eval<boolean>("!!document.querySelector('[data-slot=transcript-note]')"));
+          await waitFor("the host read", 15_000, async () => (await countText()).includes("This node"));
+          await waitFor("the footer path", 10_000, async () => page.eval<boolean>("(document.querySelector('aside')?.textContent ?? '').includes('/synthetic/ais-home')"));
+          await sleep(1_200);
+          const frames = await page.eval<Lay[]>("window.__lay");
+          expect(frames.length).toBeGreaterThan(10);
+          const cols = frames[0]!.x.length;
+          const colSpread = Array.from({ length: cols }, (_, c) => spread(frames.map((f) => f.x[c]!)));
+          const widths = spread(frames.map((f) => f.w));
+          const notes = frames.map((f) => f.n).filter((v): v is number => v !== null);
+          const foot = frames.map((f) => f.f).filter((v): v is number => v !== null);
+          // Only the desktop layout has a sidebar (hidden below md).
+          console.log(`${visit} ${width}px: columns spread ${Math.max(...colSpread)}, table width spread ${widths}, bottom ${Math.min(...frames.map((f) => f.b))}..${Math.max(...frames.map((f) => f.b))}, note ${notes.length ? `${Math.min(...notes)}..${Math.max(...notes)}` : "none"}, footer ${foot.length ? `${Math.min(...foot)}..${Math.max(...foot)}` : "none"}`);
+          await shot(`sessions-reflow-${visit}-${width}.png`);
+          expect(Math.max(...colSpread), "head column left edges").toBeLessThanOrEqual(1);
+          expect(widths, "table width").toBeLessThanOrEqual(1);
+          expect(notes.length, "the note shows").toBeGreaterThan(0);
+          expect(spread(notes), "transcript note top").toBeLessThanOrEqual(4);
+          // The table bottom may move once, when the skeleton is replaced, but only by rows the skeleton did not hold: with 16 reserved rows it stays.
+          if (visit === "second") expect(spread(frames.map((f) => f.b)), "table bottom").toBeLessThanOrEqual(4);
+          if (width >= 768) expect(spread(foot), "sidebar footer top").toBeLessThanOrEqual(1);
+          const archiveTops = frames.map((f) => f.a).filter((v): v is number => v !== null);
+          if (archiveTops.length > 0) expect(spread(archiveTops), "archive heading top, after it shows").toBeLessThanOrEqual(4);
+        } finally {
+          gatewayDelayMs = 0; archiveDelayMs = 0; statusDelayMs = 0; treeDelayMs = 0; gatewayRowsOut = undefined; archiveSessions = []; statusAisHome = undefined;
+        }
+      }, 90_000);
+    }
+  }
 });

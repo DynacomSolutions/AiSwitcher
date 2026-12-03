@@ -120,13 +120,20 @@ export function UsageProjects({
   provider,
   identity,
   usageCost,
+  usageSettled,
+  after,
 }: {
   grouping: ProjectGrouping;
   since: SinceDays;
   provider: string;
   identity: string;
-  /** The Usage page's total for the same provider, identity and period filters. */
-  usageCost: number;
+  /** The Usage page's total for the same provider, identity and period filters. `undefined` until that answer is in: no figure
+   * is made up for it, so "Covers ... of ..." never shows a total of $0.00 that is not real. */
+  usageCost: number | undefined;
+  /** True once the total is in or its read has failed for good. */
+  usageSettled: boolean;
+  /** The page's status box. It shows below this card and only when every late part of the card is known (see `after` at the end). */
+  after?: React.ReactNode;
 }) {
   const query = useUsageProjectsQuery(true);
   const copy = COPY[grouping];
@@ -136,7 +143,7 @@ export function UsageProjects({
     [query.data, provider, identity, since],
   );
   const rows = useMemo(() => groupProjects(filtered, grouping), [filtered, grouping]);
-  const coverage = useMemo(() => projectCoverage(filtered, usageCost), [filtered, usageCost]);
+  const coverage = useMemo(() => projectCoverage(filtered, usageCost ?? 0), [filtered, usageCost]);
   const totalCost = coverage.projectsCost;
   // Long tails (hundreds of task folders) would make the tab as long as the old page.
   const [showAll, setShowAll] = useState(false);
@@ -163,7 +170,7 @@ export function UsageProjects({
   const footer = query.data ? (
     <div className="space-y-1 px-6 pt-3 text-sm text-muted-foreground" data-testid="projects-footer">
       {ledger ? <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced).join(" ")}</p> : null}
-      <p className="tabular-nums" data-testid="projects-covers">{coversText(coverage, coversRest)}</p>
+      {usageCost !== undefined ? <p className="tabular-nums" data-testid="projects-covers">{coversText(coverage, coversRest)}</p> : null}
     </div>
   ) : null;
 
@@ -240,16 +247,23 @@ export function UsageProjects({
     }
   }
 
+  // The notes under the table come late and have no known height, and the status box sits below the card. The box joins only
+  // once the answer of the table and the total are both in, so the notes and the box appear in one step and the box never
+  // moves after it shows. (The other order, a box that shows first and notes that push it down, moved it 160 px on a phone.)
+  const settled = (query.data !== undefined || query.isError) && usageSettled;
   return (
-    <Card className="gap-3">
-      <CardHeader>
-        <CardTitle className="text-base">{copy.title}</CardTitle>
-        <CardDescription>{description}</CardDescription>
-      </CardHeader>
-      <CardContent className="px-0">
-        {body}
-        {footer}
-      </CardContent>
-    </Card>
+    <>
+      <Card className="gap-3">
+        <CardHeader>
+          <CardTitle className="text-base">{copy.title}</CardTitle>
+          <CardDescription>{description}</CardDescription>
+        </CardHeader>
+        <CardContent className="px-0">
+          {body}
+          {footer}
+        </CardContent>
+      </Card>
+      {settled ? after : null}
+    </>
   );
 }
