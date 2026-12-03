@@ -66,6 +66,44 @@ if (!url && process.env.CI && !optOut) {
     });
   });
 
+  describe("PgArchiveReadStore (console reads)", () => {
+    const insert = (node: string, generation: number, lastEvent: string, id = UUID_A) =>
+      admin`INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, generation, rel_path, shipped_bytes, last_event_at)
+            VALUES (${node}, 'claude', 'alpha', '-srv-example-repo', ${id}, ${generation}, 'x.jsonl', 10, ${lastEvent}::timestamptz)`;
+
+    test("find picks the newest copy by event time, not the highest generation of an old copy", async () => {
+      await insert("node-a", 1, "2026-03-01T09:00:00Z");
+      await insert("node-b", 0, "2026-03-02T09:00:00Z");
+      const store = new PgArchiveReadStore(sql);
+      expect((await store.find({ tool: "claude", identity: "alpha", sessionId: UUID_A }))?.node).toBe("node-b");
+      // Equal times: the higher generation wins.
+      await admin`UPDATE ais_transcript_file SET last_event_at = '2026-03-02T09:00:00Z'`;
+      expect((await store.find({ tool: "claude", identity: "alpha", sessionId: UUID_A }))?.node).toBe("node-a");
+      expect(await store.find({ tool: "claude", identity: "other", sessionId: UUID_A })).toBeUndefined();
+    });
+
+    test("find is served by the session id index", async () => {
+      const plan = await admin.unsafe(`EXPLAIN SELECT id FROM ais_transcript_file f WHERE f.tool = 'claude' AND f.identity = 'alpha' AND f.session_id = 'x' AND f.shipped_bytes > 0 ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.generation DESC, f.id DESC LIMIT 1`);
+      // A tiny table may still plan a scan, so the index is only forced for this check.
+      await admin.unsafe("SET enable_seqscan = off");
+      const forced = await admin.unsafe(`EXPLAIN SELECT id FROM ais_transcript_file f WHERE f.tool = 'claude' AND f.identity = 'alpha' AND f.session_id = 'x' AND f.shipped_bytes > 0 ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.generation DESC, f.id DESC LIMIT 1`);
+      await admin.unsafe("RESET enable_seqscan");
+      expect(plan.length).toBeGreaterThan(0);
+      expect(JSON.stringify(forced)).toMatch(/ais_transcript_file_(session|tool_identity)/);
+    });
+
+    test("a read that outruns the statement timeout is cancelled by Postgres", async () => {
+      class Probe extends PgArchiveReadStore {
+        slow() {
+          return this.bounded((tx) => tx.unsafe("SELECT pg_sleep(5)"));
+        }
+      }
+      const started = Date.now();
+      await expect(new Probe(sql, 200).slow()).rejects.toThrow();
+      expect(Date.now() - started).toBeLessThan(3000);
+    });
+  });
+
   describe("PgTranscriptIndex", () => {
     test("opens a file once, moves the cursor by compare and set, and refuses a repeat", async () => {
       const index = new PgTranscriptIndex(sql);

@@ -114,7 +114,7 @@ export class PgArchiveReadStore implements ArchiveReadStore {
   constructor(private readonly sql: SQL, private readonly statementTimeoutMs = ARCHIVE_STATEMENT_TIMEOUT_MS) {}
 
   /** One read in a short transaction with `statement_timeout` set for it only (`SET LOCAL`), so a slow query ends in Postgres too. */
-  private async bounded<T>(fn: (sql: SQL) => Promise<T>): Promise<T> {
+  protected async bounded<T>(fn: (sql: SQL) => Promise<T>): Promise<T> {
     return (await this.sql.begin(async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${Math.max(100, Math.floor(this.statementTimeoutMs))}`);
       return fn(tx as unknown as SQL);
@@ -145,7 +145,7 @@ export class PgArchiveReadStore implements ArchiveReadStore {
     const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT ${SESSION_SELECT} FROM ais_transcript_file f
         WHERE f.tool = $1 AND f.identity = $2 AND f.session_id = $3 AND f.shipped_bytes > 0
-        ORDER BY f.generation DESC, COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST LIMIT 1`,
+        ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.generation DESC, f.id DESC LIMIT 1`,
       [ref.tool, ref.identity, ref.sessionId],
     ))) as Row[];
     return rows[0] ? sessionRow(rows[0]) : undefined;
@@ -320,10 +320,10 @@ export class TranscriptArchive {
   }
 
   /** One session found by tool, identity and session id (the Sessions deep link names no node). */
-  async transcriptByRef(ref: { tool: string; identity: string; sessionId: string; tail?: number }): Promise<ArchiveTranscriptDto | undefined> {
+  async transcriptByRef(ref: { tool: string; identity: string; sessionId: string; tail?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
     const row = await this.store.find(ref);
     if (!row) return undefined;
-    return this.transcript({ node: row.node, tool: row.tool, identity: row.identity, projectKey: row.projectKey, sessionId: row.sessionId, generation: row.generation, ...(ref.tail !== undefined ? { tail: ref.tail } : {}) });
+    return this.transcript({ node: row.node, tool: row.tool, identity: row.identity, projectKey: row.projectKey, sessionId: row.sessionId, generation: row.generation, ...(ref.tail !== undefined ? { tail: ref.tail } : {}) }, opts);
   }
 
   /**
@@ -331,7 +331,7 @@ export class TranscriptArchive {
    * row), joins them and gives the lines to the same normalisers as the file reader (Claude and Codex). Other tools return
    * raw lines. A part that fails a check throws: the page shows an error and never wrong text.
    */
-  async transcript(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; tail?: number }): Promise<ArchiveTranscriptDto | undefined> {
+  async transcript(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; tail?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
     const row = await this.store.session(key);
     if (!row) return undefined;
     const all = await this.store.parts(row.fileId);
@@ -356,9 +356,11 @@ export class TranscriptArchive {
     }
     const texts: string[] = [];
     for (const p of chosen) {
+      opts.signal?.throwIfAborted();
       let stored: Uint8Array | undefined;
       try {
-        stored = await this.objects.get(p.objectKey);
+        stored = await this.objects.get(p.objectKey, { ...(opts.signal ? { signal: opts.signal } : {}) });
+        opts.signal?.throwIfAborted();
       } catch {
         throw new ArchiveReadError("store", "the object store did not answer");
       }
