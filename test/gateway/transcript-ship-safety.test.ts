@@ -116,6 +116,7 @@ describe("safe open", () => {
     const [f] = await listed(r);
     await rm(path);
     await expect(openTranscript(r, path, f!)).rejects.toBeInstanceOf(UnsafeFile);
+    await expect(openTranscript(r, path, f!)).rejects.toMatchObject({ reason: "missing" });
   });
 });
 
@@ -161,6 +162,34 @@ describe("the shipper skips an unsafe swap and goes on", () => {
     expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_files_skipped_unsafe_total{node="node-a"} 1');
     // Nothing in the logs names a path.
     expect(logs.join("\n")).not.toContain(r);
+  });
+});
+
+describe("a file that vanishes is gone, not unsafe", () => {
+  test("a file deleted after the listing counts as gone and not as unsafe; a symlink swap still counts as unsafe", async () => {
+    const r = await root();
+    const outside = await tmp();
+    await writeFile(join(outside, "foreign.jsonl"), "SYNTHETIC_FIXTURE foreign secret\n");
+    const a = await writeRel(r, CLAUDE_A, claudeLines("a", 0, 3).join("\n") + "\n");
+    const b = await writeRel(r, CLAUDE_B, claudeLines("b", 0, 3).join("\n") + "\n");
+    const { utimes } = await import("node:fs/promises");
+    await utimes(a, new Date(), new Date());
+    await utimes(b, new Date(Date.now() - 5000), new Date(Date.now() - 5000));
+    const store = new MemoryStore();
+    const put = store.put.bind(store);
+    store.put = async (key, bytes) => {
+      await put(key, bytes);
+      await rm(b);
+    };
+    const { shipper } = make(r, undefined, store);
+    const res = await shipper.scanOnce();
+    expect(res.failures).toBe(0);
+    expect(shipper.goneSkips).toBe(1);
+    expect(shipper.unsafeSkips).toBe(0);
+    const text = renderShipperMetrics(shipper, "node-a");
+    expect(text).toContain('ais_transcript_files_gone_total{node="node-a"} 1');
+    expect(text).toContain('ais_transcript_files_skipped_unsafe_total{node="node-a"} 0');
+    expect(text).toContain("# HELP ais_transcript_files_gone_total");
   });
 });
 
