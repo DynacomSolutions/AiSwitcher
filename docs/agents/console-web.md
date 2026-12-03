@@ -345,3 +345,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `sortedListField`; `/limits` and `/auth` keep a valid `sort` (name, attention, usage, expires, reset); `/herdr` redirects to `/`; the
   Gateway apps Sort is a `Select`; the Pricing chips count `applyUsedFilter` rows; the nav sheet shows the version on a phone; the gateway
   pool review resolves the derived Gemini `agent-pool` (`derivedGeminiPools`), so a key link to it does not 404.
+
+- Console live faults 4 (3 Dec 2026). Sessions page: the gateway table skeleton reserves 20 rows on a first visit and the row count of the last answer
+  after that (`sessionStorage` key `ais.sessions.gateway-rows`), the count sits on its own reserved line in the card title, and the transcript note reserves two
+  lines on a phone. The e2e uses 22 rows and answers delayed 2.5 to 6 s, and holds layout shift under 0.02 at 390 and 1440 px (before: 0.133 and 0.077).
+  A table that scrolls sideways fades its cut edge: `ui/table.tsx` uses `lib/scroll-fade.ts`, the same hook and mask as the filter row. Do not build a second one.
+  `PickerShell` focuses its trigger in the same event that closes the list (when focus is inside the list), so a Tab that follows Escape at once starts there;
+  `keepFocusIfMoved` still stops a late focus return from closing the next list. An address that carries the default `sort` keeps it: `useUrlState` leaves a valid value alone on purpose.

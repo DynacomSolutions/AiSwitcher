@@ -363,6 +363,38 @@ describe("Usage page", () => {
   }, 60_000);
 });
 
+describe("Focus after a list closes", () => {
+  test("Escape, Tab and Enter with no gap: focus is back on the trigger at once, so Tab moves to the next filter and Enter opens its list", async () => {
+    await setViewport(1440, 900);
+    await open("/usage/models", usageReady);
+    const labels = await page.eval<string[]>(`[...document.querySelectorAll('main [role=group][aria-label=Filters] button[aria-haspopup=dialog]')].map((b) => b.getAttribute('aria-label').split(':')[0])`);
+    const from = labels.indexOf("Provider");
+    expect(from).toBeGreaterThanOrEqual(0);
+    const nextLabel = labels[from + 1]!;
+    await page.eval(`${FILTER_BUTTON("Provider")}.focus()`);
+    const press = async (k: string, code: string, text?: string) => {
+      await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, text });
+      await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code });
+    };
+    await press("Enter", "Enter", "\r");
+    await waitFor("the list", 5_000, async () => page.eval<boolean>(`!!document.querySelector('[role=option]')`));
+    await page.eval(`document.querySelector('[role=option]').focus()`);
+    // No wait between the three keys: the list is still animating out when Tab arrives.
+    await press("Escape", "Escape");
+    const afterTab = await (async () => {
+      await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab" });
+      const at = await page.eval<string>(`document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.tagName ?? ''`);
+      await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab" });
+      return at;
+    })();
+    expect(afterTab, "focus after Tab").toStartWith(`${nextLabel}:`);
+    await press("Enter", "Enter", "\r");
+    // The next trigger opened its own list (it reports itself expanded), and the Provider list is gone.
+    await waitFor(`the ${nextLabel} list`, 5_000, async () => page.eval<boolean>(`[...document.querySelectorAll('main button[aria-haspopup=dialog]')].find((b) => b.getAttribute('aria-label').startsWith(${JSON.stringify(`${nextLabel}:`)}))?.getAttribute('aria-expanded') === 'true'`));
+    await waitFor("the Provider list to leave", 5_000, async () => page.eval<boolean>(`!document.querySelector('[role=listbox][aria-label="Provider"]')`));
+  }, 60_000);
+});
+
 describe("Reset log and Identities: open selectors", () => {
   test("the reset log tree selector at 390 and 1440 px", async () => {
     for (const width of [1440, 390]) {
@@ -609,6 +641,33 @@ describe("Filter rows on a phone", () => {
   }
 });
 
+describe("Tables on a phone", () => {
+  for (const width of [360, 390]) {
+    test(`every table that scrolls sideways shows a fade on the cut edge (${width}px)`, async () => {
+      await setViewport(width, 800);
+      let scrolling = 0;
+      for (const route of ["/usage", "/usage/models", "/gateway-apps/synthetic-app", "/pricing", "/breakdown"]) {
+        await open(route, async () => page.eval<boolean>(`!!document.querySelector('main')`));
+        await sleep(800);
+        const found = await page.eval<{ over: number; faded: number; bad: string[] }>(`(() => {
+          const out = { over: 0, faded: 0, bad: [] };
+          for (const c of document.querySelectorAll('main [data-slot=table-container]')) {
+            if (c.getBoundingClientRect().width === 0 || c.scrollWidth <= c.clientWidth + 2) continue;
+            out.over += 1;
+            const mask = getComputedStyle(c).maskImage || getComputedStyle(c).webkitMaskImage || '';
+            if (c.getAttribute('data-more-end') === 'true' && mask.includes('gradient')) out.faded += 1;
+            else out.bad.push(c.scrollWidth + '/' + c.clientWidth);
+          }
+          return out;
+        })()`);
+        expect(found.bad, `${route} tables that scroll with no fade`).toEqual([]);
+        scrolling += found.over;
+      }
+      expect(scrolling).toBeGreaterThan(0);
+    }, 90_000);
+  }
+});
+
 describe("Version on a phone", () => {
   test("the navigation sheet shows the version at 390 px, the top bar does not", async () => {
     await setViewport(390, 800);
@@ -618,4 +677,24 @@ describe("Version on a phone", () => {
     await waitFor("the version in the sheet", 5_000, async () => page.eval<boolean>(`document.querySelector('[data-slot=mobile-version]')?.textContent === 'v0.0.0-synthetic'`));
     await shot("d11-version-menu-390.png");
   }, 60_000);
+
+  for (const width of [360, 390]) {
+    test(`nothing covers the version in the drawer header, even with the close button focused (${width}px)`, async () => {
+      await setViewport(width, 800);
+      await open("/identities", async () => page.eval<boolean>(`!!document.querySelector('button[aria-label="Open navigation menu"]')`));
+      await clickAt(`document.querySelector('button[aria-label="Open navigation menu"]')`);
+      await waitFor("the version in the sheet", 5_000, async () => page.eval<boolean>(`document.querySelector('[data-slot=mobile-version]')?.textContent === 'v0.0.0-synthetic'`));
+      // Focus the close button, so its ring shows.
+      await page.eval(`[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.includes('Close menu')).focus()`);
+      await sleep(400);
+      const gap = await page.eval<{ gap: number; ring: number }>(`(() => {
+        const v = document.querySelector('[data-slot=mobile-version]').getBoundingClientRect();
+        const b = [...document.querySelectorAll('[role=dialog] button')].find((x) => x.textContent.includes('Close menu')).getBoundingClientRect();
+        // The ring is 2 px wide with a 2 px offset: 4 px outside the button.
+        return { gap: b.left - v.right, ring: 4 };
+      })()`);
+      expect(gap.gap, "space between the version and the close button").toBeGreaterThanOrEqual(gap.ring);
+      await shot(`d14-version-${width}.png`);
+    }, 60_000);
+  }
 });

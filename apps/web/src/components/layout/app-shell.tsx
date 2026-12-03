@@ -90,9 +90,9 @@ export function MobileNav() {
         </Button>
       </SheetTrigger>
       <SheetContent aria-describedby="mobile-nav-description">
-        <div className="flex h-14 shrink-0 items-center border-b px-4">
+        <div className="flex h-14 shrink-0 items-center border-b pr-14 pl-4">
           <SheetTitle className="text-sm font-semibold tracking-tight">Navigation</SheetTitle>
-          {/* The top bar shows the version from sm up. On a phone it is here. */}
+          {/* The top bar shows the version from sm up. On a phone it is here. The right padding keeps it clear of the close button and its focus ring. */}
           {status.data?.version ? <span data-slot="mobile-version" className="ml-auto font-mono text-caption text-muted-foreground">v{status.data.version}</span> : null}
           <SheetDescription id="mobile-nav-description" className="sr-only">
             Pages of the AIS Console
