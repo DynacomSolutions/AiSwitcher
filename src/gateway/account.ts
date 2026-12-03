@@ -30,16 +30,47 @@ const ORG_TTL_MS = 10 * 60_000;
 const CLAUDE_BASE = "https://api.anthropic.com";
 const CLAUDE_RESETS_PROBE = `${CLAUDE_BASE}/api/oauth/usage?cedar_ember=1&skip_spend=1`;
 
-/** Per-gateway memory: each member's organisation uuid (learned from its own profile). */
+export interface CachedAccountBody {
+  body: Uint8Array;
+  contentType: string;
+  at: number;
+}
+
+type ProfileFetchOutcome =
+  | { kind: "ok"; entry: CachedAccountBody; status: number }
+  | { kind: "transient" }
+  | { kind: "auth-refused" }
+  | { kind: "passthrough"; status: number; statusText: string; headers: Headers; body: Uint8Array };
+
+type UsageFetchOutcome =
+  | { kind: "ok"; entry: CachedAccountBody; status: number }
+  | { kind: "transient" }
+  | { kind: "error"; err: unknown }
+  | { kind: "passthrough"; status: number; statusText: string; headers: Headers; body: Uint8Array };
+
+/** Per-gateway memory: each member's organisation uuid (learned from its own profile) and cached pinned account reads. */
 export interface AccountState {
   orgs: Map<string, { org: string; until: number }>;
+  /** Last good `GET /api/oauth/profile` body per member (pinned apps), with the time it was read. */
+  profile: Map<string, CachedAccountBody>;
+  /** In-flight pinned `GET /api/oauth/profile` reads per member, so parallel refreshes share one upstream call. */
+  profileInFlight: Map<string, Promise<ProfileFetchOutcome>>;
   /** Last good `GET /api/oauth/usage` body per member and query (pinned apps), with the time it was read. */
-  usage: Map<string, { body: Uint8Array; at: number }>;
+  usage: Map<string, CachedAccountBody>;
+  /** In-flight pinned `GET /api/oauth/usage` reads per member and query. */
+  usageInFlight: Map<string, Promise<UsageFetchOutcome>>;
 }
 
 export function newAccountState(): AccountState {
-  return { orgs: new Map(), usage: new Map() };
+  return { orgs: new Map(), profile: new Map(), profileInFlight: new Map(), usage: new Map(), usageInFlight: new Map() };
 }
+
+/** A pinned profile read younger than this is served from the gateway without calling Anthropic. */
+export const PIN_PROFILE_FRESH_MS = ORG_TTL_MS;
+/** How long a last good profile body may stand in for Anthropic's 429, 5xx or network error. */
+export const PIN_PROFILE_STALE_MAX_MS = 60 * 60_000;
+/** Timeout for a shared in-flight pinned account read. */
+const PIN_INFLIGHT_TIMEOUT_MS = 30_000;
 
 /** A pinned usage read younger than this is served from the gateway without calling Anthropic. */
 export const PIN_USAGE_FRESH_MS = 30_000;
@@ -621,21 +652,121 @@ async function run(r: AccountRequest, cls: string): Promise<AccountResult> {
   return { res: relayed, identity: member, cls };
 }
 
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fetchPinnedProfile(r: AccountRequest, member: string, key: string, url: string): Promise<ProfileFetchOutcome> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new DOMException("upstream timeout", "TimeoutError")), PIN_INFLIGHT_TIMEOUT_MS);
+  try {
+    const res = await callAs({ ...r, signal: ac.signal }, member, { method: r.method, url: url + r.search });
+    if (res.ok) {
+      const body = new Uint8Array(await res.arrayBuffer());
+      const contentType = res.headers.get("content-type") ?? "application/json";
+      const entry: CachedAccountBody = { body, contentType, at: r.deps.now().getTime() };
+      r.state.profile.set(key, entry);
+      return { kind: "ok", entry, status: res.status };
+    }
+    if (res.status === 429 || res.status >= 500) {
+      await discard(res);
+      return { kind: "transient" };
+    }
+    if (res.status === 401 || res.status === 403) {
+      await discard(res);
+      return { kind: "auth-refused" };
+    }
+    const relayed = relay(res, r.app.provider);
+    const body = new Uint8Array(await relayed.arrayBuffer());
+    return { kind: "passthrough", status: relayed.status, statusText: relayed.statusText, headers: relayed.headers, body };
+  } catch (err) {
+    if (err instanceof GatewayCredentialError && NO_LOGIN_CODES.has(err.code)) return { kind: "auth-refused" };
+    return { kind: "transient" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPinnedUsage(r: AccountRequest, member: string, key: string, url: string): Promise<UsageFetchOutcome> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new DOMException("upstream timeout", "TimeoutError")), PIN_INFLIGHT_TIMEOUT_MS);
+  try {
+    const res = await callAs({ ...r, signal: ac.signal }, member, { method: r.method, url: url + r.search });
+    if (res.ok) {
+      const body = new Uint8Array(await res.arrayBuffer());
+      const contentType = res.headers.get("content-type") ?? "application/json";
+      const entry: CachedAccountBody = { body, contentType, at: r.deps.now().getTime() };
+      r.state.usage.set(key, entry);
+      return { kind: "ok", entry, status: res.status };
+    }
+    if (res.status === 429 || res.status >= 500) {
+      await discard(res);
+      return { kind: "transient" };
+    }
+    const relayed = relay(res, r.app.provider);
+    const body = new Uint8Array(await relayed.arrayBuffer());
+    return { kind: "passthrough", status: relayed.status, statusText: relayed.statusText, headers: relayed.headers, body };
+  } catch (err) {
+    return { kind: "error", err };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
- * Pinned profile read. The member's own profile is forwarded. When Anthropic refuses it (401, 403, 429, 5xx) or cannot be
- * reached, the client gets a profile made up from the app name instead of the error: Claude Code treats a failed profile
- * read as "no subscription known" and then hides limits. Other answers (404 and so on) pass through.
+ * Pinned profile read. The member's own profile is cached per member and shared across concurrent reads. When Anthropic
+ * answers 429, 5xx or fails to answer, a stale cached profile stands in for up to 60 minutes; without one (or on 401/403),
+ * the client gets a profile made up from the app name instead of the error so Claude Code keeps showing limits. Other
+ * answers (404 and so on) pass through.
  */
 async function pinnedProfile(r: AccountRequest, member: string, url: string, cls: string): Promise<AccountResult> {
-  let res: Response | undefined;
-  try {
-    res = await callAs(r, member, { method: r.method, url: url + r.search });
-  } catch (err) {
-    if (r.signal.aborted) throw err;
+  r.signal.throwIfAborted();
+  const key = `${r.app.provider}/${member}`;
+  const nowMs = r.deps.now().getTime();
+  const fromCache = (entry: CachedAccountBody, status = 200): AccountResult => ({
+    res: new Response(entry.body, { status, headers: { "content-type": entry.contentType, "cache-control": "no-store" } }),
+    identity: member,
+    cls,
+  });
+  const hit = r.state.profile.get(key);
+  if (hit && nowMs - hit.at < PIN_PROFILE_FRESH_MS) return fromCache(hit);
+  let inflight = r.state.profileInFlight.get(key);
+  if (!inflight) {
+    const fetchPromise = fetchPinnedProfile(r, member, key, url);
+    r.state.profileInFlight.set(key, fetchPromise);
+    void fetchPromise.finally(() => {
+      if (r.state.profileInFlight.get(key) === fetchPromise) r.state.profileInFlight.delete(key);
+    });
+    inflight = fetchPromise;
   }
-  if (res && !(res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500)) return { res: relay(res, r.app.provider), identity: member, cls };
-  if (res) await discard(res);
-  return { res: syntheticClaudeProfile(r.app, "Claude"), identity: member, cls };
+  const outcome = await awaitWithSignal(inflight, r.signal);
+  switch (outcome.kind) {
+    case "ok":
+      return fromCache(outcome.entry, outcome.status);
+    case "transient": {
+      const latest = r.state.profile.get(key);
+      if (latest && r.deps.now().getTime() - latest.at < PIN_PROFILE_STALE_MAX_MS) return fromCache(latest);
+      return { res: syntheticClaudeProfile(r.app, "Claude"), identity: member, cls };
+    }
+    case "auth-refused":
+      return { res: syntheticClaudeProfile(r.app, "Claude"), identity: member, cls };
+    case "passthrough":
+      return { res: new Response(outcome.body, { status: outcome.status, statusText: outcome.statusText, headers: new Headers(outcome.headers) }), identity: member, cls };
+  }
 }
 
 /** The member's gateway poll reading when it has the Claude windows, with its age; else undefined. */
@@ -652,50 +783,62 @@ async function pollReading(r: AccountRequest, member: string, nowMs: number): Pr
 
 /**
  * Pinned usage read. Anthropic's usage API answers 429 per account when it is read often (the gateway's own usage poll
- * shares the token), and a client then shows no limits and no reset credits. Reads are shared for a short while, and a
- * last good body or the gateway poll reading stands in for a 429 or an error, so the client keeps its limits and resets.
+ * shares the token), and a client then shows no limits and no reset credits. Reads are shared for a short while (and
+ * concurrent misses share one upstream call), and a last good body or the gateway poll reading stands in for a 429 or an
+ * error, so the client keeps its limits and resets.
  */
 async function pinnedUsage(r: AccountRequest, member: string, url: string, cls: string): Promise<AccountResult> {
+  r.signal.throwIfAborted();
   const resets = wantsResets(r.search);
   const key = `${r.app.provider}/${member}?${resets ? "resets" : "plain"}`;
   const nowMs = r.deps.now().getTime();
+  const fromCache = (entry: CachedAccountBody, status = 200): AccountResult => ({
+    res: new Response(entry.body, { status, headers: { "content-type": entry.contentType, "cache-control": "no-store" } }),
+    identity: member,
+    cls,
+  });
   const hit = r.state.usage.get(key);
-  const cached = (): AccountResult => ({ res: new Response(hit!.body, { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } }), identity: member, cls });
-  if (hit && nowMs - hit.at < PIN_USAGE_FRESH_MS) return cached();
+  if (hit && nowMs - hit.at < PIN_USAGE_FRESH_MS) return fromCache(hit);
   // The gateway's own poll (every replica has it) answers a plain read while it is fresh. A read for reset grants needs Anthropic: the poll has none.
   const poll = await pollReading(r, member, nowMs);
   const fromPoll = (): AccountResult => ({ res: new Response(JSON.stringify(poll!.body), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } }), identity: member, cls });
   if (!resets && poll && !poll.stale && poll.ageMs < PIN_POLL_FRESH_MS) return fromPoll();
   /** Last good body or poll reading for an Anthropic failure; undefined when there is neither. */
-  const fallback = (): AccountResult | undefined => {
-    if (hit && nowMs - hit.at < PIN_USAGE_STALE_MAX_MS) return cached();
+  const fallback = (checkMs: number): AccountResult | undefined => {
+    const latest = r.state.usage.get(key);
+    if (latest && checkMs - latest.at < PIN_USAGE_STALE_MAX_MS) return fromCache(latest);
     if (poll && poll.ageMs < PIN_USAGE_STALE_MAX_MS) return fromPoll();
     return undefined;
   };
-  let res: Response;
-  try {
-    res = await callAs(r, member, { method: r.method, url: url + r.search });
-  } catch (err) {
-    if (r.signal.aborted) throw err;
-    const covered = fallback();
-    if (covered) return covered;
-    throw err;
+  let inflight = r.state.usageInFlight.get(key);
+  if (!inflight) {
+    const fetchPromise = fetchPinnedUsage(r, member, key, url);
+    r.state.usageInFlight.set(key, fetchPromise);
+    void fetchPromise.finally(() => {
+      if (r.state.usageInFlight.get(key) === fetchPromise) r.state.usageInFlight.delete(key);
+    });
+    inflight = fetchPromise;
   }
-  if (res.ok) {
-    const body = new Uint8Array(await res.arrayBuffer());
-    r.state.usage.set(key, { body, at: nowMs });
-    return { res: new Response(body, { status: res.status, headers: { "content-type": res.headers.get("content-type") ?? "application/json", "cache-control": "no-store" } }), identity: member, cls };
+  const outcome = await awaitWithSignal(inflight, r.signal);
+  switch (outcome.kind) {
+    case "ok":
+      return fromCache(outcome.entry, outcome.status);
+    case "error": {
+      const covered = fallback(r.deps.now().getTime());
+      if (covered) return covered;
+      throw outcome.err;
+    }
+    case "transient": {
+      const covered = fallback(r.deps.now().getTime());
+      if (covered) return covered;
+      // Claude Code remembers a 429 (and 401, 403) per bearer for about an hour, but not a 5xx: never relay Anthropic's 429.
+      const unavailable = json({ type: "error", error: { type: "api_error", message: "AIS gateway: usage is temporarily unavailable" } }, 503);
+      unavailable.headers.set(GATEWAY_ERROR_HEADER, "usage_unavailable");
+      return { res: unavailable, identity: member, cls };
+    }
+    case "passthrough":
+      return { res: new Response(outcome.body, { status: outcome.status, statusText: outcome.statusText, headers: new Headers(outcome.headers) }), identity: member, cls };
   }
-  if (res.status === 429 || res.status >= 500) {
-    await discard(res);
-    const covered = fallback();
-    if (covered) return covered;
-    // Claude Code remembers a 429 (and 401, 403) per bearer for about an hour, but not a 5xx: never relay Anthropic's 429.
-    const unavailable = json({ type: "error", error: { type: "api_error", message: "AIS gateway: usage is temporarily unavailable" } }, 503);
-    unavailable.headers.set(GATEWAY_ERROR_HEADER, "usage_unavailable");
-    return { res: unavailable, identity: member, cls };
-  }
-  return { res: relay(res, r.app.provider), identity: member, cls };
 }
 
 /** Reads a request body of at most `cap` bytes; undefined once the cap is passed (the rest is not read). */
