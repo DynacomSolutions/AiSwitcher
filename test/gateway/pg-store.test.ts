@@ -83,6 +83,8 @@ if (!url && process.env.CI && !optOut) {
       await sql`DROP TABLE IF EXISTS usage_readings CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_tools_daily CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_tools_state CASCADE`;
+      await sql`DROP TABLE IF EXISTS gateway_usage_projects_daily CASCADE`;
+      await sql`DROP TABLE IF EXISTS gateway_usage_projects_state CASCADE`;
       // The continuous aggregate depends on the hypertable, so it goes first.
       await sql`DROP MATERIALIZED VIEW IF EXISTS gateway_usage_15m CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage CASCADE`;

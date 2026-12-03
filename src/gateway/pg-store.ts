@@ -486,7 +486,10 @@ export class PgGatewayStore implements GatewayStore {
       tool_names: r.toolNames && r.toolNames.length > 0 ? JSON.stringify(r.toolNames) : null,
       tool_errors: r.toolErrors ?? null,
     }));
-    await this.sql`INSERT INTO gateway_usage ${this.sql(values)}`;
+    // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
+    for (let i = 0; i < values.length; i += 2000) {
+      await this.sql`INSERT INTO gateway_usage ${this.sql(values.slice(i, i + 2000))}`;
+    }
   }
 
   async usageBySession(since: Date, until?: Date, filter: SessionUsageFilter = {}): Promise<SessionIdentityUsageRow[]> {
