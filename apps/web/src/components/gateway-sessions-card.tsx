@@ -149,8 +149,6 @@ export function GatewaySessionsCard({
           />
         ) : (
           <>
-            {/* One line is always reserved: the archive answers after the ledger, and its note must not push the table down. */}
-            <p className="mb-2 min-h-8 text-xs text-muted-foreground md:min-h-4" data-slot="transcript-note">{note}</p>
             <TableFrame>
               {rows.map((s) => {
                 const ref = refs.get(s.sessionId) ?? null;
@@ -198,6 +196,8 @@ export function GatewaySessionsCard({
                 );
               })}
             </TableFrame>
+            {/* The archive answers after the ledger and its note has no length known in advance. It sits below the table, so it pushes no row. */}
+            {note ? <p className="mt-3 text-xs text-muted-foreground" data-slot="transcript-note">{note}</p> : null}
           </>
         )}
         {data && data.error === null && data.truncated ? (

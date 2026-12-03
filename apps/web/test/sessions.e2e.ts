@@ -177,6 +177,8 @@ beforeAll(async () => {
   await page.send("Runtime.enable");
   // Layout shift, summed as the browser reports it, from the first paint on.
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__cls = 0; new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) { window.__cls += e.value; (window.__shifts ??= []).push([Math.round(e.startTime), e.value, (e.sources ?? []).map((x) => (x.node?.nodeName ?? '?') + '.' + String(x.node?.className ?? '').slice(0, 40) + '#' + (x.node?.getAttribute?.('data-slot') ?? ''))]); } }).observe({ type: 'layout-shift', buffered: true });` });
+  // Top of the table head and of its first row, on every frame from the first paint (the gateway table is the first table).
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__tbl = []; (() => { const r = (v) => Math.round(v * 10) / 10; const f = () => { const m = document.querySelector('main'); const th = m?.querySelector('table thead th'); if (th) { const tr = m.querySelector('table tbody tr'); window.__tbl.push({ h: r(th.getBoundingClientRect().top), w: tr ? r(tr.getBoundingClientRect().top) : null, t: r(m.querySelector('h1')?.getBoundingClientRect().top ?? 0) }); } requestAnimationFrame(f); }; requestAnimationFrame(f); })();` });
   await setViewport(1440, 900, false);
 }, 120_000);
 
@@ -370,6 +372,43 @@ describe("Sessions page", () => {
     await waitFor("the archive address", 5_000, async () => (await search()).includes("archive="));
     expect(decodeURIComponent(await search())).toContain('["node-synthetic-1","claude","alpha","p","11111111-aaaa-4aaa-8aaa-000000000001",0]');
   }, 60_000);
+});
+
+describe("Sessions table holds its place when the archive answers late (live fault of 3 Dec 2026)", () => {
+  // Live shape: 22 gateway rows, the archive answers 2 s after the list, 6 of them are archived, and one node has not finished its import.
+  const ROWS = Array.from({ length: 22 }, (_, i) => session(`88888888-aaaa-4aaa-8aaa-0000000000${String(i).padStart(2, "0")}`, i % 3 ? "claude" : "codex", i % 3 ? "alpha" : "beta", i + 1, true));
+  const ARCH = Array.from({ length: 6 }, (_, i) => ({ node: "node-synthetic-1", tool: "claude", identity: "alpha", projectKey: "p", sessionId: `88888888-aaaa-4aaa-8aaa-0000000000${String(i * 3 + 1).padStart(2, "0")}`, generation: 0, bytes: 10, parts: 1, firstEventAt: null, lastEventAt: iso(i + 2), lastShippedAt: iso(i + 2), divergedGenerations: 0, ledger: null }));
+  const NODES = [
+    { node: "node-synthetic-1", filesTotal: 24916, filesShipped: 2995, bytesTotal: 600000, bytesShipped: 70000, filesDiverged: 0, failures: 0, lastShipAt: iso(1), lastScanAt: iso(1), lastError: null, importComplete: false, importLabel: "import 2995 of 24916 files" },
+    { node: "node-synthetic-2", filesTotal: 6, filesShipped: 6, bytesTotal: 60, bytesShipped: 60, filesDiverged: 0, failures: 0, lastShipAt: iso(1), lastScanAt: iso(1), lastError: null, importComplete: true, importLabel: null },
+  ];
+  for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {
+    test(`at ${width} px the table head and the first row move at most 1 px from the first paint`, async () => {
+      await setViewport(width, height, mobile);
+      sessionsSource = "store"; gatewayDelayMs = 500; archiveDelayMs = 2_500;
+      archiveSessions = ARCH; archiveNodes = NODES; gatewayRowsOut = ROWS;
+      await page.send("Page.navigate", { url: `${base}/api/status` });
+      await sleep(200);
+      await page.eval("sessionStorage.clear()");
+      try {
+        await page.send("Page.navigate", { url: `${base}/sessions` });
+        await waitFor("the table", 20_000, async () => (await gatewayRows()) >= 22);
+        await waitFor("the archive note", 15_000, async () => (await mainText()).includes("sessions are in the transcript archive"));
+        await sleep(1_000);
+        const frames = await page.eval<{ h: number; w: number | null; t: number }[]>("window.__tbl");
+        const spread = (v: number[]) => (v.length ? Math.max(...v) - Math.min(...v) : NaN);
+        const head = frames.map((f) => f.h);
+        const first = frames.map((f) => f.w).filter((v): v is number => v !== null);
+        console.log(`sessions ${width}px: frames ${frames.length}, title ${spread(frames.map((f) => f.t))}, head ${Math.min(...head)}..${Math.max(...head)}, first row ${Math.min(...first)}..${Math.max(...first)}`);
+        await shot(`sessions-late-archive-${width}.png`);
+        expect(frames.length).toBeGreaterThan(10);
+        expect(spread(head), "table head top").toBeLessThanOrEqual(1);
+        expect(spread(first), "first row top").toBeLessThanOrEqual(1);
+      } finally {
+        sessionsSource = undefined; gatewayDelayMs = 0; archiveDelayMs = 0; archiveNodes = []; archiveSessions = []; gatewayRowsOut = undefined;
+      }
+    }, 90_000);
+  }
 });
 
 describe("Sessions page in a cluster console (the archive is the only transcript source)", () => {

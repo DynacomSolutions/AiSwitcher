@@ -9,8 +9,8 @@
 // A frame recorder samples the top of the filter bar and of the tab row on every frame from the first paint on.
 // Both must stay within 1 px from the first frame to the last, at 360, 390 and 1440 px, on every tab.
 // A second block covers the four table pages (Projects, Repos, Orgs, Top consumers) in two data shapes (the live shape: one
-// unlabelled row; and 20 labelled rows): the top of the card content, the top and the column left edges of the table header and the top of the ledger note
-// move at most 1 px from the first frame they exist, and the cumulative layout-shift score of the page load stays under 0.005.
+// unlabelled row; and 20 labelled rows): the top of the card content, the top and the column left edges of the table header and the top of the first row
+// move at most 1 px from the first frame they exist (third shape "long": long digits and a long note, the live fault of 3 Dec 2026), and the cumulative layout-shift score of the page load stays under 0.005.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -42,6 +42,8 @@ const REGISTRIES = [
 ];
 
 const DAYS = 45;
+/** The cost of each cube row. The long shape uses a large value so the "Covers" line carries long digits, as live. */
+let cubeCost = 1.25;
 function cube(): UsageSeriesResponse {
   const rows: { day: number; provider: string; identity: string; app: string; model: string }[] = [];
   for (let d = 0; d < DAYS; d++) for (const id of IDENTITIES) for (const m of MODELS) rows.push({ day: d, provider: id.provider, identity: id.name, app: APPS[d % APPS.length]!, model: m });
@@ -55,7 +57,7 @@ function cube(): UsageSeriesResponse {
     columns: {
       day: rows.map((r) => r.day), provider: rows.map((r) => PROVIDERS.indexOf(r.provider)), identity: rows.map((r) => dict.identity.indexOf(r.identity)), pool: rows.map(() => -1),
       app: rows.map((r) => APPS.indexOf(r.app)), consumer: rows.map(() => -1), model: rows.map((r) => MODELS.indexOf(r.model)), source: rows.map(() => 0), costKind: rows.map(() => 0),
-      input: rows.map(() => 1_000_000), output: rows.map(() => 200_000), cacheRead: rows.map(() => 5_000_000), cacheWrite: rows.map(() => 300_000), reasoning: rows.map(() => 0), messages: rows.map(() => 12), cost: rows.map(() => 1.25),
+      input: rows.map(() => 1_000_000), output: rows.map(() => 200_000), cacheRead: rows.map(() => 5_000_000), cacheWrite: rows.map(() => 300_000), reasoning: rows.map(() => 0), messages: rows.map(() => 12), cost: rows.map(() => cubeCost),
     },
     errors: [],
   };
@@ -75,9 +77,14 @@ function usageDoc(): UsageResponse {
 
 const PROJECT_LABELS = Array.from({ length: 30 }, (_, i) => `synthetic-org-${i % 6}/synthetic-repo-${i}`);
 /** legacy: 30 labelled rows (first block). live: the live console, one unlabelled row and no project data start. many: 20 labelled rows. */
-type Shape = "legacy" | "live" | "many";
+type Shape = "legacy" | "live" | "many" | "long";
 let shape: Shape = "legacy";
-function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; projectDataFrom?: string } {
+function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; projectDataFrom?: string; truncatedBefore?: string } {
+  if (shape === "long") {
+    // The live shape that broke the reserved height: one unlabelled row (the 573 ledger rows folded into it), a catching-up rollup, a cut-off date and unpriced requests, so the note and the "Covers" line wrap to the most lines on a phone.
+    const row = { path: "", project: "", source: "ledger", provider: "anthropic", identity: IDENTITIES[0]!.name, tool: "claude", date: dayKey(0), cost: 123_456.78, input: 90_000, output: 4_000, cacheRead: 0, cacheWrite: 0, messages: 40, lastMs: NOW - 3_600_000, unpriced: 1_234_567 } as UsageProjectRow;
+    return { rows: [row], generatedAt: iso(0), source: "gateway-ledger", complete: false, truncatedBefore: dayKey(40) };
+  }
   if (shape === "live") {
     const row = { path: "", project: "", source: "ledger", provider: "anthropic", identity: IDENTITIES[0]!.name, tool: "claude", date: dayKey(0), cost: 12.5, input: 90_000, output: 4_000, cacheRead: 0, cacheWrite: 0, messages: 40, lastMs: NOW - 3_600_000 } as UsageProjectRow;
     return { rows: [row], generatedAt: iso(0), source: "gateway-ledger", complete: true };
@@ -187,7 +194,7 @@ const TABLE_RECORDER = `(() => { window.__tab = []; window.__ls = 0;
   try { new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) window.__ls += e.value; }).observe({ type: 'layout-shift', buffered: true }); } catch (e) {}
   const r = (v) => Math.round(v * 10) / 10;
   const f = () => { const m = document.querySelector('main'); if (m) { const th = [...m.querySelectorAll('table thead th')]; const note = m.querySelector('[data-testid=projects-ledger-note]');
-    if (th.length > 0 || note || m.querySelector('[data-slot=card-content]')) window.__tab.push({ c: (() => { const c = m.querySelectorAll('[data-slot=card-content]'); return c.length ? r(c[c.length - 1].getBoundingClientRect().top) : null; })(), h: th.length ? r(th[0].getBoundingClientRect().top) : null, x: th.map((e) => r(e.getBoundingClientRect().left)), n: note ? r(note.getBoundingClientRect().top) : null }); }
+    if (th.length > 0 || note || m.querySelector('[data-slot=card-content]')) window.__tab.push({ c: (() => { const c = m.querySelectorAll('[data-slot=card-content]'); return c.length ? r(c[c.length - 1].getBoundingClientRect().top) : null; })(), h: th.length ? r(th[0].getBoundingClientRect().top) : null, w: (() => { const tr = m.querySelector('table tbody tr'); return tr ? r(tr.getBoundingClientRect().top) : null; })(), x: th.map((e) => r(e.getBoundingClientRect().left)), n: note ? r(note.getBoundingClientRect().top) : null }); }
     requestAnimationFrame(f); };
   requestAnimationFrame(f); })();`;
 
@@ -268,7 +275,7 @@ describe("Usage and Breakdown hold the title, the filter bar and the tab row whi
   }
 });
 
-type TabFrame = { c: number | null; h: number | null; x: number[]; n: number | null };
+type TabFrame = { c: number | null; h: number | null; w: number | null; x: number[]; n: number | null };
 
 const TABLE_ROUTES: { path: string; needs: string[]; note: boolean }[] = [
   { path: "/usage/projects", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"], note: true },
@@ -278,11 +285,12 @@ const TABLE_ROUTES: { path: string; needs: string[]; note: boolean }[] = [
 ];
 
 describe("the table pages hold the table header, its columns and the note while data arrives", () => {
-  for (const kind of ["live", "many"] as const) {
+  for (const kind of ["live", "many", "long"] as const) {
     for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {
       for (const route of TABLE_ROUTES) {
         test(`${kind} shape, ${width} px ${route.path}: header and note move at most 1 px, layout shift under 0.005`, async () => {
           shape = kind;
+          cubeCost = kind === "long" ? 1_234.56 : 1.25;
           await setViewport(width, height, mobile);
           answered.clear();
           await page.send("Page.navigate", { url: `${base}${route.path}` });
@@ -299,6 +307,7 @@ describe("the table pages hold the table header, its columns and the note while 
             return Math.max(...v) - Math.min(...v);
           });
           const content = frames.map((f) => f.c).filter((v): v is number => v !== null);
+          const firstRows = frames.map((f) => f.w).filter((v): v is number => v !== null);
           const notes = frames.map((f) => f.n).filter((v): v is number => v !== null);
           const spread = (v: number[]) => (v.length === 0 ? NaN : Math.max(...v) - Math.min(...v));
           console.log(`${kind} ${width}px ${route.path}: card content ${Math.min(...content)}..${Math.max(...content)}, header top ${Math.min(...tops)}..${Math.max(...tops)}, columns spread ${Math.max(...colSpread).toFixed(1)}, note ${notes.length ? `${Math.min(...notes)}..${Math.max(...notes)}` : "none"}, layout shift ${shift.toFixed(4)}`);
@@ -307,10 +316,8 @@ describe("the table pages hold the table header, its columns and the note while 
           expect(spread(content), "top of the table card content (skeleton or table)").toBeLessThanOrEqual(1);
           expect(spread(tops), "table header top").toBeLessThanOrEqual(1);
           expect(Math.max(...colSpread), "table header column left edges").toBeLessThanOrEqual(1);
-          if (route.note) {
-            expect(notes.length).toBeGreaterThan(0);
-            expect(spread(notes), "ledger note top").toBeLessThanOrEqual(1);
-          }
+          expect(spread(firstRows), "first row top").toBeLessThanOrEqual(1);
+          if (route.note) expect(notes.length, "the note shows once the answer is in").toBeGreaterThan(0);
           expect(shift, "cumulative layout shift").toBeLessThan(0.005);
         }, 90_000);
       }
