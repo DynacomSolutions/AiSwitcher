@@ -13,6 +13,7 @@ import { usePricingQuery } from "@/hooks/queries";
 import { relTime } from "@/lib/format";
 import {
   applyUsedFilter,
+  providerChipCounts,
   DEFAULT_PRICING_QUERY,
   effectiveUsedOnly,
   filterAndSortPricingRows,
@@ -180,13 +181,8 @@ export function PricingPage() {
   }, [baseRows]);
   const baseProviders = useMemo(() => (data ? data.providers.filter((p) => baseRows.some((r) => r.provider === p)) : []), [data, baseRows]);
 
-  const providerCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const row of baseRows) {
-      counts.set(row.provider, (counts.get(row.provider) ?? 0) + 1);
-    }
-    return counts;
-  }, [baseRows]);
+  const chipCounts = useMemo(() => providerChipCounts(data?.models ?? [], query.usedOnly), [data, query.usedOnly]);
+  const providerCounts = chipCounts.byProvider;
 
   const rows = useMemo(
     () => (data ? filterAndSortPricingRows(data.models, query) : []),
@@ -243,7 +239,7 @@ export function PricingPage() {
               onClick={() => updateQuery({ provider: [], unpriced: false })}
             >
               All
-              <span className="ml-1 opacity-70 tabular-nums">{data.models.length}</span>
+              <span className="ml-1 opacity-70 tabular-nums">{chipCounts.all}</span>
             </Button>
             {baseProviders.map((provider) => {
               const active = query.provider.includes(provider);
