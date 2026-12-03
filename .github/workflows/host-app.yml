@@ -31,11 +31,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: .bun-version
+      - name: Fetch commit history for diff selection
+        if: github.event_name == 'pull_request' && inputs.production != true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --no-tags --filter=blob:none --unshallow
+          fi
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            if [ -n "$sha" ] && ! [[ "$sha" =~ ^0+$ ]] && ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --filter=blob:none origin "$sha" || true
+            fi
+          done
       - id: paths
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -52,7 +66,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
@@ -62,6 +76,14 @@ jobs:
       - run: bun run lint
       - name: Check privacy across incoming commits
         run: |
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --no-tags --filter=blob:none --unshallow
+          fi
+          for sha in "$PRIVACY_BASE_SHA" "$PRIVACY_HEAD_SHA"; do
+            if [ -n "$sha" ] && ! [[ "$sha" =~ ^0+$ ]] && ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --filter=blob:none origin "$sha" || true
+            fi
+          done
           if [ -z "$PRIVACY_BASE_SHA" ]; then
             PRIVACY_BASE_SHA="$(git rev-parse "$PRIVACY_HEAD_SHA^")"
             export PRIVACY_BASE_SHA
