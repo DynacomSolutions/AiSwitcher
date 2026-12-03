@@ -2500,6 +2500,33 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
   read (contract test in `test/gateway/store-contract.ts`); the Postgres tests (rollup = raw sums, idempotent re-run, catch-up, late rows, lock
   held by another replica, zone swap, truncation order, failed requests, DST day) are in `test/gateway/pg-store.test.ts` and need
   `AIS_GATEWAY_TEST_DATABASE_URL`. Cluster config owed (not in this repo): set `AIS_USAGE_DAY_ZONE` on the gateway pods to the console's usage zone.
+
+**Project label and the daily project rollup (3 Dec 2026, owner decision: the Usage tabs Projects, Repos and Orgs read the gateway database).**
+The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing depends on the host collector or `ais-usage-snapshot.service`
+(which stays for host CLI use).
+- *Signal.* The request header `X-AIS-Project: <org>/<repo>`. The wrappers build it at launch from the git remote of the working folder
+  (plain file reads, `src/shared/git-remote.ts`, `src/shared/project-label.ts`): 2 to 4 segments of `[A-Za-z0-9._-]`, each at most 100 characters,
+  no segment starts with a dot. No host, no path, no home folder. A parent (an agent pod) may set `AIS_PROJECT_LABEL=<org>/<repo>` instead (same
+  check). The header goes ONLY on gateway traffic, never to a provider directly: Claude gets it through `ANTHROPIC_CUSTOM_HEADERS` when the
+  folder is gateway-routed (`isGatewayRoutedDir`), Codex through `-c model_providers.ais-gateway.env_http_headers={"X-AIS-Project"="AIS_PROJECT_LABEL"}`
+  plus the env var, only when the folder's `config.toml` already has the `ais-gateway` provider table and no `env_http_headers` of its own (a
+  dotted key with a quoted segment does not work in Codex 0.169, the inline table does; a Codex folder on the built-in provider with
+  `chatgpt_base_url` has no hook). Other tools (grok, kimi, zai, pi, opencode, agy) send nothing yet. Both captures were proved with a loopback
+  server (Claude Code 2.1.326, Codex 0.169.0). Claude's own `settings.json` `env` would override the wrapper value (the row then has no project).
+- *Gateway.* `app.ts` reads the header with `validProjectLabel` (a value of another shape is dropped, never stored, never logged) into
+  `gateway_usage.project` (nullable, migration 0036, no index) and strips the header from the upstream request (`upstreamHeaders`).
+- *Rollup.* `src/gateway/projects-rollup-pg.ts`, the same pattern as the tool rollup and the same 5 minute leader tick (`serve.ts`): own
+  advisory lock key (`PROJECTS_ROLLUP_LOCK_KEY`), zone-keyed rows and state (`gateway_usage_projects_daily`, `gateway_usage_projects_state`),
+  whole days replaced in one transaction, `statement_timeout` and `lock_timeout` per chunk, a pass that loses the lock reports `skipped` and the
+  tick runs again, a zone served only when complete. Only served requests (`status = ok`) count. `est_cost_usd` is the sum of known costs and
+  `unpriced_requests` counts requests with tokens and no price: a missing price is never a zero cost.
+- *Backfill.* None. Old rows have `project` NULL and fall under the empty project, shown as "(no project reported)". `project_data_from` is
+  the first day with a reported project, and the tabs say "Project data starts on <day>".
+- *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway
+  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file.
+- *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
+  entrypoint are in another repository; `AIS_PROJECT_LABEL` is the optional explicit hook there. Tests: `test/gateway/project-ledger.test.ts`,
+  the Postgres block "daily project rollup" in `test/gateway/pg-store.test.ts` (needs `AIS_GATEWAY_TEST_DATABASE_URL`), `test/shared/project-label.test.ts`.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.

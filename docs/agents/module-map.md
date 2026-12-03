@@ -131,6 +131,8 @@ src/
                           resets a database still owned by a live process
     launch-desktop.ts       best-effort --desktop launch (see below); also mirrors
                           extraEnvVarNames for tools (zai) that need more than one
+    git-remote.ts, project-label.ts   plain-file git remote of a folder and the `org/repo` project label a launch
+                          reports to the gateway (X-AIS-Project; Claude env, Codex -c; see gateway.md)
     run-wrapper.ts          wires the above together; shared by all eight proxy entrypoints;
                           also mirrors ToolConfig.extraEnvVarNames onto the spawned
                           child alongside the primary envVarName
@@ -411,7 +413,9 @@ src/
                                revision; reads rollup files only, never scans
       (ledger source of the series, no collector: src/gateway/tools-rollup.ts attribution of ledger rows to tools,
                                tools-rollup-pg.ts pod-side daily rollup + reader, migration 0033_usage_tools_daily.sql,
-                               src/server/gateway-tools.ts admin loader, src/server/breakdown-ledger.ts series builder)
+                               src/server/gateway-tools.ts admin loader, src/server/breakdown-ledger.ts series builder;
+                               the Projects, Repos and Orgs tabs likewise: src/gateway/projects-rollup-pg.ts, migration
+                               0036_usage_projects_daily.sql, src/server/gateway-projects.ts loader and row mapping)
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked
