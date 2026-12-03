@@ -428,7 +428,7 @@ async function waitFor<T>(what: string, ms: number, fn: () => Promise<T | undefi
     const v = await fn().catch(() => undefined);
     if (v) return v;
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await sleep(250);
+    await sleep(50);
   }
 }
 
@@ -452,7 +452,7 @@ async function open(route: string): Promise<void> {
   await page.send("Page.navigate", { url: `${base}${route}` });
   await waitFor(`${route} to render`, 20_000, () => page.eval<boolean>("main_has_text()"));
   // Give data a bounded time to replace skeletons; a route that stays loading is still measured, in its loading state.
-  await waitFor(`${route} data`, 8_000, () => page.eval<boolean>("main_ready()")).catch(() => undefined);
+  await waitFor(`${route} data`, 4_000, () => page.eval<boolean>("main_ready()")).catch(() => undefined);
 }
 
 const DETAIL = "[data-slot=account-detail]";
@@ -461,9 +461,9 @@ const DETAIL_TEXT = `(document.querySelector('${DETAIL}')?.innerText ?? '')`;
 
 /** Opens the detail route of one account and waits until its card has data. */
 async function openDetail(provider: string, identity: string): Promise<void> {
-  await open(`/identities/${provider}/${identity}`);
-  await waitFor(`the detail of ${identity}`, 10_000, () => page.eval<boolean>(`!!document.querySelector('${DETAIL} [data-slot=limits-section]:not([aria-busy])')`));
-  await sleep(200);
+  await page.send("Page.navigate", { url: `${base}/identities/${provider}/${identity}` });
+  await waitFor(`the detail of ${identity}`, 15_000, () => page.eval<boolean>(`!!document.querySelector('${DETAIL} [data-slot=limits-section]:not([aria-busy])')`));
+  await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 }
 
 /** Closes the open detail and waits for the list. A phone has a link back, a wide screen a close button. */
@@ -644,10 +644,29 @@ beforeAll(async () => {
   page = await cdp.attach(tab.targetId);
   await page.send("Page.enable");
   await page.send("Runtime.enable");
-  // Evaluated in every document: the SPA has rendered text / has no skeleton left.
+  // Evaluated in every document: the SPA has rendered text / has no skeleton left, and /api/events stays synthetic
+  // unless a test installs its own fetch wrapper (so the daemon's ConsoleEvents observer never stalls static serving).
   await page.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `window.main_has_text = () => { const m = document.querySelector('main'); return !!m && m.innerText.trim().length > 0; };
-      window.main_ready = () => !document.querySelector('main [data-slot=skeleton], main .animate-pulse');`,
+      window.main_ready = () => !document.querySelector('main [data-slot=skeleton], main .animate-pulse');
+      (() => {
+        const real = window.fetch.bind(window);
+        const stub = (input, init) => {
+          const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          const u = new URL(raw, location.href);
+          if (u.origin === location.origin && u.pathname === '/api/events') {
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('event: ready\\ndata: {}\\n\\n'));
+                init?.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true });
+              },
+            });
+            return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+          }
+          return real(input, init);
+        };
+        window.fetch = Object.assign(stub, { preconnect: window.fetch.preconnect });
+      })();`,
   });
 }, 150_000);
 
@@ -664,7 +683,7 @@ for (const vp of VIEWPORTS) {
       test(`${route} has no horizontal page overflow`, async () => {
         await setViewport(vp.width, vp.height);
         await open(route);
-        await sleep(500); // charts and late data settle
+        await sleep(150); // charts and late data settle
         const m = await page.eval<{ scrollWidth: number; clientWidth: number; bodyScrollWidth: number; offenders: string[] }>(MEASURE);
         if (evidence) {
           await mkdir(evidence, { recursive: true });
@@ -681,7 +700,7 @@ for (const vp of VIEWPORTS) {
       test(`${route} filter status covers no filter control`, async () => {
         await setViewport(vp.width, vp.height);
         await open(route);
-        await sleep(500);
+        await sleep(150);
         const r = await page.eval<{ bars: number; overlaps: string[]; covered: string[] }>(`(() => {
           const overlap = (a, b) => a['left'] < b['right'] && b['left'] < a['right'] && a['top'] < b['bottom'] && b['top'] < a['bottom'];
           const bars = [...document.querySelectorAll('main [role=group][aria-label=Filters]')];

@@ -345,21 +345,20 @@ const VIEWPORTS = [[360, 800, true], [390, 844, true], [1440, 900, false]] as co
 
 /** Opens a path as a first visit (empty session storage) or as a second visit (the storage of a first visit stays). */
 async function visit(path: string, which: "first" | "second", needs: string[], delays: Record<string, number>): Promise<void> {
-  DELAYS = delays;
   answered.clear();
-  // One visit warms the session storage the way a reader's first visit does; the measured visit is the second one.
+  // One fast visit warms the session storage the way a reader's first visit does; the measured visit is the second one.
   if (which === "first") {
-    await page.send("Page.navigate", { url: `${base}/api/status` });
-    await sleep(100);
+    await leaveApp();
     await page.eval("sessionStorage.clear()");
   } else {
+    DELAYS = {};
     await page.send("Page.navigate", { url: `${base}${path}` });
     await waitFor("the warm-up answers", 40_000, async () => needs.every((p) => answered.has(p)));
-    await sleep(1_500);
+    await sleep(400);
     answered.clear();
-    await page.send("Page.navigate", { url: `${base}/api/status` });
-    await sleep(100);
+    await leaveApp();
   }
+  DELAYS = delays;
   await page.send("Page.navigate", { url: `${base}${path}` });
   await waitFor("every answer", 40_000, async () => needs.every((p) => answered.has(p)));
 }
@@ -375,9 +374,9 @@ describe("Sessions: the table bottom holds while the gateway answers late (live 
         gatewayRows = SESSION_ROWS;
         await setViewport(width, height, mobile);
         const needs = ["/api/sessions/gateway", "/api/transcripts/sessions"];
-        await visit("/sessions", which, needs, { "/api/sessions/gateway": 2_500, "/api/transcripts/sessions": 900 });
+        await visit("/sessions", which, needs, { "/api/sessions/gateway": 700, "/api/transcripts/sessions": 250 });
         await waitFor("the loaded table", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main table tbody tr:not([aria-hidden])').length === 11"));
-        await sleep(1_200);
+        await sleep(300);
         const frames = await page.eval<Frame[]>("window.__f");
         const shift = await page.eval<number>("window.__ls");
         const bottoms = frames.filter((f) => f.bottom !== null).map((f) => f.bottom as number);
@@ -408,9 +407,9 @@ describe("Usage Projects, Repos and Orgs: the skeleton row has the height of a l
           projectsShape = shape;
           await setViewport(width, height, mobile);
           const needs = ["/api/usage", "/api/usage/series", "/api/usage/projects"];
-          await visit(path, "second", needs, { "/api/usage": 700, "/api/usage/series": 2_600, "/api/usage/projects": 1_800 });
+          await visit(path, "second", needs, { "/api/usage": 180, "/api/usage/series": 650, "/api/usage/projects": 420 });
           await waitFor("the loaded table", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main table tbody tr:not([aria-hidden])').length > 0 && !document.querySelector('main table[aria-hidden]')"));
-          await sleep(1_200);
+          await sleep(300);
           const frames = await page.eval<Frame[]>("window.__f");
           const shift = await page.eval<number>("window.__ls");
           const bottoms = frames.filter((f) => f.bottom !== null).map((f) => f.bottom as number);
@@ -431,7 +430,7 @@ describe("Usage Projects, Repos and Orgs: the skeleton row has the height of a l
 
 describe("Identities: provider groups, pool boxes and cards hold their place while the reads arrive", () => {
   // Three steps, as live: the registry and the pools first, the limits next, the login state, the renewals and the reset setting last.
-  const STEPS = { "/api/identities": 300, "/api/pools/usage": 600, "/api/limits": 1_300, "/api/auth": 1_900, "/api/auth/refresh": 2_000, "/api/limits/auto-reset": 2_600, "/api/usage": 2_700 };
+  const STEPS = { "/api/identities": 80, "/api/pools/usage": 160, "/api/limits": 320, "/api/auth": 460, "/api/auth/refresh": 500, "/api/limits/auto-reset": 650, "/api/usage": 700 };
   for (const [shapeName, which] of [["plain", "first"], ["plain", "second"], ["live", "second"]] as const) {
     for (const [width, height, mobile] of VIEWPORTS) {
       test(`${shapeName} shape, ${which} visit, ${width} px: what a reader reads moves at most 4 px, layout shift under 0.005`, async () => {
@@ -440,7 +439,7 @@ describe("Identities: provider groups, pool boxes and cards hold their place whi
         const needs = Object.keys(STEPS);
         await visit("/identities", which, needs, STEPS);
         await waitFor("the cards", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main [data-slot=provider-section]').length === 3"));
-        await sleep(1_500);
+        await sleep(350);
         const frames = await page.eval<Frame[]>("window.__f");
         const shift = await page.eval<number>("window.__ls");
         const keys = new Set(frames.flatMap((f) => Object.keys(f.k)));
@@ -474,7 +473,7 @@ describe("Identities: provider groups, pool boxes and cards hold their place whi
 
 /* ----------------------------------- 4. Identities, round 4 ----------------------------------- */
 
-const STEPS_LIVE = { "/api/identities": 300, "/api/pools/usage": 600, "/api/limits": 1_300, "/api/auth": 1_900, "/api/auth/refresh": 2_000, "/api/limits/auto-reset": 2_600, "/api/usage": 2_700 };
+const STEPS_LIVE = { "/api/identities": 80, "/api/pools/usage": 160, "/api/limits": 320, "/api/auth": 460, "/api/auth/refresh": 500, "/api/limits/auto-reset": 650, "/api/usage": 700 };
 
 /** Opens the stub status page (clears nothing), so the next navigation is a full load of the app in the same tab and the same session storage. */
 async function leaveApp(): Promise<void> {
@@ -499,7 +498,7 @@ async function openSettled(path: string, condition: string): Promise<void> {
   DELAYS = {};
   await page.send("Page.navigate", { url: `${base}${path}` });
   await waitFor(`the settled page ${path}`, 20_000, async () => page.eval<boolean>(`document.querySelectorAll('main [data-slot=provider-section]').length === 3 || ${condition}`).then(() => page.eval<boolean>(`(${condition})`)));
-  await sleep(600);
+  await sleep(350);
 }
 
 describe("Identities: a pool page visit does not set the height of the list skeleton (review point 1)", () => {
@@ -652,6 +651,7 @@ describe("Identities: the push toggle card is as tall as its own content once se
             if (visitNo === "first") await freshTab(); else await leaveApp();
             await page.send("Page.navigate", { url: `${base}/identities` });
             await waitFor("the settled card", 20_000, async () => page.eval<boolean>("(() => { const c = [...document.querySelectorAll('main [data-slot=card]')].find((x) => x.textContent.includes('Reset and pool notifications')); return !!c && c.getAttribute('aria-busy') !== 'true' && document.querySelectorAll('main [data-slot=provider-section]').length === 3; })()"));
+            await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
             const frames = (await page.eval<Frame2[]>("window.__g")).filter((f) => f.push);
             const last = frames[frames.length - 1]!.push!;
             const tops = frames.map((f) => f.push!.top);

@@ -212,15 +212,23 @@ jobs:
       - name: Check the build output
         run: test -f apps/chrome-extension/dist/manifest.json
 
-  # Builds the WebUI and loads every route in real Chromium at phone widths (apps/web/test/mobile-layout.e2e.ts).
+  # Builds the WebUI and runs the eight E2E suites in real Chromium across three duration-balanced shards.
   web:
+    name: web (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
-    # The eight e2e files take about 30 minutes in total on a hosted runner (331 tests: the run of 3 Dec 2026 ended at 1788 s, with every
-    # test passing, and the 30 minute limit cancelled the job at 1800 s). 50 minutes leaves room for a slower runner.
-    # A hung test fails by its own timeouts first.
-    timeout-minutes: 50
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: mobile-layout
+            tests: ./apps/web/test/mobile-layout.e2e.ts
+          - shard: usage-and-auth
+            tests: ./apps/web/test/usage-layout.e2e.ts ./apps/web/test/auth-page.e2e.ts
+          - shard: skeleton-and-views
+            tests: ./apps/web/test/skeleton-shift.e2e.ts ./apps/web/test/live-faults.e2e.ts ./apps/web/test/reset-log.e2e.ts ./apps/web/test/breakdown.e2e.ts ./apps/web/test/models.e2e.ts
     steps:
       - uses: actions/checkout@v4
 
@@ -238,10 +246,11 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      - name: Mobile layout (360 and 390 px, every route)
+      - name: Run WebUI E2E (${{ matrix.shard }})
         env:
           AIS_E2E_CHROMIUM: /usr/bin/google-chrome
-        run: bun run test:e2e:web
+          E2E_TESTS: ${{ matrix.tests }}
+        run: bun test $E2E_TESTS
 
   # AIS console image (ais-console-image.yml). Runs only when a changed file is read by the
   # Dockerfile (scripts/ci/affected.ts, IMAGE_PREFIXES). A pull request builds, audits and

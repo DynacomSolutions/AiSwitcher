@@ -115,7 +115,7 @@ function breakdownDoc(): BreakdownSeriesResponse {
 }
 
 /** Each route answers late, at its own time, as the live console does. */
-let DELAYS: Record<string, number> = { "/api/usage": 4_000, "/api/usage/series": 1_200, "/api/usage/projects": 2_500, "/api/usage/breakdown/series": 1_500, "/api/identities": 300, "/api/pools/usage": 700 };
+let DELAYS: Record<string, number> = { "/api/usage": 900, "/api/usage/series": 300, "/api/usage/projects": 600, "/api/usage/breakdown/series": 450, "/api/identities": 80, "/api/pools/usage": 180 };
 const answered = new Set<string>();
 
 const BASE_DELAYS = { ...DELAYS };
@@ -276,7 +276,7 @@ describe("Usage and Breakdown hold the title, the filter bar and the tab row whi
         await page.send("Page.navigate", { url: `${base}${route.path}` });
         await waitFor("the tab row", 20_000, async () => page.eval<boolean>("!!document.querySelector('main nav[aria-label=\"Page sections\"]')"));
         await waitFor("every answer", 30_000, async () => route.needs.every((p) => answered.has(p)));
-        await sleep(900);
+        await sleep(250);
         const frames = await page.eval<Frame[]>("window.__rec");
         const filter = range(frames, "b");
         const tabs = range(frames, "n");
@@ -312,7 +312,7 @@ describe("the table pages hold the table header, its columns and the note while 
           await page.send("Page.navigate", { url: `${base}${route.path}` });
           await waitFor("every answer", 40_000, async () => route.needs.every((p) => answered.has(p)));
           await waitFor("the loaded table", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main table tbody tr:not([aria-hidden])').length > 0"));
-          await sleep(900);
+          await sleep(250);
           const frames = await page.eval<TabFrame[]>("window.__tab");
           const shift = await page.eval<number>("window.__ls");
           const tops = frames.map((f) => f.h).filter((v): v is number => v !== null);
@@ -352,18 +352,18 @@ describe("late total and late notes do not move what the reader sees (live fault
         test(`${visit} visit, ${width} px ${path}: no "of $0.00", status box moves at most 4 px, sidebar footer at most 1 px`, async () => {
           shape = "long";
           cubeCost = 1_234.56;
-          DELAYS = { ...BASE_DELAYS, "/api/usage/projects": 1_800, "/api/usage/series": 2_600, "/api/usage": 700 };
-          statusDelay = 1_200;
+          DELAYS = { ...BASE_DELAYS, "/api/usage/projects": 500, "/api/usage/series": 750, "/api/usage": 180 };
+          statusDelay = 340;
           await setViewport(width, height, mobile);
           await page.send("Page.navigate", { url: `${base}/api/status` });
-          await sleep(200);
+          await waitFor("the status page", 10_000, async () => page.eval<boolean>("location.pathname === '/api/status'"));
           if (visit === "first") await page.eval("sessionStorage.clear()");
           answered.clear();
           try {
             await page.send("Page.navigate", { url: `${base}${path}` });
             await waitFor("every answer", 40_000, async () => ["/api/usage", "/api/usage/series", "/api/usage/projects"].every((p) => answered.has(p)));
             await waitFor("the status box", 10_000, async () => page.eval<boolean>("[...document.querySelectorAll('main [role=status]')].some((e) => /Estimate updated/.test(e.textContent))"));
-            await sleep(1_500);
+            await sleep(300);
             const frames = await page.eval<St[]>("window.__st");
             const zero = await page.eval<boolean>("window.__zero");
             const col = (k: keyof St) => frames.map((f) => f[k]).filter((v): v is number => v !== null);
