@@ -13,6 +13,8 @@ export interface TranscriptRoutesDeps {
   /** Test seam: a ready archive (null means none). */
   archive?: TranscriptArchive | null;
   env?: Record<string, string | undefined>;
+  /** Test seam: the read deadline in ms for every route (default 6 s for lists, 12 s for a transcript). */
+  deadlineMs?: number;
 }
 
 const SAFE = /^[^\u0000-\u001f\u007f]{1,256}$/;
@@ -48,17 +50,54 @@ const intParam = (c: Query, name: string, fallback: number, min: number, max: nu
   return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback;
 };
 
+/** The archive of this process (settings or test seam), or undefined when the reader settings are missing. */
+export function archiveOf(deps: TranscriptRoutesDeps = {}): TranscriptArchive | undefined {
+  return deps.archive !== undefined ? (deps.archive ?? undefined) : archiveFromEnv(deps.env ?? process.env);
+}
+
+/** The names of the reader settings that are missing (never values). */
+export function archiveMissing(deps: TranscriptRoutesDeps = {}): string[] {
+  return missingReaderSettings(deps.env ?? process.env);
+}
+
+/** The longest a console archive route waits for the index and the object store. A pod route answers in seconds. */
+export const ARCHIVE_LIST_DEADLINE_MS = 6_000;
+export const ARCHIVE_TRANSCRIPT_DEADLINE_MS = 12_000;
+
+/**
+ * Ends a wait with a 504 after `ms` and aborts the work: `work` gets an AbortSignal that fires at the deadline, so an object store read
+ * stops at the deadline and frees its socket and buffers. A plain promise is accepted too (it is only dropped).
+ */
+export async function withDeadline<T>(work: Promise<T> | ((signal: AbortSignal) => Promise<T>), ms: number, what: string): Promise<T> {
+  const controller = new AbortController();
+  const running = typeof work === "function" ? work(controller.signal) : work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new HttpError(504, `${what} did not answer in ${Math.round(ms / 1000)} s`));
+    }, ms);
+  });
+  try {
+    return await Promise.race([running, late]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    // A late rejection of the dropped work must not become an unhandled rejection.
+    running.catch(() => undefined);
+  }
+}
+
 export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps = {}): void {
   const env = (): Record<string, string | undefined> => deps.env ?? process.env;
-  const get = (): TranscriptArchive | undefined => (deps.archive !== undefined ? (deps.archive ?? undefined) : archiveFromEnv(env()));
+  const get = (): TranscriptArchive | undefined => archiveOf(deps);
   const need = (): TranscriptArchive => {
     const a = get();
     if (!a) throw new HttpError(503, `the transcript archive is not configured (set ${missingReaderSettings(env()).join(", ")})`);
     return a;
   };
-  const wrap = async <T,>(fn: () => Promise<T>): Promise<T> => {
+  const wrap = async <T,>(fn: (signal: AbortSignal) => Promise<T>, deadlineMs = ARCHIVE_LIST_DEADLINE_MS): Promise<T> => {
     try {
-      return await fn();
+      return await withDeadline((signal) => fn(signal), deps.deadlineMs ?? deadlineMs, "the transcript archive");
     } catch (err) {
       if (err instanceof HttpError) throw err;
       if (err instanceof ArchiveReadError) throw new HttpError(502, err.message);
@@ -100,7 +139,7 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
       ...(generation !== undefined ? { generation } : {}),
       tail: intParam(c, "tail", 500, 1, 2000),
     };
-    const out = await wrap(() => a.transcript(key));
+    const out = await wrap((signal) => a.transcript(key, { signal }), ARCHIVE_TRANSCRIPT_DEADLINE_MS);
     if (!out) throw new HttpError(404, "session not found in the archive");
     return c.json(out, 200, noStore);
   });

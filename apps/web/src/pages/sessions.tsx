@@ -22,7 +22,7 @@ import {
 } from "@/lib/sessions-view";
 import { expandSelection } from "@/lib/account-tree";
 import { useUrlState } from "@/lib/url-state";
-import { useGatewaySessionsQuery, useIdentitiesQuery, useSessionTreeQuery } from "@/hooks/queries";
+import { useGatewaySessionsQuery, useIdentitiesQuery, useSessionTreeQuery, useStatusQuery } from "@/hooks/queries";
 import { autoIdentityColour } from "@/lib/colour";
 import { shortId } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -323,7 +323,11 @@ export function SessionsPage() {
   const tool = singleServerValue(state.provider.length > 0 ? state.provider : [...tokenProviders]);
   const identity = picked.length === 1 ? picked[0]!.slice(picked[0]!.indexOf(".") + 1) : "";
 
-  const treeQuery = useSessionTreeQuery(tool, identity, days, !showAll);
+  // A cluster console has no transcript files: it shows the gateway table and the archive, and reads no host tree.
+  // The status says which one this is. A status that fails leaves the host sections on.
+  const status = useStatusQuery();
+  const cluster = status.data?.sessionsSource === "store";
+  const treeQuery = useSessionTreeQuery(tool, identity, days, !showAll, status.isSuccess ? !cluster : status.isError);
   // The gateway read takes comma lists, so a choice of several providers or accounts is filtered on the server. A pool
   // tick needs the account tree to name its members: the read waits for it.
   const lists = serverLists(state.provider, picked);
@@ -378,16 +382,18 @@ export function SessionsPage() {
   const treeSessions = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.depth === 0).length, 0);
   const treeLive = slices.reduce((sum, s) => sum + s.nodes.filter((n) => n.inProgress).length, 0);
   const gatewaySource = gatewayCount(gatewayRows, gatewayQuery.data?.truncated === true, gatewayQuery.data?.error != null || (gatewayQuery.isError && !gatewayQuery.data));
-  const localSource = treeQuery.data
-    ? { loaded: true, total: treeSessions, live: treeLive }
-    : { loaded: treeQuery.isError, failed: true, total: 0, live: 0 };
+  const localSource = cluster
+    ? { loaded: false, total: 0, live: 0 }
+    : treeQuery.data
+      ? { loaded: true, total: treeSessions, live: treeLive }
+      : { loaded: treeQuery.isError, failed: true, total: 0, live: 0 };
   const windowReason = windowDisabledReason(state.view);
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Sessions"
-        description="Agent sessions of every node from the gateway, then the session trees of transcripts on this node. Click a session to read its chat."
+        description="Agent sessions of every node from the gateway, then the archive of their transcripts and, on a host install, the session trees of its own transcripts. Click a session to read its chat."
         updatedAt={gatewayQuery.dataUpdatedAt || treeQuery.dataUpdatedAt}
         reserveUpdated
       />
@@ -426,10 +432,10 @@ export function SessionsPage() {
       <GatewaySessionsCard query={gatewayQuery} rows={gatewayRows} days={days} activeOnly={!showAll} onOpenArchive={openArchive} />
 
       <div id="transcript-archive">
-        <TranscriptArchivePanel tool={tool} identity={identity} days={days} match={filtering ? match : undefined} />
+        <TranscriptArchivePanel tool={tool} identity={identity} days={days} match={filtering ? match : undefined} cluster={cluster} />
       </div>
 
-      <section aria-labelledby="local-trees" className="space-y-3">
+      {cluster ? null : <section aria-labelledby="local-trees" className="space-y-3">
         <h2 id="local-trees" className="text-sm font-medium text-muted-foreground">Session trees on this node (local transcripts)</h2>
         {treeQuery.isPending ? (
           <Skeleton className="h-14 w-full rounded-xl" aria-busy="true" />
@@ -464,7 +470,7 @@ export function SessionsPage() {
             ) : null}
           </>
         )}
-      </section>
+      </section>}
 
       {chat ? (
         <SessionChat

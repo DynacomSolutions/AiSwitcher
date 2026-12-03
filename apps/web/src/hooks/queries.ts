@@ -230,8 +230,9 @@ export function useUsageProjectsQuery(enabled: boolean) {
 
 /** The what-spawned-what tree. Polls lightly while the page is open so new
  * roots appear on their own; the server caches for 15s. */
-export function useSessionTreeQuery(tool: string, identity: string, days: number, active: boolean) {
+export function useSessionTreeQuery(tool: string, identity: string, days: number, active: boolean, enabled = true) {
   return useQuery({
+    enabled,
     queryKey: qk.sessionTree(tool, identity, days, active),
     queryFn: () =>
       api.getSessionTree(

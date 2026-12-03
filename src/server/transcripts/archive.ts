@@ -74,6 +74,8 @@ export interface ArchiveReadStore {
   parts(fileId: number): Promise<ArchivePartRow[]>;
   /** One session row by its key, newest generation unless `generation` is set. */
   session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }): Promise<ArchiveSessionRow | undefined>;
+  /** The newest copy of one session by tool, identity and session id, over every node and project (the console deep link has no node). */
+  find(ref: { tool: string; identity: string; sessionId: string }): Promise<ArchiveSessionRow | undefined>;
   /** Ledger totals by client session id. Reads `gateway_usage` (a missing ledger gives an empty answer). */
   ledger(sessionKeys: string[], sinceMs: number): Promise<LedgerSession[]>;
 }
@@ -105,15 +107,26 @@ const sessionRow = (r: Row): ArchiveSessionRow => ({
   divergedGenerations: num(r.diverged_generations),
 });
 
+/** The longest one console read may run in Postgres. A pod route must answer in seconds, never wait on a slow query. */
+export const ARCHIVE_STATEMENT_TIMEOUT_MS = 4_000;
+
 export class PgArchiveReadStore implements ArchiveReadStore {
-  constructor(private readonly sql: SQL) {}
+  constructor(private readonly sql: SQL, private readonly statementTimeoutMs = ARCHIVE_STATEMENT_TIMEOUT_MS) {}
+
+  /** One read in a short transaction with `statement_timeout` set for it only (`SET LOCAL`), so a slow query ends in Postgres too. */
+  protected async bounded<T>(fn: (sql: SQL) => Promise<T>): Promise<T> {
+    return (await this.sql.begin(async (tx) => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${Math.max(100, Math.floor(this.statementTimeoutMs))}`);
+      return fn(tx as unknown as SQL);
+    })) as T;
+  }
 
   nodes(): Promise<NodeStateRow[]> {
-    return readNodeStates(this.sql);
+    return this.bounded((sql) => readNodeStates(sql));
   }
 
   async sessions(q: ArchiveQuery): Promise<ArchiveSessionRow[]> {
-    const rows = (await this.sql.unsafe(
+    const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT ${SESSION_SELECT}
          FROM (SELECT DISTINCT ON (node, tool, identity, project_key, session_id) *
                  FROM ais_transcript_file
@@ -124,30 +137,40 @@ export class PgArchiveReadStore implements ArchiveReadStore {
         ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.id DESC
         LIMIT $5`,
       [q.tool ?? null, q.identity ?? null, q.node ?? null, q.sinceMs ?? null, q.limit],
-    )) as Row[];
+    ))) as Row[];
     return rows.map(sessionRow);
   }
 
+  async find(ref: { tool: string; identity: string; sessionId: string }): Promise<ArchiveSessionRow | undefined> {
+    const rows = (await this.bounded((sql) => sql.unsafe(
+      `SELECT ${SESSION_SELECT} FROM ais_transcript_file f
+        WHERE f.tool = $1 AND f.identity = $2 AND f.session_id = $3 AND f.shipped_bytes > 0
+        ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.generation DESC, f.id DESC LIMIT 1`,
+      [ref.tool, ref.identity, ref.sessionId],
+    ))) as Row[];
+    return rows[0] ? sessionRow(rows[0]) : undefined;
+  }
+
   async parts(fileId: number): Promise<ArchivePartRow[]> {
-    const rows = (await this.sql.unsafe(`SELECT start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key FROM ais_transcript_part WHERE file_id = $1 ORDER BY start_offset`, [fileId])) as Row[];
+    const rows = (await this.bounded((sql) => sql.unsafe(`SELECT start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key FROM ais_transcript_part WHERE file_id = $1 ORDER BY start_offset`, [fileId]))) as Row[];
     return rows.map((r) => ({ startOffset: num(r.start_offset), endOffset: num(r.end_offset), plainBytes: num(r.plain_bytes), objectBytes: num(r.object_bytes), sha256: String(r.sha256), storedSha256: r.stored_sha256 === null || r.stored_sha256 === undefined ? null : String(r.stored_sha256), encrypted: r.encrypted === true, objectKey: String(r.object_key) }));
   }
 
   async session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }): Promise<ArchiveSessionRow | undefined> {
-    const rows = (await this.sql.unsafe(
+    const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT ${SESSION_SELECT} FROM ais_transcript_file f
         WHERE f.node = $1 AND f.tool = $2 AND f.identity = $3 AND f.project_key = $4 AND f.session_id = $5
           AND ($6::integer IS NULL OR f.generation = $6)
         ORDER BY f.generation DESC LIMIT 1`,
       [key.node, key.tool, key.identity, key.projectKey, key.sessionId, key.generation ?? null],
-    )) as Row[];
+    ))) as Row[];
     return rows[0] ? sessionRow(rows[0]) : undefined;
   }
 
   async ledger(sessionKeys: string[], sinceMs: number): Promise<LedgerSession[]> {
     if (sessionKeys.length === 0) return [];
     // `ts` bounds the scan to the chunks that can hold the sessions. Only served requests with a session key count.
-    const rows = (await this.sql.unsafe(
+    const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT session_key, provider,
               (array_agg(app ORDER BY ts DESC))[1] AS app,
               (array_agg(identity ORDER BY ts DESC))[1] AS active_identity,
@@ -159,7 +182,7 @@ export class PgArchiveReadStore implements ArchiveReadStore {
         WHERE ts >= to_timestamp($2::double precision / 1000) AND session_key = ANY($1::text[]) AND status = 'ok'
         GROUP BY session_key, provider`,
       [sessionKeys, sinceMs],
-    )) as Row[];
+    ))) as Row[];
     return rows.map((r) => ({
       sessionKey: String(r.session_key),
       provider: String(r.provider),
@@ -296,12 +319,19 @@ export class TranscriptArchive {
     };
   }
 
+  /** One session found by tool, identity and session id (the Sessions deep link names no node). */
+  async transcriptByRef(ref: { tool: string; identity: string; sessionId: string; tail?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
+    const row = await this.store.find(ref);
+    if (!row) return undefined;
+    return this.transcript({ node: row.node, tool: row.tool, identity: row.identity, projectKey: row.projectKey, sessionId: row.sessionId, generation: row.generation, ...(ref.tail !== undefined ? { tail: ref.tail } : {}) }, opts);
+  }
+
   /**
    * One session's transcript. Reads the last parts that cover the window, checks each (length and SHA-256 against the index
    * row), joins them and gives the lines to the same normalisers as the file reader (Claude and Codex). Other tools return
    * raw lines. A part that fails a check throws: the page shows an error and never wrong text.
    */
-  async transcript(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; tail?: number }): Promise<ArchiveTranscriptDto | undefined> {
+  async transcript(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; tail?: number }, opts: { signal?: AbortSignal } = {}): Promise<ArchiveTranscriptDto | undefined> {
     const row = await this.store.session(key);
     if (!row) return undefined;
     const all = await this.store.parts(row.fileId);
@@ -326,9 +356,11 @@ export class TranscriptArchive {
     }
     const texts: string[] = [];
     for (const p of chosen) {
+      opts.signal?.throwIfAborted();
       let stored: Uint8Array | undefined;
       try {
-        stored = await this.objects.get(p.objectKey);
+        stored = await this.objects.get(p.objectKey, { ...(opts.signal ? { signal: opts.signal } : {}) });
+        opts.signal?.throwIfAborted();
       } catch {
         throw new ArchiveReadError("store", "the object store did not answer");
       }
