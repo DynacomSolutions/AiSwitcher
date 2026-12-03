@@ -1189,7 +1189,7 @@ change in that target's files.
 
 Per project, repository and org usage for the Projects, Repos and Orgs tabs. Two sources, named in the answer:
 
-- **`source: "gateway-ledger"`** (a console with a gateway admin, that is every cluster console). The rows come from the daily project rollup
+- **`source: "gateway-ledger"`** (a console with gateway admin credentials: every cluster console, and a host install that holds them, as for Breakdown). The console reads the last 366 days ("All time" on these tabs means that); `truncatedBefore` names the oldest day kept when the answer was cut. The rows come from the daily project rollup
   of the gateway database (`GET /usage/projects/daily`, see below). The host file is never read there. The answer is
   `{ source, complete, projectDataFrom, generatedAt, zone, truncatedBefore?, rows }`. `complete` is true once a full rollup pass reached
   today. `projectDataFrom` is the first day with a reported project (`null` when none yet): the tabs say "Project data starts on <day>".
@@ -1516,7 +1516,7 @@ project rollup that the gateway pod keeps in the database (`gateway_usage_projec
 - `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone (`AIS_USAGE_DAY_ZONE`). A bad day or `from` after `to` answers 400.
 - `provider` must be a known provider (400 otherwise). `identity` is 1 to 256 characters with no control character.
 - `by=client` keeps the clients (user agent families) apart. Without it clients are summed and each row has `client: ""`. Any other `by` is a 400.
-- 503 until the rollup has run once. Rows are capped at 200,000: the NEWEST days are kept (`truncated`, `truncatedBefore`).
+- 503 until the rollup has run once, with the body `{ "error": ..., "code": "rollup_not_run" }`; the console treats a 503 as "not run yet" only with that code. Rows are capped at 200,000: the NEWEST days are kept (`truncated`, `truncatedBefore`). The read has a 20 s statement limit.
 - The answer carries `zone`, `rolledThrough`, `projectDataFrom` (first day with a reported project), `backfilled`, `updatedAt` and `estimate: true`.
 
 ```jsonc
@@ -1527,7 +1527,7 @@ project rollup that the gateway pod keeps in the database (`gateway_usage_projec
               "lastTs": "2026-12-02T10:00:00.000Z" } ] }
 ```
 
-`project` is `org/repo` as the wrapper reported it in the request header `X-AIS-Project`, or `""` when the request reported none.
+`project` is `org/repo` (2 to 3 segments, lower case) as the wrapper reported it in the request header `X-AIS-Project`, or `""` when the request reported none or when the account had more than 200 projects that day (the busiest 200 stay).
 
 ### Daily tool rollup (gateway admin API)
 

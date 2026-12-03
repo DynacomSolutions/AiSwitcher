@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { filterProjectRows, groupProjects, NO_PROJECT_LABEL, projectCoverage } from "../src/lib/usage-projects";
+import { filterProjectRows, groupProjects, ledgerNotes, NO_PROJECT_LABEL, projectCoverage } from "../src/lib/usage-projects";
 import type { UsageProjectRow } from "../src/types/api";
 
 const row = (extra: Partial<UsageProjectRow>): UsageProjectRow => ({
@@ -47,5 +47,16 @@ describe("ledger rows in the Projects, Repos and Orgs tabs", () => {
     expect(filterProjectRows([...rows, old], { provider: "all", identity: "alice", since: 7 }, now)).toHaveLength(rows.length);
     expect(filterProjectRows([...rows, old], { provider: "all", identity: "alice", since: 0 }, now)).toHaveLength(rows.length + 1);
     expect(projectCoverage(rows, 20)).toEqual({ projectsCost: 10, usageCost: 20, remainder: 10 });
+  });
+});
+
+describe("ledger notes", () => {
+  test("say where project data starts, what is missing and what is left out", () => {
+    expect(ledgerNotes({ projectDataFrom: "2026-12-02", complete: true }, 0)).toEqual([expect.stringContaining("Project data starts on 2026-12-02")]);
+    expect(ledgerNotes({ projectDataFrom: null }, 0)[0]).toContain("No project reported yet");
+    const all = ledgerNotes({ projectDataFrom: "2026-12-02", complete: false, truncatedBefore: "2026-06-01" }, 3);
+    expect(all.join(" ")).toContain("still catching up");
+    expect(all.join(" ")).toContain("Days before 2026-06-01 are left out");
+    expect(all.join(" ")).toContain("3 requests have no price");
   });
 });

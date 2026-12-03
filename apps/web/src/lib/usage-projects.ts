@@ -139,3 +139,16 @@ export function projectCoverage(rows: UsageProjectRow[], usageCost: number): Cov
   const projectsCost = rows.reduce((sum, row) => sum + row.cost, 0);
   return { projectsCost, usageCost, remainder: Math.max(0, usageCost - projectsCost) };
 }
+
+/** The notes under a ledger answer: where project data starts, a rollup that is still catching up, older days left out, unpriced requests. */
+export function ledgerNotes(data: { projectDataFrom?: string | null; complete?: boolean; truncatedBefore?: string }, unpriced: number): string[] {
+  const notes: string[] = [
+    data.projectDataFrom
+      ? `Project data starts on ${data.projectDataFrom}. Earlier requests, and tools that do not report a project, show as ${NO_PROJECT_LABEL}.`
+      : `No project reported yet. Requests show as ${NO_PROJECT_LABEL} until agents start through an updated wrapper.`,
+  ];
+  if (data.complete === false) notes.push("The rollup is still catching up.");
+  if (data.truncatedBefore) notes.push(`Days before ${data.truncatedBefore} are left out because the answer is too large.`);
+  if (unpriced > 0) notes.push(`${unpriced.toLocaleString("en-GB")} requests have no price, so their cost is not in the totals.`);
+  return notes;
+}

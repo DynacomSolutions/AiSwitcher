@@ -9,7 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useUsageProjectsQuery } from "@/hooks/queries";
 import { Button } from "@/components/ui/button";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { filterProjectRows, groupProjects, NO_PROJECT_LABEL, projectCoverage, type ProjectGrouping } from "@/lib/usage-projects";
+import { filterProjectRows, groupProjects, ledgerNotes, projectCoverage, type ProjectGrouping } from "@/lib/usage-projects";
 import { periodLabel, type SinceDays } from "@/lib/usage-period";
 
 const ROW_LIMIT = 25;
@@ -58,11 +58,7 @@ export function UsageProjects({
       Estimated cost per {copy.noun === "working directory" ? "repository" : copy.noun}, {periodLabel(since)}, from the gateway ledger (served requests).
       Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.
       <span className="mt-1 block" data-testid="projects-ledger-note">
-        {query.data?.projectDataFrom
-          ? `Project data starts on ${query.data.projectDataFrom}. Earlier requests, and tools that do not report a project, show as ${NO_PROJECT_LABEL}.`
-          : `No project reported yet. Requests show as ${NO_PROJECT_LABEL} until agents start through an updated wrapper.`}
-        {query.data?.complete === false ? " The rollup is still catching up." : ""}
-        {unpriced > 0 ? ` ${formatCount(unpriced)} requests have no price, so their cost is not in the totals.` : ""}
+        {query.data ? ledgerNotes(query.data, unpriced).join(" ") : null}
       </span>
       <span className="mt-1 block tabular-nums">
         Covers {formatMoney(coverage.projectsCost)} of {formatMoney(coverage.usageCost)} estimated for this period
