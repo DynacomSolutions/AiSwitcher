@@ -160,7 +160,7 @@ export async function runWrapper(
     const project = projectLaunchAdditions({
       tool: cfg.toolName,
       label: projectLabel,
-      claudeRouted: cfg.toolName === "claude" && projectLabel !== undefined ? await isGatewayRoutedDir(resolved.configDirValue) : false,
+      claudeRouted: cfg.toolName === "claude" ? await isGatewayRoutedDir(resolved.configDirValue) : false,
       codexConfig: cfg.toolName === "codex" && projectLabel !== undefined ? await readFile(join(resolved.configDirValue, "config.toml"), "utf8").catch(() => undefined) : undefined,
     });
     const platformArgs = cfg.toolName === "codex"

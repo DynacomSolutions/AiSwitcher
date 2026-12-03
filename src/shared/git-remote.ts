@@ -89,20 +89,23 @@ export function gitConfigPath(gitDir: string): string {
   return join(commonDir, "config");
 }
 
-/** The `origin` remote of the nearest git dir at or above `cwd`, or undefined (no repository, no origin, or an unreadable path). */
-export function remoteOfFolder(cwd: string): ParsedRemote | undefined {
+/** The raw `origin` url of the nearest git dir at or above `cwd`, or undefined (no repository, no origin, or an unreadable path). */
+export function originUrlOfFolder(cwd: string): string | undefined {
   if (cwd === "" || !isAbsolute(cwd)) return undefined;
   let dir = cwd;
   for (;;) {
     const dotGit = join(dir, ".git");
     const gitDir = isFile(dotGit) || isDirectory(dotGit) ? gitDirOf(dotGit, dir) : undefined;
     const found = gitDir ?? (isGitDir(dir) && isFile(join(dir, "config")) ? dir : undefined);
-    if (found) {
-      const url = originUrlFromConfig(readTextOrUndefined(gitConfigPath(found)) ?? "");
-      return url ? parseRemoteUrl(url) : undefined;
-    }
+    if (found) return originUrlFromConfig(readTextOrUndefined(gitConfigPath(found)) ?? "");
     const parent = dirname(dir);
     if (parent === dir) return undefined;
     dir = parent;
   }
+}
+
+/** The parsed `origin` remote of the folder (the loose parser of the usage reports). The project label uses its own strict parser. */
+export function remoteOfFolder(cwd: string): ParsedRemote | undefined {
+  const url = originUrlOfFolder(cwd);
+  return url ? parseRemoteUrl(url) : undefined;
 }
