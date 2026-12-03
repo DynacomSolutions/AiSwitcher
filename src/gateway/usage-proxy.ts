@@ -62,6 +62,14 @@ export interface InterceptedHost {
  */
 const LIMITS_ONLY = new Set(["/api/oauth/usage", "/api/oauth/profile"]);
 
+/**
+ * Gateway-owned pod-local health host (RFC 2606 `.invalid` TLD). Always intercepted on port 443 whenever the inner TLS
+ * server has a certificate loaded (even when the certificate SANs do not list it), so local TLS probes (`--insecure` or
+ * custom CA) verify the real TLS handshake and HTTP handler inside the CONNECT tunnel without leaving the pod or needing
+ * a gateway token.
+ */
+export const CONNECT_HEALTH_HOST = "ais-gateway-health.invalid";
+
 export const INTERCEPTED_HOSTS: Readonly<Record<string, InterceptedHost>> = {
   "api.anthropic.com": {
     providers: ["claude", "kimi", "zai"],
@@ -233,6 +241,12 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const host = url.hostname.toLowerCase();
+    if (host === CONNECT_HEALTH_HOST) {
+      const path = collapseSlashes(url.pathname);
+      if (req.method === "GET" && (path === "/health" || path === "/")) return Response.json({ ok: true });
+      if (req.method === "HEAD" && (path === "/health" || path === "/")) return new Response(null, { status: 200, headers: { "content-type": "application/json;charset=utf-8" } });
+      return denied(404, "not_found_error", "this path is not served on the gateway health host", "path_not_served");
+    }
     const target = Object.hasOwn(INTERCEPTED_HOSTS, host) ? INTERCEPTED_HOSTS[host] : undefined;
     // Not one of ours: never forwarded.
     if (!target) return new Response(`${GATEWAY_MESSAGE_PREFIX}misdirected request, this host is not intercepted\n`, { status: 421, headers: { [GATEWAY_ERROR_HEADER]: "misdirected_host" } });
@@ -341,6 +355,7 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
     // The CONNECT head must arrive promptly; an open tunnel has no timeout.
     client.setTimeout(HEAD_TIMEOUT_MS, () => client.destroy());
     const fail = (status: string, body = ""): void => {
+      if (client.destroyed) return;
       const extra = status.startsWith("405") ? "allow: CONNECT\r\ncontent-type: text/plain; charset=utf-8\r\n" : status.startsWith("503") ? "retry-after: 1\r\ncontent-type: text/plain; charset=utf-8\r\n" : body ? "content-type: text/plain; charset=utf-8\r\n" : "";
       client.end(`HTTP/1.1 ${status}\r\nconnection: close\r\n${extra}content-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`, () => client.destroy());
     };
@@ -382,8 +397,10 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       if (host === "" || host.endsWith(".") || host.includes("..")) return refuse("400 Bad Request", "bad-host");
       // A blocked host gets no tunnel for the Antigravity CLI, before any counting or probing; every other client passes.
       if (isAgy && BLOCKED_CONNECT_HOSTS.has(host)) return refuse("502 Bad Gateway", "agy blocked host");
+      // The pod-local TLS health host is intercepted whenever the inner TLS server has a certificate loaded.
+      const healthCheck = port === 443 && host === CONNECT_HEALTH_HOST;
       // The probe is the kubelet's own check from inside the pod: only a loopback peer may use the exemption.
-      const probe = isLoopbackAddress(client.remoteAddress) && opts.isProbeTarget?.(host, port) === true;
+      const probe = isLoopbackAddress(client.remoteAddress) && (opts.isProbeTarget?.(host, port) === true || healthCheck);
       // The Antigravity CLI tunnels only to the hosts on its allowlist (default none). The probe is never agy's.
       if (isAgy && !hostMatchesPatterns(host, opts.agyAllowHosts ?? [])) return refuse("403 Forbidden", "agy host not allowed");
       if (!probe) {
@@ -391,7 +408,7 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
         // A draining gateway: the client retries on another replica (the Service no longer lists this pod).
         if (refusing) return fail("503 Service Unavailable", "ais gateway is draining; retry\n");
       }
-      const intercept = port === 443 && covered.has(host);
+      const intercept = port === 443 && (covered.has(host) || healthCheck);
       // The pod-local probe and an intercepted host (the loopback TLS end) name a fixed, known target. Everything else is
       // checked: a name is resolved once and the checked address is dialled.
       const fixed = probe || intercept;
@@ -431,6 +448,10 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
           if (tunnelActivity.has(client)) tunnelActivity.set(client, Date.now());
         };
         const onOpen = (): void => {
+          if (client.destroyed) {
+            upstream.destroy();
+            return;
+          }
           open = true;
           if (!probe) {
             tunnelActivity.set(client, Date.now());

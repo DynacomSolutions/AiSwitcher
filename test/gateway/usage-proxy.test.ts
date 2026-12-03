@@ -5,7 +5,7 @@ import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
 import { isLoopbackAddress, parseCidr } from "../../src/gateway/connect-guard.ts";
-import { AGY_PROXY_USER, BLOCKED_CONNECT_HOSTS, INTERCEPTED_HOSTS, proxyUserOf, startUsageProxy, type RunningUsageProxy } from "../../src/gateway/usage-proxy.ts";
+import { AGY_PROXY_USER, BLOCKED_CONNECT_HOSTS, CONNECT_HEALTH_HOST, INTERCEPTED_HOSTS, proxyUserOf, startUsageProxy, type RunningUsageProxy } from "../../src/gateway/usage-proxy.ts";
 
 /** An IPv4 text built from numbers, so the source holds no address literal. */
 const ip = (...parts: number[]): string => parts.join(".");
@@ -103,11 +103,16 @@ function connect(port: number, target: string, headers: Record<string, string> =
   });
 }
 
-/** One HTTP/1.1 request over TLS through the tunnel, trusting only the AIS CA. */
-async function viaProxy(port: number, req: { ca?: string; host?: string; method?: string; path: string; headers?: Record<string, string>; body?: string }): Promise<{ status: number; body: string }> {
+/** One HTTP/1.1 request over TLS through the tunnel, trusting only the AIS CA unless overridden. */
+async function viaProxy(port: number, req: { ca?: string; rejectUnauthorized?: boolean; checkServerIdentity?: tls.ConnectionOptions["checkServerIdentity"]; host?: string; method?: string; path: string; headers?: Record<string, string>; body?: string }): Promise<{ status: number; body: string }> {
   const host = req.host ?? "api.anthropic.com";
   const { socket } = await connect(port, `${host}:443`);
-  const secure = tls.connect({ socket, servername: host, ca: req.ca ?? ca.certPem });
+  const secure = tls.connect({
+    socket,
+    servername: host,
+    ...(req.rejectUnauthorized === false ? { rejectUnauthorized: false } : { ca: req.ca ?? ca.certPem }),
+    ...(req.checkServerIdentity ? { checkServerIdentity: req.checkServerIdentity } : {}),
+  });
   await new Promise<void>((resolve, reject) => {
     secure.once("secureConnect", resolve);
     secure.once("error", reject);
@@ -937,5 +942,206 @@ describe("usage proxy: review hardening (fail closed, host form, log, probe peer
     const { p } = await echoingProxy([], { connectDeadlineMs: 150, resolveHost: () => new Promise<string[]>(() => {}) });
     expect((await connect(p.port, "slow.test:443")).status).toBe("HTTP/1.1 502 Bad Gateway");
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+describe("usage proxy: pod-local TLS health check and tunnel teardown (board row 14.342)", () => {
+  const basic = (s: string): string => `Basic ${Buffer.from(s).toString("base64")}`;
+
+  test("CONNECT ais-gateway-health.invalid:443 answers GET /health and GET / locally over TLS without a token or leaving the pod", async () => {
+    const calls: Call[] = [];
+    let resolved = 0;
+    let tokenLookups = 0;
+    const targets: string[] = [];
+    // narrowTlsDir only lists api.anthropic.com in SANs: health host is still intercepted whenever a cert is loaded.
+    const p = await proxy(calls, {
+      tlsDir: narrowTlsDir,
+      denyAddresses: undefined as never,
+      resolveHost: async () => {
+        resolved += 1;
+        throw new Error("health host must never resolve DNS");
+      },
+      connectTarget: (host, port) => {
+        targets.push(`${host}:${port}`);
+        return { host: "127.0.0.1", port: 1 };
+      },
+      appForToken: async () => {
+        tokenLookups += 1;
+        return undefined;
+      },
+    });
+    const narrowCa = await readFile(join(narrowTlsDir, "ca.crt"), "utf8");
+
+    // Probe with custom CA (verifying chain, allowing SAN mismatch for .invalid)
+    const health = await viaProxy(p.port, {
+      host: CONNECT_HEALTH_HOST,
+      path: "/health",
+      ca: narrowCa,
+      checkServerIdentity: () => undefined,
+    });
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.body)).toEqual({ ok: true });
+
+    // Probe with --insecure equivalent (rejectUnauthorized: false) on GET /
+    const root = await viaProxy(p.port, {
+      host: CONNECT_HEALTH_HOST,
+      path: "/",
+      rejectUnauthorized: false,
+    });
+    expect(root.status).toBe(200);
+    expect(JSON.parse(root.body)).toEqual({ ok: true });
+
+    // HEAD /health also succeeds
+    const head = await viaProxy(p.port, {
+      host: CONNECT_HEALTH_HOST,
+      method: "HEAD",
+      path: "/health",
+      rejectUnauthorized: false,
+    });
+    expect(head.status).toBe(200);
+
+    // Other paths or methods on the health host are 404 locally and never forwarded
+    const badPath = await viaProxy(p.port, {
+      host: CONNECT_HEALTH_HOST,
+      path: "/other",
+      rejectUnauthorized: false,
+    });
+    expect(badPath.status).toBe(404);
+    const badMethod = await viaProxy(p.port, {
+      host: CONNECT_HEALTH_HOST,
+      method: "POST",
+      path: "/health",
+      body: "{}",
+      rejectUnauthorized: false,
+    });
+    expect(badMethod.status).toBe(404);
+
+    // Nothing left the pod, no DNS lookup, no token lookup, and loopback health probes are not counted as client traffic.
+    expect(calls).toHaveLength(0);
+    expect(targets).toEqual([]);
+    expect(resolved).toBe(0);
+    expect(tokenLookups).toBe(0);
+    expect(p.tunnels?.()).toMatchObject({ open: 0, busy: 0, lastArrivalAt: 0 });
+
+    // Still answers while draining (refuseNew)
+    p.refuseNew?.();
+    const whileDraining = await viaProxy(p.port, {
+      host: CONNECT_HEALTH_HOST,
+      path: "/health",
+      rejectUnauthorized: false,
+    });
+    expect(whileDraining.status).toBe(200);
+    expect(JSON.parse(whileDraining.body)).toEqual({ ok: true });
+  });
+
+  test("CONNECT ais-gateway-health.invalid:443 passes strict TLS verification when the cert includes its SAN", async () => {
+    const healthTlsDir = join(dir, "tls-health");
+    await mkdir(healthTlsDir);
+    makeTls(healthTlsDir, `DNS:api.anthropic.com,DNS:${CONNECT_HEALTH_HOST}`);
+    const healthCa = await readFile(join(healthTlsDir, "ca.crt"), "utf8");
+    const calls: Call[] = [];
+    const p = await proxy(calls, { tlsDir: healthTlsDir });
+    const res = await viaProxy(p.port, { host: CONNECT_HEALTH_HOST, path: "/health", ca: healthCa });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ ok: true });
+    expect(calls).toHaveLength(0);
+  });
+
+  test("CONNECT ais-gateway-health.invalid on a non-443 port is not intercepted", async () => {
+    const targets: string[] = [];
+    const p = await proxy([], {
+      resolveHost: async () => Promise.reject(new Error("nxdomain")),
+      connectTarget: (host, port) => (targets.push(`${host}:${port}`), { host: "127.0.0.1", port: 1 }),
+    });
+    expect((await connect(p.port, `${CONNECT_HEALTH_HOST}:8443`)).status).toBe("HTTP/1.1 502 Bad Gateway");
+    expect(targets).toEqual([]);
+  });
+
+  test("loopback CONNECT tunnels obey deny/allow rules for direct literals, resolved names, probe targets and agy", async () => {
+    const echo = net.createServer((s) => s.pipe(s));
+    await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
+    running.push({ stop: () => echo.close() });
+    const echoPort = (echo.address() as net.AddressInfo).port;
+    const p = await proxy([], {
+      denyAddresses: "none",
+      isProbeTarget: (host, port) => port === echoPort && (host === "127.0.0.1" || host === "localhost" || host === "::1"),
+      resolveHost: async (name) => (name === "loopback.invalid" ? [ip(127, 0, 0, 1)] : [ip(1, 2, 3, 4)]),
+    });
+    // Exact configured loopback probe target is allowed
+    const ok = await connect(p.port, `127.0.0.1:${echoPort}`);
+    expect(ok.status).toBe("HTTP/1.1 200 Connection Established");
+    expect(await through(ok.socket, "loop")).toBe("loop");
+    ok.socket.destroy();
+
+    // Non-probe loopback targets and names resolving to loopback are refused 403
+    for (const target of [`127.0.0.1:${echoPort + 1}`, `[::1]:${echoPort + 1}`, `127.1:${echoPort}`, `loopback.invalid:${echoPort}`]) {
+      expect((await connect(p.port, target)).status).toBe("HTTP/1.1 403 Forbidden");
+    }
+
+    // agy proxy user is refused even for the probe target and the health host unless allowlisted
+    const AGY = { "proxy-authorization": basic("agy:") };
+    expect((await connect(p.port, `127.0.0.1:${echoPort}`, AGY)).status).toBe("HTTP/1.1 403 Forbidden");
+    expect((await connect(p.port, `${CONNECT_HEALTH_HOST}:443`, AGY)).status).toBe("HTTP/1.1 403 Forbidden");
+  });
+
+  test("client closing immediately after 200 Connection Established tears down cleanly with no unhandled errors or leaked state", async () => {
+    let activeUpstream = 0;
+    const echo = net.createServer((s) => {
+      activeUpstream += 1;
+      s.on("close", () => {
+        activeUpstream -= 1;
+      });
+      s.pipe(s);
+    });
+    await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
+    running.push({ stop: () => echo.close() });
+    const echoPort = (echo.address() as net.AddressInfo).port;
+
+    const p = await proxy([], {
+      connectTarget: () => ({ host: "127.0.0.1", port: echoPort }),
+    });
+
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown): void => void unhandled.push(err);
+    const onRejection = (err: unknown): void => void unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+    process.on("unhandledRejection", onRejection);
+    try {
+      // 1. Plain tunnel: abrupt destroy() and graceful end() right after 200 Connection Established
+      for (const mode of ["destroy", "end"] as const) {
+        const { socket, status } = await connect(p.port, "example.com:443");
+        expect(status).toBe("HTTP/1.1 200 Connection Established");
+        if (mode === "destroy") socket.destroy();
+        else socket.end();
+      }
+
+      // 2. Intercepted TLS tunnels (health host and api.anthropic.com): immediate close before TLS ClientHello
+      for (const host of [CONNECT_HEALTH_HOST, "api.anthropic.com"]) {
+        for (const mode of ["destroy", "end"] as const) {
+          const { socket, status } = await connect(p.port, `${host}:443`);
+          expect(status).toBe("HTTP/1.1 200 Connection Established");
+          if (mode === "destroy") socket.destroy();
+          else socket.end();
+        }
+      }
+
+      // Wait briefly for socket close events to propagate
+      await Bun.sleep(100);
+      expect(unhandled).toEqual([]);
+      expect(activeUpstream).toBe(0);
+      expect(p.tunnels?.().open).toBe(0);
+
+      // Proxy remains healthy and serves subsequent requests normally
+      const health = await viaProxy(p.port, {
+        host: CONNECT_HEALTH_HOST,
+        path: "/health",
+        rejectUnauthorized: false,
+      });
+      expect(health.status).toBe(200);
+      expect(JSON.parse(health.body)).toEqual({ ok: true });
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      process.off("unhandledRejection", onRejection);
+    }
   });
 });
