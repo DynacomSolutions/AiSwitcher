@@ -393,9 +393,7 @@ export function SessionsPage() {
     <div className="space-y-5">
       <PageHeader
         title="Sessions"
-        description={cluster
-          ? "Agent sessions of every node from the gateway, then the archive of their transcripts. Click a session to read its chat."
-          : "Agent sessions of every node from the gateway, then the archive of their transcripts and the session trees of this node's own transcripts. Click a session to read its chat."}
+        description="Agent sessions of every node from the gateway, then the archive of their transcripts. A host console adds the session trees of its own transcripts. Click a session to read its chat."
         updatedAt={gatewayQuery.dataUpdatedAt || treeQuery.dataUpdatedAt}
         reserveUpdated
       />
