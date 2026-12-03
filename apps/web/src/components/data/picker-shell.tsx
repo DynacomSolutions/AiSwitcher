@@ -85,8 +85,17 @@ export function PickerShell({ label, summary, active, disabled, title, children,
 }) {
   const narrow = useIsNarrow();
   const [open, setOpen] = React.useState(false);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  const contentRef = React.useRef<HTMLDivElement>(null);
+  // Focus goes back to the trigger in the same event that closes the list, not when the exit animation ends. A Tab that comes
+  // at once then starts from the trigger. When the user clicked away, focus is already outside the list and stays where it is.
+  const changeOpen = (next: boolean) => {
+    if (!next && contentRef.current?.contains(document.activeElement)) triggerRef.current?.focus({ preventScroll: true });
+    setOpen(next);
+  };
   const trigger = (
     <button
+      ref={triggerRef}
       type="button"
       disabled={disabled}
       aria-label={`${label}: ${summary}`}
@@ -104,11 +113,12 @@ export function PickerShell({ label, summary, active, disabled, title, children,
   );
   if (narrow) {
     return (
-      <DialogPrimitive.Root open={open} onOpenChange={setOpen}>
+      <DialogPrimitive.Root open={open} onOpenChange={changeOpen}>
         <DialogPrimitive.Trigger asChild>{trigger}</DialogPrimitive.Trigger>
         <DialogPrimitive.Portal>
           <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
           <DialogPrimitive.Content
+            ref={contentRef}
             aria-describedby={undefined}
             onCloseAutoFocus={(e) => { if (!e.currentTarget || !(e.currentTarget as HTMLElement).contains(document.activeElement)) keepFocusIfMoved(e); }}
             className="bg-popover text-popover-foreground fixed inset-x-0 bottom-0 z-50 flex max-h-[85dvh] flex-col gap-3 rounded-t-xl border-t p-4 shadow-lg outline-none data-[state=open]:animate-in data-[state=open]:slide-in-from-bottom"
@@ -122,9 +132,9 @@ export function PickerShell({ label, summary, active, disabled, title, children,
     );
   }
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={changeOpen}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-      <PopoverContent align="start" aria-label={title} onCloseAutoFocus={(e) => keepFocusIfMoved(e)} className="flex max-h-96 w-80 flex-col gap-2 p-2">
+      <PopoverContent ref={contentRef} align="start" aria-label={title} onCloseAutoFocus={(e) => keepFocusIfMoved(e)} className="flex max-h-96 w-80 flex-col gap-2 p-2">
         {children}
       </PopoverContent>
     </Popover>
