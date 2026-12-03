@@ -144,44 +144,28 @@ export function UsageProjects({
 
   // Before the answer, the frame follows the last answer of this session (see SHAPE_KEY).
   const [shape] = useState(readShape);
-  const loaded = query.data !== undefined;
   const ledger = query.data ? query.data.source === "gateway-ledger" : shape.ledger;
   const unpriced = filtered.reduce((sum, row) => sum + (row.unpriced ?? 0), 0);
-  const noteVariants = [ledgerNotes({ projectDataFrom: "0000-00-00" }, 0).join(" "), ledgerNotes({}, 0).join(" ")];
   const coversText = (figures: { projectsCost: number; usageCost: number }, rest: string) =>
     `Covers ${formatMoney(figures.projectsCost)} of ${formatMoney(figures.usageCost)} estimated for this period${rest}`;
-  // The widest figures and the longest ending: the slot is as tall as the tallest line the answer can give at this width.
-  const widest = { projectsCost: 999_999.99, usageCost: 999_999.99 };
   const coversRest = coverage.remainder >= 0.005
     ? (ledger ? "; the rest comes from other sources of the Usage page." : `; the remaining ${formatMoney(coverage.remainder)} has no session logs behind it (for example AWS Bedrock billing).`)
     : ".";
-  const coversReserved = ledger
-    ? coversText(widest, "; the rest comes from other sources of the Usage page.")
-    : coversText(widest, `; the remaining ${formatMoney(999_999.99)} has no session logs behind it (for example AWS Bedrock billing).`);
-  const description = (
-    <>
-      <span className={loaded ? undefined : "invisible"}>
-        {ledger ? (
-          <>
-            Estimated cost per {copy.noun === "working directory" ? "repository" : copy.noun}, {periodLabel(since)}, from the gateway ledger (served requests).
-          </>
-        ) : (
-          <>
-            Estimated cost per {copy.noun}, {periodLabel(since)}, from the same native usage records as the totals above.
-          </>
-        )}
-        {" "}Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.
-      </span>
-      {ledger ? (
-        <Slot className="mt-1" testId="projects-ledger-note" visible={query.data ? ledgerNotes(query.data, unpriced).join(" ") : null} reserved={noteVariants} />
-      ) : null}
-      <Slot
-        className="mt-1 tabular-nums"
-        visible={loaded ? coversText(coverage, coversRest) : null}
-        reserved={[coversReserved]}
-      />
-    </>
-  );
+  // The words above the table are fixed text. Only the source can change them, and the Slot holds the taller of the two.
+  const filters = " Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.";
+  const intro = (isLedger: boolean) => (isLedger
+    ? `Estimated cost per ${copy.noun === "working directory" ? "repository" : copy.noun}, ${periodLabel(since)}, from the gateway ledger (served requests).${filters}`
+    : `Estimated cost per ${copy.noun}, ${periodLabel(since)}, from the same native usage records as the totals above.${filters}`);
+  const description = <Slot visible={intro(ledger)} reserved={[intro(true), intro(false)]} />;
+  // Text that the answer fills in has no length known in advance (the notes list grows with the rollup state, the amounts carry
+  // as many digits as the ledger gives, a phone wraps them as it likes). It sits BELOW the table, where it pushes nothing the
+  // reader looks at, so no reserved height can be too small.
+  const footer = query.data ? (
+    <div className="space-y-1 px-6 pt-3 text-sm text-muted-foreground" data-testid="projects-footer">
+      {ledger ? <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced).join(" ")}</p> : null}
+      <p className="tabular-nums" data-testid="projects-covers">{coversText(coverage, coversRest)}</p>
+    </div>
+  ) : null;
 
   useEffect(() => {
     if (!query.data) return;
@@ -262,7 +246,10 @@ export function UsageProjects({
         <CardTitle className="text-base">{copy.title}</CardTitle>
         <CardDescription>{description}</CardDescription>
       </CardHeader>
-      <CardContent className="px-0">{body}</CardContent>
+      <CardContent className="px-0">
+        {body}
+        {footer}
+      </CardContent>
     </Card>
   );
 }
