@@ -219,6 +219,8 @@ export interface UsageRow {
   sessionKey?: string;
   /** The client tool family from its user agent, for example `claude-cli` or `codex_exec`. */
   client?: string;
+  /** The project `org/repo` the wrapper reported in `X-AIS-Project` (shape-checked, see `shared/project-label.ts`). Absent when the client sent none. */
+  project?: string;
   /** Milliseconds from the request's arrival to the first upstream body byte. Absent when no upstream body byte arrived. */
   ttfbMs?: number;
   /** Why the model stopped: Anthropic `stop_reason`, Chat Completions `finish_reason`, or the Responses terminal `status` (the reason when `incomplete`). */
@@ -328,5 +330,50 @@ export interface ToolsDailyView extends ToolsRevision {
   /** True when more rows matched than the row cap. The NEWEST days are kept. */
   truncated: boolean;
   /** When truncated: the oldest day kept. Days before it are missing. */
+  truncatedBefore: string | null;
+}
+
+/** One day of usage of one project for one provider, account and client. `project` is "" for requests that reported none. */
+export interface ProjectsDailyRow {
+  day: string;
+  provider: string;
+  identity: string;
+  /** The client family of the user agent, or "" when unknown. */
+  client: string;
+  project: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** ESTIMATE: the sum of the known request costs. Requests with tokens and no price are counted in `unpricedRequests`, never as zero cost. */
+  estCostUsd: number;
+  unpricedRequests: number;
+  /** Instant of the latest request of the row (ISO). */
+  lastTs: string | null;
+}
+
+export interface ProjectsDailyFilter {
+  /** Inclusive "YYYY-MM-DD" days in the rollup zone. */
+  from?: string;
+  to?: string;
+  provider?: string;
+  identity?: string;
+  /** Keep the clients apart. Default: clients are summed, so a row has client "" and the answer is smaller. */
+  byClient?: boolean;
+}
+
+export interface ProjectsRevision {
+  zone: string;
+  rolledThrough: string;
+  /** First day with a request that reported a project (migration 0036 and a wrapper that sends it), or null when none was seen. */
+  projectDataFrom: string | null;
+  backfilled: boolean;
+  updatedAt: string;
+}
+
+export interface ProjectsDailyView extends ProjectsRevision {
+  rows: ProjectsDailyRow[];
+  truncated: boolean;
   truncatedBefore: string | null;
 }

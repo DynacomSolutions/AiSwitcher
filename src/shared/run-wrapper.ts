@@ -7,6 +7,8 @@ import { PromptCancelledError, RetiredIdentityError } from "../identities/errors
 import { isRetired } from "../identities/retired.ts";
 import { parseCliArgs, resolveParentLaunchContext } from "./cli-args.ts";
 import { realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { projectLabelForLaunch, projectLaunchAdditions } from "./project-label.ts";
 import { MANAGED_REAL_BIN_DIR, resolveRealBinary, shimExecEnvVar } from "./resolve-binary.ts";
 import { IDENTITY_SESSION_MARKER, execReal } from "./exec.ts";
 import { isSelfUpdateCommand, selfUpdateEnv } from "./self-update.ts";
@@ -25,7 +27,7 @@ import { runLaunchGate } from "../spend/gate.ts";
 import { consumeOfflineWarned, shimOfflineNotice } from "./connectivity.ts";
 import { launchWithSession, runSessionSidecar, takeSidecarSpec } from "./session-sidecar.ts";
 import { addClaudeAccountPreload, CLAUDE_ACCOUNT_PRELOAD_MARKER, installClaudeAccountPreload } from "../identities/claude-account-preload.ts";
-import { isGatewayAccessToken, storedAccessToken } from "../identities/claude-gateway-entry.ts";
+import { isGatewayAccessToken, isGatewayRoutedDir, storedAccessToken } from "../identities/claude-gateway-entry.ts";
 import { CLAUDE_PROXY_ENV_KEYS } from "../identities/claude-usage-proxy.ts";
 
 export async function runWrapper(
@@ -153,8 +155,16 @@ export async function runWrapper(
         subdir ? join(resolved.configDirValue, subdir) : resolved.configDirValue,
       ]),
     );
+    // The project label (`org/repo` of the git remote) rides on gateway traffic only, never to a provider directly. See project-label.ts.
+    const projectLabel = projectLabelForLaunch(process.cwd());
+    const project = projectLaunchAdditions({
+      tool: cfg.toolName,
+      label: projectLabel,
+      claudeRouted: cfg.toolName === "claude" ? await isGatewayRoutedDir(resolved.configDirValue) : false,
+      codexConfig: cfg.toolName === "codex" && projectLabel !== undefined ? await readFile(join(resolved.configDirValue, "config.toml"), "utf8").catch(() => undefined) : undefined,
+    });
     const platformArgs = cfg.toolName === "codex"
-      ? codexPlatformArgs(resolved.configDirValue, parsed.cleanedArgv)
+      ? [...project.args, ...codexPlatformArgs(resolved.configDirValue, parsed.cleanedArgv)]
       : parsed.cleanedArgv;
     const sharedConfigArgs = await projectSharedCodexConfigForLaunch(
       cfg,
@@ -205,6 +215,7 @@ export async function runWrapper(
             }
           })(),
           ...extraEnv,
+          ...project.env,
           ...memoryProjection.env,
           ...(cfg.toolName === "codex" ? await codexLocalGatewayEnv(resolved.configDirValue) : {}),
           ...(cfg.toolName === "kimi" ? await kimiBrowserEnv(resolved.configDirValue) : {}),

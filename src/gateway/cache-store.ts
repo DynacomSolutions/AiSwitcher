@@ -1,5 +1,7 @@
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
+import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
+import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
@@ -355,6 +357,14 @@ export class CachedGatewayStore implements GatewayStore {
 
   usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows?: number): Promise<ToolsDailyView | undefined> {
     return this.inner.usageToolsDaily(filter, zone, maxRows);
+  }
+
+  rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult> {
+    return this.inner.rollupProjectsDaily(zone, opts);
+  }
+
+  usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {
+    return this.inner.usageProjectsDaily(filter, zone, maxRows);
   }
 
   usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {

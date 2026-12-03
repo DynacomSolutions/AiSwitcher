@@ -2095,12 +2095,20 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     if (toolsRollupRunning || draining || !warmed || (leader && !leader.isLeader())) return;
     toolsRollupRunning = true;
     let behind = false;
+    const wide = toolsRollupTicks % 12 === 0;
+    toolsRollupTicks += 1;
     try {
-      const wide = toolsRollupTicks % 12 === 0;
-      toolsRollupTicks += 1;
       behind = (await store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {})).behind;
     } catch (err) {
       console.warn(`gateway: tool rollup failed, the next tick retries (${describe(err)})`);
+    }
+    // The project rollup (migration 0036) shares the tick and the zone. A failure of one pass never stops the other.
+    try {
+      const projects = await store.rollupProjectsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {});
+      // A pass that lost the lock reports "skipped", not "done": run again soon.
+      behind = behind || projects.behind || projects.skipped;
+    } catch (err) {
+      console.warn(`gateway: project rollup failed, the next tick retries (${describe(err)})`);
     } finally {
       toolsRollupRunning = false;
     }

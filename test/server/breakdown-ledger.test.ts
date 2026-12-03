@@ -114,7 +114,9 @@ describe("gateway tools loader", () => {
       process.env.AIS_GATEWAY_ADMIN_URL = "http://admin.test";
       process.env.AIS_GATEWAY_ADMIN_TOKEN = "synthetic-admin-value";
       const answer = (status: number, body: unknown = {}) => (async () => Response.json(body, { status })) as unknown as typeof fetch;
-      expect((await loadGatewayToolsDaily({}, { secretsPath, fetch: answer(503) })).error).toContain("not run yet");
+      expect((await loadGatewayToolsDaily({}, { secretsPath, fetch: answer(503, { code: "rollup_not_run" }) })).error).toContain("not run yet");
+      // A 503 without the code (a proxy, an overload) is a failure, never "not run yet".
+      expect((await loadGatewayToolsDaily({}, { secretsPath, fetch: answer(503) })).error).toBe("admin answered 503");
       const old = await loadGatewayToolsDaily({}, { secretsPath, fetch: answer(404) });
       expect(old.error).toContain("gateway not yet updated");
       expect(old.outdated).toBe(true);

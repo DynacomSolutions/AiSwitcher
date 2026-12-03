@@ -8,6 +8,7 @@ import { PgHoldShare } from "../../src/gateway/hold-share.ts";
 import { PgUsageReadings } from "../../src/gateway/usage-readings.ts";
 import { migrate, PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { TOOLS_ROLLUP_LOCK_KEY } from "../../src/gateway/tools-rollup-pg.ts";
+import { PROJECTS_ROLLUP_LOCK_KEY } from "../../src/gateway/projects-rollup-pg.ts";
 import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { consumerOf, type UsageRow } from "../../src/gateway/types.ts";
@@ -82,6 +83,8 @@ if (!url && process.env.CI && !optOut) {
       await sql`DROP TABLE IF EXISTS usage_readings CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_tools_daily CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_tools_state CASCADE`;
+      await sql`DROP TABLE IF EXISTS gateway_usage_projects_daily CASCADE`;
+      await sql`DROP TABLE IF EXISTS gateway_usage_projects_state CASCADE`;
       // The continuous aggregate depends on the hypertable, so it goes first.
       await sql`DROP MATERIALIZED VIEW IF EXISTS gateway_usage_15m CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage CASCADE`;
@@ -1052,6 +1055,117 @@ if (!url && process.env.CI && !optOut) {
       const s = await fresh();
       expect(await s.rollupToolsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 0, rolledThrough: null });
       expect(await s.usageToolsDaily({ byApp: true }, ZONE)).toBeUndefined();
+    });
+  });
+
+  describe("PgGatewayStore daily project rollup (migration 0036)", () => {
+    const ZONE = "Asia/Bangkok";
+    const NOW = new Date("2026-11-20T05:00:00.000Z");
+    const base = { cacheReadTokens: 1, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false, provider: "claude" as const, app: "web", client: "claude-cli" };
+    const at = (daysAgo: number, hour = 3) => new Date(Date.UTC(2026, 10, 20 - daysAgo, hour)).toISOString();
+    const seed = (): UsageRow[] => {
+      const rows: UsageRow[] = [];
+      for (let d = 0; d < 20; d += 1) {
+        // Before the project column: no project. From day 9 on the wrapper reports one.
+        const project = d < 10 ? "acme/widget" : undefined;
+        rows.push({ ...base, ts: at(d), identity: "m1", model: "ma", inputTokens: 10 + d, outputTokens: 5, estCostUsd: 0.25, ...(project ? { project } : {}) });
+        rows.push({ ...base, ts: at(d, 8), identity: "m2", client: "codex_exec", model: "mb", inputTokens: 4, outputTokens: 6, ...(d < 5 ? { project: "acme/other" } : {}) });
+        rows.push({ ...base, ts: at(d, 9), identity: "m1", status: "rejected", httpStatus: 429, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 });
+      }
+      return rows;
+    };
+    const norm = (rows: unknown[]) => JSON.stringify((rows as Array<Record<string, unknown>>).map((r) => JSON.stringify({ ...r, estCostUsd: Math.round(Number(r.estCostUsd) * 1e6) / 1e6 })).sort());
+
+    test("the rollup equals the raw sums of served requests, matches the memory store and is idempotent", async () => {
+      const s = await fresh();
+      const rows = seed();
+      await s.appendUsage(rows);
+      expect((await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 })).skipped).toBe(false);
+      const first = (await s.usageProjectsDaily({}, ZONE))!;
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const second = (await s.usageProjectsDaily({}, ZONE))!;
+      expect(norm(second.rows)).toBe(norm(first.rows));
+      const served = rows.filter((r) => r.status === "ok");
+      expect(first.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(served.reduce((n, r) => n + r.inputTokens, 0));
+      expect(first.rows.reduce((n, r) => n + r.requests, 0)).toBe(served.length);
+      expect(first.backfilled).toBe(true);
+      expect(first.projectDataFrom).toBe(at(9).slice(0, 10));
+      expect(first.rows.some((r) => r.project === "")).toBe(true);
+      const memory = new MemoryGatewayStore();
+      await memory.appendUsage(rows);
+      expect(norm((await memory.usageProjectsDaily({}, ZONE))!.rows)).toBe(norm(first.rows));
+      const clients = (await s.usageProjectsDaily({ byClient: true }, ZONE))!;
+      expect(clients.rows.some((r) => r.client === "codex_exec")).toBe(true);
+    });
+
+    test("an unpriced request with tokens is counted, never priced at zero", async () => {
+      const s = await fresh();
+      await s.appendUsage([
+        { ...base, ts: at(1), identity: "m1", model: "ma", inputTokens: 10, outputTokens: 5, estCostUsd: 2, project: "acme/widget" },
+        { ...base, ts: at(1, 4), identity: "m1", model: "ma", inputTokens: 10, outputTokens: 5, project: "acme/widget" },
+      ]);
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      expect((await s.usageProjectsDaily({}, ZONE))!.rows).toEqual([expect.objectContaining({ requests: 2, estCostUsd: 2, unpricedRequests: 1, project: "acme/widget" })]);
+    });
+
+    test("a pass that loses the lock reports skipped and runs again; a late row inside the trailing window is picked up", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      const holder = new SQL(url as string);
+      let release: () => void = () => {};
+      let locked: () => void = () => {};
+      const held = new Promise<void>((r) => { release = r; });
+      const gotLock = new Promise<void>((r) => { locked = r; });
+      const hold = holder.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY})`;
+        locked();
+        await held;
+      });
+      try {
+        await gotLock;
+        expect(await s.rollupProjectsDaily(ZONE, { now: NOW })).toMatchObject({ skipped: true, chunks: 0 });
+        expect(await s.usageProjectsDaily({}, ZONE)).toBeUndefined();
+      } finally {
+        release();
+        await hold;
+        await holder.close();
+      }
+      expect((await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 })).skipped).toBe(false);
+      const before = (await s.usageProjectsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.requests, 0);
+      await s.appendUsage([{ ...base, ts: at(0, 4), identity: "m1", model: "ma", inputTokens: 1, outputTokens: 1, estCostUsd: 0.1, project: "acme/widget" }]);
+      await s.rollupProjectsDaily(ZONE, { now: NOW });
+      expect((await s.usageProjectsDaily({}, ZONE))!.rows.reduce((n, r) => n + r.requests, 0)).toBe(before + 1);
+    });
+
+    test("a new day zone is built next to the old one and is served only once it is complete", async () => {
+      const s = await fresh();
+      await s.appendUsage(seed());
+      await s.rollupProjectsDaily("UTC", { now: NOW, maxChunks: 20 });
+      expect((await s.usageProjectsDaily({}, "UTC"))!.zone).toBe("UTC");
+      expect(await s.rollupProjectsDaily(ZONE, { now: NOW, chunkDays: 7, maxChunks: 1 })).toMatchObject({ behind: true });
+      // The new zone is not complete yet: history stays served from the old zone.
+      expect((await s.usageProjectsDaily({}, ZONE))!.zone).toBe("UTC");
+      let guard = 0;
+      while ((await s.rollupProjectsDaily(ZONE, { now: NOW, chunkDays: 7, maxChunks: 1 })).behind && guard++ < 10) { /* keep going */ }
+      expect((await s.usageProjectsDaily({}, ZONE))!.zone).toBe(ZONE);
+    });
+
+    test("a day keeps its busiest projects only; the rest count under no project and the totals stay exact", async () => {
+      const s = await fresh();
+      const rows: UsageRow[] = [];
+      for (let i = 0; i < 5; i += 1) for (let n = 0; n <= i; n += 1) rows.push({ ...base, ts: at(1, 3 + n), identity: "m1", model: "ma", inputTokens: 1, outputTokens: 1, estCostUsd: 1, project: `acme/r${i}` });
+      await s.appendUsage(rows);
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20, maxProjects: 2 });
+      const view = (await s.usageProjectsDaily({}, ZONE))!;
+      expect(view.rows.map((r) => [r.project, r.requests]).sort()).toEqual([["", 6], ["acme/r3", 4], ["acme/r4", 5]]);
+      expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(rows.length);
+      expect(view.projectDataFrom).toBe(at(1).slice(0, 10));
+    });
+
+    test("an empty ledger rolls up nothing and the read answers undefined", async () => {
+      const s = await fresh();
+      expect(await s.rollupProjectsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 0, rolledThrough: null });
+      expect(await s.usageProjectsDaily({}, ZONE)).toBeUndefined();
     });
   });
 

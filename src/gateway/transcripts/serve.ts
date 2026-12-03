@@ -7,6 +7,7 @@ const gauge = (name: string, help: string, l: string, value: number | string): s
 /**
  * Prometheus text of the shipper, labelled by node. `s` is undefined until the start steps (migrations) have worked: the
  * gauges then read zero and `ais_transcript_index_up` reads 0, so an alert can see a node that never became ready.
+ * `ais_transcript_store_up` has no series until the first object store call ends.
  */
 export function renderShipperMetrics(s: TranscriptShipper | undefined, node: string): string {
   const l = `{node="${node.replace(/[\\"\n]/g, "_")}"}`;
@@ -19,7 +20,8 @@ export function renderShipperMetrics(s: TranscriptShipper | undefined, node: str
     ...gauge("ais_transcript_files_diverged", "Files that have a newer generation after a rewrite.", l, p?.filesDiverged ?? 0),
     ...gauge("ais_transcript_last_ship_timestamp_seconds", "Unix time of the last part shipped (0 before the first).", l, s?.lastShipSeconds ?? 0),
     ...gauge("ais_transcript_last_scan_timestamp_seconds", "Unix time of the last finished scan pass (0 before the first).", l, Math.floor((s?.lastScanMs ?? 0) / 1000)),
-    ...gauge("ais_transcript_store_up", "1 when the last call to the object store worked, else 0. Liveness never reads it.", l, s?.storeUp ? 1 : 0),
+    // No series until the first object store call has ended: a database outage at start must not read as a store outage.
+    ...(s?.storeChecked ? gauge("ais_transcript_store_up", "1 when the last call to the object store worked, else 0. No series before the first store call ends. Liveness never reads it.", l, s.storeUp ? 1 : 0) : []),
     ...gauge("ais_transcript_index_up", "1 when the last call to the index database worked, else 0. Liveness never reads it.", l, s?.indexUp ? 1 : 0),
     ...gauge("ais_transcript_root_empty", "1 when the last pass found no transcript file under the root (an unmounted or empty folder).", l, s?.rootEmpty ? 1 : 0),
     "# HELP ais_transcript_ship_failures_total Files that failed to ship (store, index or read errors).",
@@ -28,6 +30,9 @@ export function renderShipperMetrics(s: TranscriptShipper | undefined, node: str
     "# HELP ais_transcript_files_skipped_unsafe_total Files skipped by the open checks (symlink, FIFO, swapped file, path outside the root).",
     "# TYPE ais_transcript_files_skipped_unsafe_total counter",
     `ais_transcript_files_skipped_unsafe_total${l} ${s?.unsafeSkips ?? 0}`,
+    "# HELP ais_transcript_files_gone_total Files that vanished between the listing and the open (deleted, moved or renamed). Normal, not unsafe.",
+    "# TYPE ais_transcript_files_gone_total counter",
+    `ais_transcript_files_gone_total${l} ${s?.goneSkips ?? 0}`,
   ];
   return `${lines.join("\n")}\n`;
 }

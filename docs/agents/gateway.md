@@ -452,7 +452,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   active SubQ apps; display names are `<Identity> (SubQ)` and `★ Pool (SubQ)`. The entry is an `acpRegistry` entry for the registry agent
   `opencode` (`commandPath` = the `opencode` binary of the host shim folder, or of the pod binary folder), the same on a host and in a pod, with
   `OPENCODE_CONFIG_DIR` = the instance folder and `XDG_DATA_HOME` = `<folder>/data`. `applyOpencodeSubq` (`sync.ts`) writes the folder
-  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `baseURL` = `<gateway root>/<app>`, `apiKey`
+  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `enabled_providers: ["subq"]` (so OpenCode's
+  built-in `opencode/*` and `opencode-go/*` models never appear), `baseURL` = `<gateway root>/<app>`, `apiKey`
   = `{file:token}`, and the models `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.2`, `subq-snap-latest`, each with `temperature: false`
   (OpenCode then sends no temperature: SubQ Savant takes it omitted or `1`, and nothing here overrides that). The default model is
   `subq/subq-savant-latest`. The token goes to the 0600 file `<folder>/token` only, never to argv, the log, `settings.json` or the entry
@@ -505,7 +506,8 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   (or any header the gateway accepts). `?key=` is never read.
 - **T3 Code (owner rule 29 Nov 2026: every T3 provider goes through the gateway with its gateway app token, never direct).** A
   gemini app gives the ACP instance `t3-gemini-pool-acp` (pool app `agents-gemini` or `t3-gemini-pool`) or `t3-gemini-<identity>-acp`
-  (pin app `t3-gemini-<identity>`), and no other form (see "Gemini has one T3 form" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
+  (pin app `t3-gemini-<identity>`). With `AIS_GATEWAY_AGY_NATIVE_BIN` set it gives the native instance of T3's own `antigravity`
+  driver instead, with the same ids and no `-acp` suffix (see "Gemini on T3's `antigravity` driver" below). The ACP instance is made by `ais gateway t3-instances sync` like kimi and zai (`src/t3/instances/plan.ts`, `sync.ts`).
   An ACP entry starts the configured cluster adapter at `<binary-dir>/agy`. The adapter starts the Antigravity CLI in an agent pod.
   **Forms.** A pod always gets the gateway form (see below). The Google form needs a proxy that confines the Google user-info call, and the sync never
   writes a proxy variable, so the sync never writes a Google-form entry (owner rule, 30 Nov 2026). `AIS_GATEWAY_AGY_PASSTHROUGH` no longer selects a form.
@@ -566,26 +568,58 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   Run full sync and standalone audit on each upgraded node. Retain the legacy CONNECT deny rules while old sessions drain.
   To roll back to a runtime that requires a proxy, restore its matching AIS pin and configuration before launching new ACP sessions.
   Run the matching sync to restore the legacy ACP settings. Keep the same native IDs and app bindings during the rollout.
-- **Gemini has one T3 form (owner decision 2 Dec 2026).** The only Gemini instance is the `acpRegistry` entry `t3-gemini-pool-acp`
-  or `t3-gemini-<identity>-acp`, on every node. It always starts the cluster adapter, which starts `agy` in an agent pod behind the
-  AIS relay (`agent-shim agy-acp`, `acp-relay`, `ais __acp_relay agy`). So a usage limit is always a JSON-RPC `usage_limit` error with
-  `resetAt`, and the thread snoozes and wakes (see "Gemini (agy) usage limit"). The entry shows one model per base with a reasoning
-  drop-down, which T3's own `antigravity` driver does not. Gemini instances are the Gemini identity and the Gemini pool through
-  the gateway only. The native `antigravity` form, its switch `AIS_GATEWAY_AGY_NATIVE_BIN` and the `geminiNative` plan option are
-  removed. The variable has no effect any more, also when a node still sets it, and the sync no longer writes
-  `enableProviderUpdateChecks`. A value that an earlier run wrote stays.
-  **Migration.** An entry of the retired form (`driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP`,
-  `isNativeGeminiEntry`) is removed once its `-acp` entry was made or is current (`twinOf`, `replaced` in `sync.ts`). An `-acp` entry that
-  failed or was skipped keeps the old entry, and the audit reports it as outside the plan. A hand-made `t3-gemini-<x>` entry with another
-  driver is never removed or changed. A thread that used a native id has no instance after the removal: T3 keeps no link from the old id to
-  the `-acp` id. The lookups (`parseInstanceId`, `instanceIdsFor`) still resolve the old id to the same pool or identity, so a
-  favourite of the old id maps to the new instance.
+- **T3 native drivers (owner rule, 3 Dec 2026).** Never swap a T3 provider off its native driver onto a custom or generic ACP driver without explicit owner approval. Keep every provider on its native T3 driver wherever one exists for feature support and parity.
+- **Gemini on T3's `antigravity` driver (owner order 30 Nov 2026).** T3 0.1.7 has its own `antigravity` driver, so Gemini is not
+  always an `acpRegistry` entry. The switch is `AIS_GATEWAY_AGY_NATIVE_BIN` in the environment of the sync (the place where
+  `AIS_GATEWAY_AGY_PASSTHROUGH` is read). Its value is the absolute path of the adapter. A relative value fails the sync and the audit
+  with a clear message, before any write (`syncT3InstancesLive` reads it first, so no token file is written either).
+  **Not set or empty:** pod sync selects ACP. It removes the native entry after the replacement passes the same validation as standalone audit.
+  Either explicit disable flag takes precedence. A disabled replacement cannot displace an enabled twin.
   Pod Gemini sync requires the token directory that the launcher reads. A malformed scoped token reply or empty app list leaves
   the previous settings and mounts intact. Gemini and Kimi profile writes and token mounts roll back if the settings write fails.
   Pruning requires a successful sync. If another sync holds the settings, profiles or token mount lock, retry after it completes.
   If a managed setting changes during sync, the write stops and the profile rolls back. A retry starts from the current settings.
   If a replacement fails, sync retains the old entry, removes prohibited variables, and reports it as outside the plan.
-  On a host, unverified direct ACP fails.
+  On a host, unverified direct ACP fails. Any existing native entry keeps its ID.
+  **One value on every runner.** Every runner of the instance sync on one node must have the same value of `AIS_GATEWAY_AGY_NATIVE_BIN`,
+  including the host profile-sync daemon tick (`src/sync/t3-instances-ticker.ts`). Pods use the container environment.
+  The rollback leaves `enableProviderUpdateChecks` as it is: the earlier value is not known, so AIS does not restore it.
+  **Adapter check.** Before any write, the sync makes the check that T3 0.1.7 makes: the path resolves (`realpath`), the real file
+  is a file with an execute bit, and an executable file `localharness_external` is in the folder of the REAL path. When one check
+  fails, the run goes on as if the switch were not set (the `-acp` entries are planned and kept, nothing native is written, no
+  top-level key is set) and reports one `failed` item named `AIS_GATEWAY_AGY_NATIVE_BIN` that gives the path and the failed check. It never
+  throws. The audit makes the same check and fails every native entry while it fails.
+  **Ownership.** With the switch on or off (the rollback needs it), an id `t3-gemini-<x>` without `-acp` is owned only when this run plans it, or when its entry has
+  `driver: "antigravity"` and an environment item `AIS_GATEWAY_AGY_APP` (`isNativeGeminiEntry`). A hand-made entry such as
+  `t3-gemini-mine` with another driver is never removed or changed.
+  With the switch set, the plan for `gemini` holds one kind, `antigravity` (`src/t3/instances/plan.ts`, `geminiNative`), with ids
+  `t3-gemini-pool` and `t3-gemini-<identity>`. The `acp-gemini` kind is not planned. The sync removes the old `t3-gemini-*-acp` entry of
+  an instance with the usual removal path, once its native twin is made or current. A twin that is skipped or failed keeps the old entry.
+  The entry is exactly:
+  `{driver: "antigravity", displayName, enabled: true, config: {authMethod: "oauth-personal", binaryPath: <the switch value>},
+  environment: [{name: "AIS_GATEWAY_AGY_APP", value: <gateway app name of the instance>, sensitive: false}]}`. `enabled: true` is
+  required, because the T3 schema default is false. The sync keeps the keys that T3 or the user own (`displayName`, `enabled`,
+  `accentColor`, other `config` keys). It removes `config.apiKey`, `gcpProject`, `gcpLocation`, `customModels` and every ACP key
+  (`command`, `commandPath`, `commandArgs`, `source`, `agentId`, `authMethodId`, `distribution`). The environment holds that one name only.
+  T3 starts `<binaryPath> --uid=` and speaks ACP. In a T3 pod that path is the cluster adapter, which starts the real `agy` in an
+  agent pod. That pod holds the gateway URL and the placeholder login. T3 sends `authenticate` with `oauth-personal` and `agy` answers
+  from the placeholder. The models and the `thought_level` option come from `agy` over ACP, so AIS holds no model list.
+  **No login file, no token and no proxy variable go into the T3 home.** The sync writes nothing in the instance folder: no
+  placeholder, no `antigravity-acp/settings.json`, no `.env`. It does not create the folder, and an old folder stays. The reason is the
+  T3 usage probe. After every provider health check it reads `<T3 base dir>/userdata/providers/antigravity/<sha256 hex of the
+  instance id>/antigravity-acp/acp_token.json`. When that file holds `client_id`, `client_secret` and `refresh_token`, the T3 server
+  calls Google with it (token refresh, user info, Code Assist). When the file does not exist, the probe is silent.
+  With the switch set, the sync also sets the top-level T3 setting `enableProviderUpdateChecks: false` in `settings.json`. T3 then makes
+  no hourly model-manifest fetch. Without the switch the key is not touched. Other top-level keys stay.
+  The audit judges a native entry by its shape (`judgeNative` in `audit.ts`): driver `antigravity`, `authMethod` `oauth-personal`, an
+  absolute `binaryPath` equal to the switch, and exactly one `AIS_GATEWAY_AGY_APP` that is non-empty and names the planned app, with
+  no other variable. It fails when the entry holds `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY`, `GEMINI_API_KEY`,
+  `GOOGLE_API_KEY` or any proxy variable, when `config.apiKey` is set, or when `acp_token.json` (or any login-named file)
+  exists in the T3 profile folder above. It prints the path of that file, never its content. A profile folder that it cannot read (any error but a missing folder, for example `EACCES`) also fails the entry, with the folder path only. A native row has no base URL host and
+  no token evidence in the entry: `host` and `token` read `none`. Audit requires the app token from the configured mount or host secrets store.
+  The lookups accept both id forms, because nodes switch one at a time: `parseInstanceId` parses `t3-gemini-<x>` with or without `-acp`, and
+  `instanceIdsFor` lists the `-acp` id and then the native id. So the favourites mapping and `hasGeminiT3Instance` (which makes
+  `ais upgrade` install `agy`) treat both forms alike. The plan, the sync and the removal rule still choose one form by the switch.
 - **Audit.** Every `t3-instances sync` run prints one `audit` line per planned instance (instance id, driver, base URL host, token
   source `gateway app <name>` or `none`, fingerprint at most, pass or fail). `ais gateway t3-instances --audit` prints the same table
   and exits non-zero on any fail: a base URL host that is not the gateway host, a key without the `aisg_` prefix, or no gateway token.
@@ -594,12 +628,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `[providers.gateway]`, gemini the login file `antigravity-cli/antigravity-oauth-token` of the instance folder (the base URL of a gemini
   instance is its `--cloud_code_endpoint` argument). Unrelated MCP `base_url` or `*_API_KEY` keys of a copied config never count.
   Gemini ACP audit checks the saved driver, local command path, arguments, environment, and exact app URL against the selected form.
-  Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains the retired native entry and reports the mismatch.
+  Both ACP forms require the app name to match the instance family. If a pin uses a different app name, sync retains its native twin and reports the mismatch.
   Use the same `--flavour`, `--binary-dir`, and `--token-dir` for standalone audit as for sync.
   The gateway form takes its URL from `AGY_LLM_GATEWAY_URL` (the retired Google form took it from `--cloud_code_endpoint`).
   Both forms reject credential selectors and login files outside the expected placeholder rules.
   Gemini sync and the host ticker report audit failures. Missing app tokens fail the run for Gemini and do not suppress proxy cleanup.
-  A Gemini entry that fails validation for any reason (wrong app family, unknown login file, an error during the run) keeps no
+  A Gemini entry that fails validation for any reason (wrong app family, unknown login file, failed native audit, an error during the run) keeps no
   proxy variable: the run removes them from the retained entry, and still reports `failed`. The list also holds `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
   `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`.
   A Gemini entry that a user disabled in T3 is reported as `skipped` (detail `disabled in T3; ...`), never `failed`, because the cluster runs the sync
@@ -1468,7 +1502,7 @@ directory (`~/.ais/t3/acp-<hash>`). T3 Code itself is not changed.
 
 ### Gemini (agy) usage limit: snooze and wake (row 24.507)
 
-Fault, 1 Dec 2026: a T3 Gemini thread (the native `antigravity` driver, since retired, a `delegate_task` child) ended its run as "completed". Its final
+Fault, 1 Dec 2026: a T3 Gemini thread (native `antigravity` driver, a `delegate_task` child) ended its run as "completed". Its final
 message was the gateway limit text. Nothing snoozed the thread or woke it at the reset, and the parent got the limit text as the result.
 
 Where the text comes from (measured with the real `agy` 1.5.20 against a stub gateway, 1 Dec 2026):
@@ -1510,9 +1544,10 @@ the agent `{"result":{"action":"cancel"}}` per elicitation (`{"result":{"outcome
 `session/cancel`, then the prompt. The relay logs `acp-relay: cancelled orphaned elicitation <id> ... before new prompt`. A late client answer
 to a cancelled id is dropped (`fromClient` returns null).
 
-Wiring (2 Dec 2026): every Gemini launch uses the relay. The only T3 form is the `-acp` registry entry. It starts the cluster adapter, which
-starts the agent pod, and the pod runs `agent-shim agy-acp` (`agent-runtime/bin/acp-relay`, `ais __acp_relay agy --fallback=<agy>`). The native
-`antigravity` driver, which had no relay of its own, is retired. `ais __acp_relay agy --binary=<launcher> [args]` also works with any launcher.
+Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
+(`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
+the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
+That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
 
 ### Codex usage limits on a folder
 
@@ -1853,7 +1888,7 @@ Gateway. One list for the gateway owner, in `gateway_favourites` (migration `001
 
 Extension. The service worker owns the stars (`ChatHub`): the panel sends `ais-chat-favourite`, the worker sends the change to the gateway, saves the list in `chrome.storage.local` (`chatFavourites`, with `chatFavouritesSynced` for the last gateway list) and follows `chat.fav.list` live. After each connect the first list is merged once with the local one: a local star the gateway never reported goes up, and a star taken away offline is removed at the gateway. Offline the star stays local and goes up on the next connect.
 
-Gemini stars sync between the Gemini instances (the `-acp` form, and the retired native ids that a favourite may still name) through the gateway. AIS sends `scope=all` on daemon API requests and checks for `"scope": "all"` in the reply. The gateway shows only chat providers to Chrome clients and to daemon clients that omit this query parameter. A sync against an older gateway keeps Gemini stars and pending changes locally until the gateway supports them.
+Gemini stars sync between native and ACP T3 instances through the gateway. AIS sends `scope=all` on daemon API requests and checks for `"scope": "all"` in the reply. The gateway shows only chat providers to Chrome clients and to daemon clients that omit this query parameter. A sync against an older gateway keeps Gemini stars and pending changes locally until the gateway supports them.
 
 Host: `ais t3 favourites sync [--once] [--t3-home=<dir>]`. It reads the gateway list, sends the stars made in T3 since the last run, and makes T3's mapped favourites equal to the gateway list. It changes only the `favorites` key, writes next to the file and renames (mode and owner kept, the indent and the final newline kept), and does nothing when the file is already right, so the file event of its own write ends the loop. When T3 writes the file during a round, the round starts again: the write checks the text, then the size, inode and modification time, just before the rename (a rename cannot be made conditional, so a write inside the last microseconds can still be lost, and the next round sends the star again). A `settings.json` that is a symlink is written through: the temp file goes next to the link target and the link stays. The file goes through `JSON.parse` and `JSON.stringify`, which normalises CRLF, escapes, the key order of integer-like keys and number forms; T3 files carry none of these. The folder watch sees only writes in the `userdata` folder, so a target in another folder is picked up by the 60 s poll. A favourite whose instance AIS does not map stays where it is and is never sent. A removal in T3 is found by comparing with the last sync, kept in `~/.ais/state/t3-favourites/<home hash>.json`. The long-running mode watches the settings folder, holds a long poll at the gateway and polls every 60 s as a backup. The profile-sync daemon runs it for the T3 home of this host (`T3CODE_HOME`, else `~/.t3`) when `AIS_GATEWAY_ADMIN_URL` and `AIS_GATEWAY_ADMIN_TOKEN` are set (environment or `~/.secrets`). Cluster T3 pods run `ais t3 favourites sync` as a sidecar, as described in "Sidecar in a cluster T3 pod" below.
 
@@ -2500,6 +2535,45 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
   read (contract test in `test/gateway/store-contract.ts`); the Postgres tests (rollup = raw sums, idempotent re-run, catch-up, late rows, lock
   held by another replica, zone swap, truncation order, failed requests, DST day) are in `test/gateway/pg-store.test.ts` and need
   `AIS_GATEWAY_TEST_DATABASE_URL`. Cluster config owed (not in this repo): set `AIS_USAGE_DAY_ZONE` on the gateway pods to the console's usage zone.
+
+**Project label and the daily project rollup (3 Dec 2026, owner decision: the Usage tabs Projects, Repos and Orgs read the gateway database).**
+The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing depends on the host collector or `ais-usage-snapshot.service`
+(which stays for host CLI use).
+- *Signal.* The request header `X-AIS-Project: <org>/<repo>`. The wrappers build it at launch from the `origin` remote of the working folder
+  (plain file reads, `src/shared/git-remote.ts`, `src/shared/project-label.ts`). Allowed: 2 to 3 segments of `[A-Za-z0-9._-]` (3 so a GitLab
+  subgroup `group/sub/repo` works), each at most 100 characters, none starting with a dot, and the label is stored in LOWER CASE, so one repository
+  gives one row. No host, no path, no home folder. The launch never turns a path into a label (`labelFromRemoteUrl`): a `file:` url, a url with a
+  backslash, a single-letter host (a Windows drive), and an scp-like remote whose path starts with `/` or `~` (`user@host:/home/user/x.git`) give no
+  label; `ssh://` and scp-like remotes give a label only for exactly `org/repo`; only `https://`, `http://` and `git://` allow the subgroup.
+  A parent (an agent pod) may set `AIS_PROJECT_LABEL=<org>/<repo>` instead (same check): it is the POD OVERRIDE and nothing else sets it.
+  The header goes ONLY on gateway traffic, never to a provider. On EVERY Claude launch the wrapper first removes its own `X-AIS-Project` line from
+  the inherited `ANTHROPIC_CUSTOM_HEADERS` (a parent's label never leaks to a provider or another repository) and adds it again only for a launch
+  routed through the gateway (`isGatewayRoutedDir`) that has a label; the user's other lines stay, and the variable is unset when nothing is left.
+  Every OTHER tool removes the same line too (the pi bundle holds an Anthropic SDK client that sends each line as a request header), and every launch
+  that does not set its own Codex override unsets an inherited `AIS_PROJECT_HEADER_VALUE`. The header name is matched before the first colon, trimmed
+  and lower-cased. Only Codex reads `AIS_PROJECT_HEADER_VALUE`, and only through its gateway provider override, so it cannot reach a provider.
+  Codex gets `-c model_providers.ais-gateway.env_http_headers={"X-AIS-Project"="AIS_PROJECT_HEADER_VALUE"}` plus that variable (its own name, so a
+  wrapper started inside Codex still reports its own repository), only when the folder's `config.toml` already has the `ais-gateway` provider table
+  and no `env_http_headers` of its own, inline or as a sub-table (the user's headers are never replaced). A dotted key with a quoted segment does
+  not work in Codex 0.169, the inline table does; a Codex folder on the built-in provider with `chatgpt_base_url` has no hook. ONLY Claude and
+  Codex send the label today; grok, kimi, zai, pi, opencode and agy send nothing yet. Both captures were proved with a loopback server (Claude Code
+  2.1.326, Codex 0.169.0). Claude's own `settings.json` `env` would override the wrapper value (the row then has no project).
+- *Gateway.* `app.ts` reads the header with `validProjectLabel` (a value of another shape is dropped, never stored, never logged) into
+  `gateway_usage.project` (nullable, migration 0036, no index) and strips the header from the upstream request (`upstreamHeaders`).
+- *Rollup.* `src/gateway/projects-rollup-pg.ts`, the same pattern as the tool rollup and the same 5 minute leader tick (`serve.ts`): own
+  advisory lock key (`PROJECTS_ROLLUP_LOCK_KEY`), zone-keyed rows and state (`gateway_usage_projects_daily`, `gateway_usage_projects_state`),
+  whole days replaced in one transaction, `statement_timeout` and `lock_timeout` per chunk, a pass that loses the lock reports `skipped` and the
+  tick runs again, a zone served only when complete, a chunk that hits the statement timeout is halved and retried (a first backfill cannot stall),
+  and at most 200 distinct projects per provider, account and day are kept (the busiest; the rest count under the empty project). The first
+  project day comes from the rollup rows just written, not from a second scan of the ledger. Only served requests (`status = ok`) count. `est_cost_usd` is the sum of known costs and
+  `unpriced_requests` counts requests with tokens and no price: a missing price is never a zero cost.
+- *Backfill.* None. Old rows have `project` NULL and fall under the empty project, shown as "(no project reported)". `project_data_from` is
+  the first day with a reported project, and the tabs say "Project data starts on <day>".
+- *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway
+  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console reads the last 366 days only ("All time" on these tabs means that) and the admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
+- *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
+  entrypoint are in another repository; `AIS_PROJECT_LABEL` is the optional explicit hook there (the pod override; Codex's own variable is `AIS_PROJECT_HEADER_VALUE`). Tests: `test/gateway/project-ledger.test.ts`,
+  the Postgres block "daily project rollup" in `test/gateway/pg-store.test.ts` (needs `AIS_GATEWAY_TEST_DATABASE_URL`), `test/shared/project-label.test.ts`.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.
@@ -2684,7 +2758,8 @@ Shipper settings (set in `.cluster`, not here):
   `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (no write, no symlink at the last name, no hang on a FIFO), then `fstat` on the open descriptor: it must
   be a regular file with the device and inode of the listing, and the real path of the descriptor (`/proc/self/fd/<n>`, Linux) must be under the
   real root (this catches a parent folder that became a symlink). Any other result skips the file, logs the reason (never a path) and counts
-  `ais_transcript_files_skipped_unsafe_total`. The shipper never writes, renames, truncates or deletes a file. The mount must be read only too.
+  `ais_transcript_files_skipped_unsafe_total`. A file that is gone at the open (deleted, moved to `archived_sessions/`, or renamed during a long
+  pass) is normal: it is skipped quietly and counted in `ais_transcript_files_gone_total`, never as unsafe. The shipper never writes, renames, truncates or deletes a file. The mount must be read only too.
   Tests: symlink swap after the listing, FIFO, a file swapped for a new inode, a parent folder swapped for a symlink (same inode through a hard
   link), and a read-only tree whose content, size, times and names stay the same.
 - Which files: `classify.ts`. `claude/<identity>/projects/<project-key>/<session>.jsonl` (also the sibling folder
@@ -2731,7 +2806,7 @@ Shipper settings (set in `.cluster`, not here):
 - Live files: a file ships at most once per `AIS_TRANSCRIPT_FLUSH_GAP_SECONDS` (30), unless a whole part is waiting. A last line without a
   line end waits, and ships alone when the file did not change for `AIS_TRANSCRIPT_SETTLE_SECONDS` (300).
 - History import: the first pass walks the whole root and ships everything, newest file first, with `AIS_TRANSCRIPT_CONCURRENCY` (3) files at
-  once. The process sets CPU nice 10 and the lowest best-effort IO class (`io-priority.ts`, Linux, best effort). The node row in
+  once. The process sets CPU nice 10 and the idle IO class (class 3, level 0, `io-priority.ts`, Linux; a failed call is ignored). The node row in
   `ais_transcript_node` counts `files_total`, `files_shipped`, `bytes_total`, `bytes_shipped`, `failures` and `last_ship_at`, and sets
   `import_complete_at` once, in the first pass that leaves nothing pending. An empty or missing root never completes the import (it may be an
   unmounted folder): the row stays open and `ais_transcript_root_empty` reads 1. A failed file waits (30 s, doubling, at most 15 minutes) and the
@@ -2765,8 +2840,10 @@ Shipper settings (set in `.cluster`, not here):
   a 90 s limit for each attempt. A database that is down at start never ends the process.
 - `GET /metrics` (Prometheus text, label `node`): `ais_transcript_files_pending`, `ais_transcript_bytes_pending`,
   `ais_transcript_last_ship_timestamp_seconds` (0 before the first ship), `ais_transcript_ship_failures_total`,
-  `ais_transcript_store_up` and `ais_transcript_index_up` (1 when the last call worked, else 0; both 0 before the start steps worked),
-  `ais_transcript_root_empty` (1 when the last pass found no transcript file), `ais_transcript_files_skipped_unsafe_total`, and the extras
+  `ais_transcript_store_up` and `ais_transcript_index_up` (1 when the last call worked, else 0). `index_up` is 0 before the start steps worked,
+  so an alert sees a node that never became ready. `store_up` has no series until the first object store call ends, so a database outage at
+  start never reads as a store outage. `ais_transcript_root_empty` (1 when the last pass found no transcript file),
+  `ais_transcript_files_skipped_unsafe_total`, `ais_transcript_files_gone_total` (files that vanished before the open), and the extras
   `ais_transcript_files_total`, `ais_transcript_bytes_total`, `ais_transcript_files_diverged`, `ais_transcript_last_scan_timestamp_seconds`.
   Scrape it into VictoriaMetrics next to the other node metrics.
 - Suggested alert rules for `.cluster` (watchdog):
@@ -2796,9 +2873,9 @@ Shipper settings (set in `.cluster`, not here):
   expr: increase(kube_pod_container_status_restarts_total{container="transcript-ship"}[30m]) > 2
 ```
 
-  A node with no transcript metric at all is also a gap: alert on `absent` per node, or on a node that runs `ais-gateway-node` and has no sample.
+  A node with no transcript metric at all is also a gap: alert on `absent` per node, or on a node that runs a `ais-transcript-ship` pod and has no sample.
   Set the low priority in the container spec too (small CPU request, a low CPU limit, and the IO weight where the runtime has one): the
-  process asks for nice 10 and the lowest best-effort IO class (`io-priority.ts`), but a container may refuse it.
+  process asks for nice 10 and the idle IO class (`io-priority.ts`), but a container may refuse it.
 
 ### Console read (`src/server/transcripts/`)
 

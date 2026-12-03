@@ -195,18 +195,24 @@ describe("picker order as T3 Code 0.1.7 sorts it", () => {
   });
 });
 
-// Z.AI and Gemini pools: the ZCode ACP entry and the Gemini ACP entry (pod).
+// Z.AI and Gemini pools: the ZCode ACP entry, the Gemini ACP entry (pod) and the native Gemini entry (no `-acp`).
 describe("Z.AI and Gemini pool names", () => {
   const ZAI = app("t3-zai-pool", "zai", pool);
   const GEMINI = app("agents-gemini", "gemini", pool);
   const modelList = (async () => Response.json({ data: [{ id: "model-a" }] })) as unknown as typeof fetch;
+  const SWITCH = "AIS_GATEWAY_AGY_NATIVE_BIN";
   const ZAI_ID = "t3-zai-pool-acp";
+  let adapter = "";
   const runAll = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
     syncT3Instances({ apps: [...APPS, ZAI, GEMINI], home, env: {}, secretsPath: appKeys, gatewayRoot: "https://gw.example/gateway", now: () => (clock += 5000), fetch: modelList, flavour: "pod", binaryDir: "/opt/agents", ...extra });
 
   beforeEach(async () => {
     const more = ["T3_ZAI_POOL", "AGENTS_GEMINI"].map((n) => `AIS_GATEWAY_APP_${n}_TOKEN=${TOKEN}\n`).join("");
     await writeFile(appKeys, `${await readFile(appKeys, "utf8")}${more}`);
+    adapter = join(home, "adapter", "agy-adapter");
+    await mkdir(join(home, "adapter"), { recursive: true });
+    await writeFile(adapter, "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(join(home, "adapter", "localharness_external"), "#!/bin/sh\n", { mode: 0o755 });
   });
 
   test("a new Z.AI pool and a new Gemini ACP pool get the star", async () => {
@@ -217,9 +223,17 @@ describe("Z.AI and Gemini pool names", () => {
     expect(got["t3-gemini-pool-acp"]).toBe("★ Pool (Gemini)");
   });
 
-  test("an existing Z.AI and Gemini pool with the earlier generated name is renamed, and a name of the user stays", async () => {
-    for (const gem of ["t3-gemini-pool-acp"] as const) {
-      const env = {};
+  test("a new native Gemini pool gets the star", async () => {
+    const items = await runAll({ env: { [SWITCH]: adapter } });
+    expect(items.filter((i) => i.status === "failed")).toEqual([]);
+    const got = await names();
+    expect(got["t3-gemini-pool"]).toBe("★ Pool (Gemini)");
+    expect(got["t3-gemini-pool-acp"]).toBeUndefined();
+  });
+
+  test("an existing Z.AI and Gemini pool (ACP and native) with the earlier generated name is renamed, and a name of the user stays", async () => {
+    for (const [gem, native] of [["t3-gemini-pool-acp", false], ["t3-gemini-pool", true]] as const) {
+      const env = native ? { [SWITCH]: adapter } : {};
       await seed({});
       await runAll({ env });
       const s = (await read()).providerInstances as Record<string, Record<string, unknown>>;

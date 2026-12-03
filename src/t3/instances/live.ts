@@ -2,7 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Admin, connect, type GatewayCliDeps } from "../../cli/gateway/apps.ts";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
-import { AGY_DISABLED_DETAIL, AGY_DISABLED_REASON, AGY_PASSTHROUGH_GATE, agyAppToken, isAgyAppToken } from "./agy.ts";
+import { AGY_DISABLED_DETAIL, AGY_DISABLED_REASON, AGY_PASSTHROUGH_GATE, AGY_NATIVE_BIN_ENV, agyAppToken, agyNativeBin, isAgyAppToken } from "./agy.ts";
 import { auditT3Instances, type AuditRow } from "./audit.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileEdit } from "./file-transaction.ts";
 import { instancesToken } from "../../gateway/instances-token.ts";
@@ -68,6 +68,8 @@ async function setting(deps: GatewayCliDeps, key: string): Promise<string | unde
  * file per app (mode 0600). Without it the admin token reads the list and the app tokens come from the token folder or ~/.secrets.
  */
 export async function syncT3InstancesLive(cliDeps: GatewayCliDeps, opts: LiveSyncOptions = {}): Promise<SyncItem[]> {
+  // Read and check the native Gemini switch first: a relative value fails here, before any token file is written.
+  agyNativeBin(opts.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
   return withT3InstanceSyncLock(opts, () => syncLiveLocked(cliDeps, opts));
 }
 
@@ -143,7 +145,7 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
 
   // The ticker consumes sync items, so a Gemini audit failure must replace any healthy status for that entry.
   for (const row of rows) {
-    if (!row.id.startsWith("t3-gemini-") || row.verdict === "pass") continue;
+    if ((!row.id.startsWith("t3-gemini-") && row.id !== AGY_NATIVE_BIN_ENV) || row.verdict === "pass") continue;
     const index = items.findIndex((i) => i.id === row.id);
     const item = items[index];
     // The sync already checked a disabled entry with every rule but the token mount. It gets no token file, so the audit finds no mount for it.

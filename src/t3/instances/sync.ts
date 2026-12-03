@@ -13,7 +13,7 @@ import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
 import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
-import { AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
+import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
@@ -113,6 +113,8 @@ interface Ctx {
   bin: (name: string) => string;
   check: boolean;
   now: () => number;
+  /** The adapter path of the native Gemini form (`AIS_GATEWAY_AGY_NATIVE_BIN`), or undefined when the switch is off. */
+  nativeBin: string | undefined;
   files: InstanceFileTransaction[];
   /** Restore markers to delete once the settings write succeeded (never in a dry run). */
   markerClears: string[];
@@ -176,7 +178,7 @@ async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 }
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  const gemini = p.kind === "acp-gemini";
+  const gemini = p.kind === "acp-gemini" || p.kind === "antigravity";
   if (!gemini && c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
   // The ZCode CLI speaks Anthropic messages (`anthropic-messages`) and the gateway forwards by app style, so the instance
   // needs an anthropic-style app. With only an OpenAI-style zai app in the list the instance stays as it is.
@@ -207,6 +209,8 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
       return applyOpencodePod(c, p);
     case "codex":
       return applyCodex(c, p, url, token);
+    case "antigravity":
+      return applyAntigravity(c, p, token);
     case "acp-zai":
       return applyZcode(c, p, url, token);
     case "acp-gemini":
@@ -503,6 +507,30 @@ async function applyOpencodeSubq(c: Ctx, p: PlannedInstance, url: string, token:
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
 }
 
+/**
+ * The native Gemini entry: T3's own `antigravity` driver (`<binaryPath> --uid=`). The adapter at `binaryPath` starts agy in an agent
+ * pod, which holds the gateway URL and the placeholder login. So the entry carries the app name only: no login file, no token, no
+ * proxy variable, and nothing is written in the instance folder (an old folder stays; the audit reads the T3 profile folder for login files).
+ */
+async function applyAntigravity(c: Ctx, p: PlannedInstance, token: string): Promise<SyncItem> {
+  const binaryPath = c.nativeBin!;
+  const existing = obj(instancesOf(c)[p.id]);
+  const { command: _c, commandPath: _p, commandArgs: _a, source: _s, agentId: _i, ...top } = existing ?? {};
+  const config = { ...obj(existing?.config) };
+  for (const key of AGY_NATIVE_DROP_CONFIG) delete config[key];
+  const kept = c.o.onlyMissing ? keepAgyEnvironment(existing, (name) => name.toUpperCase() !== AGY_APP_ENV && !isAgyOverrideVariable(name)) : [];
+  const candidate = {
+    ...top, driver: "antigravity", ...lead(existing, p), config: { ...config, authMethod: AGY_NATIVE_AUTH_METHOD, binaryPath },
+    environment: [agyEnv(AGY_APP_ENV, p.app), ...kept],
+  };
+  const audit = await auditGeminiEntry(p, candidate, {
+    folder: folderOf(c, p.id), t3Home: c.t3Home, gatewayRoot: c.o.gatewayRoot, options: c.o, nativeBin: binaryPath, token, allowDisabled: true,
+  });
+  if (audit.verdict !== "pass") return failGemini(c, p.id, audit.reason ?? "Gemini profile validation failed");
+  const changed = await putEntry(c, p.id, () => candidate);
+  return { id: p.id, status: changed ? (existing ? "updated" : "created") : "current", detail: "gemini form: native antigravity driver" };
+}
+
 /** Pod: OpenCode chat runs as the ACP agent `opencode`, usage as the built-in driver (two instances, one app). */
 async function applyOpencodePod(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   const folder = folderOf(c, p.id);
@@ -520,12 +548,19 @@ async function applyOpencodePod(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 
 /** Compares the live app list with settings.json and applies the difference. Never reads a cached list. */
 export async function syncT3Instances(o: SyncT3InstancesOptions): Promise<SyncItem[]> {
+  agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
   return withT3InstanceSyncLock(o, () => syncLockedT3Instances(o));
 }
 
 /** The live caller holds the same lock through fetch, audit and pruning. */
 export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<SyncItem[]> {
   if (o.apps.length === 0) throw new Error("the gateway returned no gateway apps; nothing is changed");
+  // The native Gemini switch. A relative value throws here, before anything is read or written.
+  const requestedBin = agyNativeBin(o.env?.[AGY_NATIVE_BIN_ENV] ?? process.env[AGY_NATIVE_BIN_ENV]);
+  // The adapter check T3 0.1.7 makes (see `agyNativeBinProblem`). A failed check never throws: the run goes on as if the switch were
+  // not set, so a node keeps its working `-acp` entries, and one failed item says why.
+  const binProblem = requestedBin === undefined ? undefined : await agyNativeBinProblem(requestedBin);
+  const nativeBin = binProblem === undefined ? requestedBin : undefined;
   const home = o.home ?? homedir();
   const t3Home = t3Paths({ home, ...(o.env ? { env: o.env } : {}) }).t3Home;
   const flavour = o.flavour ?? "host";
@@ -541,14 +576,16 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     bin: (name) => (flavour === "pod" ? join(binaryDir, name) : join(home, ".local", "bin", name)),
     check: o.check === true,
     now: o.now ?? Date.now,
+    nativeBin,
     files: [],
     markerClears: [],
     revived: new Set(),
   };
-  const plan = planT3Instances(o.apps);
+  const plan = planT3Instances(o.apps, { geminiNative: nativeBin !== undefined });
   const out: SyncItem[] = [];
   const readyApps = new Set<string>();
   const missingBefore = new Set(plan.map((p) => p.id).filter((id) => instancesOf(c)[id] === undefined));
+  if (binProblem !== undefined) out.push({ id: AGY_NATIVE_BIN_ENV, status: "failed", detail: `${binProblem}; the switch is ignored in this run: the -acp Gemini entries stay, and an existing native entry is rolled back to -acp in this run when its -acp twin is made or current` });
   for (const p of plan) {
     try {
       const item = await applyOne(c, p);
@@ -568,14 +605,18 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
   const keep = new Set(plan.map((p) => p.id));
   if (flavour === "pod") for (const p of plan) if (p.kind === "opencode") keep.add(`${p.id}-usage`);
   const managed = (id: string): boolean => isManagedInstanceId(id, { planned: keep.has(id), entry: instancesOf(c)[id] }) || (flavour === "pod" && /^t3-opencode-.+-usage$/.test(id));
-  // Gemini has one form, the `-acp` entry (always behind the AIS relay). A retired native-shaped entry (T3's own `antigravity` driver)
-  // goes once its `-acp` twin was made or is current. The twin replaces it, so these ids are outside the "more than half" guard below.
-  // A twin that was skipped or failed keeps the old entry.
+  // Two Gemini forms of one instance never stay together. The `-acp` entry goes once its native twin was made or is current (switch
+  // on). A native-shaped entry goes once its `-acp` twin was made or is current (switch off, or a failed adapter check: the rollback).
+  // The twin replaces it, so these ids are outside the "more than half" guard below. A twin that was skipped or failed keeps the old entry.
   // Grok has one direction only: the `-acp` twin of an earlier release goes once its native instance `t3-grok-<x>` is in place.
   const grokNativeOf = (id: string): string | undefined => (isGrokTwinEntry(instancesOf(c)[id]) ? grokTwinNative(id) : undefined);
   const twinOf = (id: string): string | undefined => {
     const grokNative = grokNativeOf(id);
     if (grokNative !== undefined) return keep.has(grokNative) ? grokNative : undefined;
+    if (/^t3-gemini-.+-acp$/.test(id)) {
+      const native = id.slice(0, -"-acp".length);
+      return nativeBin !== undefined && keep.has(native) ? native : undefined;
+    }
     return isNativeGeminiId(id) && !keep.has(id) && keep.has(`${id}-acp`) ? `${id}-acp` : undefined;
   };
   // With onlyMissing, retain both existing IDs even when Gemini repairs the selected entry.
@@ -624,6 +665,15 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       // A user who ran Grok through the twin keeps running it: the native instance then becomes enabled. A twin that was disabled changes nothing.
       const grokNative = replaced.includes(id) ? grokNativeOf(id) : undefined;
       const twinEnabled = grokNative !== undefined && obj(instancesOf(c)[id])?.enabled === true;
+      if (id.startsWith("t3-gemini-") && id.endsWith("-acp") && replaced.includes(id)) {
+        const target = plan.find((p) => p.id === twinOf(id));
+        // Disable the old host executable before touching its profile, even if cleanup fails.
+        if (flavour === "host") await cleanRetainedGemini(c, id, true);
+        if (target) {
+          const edit = await readAgyLegacyEnv(folderOf(c, id), `${o.gatewayRoot.replace(/\/+$/, "")}/${target.app}`);
+          if (edit && !c.check) c.files.push(await stageInstanceFiles([edit], "Gemini profile"));
+        }
+      }
       const r = await applyT3Instance({ id, driver: "claude", app: "", gatewayUrl: "", home, ...(o.env ? { env: o.env } : {}), check: c.check, remove: true, now: c.now, batch: c.batch });
       const item: SyncItem = { id, status: r.status === "removed" ? "removed" : "current" };
       if (twinEnabled && r.status === "removed" && (c.check || obj(instancesOf(c)[grokNative!]) !== undefined)) {
@@ -634,6 +684,12 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     } catch (e) {
       out.push({ id, status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
+  }
+  if (nativeBin !== undefined) {
+    // T3 then makes no hourly model-manifest fetch (a call to a third-party host). Other top-level keys stay.
+    const have = c.batch.settings.enableProviderUpdateChecks === false;
+    if (!have && !c.check) c.batch.topLevel = { ...c.batch.topLevel, enableProviderUpdateChecks: false };
+    out.push({ id: "enableProviderUpdateChecks", status: have ? "current" : "updated" });
   }
   // A Gemini entry that the user disabled keeps its state. The run cleaned it above and reports it as skipped, not failed.
   for (const p of plan) {
@@ -677,7 +733,8 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     try {
       const tokens = await o.stageTokens?.(readyApps);
       if (tokens) c.files.push(tokens);
-      const geminiIds = plan.filter((p) => p.provider === "gemini").flatMap((p) => [p.id, p.id.slice(0, -"-acp".length)]);
+      const geminiIds = plan.filter((p) => p.provider === "gemini").flatMap((p) =>
+        [p.id, p.kind === "antigravity" ? `${p.id}-acp` : p.id.slice(0, -"-acp".length)]);
       await flushSettingsBatch(settingsPath, c.batch, join(t3Home, "backups"), c.now(),
         geminiIds.length > 0 ? geminiIds : undefined);
     } catch (error) {

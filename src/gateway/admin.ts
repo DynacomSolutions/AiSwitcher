@@ -934,7 +934,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const by = c.req.query("by");
     if (by !== undefined && by !== "app") return err(400, "by must be app");
     const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "app" ? { byApp: true } : {}) }, deps.toolsZone ?? "UTC");
-    if (!view) return err(503, "the tool rollup has not run yet");
+    if (!view) return Response.json({ error: "the tool rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json({ ...view, ...(by === "app" ? { by: "app" } : {}), estimate: true });
   });
 
@@ -942,8 +942,33 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // and reads the rows only when the revision, or its own query, changed.
   hono.get("/usage/tools/revision", async (c) => {
     const rev = await store.usageToolsRevision(deps.toolsZone ?? "UTC");
-    if (!rev) return err(503, "the tool rollup has not run yet");
+    if (!rev) return Response.json({ error: "the tool rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json(rev);
+  });
+
+  // Daily project rollup built by the gateway pod from the ledger (projects-rollup-pg.ts). One row per day, provider, identity, client and project.
+  // `project` is "org/repo" as the wrapper reported it, or "" for requests that reported none (old rows, tools that send nothing). ESTIMATES: costs are
+  // the sum of the known request costs, and `unpricedRequests` counts requests with tokens and no price. 503 until the rollup has run once.
+  hono.get("/usage/projects/daily", async (c) => {
+    const day = (name: string): string | undefined | null => {
+      const v = c.req.query(name);
+      if (v === undefined) return undefined;
+      return validDay(v) ? v : null;
+    };
+    const from = day("from");
+    const to = day("to");
+    if (from === null) return err(400, "from must be YYYY-MM-DD");
+    if (to === null) return err(400, "to must be YYYY-MM-DD");
+    if (from !== undefined && to !== undefined && from > to) return err(400, "from is after to");
+    const provider = c.req.query("provider");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    const identity = c.req.query("identity");
+    if (identity !== undefined && (identity === "" || identity.length > 256 || /[\u0000-\u001f\u007f]/u.test(identity))) return err(400, "identity must be 1 to 256 characters with no control character");
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "client") return err(400, "by must be client");
+    const view = await store.usageProjectsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}) }, deps.toolsZone ?? "UTC");
+    if (!view) return Response.json({ error: "the project rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
+    return c.json({ ...view, ...(by === "client" ? { by: "client" } : {}), estimate: true });
   });
 
   // Imports a batch of host usage history. Rows of one generation replace each other exactly (idempotent); a new generation adds rows. Never a delete.

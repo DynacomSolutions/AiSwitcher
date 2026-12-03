@@ -145,6 +145,9 @@ Console, reporting and credentials:
   mutating method, secrets write-only, file editing confined to whitelisted roots (dual lexical+realpath containment
   checks and pre-edit backups).
   `parseArgs` reads only `--flag=value`.
+- Usage Projects, Repos and Orgs tabs read the gateway database (owner decision, 3 Dec 2026): the wrappers send `X-AIS-Project: org/repo` (never a path or host,
+  only on gateway traffic), the gateway saves it per request and the pod rolls it up (`docs/agents/gateway.md`, "Project label"). A cluster console never serves
+  the host `projects.json`; old rows show as "(no project reported)".
 - Console (WebUI) login flows spawn the REAL binary (`resolveRealBinary`), never the shim.
 - Limits and usage are provider-first: group by provider+identity, never by tool.
   ESTIMATES and REAL spend never share a column. A source with nothing to report
@@ -158,6 +161,10 @@ Console, reporting and credentials:
   (`.ais/gateway-members/bedrock/<identity>/api-key.json`), write-only via `POST /api/auth/bedrock-key`, never on a host disk. The
   upstream host is built only from the stored region after the strict check `BEDROCK_REGION`; never accept a host from a client or a file
   (`docs/agents/gateway.md`, "bedrock").
+- T3 native drivers (owner rule, 3 Dec 2026): never swap a T3 provider off its
+  native driver onto a custom or generic ACP driver without explicit owner
+  approval. Keep every provider on its native T3 driver wherever one exists for
+  feature support and parity (`docs/agents/gateway.md`).
 - One credential per (identity, provider): OAuth copies are views of one logical
   token (freshest wins); pi sync is ADD-ONLY for existing entries; a pool
   identity's refresh token must never fork. The pi single instance never copies

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditT3InstancesLive, syncT3InstancesLive } from "../../src/t3/instances/live.ts";
@@ -85,6 +85,13 @@ test("one secrets file serves the sync and the audit: opts.secretsPath wins over
   expect(rows.find((r) => r.id === "t3-kimi-pool-acp")?.tokenSource).toBe("gateway app t3-kimi-pool");
 });
 
+test("a relative native switch fails before any token file is written", async () => {
+  const tokenDir = join(home, "run");
+  await expect(syncT3InstancesLive(deps(), { home, env: { AIS_GATEWAY_AGY_NATIVE_BIN: "adapter/agy" }, tokenDir })).rejects.toThrow(/absolute path/);
+  expect(calls).toEqual([]);
+  await expect(stat(tokenDir)).rejects.toThrow();
+});
+
 test("a competing live sync cannot publish a profile staged by another sync", async () => {
   const apps = [
     { name: "agents-gemini", provider: "gemini", state: "active", target: { kind: "pool" } },
@@ -129,6 +136,12 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   const tokenDir = join(home, "run");
   const tokenPath = join(tokenDir, name);
   const settingsPath = join(home, ".t3", "userdata", "settings.json");
+  const bin = join(home, "adapter", "agy");
+  await mkdir(join(bin, ".."), { recursive: true });
+  for (const path of [bin, join(bin, "..", "localharness_external")]) {
+    await writeFile(path, "#!/bin/sh\n");
+    await chmod(path, 0o700);
+  }
   const app = { name, provider: "gemini", state: "active", target: { kind: "pool" } };
   const kimi = { name: "t3-kimi-pool", provider: "kimi", state: "active", target: { kind: "pool" } };
   let apps = [app, kimi];
@@ -138,16 +151,7 @@ test("scoped Gemini failures preserve the mounted token and settings until a hea
   const fetch = (async (url: string) => Response.json(new URL(url).pathname === "/apps" ? { apps } : reply)) as unknown as typeof globalThis.fetch;
   const options = { home, tokenDir, flavour: "pod" as const, env: { AIS_GATEWAY_AGY_PASSTHROUGH: "0" } };
   const run = (opts: Parameters<typeof syncT3InstancesLive>[1] = options) => syncT3InstancesLive({ ...deps(), fetch }, opts);
-  await run();
-  // The state of a node that an earlier release set up: the retired native entry instead of the `-acp` one, and no `-acp` folder.
-  const earlier = JSON.parse(await readFile(settingsPath, "utf8"));
-  delete earlier.providerInstances["t3-gemini-pool-acp"];
-  earlier.providerInstances["t3-gemini-pool"] = {
-    driver: "antigravity", enabled: true, config: { authMethod: "oauth-personal", binaryPath: "/opt/t3-agents/antigravity/agy" },
-    environment: [{ name: "AIS_GATEWAY_AGY_APP", value: name, sensitive: false }],
-  };
-  await writeFile(settingsPath, JSON.stringify(earlier));
-  await rm(join(home, ".t3", "gateway", "t3-gemini-pool-acp"), { recursive: true });
+  await run({ ...options, env: { ...options.env, AIS_GATEWAY_AGY_NATIVE_BIN: bin } });
   const previous = await readFile(settingsPath, "utf8");
   const kimiProfile = join(home, ".t3", "gateway", "t3-kimi-pool-acp", "config.toml");
   const kimiMount = join(tokenDir, kimi.name);
