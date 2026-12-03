@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::App;
-use crate::models::{SessionNode, SessionTreeSlice};
+use crate::models::{SessionNode, SessionTreeResponse, SessionTreeSlice};
 use crate::timefmt;
 use crate::ui::widgets;
 
@@ -24,7 +24,7 @@ pub fn render(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let lines: Vec<Line> = match &app.sessions.data {
-        Some(data) => build_lines(&data.tools, timefmt::now_ms()),
+        Some(data) => build_view(data, timefmt::now_ms()),
         None => match app.sessions.error.as_deref() {
             Some(message) => vec![widgets::error_line(message)],
             None => vec![widgets::loading_line(
@@ -38,6 +38,22 @@ pub fn render(f: &mut Frame<'_>, app: &mut App, area: Rect) {
     widgets::clamp_scroll(&mut app.scrolls[TAB_INDEX], visible, lines.len());
     let offset = u16::try_from(app.scrolls[TAB_INDEX]).unwrap_or(u16::MAX);
     f.render_widget(Paragraph::new(Text::from(lines)).scroll((offset, 0)), inner);
+}
+
+/// The tab body for one answer. A console whose archive has no data answers 200
+/// with `available: false` and a reason: that is shown as an error, never as
+/// "no active sessions".
+pub fn build_view(data: &SessionTreeResponse, now_ms: i64) -> Vec<Line<'static>> {
+    if data.available == Some(false) {
+        let reason = data
+            .reason
+            .as_deref()
+            .unwrap_or("the console has no session data to show");
+        return vec![widgets::error_line(&format!(
+            "sessions not available: {reason}"
+        ))];
+    }
+    build_lines(&data.tools, now_ms)
 }
 
 pub fn build_lines(tools: &[SessionTreeSlice], now_ms: i64) -> Vec<Line<'static>> {
@@ -202,5 +218,28 @@ mod tests {
     fn empty_answer_says_so() {
         let out = text(&build_lines(&[], 0));
         assert!(out.contains("no active sessions"));
+    }
+
+    #[test]
+    fn an_archive_with_no_data_is_an_error_not_no_sessions() {
+        let data: SessionTreeResponse = serde_json::from_str(
+            r#"{"tools":[],"source":"store","available":false,"reason":"no transcript shipper has reported yet"}"#,
+        )
+        .unwrap();
+        let out = text(&build_view(&data, 0));
+        assert!(out.contains("sessions not available"));
+        assert!(out.contains("no transcript shipper has reported yet"));
+        assert!(!out.contains("no active sessions"));
+    }
+
+    #[test]
+    fn an_available_empty_archive_and_a_host_answer_still_say_no_active_sessions() {
+        for body in [
+            r#"{"tools":[],"source":"store","available":true}"#,
+            r#"{"tools":[]}"#,
+        ] {
+            let data: SessionTreeResponse = serde_json::from_str(body).unwrap();
+            assert!(text(&build_view(&data, 0)).contains("no active sessions"));
+        }
     }
 }

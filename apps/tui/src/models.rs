@@ -456,6 +456,13 @@ impl BreakdownSeries {
 pub struct SessionTreeResponse {
     #[serde(default)]
     pub tools: Vec<SessionTreeSlice>,
+    /// Set by a cluster console, whose tree comes from the transcript archive.
+    /// `Some(false)` means the archive has no data to show: the answer is not
+    /// "no sessions", and `reason` says why.
+    #[serde(default)]
+    pub available: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// One (tool, identity) slice. `error` is a partial read failure. A tool with
