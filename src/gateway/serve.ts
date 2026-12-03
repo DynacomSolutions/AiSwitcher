@@ -42,6 +42,7 @@ import { sessionsEnrichEnabled, sessionsObjectConfigFromEnv } from "./sessions/e
 import { S3PartSource, type PartSource } from "./sessions/part-reader.ts";
 import { createAdminApp, limitsIdentities, LIMITS_PROVIDERS, type IdentityState } from "./admin.ts";
 import { GeminiState } from "./gemini-state.ts";
+import { hoardKvFromEnv, type HoardKvClient } from "./kv-cache.ts";
 import { readGeminiRevoked } from "../identities/gemini-grant.ts";
 import { withGeminiUsage } from "./gemini-quota.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
@@ -214,6 +215,8 @@ export interface GatewayHooks {
   resetLogStore?: ResetLogStore;
   /** Provider holds shared by the replicas (hold-share.ts). Default: the gateway database; in memory when openStore, ping or usageReadings is replaced. */
   holdShare?: HoldShare;
+  /** Shared HoardDB KV client for L2 SWR caches (kv-cache.ts). Default: built from `AIS_GATEWAY_KV_*` env vars when set. */
+  kvCache?: HoardKvClient;
   pingMs?: number;
   /** How often every replica re-reads its logins for the expiry, lifetime and revoked gauges (default 60 s). */
   gaugeMs?: number;
@@ -978,7 +981,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     metrics,
     now: () => now().getTime(),
   });
-  const geminiState = new GeminiState(process.env.HOSTNAME?.trim() || hostname());
+  const kvCache = hooks.kvCache ?? hoardKvFromEnv(process.env, { fetch: hooks.fetch ?? fetch, now: () => now().getTime() });
+  const geminiState = new GeminiState(process.env.HOSTNAME?.trim() || hostname(), kvCache);
   const usage = createUsageSource({
     fetchUsage: hooks.fetchUsage ?? withGeminiUsage(creds, geminiState, withOpencodeUsage(creds, fetchPoolUsage), hooks.fetch ?? fetch, () => now().getTime()),
     shared: sharedReadings,
@@ -1361,6 +1365,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     now,
     metrics: recoverOnSuccess(metrics, alerter),
     geminiState,
+    ...(kvCache ? { kvCache } : {}),
     holdShare: hooks.holdShare ?? (readingsSql ? new PgHoldShare(readingsSql) : new MemoryHoldShare()),
   };
   const proxy = createGatewayApp(appDeps);

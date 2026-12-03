@@ -860,7 +860,7 @@ describe("claude account paths", () => {
         expect(JSON.stringify(p)).not.toContain("tok-");
       });
     }
-    test("pinned profile serves from cache within 10 minutes and refreshes afterwards", async () => {
+    test("pinned profile serves from cache within 10 minutes and revalidates in background afterwards", async () => {
       let t = NOW.getTime();
       deps.now = () => new Date(t);
       await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
@@ -878,6 +878,12 @@ describe("claude account paths", () => {
       expect(await cached.json()).toEqual({ account: { uuid: "acct-1" }, organization: { uuid: "org-a" } });
       expect(seen).toHaveLength(1);
       t += 2 * 60_000;
+      const stale = await req();
+      expect(stale.status).toBe(200);
+      expect(await stale.json()).toEqual({ account: { uuid: "acct-1" }, organization: { uuid: "org-a" } });
+      // Wait for the background SWR refresh to settle, then verify the next read serves the updated profile.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(seen).toHaveLength(2);
       const refreshed = await req();
       expect(refreshed.status).toBe(200);
       expect(await refreshed.json()).toEqual({ account: { uuid: "acct-2" }, organization: { uuid: "org-a" } });
@@ -907,7 +913,7 @@ describe("claude account paths", () => {
       }
     });
     for (const failure of ["429", "503", "network"] as const) {
-      test(`pinned profile serves stale cached body within 60 minutes on upstream ${failure}, then synthetic after 60 minutes`, async () => {
+      test(`pinned profile serves stale cached body within 24 hours on upstream ${failure}, then synthetic after 24 hours`, async () => {
         let t = NOW.getTime();
         deps.now = () => new Date(t);
         await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
@@ -929,8 +935,9 @@ describe("claude account paths", () => {
         const stale = await req();
         expect(stale.status).toBe(200);
         expect(await stale.json()).toEqual(body);
+        await new Promise((resolve) => setTimeout(resolve, 15));
         expect(calls).toBe(2);
-        t += 50 * 60_000;
+        t += 24 * 60 * 60_000;
         const synthetic = await req();
         expect(synthetic.status).toBe(200);
         const p = (await synthetic.json()) as { account: { email: string }; organization: { uuid: string } };
