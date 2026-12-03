@@ -286,10 +286,14 @@ describe("hook installation", () => {
   test("preserves existing hooks, stdin, arguments, failure status and idempotency", () => {
     const root = repository(), hooks = join(root, ".git", "hooks");
     const fakeBun = join(root, "fake-bun");
-    // Each hook now shells out to bun multiple times (privacy-check,
-    // identifier-scan, secret-scan, and typecheck/lint on pre-push), so the
-    // fake bun APPENDS its args/stdin across calls rather than overwriting.
-    writeFileSync(fakeBun, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$GUARD_ARGS"\nprintf "==\\n" >> "$GUARD_ARGS"\ncat >> "$GUARD_INPUT"\nexit "${GUARD_STATUS:-0}"\n', { mode: 0o755 });
+    // Each hook shells out to bun multiple times (privacy-check, identifier-scan,
+    // secret-scan, and on pre-push pre-push-board-only plus typecheck/lint when
+    // non-board files changed), so the fake bun APPENDS its args/stdin across calls.
+    writeFileSync(
+      fakeBun,
+      '#!/bin/sh\nprintf "%s\\n" "$@" >> "$GUARD_ARGS"\nprintf "==\\n" >> "$GUARD_ARGS"\ncat >> "$GUARD_INPUT"\nif [ "$2" = "scripts/pre-push-board-only.ts" ] && [ -n "${BOARD_ONLY_STATUS:-}" ]; then exit "$BOARD_ONLY_STATUS"; fi\nexit "${GUARD_STATUS:-0}"\n',
+      { mode: 0o755 },
+    );
     const previous = '#!/bin/sh\nprintf "%s\\n" "$@" > "$OLD_ARGS"\ncat > "$OLD_INPUT"\nexit "${OLD_STATUS:-0}"\n';
     for (const kind of ["pre-commit", "pre-push"]) writeFileSync(join(hooks, kind), previous, { mode: 0o755 });
     installHooks(root, fakeBun);
@@ -306,13 +310,23 @@ describe("hook installation", () => {
       [join(hooks, kind), "destination", "synthetic-destination"],
       { cwd: root, env: { ...env, ...extra }, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe" },
     );
-    expect(run("pre-push").exitCode).toBe(0);
+    expect(run("pre-push", { BOARD_ONLY_STATUS: "1" }).exitCode).toBe(0);
     expect(readFileSync(env.OLD_INPUT, "utf8")).toBe(input);
-    // The three pre-push checks (privacy-check, identifier-scan, secret-scan)
-    // are each fed the same captured input; typecheck/lint read /dev/null.
-    expect(readFileSync(env.GUARD_INPUT, "utf8")).toBe(input + input + input);
+    // The four stdin-reading pre-push checks (privacy-check, identifier-scan,
+    // secret-scan, pre-push-board-only) each get the captured input; typecheck/lint read /dev/null.
+    expect(readFileSync(env.GUARD_INPUT, "utf8")).toBe(input + input + input + input);
     expect(readFileSync(env.OLD_ARGS, "utf8")).toBe("destination\nsynthetic-destination\n");
-    expect(readFileSync(env.GUARD_ARGS, "utf8")).toContain("--pre-push\ndestination\nsynthetic-destination\n");
+    const fullArgs = readFileSync(env.GUARD_ARGS, "utf8");
+    expect(fullArgs).toContain("--pre-push\ndestination\nsynthetic-destination\n");
+    expect(fullArgs).toContain("run\ntypecheck\n");
+    expect(fullArgs).toContain("run\nlint\n");
+    writeFileSync(env.GUARD_ARGS, "");
+    writeFileSync(env.GUARD_INPUT, "");
+    expect(run("pre-push", { BOARD_ONLY_STATUS: "0" }).exitCode).toBe(0);
+    const boardOnlyArgs = readFileSync(env.GUARD_ARGS, "utf8");
+    expect(boardOnlyArgs).toContain("scripts/pre-push-board-only.ts\n");
+    expect(boardOnlyArgs).not.toContain("run\ntypecheck\n");
+    expect(boardOnlyArgs).not.toContain("run\nlint\n");
     writeFileSync(env.GUARD_INPUT, "not called");
     expect(run("pre-push", { OLD_STATUS: "7" }).exitCode).toBe(7);
     expect(readFileSync(env.GUARD_INPUT, "utf8")).toBe("not called");
