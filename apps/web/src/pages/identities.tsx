@@ -69,7 +69,7 @@ export function IdentitiesPage() {
   const correctedSearch = unknownProvider ? writeUrlState(accountsSchema, { ...state, provider: filters.provider }, new URLSearchParams(location.search)).toString() : "";
 
   const sections = { login: data.login, limits: data.limits };
-  const view: ViewProps = { model, filters, sections, poolState: data.pool, autoReset: data.autoReset, search };
+  const view: ViewProps = { model, filters, sections, poolState: data.pool, autoReset: data.autoReset, autoResetPending: data.autoResetPending, search };
   // Closing a pool replaces its entry, so Back from the Pools list returns to the page that linked it (a Gateway app).
   const closeDetail = () => navigate({ pathname: IDENTITIES_PATH, search }, { replace: route.kind === "pool" });
   const pageView = viewBehindDetail(route, state.view);
@@ -126,16 +126,28 @@ export function IdentitiesPage() {
           {unknownProvider ? <Navigate to={{ pathname: location.pathname, search: correctedSearch ? `?${correctedSearch}` : "" }} replace /> : null}
           <PageHeader
             title="Identities"
+            reserveUpdated
             description="Login, limits and renewal of every identity, per provider, per identity or per pool. The server caches upstream fetches for 45 seconds. Refresh reads the provider again."
             updatedAt={data.updatedAt}
             actions={
               <div className="flex items-center gap-2">
+                {/* The button comes with the registry read. Its arrival wrapped the header row and moved the filter bar 24 px on a phone, and its
+                    absence (a console with no gateway tool) did the same the other way round. So the place is always held: by the button when there is
+                    a gateway registry, else by an invisible copy of the same size. The copy is `invisible` (visibility: hidden), `aria-hidden` and not
+                    focusable, so neither a reader nor a screen reader can reach it. */}
                 {gatewayRegistries.length > 0 ? (
                   <Button size="sm" onClick={() => setAdding(true)}>
                     <Plus aria-hidden />
                     Add identity
                   </Button>
-                ) : null}
+                ) : (
+                  <span aria-hidden data-slot="add-identity-spacer" className="invisible pointer-events-none">
+                    <Button size="sm" tabIndex={-1} disabled>
+                      <Plus aria-hidden />
+                      Add identity
+                    </Button>
+                  </span>
+                )}
                 <Button
                   size="sm"
                   variant={gatewayRegistries.length > 0 ? "outline" : "default"}

@@ -80,6 +80,14 @@ function ColumnGroup() {
   );
 }
 
+/**
+ * The skeleton bar is as high as the text line of a loaded cell (`text-sm`, 20 px). The row then takes its height from its
+ * content in the skeleton and in the data, borders included, so the table bottom holds at the switch. Before, the bar was 16 px
+ * and the skeleton row was 4 px shorter than a loaded row. A fixed row height does not work: a loaded row is 40 px plus its
+ * border and a fixed 40 px skeleton row is 1 px shorter per row.
+ */
+const SKELETON_BAR_CLASS = "h-5 w-full";
+
 function ProjectsHead({ head }: { head: string }) {
   return (
     <TableHeader>
@@ -103,7 +111,7 @@ function ProjectsTableSkeleton({ head, rows }: { head: string; rows: number }) {
           <TableRow key={r} className="hover:bg-transparent">
             {COLUMNS.map((_w, c) => (
               <TableCell key={c}>
-                <Skeleton className="h-4 w-full" />
+                <Skeleton className={SKELETON_BAR_CLASS} />
               </TableCell>
             ))}
           </TableRow>

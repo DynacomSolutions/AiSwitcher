@@ -20,6 +20,8 @@ export interface AccountsData {
   identitiesError: string | undefined;
   authError: string | undefined;
   autoResetError: string | undefined;
+  /** The reset setting has not answered yet. A pool's control is then not known, and its frame holds the last visit's height. */
+  autoResetPending: boolean;
   login: SectionState;
   limits: SectionState;
   /** The state of the limits read, which the pool windows need. */
@@ -69,6 +71,7 @@ export function useAccounts(): AccountsData {
     identitiesError: identities.isError && !identities.data ? identities.error.message : undefined,
     authError: auth.isError ? auth.error.message : undefined,
     autoResetError: settings.isError ? settings.error.message : undefined,
+    autoResetPending: settings.isPending,
     login,
     limits: limitsState,
     pool: limitsState,

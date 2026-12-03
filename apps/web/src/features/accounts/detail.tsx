@@ -96,13 +96,13 @@ export function PoolDetail({ pool, sections, poolState, search, backRef }: {
         <p className="text-meta text-muted-foreground">{pool.active ? `Active member: ${pool.active}` : "No active member"}</p>
         {pool.identity ? <AccountMenu account={{ provider: pool.provider, name: pool.name, identity: pool.identity, wrapped: pool.wrapped, readOnly: !pool.wrapped }} /> : null}
       </div>
-      <PoolAutoReset pool={pool} />
+      <PoolAutoReset pool={pool} place="detail" />
       <PoolResetReviewSection tool={pool.provider} pool={pool.name} fallbackFocus={backRef} />
-      <PoolSummaryBlock pool={pool} state={poolState} />
+      <PoolSummaryBlock pool={pool} place="detail" state={poolState} />
       {pool.members.length > 0 ? (
         <div className={PANEL_CARD_GRID} data-slot="pool-member-grid">
           {pool.members.map((m) => (
-            <AccountCard key={m.key} account={m} sections={sections} search={search} />
+            <AccountCard key={m.key} account={m} sections={sections} search={search} place="pool-detail" />
           ))}
         </div>
       ) : null}
