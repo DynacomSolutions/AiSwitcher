@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import { AccountCard, type AccountSections } from "@/features/accounts/account-card";
+import { AccountCard, type AccountSections, type CardPlace } from "@/features/accounts/account-card";
 import { RefreshButton } from "@/features/accounts/limit-parts";
 import type { Account, AccountsModel, PoolModel, SectionState } from "@/features/accounts/model";
 import { accountPath } from "@/features/accounts/paths";
@@ -56,11 +56,11 @@ export function ViewSkeleton({ cards = 6 }: { cards?: number }) {
   );
 }
 
-function AccountGrid({ accounts, sections, search }: { accounts: readonly Account[]; sections: AccountSections; search: string }) {
+function AccountGrid({ accounts, sections, search, place }: { accounts: readonly Account[]; sections: AccountSections; search: string; place: CardPlace }) {
   return (
     <div className={CARD_GRID}>
       {accounts.map((account) => (
-        <AccountCard key={account.key} account={account} sections={sections} search={search} />
+        <AccountCard key={account.key} account={account} sections={sections} search={search} place={place} />
       ))}
     </div>
   );
@@ -78,9 +78,9 @@ function PoolGroup({ section, sections, poolState, search, autoResetPending }: {
         <PoolTitle pool={pool} search={search} />
         <ToolBadge tool={pool.provider} />
       </div>
-      <PoolAutoReset pool={pool} pending={autoResetPending} />
-      <PoolSummaryBlock pool={pool} state={poolState} />
-      {members.length > 0 ? <AccountGrid accounts={members} sections={sections} search={search} /> : null}
+      <PoolAutoReset pool={pool} place="group" pending={autoResetPending} />
+      <PoolSummaryBlock pool={pool} place="group" state={poolState} />
+      {members.length > 0 ? <AccountGrid accounts={members} sections={sections} search={search} place="pool-group" /> : null}
     </section>
   );
 }
@@ -118,13 +118,13 @@ export function ProviderView({ model, filters, sections, poolState, search, auto
             {section.direct.length > 0 ? (
               <div className="space-y-3">
                 {section.pools.length > 0 ? <SubHeading>Direct</SubHeading> : null}
-                <AccountGrid accounts={section.direct} sections={sections} search={search} />
+                <AccountGrid accounts={section.direct} sections={sections} search={search} place="direct" />
               </div>
             ) : null}
             {section.retired.length > 0 ? (
               <div className="space-y-3">
                 <SubHeading>Retired</SubHeading>
-                <AccountGrid accounts={section.retired} sections={sections} search={search} />
+                <AccountGrid accounts={section.retired} sections={sections} search={search} place="direct" />
               </div>
             ) : null}
           </section>
@@ -177,8 +177,8 @@ export function PoolCard({ pool, poolState, search, autoResetPending = false }: 
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        <PoolAutoReset pool={pool} pending={autoResetPending} />
-        <PoolSummaryBlock pool={pool} state={poolState} />
+        <PoolAutoReset pool={pool} place="card" pending={autoResetPending} />
+        <PoolSummaryBlock pool={pool} place="card" state={poolState} />
         <Separator />
         <PoolMemberRows pool={pool} state={poolState} />
       </CardContent>

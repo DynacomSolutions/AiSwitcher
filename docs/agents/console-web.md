@@ -383,9 +383,20 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   The bar is `h-5` now (`SKELETON_BAR_CLASS`), the row takes its height from content in both states. A fixed row height does not work (borders).
   (3) Identities, measured at 1440 px (live shape, three read steps): the push toggle card (`reset-push-toggle.tsx`) returned null until the browser
   answered and pushed everything 82 px down (82 px at 1440 px); the pool summary skeleton was 144 px, then 208 px (usage pending), then 284 px;
-  `PageHeader` did not reserve "Updated ..." (header actions grew 6 px on a phone) and the "Add identity" button came with the registry, so the header row wrapped and the filter bar moved 24 px on a phone (the button now holds its place, disabled, until every read answered). Fix: the toggle card is always there (text slot holds its tallest
-  variant, controls hold the widest set); the pool summary skeleton has the lines of the loaded figures and the height the last visit measured
+  `PageHeader` did not reserve "Updated ..." (header actions grew 6 px on a phone) and the "Add identity" button came with the registry, so the header row wrapped and the filter bar moved 24 px on a phone. Fix: the toggle card is always there; the pool summary skeleton has the lines of the loaded figures and the height the last visit measured
   (`lib/remembered-height.ts`, session storage key `ais.skeleton-height.<name>@<window width>`, default: two windows, no partial warning);
   the same memory holds the compact card limit bars and the automatic reset control of a pool (`PoolAutoReset` `pending`, `autoResetPending` of
   `useAccounts`); `PageHeader reserveUpdated`. Not solved: a card whose limits carry a different number of bars or reset credits than the last visit
   saw (or a first visit with such cards) still changes height when its limits arrive.
+  Review of PR 1249 (4 Dec 2026), five changes; e2e blocks "review point 1" to "review point 4" in `skeleton-shift.e2e.ts`:
+  (1) The stored name carries the place, because each place has its own width: `pool-summary:<group|card|detail>:<pool>`, `pool-usage:` and `auto-reset:` the same,
+  `limits:<pool-group|direct|identity|pool-detail>:<account>` (`PoolPlace`, `CardPlace`). Before, the Pools view and the pool page overwrote the height of the Provider view
+  at the same window width (pool box 766 px then 750 px at 1440 px). (2) The header always holds the place of "Add identity": the button when a gateway registry exists, else an
+  invisible, `aria-hidden`, unfocusable copy of the same size (`add-identity-spacer`). A spacer that is removed when the registry answers `[]` wraps the header again (24 px at 360 and
+  390 px), so it stays. "New identity" keeps the style of the code before PR 1249 (`default` when there is no gateway registry, else `outline`). (3) `useRememberHeight(name, settled)`
+  stores a height only while `settled` is true (every read answered, no error line, no partial usage, bars present) and batches writes (250 ms, flushed on unmount), so a resize drag is
+  one write per height and an error line or a partial block is never stored. (4) The push toggle card holds no tallest-variant slot. A state known at once (no push API, blocked
+  permission) renders at once; otherwise the card has the shape of the last settled state of the tab (`ais.push-toggle.state`, default "off") with its words and controls invisible.
+  A settled card is as tall as its own content: 78 px (360 px, text on two lines) and 62 or 78 px (390 px) in the unsupported and denied states, 122 px in the off state (the
+  button is on its own row, as before PR 1249); the version with the invisible full set was 122 px in every state. A first visit that answers "unsupported" late still moves from the "off" shape.
+  (5) The pool summary skeleton and its usage grid clip (`overflow-hidden`), so a stored value cannot make them paint over the next block.

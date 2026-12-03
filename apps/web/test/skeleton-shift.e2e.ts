@@ -11,6 +11,11 @@
 //    steps. What a reader reads (provider titles, pool boxes, cards) moves at most 4 px from the first frame it exists, and the layout-shift
 //    score of the load stays under 0.005.
 //
+// 4. /identities, round 4 (4 Dec 2026): review points of PR 1249. (a) A pool page visit must not set the height of the list skeleton
+//    (each place has its own stored height). (b) A console with no gateway registry never shows "Add identity" and its header does not
+//    move. (c) Only a settled part stores its height (not a partial block, an error line or a resize drag frame by frame).
+//    (d) The push toggle card is no taller than its own content in a settled state, at 360 and 390 px.
+//
 // No daemon runs here. A static server serves apps/web/dist and answers the API routes with synthetic data (each credential-shaped name
 // carries SYNTHETIC_FIXTURE).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -134,14 +139,16 @@ const autoResetDoc = () => idShape === "plain" ? { configured: false } : {
     { provider: "codex", supported: true, memberClaims: {}, pools: [{ name: POOL_CODEX, enabled: false, members: CODEX_IDS.slice(0, 2) }] },
   ],
 };
-const POOLS = {
+/** A fourth member of the Claude pool that has no usage record: the pooled figures carry a partial warning with a line per member, which wraps by width. */
+let partialPool = false;
+const poolsDoc = () => ({
   todayKey: dayKey(0), weekStartKey: dayKey(6),
   pools: [
-    { tool: "claude", name: POOL_CLAUDE, active: CLAUDE_IDS[0], members: CLAUDE_IDS.slice(0, 3).map((name) => ({ name, allowed: true })) },
+    { tool: "claude", name: POOL_CLAUDE, active: CLAUDE_IDS[0], members: CLAUDE_IDS.slice(0, partialPool ? 4 : 3).map((name) => ({ name, allowed: true })) },
     { tool: "codex", name: POOL_CODEX, active: CODEX_IDS[0], members: CODEX_IDS.slice(0, 2).map((name) => ({ name, allowed: true })) },
   ],
   gateway: { today: { configured: true, rows: [] }, week: { configured: true, rows: [] } },
-};
+});
 const AUTH = {
   entries: [
     ...CLAUDE_IDS.map((identity) => ({ toolName: "claude", identity, kind: "oauth", state: "ok", fixable: [] })),
@@ -156,6 +163,10 @@ let DELAYS: Record<string, number> = {};
 let statusDelay = 0;
 let gatewayRows = SESSION_ROWS;
 let projectsShape: "live" | "many" = "live";
+/** A console with no gateway registry (and no identities at all). */
+let registryEmpty = false;
+/** API paths that answer 500. */
+const FAIL = new Set<string>();
 const answered = new Set<string>();
 const DOCS: Record<string, () => unknown> = {
   "/api/usage": usageDoc,
@@ -167,12 +178,12 @@ const DOCS: Record<string, () => unknown> = {
   }),
   "/api/sessions/tree": () => ({ tools: [], generatedAt: iso(0), days: 30, cached: false, stale: false }),
   "/api/transcripts/sessions": () => ({ enabled: true, days: 30, sessions: [], nodes: [], generatedAt: iso(0) }),
-  "/api/identities": () => ({ registries: REGISTRIES }),
-  "/api/pools/usage": () => POOLS,
-  "/api/auth": () => AUTH,
+  "/api/identities": () => ({ registries: registryEmpty ? [] : REGISTRIES }),
+  "/api/pools/usage": () => (registryEmpty ? { ...poolsDoc(), pools: [] } : poolsDoc()),
+  "/api/auth": () => (registryEmpty ? { entries: [] } : AUTH),
   "/api/auth/refresh": () => ({ results: [], rows: [], gateway: { state: "ok" } }),
-  "/api/limits": limitsDoc,
-  "/api/limits/auto-reset": autoResetDoc,
+  "/api/limits": () => (registryEmpty ? { cached: false, fetchedAt: iso(0), results: [] } : limitsDoc()),
+  "/api/limits/auto-reset": () => (registryEmpty ? { configured: false } : autoResetDoc()),
 };
 
 let server: ReturnType<typeof Bun.serve> | undefined;
@@ -193,6 +204,7 @@ async function serve(req: Request): Promise<Response> {
   if (doc) {
     await sleep(DELAYS[url.pathname] ?? 0);
     answered.add(url.pathname);
+    if (FAIL.has(url.pathname)) return json({ error: "synthetic failure" }, 500);
     return json(doc());
   }
   if (url.pathname === "/api/gateway/usage") return json({ configured: false, rows: [] });
@@ -255,6 +267,41 @@ const RECORDER = `(() => { window.__f = []; window.__ls = 0;
   } requestAnimationFrame(f); };
   requestAnimationFrame(f); })();`;
 
+
+/**
+ * The second recorder (round 4). Per frame: how many "Add identity" buttons a reader or a screen reader can reach, the "New identity"
+ * button (top and background), the title and filter bar tops, and the push toggle card (top, height, and the bottom of its visible
+ * content). It also counts every write of a stored skeleton height.
+ */
+const RECORDER2 = `(() => { window.__g = []; window.__writes = 0; window.__wk = {};
+  const set = Storage.prototype.setItem;
+  Storage.prototype.setItem = function (k, v) { if (String(k).startsWith('ais.skeleton-height.')) { window.__writes++; window.__wk[k] = (window.__wk[k] || 0) + 1; } return set.call(this, k, v); };
+  const r = (v) => Math.round(v * 10) / 10;
+  const visible = (el) => { for (let n = el; n; n = n.parentElement) if (n.getAttribute('aria-hidden') === 'true') return false; return getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0; };
+  const f = () => { const m = document.querySelector('main'); if (m) {
+    const buttons = [...m.querySelectorAll('button')];
+    const add = buttons.filter((b) => b.textContent.includes('Add identity'));
+    const nb = buttons.find((b) => b.textContent.trim() === 'New identity');
+    const top = (el) => (el ? r(el.getBoundingClientRect().top) : null);
+    const card = [...m.querySelectorAll('[data-slot=card]')].find((c) => c.textContent.includes('Reset and pool notifications'));
+    let push = null;
+    if (card) {
+      const box = () => card.getBoundingClientRect(); let bottom = box().top;
+      for (const e of card.querySelectorAll('*')) {
+        if (!visible(e)) continue;
+        const own = [...e.childNodes].some((c) => c.nodeType === 3 && c.textContent.trim());
+        if (!own && e.tagName !== 'BUTTON') continue;
+        bottom = Math.max(bottom, e.getBoundingClientRect().bottom);
+      }
+      const desc = card.querySelector('.text-xs');
+      push = { top: r(box().top), h: r(box().height), content: r(bottom - box().top), descH: desc ? r(desc.getBoundingClientRect().height) : 0, busy: card.getAttribute('aria-busy') === 'true' };
+    }
+    window.__g.push({ t: performance.now(), add: add.filter(visible).length, addAny: add.length, nb: nb ? { top: top(nb), bg: getComputedStyle(nb).backgroundColor } : null, h1: top(m.querySelector('h1')), fl: top(m.querySelector('[role=group][aria-label=Filters]')), push });
+  } requestAnimationFrame(f); };
+  requestAnimationFrame(f); })();`;
+
+type Frame2 = { t: number; add: number; addAny: number; nb: { top: number; bg: string } | null; h1: number | null; fl: number | null; push: { top: number; h: number; content: number; descH: number; busy: boolean } | null };
+
 type Frame = { hh: Record<string, number | string>; t: number; bottom: number | null; rows: number; rowH: number | null; skel: number; doc: number; k: Record<string, number> };
 
 beforeAll(async () => {
@@ -283,6 +330,7 @@ beforeAll(async () => {
   await page.send("Page.enable");
   await page.send("Runtime.enable");
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER });
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER2 });
 }, 120_000);
 
 afterAll(async () => {
@@ -419,6 +467,207 @@ describe("Identities: provider groups, pool boxes and cards hold their place whi
         expect(keys.size).toBeGreaterThan(8);
         expect(moves, "blocks that moved more than 4 px").toEqual([]);
         expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+      }, 90_000);
+    }
+  }
+});
+
+/* ----------------------------------- 4. Identities, round 4 ----------------------------------- */
+
+const STEPS_LIVE = { "/api/identities": 300, "/api/pools/usage": 600, "/api/limits": 1_300, "/api/auth": 1_900, "/api/auth/refresh": 2_000, "/api/limits/auto-reset": 2_600, "/api/usage": 2_700 };
+
+/** Opens the stub status page (clears nothing), so the next navigation is a full load of the app in the same tab and the same session storage. */
+async function leaveApp(): Promise<void> {
+  await page.send("Page.navigate", { url: `${base}/api/status` });
+  await waitFor("the status page", 10_000, async () => page.eval<boolean>("location.pathname === '/api/status'"));
+}
+async function freshTab(): Promise<void> {
+  await leaveApp();
+  await page.eval("sessionStorage.clear()");
+}
+const storedKeys = () => page.eval<string[]>("Object.keys(sessionStorage).filter((k) => k.startsWith('ais.skeleton-height.'))");
+function resetFlags(): void {
+  registryEmpty = false;
+  FAIL.clear();
+  partialPool = false;
+  idShape = "plain";
+  DELAYS = {};
+}
+
+/** Opens a path with no delay and waits until a condition holds and the 250 ms write batch of the stored heights has passed. */
+async function openSettled(path: string, condition: string): Promise<void> {
+  DELAYS = {};
+  await page.send("Page.navigate", { url: `${base}${path}` });
+  await waitFor(`the settled page ${path}`, 20_000, async () => page.eval<boolean>(`document.querySelectorAll('main [data-slot=provider-section]').length === 3 || ${condition}`).then(() => page.eval<boolean>(`(${condition})`)));
+  await sleep(600);
+}
+
+describe("Identities: a pool page visit does not set the height of the list skeleton (review point 1)", () => {
+  for (const [width, height, mobile] of VIEWPORTS) {
+    test(`${width} px: pool page, then the Provider view; the list skeleton holds the list height`, async () => {
+      resetFlags();
+      idShape = "live";
+      partialPool = true;
+      await setViewport(width, height, mobile);
+      await freshTab();
+      // Warm the Provider view first (its pool boxes store their height), then draw the same pools in the other places: the Pools
+      // view and the pool page. Before the fix each place overwrote the key of the Provider view at the same window width.
+      const loaded = "!document.querySelector('[aria-busy=true]') && document.querySelectorAll('[data-slot=pool-summary]').length >= 1";
+      await openSettled("/identities", `${loaded} && document.querySelectorAll('main [data-slot=pool-group] [data-slot=pool-summary]').length === 2`);
+      await openSettled("/identities?view=pools", `${loaded} && document.querySelectorAll('main [data-key] [data-slot=pool-summary]').length === 2`);
+      await openSettled(`/identities/pools/claude/${encodeURIComponent(POOL_CLAUDE)}`, `${loaded} && !!document.querySelector('[data-slot=pool-detail] [data-slot=pool-summary]')`);
+      const wrote = await storedKeys();
+      console.log(`${width}px stored heights of pools: ${wrote.map((k) => k.replace("ais.skeleton-height.", "").replace(/SYNTHETIC_FIXTURE-/g, "")).filter((k) => k.startsWith("pool-summary") || k.startsWith("auto-reset")).join(" | ")}`);
+
+      DELAYS = STEPS_LIVE;
+      answered.clear();
+      await page.send("Page.navigate", { url: `${base}/identities` });
+      await waitFor("every answer", 40_000, async () => Object.keys(STEPS_LIVE).every((p) => answered.has(p)));
+      await waitFor("the cards", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main [data-slot=provider-section]').length === 3 && !document.querySelector('main [data-slot=pool-summary-loading], main [data-slot=pool-usage-loading]')"));
+      const frames = await page.eval<Frame[]>("window.__f");
+      const shift = await page.eval<number>("window.__ls");
+      const keys = new Set(frames.flatMap((f) => Object.keys(f.k)));
+      const moves: string[] = [];
+      let worst = 0;
+      for (const key of keys) {
+        const v = frames.map((f) => f.k[key]).filter((e): e is number => e !== undefined);
+        worst = Math.max(worst, spread(v));
+        if (spread(v) > 4) moves.push(`${key} ${Math.min(...v)}..${Math.max(...v)}`);
+      }
+      const poolH = frames.map((f) => f.hh.poolGroup).filter((h): h is number => typeof h === "number");
+      console.log(`${width}px list after the pool page: worst move ${worst.toFixed(1)} px, pool box height ${poolH[0]} -> ${poolH[poolH.length - 1]}, layout shift ${shift.toFixed(4)}${moves.length ? `, moved: ${moves.slice(0, 6).join("; ")}` : ""}`);
+      await shot(`identities-after-pool-page-${width}.png`);
+      expect(keys.size).toBeGreaterThan(8);
+      expect(moves, "blocks that moved more than 4 px").toEqual([]);
+      expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+    }, 120_000);
+  }
+});
+
+describe("Identities: a console with no gateway registry (review point 2)", () => {
+  for (const [width, height, mobile] of VIEWPORTS) {
+    test(`${width} px: no visible "Add identity" at any time, the header row moves 0 px, "New identity" keeps its style`, async () => {
+      resetFlags();
+      registryEmpty = true;
+      await setViewport(width, height, mobile);
+      await freshTab();
+      DELAYS = { ...STEPS_LIVE, "/api/identities": 1_200 };
+      answered.clear();
+      await page.send("Page.navigate", { url: `${base}/identities` });
+      await waitFor("the empty state", 20_000, async () => page.eval<boolean>("document.body.innerText.includes('No identities')"));
+      const at = (await page.eval<Frame2[]>("window.__g")).length;
+      await waitFor("frames after the answer", 10_000, async () => (await page.eval<Frame2[]>("window.__g")).length > at + 15);
+      const frames = await page.eval<Frame2[]>("window.__g");
+      const withBar = frames.filter((f) => f.nb && f.h1 !== null && f.fl !== null);
+      const shift = await page.eval<number>("window.__ls");
+      const style = new Set(withBar.map((f) => f.nb!.bg));
+      console.log(`${width}px no registry: ${withBar.length} frames, visible Add identity max ${Math.max(...frames.map((f) => f.add))}, title ${spread(withBar.map((f) => f.h1!))} px, buttons ${spread(withBar.map((f) => f.nb!.top))} px, filters ${spread(withBar.map((f) => f.fl!))} px, styles ${[...style].join(" | ")}, shift ${shift.toFixed(4)}`);
+      await shot(`identities-no-registry-${width}.png`);
+      expect(withBar.length).toBeGreaterThan(30);
+      expect(Math.max(...frames.map((f) => f.add)), "visible Add identity buttons in any frame").toBe(0);
+      expect(spread(withBar.map((f) => f.h1!)), "title top").toBeLessThanOrEqual(0.5);
+      expect(spread(withBar.map((f) => f.nb!.top)), "header buttons top").toBeLessThanOrEqual(0.5);
+      expect(spread(withBar.map((f) => f.fl!)), "filter bar top").toBeLessThanOrEqual(0.5);
+      expect([...style], "background of New identity").toHaveLength(1);
+      expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+    }, 90_000);
+  }
+});
+
+describe("Identities: only a settled part stores its height (review point 3)", () => {
+  /** Leaves the page by its own sidebar link (the parts unmount, as when a reader changes page). */
+  async function toSessions(): Promise<void> {
+    await page.eval("document.querySelector('a[href=\"/sessions\"]').click()");
+    await waitFor("the Sessions page", 10_000, async () => page.eval<boolean>("location.pathname === '/sessions'"));
+  }
+
+  test("leave before the usage arrives: the partly loaded pool block stores nothing, the settled limit bars do", async () => {
+    resetFlags();
+    idShape = "live";
+    await setViewport(1440, 900, false);
+    await freshTab();
+    DELAYS = { "/api/usage": 8_000 };
+    answered.clear();
+    await page.send("Page.navigate", { url: `${base}/identities` });
+    await waitFor("a pool block with its usage pending", 20_000, async () => page.eval<boolean>("!!document.querySelector('[data-slot=pool-usage-loading]') && !!document.querySelector('[data-slot=limits-section]:not([aria-busy])') && Object.keys(sessionStorage).some((k) => k.startsWith('ais.skeleton-height.limits:'))"));
+    await toSessions();
+    const keys = (await storedKeys()).map((k) => k.replace("ais.skeleton-height.", ""));
+    console.log(`stored after leaving early: ${keys.map((k) => k.replace("SYNTHETIC_FIXTURE-", "")).join(" | ")}`);
+    expect(keys.filter((k) => k.startsWith("pool-summary:") || k.startsWith("pool-usage:")), "pool block keys of the partial state").toEqual([]);
+    expect(keys.some((k) => k.startsWith("limits:")), "the settled limit bars are stored").toBe(true);
+  }, 60_000);
+
+  test("leave after the limits failed: the error line stores nothing", async () => {
+    resetFlags();
+    FAIL.add("/api/limits");
+    await setViewport(1440, 900, false);
+    await freshTab();
+    await page.send("Page.navigate", { url: `${base}/identities` });
+    await waitFor("the error line on a card", 20_000, async () => page.eval<boolean>("document.body.innerText.includes('Limits could not be loaded.')"));
+    await toSessions();
+    const keys = (await storedKeys()).map((k) => k.replace("ais.skeleton-height.", ""));
+    console.log(`stored after the limits failed: ${keys.join(" | ") || "(none)"}`);
+    expect(keys.filter((k) => k.startsWith("limits:")), "limit keys of the error state").toEqual([]);
+  }, 60_000);
+
+  test("a resize drag writes each height a few times, not once per frame", async () => {
+    resetFlags();
+    await setViewport(1200, 900, false);
+    await freshTab();
+    await page.send("Page.navigate", { url: `${base}/identities` });
+    await waitFor("loaded cards", 20_000, async () => page.eval<boolean>("document.querySelectorAll('main [data-slot=provider-section]').length === 3 && !document.querySelector('main [aria-busy=true]') && Object.keys(sessionStorage).some((k) => k.startsWith('ais.skeleton-height.limits:'))"));
+    await page.eval("window.__wk = {}; window.__writes = 0");
+    for (let i = 0; i < 24; i++) await setViewport(1000 + i * 8, 900, false);
+    // The writes of a drag are batched in a window; wait until the last batch has been written, then count.
+    await waitFor("the batched writes", 5_000, async () => page.eval<boolean>("window.__writes > 0"));
+    await sleep(700);
+    const wk = await page.eval<Record<string, number>>("window.__wk");
+    const names = new Set(Object.keys(wk).map((k) => k.replace(/@\d+$/, "")));
+    const total = Object.values(wk).reduce((a, b) => a + b, 0);
+    console.log(`24 resize steps: ${total} writes for ${names.size} stored heights`);
+    expect(names.size).toBeGreaterThan(5);
+    expect(total, "writes of stored heights during a 24 step resize").toBeLessThanOrEqual(names.size * 4);
+  }, 60_000);
+});
+
+describe("Identities: the push toggle card is as tall as its own content once settled (review point 4)", () => {
+  const STUBS: Record<string, string> = {
+    // No push API at all: known before the browser answers.
+    unsupported: "delete window.PushManager;",
+    // The permission is blocked: also known at once.
+    denied: "Object.defineProperty(Notification, 'permission', { get: () => 'denied' });",
+    // A service worker without a subscription: the answer comes late, as in a real browser.
+    off: "Object.defineProperty(Notification, 'permission', { get: () => 'default' }); window.PushManager = window.PushManager || function () {}; Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { getRegistration: () => new Promise((r) => setTimeout(() => r({ pushManager: { getSubscription: async () => null } }), 700)) } });",
+    // The service worker is not registered (a build without a PWA): answered late as "unsupported".
+    "unsupported-late": "Object.defineProperty(Notification, 'permission', { get: () => 'default' }); window.PushManager = window.PushManager || function () {}; Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { getRegistration: () => new Promise((r) => setTimeout(() => r(undefined), 700)) } });",
+  };
+  for (const state of Object.keys(STUBS)) {
+    for (const [width, height, mobile] of [[360, 800, true], [390, 844, true]] as const) {
+      test(`${state}, ${width} px: no empty row, no taller than its content, no move on a second visit`, async () => {
+        resetFlags();
+        await setViewport(width, height, mobile);
+        const stub = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", { source: STUBS[state]! });
+        try {
+          for (const visitNo of ["first", "second"] as const) {
+            if (visitNo === "first") await freshTab(); else await leaveApp();
+            await page.send("Page.navigate", { url: `${base}/identities` });
+            await waitFor("the settled card", 20_000, async () => page.eval<boolean>("(() => { const c = [...document.querySelectorAll('main [data-slot=card]')].find((x) => x.textContent.includes('Reset and pool notifications')); return !!c && c.getAttribute('aria-busy') !== 'true' && document.querySelectorAll('main [data-slot=provider-section]').length === 3; })()"));
+            const frames = (await page.eval<Frame2[]>("window.__g")).filter((f) => f.push);
+            const last = frames[frames.length - 1]!.push!;
+            const tops = frames.map((f) => f.push!.top);
+            const hs = frames.map((f) => f.push!.h);
+            console.log(`${state} ${width}px ${visitNo} visit: card height ${last.h} px (content ${last.content} px + 12 px padding), text height ${last.descH} px, height over frames ${Math.min(...hs)}..${Math.max(...hs)}`);
+            if (visitNo === "first") await shot(`push-card-${state}-${width}.png`);
+            // Settled: the card ends 12 px (py-3) below the last visible content. An empty second row of controls would make it taller.
+            expect(last.h, "card height against its visible content").toBeLessThanOrEqual(last.content + 12 + 1);
+            if (visitNo === "second") {
+              expect(spread(hs), "card height over the load").toBeLessThanOrEqual(1);
+              expect(spread(tops), "card top over the load").toBeLessThanOrEqual(1);
+            }
+          }
+        } finally {
+          await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: stub.identifier });
+        }
       }, 90_000);
     }
   }

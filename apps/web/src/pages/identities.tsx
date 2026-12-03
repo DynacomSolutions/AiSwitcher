@@ -131,16 +131,26 @@ export function IdentitiesPage() {
             updatedAt={data.updatedAt}
             actions={
               <div className="flex items-center gap-2">
-                {/* Until every read has answered the button holds its place (disabled). Its arrival changed the wrap of the header row: the filter bar moved 24 px on a phone. */}
-                {gatewayRegistries.length > 0 || !data.settled ? (
-                  <Button size="sm" disabled={gatewayRegistries.length === 0} onClick={() => setAdding(true)}>
+                {/* The button comes with the registry read. Its arrival wrapped the header row and moved the filter bar 24 px on a phone, and its
+                    absence (a console with no gateway tool) did the same the other way round. So the place is always held: by the button when there is
+                    a gateway registry, else by an invisible copy of the same size. The copy is `invisible` (visibility: hidden), `aria-hidden` and not
+                    focusable, so neither a reader nor a screen reader can reach it. */}
+                {gatewayRegistries.length > 0 ? (
+                  <Button size="sm" onClick={() => setAdding(true)}>
                     <Plus aria-hidden />
                     Add identity
                   </Button>
-                ) : null}
+                ) : (
+                  <span aria-hidden data-slot="add-identity-spacer" className="invisible pointer-events-none">
+                    <Button size="sm" tabIndex={-1} disabled>
+                      <Plus aria-hidden />
+                      Add identity
+                    </Button>
+                  </span>
+                )}
                 <Button
                   size="sm"
-                  variant={gatewayRegistries.length > 0 || !data.settled ? "outline" : "default"}
+                  variant={gatewayRegistries.length > 0 ? "outline" : "default"}
                   disabled={wrappedTools.length === 0}
                   onClick={() => setCreating(true)}
                 >

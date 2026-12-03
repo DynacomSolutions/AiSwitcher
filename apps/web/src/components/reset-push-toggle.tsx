@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 type PushState = "loading" | "unsupported" | "denied" | "off" | "on";
 
@@ -36,11 +37,31 @@ function unsupportedReason(): string {
   return "This browser cannot receive push notifications here.";
 }
 
+const LAST_STATE_KEY = "ais.push-toggle.state";
+
+/** The states that the page can know before the browser answers: no push API, or the permission is already blocked. */
+function syncState(): PushState {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return "unsupported";
+  if (Notification.permission === "denied") return "denied";
+  return "loading";
+}
+
+/** The last settled state of this tab, so a later visit holds the card of that state while the browser answers. */
+function lastState(): Exclude<PushState, "loading"> {
+  try {
+    const v = window.sessionStorage.getItem(LAST_STATE_KEY);
+    if (v === "unsupported" || v === "denied" || v === "off" || v === "on") return v;
+  } catch {
+    // No storage: the default holds.
+  }
+  return "off";
+}
+
 /**
  * Turns reset expiry and pool usage alerts on or off for this browser.
  */
 export function ResetPushToggle() {
-  const [state, setState] = useState<PushState>("loading");
+  const [state, setState] = useState<PushState>(syncState);
   const [busy, setBusy] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -66,6 +87,14 @@ export function ResetPushToggle() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+  useEffect(() => {
+    if (state === "loading") return;
+    try {
+      window.sessionStorage.setItem(LAST_STATE_KEY, state);
+    } catch {
+      // No storage: the default holds.
+    }
+  }, [state]);
 
   const turnOn = async () => {
     setBusy(true);
@@ -121,53 +150,41 @@ export function ResetPushToggle() {
     }
   };
 
-  const on = state === "on";
+  const loading = state === "loading";
+  // While the browser answers, the card has the shape of the last settled state of this tab (else "off"), with its words and controls invisible.
+  // A settled card is as tall as its own content, so no state pays for the tallest one.
+  const shape = loading ? lastState() : state;
+  const on = shape === "on";
   const copy = {
     unsupported: unsupportedReason(),
     denied: "Notifications are blocked for this site. Allow them in the browser's site settings.",
     on: "On for this device. Get pool alerts at 90% usage and reset expiry reminders.",
     off: "Get pool alerts at 90% usage and reminders 7 days, 3 days and 24 hours before a reset expires.",
   } as const;
-  const loading = state === "loading";
   return (
     <Card className="py-3" aria-busy={loading || undefined}>
       <CardContent className="flex flex-wrap items-center justify-between gap-3 px-4">
-        <div className="flex min-w-0 items-start gap-2 text-sm">
+        <div className={cn("flex min-w-0 items-start gap-2 text-sm", loading && "invisible")} aria-hidden={loading || undefined}>
           {on ? <BellRing aria-hidden className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" /> : <BellOff aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />}
           <div className="min-w-0">
             <div className="font-medium">Reset and pool notifications</div>
-            {/* The browser answers after the first paint. The text slot holds its tallest variant, so the answer changes the words and never the height. */}
-            <div className="grid text-xs text-muted-foreground">
-              <div className="col-start-1 row-start-1">{loading ? "" : copy[state]}</div>
-              {(Object.keys(copy) as Array<keyof typeof copy>).map((key) => (
-                <div key={key} aria-hidden className="invisible col-start-1 row-start-1 select-none">{copy[key]}</div>
-              ))}
-            </div>
+            <div className="text-xs text-muted-foreground">{copy[shape]}</div>
           </div>
         </div>
-        {/* The controls hold the widest set (Send test and Turn off), so a button never changes how the row wraps. */}
-        <div className="grid">
-          {state === "off" ? (
-            <div className="col-start-1 row-start-1 flex items-center justify-end">
-              <Button size="sm" disabled={busy} onClick={() => void turnOn()}>
-                Turn on
-              </Button>
-            </div>
-          ) : on ? (
-            <div className="col-start-1 row-start-1 flex gap-2">
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void sendTest()}>
-                Send test
-              </Button>
-              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void turnOff()}>
-                Turn off
-              </Button>
-            </div>
-          ) : null}
-          <div aria-hidden inert className="invisible col-start-1 row-start-1 flex gap-2">
-            <Button size="sm" variant="outline" tabIndex={-1}>Send test</Button>
-            <Button size="sm" variant="ghost" tabIndex={-1}>Turn off</Button>
+        {shape === "off" ? (
+          <Button size="sm" disabled={busy || loading} tabIndex={loading ? -1 : undefined} aria-hidden={loading || undefined} className={cn(loading && "invisible")} onClick={() => void turnOn()}>
+            Turn on
+          </Button>
+        ) : on ? (
+          <div className={cn("flex gap-2", loading && "invisible")} aria-hidden={loading || undefined} inert={loading || undefined}>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void sendTest()}>
+              Send test
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void turnOff()}>
+              Turn off
+            </Button>
           </div>
-        </div>
+        ) : null}
       </CardContent>
     </Card>
   );

@@ -73,13 +73,20 @@ function memberTokens(p: MemberPeriod): string {
   return formatTokens(p.native.tokens + p.gateway.tokens);
 }
 
+/**
+ * Where a pool block is drawn. Each place has its own width, so its own text wraps and its own height: the stored heights never share a key.
+ * `group` is the pool box of the Provider view, `card` the card of the Pools view and `detail` the pool page.
+ */
+export type PoolPlace = "group" | "card" | "detail";
+
 /** The control for a pool of a provider with a reset API, or nothing for a provider without one (no reset line for a type the provider lacks). */
-export function PoolAutoReset({ pool, pending = false }: { pool: PoolModel; pending?: boolean }) {
+export function PoolAutoReset({ pool, place, pending = false }: { pool: PoolModel; place: PoolPlace; pending?: boolean }) {
   const view = pool.autoResetView;
-  const remember = useRememberHeight(`auto-reset:${pool.key}`);
+  const key = `auto-reset:${place}:${pool.key}`;
+  const remember = useRememberHeight(key, !pending && Boolean(view?.supported && pool.autoReset));
   if (pending && !view) {
     // The setting has not answered. A visit that saw the control before holds its height, so the answer moves nothing below it.
-    const px = rememberedHeight(`auto-reset:${pool.key}`, 0);
+    const px = rememberedHeight(key, 0);
     return px > 0 ? <div data-slot="auto-reset-pending" aria-hidden style={{ height: px }} /> : null;
   }
   if (!view) return null;
@@ -103,19 +110,24 @@ export function PoolTitle({ pool, search, link = true }: { pool: PoolModel; sear
 }
 
 /** Pooled usage (today, 7 days) and pooled limit windows. Its own loading state: the figures need the usage and limits reads. */
-export function PoolSummaryBlock({ pool, state }: { pool: PoolModel; state: SectionState }) {
+export function PoolSummaryBlock({ pool, state, place }: { pool: PoolModel; state: SectionState; place: PoolPlace }) {
   const summary = pool.summary;
-  const rememberSummary = useRememberHeight(`pool-summary:${pool.key}`);
-  const rememberUsage = useRememberHeight(`pool-usage:${pool.key}`);
-  const usageHeight = rememberedHeight(`pool-usage:${pool.key}`, USAGE_GRID_DEFAULT_PX);
+  const summaryKey = `pool-summary:${place}:${pool.key}`;
+  const usageKey = `pool-usage:${place}:${pool.key}`;
+  // Only the loaded block is kept: the usage figures and the limits have both answered and no error line replaces a part.
+  const settled = Boolean(summary) && pool.usageReady && state === "ready";
+  const rememberSummary = useRememberHeight(summaryKey, settled);
+  const rememberUsage = useRememberHeight(usageKey, settled);
+  const usageHeight = rememberedHeight(usageKey, USAGE_GRID_DEFAULT_PX);
   if (!summary) {
     if (state === "error") return <p className="text-meta text-muted-foreground">Pool usage could not be loaded.</p>;
     // The reads have answered and the pool has no usage row (a pool that only the automatic reset setting names).
     if (state === "ready") return <p className="text-meta text-muted-foreground" data-slot="pool-summary-none">No usage figures for this pool.</p>;
     // The frame has the height of the loaded block (the last visit's reading, else a pool with two windows and no partial warning).
+    // Both frames clip: whatever height a stored reading or the default gives, the skeleton cannot paint over what is below it.
     return (
-      <div className="flex flex-col gap-4" aria-busy="true" data-slot="pool-summary-loading" style={{ height: rememberedHeight(`pool-summary:${pool.key}`, POOL_SUMMARY_DEFAULT_PX) }}>
-        <div className="grid shrink-0 grid-cols-2 gap-4" style={{ height: usageHeight }}>
+      <div className="flex flex-col gap-4 overflow-hidden" aria-busy="true" data-slot="pool-summary-loading" style={{ height: rememberedHeight(summaryKey, POOL_SUMMARY_DEFAULT_PX) }}>
+        <div className="grid shrink-0 grid-cols-2 gap-4 overflow-hidden" style={{ height: usageHeight }}>
           <TotalBlockSkeleton />
           <TotalBlockSkeleton />
         </div>
