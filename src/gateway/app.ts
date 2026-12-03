@@ -32,7 +32,7 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
@@ -729,19 +729,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return new Response(JSON.stringify(refusalBody({ ...r, status: status as 403 | 404 }, req.method, app.name, rest)), { status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } });
   };
 
-  /** The live model bound of a public call: undefined when the model is in the app's live list, else the answer (404, or 503 when no list can be read). */
-  /** The live list ids that the last model bound check read (for `levelModelId`). */
-  let geminiKnown: ReadonlySet<string> | undefined;
-  const geminiModelBound = async (wanted: string): Promise<Response | undefined> => {
-    // The list read has its own time limit: a client that leaves must not fail the other calls that share the read.
-    const known = await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id))));
-    if (known === undefined) return reject(503, "the live model list is not available, so the model cannot be checked", identityForRow, wanted, "model_list_unavailable", "model_list_unavailable");
-    geminiKnown = known;
-    if (known.has(wanted)) return undefined;
-    const shown = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(wanted) ? `models/${wanted}` : "the model";
-    return reject(404, `${shown} is not in the live model list of this app`, identityForRow, undefined, "model_not_found", "model_not_found");
-  };
-
   let identity = identityForRow;
   let model: string | undefined;
   /** The listed level id of a public Gemini call, when it differs from the path model. */
@@ -901,7 +888,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return out.res;
     }
     if (modelsList) {
-      const listed = await poolModels({ app, deps, style, url: app.provider === "gemini" ? modelsList.url : listUrl(app.provider, modelsList.url, url.search), incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
+      const listed = await poolModels({
+        app,
+        deps,
+        style,
+        url: app.provider === "gemini" ? modelsList.url : listUrl(app.provider, modelsList.url, url.search),
+        incoming: req.headers,
+        signal: ctrl.signal,
+        single: modelsList.models === "one",
+        ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}),
+        ...(app.provider === "gemini" && modelsList.models !== "one" ? { onListed: (ids) => geminiState.noteLiveModels(app.name, ids, deps.now().getTime()) } : {}),
+      });
       req.signal.removeEventListener("abort", onAbort);
       if (listed.status < 400) {
         record(identityForRow, "ok", listed.status, undefined, false);
@@ -942,17 +939,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
-  // The model bound: a PUBLIC Gemini model call (`/v1beta/models/<m>:<method>`) must name a model of the app's live pool list (the list that
-  // `GET models` answers). No static list. A Code Assist call (`/v1internal:<method>`) keeps the behaviour of main: agy uses tab, command, image
-  // and other models there that the chat list does not hold, and a Code Assist `countTokens` body has no top-level model.
-  if (publicCall) {
-    const bound = await geminiModelBound(publicCall.model);
-    if (bound) return bound;
+  // Use any already-cached live model list opportunistically for thinking-level model mapping;
+  // never block a chat request to fetch the live model list or reject pre-flight when unavailable.
+  const geminiKnown = publicCall ? geminiState.cachedLiveModels(app.name, deps.now().getTime()) : undefined;
+  if (publicCall && geminiKnown && body.kind === "buffered") {
     // agy names the base model and puts the level in the body: the listed level id is the model that Code Assist knows.
-    if (geminiKnown && body.kind === "buffered") {
-      const levelled = levelModelId(publicCall.model, body.bytes, geminiKnown);
-      if (levelled !== publicCall.model) model = publicModel = levelled;
-    }
+    const levelled = levelModelId(publicCall.model, body.bytes, geminiKnown);
+    if (levelled !== publicCall.model) model = publicModel = levelled;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
@@ -2813,6 +2806,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;
+    if (isGeminiModelNotFound(up.status, p.whole ? p.bytes : undefined)) {
+      geminiState.invalidateLiveModels(app.name);
+    }
     if (limit.kind === "capacity") {
       // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer
       // passes as it came, its headers included: the capped delay is the one the gateway keeps for its own backoff answer, not one it writes.

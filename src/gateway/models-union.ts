@@ -48,6 +48,8 @@ export interface PoolModelsInput {
   single: boolean;
   /** The id of the one model asked for. Used by a provider whose single answer is cut from its list (Gemini). */
   modelId?: string;
+  /** Called with visible model ids when a collection union succeeds. */
+  onListed?: (ids: Set<string>) => void;
 }
 
 interface MemberAnswer {
@@ -155,6 +157,17 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   }
   for (const a of answers) if (!lists.includes(a)) await a.res?.body?.cancel().catch(() => undefined);
   const merged = withoutAisQuota(mergeModelLists(lists.map((a) => a.json)));
+  if (input.onListed) {
+    const shape = listOf(merged);
+    if (shape) {
+      const ids = new Set<string>();
+      for (const e of shape.entries) {
+        const id = entryName(e);
+        if (id !== undefined && visibilityRank(e) !== 0) ids.add(id);
+      }
+      if (ids.size > 0) input.onListed(ids);
+    }
+  }
   const body = JSON.stringify(merged);
   const headers = new Headers({ "content-type": "application/json" });
   // Codex keeps the list's ETag in its models cache: give the union its own, stable for the same content.
