@@ -63,8 +63,9 @@ import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from ".
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
+import { buildLedgerProjects, EMPTY_LEDGER_PROJECTS, loadGatewayProjectsDaily, type GatewayProjectsView } from "./gateway-projects.ts";
 import { loadGatewayToolsDaily, loadGatewayToolsRevision, type GatewayToolsQuery, type GatewayToolsRevision, type GatewayToolsView } from "./gateway-tools.ts";
-import { loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
+import { isGatewayOnlyConsole, loadPoolRefs, loadPoolsByProvider, poolsUsage, type PoolsUsageResponse } from "./pools-usage.ts";
 import { renderScanMetrics } from "./scan-metrics.ts";
 import { sessionsReaderMetrics } from "./sessions-db/metrics.ts";
 import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favourites/metrics.ts";
@@ -192,6 +193,10 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayToolsDaily?: (query: GatewayToolsQuery) => Promise<GatewayToolsView>;
   /** Test seam: the cheap revision of that rollup (the `usage-breakdown` topic reads only this). */
   gatewayToolsRevision?: () => Promise<GatewayToolsRevision>;
+  /** Environment the project source choice reads (default: process.env). */
+  env?: NodeJS.ProcessEnv;
+  /** Test seam for the gateway project rollup read behind GET /api/usage/projects. */
+  gatewayProjectsDaily?: () => Promise<GatewayProjectsView>;
   /** Test seam: the zone of the console's usage views. Default `usageBucketZone()`. */
   usageZone?: () => string;
   /** Test seam for GET /api/pools/usage. */
@@ -288,6 +293,23 @@ async function loadBreakdownSource(deps: ConsoleAppDeps): Promise<BreakdownSourc
   if (!gateway.configured) return { source: "transcripts", ...breakdownSeriesRevision(deps.breakdownRollupRoot) };
   if (gateway.error || !gateway.revision) throw new HttpError(gateway.outdated ? 503 : 502, `gateway tool rollup unavailable: ${gateway.error ?? "empty answer"}`);
   return { source: "gateway-ledger", revision: ledgerRevisionKey(gateway.revision), rev: gateway.revision };
+}
+
+/**
+ * The answer of GET /api/usage/projects. With a gateway admin configured (a cluster console) it comes from the ledger rollup and NEVER from the
+ * host file: that file is frozen on a cluster host and nothing marks it stale. Without a gateway admin (a host install) the host file stays the source.
+ */
+async function loadUsageProjects(deps: ConsoleAppDeps): Promise<unknown> {
+  if (deps.usageProjects) return deps.usageProjects() ?? { pending: true, rows: [] };
+  const gateway = await (deps.gatewayProjectsDaily ?? (() => loadGatewayProjectsDaily()))();
+  if (!gateway.configured) {
+    // A cluster console that lost its gateway admin must say so. The host file there is frozen and nothing marks it stale.
+    if (isGatewayOnlyConsole(deps.env ?? process.env)) throw new HttpError(503, "gateway admin is not configured: the project tabs read the gateway database, never the host file");
+    return { source: "file", ...(readUsageProjects() ?? { pending: true, rows: [] }) };
+  }
+  if (gateway.view) return buildLedgerProjects(gateway.view);
+  if (gateway.notRun) return EMPTY_LEDGER_PROJECTS;
+  throw new HttpError(gateway.outdated ? 503 : 502, `gateway project rollup unavailable: ${gateway.error ?? "empty answer"}`);
 }
 
 /** The day cube behind GET /api/usage/series: the same sources and merge as /api/usage, with the gateway day rows per app. */
@@ -505,7 +527,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     "usage-series": { load: () => loadUsageSeriesCube(deps), intervalMs: 60_000 },
     "pools-usage": { load: deps.poolsUsage ?? poolsUsage, intervalMs: 60_000 },
     "gateway-usage": { load: () => gatewayUsage(7), intervalMs: 60_000 },
-    "usage-projects": { load: () => (deps.usageProjects ?? readUsageProjects)() ?? { pending: true, rows: [] }, intervalMs: 120_000, pendingIntervalMs: 5_000 },
+    "usage-projects": { load: () => loadUsageProjects(deps), intervalMs: 120_000, pendingIntervalMs: 5_000 },
     // Revision of the daily breakdown rollups (file stats only): a change tells the page to revalidate /api/usage/breakdown/series.
     // With a gateway admin the topic carries the ledger rollup itself (the breakdown series is built from it); a failed read is an error of the topic.
     "usage-breakdown": { load: () => loadBreakdownSource(deps), intervalMs: 60_000 },
@@ -698,9 +720,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   // Pool membership and the gateway ledger by identity; the console page sums these with native usage and limits.
   app.get("/api/pools/usage", async (c) => c.json(await events.read("pools-usage")));
-  // Per-project usage from the native store, written by the host collector
-  // (projects.json). Read only: this request never scans anything.
-  // Host-only: the gateway ledger records no working directory, so it cannot answer per-project usage.
+  // Per-project usage. With a gateway admin (a cluster console) it comes from the ledger project rollup; on a host install it comes from the
+  // collector's projects.json. Read only: this request never scans anything.
   app.get("/api/usage/projects", async (c) => c.json(await events.read("usage-projects")));
   // Day rows of the breakdown from the collector's daily rollups. A request reads rollup files only and never scans;
   // an identity with no rollup answers `building` and leaves one marker for the collector.

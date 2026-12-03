@@ -59,7 +59,7 @@ The server caches expensive reads.
 | `/api/logs/resets` | 60s, first page only (a page opened with "Load more" stops the poll) |
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
-| `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
+| `/api/usage/projects` | 120s (gateway rollup read on a cluster console; file read on a host install, the host collector rewrites it each cycle) |
 | `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway). `ais tui` polls it every 60s (3s after an answer with a `building` identity, never overlapping; 30s request ceiling) |
 
 ## Endpoints
@@ -1187,38 +1187,41 @@ change in that target's files.
 
 `GET /api/usage/projects`
 
-Per project, repository and org usage from the native usage store, the same
-message records the Usage page totals come from, so the figures add up to the
-Usage total (minus spend that has no session logs, such as AWS Bedrock billing).
-The host collector builds `<cache>/usage/projects.json` after each refresh cycle
-(one aggregate per partition, cached by its batch SHA-256); this endpoint only
-reads that file and never scans. Before the first cycle it answers
-`{ "pending": true, "rows": [] }`.
+Per project, repository and org usage for the Projects, Repos and Orgs tabs. Two sources, named in the answer:
+
+- **`source: "gateway-ledger"`** (a console with gateway admin credentials: every cluster console, and a host install that holds them, as for Breakdown). The console reads the last 366 days ("All time" on these tabs means that); `truncatedBefore` names the oldest day kept when the answer was cut. The rows come from the daily project rollup
+  of the gateway database (`GET /usage/projects/daily`, see below). The host file is never read there. The answer is
+  `{ source, complete, projectDataFrom, generatedAt, zone, truncatedBefore?, rows }`. `complete` is true once a full rollup pass reached
+  today. `projectDataFrom` is the first day with a reported project (`null` when none yet): the tabs say "Project data starts on <day>".
+  Before the rollup has run once the answer is `rows: []` with `complete: false`. A gateway without the route answers 503, any other
+  failed read 502, and a cluster console with no gateway admin 503. None of them falls back to the host file.
+- **`source: "file"`** (a host install with no gateway admin). The old behaviour: the host collector builds
+  `<cache>/usage/projects.json` after each refresh cycle and this endpoint only reads it. Before the first cycle it answers
+  `{ "source": "file", "pending": true, "rows": [] }`.
+
+Ledger rows hold a repository label and never a folder:
 
 ```jsonc
 {
-  "generatedAt": "2026-11-12T03:00:00.000Z",
+  "source": "gateway-ledger", "complete": true, "projectDataFrom": "2026-12-02", "zone": "Asia/Bangkok", "generatedAt": "2026-12-03T05:00:00.000Z",
   "rows": [
-    {
-      "path": "/work/acme/widget", "repo": "acme/widget", "org": "acme",
-      "host": "example.com", "source": "git",   // git | plain | missing | unknown
-      "inferred": true,                          // repo/org inferred for a folder gone from this host
-      "provider": "anthropic", "identity": "work", "tool": "claude",
-      "date": "2026-11-11",                      // local day, as the Usage period filter uses
-      "cost": 1.23, "input": 1000, "output": 200,
-      "cacheRead": 5000, "cacheWrite": 300,      // cacheWrite includes 1-hour cache writes
-      "messages": 12, "lastMs": 1762850000000
-    }
+    { "path": "", "project": "acme/widget", "repo": "acme/widget", "org": "acme", "source": "ledger",
+      "provider": "claude", "identity": "work", "tool": "", "date": "2026-12-02",     // day in the rollup zone
+      "cost": 1.23, "input": 1000, "output": 200, "cacheRead": 5000, "cacheWrite": 300,
+      "messages": 12, "lastMs": 1762850000000, "unpriced": 1 },
+    { "path": "", "project": "", "source": "ledger", "provider": "codex", "identity": "work", "tool": "", "date": "2026-12-01", "cost": 0.4,
+      "input": 10, "output": 1, "cacheRead": 0, "cacheWrite": 0, "messages": 2, "lastMs": 1762800000000 }
   ]
 }
 ```
 
-One row per workspace, day, provider and identity. Swap pool batches are
-attributed to the member active at each message (the claude-swap ledger), as
-the Usage page does; messages with no known member go to
-`<pool> (unattributed)`. Claude workspace keys (encoded directory names) are
-decoded by walking the host filesystem; a folder that no longer exists keeps
-`source: "missing"`. Clients filter by `provider`, `identity` and `date`.
+`project: ""` is "(no project reported)": requests from before the project column, and from tools that send no project (see
+`docs/agents/gateway.md`, "Project label"). `org` is the label without its last segment. `cost` is an ESTIMATE: the sum of the known request
+costs; `unpriced` counts requests with tokens and no price, whose cost is missing (never counted as zero). `messages` is the number of served
+requests. Only served requests (`status = ok`) count. Clients filter by `provider`, `identity` and `date`. The file source keeps its old shape:
+one row per workspace, day, provider and identity, with `path`, `repo`, `org`, `host`, `source` (`git`, `plain`, `missing`, `unknown`),
+`inferred`, `tool`, `date` (local day), the cost and token fields, `messages` and `lastMs`; swap pool batches go to the member active at each
+message, and Claude workspace keys are decoded by walking the host filesystem.
 
 ### Sessions
 
@@ -1503,6 +1506,28 @@ decrypts, and checks the plain length and hash before it decodes a line. A part 
 
 Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
 object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
+
+### Daily project rollup (gateway admin API)
+
+`GET /usage/projects/daily?from=&to=&provider=&identity=` on the gateway admin API (same bearer token as its siblings). It reads the daily
+project rollup that the gateway pod keeps in the database (`gateway_usage_projects_daily`, migration 0036). The console reads it for
+`GET /api/usage/projects`.
+
+- `from`, `to`: inclusive `YYYY-MM-DD` days in the rollup zone (`AIS_USAGE_DAY_ZONE`). A bad day or `from` after `to` answers 400.
+- `provider` must be a known provider (400 otherwise). `identity` is 1 to 256 characters with no control character.
+- `by=client` keeps the clients (user agent families) apart. Without it clients are summed and each row has `client: ""`. Any other `by` is a 400.
+- 503 until the rollup has run once, with the body `{ "error": ..., "code": "rollup_not_run" }`; the console treats a 503 as "not run yet" only with that code. Rows are capped at 200,000: the NEWEST days are kept (`truncated`, `truncatedBefore`). The read has a 20 s statement limit.
+- The answer carries `zone`, `rolledThrough`, `projectDataFrom` (first day with a reported project), `backfilled`, `updatedAt` and `estimate: true`.
+
+```jsonc
+{ "estimate": true, "zone": "UTC", "rolledThrough": "2026-12-04", "projectDataFrom": "2026-12-02", "backfilled": true, "updatedAt": "2026-12-03T05:00:00.000Z",
+  "truncated": false, "truncatedBefore": null,
+  "rows": [ { "day": "2026-12-02", "provider": "claude", "identity": "example", "client": "", "project": "acme/widget", "requests": 4,
+              "inputTokens": 100, "outputTokens": 40, "cacheReadTokens": 0, "cacheWriteTokens": 0, "estCostUsd": 0.0006, "unpricedRequests": 0,
+              "lastTs": "2026-12-02T10:00:00.000Z" } ] }
+```
+
+`project` is `org/repo` (2 to 3 segments, lower case) as the wrapper reported it in the request header `X-AIS-Project`, or `""` when the request reported none or when the account had more than 200 projects that day (the busiest 200 stay).
 
 ### Daily tool rollup (gateway admin API)
 

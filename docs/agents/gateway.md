@@ -2500,6 +2500,45 @@ block ledger writes; reads are bound by time and by `session_key IS NOT NULL`). 
   read (contract test in `test/gateway/store-contract.ts`); the Postgres tests (rollup = raw sums, idempotent re-run, catch-up, late rows, lock
   held by another replica, zone swap, truncation order, failed requests, DST day) are in `test/gateway/pg-store.test.ts` and need
   `AIS_GATEWAY_TEST_DATABASE_URL`. Cluster config owed (not in this repo): set `AIS_USAGE_DAY_ZONE` on the gateway pods to the console's usage zone.
+
+**Project label and the daily project rollup (3 Dec 2026, owner decision: the Usage tabs Projects, Repos and Orgs read the gateway database).**
+The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing depends on the host collector or `ais-usage-snapshot.service`
+(which stays for host CLI use).
+- *Signal.* The request header `X-AIS-Project: <org>/<repo>`. The wrappers build it at launch from the `origin` remote of the working folder
+  (plain file reads, `src/shared/git-remote.ts`, `src/shared/project-label.ts`). Allowed: 2 to 3 segments of `[A-Za-z0-9._-]` (3 so a GitLab
+  subgroup `group/sub/repo` works), each at most 100 characters, none starting with a dot, and the label is stored in LOWER CASE, so one repository
+  gives one row. No host, no path, no home folder. The launch never turns a path into a label (`labelFromRemoteUrl`): a `file:` url, a url with a
+  backslash, a single-letter host (a Windows drive), and an scp-like remote whose path starts with `/` or `~` (`user@host:/home/user/x.git`) give no
+  label; `ssh://` and scp-like remotes give a label only for exactly `org/repo`; only `https://`, `http://` and `git://` allow the subgroup.
+  A parent (an agent pod) may set `AIS_PROJECT_LABEL=<org>/<repo>` instead (same check): it is the POD OVERRIDE and nothing else sets it.
+  The header goes ONLY on gateway traffic, never to a provider. On EVERY Claude launch the wrapper first removes its own `X-AIS-Project` line from
+  the inherited `ANTHROPIC_CUSTOM_HEADERS` (a parent's label never leaks to a provider or another repository) and adds it again only for a launch
+  routed through the gateway (`isGatewayRoutedDir`) that has a label; the user's other lines stay, and the variable is unset when nothing is left.
+  Every OTHER tool removes the same line too (the pi bundle holds an Anthropic SDK client that sends each line as a request header), and every launch
+  that does not set its own Codex override unsets an inherited `AIS_PROJECT_HEADER_VALUE`. The header name is matched before the first colon, trimmed
+  and lower-cased. Only Codex reads `AIS_PROJECT_HEADER_VALUE`, and only through its gateway provider override, so it cannot reach a provider.
+  Codex gets `-c model_providers.ais-gateway.env_http_headers={"X-AIS-Project"="AIS_PROJECT_HEADER_VALUE"}` plus that variable (its own name, so a
+  wrapper started inside Codex still reports its own repository), only when the folder's `config.toml` already has the `ais-gateway` provider table
+  and no `env_http_headers` of its own, inline or as a sub-table (the user's headers are never replaced). A dotted key with a quoted segment does
+  not work in Codex 0.169, the inline table does; a Codex folder on the built-in provider with `chatgpt_base_url` has no hook. ONLY Claude and
+  Codex send the label today; grok, kimi, zai, pi, opencode and agy send nothing yet. Both captures were proved with a loopback server (Claude Code
+  2.1.326, Codex 0.169.0). Claude's own `settings.json` `env` would override the wrapper value (the row then has no project).
+- *Gateway.* `app.ts` reads the header with `validProjectLabel` (a value of another shape is dropped, never stored, never logged) into
+  `gateway_usage.project` (nullable, migration 0036, no index) and strips the header from the upstream request (`upstreamHeaders`).
+- *Rollup.* `src/gateway/projects-rollup-pg.ts`, the same pattern as the tool rollup and the same 5 minute leader tick (`serve.ts`): own
+  advisory lock key (`PROJECTS_ROLLUP_LOCK_KEY`), zone-keyed rows and state (`gateway_usage_projects_daily`, `gateway_usage_projects_state`),
+  whole days replaced in one transaction, `statement_timeout` and `lock_timeout` per chunk, a pass that loses the lock reports `skipped` and the
+  tick runs again, a zone served only when complete, a chunk that hits the statement timeout is halved and retried (a first backfill cannot stall),
+  and at most 200 distinct projects per provider, account and day are kept (the busiest; the rest count under the empty project). The first
+  project day comes from the rollup rows just written, not from a second scan of the ledger. Only served requests (`status = ok`) count. `est_cost_usd` is the sum of known costs and
+  `unpriced_requests` counts requests with tokens and no price: a missing price is never a zero cost.
+- *Backfill.* None. Old rows have `project` NULL and fall under the empty project, shown as "(no project reported)". `project_data_from` is
+  the first day with a reported project, and the tabs say "Project data starts on <day>".
+- *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway
+  admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console reads the last 366 days only ("All time" on these tabs means that) and the admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
+- *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
+  entrypoint are in another repository; `AIS_PROJECT_LABEL` is the optional explicit hook there (the pod override; Codex's own variable is `AIS_PROJECT_HEADER_VALUE`). Tests: `test/gateway/project-ledger.test.ts`,
+  the Postgres block "daily project rollup" in `test/gateway/pg-store.test.ts` (needs `AIS_GATEWAY_TEST_DATABASE_URL`), `test/shared/project-label.test.ts`.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.

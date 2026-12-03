@@ -145,6 +145,9 @@ Console, reporting and credentials:
   mutating method, secrets write-only, file editing confined to whitelisted roots (dual lexical+realpath containment
   checks and pre-edit backups).
   `parseArgs` reads only `--flag=value`.
+- Usage Projects, Repos and Orgs tabs read the gateway database (owner decision, 3 Dec 2026): the wrappers send `X-AIS-Project: org/repo` (never a path or host,
+  only on gateway traffic), the gateway saves it per request and the pod rolls it up (`docs/agents/gateway.md`, "Project label"). A cluster console never serves
+  the host `projects.json`; old rows show as "(no project reported)".
 - Console (WebUI) login flows spawn the REAL binary (`resolveRealBinary`), never the shim.
 - Limits and usage are provider-first: group by provider+identity, never by tool.
   ESTIMATES and REAL spend never share a column. A source with nothing to report
