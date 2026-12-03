@@ -14,12 +14,12 @@ const pools = [{ tool: "claude", name: "team", members: [{ name: "alpha", allowe
 const tree = buildAccountTree(registries, pools);
 
 describe("account tree", () => {
-  test("groups pools, direct and retired, hides pool rows and excluded", () => {
+  test("groups pools, direct and retired, hides pool rows, keeps non-retired excluded identities selectable", () => {
     const claude = tree.providers.find((p) => p.provider === "claude")!;
     expect(claude.pools.map((p) => p.name)).toEqual(["team"]);
     expect(claude.direct.map((i) => i.name)).toEqual(["gamma"]);
     expect(claude.retired.map((i) => i.name)).toEqual(["old"]);
-    expect(tree.providers.find((p) => p.provider === "codex")!.direct.map((i) => i.name)).toEqual(["delta"]);
+    expect(tree.providers.find((p) => p.provider === "codex")!.direct.map((i) => i.name)).toEqual(["delta", "skipped"]);
   });
 
   test("tokens split at the first dot", () => {

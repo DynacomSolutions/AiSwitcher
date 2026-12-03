@@ -606,7 +606,7 @@ export function AddGatewayIdentityDialog({
               <DialogTitle>{gemini ? "Add Gemini account" : subq ? "Add SubQ account" : bedrock ? "Add Bedrock account" : `Add ${tool} identity`}</DialogTitle>
               <DialogDescription>
                 Adds a login slot to the gateway store. No file on this host changes.{" "}
-                {subq ? "Set its API key afterwards with Set API key on its card." : "Sign it in afterwards with Log in on its card."}
+                {subq ? "Set its API key afterwards with Set API key on its card." : bedrock ? "Set its Bedrock API key and AWS region afterwards with Set Bedrock API key on its card." : "Sign it in afterwards with Log in on its card."}
               </DialogDescription>
             </DialogHeader>
             <form

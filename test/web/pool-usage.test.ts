@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { partialLabel, sessionLimitNote, summarisePools } from "../../apps/web/src/lib/pool-usage.ts";
-import { creditsNote } from "../../apps/web/src/lib/credits-note.ts";
+import { creditsNote, hasResetLog, poolMemberExtraNote } from "../../apps/web/src/lib/credits-note.ts";
 import type { GatewayIdentityUsage, GatewayPeriod, PoolRef, ToolLimitResult, UsageResult } from "../../apps/web/src/types/api.ts";
 
 const id = (name: string) => ({ name, label: name, configDir: "SYNTHETIC_FIXTURE_dir" });
@@ -173,6 +173,21 @@ describe("codex pool members: reset time and credits", () => {
     expect(creditsNote({ enabled: false, available: false, label: "no credits" })).toBe("Credits: none");
     expect(creditsNote({ enabled: true, available: false, label: "credits 0" })).toBe("Credits: none left");
     expect(creditsNote(undefined)).toBeUndefined();
+  });
+
+  test("poolMemberExtraNote uses creditsNote only for codex and renders extraUsage.label for gemini", () => {
+    const extra = { enabled: true, available: true, label: "AI Credits: 4,200 remaining" };
+    expect(poolMemberExtraNote("codex", extra)).toBe("Credits: available (not used: the gateway stops at 100%)");
+    expect(poolMemberExtraNote("gemini", extra)).toBe("AI Credits: 4,200 remaining");
+    expect(poolMemberExtraNote("gemini", undefined)).toBeUndefined();
+  });
+
+  test("hasResetLog is true only for claude and codex", () => {
+    expect(hasResetLog("claude")).toBe(true);
+    expect(hasResetLog("codex")).toBe(true);
+    expect(hasResetLog("gemini")).toBe(false);
+    expect(hasResetLog("grok")).toBe(false);
+    expect(hasResetLog("opencode")).toBe(false);
   });
 });
 

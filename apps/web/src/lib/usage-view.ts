@@ -59,7 +59,13 @@ export interface UsageState {
 }
 
 /** The cube names a provider by its upstream name. The tree names it by the wrapped tool. */
-const CUBE_PROVIDER: Record<string, string> = { claude: "anthropic", codex: "openai" };
+const CUBE_PROVIDER: Record<string, string> = {
+  claude: "anthropic",
+  codex: "openai",
+  gemini: "google",
+  grok: "xai",
+  opencode: "opencode-go",
+};
 
 const NO_MATCH = "\u0000no-match";
 

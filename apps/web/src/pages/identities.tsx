@@ -4,7 +4,7 @@ import { Navigate, useLocation, useNavigate, useParams } from "react-router-dom"
 
 import { FilterBar, MultiSelect, ViewSwitch, type MultiOption } from "@/components/data";
 import { useIsNarrow } from "@/components/data/picker-shell";
-import { EmptyState, PageHeader } from "@/components/page-header";
+import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { ResetPushToggle } from "@/components/reset-push-toggle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -97,7 +97,10 @@ export function IdentitiesPage() {
       <PoolsView {...view} />
     </div>
   ) : (
-    <ProviderView {...view} />
+    <div className="space-y-page">
+      <ResetPushToggle />
+      <ProviderView {...view} />
+    </div>
   );
 
   // A phone shows the detail as a page of its own, from the same route.
@@ -180,6 +183,12 @@ export function IdentitiesPage() {
             <p role="status" className="truncate text-caption text-destructive" title={data.identitiesError}>
               {`The identity registries could not be read. ${data.identitiesError}`}
             </p>
+          ) : null}
+          {data.authError && !loading ? (
+            <ErrorBanner message={`Login status could not be read: ${data.authError}`} />
+          ) : null}
+          {data.autoResetError && !loading ? (
+            <ErrorBanner message={`Automatic reset settings could not be read: ${data.autoResetError}`} />
           ) : null}
           {body}
 
