@@ -80,14 +80,13 @@ describe("buildAccountsModel", () => {
     expect(delta.worstResetsAtMs).toBe(500);
   });
 
-  test("login state, attention, retirement and the last claim come from the existing helpers", () => {
+  test("login state, attention, retirement filtering and the last claim come from the existing helpers", () => {
     const m = model();
     const by = (key: string) => m.accounts.find((a) => a.key === key)!;
     expect(by("claude/beta").attention).toBe(true);
     expect(by("claude/alpha").attention).toBe(false);
     expect(by("codex/delta").state).toBe("missing");
-    expect(by("claude/gone").retired).toBe(true);
-    expect(by("claude/gone").exclusion?.label).toBe("Retired");
+    expect(m.accounts.find((a) => a.key === "claude/gone")).toBeUndefined();
     expect(by("gemini/alpha").exclusion?.label).toBe("No registry");
     expect(by("gemini/alpha").readOnly).toBe(true);
     expect(by("claude/alpha").claim?.status).toBe("reset");
@@ -96,6 +95,26 @@ describe("buildAccountsModel", () => {
     expect(by("claude/alpha").colour).toBe("#112233");
     expect(by("zai/only-auth").label).toBe("only-auth");
     expect(by("zai/only-auth").wrapped).toBe(false);
+  });
+
+  test("excludes retired pools and retired or deleted members referenced by a registry pool", () => {
+    const kimiRegistries = [
+      {
+        toolName: "kimi",
+        path: "k",
+        identities: [
+          id("work"),
+          id("personal", { retired: true }),
+          id("kimi-pool", { swapPool: { accounts: ["work", "personal", "deleted-id"], active: "personal" } }),
+          id("old-pool", { retired: true, swapPool: { accounts: ["work"], active: "work" } }),
+        ],
+      },
+    ] as unknown as RegistryDto[];
+    const m = buildAccountsModel(kimiRegistries, undefined, undefined, undefined, undefined);
+    expect(m.accounts.map((a) => a.key)).toEqual(["kimi/work"]);
+    expect(m.pools.map((p) => p.key)).toEqual(["kimi/kimi-pool"]);
+    expect(m.pools[0]!.members.map((a) => a.name)).toEqual(["work"]);
+    expect(m.pools[0]!.active).toBeUndefined();
   });
 
   test("every read may be missing while it loads", () => {
@@ -131,7 +150,7 @@ describe("views", () => {
     expect(claude.pools.map((p) => p.pool.name)).toEqual(["claude-pool", "usage-less"]);
     expect(claude.pools[0]!.members.map((m) => m.name)).toEqual(["alpha", "beta", "ghost"]);
     expect(claude.direct.map((a) => a.name)).toEqual([]);
-    expect(claude.retired.map((a) => a.name)).toEqual(["gone"]);
+    expect(claude.retired.map((a) => a.name)).toEqual([]);
     expect(sections.find((s) => s.provider === "codex")!.direct.map((a) => a.name)).toEqual(["alpha", "delta"]);
   });
 

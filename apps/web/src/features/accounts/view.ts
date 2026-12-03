@@ -39,6 +39,7 @@ export function matchesStatus(account: Account, status: readonly string[]): bool
 
 /** True when the account passes the filters. `skipText` is set for a member of a pool whose name matched the text. */
 export function matchesAccount(account: Account, filters: Pick<AccountFilters, "status" | "q">, providers: readonly string[], skipText = false): boolean {
+  if (account.retired) return false;
   if (providers.length > 0 && !providers.includes(account.provider)) return false;
   if (!matchesStatus(account, filters.status)) return false;
   const needle = needleOf(filters.q);
