@@ -2,15 +2,11 @@ import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_PANEL_WIDTH,
   HERDR_CONSOLE_IDLE_SHUTDOWN_MS,
-  REMOVED_TMUX_FLAGS,
   herdrConsoleEnsureOptions,
   insideHerdrPane,
   nestingConflict,
   parseHerdrArgs,
-  parseRemoteConsoleState,
-  remoteStateArgs,
   runHerdrCommand,
-  tunnelArgs,
   wrapperArgv,
   type HerdrCommandDeps,
 } from "../../src/cli/herdr.ts";
@@ -25,7 +21,6 @@ describe("parseHerdrArgs", () => {
     expect(parseHerdrArgs([], invocationFlags())).toEqual({
       raw: false,
       force: false,
-      remoteAis: false,
       panelWidth: DEFAULT_PANEL_WIDTH,
     });
   });
@@ -33,13 +28,12 @@ describe("parseHerdrArgs", () => {
   test("accepts the documented flags", () => {
     const parsed = parseHerdrArgs(
       [],
-      invocationFlags({ raw: true, force: true, "remote-ais": true, remote: "box", "panel-width": "38" }),
+      invocationFlags({ raw: true, force: true, remote: "box", "panel-width": "38" }),
     );
     expect(parsed).toEqual({
       raw: true,
       force: true,
       remote: "box",
-      remoteAis: true,
       panelWidth: 38,
     });
   });
@@ -51,50 +45,32 @@ describe("parseHerdrArgs", () => {
     expect(parseHerdrArgs([], invocationFlags({ "panel-width": "42" })).panelWidth).toBe(42);
   });
 
-  test("--remote-ais without --remote is a usage error", () => {
-    expect(() => parseHerdrArgs([], invocationFlags({ "remote-ais": true }))).toThrow(CliUsageError);
-  });
-
-  test("the tmux-era flags are gone, each with an honest explanation", () => {
-    for (const flag of Object.keys(REMOVED_TMUX_FLAGS)) {
+  test("rejects removed and unknown flags", () => {
+    for (const flag of ["remote-ais", "new", "panel-cmd", "tmux-socket", "unknown-flag"]) {
       expect(() => parseHerdrArgs([], invocationFlags({ [flag]: true }))).toThrow(
-        /no longer uses tmux/,
+        new RegExp(`unknown flag "--${flag}"`),
       );
-      expect(() => parseHerdrArgs([], invocationFlags({ [flag]: "value" }))).toThrow(
-        new RegExp(`--${flag} is gone`),
-      );
+      expect(() => parseHerdrArgs([], invocationFlags({ [flag]: "value" }))).toThrow(CliUsageError);
     }
-    // And the message for --new explains what to do instead.
-    expect(() => parseHerdrArgs([], invocationFlags({ new: true }))).toThrow(/foreground TUI/);
-    expect(() => parseHerdrArgs([], invocationFlags({ "panel-cmd": "htop" }))).toThrow(
-      /rendered natively by aistui/,
-    );
   });
 });
 
-/**
- * A local (non-remote) `ais herdr` used to leave a detached `ais web
- * --serve-internal` console daemon running forever once it spawned one:
- * ensureConsoleRunning's daemon has no lifecycle tie to the herdr session
- * that incidentally needed it (see src/cli/web.ts's spawnDaemon, unref'd
- * and setsid'd on purpose so it survives the launching terminal). The fix
- * is opt-in idle-shutdown on a FRESH spawn only (an already-running daemon,
- * e.g. one `ais web start` left up, is reused as-is - see
- * ensureConsoleRunning's own doc comment). This covers the decision that
- * wires idleShutdownMs into that spawn.
- */
 describe("herdrConsoleEnsureOptions (console daemon lifetime)", () => {
   test("default: a daemon herdr spawns itself is told to idle-shutdown", () => {
     expect(herdrConsoleEnsureOptions({})).toEqual({ idleShutdownMs: HERDR_CONSOLE_IDLE_SHUTDOWN_MS });
   });
 
-  test("AIS_HERDR_KEEP_CONSOLE=1 opts back into the old 'leave it running forever' behaviour", () => {
+  test("AIS_HERDR_KEEP_CONSOLE=1 opts back into keeping a freshly spawned daemon running", () => {
     expect(herdrConsoleEnsureOptions({ AIS_HERDR_KEEP_CONSOLE: "1" })).toEqual({});
   });
 
   test("any other value (including unset) keeps the default idle-shutdown", () => {
-    expect(herdrConsoleEnsureOptions({ AIS_HERDR_KEEP_CONSOLE: "true" })).toEqual({ idleShutdownMs: HERDR_CONSOLE_IDLE_SHUTDOWN_MS });
-    expect(herdrConsoleEnsureOptions({ AIS_HERDR_KEEP_CONSOLE: "0" })).toEqual({ idleShutdownMs: HERDR_CONSOLE_IDLE_SHUTDOWN_MS });
+    expect(herdrConsoleEnsureOptions({ AIS_HERDR_KEEP_CONSOLE: "true" })).toEqual({
+      idleShutdownMs: HERDR_CONSOLE_IDLE_SHUTDOWN_MS,
+    });
+    expect(herdrConsoleEnsureOptions({ AIS_HERDR_KEEP_CONSOLE: "0" })).toEqual({
+      idleShutdownMs: HERDR_CONSOLE_IDLE_SHUTDOWN_MS,
+    });
   });
 });
 
@@ -118,44 +94,6 @@ describe("insideHerdrPane", () => {
   test("plain tmux or a clean env does not", () => {
     expect(insideHerdrPane({ TMUX: "/tmp/tmux-0/default,1,0" })).toBe(false);
     expect(insideHerdrPane({})).toBe(false);
-  });
-});
-
-/* --------------------------------- plumbing -------------------------------- */
-
-describe("remote console plumbing", () => {
-  test("parseRemoteConsoleState is tolerant and never invents values", () => {
-    expect(parseRemoteConsoleState("not json")).toEqual({});
-    expect(parseRemoteConsoleState("{}")).toEqual({});
-    expect(parseRemoteConsoleState('{"port": "47129"}')).toEqual({});
-    expect(parseRemoteConsoleState('{"port": 47129, "token": "t", "pid": 9}')).toEqual({
-      port: 47129,
-      token: "t",
-    });
-  });
-
-  test("ssh reads are non-interactive; the tunnel forwards loopback only", () => {
-    expect(remoteStateArgs("box")).toEqual([
-      "-o",
-      "BatchMode=yes",
-      "-o",
-      "StrictHostKeyChecking=yes",
-      "box",
-      "cat",
-      "~/.ais/web/server.json",
-    ]);
-    expect(tunnelArgs("box", 40001, 47129)).toEqual([
-      "-o",
-      "BatchMode=yes",
-      "-o",
-      "StrictHostKeyChecking=yes",
-      "-N",
-      "-o",
-      "ExitOnForwardFailure=yes",
-      "-L",
-      "127.0.0.1:40001:127.0.0.1:47129",
-      "box",
-    ]);
   });
 });
 
@@ -190,7 +128,6 @@ describe("wrapperArgv", () => {
 interface Harness {
   tuiRuns: Array<{ argv: string[]; env: Record<string, string> }>;
   raw: string[][];
-  tunnels: Array<{ local: number; remote: number; killed: boolean }>;
   logs: string[];
   consoleEnsured: number;
   deps(overrides?: Partial<HerdrCommandDeps>): HerdrCommandDeps;
@@ -199,13 +136,11 @@ interface Harness {
 function harness(env: NodeJS.ProcessEnv = {}): Harness {
   const tuiRuns: Array<{ argv: string[]; env: Record<string, string> }> = [];
   const raw: string[][] = [];
-  const tunnels: Array<{ local: number; remote: number; killed: boolean }> = [];
   const logs: string[] = [];
   let consoleEnsured = 0;
   return {
     tuiRuns,
     raw,
-    tunnels,
     logs,
     get consoleEnsured() {
       return consoleEnsured;
@@ -221,21 +156,6 @@ function harness(env: NodeJS.ProcessEnv = {}): Harness {
           return "http://127.0.0.1:47129";
         },
         consoleToken: async () => "sekrit-token",
-        readRemoteState: async (_target) => {
-          void _target;
-          return "{}";
-        },
-        pickFreePort: async () => 40001,
-        spawnTunnel: (_target, localPort, remotePort) => {
-          const entry = { local: localPort, remote: remotePort, killed: false };
-          tunnels.push(entry);
-          return {
-            kill: () => {
-              entry.killed = true;
-            },
-          };
-        },
-        verifyTunnel: async () => true,
         runAistui: async (argv, runEnv) => {
           tuiRuns.push({ argv, env: runEnv });
           return 0;
@@ -308,7 +228,6 @@ describe("runHerdrCommand", () => {
         },
       },
     ]);
-    expect(h.tunnels).toEqual([]);
   });
 
   test("space form folds: --remote box --panel-width 38", async () => {
@@ -346,71 +265,23 @@ describe("runHerdrCommand", () => {
     expect(h.tuiRuns).toEqual([]);
   });
 
-  test("--remote without --remote-ais: child gets --remote, panel shows local data with a note", async () => {
+  test("--remote passes through to herdr and shows local console data with a note", async () => {
     const h = harness();
     await runHerdrCommand(["--remote", "box.example"], h.deps());
     expect(h.tuiRuns[0]!.argv.at(-1)).toBe("box.example");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_LABEL).toBe("remote:box.example");
     expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("shows the LOCAL console");
     expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:47129");
-    expect(h.tunnels).toEqual([]);
   });
 
-  test("--remote-ais success: tunnel mirrors the remote console, remote token replaces local, tunnel killed on exit", async () => {
+  test("non-zero exit code from aistui propagates via process.exit", async () => {
     const h = harness();
-    const deps = h.deps();
-    deps.readRemoteState = async () => '{"port": 47129, "token": "remote-token"}';
-    await runHerdrCommand(["--remote=box", "--remote-ais"], deps);
-    expect(h.tunnels).toEqual([{ local: 40001, remote: 47129, killed: true }]);
-    expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:40001");
-    expect(h.tuiRuns[0]!.env.AIS_CONSOLE_TOKEN).toBe("remote-token");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_LABEL).toBe("remote:box");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toBeUndefined();
-  });
-
-  test("--remote-ais with a tokenless remote console: the local token must not leak to it", async () => {
-    const h = harness();
-    const deps = h.deps();
-    deps.readRemoteState = async () => '{"port": 47129}';
-    await runHerdrCommand(["--remote=box", "--remote-ais"], deps);
-    expect(h.tuiRuns[0]!.env.AIS_CONSOLE_TOKEN).toBeUndefined();
-    expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:40001");
-  });
-
-  test("a remote whose tunnel never verifies: honest local fallback, note shown, tunnel torn down", async () => {
-    const h = harness();
-    const deps = h.deps();
-    deps.readRemoteState = async () => '{"port": 47129, "token": "t"}';
-    deps.verifyTunnel = async () => false;
-    await runHerdrCommand(["--remote=box", "--remote-ais"], deps);
-    expect(h.tunnels).toEqual([{ local: 40001, remote: 47129, killed: true }]);
-    expect(h.tuiRuns[0]!.env.AIS_CONSOLE_URL).toBe("http://127.0.0.1:47129");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("no reachable ais console");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("LOCAL");
-  });
-
-  test("an ssh failure (e.g. target without ais entirely) is surfaced and degraded honestly", async () => {
-    const h = harness();
-    const deps = h.deps();
-    deps.readRemoteState = async () => {
-      throw new Error("ssh: connect to host box port 22: Connection refused");
-    };
-    await runHerdrCommand(["--remote=box", "--remote-ais"], deps);
-    expect(h.tunnels).toEqual([]);
-    expect(h.logs.join("\n")).toContain("no readable ais console state");
-    expect(h.tuiRuns[0]!.env.AIS_OVERVIEW_NOTE).toContain("LOCAL");
-  });
-
-  test("the tunnel is killed even when aistui exits non-zero (finally, not happy path)", async () => {
-    const h = harness();
-    const deps = h.deps();
-    deps.readRemoteState = async () => '{"port": 47129, "token": "t"}';
-    deps.runAistui = async (argv, env) => {
-      h.tuiRuns.push({ argv, env });
-      return 3;
-    };
-    // Stub process.exit so the non-zero propagation is observable without
-    // killing the test runner.
+    const deps = h.deps({
+      runAistui: async (argv, env) => {
+        h.tuiRuns.push({ argv, env });
+        return 3;
+      },
+    });
     const realExit = process.exit;
     let exitCode: number | undefined;
     (process as { exit: (code?: number) => never }).exit = ((code?: number) => {
@@ -418,14 +289,11 @@ describe("runHerdrCommand", () => {
       throw new Error(`exit ${code}`);
     }) as (code?: number) => never;
     try {
-      await expect(runHerdrCommand(["--remote=box", "--remote-ais"], deps)).rejects.toThrow(
-        /exit 3/,
-      );
+      await expect(runHerdrCommand([], deps)).rejects.toThrow(/exit 3/);
     } finally {
       process.exit = realExit;
     }
     expect(exitCode).toBe(3);
-    expect(h.tunnels).toEqual([{ local: 40001, remote: 47129, killed: true }]);
   });
 
   test("aistui self-heal: a missing binary downloads once from the release before launching", async () => {

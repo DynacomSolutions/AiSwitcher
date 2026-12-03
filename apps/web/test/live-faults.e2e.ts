@@ -136,7 +136,7 @@ beforeAll(async () => {
     stderr: Bun.file(join(runDir, "daemon.log")),
     env: {
       ...process.env, AIS_LLAMA_BIN: "", HOME: home, AIS_WEB_STATE_DIR: join(runDir, "state"), AIS_WEB_DIST: distDir,
-      AIS_SECRETS_FILE: join(home, ".secrets"), AIS_GATEWAY_ADMIN_URL: "", AIS_GATEWAY_ADMIN_TOKEN: "", AIS_SPEND_GUARD: "0", AIS_HERDR_BRIDGE: "0", AIS_AUTH_REFRESH_INTERVAL_MS: "0",
+      AIS_SECRETS_FILE: join(home, ".secrets"), AIS_GATEWAY_ADMIN_URL: "", AIS_GATEWAY_ADMIN_TOKEN: "", AIS_SPEND_GUARD: "0", AIS_AUTH_REFRESH_INTERVAL_MS: "0",
     },
   });
   await waitFor("console daemon", 60_000, async () => (await fetch(`${base}/api/status`)).ok);

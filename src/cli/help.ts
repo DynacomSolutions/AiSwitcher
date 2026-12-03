@@ -274,7 +274,7 @@ export const HELP: Record<string, HelpNode> = {
       start: sub("ais local start [name]", "Start a model (the only one when name is omitted)"),
     },
   },
-  herdr: { usage: "ais herdr [--remote=<ssh-target>] [--remote-ais] [--raw] [--panel-width=42]", desc: "herdr beside an ais overview panel" },
+  herdr: { usage: "ais herdr [--remote=<ssh-target>] [--raw] [--panel-width=42]", desc: "herdr beside an ais overview panel" },
   help: { usage: "ais help [command [subcommand]]", desc: "Show help; also `ais <command> help` or `--help`" },
 };
 

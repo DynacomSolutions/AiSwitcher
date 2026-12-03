@@ -543,23 +543,17 @@ src/
                             routes GET /api/sessions and GET /api/usage/breakdown were
                             removed on 3 Dec 2026; the engines behind `ais resume` and
                             `ais usage breakdown` (cli/resume, cli/usage/breakdown*.ts) stay
-    herdr.ts                 `ais herdr`: runs the NATIVE wrapper, `aistui herdr`
-                            (apps/tui/src/herdr.rs): the real herdr client embedded
-                            in a PTY on the LEFT, the overview rendered natively on
-                            the RIGHT at --panel-width (default 42), a status bar
-                            below; no tmux anywhere. --remote=<target> points herdr
-                            at a remote herdr server, --remote-ais mirrors the remote
-                            machine's console through an ssh -L tunnel owned by THIS
-                            process (started before aistui, killed in a finally;
-                            honest local fallback with a note), --raw execs plain
-                            herdr, --force overrides the nesting guard (HERDR_* env
-                            only: tmux nesting is fine now the wrapper is a plain
-                            TUI); non-interactive stdin is refused before any side
-                            effects (there is no detachable session any more); the
-                            tmux-era flags --new/--panel-cmd/--tmux-socket are
-                            removed with honest errors; console credentials reach
-                            the panel via env, never argv; shares tui.ts's one-shot
-                            aistui self-heal before its not-found error
+    herdr.ts                 `ais herdr`: plain launcher around the user's herdr binary
+                            and `aistui herdr` (apps/tui/src/herdr.rs). Live mode
+                            (`AIS_LIVE=1`) and `--raw` exec plain herdr directly.
+                            Otherwise runs `aistui herdr` in the foreground (herdr
+                            on the left, local overview panel on the right at
+                            `--panel-width`, default 42). `--remote=<target>` passes
+                            through to herdr and shows a local-console note;
+                            `--force` overrides the `HERDR_*` nesting guard; unknown
+                            flags fail with `CliUsageError`; console credentials
+                            pass via env, never argv; shares `tui.ts`'s one-shot
+                            `aistui` self-heal
   claude.ts            entrypoint: ToolConfig for claude, calls runWrapper
   codex.ts             entrypoint: ToolConfig for codex, calls runWrapper
   grok.ts              entrypoint: ToolConfig for grok, calls runWrapper

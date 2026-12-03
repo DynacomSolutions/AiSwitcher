@@ -381,3 +381,9 @@ billing-plane APIs:
 - Kept: the console idle-shutdown option (`idleShutdownMs`). `ais herdr` still uses it.
 - Kept: the local gateway unit `Before=herdr-host.service` lines.
 - Kept: the `herdr` row of `ais upgrade`. The owner scope did not name it.
+- Follow-up (4 Dec 2026): trimmed `ais herdr` to a plain launcher. Removed the
+  `--remote-ais` SSH tunnel and remote console mirroring, removed the obsolete
+  tmux-era flag shim table (unknown flags now fail cleanly), removed the dead
+  `AIS_HERDR_BRIDGE` env var from `apps/web/test/live-faults.e2e.ts`, and
+  deleted the orphaned `test/fixtures/herdr/` bridge fixtures. Kept live tty1
+  raw exec and the local overview panel.
