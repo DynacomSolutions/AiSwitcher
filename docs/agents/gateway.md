@@ -2514,6 +2514,9 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   The header goes ONLY on gateway traffic, never to a provider. On EVERY Claude launch the wrapper first removes its own `X-AIS-Project` line from
   the inherited `ANTHROPIC_CUSTOM_HEADERS` (a parent's label never leaks to a provider or another repository) and adds it again only for a launch
   routed through the gateway (`isGatewayRoutedDir`) that has a label; the user's other lines stay, and the variable is unset when nothing is left.
+  Every OTHER tool removes the same line too (the pi bundle holds an Anthropic SDK client that sends each line as a request header), and every launch
+  that does not set its own Codex override unsets an inherited `AIS_PROJECT_HEADER_VALUE`. The header name is matched before the first colon, trimmed
+  and lower-cased. Only Codex reads `AIS_PROJECT_HEADER_VALUE`, and only through its gateway provider override, so it cannot reach a provider.
   Codex gets `-c model_providers.ais-gateway.env_http_headers={"X-AIS-Project"="AIS_PROJECT_HEADER_VALUE"}` plus that variable (its own name, so a
   wrapper started inside Codex still reports its own repository), only when the folder's `config.toml` already has the `ais-gateway` provider table
   and no `env_http_headers` of its own, inline or as a sub-table (the user's headers are never replaced). A dotted key with a quoted segment does

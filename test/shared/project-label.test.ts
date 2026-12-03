@@ -156,3 +156,30 @@ describe("Codex uses its own variable, so a nested launch reports its own reposi
     expect(projectLabelForLaunch(work, { AIS_PROJECT_HEADER_VALUE: "acme/outer" })).toBe("acme/inner");
   });
 });
+
+describe("a parent's label never reaches a provider through another tool", () => {
+  const outer = { ANTHROPIC_CUSTOM_HEADERS: "X-Own: 1\nX-AIS-Project: outer/repo" };
+  const alone = { ANTHROPIC_CUSTOM_HEADERS: "X-AIS-Project: outer/repo" };
+  for (const tool of ["pi", "opencode", "codex", "zai", "kimi", "grok"]) {
+    test(`${tool}: the wrapper's own line is removed, the user's lines stay`, () => {
+      expect(projectLaunchAdditions({ tool, label: "acme/widget", env: outer }).env.ANTHROPIC_CUSTOM_HEADERS).toBe("X-Own: 1");
+    });
+    test(`${tool}: the variable is unset when the label was the only line`, () => {
+      const got = projectLaunchAdditions({ tool, label: undefined, env: alone }).env;
+      expect("ANTHROPIC_CUSTOM_HEADERS" in got && got.ANTHROPIC_CUSTOM_HEADERS === undefined).toBe(true);
+    });
+    test(`${tool}: an inherited Codex header variable is unset unless this launch sets its own`, () => {
+      const got = projectLaunchAdditions({ tool: tool === "codex" ? "codex" : tool, label: undefined, env: { AIS_PROJECT_HEADER_VALUE: "outer/repo" } }).env;
+      expect("AIS_PROJECT_HEADER_VALUE" in got && got.AIS_PROJECT_HEADER_VALUE === undefined).toBe(true);
+    });
+  }
+  test("a hand-written name in other case and spacing is removed", () => {
+    expect(projectLaunchAdditions({ tool: "pi", label: undefined, env: { ANTHROPIC_CUSTOM_HEADERS: "X-Own: 1\nx-ais-PROJECT : outer/repo" } }).env.ANTHROPIC_CUSTOM_HEADERS).toBe("X-Own: 1");
+    expect(claudeProjectHeaders(undefined, "  X-AIS-PROJECT:outer/repo")).toBeUndefined();
+    expect(claudeProjectHeaders(undefined, "X-Ais-Projectile: keep")).toBe("X-Ais-Projectile: keep");
+  });
+  test("a Codex launch that sets its override gets its own label, not the parent's", () => {
+    const got = projectLaunchAdditions({ tool: "codex", label: "acme/widget", codexConfig: "[model_providers.ais-gateway]\n", env: { AIS_PROJECT_HEADER_VALUE: "outer/repo" } });
+    expect(got.env.AIS_PROJECT_HEADER_VALUE).toBe("acme/widget");
+  });
+});

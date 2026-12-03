@@ -76,8 +76,10 @@ export function projectLabelForLaunch(cwd: string, env: Record<string, string | 
  * line replaced: removed first, then added when `label` is given. The caller's other lines stay as they are. Undefined when nothing is left.
  */
 export function claudeProjectHeaders(label: string | undefined, existing: string | undefined): string | undefined {
-  const own = `${PROJECT_HEADER.toLowerCase()}:`;
-  const kept = (existing ?? "").split(/\r?\n/).filter((line) => line.trim() !== "" && !line.trim().toLowerCase().startsWith(own));
+  const own = PROJECT_HEADER.toLowerCase();
+  // The name is the text before the first colon, trimmed and lower-cased, so a hand-written `x-ais-PROJECT : a/b` is also removed.
+  const isOwn = (line: string): boolean => line.slice(0, Math.max(0, line.indexOf(":"))).trim().toLowerCase() === own;
+  const kept = (existing ?? "").split(/\r?\n/).filter((line) => line.trim() !== "" && !isOwn(line));
   const lines = label === undefined ? kept : [...kept, `${PROJECT_HEADER}: ${label}`];
   return lines.length === 0 ? undefined : lines.join("\n");
 }
@@ -115,9 +117,17 @@ export function projectLaunchAdditions(input: {
     const merged = claudeProjectHeaders(input.claudeRouted === true ? input.label : undefined, inherited);
     return { env: merged === inherited ? {} : { ANTHROPIC_CUSTOM_HEADERS: merged }, args: [] };
   }
-  if (input.tool === "codex" && input.label !== undefined) {
-    const args = codexProjectArgs(input.codexConfig);
-    return args.length > 0 ? { env: { [PROJECT_SENT_ENV]: input.label }, args } : { env: {}, args: [] };
-  }
-  return { env: {}, args: [] };
+  // Every other tool: a Claude parent left its label in the inherited value, and the pi bundle (an Anthropic SDK client) sends each line of
+  // it as a request header, to a provider when the login is direct. So the wrapper's own line is removed here too, and the variable is
+  // unset when no line remains. The caller's other lines stay.
+  const env = input.env ?? process.env;
+  const out: Record<string, string | undefined> = {};
+  const headers = env.ANTHROPIC_CUSTOM_HEADERS;
+  const cleaned = claudeProjectHeaders(undefined, headers);
+  if (cleaned !== headers) out.ANTHROPIC_CUSTOM_HEADERS = cleaned;
+  // The Codex header variable of a parent is never passed on: only a Codex launch that sets the `-c` override gets one, with its own label.
+  const args = input.tool === "codex" && input.label !== undefined ? codexProjectArgs(input.codexConfig) : [];
+  if (args.length > 0) out[PROJECT_SENT_ENV] = input.label;
+  else if (env[PROJECT_SENT_ENV] !== undefined) out[PROJECT_SENT_ENV] = undefined;
+  return { env: out, args };
 }
