@@ -86,8 +86,12 @@ export function summariseGatewaySessions(
   }
   rows.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.sessionId.localeCompare(b.sessionId));
   const activeCount = rows.filter((r) => r.active).length;
-  // An admin that cut its list only knows the newest sessions; the rows are then a prefix, and the flag says so.
-  const truncated = view.truncated === true;
+  // An admin that cut its list only knows the newest sessions (a prefix by last request). The cut hides nothing of THIS view when
+  // the oldest kept session is already older than the view's own start: the window, or the last 10 minutes of "Active only".
+  // Only then is "or more" wrong. Otherwise the flag stays, so a cut list is never shown as complete.
+  const oldestKept = view.sessions.reduce((m, s) => Math.min(m, Date.parse(s.lastTs)), Number.POSITIVE_INFINITY);
+  const viewStart = query.active ? Math.max(since, activeSince) : since;
+  const truncated = view.truncated === true && !(Number.isFinite(oldestKept) && oldestKept < viewStart);
   return { ...base, sessions: rows, total: rows.length, activeCount, truncated, error: null };
 }
 
