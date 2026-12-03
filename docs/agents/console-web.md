@@ -95,8 +95,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   the same stay above 90% still gets one alert. A "below" or "verified" follow-up exists only for an alerted episode. Trigger: a zai
   pool at 92% pushed an alert whose `?reset=1` link opened "This provider has no supported pool reset credit." The review is asked
   for every provider, not only codex: the gateway decides. The pool detail (`/identities/pools/<provider>/<pool>`) shows the `Review reset` button and opens the dialog only
-  for `available`; `?reset=1` without a reset is removed with history replace and the card says "No reset is available for this
-  pool." Loading and error never claim that no reset exists; an error shows `Try again`.
+  for `available`; `?reset=1` without a reset is removed with history replace and the card says nothing (3 Dec 2026: the old line "No reset is available for this
+  pool." also showed for `below_threshold`, a pool with credits that is under its limit, so it read as zero credits; only `unavailable` is told, as a failed check). Loading and error never claim that no reset exists; an error shows `Try again`.
   New episodes carry `alerted: 1`; `loadPoolEpisodes` drops older ones (old code saved every crossing, so a zai pool would get a
   "Pool usage update"). A "not available" review is held 30 minutes per pool in memory (`POOL_REVIEW_RECHECK_MS`; the review
   makes live provider calls); `available` is never held and a failed review is retried on the next tick. The pool page
