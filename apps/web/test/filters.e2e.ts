@@ -391,7 +391,7 @@ describe("Focus after a list closes", () => {
     await press("Enter", "Enter", "\r");
     // The next trigger opened its own list (it reports itself expanded), and the Provider list is gone.
     await waitFor(`the ${nextLabel} list`, 5_000, async () => page.eval<boolean>(`[...document.querySelectorAll('main button[aria-haspopup=dialog]')].find((b) => b.getAttribute('aria-label').startsWith(${JSON.stringify(`${nextLabel}:`)}))?.getAttribute('aria-expanded') === 'true'`));
-    expect(await page.eval<boolean>(`!!document.querySelector('[role=listbox][aria-label="Provider"]')`)).toBe(false);
+    await waitFor("the Provider list to leave", 5_000, async () => page.eval<boolean>(`!document.querySelector('[role=listbox][aria-label="Provider"]')`));
   }, 60_000);
 });
 
