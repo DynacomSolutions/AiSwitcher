@@ -172,6 +172,8 @@ export interface SwapPoolLike {
     name: string;
     active: boolean;
     allowed: boolean;
+    retired?: boolean;
+    missing?: boolean;
     usage?: { status: string; maxUtilization?: number; fiveHour?: { utilization?: number }; sevenDay?: { utilization?: number } };
   }>;
 }
@@ -549,11 +551,12 @@ function claudeLimitsByIdentity(payload: unknown): Map<string, { used: number; w
 async function claudeSwapPanel(sources: WidgetSources): Promise<PanelBody> {
   const pools = await sources.claudeSwap?.();
   if (!pools || pools.length === 0) return { status: "unknown", summary: "No swap pool", stats: [], rows: [] };
+  const livePools = pools.map((p) => ({ ...p, rows: p.rows.filter((m) => !m.retired && !m.missing) }));
   // The console cannot read gateway logins, so members without direct usage use the shared limits data.
-  const needsLimits = pools.some((p) => p.rows.some((m) => asNumber(m.usage?.maxUtilization) === undefined));
+  const needsLimits = livePools.some((p) => p.rows.some((m) => asNumber(m.usage?.maxUtilization) === undefined));
   const limits = needsLimits ? claudeLimitsByIdentity(await sources.limits().catch(() => undefined)) : new Map<string, { used: number; window: string }>();
   const rows: Row[] = [];
-  for (const pool of pools) {
+  for (const pool of livePools) {
     for (const member of pool.rows) {
       const label = `${pool.pool} / ${member.name}`;
       const role = member.active ? "Active" : member.allowed ? "Standby" : "Not allowed";
@@ -569,11 +572,11 @@ async function claudeSwapPanel(sources: WidgetSources): Promise<PanelBody> {
       rows.push({ label, detail: fromLimits ? `${role}, ${fromLimits.window}` : role, value: pct(fraction), fraction, status: levelOfFraction(fraction) });
     }
   }
-  const active = pools.flatMap((p) => p.rows).filter((m) => m.active).length;
+  const active = livePools.flatMap((p) => p.rows).filter((m) => m.active).length;
   return {
     status: rows.length === 0 ? "unknown" : worst(rows.map((r) => r.status)),
-    summary: `${pools.length} pools, ${rows.length} members, ${active} active`,
-    stats: [stat("Pools", pools.length), stat("Members", rows.length), stat("Active", active)],
+    summary: `${livePools.length} pools, ${rows.length} members, ${active} active`,
+    stats: [stat("Pools", livePools.length), stat("Members", rows.length), stat("Active", active)],
     rows: sortRows(rows),
   };
 }

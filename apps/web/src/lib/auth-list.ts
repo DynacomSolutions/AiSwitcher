@@ -80,10 +80,16 @@ export function combineAuthRows(entries: readonly AuthEntry[], renewals: readonl
       canRefreshHere: view?.canRefreshHere ?? false,
     });
   };
-  for (const entry of entries) push(entry.toolName, entry.identity, entry, renewalByKey.get(`${entry.toolName}/${entry.identity}`) ?? null);
+  for (const entry of entries) {
+    const key = `${entry.toolName}/${entry.identity}`;
+    if (entry.state === "retired") {
+      seen.add(key);
+      continue;
+    }
+    push(entry.toolName, entry.identity, entry, renewalByKey.get(key) ?? null);
+  }
   for (const renewal of renewals) if (!seen.has(`${renewal.tool}/${renewal.identity}`)) push(renewal.tool, renewal.identity, null, renewal);
-  // Retired identities are listed last and never offer fixes.
-  return out.sort((a, b) => Number(a.retired) - Number(b.retired));
+  return out;
 }
 
 /**

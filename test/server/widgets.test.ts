@@ -594,6 +594,82 @@ describe("panel mapping", () => {
     expect(body.rows.map((r) => r.meta?.provider).sort()).toEqual(["Anthropic", "Google One AI", "OpenAI"]);
   });
 
+  test("pools: gateway mode and poolsPanel exclude retired pools, retired members and deleted members", async () => {
+    const rows = [
+      {
+        path: ".kimi-code/identities.json",
+        kind: "registry" as const,
+        account: null,
+        sha256: "0".repeat(64),
+        version: 1,
+        content: Buffer.from(
+          JSON.stringify({
+            version: 1,
+            identities: [
+              { name: "work", label: "Work", configDir: "~/.kimi-work" },
+              { name: "personal", label: "Personal", configDir: "~/.kimi-personal", retired: true },
+              {
+                name: "kimi-pool",
+                label: "Kimi pool",
+                configDir: "~/.kimi-pool",
+                swapPool: { accounts: ["work", "personal", "deleted-account"], active: "personal" },
+              },
+              {
+                name: "old-pool",
+                label: "Old pool",
+                configDir: "~/.kimi-old-pool",
+                retired: true,
+                swapPool: { accounts: ["work"], active: "work" },
+              },
+            ],
+          }),
+        ),
+      },
+    ];
+    const store = {
+      list: async () => rows.map(({ content: _c, ...meta }) => meta),
+      get: async (paths: string[]) => rows.filter((r) => paths.includes(r.path)),
+      put: async () => ({ ok: true as const, version: 1 }),
+      close: async () => {},
+    };
+    const loaded = await loadGatewayPoolRefs({ store }, async () => []);
+    expect(loaded).toEqual([{ tool: "kimi", name: "kimi-pool", members: [{ name: "work", allowed: true }] }]);
+    expect(loaded[0]!.active).toBeUndefined();
+
+    const body = await panel(
+      "pools",
+      sources({
+        pools: async () => loaded,
+        limits: async () => ({
+          results: [
+            limitsResult("kimi", "work", [{ category: "session", usedPercent: 40 }], { toolName: "kimi" }),
+            limitsResult("kimi", "personal", [{ category: "session", usedPercent: 95 }], { toolName: "kimi", identity: { name: "personal", retired: true } }),
+          ],
+        }),
+      }),
+    );
+    expect(body.rows.map((r) => r.label)).toEqual(["kimi-pool / Kimi / work"]);
+    expect(body.summary).toBe("1 pool across 1 provider, 1 member, 0 active");
+  });
+
+  test("claude-swap: excludes retired and missing pool members", async () => {
+    const src = sources({
+      claudeSwap: async () => [
+        {
+          pool: "shared",
+          rows: [
+            { name: "alice", active: true, allowed: true, usage: { status: "live", maxUtilization: 45 } },
+            { name: "retired-member", active: false, allowed: true, retired: true },
+            { name: "deleted-member", active: false, allowed: true, missing: true },
+          ],
+        },
+      ],
+    });
+    const model = await panel("claude-swap", src);
+    expect(model.rows.map((r) => r.label)).toEqual(["shared / alice"]);
+    expect(model.summary).toBe("1 pools, 1 members, 1 active");
+  });
+
   test("masks email-shaped values in every string", async () => {
     const src = sources({ auth: async () => ({ entries: [{ toolName: "claude", identity: "who@example.com", state: "ok" }] }) });
     const model = await panel("identities", src);

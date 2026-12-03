@@ -19,7 +19,7 @@ export const ACCOUNT_SORT_LABELS: Record<AccountSort, string> = {
 };
 
 /** The status filter: a login state, or "attention" for a login or renewal that needs a person. */
-export const ACCOUNT_STATUSES = ["attention", "ok", "expiring", "expired", "missing", "gateway", "unknown", "retired"] as const satisfies readonly (AuthState | "attention")[];
+export const ACCOUNT_STATUSES = ["attention", "ok", "expiring", "expired", "missing", "gateway", "unknown"] as const satisfies readonly (AuthState | "attention")[];
 export type AccountStatus = (typeof ACCOUNT_STATUSES)[number];
 
 export const ACCOUNT_STATUS_LABELS: Record<AccountStatus, string> = {
@@ -30,7 +30,6 @@ export const ACCOUNT_STATUS_LABELS: Record<AccountStatus, string> = {
   missing: "Not logged in",
   gateway: "Via gateway",
   unknown: "Unknown",
-  retired: "Retired",
 };
 
 export const accountsSchema = {

@@ -208,6 +208,7 @@ function IdentityView({ identity }: { identity: PermissionIdentityNode }) {
 }
 
 function ToolView({ tool }: { tool: PermissionToolNode }) {
+  const identities = tool.identities.filter((identity) => !identity.retired);
   return (
     <Node
       depth={0}
@@ -215,10 +216,10 @@ function ToolView({ tool }: { tool: PermissionToolNode }) {
       counts={tool.counts}
       cache={tool.cache}
       title={<ToolBadge tool={tool.toolName} />}
-      badge={<span className="text-xs text-muted-foreground">{tool.identities.length} identities</span>}
+      badge={<span className="text-xs text-muted-foreground">{identities.length} identities</span>}
     >
-      {tool.identities.length > 0
-        ? tool.identities.map((identity) => <IdentityView key={identity.name} identity={identity} />)
+      {identities.length > 0
+        ? identities.map((identity) => <IdentityView key={identity.name} identity={identity} />)
         : null}
     </Node>
   );

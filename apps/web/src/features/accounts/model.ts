@@ -162,11 +162,29 @@ export function buildAccountsModel(
   const registries = identities ?? [];
   const poolRefs = poolsUsage?.pools ?? [];
   const skip = poolKeys(registries, poolRefs, autoReset);
+  const retiredKeys = new Set<string>();
+  const registryLookup = new Map<string, Map<string, IdentityDto>>();
+  const isIdentityRetired = (id: Pick<Identity, "retired" | "excluded">): boolean => id.retired === true || id.excluded === "retired";
+  for (const registry of registries) {
+    const byName = new Map<string, IdentityDto>();
+    for (const identity of registry.identities) {
+      byName.set(identity.name, identity);
+      for (const alias of identity.aliases ?? []) byName.set(alias, identity);
+      if (isIdentityRetired(identity)) retiredKeys.add(keyOf(registry.toolName, identity.name));
+    }
+    registryLookup.set(registry.toolName, byName);
+  }
+  for (const entry of auth ?? []) {
+    if (entry.state === "retired") retiredKeys.add(keyOf(entry.toolName, entry.identity));
+  }
+  for (const row of limits ?? []) {
+    if (isIdentityRetired(row.identity)) retiredKeys.add(keyOf(row.toolName, row.identity.name));
+  }
   const drafts = new Map<string, Draft>();
   const poolRows = new Map<string, { identity: IdentityDto; wrapped: boolean }>();
   const touch = (provider: string, name: string): Draft | undefined => {
     const key = keyOf(provider, name);
-    if (skip.has(key)) return undefined;
+    if (skip.has(key) || retiredKeys.has(key)) return undefined;
     let draft = drafts.get(key);
     if (!draft) {
       draft = { provider, name, label: undefined, description: undefined, identity: null, limitIdentity: undefined, wrapped: false, readOnly: false, poolAccount: undefined };
@@ -177,7 +195,10 @@ export function buildAccountsModel(
 
   for (const registry of registries) {
     for (const identity of registry.identities) {
-      if (identity.swapPool) poolRows.set(keyOf(registry.toolName, identity.name), { identity, wrapped: registry.readOnly !== true });
+      if (identity.swapPool) {
+        if (!isIdentityRetired(identity)) poolRows.set(keyOf(registry.toolName, identity.name), { identity, wrapped: registry.readOnly !== true });
+        continue;
+      }
       const draft = touch(registry.toolName, identity.name);
       if (!draft) continue;
       draft.identity = identity;
@@ -225,12 +246,18 @@ export function buildAccountsModel(
     const held = poolNamesByAccount.get(keyOf(provider, member)) ?? [];
     if (!held.includes(pool)) poolNamesByAccount.set(keyOf(provider, member), [...held, pool]);
   };
-  for (const pool of poolRefs) for (const member of pool.members) addMember(pool.tool, pool.name, member.name);
+  for (const pool of poolRefs) {
+    if (retiredKeys.has(keyOf(pool.tool, pool.name))) continue;
+    for (const member of pool.members) addMember(pool.tool, pool.name, member.name);
+  }
   for (const [key, row] of poolRows) {
     const [provider, ...rest] = key.split("/");
+    const lookup = registryLookup.get(provider!);
     for (const member of row.identity.swapPool?.accounts ?? []) {
-      addMember(provider!, rest.join("/"), member);
-      touch(provider!, member);
+      const found = lookup?.get(member);
+      if (!found || isIdentityRetired(found)) continue;
+      addMember(provider!, rest.join("/"), found.name);
+      touch(provider!, found.name);
     }
   }
   if (autoReset?.configured) {
@@ -288,7 +315,7 @@ export function buildAccountsModel(
   const seenPools = new Set<string>();
   const addPool = (provider: string, name: string, active: string | undefined) => {
     const key = keyOf(provider, name);
-    if (seenPools.has(key)) return;
+    if (seenPools.has(key) || retiredKeys.has(key)) return;
     seenPools.add(key);
     const view = autoResetProviderFor(autoReset, provider);
     const setting = view?.supported ? view.pools.find((p) => p.name === name) ?? null : null;
@@ -296,11 +323,12 @@ export function buildAccountsModel(
       const account = byKey.get(keyOf(provider, member));
       return account ? [account] : [];
     });
+    const activeAccount = active && byKey.has(keyOf(provider, active)) ? active : undefined;
     pools.push({
       key,
       provider,
       name,
-      active,
+      active: activeAccount,
       members,
       summary: summaries.get(key) ?? null,
       usageReady: extra.usage !== undefined,
@@ -314,7 +342,11 @@ export function buildAccountsModel(
   for (const pool of poolRefs) addPool(pool.tool, pool.name, pool.active);
   for (const [key, row] of poolRows) {
     const [provider, ...rest] = key.split("/");
-    addPool(provider!, rest.join("/"), row.identity.swapPool?.active);
+    const lookup = registryLookup.get(provider!);
+    const rawActive = row.identity.swapPool?.active;
+    const activeFound = rawActive ? lookup?.get(rawActive) : undefined;
+    const active = activeFound && !isIdentityRetired(activeFound) ? activeFound.name : undefined;
+    addPool(provider!, rest.join("/"), active);
   }
   // A pool of a provider with a reset API shows even when its usage rows are missing, so its setting stays reachable.
   if (autoReset?.configured) {

@@ -21,13 +21,14 @@ const RENEWALS = [
   gw("claude", "a-claude", { expiresAt: "2026-11-27T09:00:00.000Z", nextRefreshAt: "2026-11-27T07:00:00.000Z" }),
   gw("codex", "c-dead", { revoked: true, expiresAt: null, nextRefreshAt: null, lastError: { at: "2026-11-26T22:53:00.000Z", code: "refresh_token_invalidated", detail: "dead" } }),
   gw("grok", "f-renewal-only"),
+  gw("codex", "e-old"),
 ];
 const rows = combineAuthRows(ENTRIES, RENEWALS, NOW);
 const keys = (r: { key: string }[]) => r.map((x) => x.key);
 
 describe("combineAuthRows", () => {
-  test("one row per identity and tool, with a renewal-only key kept and retired last", () => {
-    expect(keys(rows)).toEqual(["codex/b-codex", "claude/a-claude", "codex/c-dead", "zai/d-key", "grok/f-renewal-only", "codex/e-old"]);
+  test("one row per active identity and tool, with a renewal-only key kept and retired excluded", () => {
+    expect(keys(rows)).toEqual(["codex/b-codex", "claude/a-claude", "codex/c-dead", "zai/d-key", "grok/f-renewal-only"]);
   });
   test("a healthy gateway login shows expiry, last and next renewal and who renews it", () => {
     expect(rows[0]).toMatchObject({ expires: "in 6h", lastRenewal: "2h ago", nextRenewal: "in 2h", renewedBy: "Gateway", error: null, attention: false });
@@ -41,8 +42,8 @@ describe("combineAuthRows", () => {
   test("a login with no renewal row shows dashes, never a made-up renewal", () => {
     expect(rows.find((r) => r.key === "zai/d-key")).toMatchObject({ lastRenewal: "-", nextRenewal: "-", renewedBy: "-", error: null, attention: false });
   });
-  test("a retired identity never needs attention", () => {
-    expect(rows.find((r) => r.key === "codex/e-old")).toMatchObject({ retired: true, attention: false });
+  test("a retired identity is excluded even when a renewal row exists for it", () => {
+    expect(rows.find((r) => r.key === "codex/e-old")).toBeUndefined();
   });
 });
 
@@ -76,10 +77,10 @@ describe("renewal information on each row", () => {
     expect(label("grok/no-admin")).toBe("Gateway admin not set up here");
     expect(label("claude/pool-a")).toBe("Members renewed by the gateway");
   });
-  test("the probe detail shows for a healthy row and not for a retired row", () => {
+  test("the probe detail shows for a healthy row and retired rows are omitted", () => {
     const list = make([entry("codex", "ok-one", { detail: "via gateway: renewed" }), entry("codex", "old", { state: "retired", detail: "retired" })], []);
     expect(list.find((r) => r.key === "codex/ok-one")?.detail).toBe("via gateway: renewed");
-    expect(list.find((r) => r.key === "codex/old")?.detail).toBeNull();
+    expect(list.find((r) => r.key === "codex/old")).toBeUndefined();
   });
 });
 
