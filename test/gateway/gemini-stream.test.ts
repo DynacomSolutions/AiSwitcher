@@ -332,11 +332,8 @@ async function rig(known?: ReadonlySet<string>) {
   const t = generateToken();
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-29T08:00:00.000Z" });
-  class OpenModels extends GeminiState {
-    override async liveModels(): Promise<Set<string> | undefined> {
-      return (known as Set<string> | undefined) ?? ({ has: () => true } as unknown as Set<string>);
-    }
-  }
+  const geminiState = new GeminiState();
+  if (known) geminiState.noteLiveModels(app.name, new Set(known), new Date("2026-11-29T08:00:00.000Z").getTime());
   const deps: GatewayDeps = {
     store,
     ledger,
@@ -383,7 +380,7 @@ async function rig(known?: ReadonlySet<string>) {
     metrics: noopMetrics,
     log: () => {},
     sleep: async () => {},
-    geminiState: new OpenModels(),
+    geminiState,
   };
   const gw = createGatewayApp(deps);
   return {
