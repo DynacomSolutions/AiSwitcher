@@ -1,3 +1,4 @@
+import { fresherTimestamp, keepNewerByTimestamp, parseTimestampMs } from "./monotonic";
 import type { LimitsResponse } from "@/types/api";
 
 /** Polling intervals from docs/API.md. Files endpoints are on demand. */
@@ -22,16 +23,24 @@ function keepSpentAt(row: LimitRow, previous: LimitRow | undefined): LimitRow {
   return { ...row, manualReset: { ...row.manualReset, spentAt } };
 }
 
+function stripResetPending(row: LimitRow): LimitRow {
+  if (row.resetPendingUntil === undefined) return row;
+  const copy = { ...row };
+  delete copy.resetPendingUntil;
+  return copy;
+}
+
 function reconcileRow(row: LimitRow, previous: LimitRow | undefined, now: number): LimitRow {
-  if (!previous || row.toolName !== "codex") return row;
-  const oldCaptured = previous.capturedAt ? Date.parse(previous.capturedAt) : Number.NaN;
-  const newCaptured = row.capturedAt ? Date.parse(row.capturedAt) : Number.NaN;
+  if (!previous) return row;
+  const oldCaptured = parseTimestampMs(previous.capturedAt);
+  const newCaptured = parseTimestampMs(row.capturedAt);
   const expiredPending = previous.resetPendingUntil !== undefined && previous.resetPendingUntil <= now;
-  const previousWithoutExpiredPending = { ...previous };
-  if (expiredPending) delete previousWithoutExpiredPending.resetPendingUntil;
+  const previousWithoutExpiredPending = expiredPending ? stripResetPending(previous) : previous;
   if (previous.gatewayManaged && !row.gatewayManaged) return previousWithoutExpiredPending;
-  if (Number.isFinite(oldCaptured) && (!Number.isFinite(newCaptured) || newCaptured < oldCaptured)) return previousWithoutExpiredPending;
-  if (previous.resetPendingUntil && !expiredPending) {
+  if (Number.isFinite(oldCaptured) && (!Number.isFinite(newCaptured) || newCaptured < oldCaptured)) {
+    return previousWithoutExpiredPending;
+  }
+  if (row.toolName === "codex" && previous.resetPendingUntil && !expiredPending) {
     const relieved = row.status === "live" && Number.isFinite(newCaptured) && newCaptured > oldCaptured && row.windows.some((window) =>
       previous.windows.some((baseline) => baseline.label === window.label && baseline.model === window.model && window.usedPercent < baseline.usedPercent),
     );
@@ -47,7 +56,7 @@ export function reconcileLimits(current: LimitsResponse | undefined, incoming: L
     const previous = previousByKey.get(`${row.toolName}\u0000${row.identity.name}`);
     return keepSpentAt(reconcileRow(row, previous, now), previous);
   });
-  return { ...incoming, results };
+  return { ...incoming, results, fetchedAt: fresherTimestamp(current.fetchedAt, incoming.fetchedAt) };
 }
 
 export function limitsRefetchInterval(data: LimitsResponse | undefined, now = Date.now()): number | false {
@@ -57,22 +66,41 @@ export function limitsRefetchInterval(data: LimitsResponse | undefined, now = Da
 
 /**
  * Applies the rows of manual refreshes. A refresh read the provider again, so its row replaces the row on screen even when the
- * read failed: the failure text then shows on the card. Rows the refresh did not return stay as they are.
+ * read failed: the failure text then shows on the card. Rows with a strictly older `capturedAt` never overwrite fresher data.
+ * Rows the refresh did not return stay as they are.
  */
 export function applyRefreshedLimits(current: LimitsResponse | undefined, refreshed: LimitsResponse[]): LimitsResponse | undefined {
   if (!current) return current;
-  const byKey = new Map<string, LimitsResponse["results"][number]>();
-  for (const response of refreshed) for (const row of response.results) byKey.set(`${row.toolName}\u0000${row.identity.name}`, row);
+  const byKey = new Map<string, LimitRow>();
+  for (const response of refreshed) {
+    for (const row of response.results) {
+      const key = `${row.toolName}\u0000${row.identity.name}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        if (existing.gatewayManaged && !row.gatewayManaged) continue;
+        byKey.set(key, keepNewerByTimestamp(existing, row, (r) => r.capturedAt));
+      } else {
+        byKey.set(key, row);
+      }
+    }
+  }
   if (byKey.size === 0) return current;
   const results = current.results.map((row) => {
     const next = byKey.get(`${row.toolName}\u0000${row.identity.name}`);
     if (!next) return row;
     // A gateway card stays when the refresh brings a host-scan row (the gateway was down or the read timed out): the host row has no reset button and no credits.
     if (row.gatewayManaged && !next.gatewayManaged) return row;
+    const oldCaptured = parseTimestampMs(row.capturedAt);
+    const newCaptured = parseTimestampMs(next.capturedAt);
+    if (Number.isFinite(oldCaptured) && (!Number.isFinite(newCaptured) || newCaptured < oldCaptured)) return row;
     const { resetPendingUntil: _pending, ...clean } = next;
     return keepSpentAt({ ...clean, identity: row.identity }, row);
   });
-  return { ...current, results, fetchedAt: refreshed.at(-1)?.fetchedAt ?? current.fetchedAt };
+  let fetchedAt = current.fetchedAt;
+  for (const response of refreshed) {
+    fetchedAt = fresherTimestamp(fetchedAt, response.fetchedAt);
+  }
+  return { ...current, results, fetchedAt };
 }
 
 /** A refresh target: one identity of a tool, or (no identity) every identity of the tool. */

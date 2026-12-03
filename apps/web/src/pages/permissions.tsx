@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { qk, usePermissionsQuery } from "@/hooks/queries";
+import { keepNewerByTimestamp, qk, usePermissionsQuery } from "@/hooks/queries";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
@@ -18,6 +18,7 @@ import type {
   PermissionIdentityNode,
   PermissionRepoNode,
   PermissionRulesDto,
+  PermissionsDto,
   PermissionToolNode,
   PermissionWorktreeNode,
 } from "@/types/api";
@@ -231,7 +232,8 @@ export function PermissionsPage() {
   const refresh = async () => {
     setRefreshing(true);
     try {
-      client.setQueryData(qk.permissions, await api.getPermissions(true));
+      const next = await api.getPermissions(true);
+      client.setQueryData<PermissionsDto>(qk.permissions, (current) => keepNewerByTimestamp(current, next, (data) => data.generatedAt));
     } finally {
       setRefreshing(false);
     }

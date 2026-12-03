@@ -15,9 +15,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { flowIsLive, qk, useLoginFlowQuery } from "@/hooks/queries";
+import { flowIsLive, keepNewerByTimestamp, qk, useLoginFlowQuery } from "@/hooks/queries";
 import { api } from "@/lib/api";
-import type { LoginFlowStatus } from "@/types/api";
+import type { LoginFlow, LoginFlowStatus } from "@/types/api";
 
 export function flowStatusLabel(status: LoginFlowStatus): string {
   switch (status) {
@@ -75,7 +75,7 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
   const submitMutation = useMutation({
     mutationFn: (code: string) => api.submitLoginFlow(flowId, code),
     onSuccess: (updated) => {
-      qc.setQueryData(qk.loginFlow(flowId), updated);
+      qc.setQueryData<LoginFlow>(qk.loginFlow(flowId), (current) => keepNewerByTimestamp(current, updated, (data) => data.updatedAt));
       setPaste("");
     },
     onError: (error) => toast.error("Could not submit", { description: error.message }),
@@ -84,7 +84,7 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
   const cancelMutation = useMutation({
     mutationFn: () => api.cancelLoginFlow(flowId),
     onSuccess: (updated) => {
-      qc.setQueryData(qk.loginFlow(flowId), updated);
+      qc.setQueryData<LoginFlow>(qk.loginFlow(flowId), (current) => keepNewerByTimestamp(current, updated, (data) => data.updatedAt));
       void qc.invalidateQueries({ queryKey: qk.auth });
     },
     onError: (error) => toast.error("Could not cancel", { description: error.message }),
