@@ -2,7 +2,7 @@ import { limitsEnvelope, PollCache, usageEnvelope, breakdownEnvelope, flagsFor }
 import { refreshUsageSnapshot } from "../cli/usage/snapshot.ts";
 import { refreshBreakdownRollups } from "../cli/usage/breakdown-daily.ts";
 import { HttpError } from "./types.ts";
-import { collectResumeTargets, runResumeQuery } from "../cli/resume/collect.ts";
+import { collectResumeTargets } from "../cli/resume/collect.ts";
 import { CliUsageError } from "../cli/errors.ts";
 import { isKnownToolName } from "../cli/identities/resolve-tool.ts";
 import { hasTreeReader, readSessionTrees } from "../cli/sessions/tree.ts";
@@ -44,7 +44,7 @@ const cache = new PollCache(45_000);
 // it gets its own slightly longer TTL instead of sharing the scan cache.
 const breakdownCache = new PollCache(60_000);
 // Tree scans walk every recent session of every selected identity: heavier
-// than /api/sessions, but a tree is navigated, not watched, so a longer
+// than a transcript read, but a tree is navigated, not watched, so a longer
 // cache is fine.
 const treeCache = new PollCache(15_000);
 // Transcript reads exist for a 2-3s WebUI poll of an in-progress chat: a
@@ -52,13 +52,12 @@ const treeCache = new PollCache(15_000);
 // lines within one poll interval (the reads themselves stream to EOF).
 const transcriptCache = new PollCache(4_000);
 
-export type ScanKind = "usage" | "usageSnapshotRefresh" | "breakdownRollups" | "limits" | "sessions" | "breakdown" | "tree" | "transcript";
+export type ScanKind = "usage" | "usageSnapshotRefresh" | "breakdownRollups" | "limits" | "breakdown" | "tree" | "transcript";
 
 export interface ScanRequest {
   kind: ScanKind;
   tool?: string;
   identity?: string;
-  cwd?: string;
   maxAgeS?: number;
   /** Limits only: a manual refresh reads again whatever the cache holds. The 5 second floor of `maxAgeS` stays for every other caller. */
   noCache?: boolean;
@@ -66,7 +65,7 @@ export interface ScanRequest {
   budgetMs?: number;
   /** Breakdown and tree: lookback window in days. */
   days?: number;
-  /** Tree and sessions: only sessions whose transcript changed within
+  /** Tree: only sessions whose transcript changed within
    * ACTIVE_WINDOW_MS (filtered by mtime before any parsing). */
   active?: boolean;
   /** Transcript only: opaque session id from the tree response. */
@@ -109,12 +108,6 @@ export async function runScan<T>(req: ScanRequest): Promise<ScanResult<T>> {
       case "limits":
         payload = await limitsEnvelope(cache, req.tool, req.identity, req.maxAgeS ?? 45, req.noCache === true);
         break;
-      case "sessions": {
-        const flags = flagsFor(req.tool, req.identity);
-        const results = await runResumeQuery(flags, req.cwd ?? process.cwd(), { includeRetired: true });
-        payload = { results };
-        break;
-      }
       case "breakdown": {
         const days = typeof req.days === "number" && Number.isFinite(req.days) ? req.days : 30;
         payload = await breakdownEnvelope(breakdownCache, req.tool, req.identity, days);

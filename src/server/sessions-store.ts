@@ -117,11 +117,6 @@ export async function storeTranscript(deps: TranscriptRoutesDeps, ref: { tool: s
   return { transcript: out.transcript, cached: false, source: "store" };
 }
 
-/** `GET /api/sessions` in a pod: the host resume list reads identity folders, which a pod does not have. */
-export function storeSessionList(): { results: []; source: "store"; available: false; reason: string } {
-  return { results: [], source: "store", available: false, reason: "this console reads sessions from the transcript archive: see /api/transcripts/sessions and the gateway session list" };
-}
-
 /** The HTTP status of a failed host scan. A name that no registry holds is a missing session (404), never a 400 or a 500. */
 export function scanFailureStatus(status: number | undefined, message: string | undefined): number {
   return /^No identity named /.test(message ?? "") ? 404 : (status ?? 500);

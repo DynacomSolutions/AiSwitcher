@@ -26,10 +26,6 @@ describe("isCachedScanKind", () => {
     expect(isCachedScanKind("tree")).toBe(true);
     expect(isCachedScanKind("transcript")).toBe(true);
   });
-
-  test("sessions is cached too (stale-while-revalidate)", () => {
-    expect(isCachedScanKind("sessions")).toBe(true);
-  });
 });
 
 describe("scanWorkerConcurrencyLimit", () => {

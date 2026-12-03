@@ -712,6 +712,38 @@ for (const vp of VIEWPORTS) {
       }, 40_000);
     }
 
+    // The search box of every filter row stays usable: wide enough to read, and no filter control overlaps another.
+    for (const [route, searchLabel] of [["/pricing", "Search models"], ["/identities", "Filter identities"], ["/gateway-apps", "Search apps and keys"]] as const) {
+      test(`${route} search box is at least 160px wide and no filter control overlaps another`, async () => {
+        await setViewport(vp.width, vp.height);
+        await open(route);
+        await sleep(500);
+        const r = await page.eval<{ width: number; placeholder: string; overlaps: string[]; rowTop: number }>(`(() => {
+          const overlap = (a, b) => a['left'] < b['right'] - 0.5 && b['left'] < a['right'] - 0.5 && a['top'] < b['bottom'] - 0.5 && b['top'] < a['bottom'] - 0.5;
+          const search = document.querySelector('main input[aria-label=${JSON.stringify(searchLabel)}]');
+          const row = document.querySelector('main [data-slot=filter-row]');
+          const controls = [...row.querySelectorAll('button, input, select, [role=combobox], label')].filter(c => c.getBoundingClientRect().width > 0);
+          const overlaps = [];
+          for (let i = 0; i < controls.length; i++) for (let j = i + 1; j < controls.length; j++) {
+            if (controls[i].contains(controls[j]) || controls[j].contains(controls[i])) continue;
+            if (overlap(controls[i].getBoundingClientRect(), controls[j].getBoundingClientRect())) overlaps.push((controls[i].getAttribute('aria-label') || controls[i].textContent || '').trim().slice(0, 24) + ' x ' + (controls[j].getAttribute('aria-label') || controls[j].textContent || '').trim().slice(0, 24));
+          }
+          return { width: search.getBoundingClientRect().width, placeholder: search.placeholder, overlaps, rowTop: row.getBoundingClientRect().top };
+        })()`);
+        if (evidence && route === "/pricing") {
+          await mkdir(evidence, { recursive: true });
+          await writeFile(join(evidence, `d16-pricing-search-${vp.width}.png`), await page.screenshot());
+        }
+        expect(r.width, `${route} search width`).toBeGreaterThanOrEqual(160);
+        expect(r.placeholder.length, `${route} placeholder`).toBeGreaterThan(0);
+        expect(r.overlaps, `${route} overlapping controls`).toEqual([]);
+        // The row is on screen from the first render: it does not move when data arrives.
+        await sleep(1500);
+        const top2 = await page.eval<number>(`document.querySelector('main [data-slot=filter-row]').getBoundingClientRect().top`);
+        expect(Math.abs(top2 - r.rowTop), `${route} row jump`).toBeLessThanOrEqual(1);
+      }, 40_000);
+    }
+
     // The list shows a compact card: one bar per window with the percentage and the countdown, and at most one reset credit line.
     test("/identities?provider=claude shows compact cards with every reset countdown in full", async () => {
       await setViewport(vp.width, vp.height);

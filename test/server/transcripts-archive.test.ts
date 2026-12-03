@@ -273,8 +273,6 @@ describe("Sessions routes of a cluster console (read the archive, never host fol
     const body = (await (await app.request("/api/sessions/tree", { headers })).json()) as { available: boolean; reason: string; tools: unknown[] };
     expect(body).toMatchObject({ available: false, tools: [] });
     expect(body.reason).toContain("no transcript shipper has reported");
-    const list = (await (await app.request("/api/sessions", { headers })).json()) as { available: boolean; results: unknown[] };
-    expect(list).toMatchObject({ available: false, results: [] });
   });
 
   test("without archive settings the tree names the missing settings and the transcript is a 503", async () => {

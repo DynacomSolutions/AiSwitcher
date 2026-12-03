@@ -213,6 +213,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `~/.ais/config/gemini-oauth.json`) on the GATEWAY pods too, not only on the console host: the keep-alive cannot renew without
   them. Logs, DTOs and errors carry the 16 hex digit refresh-token fingerprint only.
 
+- Removed routes (3 Dec 2026, owner decision): `GET /api/usage/breakdown` and `GET /api/sessions` are gone and answer 404 (`test/server/removed-routes.test.ts`). They read host files; `/api/sessions` took about 10 s and returned nothing in a pod. `ais tui` moved its Breakdown tab to `GET /api/usage/breakdown/series` (`from` 30 days back, `group=identity,name`, summed over days in the client) and its Sessions tab to `GET /api/sessions/tree?active=1` (the web default; a `days=30` tree scan takes 120s and answers 500 on the cluster console; 30s poll, 45s ceiling, one request in flight). A `building` or `missing` identity shows that state and no figures. The scan kind `sessions` is gone from `scan-worker.ts`. `ais resume`, `ais usage breakdown`, the breakdown snapshot store and the host collector keep their engines. Do not add the routes back.
+
 - Breakdown series (2026-12-02): `GET /api/usage/breakdown/series` reads the collector's daily rollup files only
   (`src/cli/usage/breakdown-series.ts`, contract in `docs/API.md`, "Usage breakdown series"). A request never scans and never
   parses a transcript. A missing rollup answers `building` and leaves one coalesced marker (`breakdown-rollup-requests.ts`).
@@ -354,7 +356,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `keepFocusIfMoved` still stops a late focus return from closing the next list. An address that carries the default `sort` keeps it: `useUrlState` leaves a valid value alone on purpose.
 
 - Sessions page in a cluster console from the store (3 Dec 2026, owner decision "shipper plus store"): a pod has no transcript files, so
-  `sessionsSourceOf` (`src/server/sessions-store.ts`, the `isGatewayOnlyConsole` switch, no second one) makes `/api/sessions`, `/api/sessions/tree` and
+  `sessionsSourceOf` (`src/server/sessions-store.ts`, the `isGatewayOnlyConsole` switch, no second one) makes `/api/sessions/tree` and
   `/api/sessions/transcript` read the transcript archive and never spawn a scan child. Every read has a deadline (6 s, 12 s for a transcript) and the
   Postgres store sets `statement_timeout` 4 s per read (`PgArchiveReadStore.bounded`, `SET LOCAL`). A store with no data is `200` with
   `available: false` and a reason, never a 500 after 120 s (that was the host tree scan on the pod's host mount). `GET /api/status` has `sessionsSource`
