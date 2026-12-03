@@ -305,22 +305,33 @@ describe("gemini surface: the public v1beta routes", () => {
     expect(r.geminiState.cachedLiveModels("gem", NOW.getTime())?.has(MAIN)).toBe(true);
   });
 
-  test("cached live model list is used opportunistically for thinking-level mapping without extra list fetches", async () => {
-    const listWithLevels = { models: { [MAIN]: { displayName: "Synthetic 1" }, [`${MAIN}-medium`]: { displayName: "Synthetic 1 Medium" } } };
+  test("cold cache populates live model list once for thinking-level mapping and reuses cache on subsequent calls", async () => {
+    const listWithLevels = { models: { "gemini-4-neon-low": { displayName: "Gemini 4 Neon Low" }, "gemini-4-neon-medium": { displayName: "Gemini 4 Neon Medium" } } };
     const r = await rig(() => Response.json(wrapEvent(part("ok"))), { list: () => Response.json(listWithLevels) });
-    // Before GET /models, no cache exists: chat call sends base model and makes zero list fetches.
-    const bodyWithLevel = { ...publicBody, generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } } };
-    const before = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(bodyWithLevel));
-    expect(before.status).toBe(200);
-    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(0);
-    expect((JSON.parse(upstreamCalls(r)[0]!.body) as { model: string }).model).toBe(MAIN);
-    // After GET /models populates the cache, the next chat call maps to the level model without fetching the list again.
-    expect((await r.request("/gem/v1beta/models")).status).toBe(200);
+    // Cold geminiState (no prior GET /models): first request with thinkingLevel fetches the model list once and maps to gemini-4-neon-medium.
+    const bodyWithLevel = { ...publicBody, generationConfig: { thinkingConfig: { thinkingLevel: "medium" } } };
+    const first = await r.request("/gem/v1beta/models/gemini-4-neon:generateContent", post(bodyWithLevel));
+    expect(first.status).toBe(200);
     expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(1);
-    const after = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(bodyWithLevel));
-    expect(after.status).toBe(200);
+    expect((JSON.parse(upstreamCalls(r)[0]!.body) as { model: string }).model).toBe("gemini-4-neon-medium");
+    // Second chat request reuses the cached model list with zero extra list fetches.
+    const second = await r.request("/gem/v1beta/models/gemini-4-neon:generateContent", post(bodyWithLevel));
+    expect(second.status).toBe(200);
     expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(1);
-    expect((JSON.parse(upstreamCalls(r)[1]!.body) as { model: string }).model).toBe(`${MAIN}-medium`);
+    expect((JSON.parse(upstreamCalls(r)[1]!.body) as { model: string }).model).toBe("gemini-4-neon-medium");
+  });
+
+  test("failed live model list fetch on cold cache still proceeds upstream without synthetic 503", async () => {
+    const r = await rig(() => Response.json(wrapEvent(part("ok"))), {
+      list: () => new Response(JSON.stringify({ error: { code: 503, message: "Unavailable", status: "UNAVAILABLE" } }), { status: 503, headers: { "content-type": "application/json" } }),
+    });
+    const bodyWithLevel = { ...publicBody, generationConfig: { thinkingConfig: { thinkingLevel: "medium" } } };
+    const res = await r.request("/gem/v1beta/models/gemini-4-neon:generateContent", post(bodyWithLevel));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-ais-gateway-error")).toBeNull();
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(1);
+    expect(upstreamCalls(r)).toHaveLength(1);
+    expect((JSON.parse(upstreamCalls(r)[0]!.body) as { model: string }).model).toBe("gemini-4-neon");
   });
 
   test("auth: x-goog-api-key, Authorization Bearer and the key query all work; a wrong key is 401; the key never reaches the log", async () => {

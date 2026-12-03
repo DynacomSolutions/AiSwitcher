@@ -32,7 +32,7 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
@@ -939,12 +939,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
-  // Use any already-cached live model list opportunistically for thinking-level model mapping;
-  // never block a chat request to fetch the live model list or reject pre-flight when unavailable.
-  const geminiKnown = publicCall ? geminiState.cachedLiveModels(app.name, deps.now().getTime()) : undefined;
+  // Use the cached live model list for thinking-level mapping; on a cold or invalidated cache,
+  // fetch it once (coalesced and cached) when the request carries a thinking level, and never reject pre-flight if unavailable.
+  let geminiKnown = publicCall ? geminiState.cachedLiveModels(app.name, deps.now().getTime()) : undefined;
+  const thinkingLevel = publicCall && geminiKnown === undefined && body.kind === "buffered" ? thinkingLevelOf(body.bytes) : undefined;
+  if (publicCall && geminiKnown === undefined && thinkingLevel !== undefined) {
+    geminiKnown = await geminiState
+      .liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id))))
+      .catch(() => undefined);
+  }
   if (publicCall && geminiKnown && body.kind === "buffered") {
     // agy names the base model and puts the level in the body: the listed level id is the model that Code Assist knows.
-    const levelled = levelModelId(publicCall.model, body.bytes, geminiKnown);
+    const levelled = thinkingLevel !== undefined ? pickLevelModel(publicCall.model, thinkingLevel, geminiKnown) : levelModelId(publicCall.model, body.bytes, geminiKnown);
     if (levelled !== publicCall.model) model = publicModel = levelled;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);

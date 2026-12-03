@@ -79,6 +79,25 @@ export function parsePublicCall(rest: string): { model: string; method: GeminiPu
 }
 
 /** The model a public call names in its path (the adapter's `modelFromPath`). */
+/** The valid thinking level of a public generation body (`generationConfig.thinkingConfig.thinkingLevel`), or undefined. */
+export function thinkingLevelOf(body: Uint8Array | undefined): string | undefined {
+  if (!body || body.length === 0) return undefined;
+  const text = new TextDecoder().decode(body);
+  if (!/thinking_?level|\\u/i.test(text)) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const obj = (v: unknown): Record<string, unknown> | undefined => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
+  const root = obj(parsed);
+  const config = obj(root?.generationConfig) ?? obj(root?.generation_config);
+  const thinking = obj(config?.thinkingConfig) ?? obj(config?.thinking_config);
+  const level = thinking?.thinkingLevel ?? thinking?.thinking_level;
+  return typeof level === "string" && /^[A-Za-z]{1,20}$/.test(level) ? level : undefined;
+}
+
 /**
  * The catalogue id of a public generation call. agy 1.5.20 in the gateway form names the base model in the path and puts the level in the
  * body (`generationConfig.thinkingConfig.thinkingLevel`, capture of 1 Dec 2026), but Code Assist knows a level model only by its listed id
@@ -90,17 +109,7 @@ export function levelModelId(model: string, body: Uint8Array | undefined, known:
   let any = false;
   for (const id of known) if (id.startsWith(`${model}-`)) { any = true; break; }
   if (!any) return model;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(body));
-  } catch {
-    return model;
-  }
-  const obj = (v: unknown): Record<string, unknown> | undefined => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
-  const root = obj(parsed);
-  const config = obj(root?.generationConfig) ?? obj(root?.generation_config);
-  const thinking = obj(config?.thinkingConfig) ?? obj(config?.thinking_config);
-  return pickLevelModel(model, thinking?.thinkingLevel ?? thinking?.thinking_level, known);
+  return pickLevelModel(model, thinkingLevelOf(body), known);
 }
 
 /**
