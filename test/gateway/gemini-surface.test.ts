@@ -596,7 +596,7 @@ describe("gemini surface: review fixes", () => {
       throw new Error("down");
     };
     expect([...(await state.liveModels("a", t0 + 60_000, failing))!]).toEqual(["m"]);
-    expect(await state.liveModels("a", t0 + 11 * 60_000, failing)).toBeUndefined();
+    expect(await state.liveModels("a", t0 + 25 * 60 * 60_000, failing)).toBeUndefined();
     let calls = 0;
     const slow = async (): Promise<Set<string>> => {
       calls += 1;

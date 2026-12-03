@@ -34,6 +34,7 @@ import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
+import type { HoardKvClient } from "./kv-cache.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
@@ -74,6 +75,10 @@ export interface GatewayDeps {
   metrics: GatewayMetrics;
   /** Gemini holds and credit balances that the limits read-out shows. Absent: the app keeps its own (not visible outside it). */
   geminiState?: GeminiState;
+  /** Optional shared HoardDB KV client backing L2 SWR caches (Gemini live models, pinned Claude profiles, member orgs). */
+  kvCache?: HoardKvClient;
+  /** Optional pre-built account state (tests). */
+  accountState?: AccountState;
   /**
    * Gemini holds shared by every gateway replica (hold-share.ts). Absent: each replica keeps its own holds. A table that
    * cannot be reached never stops a request: the replica keeps its own holds.
@@ -530,7 +535,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   /** Coalesces marginal quota refreshes and limits retries after a failed or inconclusive refresh. */
   const marginalQuotaRefreshes = new Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>();
   const resetCredits: ResetCreditsCache = {};
-  const accountState = newAccountState();
+  const accountState = deps.accountState ?? newAccountState(deps.kvCache);
   const sideGate = new Gate(SIDE_COUNT_MAX_INFLIGHT);
   const codexProbeGate = new Gate(1);
   const sideCounts = new Map<string, number>(); // fallback only, while the store is down
@@ -542,7 +547,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
   const knownBad = new KnownBadFiles();
-  const geminiState = deps.geminiState ?? new GeminiState();
+  const geminiState = deps.geminiState ?? new GeminiState(undefined, deps.kvCache);
   const geminiHoldSync = deps.holdShare && new HoldSync({
     provider: "gemini",
     share: deps.holdShare,

@@ -10,6 +10,7 @@ import { CODEX_CREDITS_URL, codexCreditIds, codexResetInventory, fetchCodexCredi
 import type { ProviderCredential } from "./providers/shared.ts";
 import { claudeManualOutcome, codexResultOutcome, failureOutcome, type ResetAttempt, type ResetAttemptResult } from "./reset-log.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
+import { SwrCache, type HoardKvClient } from "./kv-cache.ts";
 
 /**
  * Account-feature requests (usage, reset credits, profile, plugins, ...) forwarded to the provider with the REAL login of the member
@@ -36,6 +37,11 @@ export interface CachedAccountBody {
   at: number;
 }
 
+export interface StoredAccountProfile {
+  bodyBase64: string;
+  contentType: string;
+}
+
 type ProfileFetchOutcome =
   | { kind: "ok"; entry: CachedAccountBody; status: number }
   | { kind: "transient" }
@@ -48,27 +54,47 @@ type UsageFetchOutcome =
   | { kind: "error"; err: unknown }
   | { kind: "passthrough"; status: number; statusText: string; headers: Headers; body: Uint8Array };
 
+/** A pinned profile read younger than this is served from the gateway without calling Anthropic. */
+export const PIN_PROFILE_FRESH_MS = ORG_TTL_MS;
+/** How long a cached profile or member org may serve stale while revalidating (and stay in HoardDB KV). */
+export const PIN_PROFILE_STALE_MAX_MS = 24 * 60 * 60_000;
+
 /** Per-gateway memory: each member's organisation uuid (learned from its own profile) and cached pinned account reads. */
 export interface AccountState {
-  orgs: Map<string, { org: string; until: number }>;
-  /** Last good `GET /api/oauth/profile` body per member (pinned apps), with the time it was read. */
-  profile: Map<string, CachedAccountBody>;
-  /** In-flight pinned `GET /api/oauth/profile` reads per member, so parallel refreshes share one upstream call. */
-  profileInFlight: Map<string, Promise<ProfileFetchOutcome>>;
+  orgs: SwrCache<string>;
+  /** Last good `GET /api/oauth/profile` body per member (pinned apps), backed by optional HoardDB KV. */
+  profile: SwrCache<StoredAccountProfile>;
   /** Last good `GET /api/oauth/usage` body per member and query (pinned apps), with the time it was read. */
   usage: Map<string, CachedAccountBody>;
   /** In-flight pinned `GET /api/oauth/usage` reads per member and query. */
   usageInFlight: Map<string, Promise<UsageFetchOutcome>>;
 }
 
-export function newAccountState(): AccountState {
-  return { orgs: new Map(), profile: new Map(), profileInFlight: new Map(), usage: new Map(), usageInFlight: new Map() };
+export function newAccountState(kv?: HoardKvClient): AccountState {
+  return {
+    orgs: new SwrCache<string>({
+      prefix: "member-org:",
+      freshTtlMs: ORG_TTL_MS,
+      staleTtlMs: PIN_PROFILE_STALE_MAX_MS,
+      kv,
+      validate: (v): v is string => typeof v === "string" && v.length > 0,
+    }),
+    profile: new SwrCache<StoredAccountProfile>({
+      prefix: "claude-profile:",
+      freshTtlMs: PIN_PROFILE_FRESH_MS,
+      staleTtlMs: PIN_PROFILE_STALE_MAX_MS,
+      kv,
+      validate: (v): v is StoredAccountProfile =>
+        typeof v === "object" &&
+        v !== null &&
+        typeof (v as StoredAccountProfile).bodyBase64 === "string" &&
+        typeof (v as StoredAccountProfile).contentType === "string",
+    }),
+    usage: new Map(),
+    usageInFlight: new Map(),
+  };
 }
 
-/** A pinned profile read younger than this is served from the gateway without calling Anthropic. */
-export const PIN_PROFILE_FRESH_MS = ORG_TTL_MS;
-/** How long a last good profile body may stand in for Anthropic's 429, 5xx or network error. */
-export const PIN_PROFILE_STALE_MAX_MS = 60 * 60_000;
 /** Timeout for a shared in-flight pinned account read. */
 const PIN_INFLIGHT_TIMEOUT_MS = 30_000;
 
@@ -396,29 +422,39 @@ function jsonField(body: Uint8Array | undefined, field: string): string | undefi
   }
 }
 
-/** The member's own organisation uuid, from its profile (kept 10 minutes). */
+/** The member's own organisation uuid, from its profile (SWR cached across replicas). */
 async function memberOrg(r: AccountRequest, name: string): Promise<string | undefined> {
   const key = `${r.app.provider}/${name}`;
   const nowMs = r.deps.now().getTime();
-  const hit = r.state.orgs.get(key);
-  if (hit && hit.until > nowMs) return hit.org;
-  const probe = new Headers(r.headers);
-  probe.delete("content-type");
-  try {
-    const res = await callAs({ ...r, headers: probe, body: undefined }, name, { method: "GET", url: `${CLAUDE_BASE}/api/oauth/profile` });
-    if (!res.ok) {
-      await discard(res);
-      return undefined;
-    }
-    const org = ((await res.json().catch(() => undefined)) as { organization?: { uuid?: unknown } } | undefined)?.organization?.uuid;
-    if (typeof org !== "string" || org === "") return undefined;
-    r.state.orgs.set(key, { org, until: nowMs + ORG_TTL_MS });
-    return org;
-  } catch (err) {
-    // A member without a usable login is the client's case (409), not an upstream failure.
-    if (err instanceof GatewayCredentialError && NO_LOGIN_CODES.has(err.code)) throw err;
-    return undefined;
-  }
+  let credentialErr: GatewayCredentialError | undefined;
+  const org = await r.state.orgs.get(
+    key,
+    async () => {
+      const probe = new Headers(r.headers);
+      probe.delete("content-type");
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(new DOMException("upstream timeout", "TimeoutError")), PIN_INFLIGHT_TIMEOUT_MS);
+      try {
+        const res = await callAs({ ...r, headers: probe, body: undefined, signal: ac.signal }, name, { method: "GET", url: `${CLAUDE_BASE}/api/oauth/profile` });
+        if (!res.ok) {
+          await discard(res);
+          return undefined;
+        }
+        const uuid = ((await res.json().catch(() => undefined)) as { organization?: { uuid?: unknown } } | undefined)?.organization?.uuid;
+        return typeof uuid === "string" && uuid !== "" ? uuid : undefined;
+      } catch (err) {
+        // A member without a usable login is the client's case (409), not an upstream failure.
+        if (err instanceof GatewayCredentialError && NO_LOGIN_CODES.has(err.code)) credentialErr = err;
+        return undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    nowMs,
+  );
+  if (org !== undefined) return org;
+  if (credentialErr) throw credentialErr;
+  return undefined;
 }
 
 const RESET_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -670,7 +706,7 @@ function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T
   });
 }
 
-async function fetchPinnedProfile(r: AccountRequest, member: string, key: string, url: string): Promise<ProfileFetchOutcome> {
+async function fetchPinnedProfile(r: AccountRequest, member: string, url: string): Promise<ProfileFetchOutcome> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new DOMException("upstream timeout", "TimeoutError")), PIN_INFLIGHT_TIMEOUT_MS);
   try {
@@ -679,7 +715,6 @@ async function fetchPinnedProfile(r: AccountRequest, member: string, key: string
       const body = new Uint8Array(await res.arrayBuffer());
       const contentType = res.headers.get("content-type") ?? "application/json";
       const entry: CachedAccountBody = { body, contentType, at: r.deps.now().getTime() };
-      r.state.profile.set(key, entry);
       return { kind: "ok", entry, status: res.status };
     }
     if (res.status === 429 || res.status >= 500) {
@@ -728,45 +763,53 @@ async function fetchPinnedUsage(r: AccountRequest, member: string, key: string, 
 }
 
 /**
- * Pinned profile read. The member's own profile is cached per member and shared across concurrent reads. When Anthropic
- * answers 429, 5xx or fails to answer, a stale cached profile stands in for up to 60 minutes; without one (or on 401/403),
- * the client gets a profile made up from the app name instead of the error so Claude Code keeps showing limits. Other
- * answers (404 and so on) pass through.
+ * Pinned profile read. The member's own profile is SWR-cached per member across replicas and shared across concurrent
+ * reads. Stale entries return immediately while revalidating in the background for up to 24 hours; without a cached
+ * entry (or on 401/403), the client gets a synthetic profile so Claude Code keeps showing limits. Other answers
+ * (404 and so on) pass through.
  */
 async function pinnedProfile(r: AccountRequest, member: string, url: string, cls: string): Promise<AccountResult> {
   r.signal.throwIfAborted();
   const key = `${r.app.provider}/${member}`;
   const nowMs = r.deps.now().getTime();
-  const fromCache = (entry: CachedAccountBody, status = 200): AccountResult => ({
-    res: new Response(entry.body, { status, headers: { "content-type": entry.contentType, "cache-control": "no-store" } }),
+  const fromStored = (stored: StoredAccountProfile, status = 200): AccountResult => ({
+    res: new Response(new Uint8Array(Buffer.from(stored.bodyBase64, "base64")), {
+      status,
+      headers: { "content-type": stored.contentType, "cache-control": "no-store" },
+    }),
     identity: member,
     cls,
   });
-  const hit = r.state.profile.get(key);
-  if (hit && nowMs - hit.at < PIN_PROFILE_FRESH_MS) return fromCache(hit);
-  let inflight = r.state.profileInFlight.get(key);
-  if (!inflight) {
-    const fetchPromise = fetchPinnedProfile(r, member, key, url);
-    r.state.profileInFlight.set(key, fetchPromise);
-    void fetchPromise.finally(() => {
-      if (r.state.profileInFlight.get(key) === fetchPromise) r.state.profileInFlight.delete(key);
-    });
-    inflight = fetchPromise;
+  let outcome: ProfileFetchOutcome | undefined;
+  const cached = await awaitWithSignal(
+    r.state.profile.get(
+      key,
+      async () => {
+        const fetched = await fetchPinnedProfile(r, member, url);
+        outcome = fetched;
+        if (fetched.kind === "ok") {
+          return {
+            bodyBase64: Buffer.from(fetched.entry.body).toString("base64"),
+            contentType: fetched.entry.contentType,
+          };
+        }
+        return undefined;
+      },
+      nowMs,
+    ),
+    r.signal,
+  );
+  if (cached !== undefined) {
+    return fromStored(cached, outcome?.kind === "ok" ? outcome.status : 200);
   }
-  const outcome = await awaitWithSignal(inflight, r.signal);
-  switch (outcome.kind) {
-    case "ok":
-      return fromCache(outcome.entry, outcome.status);
-    case "transient": {
-      const latest = r.state.profile.get(key);
-      if (latest && r.deps.now().getTime() - latest.at < PIN_PROFILE_STALE_MAX_MS) return fromCache(latest);
-      return { res: syntheticClaudeProfile(r.app, "Claude"), identity: member, cls };
-    }
-    case "auth-refused":
-      return { res: syntheticClaudeProfile(r.app, "Claude"), identity: member, cls };
-    case "passthrough":
-      return { res: new Response(outcome.body, { status: outcome.status, statusText: outcome.statusText, headers: new Headers(outcome.headers) }), identity: member, cls };
+  if (outcome?.kind === "passthrough") {
+    return {
+      res: new Response(outcome.body, { status: outcome.status, statusText: outcome.statusText, headers: new Headers(outcome.headers) }),
+      identity: member,
+      cls,
+    };
   }
+  return { res: syntheticClaudeProfile(r.app, "Claude"), identity: member, cls };
 }
 
 /** The member's gateway poll reading when it has the Claude windows, with its age; else undefined. */

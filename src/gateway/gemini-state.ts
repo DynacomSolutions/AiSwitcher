@@ -1,6 +1,7 @@
 import type { ExtraUsageInfo } from "../cli/limits/types.ts";
 import type { GeminiCreditBalance, GeminiResetSource } from "./gemini-wire.ts";
 import { GEMINI_CREDIT_TYPE } from "./gemini-settings.ts";
+import { SwrCache, type HoardKvClient } from "./kv-cache.ts";
 
 /**
  * In-memory state of the Gemini provider that the limits read-out shows: the credit balances that answers carried
@@ -43,68 +44,70 @@ export interface GeminiCreditReading {
   at: string;
 }
 
-/** How long a live model list is kept before a refresh read. */
-const LIVE_MODELS_TTL_MS = 30_000;
-/** A cached live model list is reused for this long at most before expiring. */
-const LIVE_MODELS_STALE_MS = 10 * 60_000;
-
-/** The last list when it is not older than the stale limit. */
-function staleIds(have: { at: number; ids: Set<string> } | undefined, nowMs: number): Set<string> | undefined {
-  return have && nowMs - have.at < LIVE_MODELS_STALE_MS ? have.ids : undefined;
-}
+/** How long a live model list stays fresh before background revalidation. */
+const LIVE_MODELS_FRESH_MS = 10 * 60_000;
+/** How long a cached live model list may serve stale while revalidating. */
+const LIVE_MODELS_STALE_MS = 24 * 60 * 60_000;
 
 export class GeminiState {
+  private readonly modelCache: SwrCache<string[]>;
+  private readonly modelSetCache = new Map<string, { list: string[]; set: Set<string> }>();
+
   /**
    * `replica` names the gateway replica (pod) that owns this memory. Holds and credit balances are per replica and are not shared
    * through the store, so every line the read-out builds from them says which replica saw it.
    */
-  constructor(readonly replica?: string) {}
+  constructor(readonly replica?: string, kv?: HoardKvClient) {
+    this.modelCache = new SwrCache<string[]>({
+      prefix: "gemini-models:",
+      freshTtlMs: LIVE_MODELS_FRESH_MS,
+      staleTtlMs: LIVE_MODELS_STALE_MS,
+      kv,
+      validate: (v): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string"),
+    });
+  }
 
-  private readonly modelSets = new Map<string, { at: number; ids: Set<string> }>();
-  private readonly modelLoads = new Map<string, Promise<Set<string> | undefined>>();
-  private readonly modelGen = new Map<string, number>();
+  private toSet(app: string, list: string[] | undefined): Set<string> | undefined {
+    if (!list || list.length === 0) return undefined;
+    const cached = this.modelSetCache.get(app);
+    if (cached && cached.list === list) return cached.set;
+    const set = new Set(list);
+    this.modelSetCache.set(app, { list, set });
+    return set;
+  }
 
   /** Returns the cached live model ids for `app` if present and within the stale window, without triggering a network read. */
   cachedLiveModels(app: string, nowMs: number): ReadonlySet<string> | undefined {
-    return staleIds(this.modelSets.get(app), nowMs);
+    return this.toSet(app, this.modelCache.peek(app, nowMs));
   }
 
   /** Stores a freshly read live model list for `app` (for example from `GET /models`). */
   noteLiveModels(app: string, ids: Set<string>, nowMs: number): void {
     if (ids.size === 0) return;
-    this.modelSets.set(app, { at: nowMs, ids });
+    this.modelCache.set(app, [...ids], nowMs);
   }
 
   /** Clears the cached live model list for `app` so the next read refreshes cleanly. */
   invalidateLiveModels(app: string): void {
-    this.modelSets.delete(app);
-    this.modelGen.set(app, (this.modelGen.get(app) ?? 0) + 1);
+    this.modelSetCache.delete(app);
+    this.modelCache.invalidate(app);
   }
 
   /**
-   * The model ids of an app's live pool list (the list `GET models` answers). The list is read through `load` and kept for
-   * 30 seconds; concurrent calls share one read. When a read fails, the last list is used (and kept) until the stale limit.
+   * The model ids of an app's live pool list (the list `GET models` answers). Backed by L1 memory and optional L2 HoardDB KV
+   * with stale-while-revalidate: fresh hits return immediately, stale hits return immediately and revalidate in the background,
+   * and concurrent misses share one upstream load.
    */
   async liveModels(app: string, nowMs: number, load: () => Promise<Set<string>>): Promise<Set<string> | undefined> {
-    const have = this.modelSets.get(app);
-    if (have && nowMs - have.at < LIVE_MODELS_TTL_MS) return have.ids;
-    const running = this.modelLoads.get(app);
-    if (running) return (await running) ?? staleIds(this.modelSets.get(app), nowMs);
-    const gen = this.modelGen.get(app) ?? 0;
-    const read = load().then(
-      (ids) => {
-        if (ids.size === 0) return undefined;
-        if ((this.modelGen.get(app) ?? 0) === gen) this.modelSets.set(app, { at: nowMs, ids });
-        return ids;
+    const list = await this.modelCache.get(
+      app,
+      async () => {
+        const ids = await load();
+        return ids.size > 0 ? [...ids] : undefined;
       },
-      () => undefined,
+      nowMs,
     );
-    this.modelLoads.set(app, read);
-    try {
-      return (await read) ?? staleIds(this.modelSets.get(app), nowMs);
-    } finally {
-      if (this.modelLoads.get(app) === read) this.modelLoads.delete(app);
-    }
+    return this.toSet(app, list);
   }
 
   private readonly credits = new Map<string, GeminiCreditReading>();
