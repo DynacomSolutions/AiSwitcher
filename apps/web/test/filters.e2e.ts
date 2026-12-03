@@ -90,6 +90,8 @@ const PRICING = {
   models: [price("m-claude", "anthropic"), price("m-gpt", "openai"), price("m-gem", "gemini")],
 };
 
+let pricingDoc: typeof PRICING = PRICING;
+
 /* ----------------------------------- harness ----------------------------------- */
 
 const requests: string[] = [];
@@ -119,7 +121,7 @@ async function serve(req: Request): Promise<Response> {
   if (url.pathname === "/api/usage") return json({ results: [], generatedAt: iso(0), cached: true });
   if (url.pathname === "/api/gateway/usage") return json({ configured: false, rows: [] });
   if (url.pathname === "/api/gateway/apps") return json({ configured: true, apps: GATEWAY_APPS, consumers: GATEWAY_APPS.map((a) => ({ name: a.consumer, keys: [a.name], providers: [a.provider], usage1d: 10, usage7d: 70 })), defaultReservePercent: 100 });
-  if (url.pathname === "/api/pricing") return json(PRICING);
+  if (url.pathname === "/api/pricing") return json(pricingDoc);
   if (url.pathname === "/api/logs/resets") return json({ rows: [], nextBefore: null, identities: [], configured: true });
   if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
   if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
@@ -499,5 +501,61 @@ describe("Two quick changes in a row", () => {
     await open("/gateway-apps", async () => (await names()).length === 3);
     await tickQuick("Provider", "anthropic", "openai");
     await waitFor("both providers", 5_000, async () => (await search()) === "?provider=anthropic%2Copenai");
+  }, 60_000);
+});
+
+describe("Live faults, round 3", () => {
+  const names = async () => (await tableRows()).map((r) => r.match(/c-key-[a-d]/)?.[0] ?? "").filter(Boolean).sort();
+  test("Models and Sessions write one sorted provider list whatever the click order", async () => {
+    await open("/models", async () => page.eval<boolean>(`!!${FILTER_BUTTON("Provider")}`));
+    await tick("Provider", "Kimi", "Claude");
+    await waitFor("the sorted Models address", 5_000, async () => (await search()) === "?provider=claude%2Ckimi");
+    await open("/sessions", async () => page.eval<boolean>(`!!${FILTER_BUTTON("Provider")}`));
+    await tick("Provider", "codex", "claude");
+    await waitFor("the sorted Sessions address", 5_000, async () => decodeURIComponent(await search()) === "?provider=claude,codex");
+  }, 90_000);
+
+  test("old Limits and Auth addresses keep a valid sort, and /herdr goes to the start page", async () => {
+    for (const from of ["/limits?sort=usage", "/auth?sort=usage"]) {
+      await open(from, async () => (await page.eval<string>("location.pathname")) === "/identities");
+      expect(await search()).toBe("?sort=usage");
+    }
+    await open("/herdr", async () => (await page.eval<string>("location.pathname")) === "/");
+    const length = await historyLength();
+    await open("/limits?sort=bogus", async () => (await page.eval<string>("location.pathname")) === "/identities");
+    expect(await search()).toBe("");
+    expect(length).toBeGreaterThan(0);
+  }, 60_000);
+
+  test("Gateway apps Sort is a single choice with no Clear row, same address form", async () => {
+    await setViewport(1440, 900);
+    await open("/gateway-apps", async () => (await names()).length === 3);
+    expect(await page.eval<boolean>(`!!document.querySelector('main button[role=combobox][aria-label="Sort by"]')`)).toBe(true);
+    expect(await page.eval<boolean>(`!document.querySelector('main button[aria-haspopup=dialog][aria-label^="Sort:"]')`)).toBe(true);
+    await clickAt(`document.querySelector('main button[role=combobox][aria-label="Sort by"]')`);
+    await waitFor("the options", 5_000, async () => page.eval<boolean>(`!!document.querySelector('[role=listbox] [role=option]')`));
+    expect(await page.eval<boolean>(`!document.body.innerText.includes('Clear selection')`)).toBe(true);
+    await shot("d11-gateway-sort-1440.png");
+    await clickAt(`[...document.querySelectorAll('[role=listbox] [role=option]')].find(o => o.textContent.trim() === 'Name')`);
+    await waitFor("the sort address", 5_000, async () => (await search()) === "?sort=name");
+  }, 60_000);
+
+  test("provider chips count the rows of the current view and sum to the table", async () => {
+    const row = (model: string, provider: string, used: boolean) => ({ ...price(model, provider), used });
+    pricingDoc = { ...PRICING, usageAvailable: true, models: [row("m-claude", "anthropic", true), ...Array.from({ length: 9 }, (_, i) => row(`m-x${i}`, "anthropic", false)), row("m-gpt", "openai", true), row("m-gem", "gemini", false)] };
+    try {
+      const chips = () => page.eval<Record<string, number>>(`Object.fromEntries([...document.querySelectorAll('main [role=group][aria-label="Filter by provider"] button')].map(b => [(b.textContent.replace(/[0-9]+$/, '').trim().match(/(All|Anthropic|OpenAI|Gemini)$/) ?? [''])[0], Number(b.textContent.match(/[0-9]+$/)?.[0])]))`);
+      await open("/pricing", async () => (await chips()).All === 2);
+      const used = await chips();
+      expect(used).toMatchObject({ All: 2, Anthropic: 1, OpenAI: 1 });
+      expect(Object.hasOwn(used, "Gemini")).toBe(false);
+      expect((await tableRows()).length).toBe(2);
+      await shot("d11-pricing-chips-1440.png");
+      await open("/pricing?used=0", async () => (await chips()).All === 12);
+      const all = await chips();
+      expect(all.Anthropic! + all.OpenAI! + all.Gemini!).toBe(all.All!);
+    } finally {
+      pricingDoc = PRICING;
+    }
   }, 60_000);
 });
