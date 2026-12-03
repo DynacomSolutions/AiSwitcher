@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
@@ -35,7 +35,12 @@ jobs:
       - id: tag
         env:
           HOST_TAG: ${{ inputs.tag || github.ref_name }}
-        run: bun run scripts/host/validate-tag.ts
+        run: |
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --filter=blob:none --unshallow --tags
+          fi
+          git fetch --no-tags --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main
+          bun run scripts/host/validate-tag.ts
 
   checks:
     needs: validate
