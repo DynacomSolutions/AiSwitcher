@@ -56,6 +56,9 @@ const KIND_OPTIONS = KIND_ORDER.filter((k) => k !== "other").map((k) => ({ value
 /** The table shows this many rows at most. The ranking itself holds all of them. */
 const MAX_CONSUMER_ROWS = 100;
 const CONSUMER_SKELETON_ROWS = 8;
+/** Column widths in px (name, calls, input, output, cache read, cache write, cost, share). Fixed layout: the skeleton rows and the
+ * loaded rows share the same columns, so the header cells keep their place from the first frame. */
+const CONSUMER_COLUMNS = [256, 88, 96, 96, 112, 112, 104, 176] as const;
 const DASH = "-";
 
 const browserToday = (): string => dayInZone(Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -212,7 +215,12 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
         </CardDescription>
       </CardHeader>
       <CardContent className="px-0">
-        <Table>
+        <Table className="table-fixed">
+          <colgroup>
+            {CONSUMER_COLUMNS.map((w, i) => (
+              <col key={i} style={{ width: w }} />
+            ))}
+          </colgroup>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead>Name</TableHead>
@@ -222,7 +230,7 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
               <TableHead className="text-right">Cache read</TableHead>
               <TableHead className="text-right">Cache write</TableHead>
               <TableHead className="text-right">Est. cost</TableHead>
-              <TableHead className="w-40">Share</TableHead>
+              <TableHead>Share</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>

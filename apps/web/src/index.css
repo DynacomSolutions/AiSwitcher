@@ -150,6 +150,11 @@
     height: 100%;
   }
 
+  /* A page that grows past the window (20 table rows) must not take 15 px from the width when its scrollbar appears. */
+  html {
+    scrollbar-gutter: stable;
+  }
+
   body {
     @apply bg-background text-foreground antialiased;
   }

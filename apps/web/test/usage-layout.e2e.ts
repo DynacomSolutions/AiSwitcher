@@ -8,6 +8,9 @@
 // size of a live console (many sources, so the status box wraps on a phone), each answer late and at a different time.
 // A frame recorder samples the top of the filter bar and of the tab row on every frame from the first paint on.
 // Both must stay within 1 px from the first frame to the last, at 360, 390 and 1440 px, on every tab.
+// A second block covers the four table pages (Projects, Repos, Orgs, Top consumers) in two data shapes (the live shape: one
+// unlabelled row; and 20 labelled rows): the top of the card content, the top and the column left edges of the table header and the top of the ledger note
+// move at most 1 px from the first frame they exist, and the cumulative layout-shift score of the page load stays under 0.005.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -71,8 +74,16 @@ function usageDoc(): UsageResponse {
 }
 
 const PROJECT_LABELS = Array.from({ length: 30 }, (_, i) => `synthetic-org-${i % 6}/synthetic-repo-${i}`);
-function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; projectDataFrom: string } {
-  const rows: UsageProjectRow[] = PROJECT_LABELS.map((label, i) => ({
+/** legacy: 30 labelled rows (first block). live: the live console, one unlabelled row and no project data start. many: 20 labelled rows. */
+type Shape = "legacy" | "live" | "many";
+let shape: Shape = "legacy";
+function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; projectDataFrom?: string } {
+  if (shape === "live") {
+    const row = { path: "", project: "", source: "ledger", provider: "anthropic", identity: IDENTITIES[0]!.name, tool: "claude", date: dayKey(0), cost: 12.5, input: 90_000, output: 4_000, cacheRead: 0, cacheWrite: 0, messages: 40, lastMs: NOW - 3_600_000 } as UsageProjectRow;
+    return { rows: [row], generatedAt: iso(0), source: "gateway-ledger", complete: true };
+  }
+  const labels = shape === "many" ? PROJECT_LABELS.slice(0, 20) : PROJECT_LABELS;
+  const rows: UsageProjectRow[] = labels.map((label, i) => ({
     path: "", project: label, source: "ledger", provider: "anthropic", identity: IDENTITIES[i % 3]!.name, tool: "claude", date: dayKey(i % 20),
     cost: 3 + i, input: 1000 * i, output: 500 * i, cacheRead: 0, cacheWrite: 0, messages: 5, lastMs: NOW - i * 3_600_000,
   } as UsageProjectRow));
@@ -80,17 +91,18 @@ function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: 
 }
 
 function breakdownDoc(): BreakdownSeriesResponse {
+  const nNames = shape === "many" ? 20 : shape === "live" ? 1 : 3;
   const identities: BreakdownSeriesIdentity[] = [{ id: "claude.alpha", tool: "claude", identity: "alpha", kind: "identity", state: "ready", filesRead: 3 }];
   const days = Array.from({ length: 30 }, (_, i) => dayKey(29 - i));
   const cols = { day: [] as number[], kind: [] as number[], name: [] as number[], calls: [] as number[], input: [] as number[], output: [] as number[], cacheRead: [] as number[], cacheWrite: [] as number[], costUsd: [] as number[] };
   days.forEach((_, d) => {
-    [[0, 0], [1, 1], [2, 2]].forEach(([k, n]) => {
+    Array.from({ length: nNames }, (_, i) => [i % 3, i]).forEach(([k, n]) => {
       cols.day.push(d); cols.kind.push(k!); cols.name.push(n!); cols.calls.push(4); cols.input.push(100); cols.output.push(10); cols.cacheRead.push(0); cols.cacheWrite.push(0); cols.costUsd.push(1);
     });
   });
   return {
     estimate: true, label: "ESTIMATES from local session logs.", attribution: "rule", generatedAt: iso(0), zone: "UTC", range: { from: null, to: null },
-    identities, days, kinds: ["conversation", "mcp", "tool"], names: ["conversation", "mcp:chrome", "Bash"], models: [], columns: cols, rows: cols.day.length,
+    identities, days, kinds: ["conversation", "mcp", "tool"], names: Array.from({ length: nNames }, (_, i) => (i === 0 ? "conversation" : `synthetic-consumer-${i}`)), models: [], columns: cols, rows: cols.day.length,
     totals: { calls: 360, input: 9000, output: 900, cacheRead: 0, cacheWrite: 0, costUsd: 90 }, grain: "day", truncated: false, complete: true, notes: [],
   };
 }
@@ -169,6 +181,15 @@ async function shot(name: string): Promise<void> {
 const RECORDER = `(() => { window.__rec = []; const top = (e) => (e ? Math.round(e.getBoundingClientRect().top * 10) / 10 : null);
   const f = () => { const m = document.querySelector('main'); if (m) { const t = top(m.querySelector('h1')); const b = top(m.querySelector('[role=group][aria-label=Filters]')); const n = top(m.querySelector('nav[aria-label="Page sections"]')); if (t !== null || b !== null || n !== null) window.__rec.push({ t, b, n }); } requestAnimationFrame(f); };
   requestAnimationFrame(f); })();`;
+// Second recorder (table pages): the top and the left edges of the table header cells, the top of the ledger note, and the
+// cumulative layout-shift score of the page load (shifts after user input excluded; there is none here).
+const TABLE_RECORDER = `(() => { window.__tab = []; window.__ls = 0;
+  try { new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) window.__ls += e.value; }).observe({ type: 'layout-shift', buffered: true }); } catch (e) {}
+  const r = (v) => Math.round(v * 10) / 10;
+  const f = () => { const m = document.querySelector('main'); if (m) { const th = [...m.querySelectorAll('table thead th')]; const note = m.querySelector('[data-testid=projects-ledger-note]');
+    if (th.length > 0 || note || m.querySelector('[data-slot=card-content]')) window.__tab.push({ c: (() => { const c = m.querySelectorAll('[data-slot=card-content]'); return c.length ? r(c[c.length - 1].getBoundingClientRect().top) : null; })(), h: th.length ? r(th[0].getBoundingClientRect().top) : null, x: th.map((e) => r(e.getBoundingClientRect().left)), n: note ? r(note.getBoundingClientRect().top) : null }); }
+    requestAnimationFrame(f); };
+  requestAnimationFrame(f); })();`;
 
 beforeAll(async () => {
   if (!chromium) throw new Error("no Chromium found; set AIS_E2E_CHROMIUM");
@@ -196,6 +217,7 @@ beforeAll(async () => {
   await page.send("Page.enable");
   await page.send("Runtime.enable");
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER });
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: TABLE_RECORDER });
 }, 120_000);
 
 afterAll(async () => {
@@ -242,6 +264,56 @@ describe("Usage and Breakdown hold the title, the filter bar and the tab row whi
         expect(filter.spread, "filter bar top").toBeLessThanOrEqual(1);
         expect(tabs.spread, "tab row top").toBeLessThanOrEqual(1);
       }, 90_000);
+    }
+  }
+});
+
+type TabFrame = { c: number | null; h: number | null; x: number[]; n: number | null };
+
+const TABLE_ROUTES: { path: string; needs: string[]; note: boolean }[] = [
+  { path: "/usage/projects", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"], note: true },
+  { path: "/usage/repos", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"], note: true },
+  { path: "/usage/orgs", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"], note: true },
+  { path: "/breakdown/consumers", needs: ["/api/usage/breakdown/series"], note: false },
+];
+
+describe("the table pages hold the table header, its columns and the note while data arrives", () => {
+  for (const kind of ["live", "many"] as const) {
+    for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {
+      for (const route of TABLE_ROUTES) {
+        test(`${kind} shape, ${width} px ${route.path}: header and note move at most 1 px, layout shift under 0.005`, async () => {
+          shape = kind;
+          await setViewport(width, height, mobile);
+          answered.clear();
+          await page.send("Page.navigate", { url: `${base}${route.path}` });
+          await waitFor("every answer", 40_000, async () => route.needs.every((p) => answered.has(p)));
+          await waitFor("the loaded table", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main table tbody tr:not([aria-hidden])').length > 0"));
+          await sleep(900);
+          const frames = await page.eval<TabFrame[]>("window.__tab");
+          const shift = await page.eval<number>("window.__ls");
+          const tops = frames.map((f) => f.h).filter((v): v is number => v !== null);
+          const heads = frames.filter((f) => f.h !== null);
+          const cols = heads[0]?.x.length ?? 0;
+          const colSpread = Array.from({ length: cols }, (_, c) => {
+            const v = heads.map((f) => f.x[c]).filter((e): e is number => typeof e === "number");
+            return Math.max(...v) - Math.min(...v);
+          });
+          const content = frames.map((f) => f.c).filter((v): v is number => v !== null);
+          const notes = frames.map((f) => f.n).filter((v): v is number => v !== null);
+          const spread = (v: number[]) => (v.length === 0 ? NaN : Math.max(...v) - Math.min(...v));
+          console.log(`${kind} ${width}px ${route.path}: card content ${Math.min(...content)}..${Math.max(...content)}, header top ${Math.min(...tops)}..${Math.max(...tops)}, columns spread ${Math.max(...colSpread).toFixed(1)}, note ${notes.length ? `${Math.min(...notes)}..${Math.max(...notes)}` : "none"}, layout shift ${shift.toFixed(4)}`);
+          await shot(`usage-tables-${kind}-${route.path.replaceAll("/", "-").slice(1)}-${width}.png`);
+          expect(tops.length).toBeGreaterThan(5);
+          expect(spread(content), "top of the table card content (skeleton or table)").toBeLessThanOrEqual(1);
+          expect(spread(tops), "table header top").toBeLessThanOrEqual(1);
+          expect(Math.max(...colSpread), "table header column left edges").toBeLessThanOrEqual(1);
+          if (route.note) {
+            expect(notes.length).toBeGreaterThan(0);
+            expect(spread(notes), "ledger note top").toBeLessThanOrEqual(1);
+          }
+          expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+        }, 90_000);
+      }
     }
   }
 });
