@@ -53,18 +53,20 @@ describe("sync: SubQ", () => {
   });
   afterEach(() => rm(home, { recursive: true, force: true }));
 
-  test("host: the instance is the OpenCode ACP agent, named <Identity> (SubQ) and the pool starred", async () => {
+  test("host: the instance is a local OpenCode ACP entry without agentId, named <Identity> (SubQ) and the pool starred", async () => {
     const items = await run();
     expect(items.filter((i) => i.status === "failed" || i.status === "skipped")).toEqual([]);
     const s = await settings();
     expect(s.providerInstances["my-own"]).toBeDefined();
     const dynacom = s.providerInstances["t3-subq-dynacom"];
-    expect(dynacom).toMatchObject({ driver: "acpRegistry", displayName: "Dynacom (SubQ)", enabled: true, config: { source: "registry", agentId: "opencode", commandPath: join(home, ".local", "bin", "opencode") } });
+    expect(dynacom).toMatchObject({ driver: "acpRegistry", displayName: "Dynacom (SubQ)", enabled: true, config: { source: "local", commandPath: join(home, ".local", "bin", "opencode"), commandArgs: ["acp"] } });
+    expect(dynacom.config.agentId).toBeUndefined();
     expect(dynacom.environment).toEqual([
       { name: "OPENCODE_CONFIG_DIR", value: folder("t3-subq-dynacom"), sensitive: false },
       { name: "XDG_DATA_HOME", value: join(folder("t3-subq-dynacom"), "data"), sensitive: false },
     ]);
     expect(s.providerInstances["t3-subq-pool"].displayName).toBe("★ Pool (SubQ)");
+    expect(s.providerInstances["t3-subq-pool"].config.agentId).toBeUndefined();
     // No usage twin and no OpenCode Go login: SubQ publishes no limits.
     expect(s.providerInstances["t3-subq-dynacom-usage"]).toBeUndefined();
     // The settings file never holds the token.
@@ -100,8 +102,8 @@ describe("sync: SubQ", () => {
     expect(items.filter((i) => i.status === "failed" || i.status === "skipped")).toEqual([]);
     expect(asked.sort()).toEqual(["agents-subq", "t3-subq-dynacom"]);
     const s = await settings();
-    expect(s.providerInstances["t3-subq-pool"]).toMatchObject({ driver: "acpRegistry", displayName: "★ Pool (SubQ)", config: { agentId: "opencode", commandPath: "/opt/agents/opencode" } });
-    expect(s.providerInstances["t3-subq-pool"].config.commandArgs).toBeUndefined();
+    expect(s.providerInstances["t3-subq-pool"]).toMatchObject({ driver: "acpRegistry", displayName: "★ Pool (SubQ)", config: { source: "local", commandPath: "/opt/agents/opencode", commandArgs: ["acp"] } });
+    expect(s.providerInstances["t3-subq-pool"].config.agentId).toBeUndefined();
     expect(JSON.stringify(s)).not.toContain(TOKEN);
     expect(JSON.parse(await readFile(join(folder("t3-subq-pool"), "opencode.json"), "utf8")).provider.subq.options.baseURL).toBe(`${ROOT}/agents-subq`);
     // No usage twin in a pod either.
@@ -160,10 +162,47 @@ describe("sync: SubQ", () => {
     await expect(stat(folder("t3-subq-pool"))).rejects.toThrow();
   });
 
-  test("the audit passes a synced instance and fails a vendor host", async () => {
+  test("upgrades an existing registry SubQ entry to source local and drops agentId (including under onlyMissing)", async () => {
+    for (const extra of [{}, { onlyMissing: true }]) {
+      const legacy = {
+        providerInstances: {
+          "t3-subq-pool": {
+            driver: "acpRegistry",
+            displayName: "★ Pool (SubQ)",
+            enabled: true,
+            config: { source: "registry", agentId: "opencode", commandPath: "/old/opencode", keepMe: true },
+            environment: [],
+          },
+          "t3-opencode-pool": {
+            driver: "acpRegistry",
+            displayName: "★ Pool (OpenCode Go) chat",
+            enabled: true,
+            config: { source: "registry", agentId: "opencode", commandPath: "/opt/agents/opencode" },
+            environment: [],
+          },
+        },
+      };
+      await writeFile(settingsPath(), `${JSON.stringify(legacy)}\n`, { mode: 0o600 });
+      const items = await run({ apps: [app("agents-subq", "subq", pool)], flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => TOKEN, ...extra });
+      expect(items.find((i) => i.id === "t3-subq-pool")?.status).toBe("updated");
+      const s = await settings();
+      const subq = s.providerInstances["t3-subq-pool"];
+      expect(subq.config).toEqual({ source: "local", commandPath: "/opt/agents/opencode", commandArgs: ["acp"], keepMe: true });
+      expect(subq.config.agentId).toBeUndefined();
+    }
+  });
+
+  test("the audit passes a synced instance and fails a vendor host or legacy registry agentId", async () => {
     await run();
     const rows = await auditT3Instances({ apps: SUBQ_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT });
     expect(rows.map((r) => [r.id, r.verdict])).toEqual([["t3-subq-dynacom", "pass"], ["t3-subq-pool", "pass"]]);
+    const s = await settings();
+    s.providerInstances["t3-subq-dynacom"].config = { source: "registry", agentId: "opencode", commandPath: join(home, ".local", "bin", "opencode") };
+    await writeFile(settingsPath(), `${JSON.stringify(s)}\n`, { mode: 0o600 });
+    const legacy = await auditT3Instances({ apps: SUBQ_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT });
+    expect(legacy.find((r) => r.id === "t3-subq-dynacom")?.verdict).toBe("fail");
+    expect(legacy.find((r) => r.id === "t3-subq-dynacom")?.reason).toContain("config.source must be local");
+    expect(legacy.find((r) => r.id === "t3-subq-dynacom")?.reason).toContain("config.agentId must be absent");
     const path = join(folder("t3-subq-pool"), "opencode.json");
     await writeFile(path, (await readFile(path, "utf8")).replace(`${ROOT}/agents-subq`, "https://vendor.example.invalid/v1"));
     const bad = await auditT3Instances({ apps: SUBQ_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT });

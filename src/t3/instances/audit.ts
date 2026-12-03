@@ -384,6 +384,21 @@ async function zcodeReasons(entry: Json, folder: string): Promise<string[]> {
   return reasons;
 }
 
+/**
+ * What a managed SubQ entry must also have: a local OpenCode ACP config (`source: "local"`, `commandPath`, `commandArgs: ["acp"]`)
+ * without `agentId`, so T3 Code does not share the `opencode` registry model cache with `t3-opencode-*`.
+ */
+function subqReasons(entry: Json): string[] {
+  const reasons: string[] = [];
+  const config = obj(entry.config);
+  if (entry.driver !== "acpRegistry") reasons.push("driver is not acpRegistry");
+  if (config?.source !== "local") reasons.push("config.source must be local");
+  if (config?.agentId !== undefined) reasons.push("config.agentId must be absent");
+  if (typeof config?.commandPath !== "string" || config.commandPath.trim() === "") reasons.push("config.commandPath is missing");
+  if (JSON.stringify(config?.commandArgs) !== JSON.stringify(["acp"])) reasons.push('config.commandArgs must be ["acp"]');
+  return reasons;
+}
+
 /** One row per instance the plan owns. An instance that is missing from settings.json is a fail. */
 export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
   const home = o.home ?? homedir();
@@ -439,7 +454,7 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       if (t) ev.secrets.push(t);
     }
     const row = judge(p, typeof entry.driver === "string" ? entry.driver : "unknown", ev, gatewayHost);
-    const extra = p.kind === "acp-zai" ? await zcodeReasons(entry, folders[0]!) : [];
+    const extra = p.kind === "acp-zai" ? await zcodeReasons(entry, folders[0]!) : p.kind === "opencode-subq" ? subqReasons(entry) : [];
     rows.push(withReasons(row, extra));
   }
   // A skipped conversion or removal can leave a managed Gemini entry outside the active plan.

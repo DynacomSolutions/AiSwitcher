@@ -449,17 +449,20 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   `agents-subq` (consumer `agents`) exists while at least one such account exists. Setting a key (`POST /api/auth/subq-key`) triggers the pass for
   that account. Apps are matched by target, never renamed or revoked (same rules as "Automatic apps").
 - **T3 Code instance (3 Dec 2026).** `src/t3/instances/plan.ts` plans `t3-subq-<identity>` and `t3-subq-pool` (kind `opencode-subq`) from the
-  active SubQ apps; display names are `<Identity> (SubQ)` and `★ Pool (SubQ)`. The entry is an `acpRegistry` entry for the registry agent
-  `opencode` (`commandPath` = the `opencode` binary of the host shim folder, or of the pod binary folder), the same on a host and in a pod, with
-  `OPENCODE_CONFIG_DIR` = the instance folder and `XDG_DATA_HOME` = `<folder>/data`. `applyOpencodeSubq` (`sync.ts`) writes the folder
-  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `enabled_providers: ["subq"]` (so OpenCode's
-  built-in `opencode/*` and `opencode-go/*` models never appear), `baseURL` = `<gateway root>/<app>`, `apiKey`
-  = `{file:token}`, and the models `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.2`, `subq-snap-latest`, each with `temperature: false`
-  (OpenCode then sends no temperature: SubQ Savant takes it omitted or `1`, and nothing here overrides that). The default model is
-  `subq/subq-savant-latest`. The token goes to the 0600 file `<folder>/token` only, never to argv, the log, `settings.json` or the entry
-  environment. On a host it comes from the app token source (`~/.secrets`), in a pod from `POST /apps/<app>/instance-token`. There is no
-  usage twin (`-usage`) and no OpenCode Go login: SubQ publishes no limits. A user key in the folder `opencode.json` stays; a file that is not
-  a JSON object fails that instance only and is left unchanged. The audit (`FILE_SPECS["opencode-subq"]`) reads the `subq` provider of that file.
+  active SubQ apps. Display names are `<Identity> (SubQ)` and `★ Pool (SubQ)`. The entry is a local `acpRegistry` entry (`source: "local"`,
+  `commandPath` = the `opencode` binary of the host shim folder or the pod binary folder, `commandArgs: ["acp"]`, no `agentId`), the same on a
+  host and in a pod, with `OPENCODE_CONFIG_DIR` = the instance folder and `XDG_DATA_HOME` = `<folder>/data`. Using `source: "local"` without
+  `agentId` prevents T3 Code from sharing the `opencode` model cache between `t3-subq-*` and `t3-opencode-*`. `applyOpencodeSubq` (`sync.ts`)
+  writes the folder `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`),
+  `enabled_providers: ["subq"]` (so OpenCode's built-in `opencode/*` and `opencode-go/*` models never appear), `baseURL` =
+  `<gateway root>/<app>`, `apiKey` = `{file:token}`, and the models `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.2`,
+  `subq-snap-latest`, each with `temperature: false` (OpenCode then sends no temperature: SubQ Savant takes it omitted or `1`, and nothing here
+  overrides that). The default model is `subq/subq-savant-latest`. The token goes to the 0600 file `<folder>/token` only, never to argv, the
+  log, `settings.json` or the entry environment. On a host it comes from the app token source (`~/.secrets`), in a pod from
+  `POST /apps/<app>/instance-token`. There is no usage twin (`-usage`) and no OpenCode Go login: SubQ publishes no limits. A user key in the
+  folder `opencode.json` stays; a file that is not a JSON object fails that instance only and is left unchanged. The audit
+  (`FILE_SPECS["opencode-subq"]`, `subqReasons`) checks the `subq` provider of that file and requires `source: "local"`, `commandPath`,
+  `commandArgs: ["acp"]`, and no `agentId`.
 - **Usage.** `usageStyle(style, rest)`: a path that ends in `/responses` is read as `openai-responses`, every other path (`/chat/completions`,
   `/systemone`) as `openai-chat`. For a streamed Chat Completions call the client must ask for usage (`stream_options.include_usage`, see
   "Per-provider notes"). Cost estimate (`CHAT_MODEL_PRICES`, `src/identities/model-pricing.ts`), USD per million tokens:
