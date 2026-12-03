@@ -241,6 +241,28 @@ describe("Sessions page at 390 px", () => {
   }, 60_000);
 });
 
+describe("Sessions table on a phone", () => {
+  for (const width of [360, 390]) {
+    test(`the table scrolls sideways with a fade on the cut edge (${width}px)`, async () => {
+      await setViewport(width, 800, true);
+      gatewayRowsOut = Array.from({ length: 5 }, (_, i) => session(`55555555-aaaa-4aaa-8aaa-00000000000${i}`, "claude", "alpha", i + 1, true));
+      try {
+        await open("/sessions", async () => (await gatewayRows()) >= 5);
+        const box = `document.querySelector('main [data-slot=table-container]')`;
+        await waitFor("the end fade", 5_000, async () => page.eval<boolean>(`${box}.getAttribute('data-more-end') === 'true'`));
+        expect(await page.eval<number>(`${box}.scrollWidth - ${box}.clientWidth`)).toBeGreaterThan(100);
+        expect(await page.eval<string>(`getComputedStyle(${box}).maskImage || getComputedStyle(${box}).webkitMaskImage`)).toContain("gradient");
+        await shot(`d14-table-fade-${width}.png`);
+        await page.eval(`${box}.scrollLeft = ${box}.scrollWidth`);
+        await waitFor("the end fade to go", 5_000, async () => page.eval<boolean>(`${box}.getAttribute('data-more-end') !== 'true'`));
+        expect(await page.eval<boolean>(`${box}.getAttribute('data-more-start') === 'true'`)).toBe(true);
+      } finally {
+        gatewayRowsOut = undefined;
+      }
+    }, 60_000);
+  }
+});
+
 describe("Sessions page layout shift in the live order", () => {
   // The live console: about 22 gateway rows, answers 2 to 6 s after load, and a count line that wraps to two lines at 390 px.
   const LIVE = Array.from({ length: 22 }, (_, i) => session(`33333333-aaaa-4aaa-8aaa-0000000000${String(i).padStart(2, "0")}`, i % 3 ? "claude" : "codex", i % 3 ? "alpha" : "beta", i + 1, true));

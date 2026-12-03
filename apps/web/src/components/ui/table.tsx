@@ -1,10 +1,20 @@
 import type * as React from "react";
 
+import { scrollFadeStyle, useScrollEdges } from "@/lib/scroll-fade";
 import { cn } from "@/lib/utils";
 
+/** A table that is wider than its box scrolls sideways. Each cut edge fades out, the same sign as the filter row. */
 function Table({ className, ...props }: React.ComponentProps<"table">) {
+  const [ref, edges] = useScrollEdges();
   return (
-    <div data-slot="table-container" className="relative w-full overflow-x-auto">
+    <div
+      ref={ref}
+      data-slot="table-container"
+      data-more-start={edges.start ? "true" : undefined}
+      data-more-end={edges.end ? "true" : undefined}
+      style={scrollFadeStyle(edges)}
+      className="relative w-full overflow-x-auto"
+    >
       <table
         data-slot="table"
         className={cn("w-full caption-bottom text-sm", className)}

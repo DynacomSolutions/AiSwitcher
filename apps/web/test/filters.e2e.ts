@@ -609,6 +609,33 @@ describe("Filter rows on a phone", () => {
   }
 });
 
+describe("Tables on a phone", () => {
+  for (const width of [360, 390]) {
+    test(`every table that scrolls sideways shows a fade on the cut edge (${width}px)`, async () => {
+      await setViewport(width, 800);
+      let scrolling = 0;
+      for (const route of ["/usage", "/usage/models", "/gateway-apps/synthetic-app", "/pricing", "/breakdown"]) {
+        await open(route, async () => page.eval<boolean>(`!!document.querySelector('main')`));
+        await sleep(800);
+        const found = await page.eval<{ over: number; faded: number; bad: string[] }>(`(() => {
+          const out = { over: 0, faded: 0, bad: [] };
+          for (const c of document.querySelectorAll('main [data-slot=table-container]')) {
+            if (c.getBoundingClientRect().width === 0 || c.scrollWidth <= c.clientWidth + 2) continue;
+            out.over += 1;
+            const mask = getComputedStyle(c).maskImage || getComputedStyle(c).webkitMaskImage || '';
+            if (c.getAttribute('data-more-end') === 'true' && mask.includes('gradient')) out.faded += 1;
+            else out.bad.push(c.scrollWidth + '/' + c.clientWidth);
+          }
+          return out;
+        })()`);
+        expect(found.bad, `${route} tables that scroll with no fade`).toEqual([]);
+        scrolling += found.over;
+      }
+      expect(scrolling).toBeGreaterThan(0);
+    }, 90_000);
+  }
+});
+
 describe("Version on a phone", () => {
   test("the navigation sheet shows the version at 390 px, the top bar does not", async () => {
     await setViewport(390, 800);
