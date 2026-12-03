@@ -860,6 +860,107 @@ describe("claude account paths", () => {
         expect(JSON.stringify(p)).not.toContain("tok-");
       });
     }
+    test("pinned profile serves from cache within 10 minutes and refreshes afterwards", async () => {
+      let t = NOW.getTime();
+      deps.now = () => new Date(t);
+      await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
+      const gw = createGatewayApp(deps);
+      const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+      let seq = 0;
+      reply = () => Response.json({ account: { uuid: `acct-${++seq}` }, organization: { uuid: "org-a" } });
+      const first = await req();
+      expect(first.status).toBe(200);
+      expect(await first.json()).toEqual({ account: { uuid: "acct-1" }, organization: { uuid: "org-a" } });
+      expect(seen).toHaveLength(1);
+      t += 9 * 60_000;
+      const cached = await req();
+      expect(cached.status).toBe(200);
+      expect(await cached.json()).toEqual({ account: { uuid: "acct-1" }, organization: { uuid: "org-a" } });
+      expect(seen).toHaveLength(1);
+      t += 2 * 60_000;
+      const refreshed = await req();
+      expect(refreshed.status).toBe(200);
+      expect(await refreshed.json()).toEqual({ account: { uuid: "acct-2" }, organization: { uuid: "org-a" } });
+      expect(seen).toHaveLength(2);
+    });
+    test("concurrent pinned profile requests for the same member coalesce into one upstream call", async () => {
+      await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
+      const body = { account: { uuid: "acct-a" }, organization: { uuid: "org-a", organization_type: "claude_max" } };
+      let calls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      deps.fetch = (async () => {
+        calls += 1;
+        await gate;
+        return Response.json(body);
+      }) as unknown as typeof fetch;
+      const gw = createGatewayApp(deps);
+      const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+      const pending = Array.from({ length: 6 }, () => req());
+      await Promise.resolve();
+      release();
+      const responses = await Promise.all(pending);
+      expect(calls).toBe(1);
+      for (const res of responses) {
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual(body);
+      }
+    });
+    for (const failure of ["429", "503", "network"] as const) {
+      test(`pinned profile serves stale cached body within 60 minutes on upstream ${failure}, then synthetic after 60 minutes`, async () => {
+        let t = NOW.getTime();
+        deps.now = () => new Date(t);
+        await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
+        const body = { account: { uuid: "acct-a" }, organization: { uuid: "org-a", organization_type: "claude_pro" } };
+        let fail = false;
+        let calls = 0;
+        deps.fetch = (async () => {
+          calls += 1;
+          if (!fail) return Response.json(body);
+          if (failure === "network") throw new TypeError("connect failed");
+          return new Response("{}", { status: Number(failure) });
+        }) as unknown as typeof fetch;
+        const gw = createGatewayApp(deps);
+        const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+        expect(await (await req()).json()).toEqual(body);
+        expect(calls).toBe(1);
+        fail = true;
+        t += 15 * 60_000;
+        const stale = await req();
+        expect(stale.status).toBe(200);
+        expect(await stale.json()).toEqual(body);
+        expect(calls).toBe(2);
+        t += 50 * 60_000;
+        const synthetic = await req();
+        expect(synthetic.status).toBe(200);
+        const p = (await synthetic.json()) as { account: { email: string }; organization: { uuid: string } };
+        expect(p.account.email).toBe("cl@gateway.invalid");
+        expect(calls).toBe(3);
+      });
+    }
+    test("concurrent pinned usage misses for the same member coalesce into one upstream call", async () => {
+      await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
+      const body = { seven_day: { utilization: 42 }, cedar_ember: { eligible: true, grants: [{ id: "grant-a", resets_left: 1 }] } };
+      let calls = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      deps.fetch = (async () => {
+        calls += 1;
+        await gate;
+        return Response.json(body);
+      }) as unknown as typeof fetch;
+      const gw = createGatewayApp(deps);
+      const req = () => gw.request("http://gw.test/cl/api/oauth/usage?cedar_ember=1", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+      const pending = Array.from({ length: 6 }, () => req());
+      await Promise.resolve();
+      release();
+      const responses = await Promise.all(pending);
+      expect(calls).toBe(1);
+      for (const res of responses) {
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual(body);
+      }
+    });
   });
   test("a pool app's usage with cedar_ember keeps the served windows and merges the chosen member's grants", async () => {
     await addApp("cl", "claude", "anthropic");
