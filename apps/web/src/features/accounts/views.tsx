@@ -1,7 +1,6 @@
 import type * as React from "react";
 import { Link } from "react-router-dom";
 
-import { AutoResetUnsupported } from "@/components/auto-reset-control";
 import { ToolBadge } from "@/components/badges";
 import { EmptyState } from "@/components/page-header";
 import { ProviderLabel } from "@/components/provider-icon";
@@ -16,7 +15,6 @@ import { accountPath } from "@/features/accounts/paths";
 import { PoolAutoReset, PoolMemberRows, PoolSummaryBlock, PoolTitle } from "@/features/accounts/pool-parts";
 import { useAccountRefresh } from "@/features/accounts/refresh-context";
 import { identityGroups, poolSectionsFor, providerSections, type AccountFilters, type PoolSection } from "@/features/accounts/view";
-import { autoResetProviderFor } from "@/lib/auto-reset";
 import type { AutoResetResponse } from "@/types/api";
 
 /** One grid for every card list, so a skeleton and the loaded list have the same columns. */
@@ -90,7 +88,7 @@ function SubHeading({ children }: { children: React.ReactNode }) {
 }
 
 /** Per provider: a section for each provider, with its pools as groups and its other accounts as cards. */
-export function ProviderView({ model, filters, sections, poolState, autoReset, search }: ViewProps) {
+export function ProviderView({ model, filters, sections, poolState, search }: ViewProps) {
   const refresh = useAccountRefresh();
   const list = providerSections(model, filters);
   if (list.length === 0) return <NoMatch />;
@@ -98,7 +96,6 @@ export function ProviderView({ model, filters, sections, poolState, autoReset, s
     <div className="space-y-page">
       {list.map((section) => {
         const members = [...section.pools.flatMap((p) => p.members), ...section.direct, ...section.retired];
-        const view = autoResetProviderFor(autoReset, section.provider);
         return (
           <section key={section.provider} data-slot="provider-section" aria-label={section.provider} className="space-y-3">
             <div className="flex min-h-8 items-center gap-2">
@@ -113,7 +110,6 @@ export function ProviderView({ model, filters, sections, poolState, autoReset, s
                 />
               </div>
             </div>
-            {view && !view.supported ? <AutoResetUnsupported provider={view.provider} reason={view.reason} /> : null}
             {section.pools.map((p) => (
               <PoolGroup key={p.pool.key} section={p} sections={sections} poolState={poolState} search={search} />
             ))}

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { partialLabel, sessionLimitNote, summarisePools } from "../../apps/web/src/lib/pool-usage.ts";
-import { creditsNote } from "../../apps/web/src/lib/credits-note.ts";
+import { creditsNote, geminiCreditsLabel, visibleOverage } from "../../apps/web/src/lib/credits-note.ts";
 import type { GatewayIdentityUsage, GatewayPeriod, PoolRef, ToolLimitResult, UsageResult } from "../../apps/web/src/types/api.ts";
 
 const id = (name: string) => ({ name, label: name, configDir: "SYNTHETIC_FIXTURE_dir" });
@@ -170,9 +170,17 @@ describe("codex pool members: reset time and credits", () => {
 
   test("credits notes never claim they are used", () => {
     expect(creditsNote({ enabled: true, available: true, label: "credits 12" })).toBe("Credits: available (not used: the gateway stops at 100%)");
-    expect(creditsNote({ enabled: false, available: false, label: "no credits" })).toBe("Credits: none");
-    expect(creditsNote({ enabled: true, available: false, label: "credits 0" })).toBe("Credits: none left");
+    expect(creditsNote({ enabled: false, available: false, label: "no credits" })).toBeUndefined();
+    expect(creditsNote({ enabled: true, available: false, label: "credits 0" })).toBeUndefined();
     expect(creditsNote(undefined)).toBeUndefined();
+    // Owner rule: no line for a credit type the account does not have.
+    expect(geminiCreditsLabel({ enabled: false, available: false, label: "credits 0" })).toBeUndefined();
+    expect(geminiCreditsLabel({ enabled: true, available: false, label: "credits 0" })).toBeUndefined();
+    expect(geminiCreditsLabel({ enabled: true, available: true, label: "credits 12" })).toBe("credits 12");
+    expect(visibleOverage({ active: false, label: "subscription only", spentUsd: 0 })).toBeUndefined();
+    expect(visibleOverage({ active: false, label: "out of extra usage" })).toBeUndefined();
+    expect(visibleOverage({ active: true, label: "using extra usage" })?.label).toBe("using extra usage");
+    expect(visibleOverage({ active: false, label: "spent", spentUsd: 3 })?.label).toBe("spent");
   });
 });
 

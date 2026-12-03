@@ -89,12 +89,3 @@ export function AutoResetMemberClaim({ claim }: { claim: AutoResetLastClaim }) {
     </p>
   );
 }
-
-/** Shown for a provider that has no reset credit or grant API. It has no toggle. */
-export function AutoResetUnsupported({ provider, reason }: { provider: string; reason: string }) {
-  return (
-    <p className="break-words text-xs text-muted-foreground" data-testid={`auto-reset-unsupported-${provider}`}>
-      Automatic reset: not supported. {reason}
-    </p>
-  );
-}

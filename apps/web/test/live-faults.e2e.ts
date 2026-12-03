@@ -21,6 +21,9 @@ const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? tmpdir();
 const POOL = "SYNTHETIC_FIXTURE-pool";
 const MEMBERS = ["SYNTHETIC_FIXTURE-source-account", "SYNTHETIC_FIXTURE-second-account-with-a-long-name", "SYNTHETIC_FIXTURE-third", "SYNTHETIC_FIXTURE-fourth-account"];
 const RESET_AT = Date.now() + 2 * 86_400_000;
+// A Codex pool whose accounts hold no credit, and a Claude account with no grant and no overage: none of them may show a reset line.
+const CODEX_POOL = "SYNTHETIC_FIXTURE-codex-pool";
+const CODEX_MEMBERS = ["SYNTHETIC_FIXTURE-codex-one", "SYNTHETIC_FIXTURE-codex-two"];
 const LIMITS = {
   cached: false,
   fetchedAt: new Date().toISOString(),
@@ -30,12 +33,22 @@ const LIMITS = {
       { label: "week (all)", category: "week", usedPercent: 40 + i * 10, resetsAtMs: RESET_AT },
       { label: "week (Fable)", category: "week", usedPercent: 20 + i * 10, resetsAtMs: RESET_AT },
     ],
-  })),
+    overage: { active: false, label: "subscription only", spentUsd: 0 },
+    manualReset: { availableCount: 0, grants: [], cooldownUntil: new Date(Date.now() - 3_600_000).toISOString() },
+  })).concat(CODEX_MEMBERS.map((name, i) => ({
+    toolName: "codex", provider: "openai", identity: { name, label: "Synthetic identity", configDir: "synthetic" }, status: "live", plan: "Go",
+    windows: [{ label: "week", category: "week", usedPercent: 30 + i * 10, resetsAtMs: RESET_AT }],
+    extraUsage: { enabled: false, available: false, label: "no credits" },
+    manualReset: { availableCount: 0 },
+  }))),
 };
 const POOLS = {
   todayKey: "2026-11-25",
   weekStartKey: "2026-11-19",
-  pools: [{ tool: "claude", name: POOL, active: MEMBERS[0], members: MEMBERS.map((name) => ({ name, allowed: true })) }],
+  pools: [
+    { tool: "claude", name: POOL, active: MEMBERS[0], members: MEMBERS.map((name) => ({ name, allowed: true })) },
+    { tool: "codex", name: CODEX_POOL, active: CODEX_MEMBERS[0], members: CODEX_MEMBERS.map((name) => ({ name, allowed: true })) },
+  ],
   gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } },
 };
 const HOUR = 3_600_000;
@@ -96,7 +109,9 @@ async function freePort(): Promise<number> {
 const setViewport = (width: number, height: number) => page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 600 });
 async function open(route: string, ready: string): Promise<void> {
   await page.send("Page.navigate", { url: `${base}${route}` });
-  await waitFor(`${route} to render`, 20_000, () => page.eval<boolean>(ready));
+  await waitFor(`${route} to render`, 20_000, () => page.eval<boolean>(ready)).catch(async (e) => {
+    throw new Error(`${e.message}: ${(await page.eval<string>("document.querySelector('main')?.innerText ?? '(no main)'")).slice(0, 900)}`);
+  });
   await sleep(300);
 }
 async function shot(name: string): Promise<void> {
@@ -248,6 +263,38 @@ describe("Identities page", () => {
       }
       await shot(`d9-3-${width}.png`);
     }, 60_000);
+  }
+});
+
+// Owner rule (2 Dec 2026): no reset, credit, claim, cooldown or overage line for a type that the pool or account does not have.
+const NO_ZERO_LINE = [
+  /credits?: none/i, /none left/i, /no credits/i, /out of extra usage/i, /subscription only/i, /overage:/i, /reset credits? \(0\)/i,
+  /not supported/i, /last (claim|automatic reset)/i, /cooling down/i, /\bnever\b/i, /used up/i, /0 left/i,
+];
+describe("zero reset lines", () => {
+  const views = [`/identities?view=provider`, `/identities?view=identity`, `/identities?view=pools`, `/identities?view=pools&provider=codex`];
+  for (const width of [390, 1440]) {
+    for (const route of views) {
+      test(`${route} shows no zero reset line (${width}px)`, async () => {
+        await setViewport(width, 900);
+        await open(route, route.includes("pools") ? `document.querySelector('main').innerText.includes('${CODEX_POOL}')` : MAIN_READY + " && !!document.querySelector('main [data-key]')");
+        await sleep(500);
+        const text = await page.eval<string>("document.querySelector('main').innerText");
+        for (const re of NO_ZERO_LINE) expect(text, `${route} ${re}`).not.toMatch(re);
+        // A real limit window keeps its own countdown.
+        expect(text).toMatch(/\bin \d+[dhm]/);
+        if (route.endsWith("pools")) await shot(`d11-pools-no-credits-${width}.png`);
+      }, 60_000);
+    }
+    test(`the pool panel and an account detail show no zero reset line (${width}px)`, async () => {
+      await setViewport(width, 900);
+      for (const route of [`/identities/pools/codex/${CODEX_POOL}`, `/identities/pools/claude/${POOL}`, `/identities/codex/${CODEX_MEMBERS[0]}`, `/identities/claude/${MEMBERS[0]}`]) {
+        await open(route, "!!document.querySelector('[data-slot=pool-detail], [data-slot=sheet-content], main [data-key]')");
+        await sleep(600);
+        const text = await page.eval<string>("document.body.innerText");
+        for (const re of NO_ZERO_LINE) expect(text, `${route} ${re}`).not.toMatch(re);
+      }
+    }, 90_000);
   }
 });
 

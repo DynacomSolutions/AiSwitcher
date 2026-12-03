@@ -318,6 +318,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
     information stay: a listed credit whose expiry passed, a stale list (flagged), a future cooldown. A failed read is an honest row of its
     own, not a reset line. The automatic reset control of a pool shows "Last claim" only when the pool made a claim. A limit window's own
     "resets in" countdown stays: the window exists. Do not add a reset line outside this function.
+    The same rule covers the other zero lines (3 Dec 2026): `creditsNote` and `geminiCreditsLabel` (`lib/credits-note.ts`) give a note only
+    while credits are on and left ("Credits: none" and "none left" are gone), `visibleOverage` drops an overage with nothing spent that is not
+    in use ("subscription only", "out of extra usage"), and a provider without automatic reset shows no "not supported" line. The e2e
+    `zero reset lines` (`test/live-faults.e2e.ts`) checks the DOM text of the three views, the pool panel and the detail.
   - Detail routes are path segments (history push): `/identities/<provider>/<identity>` and `/identities/pools/<provider>/<pool>`. A wide
     screen shows a side sheet over the list, a phone shows a page, from the same route (`identities/*` is one route, so the list stays mounted).
     The pool detail holds the reset review (`?reset=1`).
