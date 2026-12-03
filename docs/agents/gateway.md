@@ -2660,27 +2660,25 @@ mix the two. Both encrypt parts with the same age handling (the `age-encryption`
 
 ### The shipper (`ais gateway transcript-ship`)
 
-One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on every node. Same binary as the gateway.
+Its own DaemonSet `ais-transcript-ship` in namespace `dev`, one pod per agent node. Same AIS image as the gateway. The gateway pods do not change.
+Owner decision (3 Dec 2026): not a container in the gateway pod, because a second container that crashes or restarts makes the whole gateway pod
+NotReady (with or without a readiness probe) and can take a gateway out of service.
 
 **Where the shipper runs (checked 3 Dec 2026 on the live objects).** The agent pods (namespace `agents`, container `agent`) write their
 transcripts under the folder `.data/_host/identities/<tool>/<identity>` of the repositories root of THEIR node (a `hostPath` of that root,
 mounted by `subPath`, for example `claude/<identity>` and `claude/<identity>.projects/<project-key>`). The `gateway` container of the
-`ais-gateway-node` DaemonSet has an `emptyDir` named `home` (1 Gi) and no host path, so it cannot see any transcript. The DaemonSet runs on
-every node that runs agent pods (6 of 6), so the shipper container goes there, with a read-only `hostPath` mount of the identities folder at
-`AIS_TRANSCRIPT_ROOT`. A shipper in the agent pods would not work: a pod ends with its run, and files that it wrote after the last pass would be
-lost. Without the container the archive stays empty (`/api/transcripts/status` shows `nodes: []`) and a cluster console has no sessions to show.
-The `.cluster` change (owner decision 3 Dec 2026, "shipper plus store"):
+`ais-gateway-node` DaemonSet has an `emptyDir` and no host path, so it cannot see any transcript. So the shipper pod mounts the identities
+folder of its node read-only at `AIS_TRANSCRIPT_ROOT`. A shipper in the agent pods would not work: a pod ends with its run, and files that it
+wrote after the last pass would be lost. Without the shipper the archive stays empty (`/api/transcripts/status` shows `nodes: []`) and a
+cluster console has no sessions to show.
 
-- Container `transcript-ship` in `ais/k8s/gateway-daemonset.yaml`, same image (same digest) as `gateway`, command `ais gateway transcript-ship`.
-- Volume `agent-identities`: `hostPath` `<repositories root>/.data/_host/identities`, type `DirectoryOrCreate` (a missing folder must never keep
-  the whole gateway pod in `ContainerCreating`; an empty root only raises `ais_transcript_root_empty`). Mount at `/agent-identities`,
-  `readOnly: true`, `recursiveReadOnly: Enabled`. Both containers run as uid 1000, the owner of those folders.
-- Env: `AIS_TRANSCRIPT_ROOT=/agent-identities`, `AIS_TRANSCRIPT_NODE` from `spec.nodeName`, `AIS_TRANSCRIPT_STORE_URL` and `AIS_TRANSCRIPT_BUCKET` as the
-  console sets them, `AIS_GATEWAY_DATABASE_URL` from the same Secret as the gateway, `AIS_TRANSCRIPT_AGE_RECIPIENT` (the public half of the sessions age
-  identity, not a secret), `AIS_TRANSCRIPT_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_SECRET_ACCESS_KEY` from a new sealed Secret with a write key for that bucket.
-- Resources: requests 20m CPU and 256 Mi, limits 200m CPU and 512 Mi. Port `9464` (`/healthz`, `/metrics`), liveness `httpGet /healthz` (period 30 s,
-  failure threshold 6), no readiness probe, no `terminationGracePeriodSeconds` change. The vmagent job scrapes the port. Add the alerts below.
-- The console deployment needs no change: it already holds the read settings. A cluster console ignores `AIS_SESSIONS_SOURCE`.
+Shipper settings (set in `.cluster`, not here):
+
+- The mount is a read-only `hostPath` of the node identities folder. A cluster console ignores `AIS_SESSIONS_SOURCE`.
+- The load has no byte-rate limit. It is bounded by `AIS_TRANSCRIPT_CONCURRENCY` (cluster value 2), nice and idle IO class, and the container CPU limit.
+- Parts are always gzip compressed and then age encrypted before upload.
+- The console must read the same bucket that the shipper writes (the transcript bucket). The console deployment needs no other change.
+- Port `9464` serves `/healthz` and `/metrics`. Add the alerts below.
 
 - Read only, and symlink safe (`safe-open.ts`). The listing uses `lstat` and never lists a symlink. The open uses
   `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (no write, no symlink at the last name, no hang on a FIFO), then `fstat` on the open descriptor: it must
@@ -2762,8 +2760,7 @@ The `.cluster` change (owner decision 3 Dec 2026, "shipper plus store"):
   file done, every pass start and end, and every start step attempt counts as progress, so a long import is not "stuck"). Nothing else fails it.
   A store or Postgres outage never fails it: a restart cannot fix a dependency, and a restart loop would hide it. A call to the store or Postgres
   has its own time limit, so a hung dependency is an error and not a stuck loop.
-- **No `readinessProbe` on this container.** A NotReady extra container takes the whole gateway pod out of every Service on every node. The
-  shipper serves no traffic, so it needs no readiness. Do not add one.
+- **No `readinessProbe`.** The shipper serves no traffic, so it needs no readiness. It runs in its own pod, so a crash never touches a gateway.
 - The start steps (the migrations) run inside the loop, after the listener is up, and retry with a back-off (2 s, doubling, at most 60 s) with
   a 90 s limit for each attempt. A database that is down at start never ends the process.
 - `GET /metrics` (Prometheus text, label `node`): `ais_transcript_files_pending`, `ais_transcript_bytes_pending`,

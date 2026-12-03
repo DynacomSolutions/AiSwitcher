@@ -134,7 +134,7 @@ export function TranscriptArchivePanel({ tool, identity, days, match, cluster = 
         {/* While the archive answers, the empty line holds the height of its "no sessions" sentence. */}
         {(query.data && rows.length === 0) || query.isPending ? (
           <p className={cluster ? "min-h-10 text-xs text-muted-foreground md:min-h-4" : "min-h-4 text-xs text-muted-foreground"} data-slot="archive-empty">
-            {noShipper ? "No agent node has shipped transcripts yet. The shipper runs in the gateway pods of the agent nodes." : query.data ? "No archived sessions in this window yet." : ""}
+            {noShipper ? "No agent node has shipped transcripts yet. The shipper runs on the agent nodes." : query.data ? "No archived sessions in this window yet." : ""}
           </p>
         ) : null}
         <ul className="divide-y text-xs">

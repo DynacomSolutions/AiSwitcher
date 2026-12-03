@@ -8,7 +8,7 @@ import { HttpError } from "./types.ts";
 /**
  * The Sessions routes of a cluster console (owner decision, 3 Dec 2026). A pod has no transcript files of its own: agent pods
  * write them on their own nodes. So there the routes read the transcript archive (Postgres index plus object store, filled by
- * the shipper container of the gateway DaemonSet) and never scan a folder. A host install keeps the file readers.
+ * the `ais-transcript-ship` DaemonSet) and never scan a folder. A host install keeps the file readers.
  *
  * The switch is the one that already marks a gateway-only console (`isGatewayOnlyConsole`: `KUBERNETES_SERVICE_HOST` set, or
  * `AIS_USAGE_COLLECTOR_MODE=gateway`). Every read has a deadline of a few seconds. A store with no data is an honest
@@ -24,7 +24,7 @@ export function sessionsSourceOf(env: NodeJS.ProcessEnv = process.env): Sessions
 
 /** The reason the store has no sessions, from the nodes that reported. Null when at least one node reported. */
 function noDataReason(nodes: number): string | null {
-  return nodes === 0 ? "no transcript shipper has reported yet (the shipper runs in the gateway pods of the agent nodes)" : null;
+  return nodes === 0 ? "no transcript shipper has reported yet (the shipper is the ais-transcript-ship DaemonSet, one pod per agent node)" : null;
 }
 
 /** The newest 1000 sessions of the window: the console never lists the whole archive. */

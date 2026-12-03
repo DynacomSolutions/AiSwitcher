@@ -136,7 +136,7 @@ export const HELP: Record<string, HelpNode> = {
       ),
       "transcript-ship": sub(
         "ais gateway transcript-ship",
-        "Run the transcript shipper (extra container of the ais-gateway-node DaemonSet). Reads the agent identity folders under AIS_TRANSCRIPT_ROOT read-only and ships every transcript, live and history, as append-only gzip parts to the HoardDB object store (AIS_TRANSCRIPT_STORE_URL, AIS_TRANSCRIPT_BUCKET, AIS_TRANSCRIPT_ACCESS_KEY_ID, AIS_TRANSCRIPT_SECRET_ACCESS_KEY), with an index in the gateway Postgres (AIS_GATEWAY_DATABASE_URL). AIS_TRANSCRIPT_NODE names the node. Serves GET /healthz and GET /metrics on AIS_TRANSCRIPT_HEALTH_PORT (default 9464). Never writes, renames or deletes a local file. Runs until SIGTERM",
+        "Run the transcript shipper (its own DaemonSet, ais-transcript-ship). Reads the agent identity folders under AIS_TRANSCRIPT_ROOT read-only and ships every transcript, live and history, as append-only gzip parts to the HoardDB object store (AIS_TRANSCRIPT_STORE_URL, AIS_TRANSCRIPT_BUCKET, AIS_TRANSCRIPT_ACCESS_KEY_ID, AIS_TRANSCRIPT_SECRET_ACCESS_KEY), with an index in the gateway Postgres (AIS_GATEWAY_DATABASE_URL). AIS_TRANSCRIPT_NODE names the node. Serves GET /healthz and GET /metrics on AIS_TRANSCRIPT_HEALTH_PORT (default 9464). Never writes, renames or deletes a local file. Runs until SIGTERM",
       ),
       "favourites-token": sub(
         "ais gateway favourites-token",

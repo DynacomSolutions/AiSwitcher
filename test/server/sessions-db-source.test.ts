@@ -323,6 +323,13 @@ describe("source selection", () => {
     expect(m.render().join("\n")).toContain('ais_console_sessions_source{source="db"} 1');
     resetAnnouncedForTest();
   });
+  test("a cluster console logs that sessions come from the transcript archive", async () => {
+    resetAnnouncedForTest();
+    const lines: string[] = [];
+    await announceSessionsSource({ KUBERNETES_SERVICE_HOST: "synthetic-host", AIS_SESSIONS_SOURCE: "auto" }, (l) => lines.push(l));
+    expect(lines).toEqual(["sessions: reading the transcript archive (cluster console)"]);
+    resetAnnouncedForTest();
+  });
   test("reader settings parse with caps", () => {
     expect(sessionsReaderConfigFromEnv({})).toBeUndefined();
     const cfg = sessionsReaderConfigFromEnv({ ...settings, AIS_SESSIONS_READ_WINDOW_BYTES: "999999999999", AIS_SESSIONS_PART_CACHE_BYTES: "0" })!;

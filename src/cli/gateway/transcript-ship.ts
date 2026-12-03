@@ -8,7 +8,7 @@ import { runShipper } from "../../gateway/transcripts/serve.ts";
 import { TranscriptShipper } from "../../gateway/transcripts/shipper.ts";
 
 /**
- * `ais gateway transcript-ship`: the transcript shipper, run as an extra container of the node DaemonSet. Settings are in
+ * `ais gateway transcript-ship`: the transcript shipper, run as its own DaemonSet (`ais-transcript-ship`), one pod per node. Settings are in
  * the environment (docs/agents/gateway.md, "Transcript archive"). Runs until SIGTERM or SIGINT.
  */
 export async function runTranscriptShipCommand(): Promise<void> {

@@ -1,4 +1,5 @@
 import { S3PartSource, type PartSource } from "../../gateway/sessions/part-reader.ts";
+import { isGatewayOnlyConsole } from "../pools-usage.ts";
 import { SessionStore } from "../../gateway/sessions/session-store.ts";
 import { missingReaderSettings, sessionsReaderConfigFromEnv, sessionsSourceMode, SESSIONS_SOURCE_ENV, type SessionsReaderConfig, type SessionsSourceMode } from "./config.ts";
 import { SessionsDbSource, type SessionsReadStore } from "./db-source.ts";
@@ -122,6 +123,11 @@ export async function announceSessionsSource(
   const metrics = deps.metrics ?? sessionsReaderMetrics;
   if (announced) return metrics.chosenSource() ?? "files";
   announced = true;
+  if (isGatewayOnlyConsole(env)) {
+    // A cluster console reads the transcript archive, never files or the session store (see `sessions-store.ts`).
+    log("sessions: reading the transcript archive (cluster console)");
+    return "files";
+  }
   let used: "files" | "db" = "files";
   let line: string;
   try {

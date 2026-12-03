@@ -1230,7 +1230,7 @@ decoded by walking the host filesystem; a folder that no longer exists keeps
 - `store` (a cluster console, the same switch as `gatewayOnly`: `KUBERNETES_SERVICE_HOST` set, or `AIS_USAGE_COLLECTOR_MODE=gateway`):
   the transcript archive (Postgres index and object store, see "Transcript archive"). The routes never scan a folder. Each read has a
   deadline of 6 s (12 s for a transcript) and a 4 s Postgres statement timeout. Agent pods write their transcripts on their own nodes, and
-  the shipper in the gateway pods moves them into the archive.
+  the shipper (the `ais-transcript-ship` DaemonSet) moves them into the archive.
   - `GET /api/sessions/tree` answers the tree envelope (below) built from the archive index, newest 1000 sessions of the window, with
     `source: "store"`, `available` and, when false, `reason`. No data is `200` with `available: false`, never a 500. `reason` says
     "no transcript shipper has reported yet" when no node reported, the missing settings when the archive is not configured, or that the
