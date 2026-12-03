@@ -54,6 +54,7 @@ export function AppRoutes() {
         <Route path="limits/*" element={<LegacyRedirect />} />
         <Route path="auth" element={<LegacyRedirect />} />
         <Route path="local-models/*" element={<Navigate to="/" replace />} />
+        <Route path="herdr/*" element={<Navigate to="/" replace />} />
         <Route path="models/:id?" element={page(<ModelsPage />)} />
         <Route path="pricing" element={page(<PricingPage />)} />
         <Route path="logs" element={page(<LogsIndexRedirect />)} />

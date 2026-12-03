@@ -8,6 +8,7 @@ import {
   formatTokenRate,
   hasPricingFilters,
   nextSortState,
+  providerChipCounts,
   providerDisplayLabel,
   readPricingQuery,
   withPricingQuery,
@@ -179,5 +180,14 @@ describe("pricing used models filter", () => {
     expect(effectiveUsedOnly({ usedOnly: true }, false)).toBe(false);
     expect(effectiveUsedOnly({ usedOnly: true }, true)).toBe(true);
     expect(effectiveUsedOnly({ usedOnly: false }, true)).toBe(false);
+  });
+
+  test("chip counts follow the used-only view: All equals the rows the table shows and the provider chips sum to it", () => {
+    for (const usedOnly of [true, false]) {
+      const { all, byProvider } = providerChipCounts(SAMPLE_ROWS, usedOnly);
+      expect(all).toBe(applyUsedFilter(SAMPLE_ROWS, usedOnly).length);
+      expect([...byProvider.values()].reduce((n, c) => n + c, 0)).toBe(all);
+    }
+    expect(providerChipCounts(SAMPLE_ROWS, true).all).toBeLessThan(providerChipCounts(SAMPLE_ROWS, false).all);
   });
 });

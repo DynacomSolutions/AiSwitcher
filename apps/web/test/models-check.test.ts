@@ -29,8 +29,8 @@ describe("models filters in the URL", () => {
 
   test("the URL alone reproduces the view and writes back in one sorted order", () => {
     const f = read("app=zai-eps-anthropic&diff=1&provider=zai,codex");
-    expect(f).toEqual({ provider: ["zai", "codex"], diff: true, app: ["zai-eps-anthropic"] });
-    expect(write(f)).toBe("app=zai-eps-anthropic&diff=1&provider=zai%2Ccodex");
+    expect(f).toEqual({ provider: ["codex", "zai"], diff: true, app: ["zai-eps-anthropic"] });
+    expect(write(f)).toBe("app=zai-eps-anthropic&diff=1&provider=codex%2Czai");
     expect(read(write(f))).toEqual(f);
   });
 

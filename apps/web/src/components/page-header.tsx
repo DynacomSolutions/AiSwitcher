@@ -8,12 +8,15 @@ export function PageHeader({
   title,
   description,
   updatedAt,
+  reserveUpdated,
   actions,
   className,
 }: {
   title: string;
   description?: string;
   updatedAt?: number;
+  /** Hold the place of "Updated ..." until the first answer. For a page whose data arrives after the first paint. */
+  reserveUpdated?: boolean;
   actions?: React.ReactNode;
   className?: string;
 }) {
@@ -26,7 +29,7 @@ export function PageHeader({
         ) : null}
       </div>
       <div className="flex max-w-full flex-wrap items-center gap-x-3 gap-y-2">
-        <UpdatedAgo updatedAt={updatedAt} />
+        <UpdatedAgo updatedAt={updatedAt} reserve={reserveUpdated === true} />
         {actions}
       </div>
     </div>

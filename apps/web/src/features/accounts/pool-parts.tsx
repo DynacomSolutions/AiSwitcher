@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 
 import { AccountWarnings } from "@/components/account-line";
-import { AutoResetControl, AutoResetUnsupported } from "@/components/auto-reset-control";
+import { AutoResetControl } from "@/components/auto-reset-control";
 import { ResetCountdown } from "@/components/reset-countdown";
 import { ResetLogLink } from "@/components/reset-log-link";
 import { Badge } from "@/components/ui/badge";
@@ -55,11 +55,11 @@ function memberTokens(p: MemberPeriod): string {
   return formatTokens(p.native.tokens + p.gateway.tokens);
 }
 
-/** The control for a pool of a provider with a reset API, or the not-supported note for a provider without one. */
+/** The control for a pool of a provider with a reset API, or nothing for a provider without one (no reset line for a type the provider lacks). */
 export function PoolAutoReset({ pool }: { pool: PoolModel }) {
   const view = pool.autoResetView;
   if (!view) return null;
-  if (!view.supported) return <AutoResetUnsupported provider={view.provider} reason={view.reason} />;
+  if (!view.supported) return null;
   return pool.autoReset ? <AutoResetControl provider={view.provider} setting={pool.autoReset} /> : null;
 }
 

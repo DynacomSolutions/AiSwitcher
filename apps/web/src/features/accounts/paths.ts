@@ -2,6 +2,9 @@
 
 export const IDENTITIES_PATH = "/identities";
 
+/** The sort values of the Identities page (`ACCOUNT_SORTS` in `url.ts`, repeated here so this file stays free of imports). */
+const PAGE_SORTS = ["name", "attention", "usage", "expires", "reset"] as const;
+
 /** Where one account opens: `/identities/<provider>/<identity>`. */
 export function accountPath(provider: string, name: string): string {
   return `${IDENTITIES_PATH}/${encodeURIComponent(provider)}/${encodeURIComponent(name)}`;
@@ -48,6 +51,11 @@ export const toolForProvider = (provider: string): string => LEGACY_PROVIDER[pro
 /** The sort keys of the old Auth page that still have a meaning here. */
 const LEGACY_SORT: Record<string, string> = { tool: "name", identity: "name", state: "attention", expires: "expires" };
 
+/** The sort of an old link as the Identities page writes it: an old Auth key is mapped, a page value stays, an unknown value goes. */
+function sortOf(raw: string | null): string | undefined {
+  return LEGACY_SORT[raw ?? ""] ?? ((PAGE_SORTS as readonly string[]).includes(raw ?? "") ? raw! : undefined);
+}
+
 /**
  * Where an old link goes. Returns null for a path the redirect does not own.
  * `/limits` and `/auth` become `/identities`; `/limits/<provider>` becomes `/identities?provider=<tool>`;
@@ -67,7 +75,7 @@ export function legacyRedirect(pathname: string, search: string): string | null 
   if (parts[0] === "auth" && parts.length === 1) {
     // The old Auth page called its filters `tool` and `state` (all, attention, ok).
     const state = params.get("state");
-    const sort = LEGACY_SORT[params.get("sort") ?? ""];
+    const sort = sortOf(params.get("sort"));
     return finish(IDENTITIES_PATH, (k) => k === "q", {
       ...(params.get("tool") ? { provider: params.get("tool")! } : {}),
       ...(state === "attention" ? { status: "attention" } : state === "ok" ? { status: "ok" } : {}),
@@ -75,12 +83,13 @@ export function legacyRedirect(pathname: string, search: string): string | null 
     });
   }
   if (parts[0] !== "limits") return null;
-  if (parts.length === 1) return finish(IDENTITIES_PATH, (k) => k === "q");
+  const keepSort = (k: string) => k === "q" || (k === "sort" && sortOf(params.get("sort")) !== undefined);
+  if (parts.length === 1) return finish(IDENTITIES_PATH, keepSort);
   if (parts[1] === "pools" && parts.length === 4) return finish(`${IDENTITIES_PATH}/pools/${parts[2]}/${parts[3]}`, (k) => k === "reset");
   if (parts.length === 2) {
     const tab = decode(parts[1]!) ?? "";
-    if (tab === "overview") return finish(IDENTITIES_PATH, (k) => k === "q");
-    return finish(IDENTITIES_PATH, (k) => k === "q", { provider: LEGACY_PROVIDER[tab] ?? tab });
+    if (tab === "overview") return finish(IDENTITIES_PATH, keepSort);
+    return finish(IDENTITIES_PATH, keepSort, { provider: LEGACY_PROVIDER[tab] ?? tab });
   }
   return finish(IDENTITIES_PATH, () => false);
 }

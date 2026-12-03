@@ -19,7 +19,7 @@ import { useAccountRefresh } from "@/features/accounts/refresh-context";
 import { ResetCreditsDetail } from "@/features/accounts/reset-credits";
 import { visibleResetLines } from "@/features/accounts/reset-lines";
 import { supportsFix } from "@/lib/api";
-import { creditsNote } from "@/lib/credits-note";
+import { creditsNote, geminiCreditsLabel, visibleOverage } from "@/lib/credits-note";
 import { relTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { ToolLimitResult, ToolName } from "@/types/api";
@@ -145,17 +145,17 @@ function LimitBlock({ result }: { result: ToolLimitResult }) {
       {!gemini && result.windows.length === 0 && !unavailable ? (
         <p className="text-sm text-muted-foreground">This tool reported no quota windows.</p>
       ) : null}
-      {result.overage ? <OverageBlock overage={result.overage} /> : null}
-      {result.toolName === "codex" && !unavailable && result.extraUsage ? (
+      {visibleOverage(result.overage) ? <OverageBlock overage={result.overage!} /> : null}
+      {result.toolName === "codex" && !unavailable && creditsNote(result.extraUsage) ? (
         <div className="flex items-start gap-2 text-xs text-muted-foreground">
           <CreditCard aria-hidden className="mt-0.5 size-3.5 shrink-0" />
           <span>{creditsNote(result.extraUsage)}</span>
         </div>
       ) : null}
-      {gemini && !unavailable && result.extraUsage ? (
+      {gemini && !unavailable && geminiCreditsLabel(result.extraUsage) ? (
         <div className="flex items-start gap-2 text-xs text-muted-foreground" data-slot="gemini-credits">
           <CreditCard aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-          <span>{result.extraUsage.label}</span>
+          <span>{geminiCreditsLabel(result.extraUsage)}</span>
         </div>
       ) : null}
       {result.holds?.length ? <HoldList holds={result.holds} /> : null}
@@ -242,9 +242,9 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
   const unavailable = result.status === "unavailable" || result.status === "pending";
   const cachedError = result.status === "cached" && result.error ? result.error : null;
   const note = result.note && !unavailable ? result.note : null;
-  const codexExtra = result.toolName === "codex" && !unavailable && result.extraUsage ? result.extraUsage : null;
-  const geminiExtra = result.toolName === "gemini" && !unavailable && result.extraUsage ? result.extraUsage : null;
-  const overage = result.overage ?? null;
+  const codexExtra = result.toolName === "codex" && !unavailable && creditsNote(result.extraUsage) ? result.extraUsage : null;
+  const geminiExtra = result.toolName === "gemini" && !unavailable && geminiCreditsLabel(result.extraUsage) ? result.extraUsage : null;
+  const overage = visibleOverage(result.overage) ?? null;
   const holds = result.holds?.length ? result.holds : null;
   if (!cachedError && !note && !overage && !codexExtra && !geminiExtra && !holds) return null;
   return (

@@ -42,7 +42,7 @@ export function ModelsPage() {
 const PROVIDER_OPTIONS = MODELS_PROVIDERS.map((p) => ({ value: p, label: MODELS_PROVIDER_LABELS[p] }));
 
 function useFilters() {
-  const [filters, update] = useUrlState(MODELS_SCHEMA);
+  const [filters, update] = useUrlState(MODELS_SCHEMA, { canonical: true });
   const set = (patch: Partial<ModelsFilters>) => update(patch);
   const clear = () => update({ provider: [], diff: false, app: [] });
   return { filters, set, clear };

@@ -17,10 +17,10 @@ describe("pool page reset view", () => {
 
   test.each(["unsupported", "no_credit", "below_threshold"] as const)("hides the button for %s and drops ?reset=1", (availability) => {
     expect(poolResetView(input({ review: review(availability) }))).toEqual({
-      canReview: false, dialogOpen: false, dropParam: false, note: "No reset is available for this pool.",
+      canReview: false, dialogOpen: false, dropParam: false, note: undefined,
     });
     expect(poolResetView(input({ review: review(availability), requested: true }))).toEqual({
-      canReview: false, dialogOpen: false, dropParam: true, note: "No reset is available for this pool.",
+      canReview: false, dialogOpen: false, dropParam: true, note: undefined,
     });
   });
 

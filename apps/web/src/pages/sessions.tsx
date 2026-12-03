@@ -286,7 +286,7 @@ export function SessionsPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const routeLocation = useLocation();
-  const [raw, update] = useUrlState(SESSIONS_SCHEMA);
+  const [raw, update] = useUrlState(SESSIONS_SCHEMA, { canonical: true });
   const state = useMemo(() => normaliseSessions(raw), [raw]);
   const { tree: accounts } = useAccountTree();
 
@@ -389,6 +389,7 @@ export function SessionsPage() {
         title="Sessions"
         description="Agent sessions of every node from the gateway, then the session trees of transcripts on this node. Click a session to read its chat."
         updatedAt={gatewayQuery.dataUpdatedAt || treeQuery.dataUpdatedAt}
+        reserveUpdated
       />
 
       <FilterBar

@@ -42,6 +42,26 @@ const LEDGER: SessionUsage[] = [
 ];
 const view = (sessions: SessionUsage[], over: Partial<GatewaySessionsView> = {}): GatewaySessionsView => ({ configured: true, sessions, ...over });
 
+describe("the truncated flag follows the view, not the whole window", () => {
+  // The admin cut its list: the kept prefix reaches back 3 hours. A cut hides only sessions older than that.
+  const cut = view([session(ID_A, "claude", "agents-claude", "alice", 2), session(ID_B, "codex", "agents-codex", "carol", 180)], { truncated: true });
+  test("Active only (the last 10 minutes) is complete: the kept list reaches back past it", () => {
+    expect(summariseGatewaySessions(cut, NOW, { days: 7, active: true }).truncated).toBe(false);
+  });
+  test("a window that reaches past the oldest kept session stays flagged", () => {
+    expect(summariseGatewaySessions(cut, NOW, { days: 7 }).truncated).toBe(true);
+    expect(summariseGatewaySessions(cut, NOW, { days: 7, provider: "codex" }).truncated).toBe(true);
+  });
+  test("a window that ends inside the kept list is complete", () => {
+    expect(summariseGatewaySessions(view(cut.sessions, { truncated: true }), NOW, { days: 1 }).truncated).toBe(true);
+    const wide = view([session(ID_A, "claude", "agents-claude", "alice", 2), session(ID_B, "codex", "agents-codex", "carol", 60 * 30)], { truncated: true });
+    expect(summariseGatewaySessions(wide, NOW, { days: 1 }).truncated).toBe(false);
+  });
+  test("an uncut list is never flagged", () => {
+    expect(summariseGatewaySessions(view(cut.sessions), NOW, { days: 7, active: true }).truncated).toBe(false);
+  });
+});
+
 describe("Sessions list from the gateway ledger", () => {
   test("lists active and historical sessions of every app, newest request first, with start, last request and request count", () => {
     const dto = summariseGatewaySessions(view(LEDGER), NOW, { days: 7 });

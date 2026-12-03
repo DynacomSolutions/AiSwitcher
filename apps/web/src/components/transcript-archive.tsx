@@ -123,12 +123,13 @@ export function TranscriptArchivePanel({ tool, identity, days, match }: { tool: 
       <CardHeader className="space-y-2 pb-2">
         <h2 className="text-sm font-semibold">Archive: all nodes, past and live</h2>
         <p className="text-xs text-muted-foreground">Sessions shipped from every agent node to the object store. Cost is an estimate from the gateway ledger.</p>
-        <div className="space-y-1">{query.data?.nodes.map((n) => <NodeProgress key={n.node} node={n} />)}</div>
+        <div className="min-h-4 space-y-1">{query.data?.nodes.map((n) => <NodeProgress key={n.node} node={n} />)}</div>
       </CardHeader>
       <CardContent className="space-y-3">
         {query.isError ? <ErrorBanner message={query.error.message} /> : null}
         {open ? <Viewer target={open} onClose={() => setOpen(null)} /> : null}
-        {query.data && rows.length === 0 ? <p className="text-xs text-muted-foreground">No archived sessions in this window yet.</p> : null}
+        {/* While the archive answers, the empty line holds the height of its "no sessions" sentence. */}
+        {(query.data && rows.length === 0) || query.isPending ? <p className="min-h-4 text-xs text-muted-foreground">{query.data ? "No archived sessions in this window yet." : ""}</p> : null}
         <ul className="divide-y text-xs">
           {rows.map((s) => (
             <li key={`${s.node}/${s.tool}/${s.identity}/${s.projectKey}/${s.sessionId}`}>

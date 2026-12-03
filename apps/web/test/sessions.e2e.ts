@@ -39,7 +39,13 @@ const gatewayDoc = (rows: typeof SESSIONS, over: Record<string, unknown> = {}) =
 const emptyTree = () => ({ tools: [{ tool: "claude", identity: "alpha", nodes: [] }, { tool: "codex", identity: "beta", nodes: [] }], generatedAt: new Date().toISOString(), days: 30, cached: false, stale: false });
 
 let treeDelayMs = 0;
+// The other slow sources. The live console answers the gateway list, the archive and the identities at different times.
+let gatewayDelayMs = 0;
+let archiveDelayMs = 0;
+let registryDelayMs = 0;
 let archiveSessions: Record<string, unknown>[] = [];
+let gatewayOver: Record<string, unknown> = {};
+let gatewayRowsOut: typeof SESSIONS | undefined;
 const gatewayRequests: string[] = [];
 
 let server: ReturnType<typeof Bun.serve> | undefined;
@@ -58,13 +64,18 @@ async function serve(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === "/api/sessions/gateway") {
     gatewayRequests.push(url.search);
-    return json(gatewayDoc(SESSIONS));
+    if (gatewayDelayMs > 0) await new Promise((r) => setTimeout(r, gatewayDelayMs));
+    return json(gatewayDoc(gatewayRowsOut ?? SESSIONS, gatewayOver));
   }
   if (url.pathname === "/api/sessions/tree") {
     if (treeDelayMs > 0) await new Promise((r) => setTimeout(r, treeDelayMs));
     return json(emptyTree());
   }
+  if (url.pathname === "/api/transcripts/sessions") {
+    if (archiveDelayMs > 0) await new Promise((r) => setTimeout(r, archiveDelayMs));
+  }
   if (url.pathname === "/api/transcripts/sessions") return json({ enabled: true, days: 30, sessions: archiveSessions, nodes: [], generatedAt: new Date().toISOString() });
+  if (url.pathname === "/api/identities" && registryDelayMs > 0) await new Promise((r) => setTimeout(r, registryDelayMs));
   if (url.pathname === "/api/identities") return json({ registries: [{ toolName: "claude", path: "p", identities: [identity("alpha"), identity("gamma")] }, { toolName: "codex", path: "p", identities: [identity("beta")] }] });
   if (url.pathname === "/api/pools/usage") return json({ todayKey: "2026-11-25", weekStartKey: "2026-11-19", pools: [{ tool: "claude", name: "team", members: [{ name: "alpha" }, { name: "gamma" }] }], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } });
   if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
@@ -154,7 +165,7 @@ beforeAll(async () => {
   await page.send("Page.enable");
   await page.send("Runtime.enable");
   // Layout shift, summed as the browser reports it, from the first paint on.
-  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__cls = 0; new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) window.__cls += e.value; }).observe({ type: 'layout-shift', buffered: true });` });
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__cls = 0; new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) { window.__cls += e.value; (window.__shifts ??= []).push([Math.round(e.startTime), e.value, (e.sources ?? []).map((x) => (x.node?.nodeName ?? '?') + '.' + String(x.node?.className ?? '').slice(0, 40) + '#' + (x.node?.getAttribute?.('data-slot') ?? ''))]); } }).observe({ type: 'layout-shift', buffered: true });` });
   await setViewport(1440, 900, false);
 }, 120_000);
 
@@ -170,6 +181,58 @@ const cls = () => page.eval<number>("window.__cls ?? 0");
 const countText = () => page.eval<string>("document.querySelector('main [data-slot=source-count]')?.textContent ?? ''");
 const gatewayRows = () => page.eval<number>("document.querySelectorAll('main table tbody tr').length");
 const windowButton = () => page.eval<{ disabled: boolean; title: string; text: string }>(`(() => { const b = [...document.querySelectorAll('main [role=group][aria-label=Filters] button')].find(x => x.textContent.trim().startsWith('Window')); return { disabled: b.disabled || b.getAttribute('aria-disabled') === 'true', title: b.closest('[data-window-reason]').getAttribute('title') ?? '', text: b.textContent.trim() }; })()`);
+
+describe("Sessions page at 390 px", () => {
+  // Eight active sessions, as on the live console. The skeleton reserves eight rows, so the list swaps in place.
+  const EIGHT = Array.from({ length: 8 }, (_, i) => session(`22222222-aaaa-4aaa-8aaa-00000000000${i}`, i % 2 ? "codex" : "claude", i % 2 ? "beta" : "alpha", i + 1, true));
+  test("slow sources do not shift the page: under 0.05 from navigation start to 8 s after load", async () => {
+    await setViewport(390, 800, true);
+    gatewayDelayMs = 700; archiveDelayMs = 1_800; registryDelayMs = 1_200; treeDelayMs = 3_000;
+    archiveSessions = [];
+    gatewayRowsOut = EIGHT;
+    try {
+      await page.send("Page.navigate", { url: `${base}/sessions` });
+      await waitFor("the table", 20_000, async () => (await gatewayRows()) >= 8);
+      await waitFor("the host read", 15_000, async () => (await countText()).includes("This node"));
+      await sleep(8_000);
+      const shifts = await page.eval<unknown>("window.__shifts ?? []");
+      expect(await cls(), JSON.stringify(shifts)).toBeLessThan(0.05);
+      await shot("d11-sessions-390.png");
+    } finally {
+      gatewayDelayMs = 0; archiveDelayMs = 0; registryDelayMs = 0; treeDelayMs = 0; gatewayRowsOut = undefined;
+    }
+  }, 90_000);
+
+  test("the count line says 'at least' only for a list that the gateway cut", async () => {
+    await setViewport(1440, 900, false);
+    gatewayRowsOut = EIGHT;
+    try {
+      await open("/sessions", async () => (await gatewayRows()) >= 8);
+      expect(await countText()).toContain("Gateway: 8 sessions, 8 active");
+      expect(await countText()).not.toContain("at least");
+      gatewayOver = { truncated: true };
+      await open("/sessions", async () => (await gatewayRows()) >= 8);
+      expect(await countText()).toContain("Gateway: at least 8 sessions, 8 active");
+    } finally {
+      gatewayRowsOut = undefined; gatewayOver = {};
+    }
+  }, 60_000);
+
+  test("the filter row scrolls sideways with a visible sign, and the last control can be reached", async () => {
+    await setViewport(390, 800, true);
+    await open("/sessions", async () => (await gatewayRows()) >= 3);
+    const row = `document.querySelector('main [data-slot=filter-row]')`;
+    await waitFor("the end sign", 5_000, async () => page.eval<boolean>(`${row}.getAttribute('data-more-end') === 'true'`));
+    // The sign is a fade on the cut edge: the row carries a mask.
+    expect(await page.eval<string>(`getComputedStyle(${row}).maskImage || getComputedStyle(${row}).webkitMaskImage`)).toContain("gradient");
+    await shot("d11-sessions-filters-390.png");
+    await page.eval(`${row}.scrollLeft = ${row}.scrollWidth`);
+    await waitFor("the end sign to go", 5_000, async () => page.eval<boolean>(`${row}.getAttribute('data-more-end') !== 'true'`));
+    expect(await page.eval<boolean>(`${row}.getAttribute('data-more-start') === 'true'`)).toBe(true);
+    const edge = await page.eval<{ right: number; vw: number }>(`(() => { const b = [...${row}.querySelectorAll('button')].filter((x) => x.textContent.trim().startsWith('Window')).at(-1); return { right: b.getBoundingClientRect().right, vw: document.documentElement.clientWidth }; })()`);
+    expect(edge.right).toBeLessThanOrEqual(edge.vw);
+  }, 60_000);
+});
 
 describe("Sessions page", () => {
   for (const [width, mobile] of [[1440, false], [390, true]] as const) {

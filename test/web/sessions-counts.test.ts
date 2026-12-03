@@ -20,7 +20,7 @@ describe("sessions: one count per source", () => {
     expect(sourceCountText(gatewayCount(undefined, false, true), { loaded: true, failed: true, total: 0, live: 0 })).toBe("Gateway: unavailable · This node: unavailable");
   });
   test("a cut list is a floor", () => {
-    expect(sourceCountText(gatewayCount([{ active: false }, { active: false }], true, false), none)).toBe("Gateway: 2 sessions or more");
+    expect(sourceCountText(gatewayCount([{ active: false }, { active: false }], true, false), none)).toBe("Gateway: at least 2 sessions");
   });
   test("the count is of the rows that show", () => {
     expect(gatewayCount([{ active: true }, { active: false }], false, false)).toEqual({ loaded: true, failed: false, total: 2, live: 1, truncated: false });

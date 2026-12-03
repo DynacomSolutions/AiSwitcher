@@ -1,5 +1,5 @@
 import { expandSelection, type AccountTree } from "./account-tree";
-import { enumField, listField, numberEnumField } from "./url-state-core";
+import { enumField, numberEnumField, sortedListField } from "./url-state-core";
 
 /**
  * Pure model of the Sessions page: the URL schema, the old query keys and the filter. No React and no alias imports,
@@ -17,15 +17,15 @@ export const SESSION_VIEWS = ["active", "all"] as const;
  * The open chat is a path segment, not here. `flip` lists the folded or opened session rows.
  */
 export const SESSIONS_SCHEMA = {
-  provider: listField(),
-  tool: listField(),
-  identity: listField(),
-  pool: listField(),
+  provider: sortedListField(),
+  tool: sortedListField(),
+  identity: sortedListField(),
+  pool: sortedListField(),
   view: enumField(SESSION_VIEWS, "active"),
   show: enumField(["", "all"] as const, ""),
   days: numberEnumField(SESSION_DAY_OPTIONS, SESSION_DEFAULT_DAYS),
   /** Session ids whose fold differs from the default of their section. */
-  flip: listField(),
+  flip: sortedListField(),
 };
 
 export interface SessionsState {
@@ -114,7 +114,7 @@ export function sourceCountText(gateway: SourceCount, local: SourceCount): strin
   const parts: string[] = [];
   if (gateway.loaded) {
     const { failed, total, live, truncated } = gateway;
-    parts.push(failed ? "Gateway: unavailable" : `Gateway: ${plural(total, "session", "sessions")}${truncated ? " or more" : ""}${live > 0 ? `, ${live} active` : ""}`);
+    parts.push(failed ? "Gateway: unavailable" : `Gateway: ${truncated ? "at least " : ""}${plural(total, "session", "sessions")}${live > 0 ? `, ${live} active` : ""}`);
   }
   if (local.loaded) {
     const { failed, total, live } = local;

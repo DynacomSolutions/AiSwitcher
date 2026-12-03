@@ -1,4 +1,5 @@
 import type { PricingModelRow, PricingSource } from "../types/api";
+import { sortedListField } from "./url-state-core";
 
 /** Pure model for the Pricing page: URL query state, filtering, sorting, and rate formatting. */
 
@@ -83,9 +84,12 @@ export function providerDisplayLabel(provider: string): string {
   return key.length > 0 ? key.charAt(0).toUpperCase() + key.slice(1) : "Other";
 }
 
+/** The shared list field: trimmed, no repeat, sorted. */
+const PROVIDER_LIST = sortedListField();
+
 /** A comma list of providers: trimmed, lower case, with no repeat, sorted. */
 function readProviderList(raw: string | null): string[] {
-  return [...new Set((raw ?? "").split(",").map((item) => item.trim().toLowerCase()).filter((item) => item !== ""))].sort();
+  return PROVIDER_LIST.parse((raw ?? "").toLowerCase()) ?? [];
 }
 
 export function readPricingQuery(params: URLSearchParams): PricingQueryState {
@@ -106,7 +110,7 @@ export function readPricingQuery(params: URLSearchParams): PricingQueryState {
 
 export function buildPricingSearch(state: PricingQueryState): URLSearchParams {
   const out = new URLSearchParams();
-  if (state.provider.length > 0) out.set("provider", [...new Set(state.provider)].sort().join(","));
+  if (state.provider.length > 0) out.set("provider", PROVIDER_LIST.format(state.provider));
   if (state.q.trim()) out.set("q", state.q);
   if (state.unpriced) out.set("unpriced", "1");
   if (!state.usedOnly) out.set("used", "0");
@@ -158,6 +162,14 @@ export function effectiveUsedOnly(query: Pick<PricingQueryState, "usedOnly">, us
 /** The rows that pass the "Used models only" filter. Counts and the table both start from these. */
 export function applyUsedFilter(rows: readonly PricingModelRow[], usedOnly: boolean): PricingModelRow[] {
   return usedOnly ? rows.filter((row) => row.used) : [...rows];
+}
+
+/** The chip numbers of the provider bar: the "All" count and one count per provider, over the rows of the current view ("Used models only" applies). */
+export function providerChipCounts(rows: readonly PricingModelRow[], usedOnly: boolean): { all: number; byProvider: Map<string, number> } {
+  const view = applyUsedFilter(rows, usedOnly);
+  const byProvider = new Map<string, number>();
+  for (const row of view) byProvider.set(row.provider, (byProvider.get(row.provider) ?? 0) + 1);
+  return { all: view.length, byProvider };
 }
 
 export function filterAndSortPricingRows(rows: readonly PricingModelRow[], query: PricingQueryState): PricingModelRow[] {

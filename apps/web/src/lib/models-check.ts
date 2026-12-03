@@ -1,4 +1,4 @@
-import { boolField, listField, writeUrlState } from "./url-state-core";
+import { boolField, sortedListField, writeUrlState } from "./url-state-core";
 import type { ModelsCheckApp, ModelsCheckEntry, ModelsIndexRow, ModelsList, ModelsStage } from "../types/api";
 
 /** Pure model of the Models page: the filters in the URL, what they keep and the text of a stage. */
@@ -22,9 +22,9 @@ export const MODELS_PROVIDER_LABELS: Record<(typeof MODELS_PROVIDERS)[number], s
 
 /** Everything the Models page keeps in the query string. Providers and apps are lists. An old single value still reads. */
 export const MODELS_SCHEMA = {
-  provider: listField(MODELS_PROVIDERS),
+  provider: sortedListField(MODELS_PROVIDERS),
   diff: boolField(false),
-  app: listField(),
+  app: sortedListField(),
 };
 
 export interface ModelsFilters {

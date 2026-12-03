@@ -75,6 +75,7 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
 export function MobileNav() {
   const [open, setOpen] = useState(false);
   const { pathname } = useLocation();
+  const status = useStatusQuery();
 
   // Close on any route change, including back/forward, not only on link clicks.
   useEffect(() => {
@@ -91,6 +92,8 @@ export function MobileNav() {
       <SheetContent aria-describedby="mobile-nav-description">
         <div className="flex h-14 shrink-0 items-center border-b px-4">
           <SheetTitle className="text-sm font-semibold tracking-tight">Navigation</SheetTitle>
+          {/* The top bar shows the version from sm up. On a phone it is here. */}
+          {status.data?.version ? <span data-slot="mobile-version" className="ml-auto font-mono text-caption text-muted-foreground">v{status.data.version}</span> : null}
           <SheetDescription id="mobile-nav-description" className="sr-only">
             Pages of the AIS Console
           </SheetDescription>

@@ -1317,20 +1317,20 @@ for (const viewport of [{ width: 360, height: 740 }, { width: 1280, height: 900 
       expect(await page.eval<boolean>(`!!document.querySelector('${DETAIL} button[aria-label*="automatic resets for"]')`)).toBe(false);
       await checkWidth();
 
-      // A provider without a reset API says so. It has no toggle.
+      // A provider without a reset API shows no reset line at all (owner rule: no line for a type the provider lacks).
       await open("/identities?provider=kimi");
-      await waitFor("not supported note", 8_000, () => page.eval<boolean>(`!!document.querySelector('[data-testid="auto-reset-unsupported-kimi"]')`));
+      await waitFor("kimi section", 8_000, () => page.eval<boolean>(`!!document.querySelector('[data-slot="provider-section"][aria-label="kimi"]')`));
+      expect(await page.eval<boolean>(`!!document.querySelector('[data-testid="auto-reset-unsupported-kimi"]')`)).toBe(false);
+      expect(await page.eval<boolean>(`document.body.innerText.includes('Automatic reset: not supported')`)).toBe(false);
       expect(await page.eval<boolean>(`!!document.querySelector('button[aria-label*="automatic resets for"]')`)).toBe(false);
-      expect(await page.eval<string>(`document.querySelector('[data-testid="auto-reset-unsupported-kimi"]').innerText`)).toContain("not supported");
       await checkWidth();
-      await capture("kimi-unsupported", '[data-testid="auto-reset-unsupported-kimi"]');
 
       // Pools carry the control. Every supported provider has one.
       await open("/identities?view=pools");
       await waitForButton(selector("codex", codexPool));
       await waitForButton(selector("codex", limitPoolOnly));
       await waitForButton(selector("claude", claudePool, false));
-      await waitFor("kimi pool note", 8_000, () => page.eval<boolean>(`!!document.querySelector('[data-testid="auto-reset-unsupported-kimi"]')`));
+      expect(await page.eval<boolean>(`!!document.querySelector('[data-testid="auto-reset-unsupported-kimi"]')`)).toBe(false);
       await checkWidth();
       await capture("claude-fixture-pool", selector("claude", claudePool, false));
       await click(selector("codex", codexPool));

@@ -22,6 +22,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { DataTable, FilterBar, MultiSelect, type DataColumn } from "@/components/data";
 import {
   GATEWAY_SORTS,
@@ -428,7 +429,6 @@ const APP_COLUMNS: DataColumn<AppRow>[] = [
   },
 ];
 
-const SORT_OPTIONS = GATEWAY_SORTS.map((value) => ({ value, label: GATEWAY_SORT_LABELS[value] }));
 const STATE_OPTIONS = GATEWAY_STATES.map((value) => ({ value, label: value === "active" ? "Active" : "Revoked" }));
 
 export function GatewayPage() {
@@ -494,14 +494,16 @@ export function GatewayPage() {
         </div>
         <MultiSelect label="Provider" options={ready ? providerOptions(data.apps) : []} selected={filters.provider} onChange={(provider) => setFilters({ provider })} disabled={!ready} />
         <MultiSelect label="State" allLabel="Active" options={STATE_OPTIONS} selected={filters.state} onChange={(state) => setFilters({ state })} disabled={!ready} />
-        <MultiSelect
-          label="Sort"
-          allLabel={GATEWAY_SORT_LABELS[filters.sort]}
-          options={SORT_OPTIONS}
-          selected={[filters.sort]}
-          onChange={(picked) => setFilters({ sort: (picked.find((v) => v !== filters.sort) ?? picked[0] ?? "usage7d") as GatewaySort })}
-          disabled={!ready}
-        />
+        <Select value={filters.sort} onValueChange={(sort) => setFilters({ sort: sort as GatewaySort })} disabled={!ready}>
+          <SelectTrigger className="h-10 w-48 text-meta md:h-8" aria-label="Sort by">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {GATEWAY_SORTS.map((key) => (
+              <SelectItem key={key} value={key} className="text-meta">{GATEWAY_SORT_LABELS[key]}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </FilterBar>
 
       {query.isLoading ? (

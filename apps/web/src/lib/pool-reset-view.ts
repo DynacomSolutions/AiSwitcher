@@ -18,11 +18,10 @@ export interface PoolResetView {
   dialogOpen: boolean;
   /** `?reset=1` points at a pool with no reset: drop it from the URL. */
   dropParam: boolean;
-  /** Plain line for a pool with no reset; undefined while loading, on error or with a reset. */
+  /** The line for a check that could not verify usage or credits. Undefined for a pool with no reset, while loading, on error or with a reset. */
   note: string | undefined;
 }
 
-const NO_RESET = "No reset is available for this pool.";
 const UNVERIFIED = "The gateway could not verify current usage or reset credits.";
 
 /** What the pool page shows, derived from the review answer alone. */
@@ -33,6 +32,7 @@ export function poolResetView({ requested, review, fetching, failed, acting }: P
     canReview: available,
     dialogOpen: requested && (available || acting),
     dropParam: requested && settled && !available && !acting,
-    note: settled && !available ? (review.availability === "unavailable" ? UNVERIFIED : NO_RESET) : undefined,
+    // Owner rule: no line for a reset that is not there. Only a failed check is told (the honest row).
+    note: settled && review.availability === "unavailable" ? UNVERIFIED : undefined,
   };
 }
