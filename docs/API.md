@@ -99,7 +99,8 @@ It checks project usage every 120 seconds and the breakdown rollup files (stat o
       "registryExists": true,
       "binaryPath": "/home/me/.local/bin/claude" // resolved real binary, null if not found
     }
-  ]
+  ],
+  "sessionsSource": "files"       // "store" on a cluster console (see "Sessions source"), "files" on a host install
 }
 ```
 
@@ -1269,6 +1270,31 @@ the Usage page does; messages with no known member go to
 decoded by walking the host filesystem; a folder that no longer exists keeps
 `source: "missing"`. Clients filter by `provider`, `identity` and `date`.
 
+### Sessions source
+
+`GET /api/sessions`, `/api/sessions/tree` and `/api/sessions/transcript` read one of two sources. `GET /api/status` names it in
+`sessionsSource`.
+
+- `files` (a host install): the identity folders of the machine, as described below.
+- `store` (a cluster console, the same switch as `gatewayOnly`: `KUBERNETES_SERVICE_HOST` set, or `AIS_USAGE_COLLECTOR_MODE=gateway`):
+  the transcript archive (Postgres index and object store, see "Transcript archive"). The routes never scan a folder. Each read has a
+  deadline of 6 s (12 s for a transcript) and a 4 s Postgres statement timeout. Agent pods write their transcripts on their own nodes, and
+  the shipper in the gateway pods moves them into the archive.
+  - `GET /api/sessions` answers `{ "results": [], "source": "store", "available": false, "reason": "..." }`. The host resume list has no
+    meaning in a pod. Use `/api/sessions/gateway` and `/api/transcripts/sessions`.
+  - `GET /api/sessions/tree` answers the tree envelope (below) built from the archive index, newest 1000 sessions of the window, with
+    `source: "store"`, `available` and, when false, `reason`. No data is `200` with `available: false`, never a 500. `reason` says
+    "no transcript shipper has reported yet" when no node reported, the missing settings when the archive is not configured, or that the
+    store did not answer in time. A subagent id `<session>/<agent>` is a child of its session. `title` is the last part of the project
+    key (or the short session id), `cwd` is null and `messageCount` is absent. `active=1` keeps sessions with an event in the last 15 minutes.
+  - `GET /api/sessions/transcript` finds the newest archived copy by `tool`, `identity` and `id` (no node needed) and answers the same
+    `transcript` object as the file reader, with `source: "store"`. An unknown tool, identity or id is a `404`. Tools with no normaliser
+    (not Claude or Codex) are a `404` that names the archive list. No archive settings is a `503`. A part that fails its checks is a `502`.
+    A store that does not answer is a `504`.
+
+On a host install an identity that no registry holds is a `404` on the transcript route (before: `500`), and a scan that fails keeps
+its own status (a timeout is `504`).
+
 ### Sessions
 
 `GET /api/sessions?cwd=&tool=&identity=` (cwd defaults to the server's cwd)
@@ -1476,6 +1502,8 @@ Contract notes:
 Sessions of every agent node, past and live, read from the Postgres index and the HoardDB object store (never from a local folder),
 joined with the gateway ledger. Design: `docs/agents/gateway.md`, "Transcript archive". All routes need the console guard, send
 `cache-control: no-store`, and are read only.
+
+Every archive read has a 6 s deadline (12 s for a transcript): a store that does not answer is a `504` and not a long wait.
 
 `GET /api/transcripts/status`
 

@@ -352,3 +352,15 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   A table that scrolls sideways fades its cut edge: `ui/table.tsx` uses `lib/scroll-fade.ts`, the same hook and mask as the filter row. Do not build a second one.
   `PickerShell` focuses its trigger in the same event that closes the list (when focus is inside the list), so a Tab that follows Escape at once starts there;
   `keepFocusIfMoved` still stops a late focus return from closing the next list. An address that carries the default `sort` keeps it: `useUrlState` leaves a valid value alone on purpose.
+
+- Sessions page in a cluster console from the store (3 Dec 2026, owner decision "shipper plus store"): a pod has no transcript files, so
+  `sessionsSourceOf` (`src/server/sessions-store.ts`, the `isGatewayOnlyConsole` switch, no second one) makes `/api/sessions`, `/api/sessions/tree` and
+  `/api/sessions/transcript` read the transcript archive and never spawn a scan child. Every read has a deadline (6 s, 12 s for a transcript) and the
+  Postgres store sets `statement_timeout` 4 s per read (`PgArchiveReadStore.bounded`, `SET LOCAL`). A store with no data is `200` with
+  `available: false` and a reason, never a 500 after 120 s (that was the host tree scan on the pod's host mount). `GET /api/status` has `sessionsSource`
+  (`store` or `files`). The page reads it: with `store` it shows the gateway table and the archive only (no `/api/sessions/tree` request, no "local
+  transcripts" section, no "This node" count), and the archive panel says "No agent node has shipped transcripts yet" or what archive setting is missing.
+  A host install (`files`) is unchanged. The transcript route finds a session by tool, identity and id (`ArchiveReadStore.find`): the old deep link
+  `/sessions/<tool:identity:id>` still opens a Claude or Codex chat from the archive. A failed scan child kept no HTTP status through the cache before
+  (`ScanFailure` in `workers.ts` now carries it), which is why an unknown identity was a 500: it is a 404. Layout shift stays under 0.02 (e2e
+  `sessions.e2e.ts`, cluster cases). Where the shipper runs and what `.cluster` must set: `docs/agents/gateway.md`, "Transcript archive", "Where the shipper runs".

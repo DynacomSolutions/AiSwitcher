@@ -2662,6 +2662,26 @@ mix the two. Both encrypt parts with the same age handling (the `age-encryption`
 
 One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on every node. Same binary as the gateway.
 
+**Where the shipper runs (checked 3 Dec 2026 on the live objects).** The agent pods (namespace `agents`, container `agent`) write their
+transcripts under the folder `.data/_host/identities/<tool>/<identity>` of the repositories root of THEIR node (a `hostPath` of that root,
+mounted by `subPath`, for example `claude/<identity>` and `claude/<identity>.projects/<project-key>`). The `gateway` container of the
+`ais-gateway-node` DaemonSet has an `emptyDir` named `home` (1 Gi) and no host path, so it cannot see any transcript. The DaemonSet runs on
+every node that runs agent pods (6 of 6), so the shipper container goes there, with a read-only `hostPath` mount of the identities folder at
+`AIS_TRANSCRIPT_ROOT`. A shipper in the agent pods would not work: a pod ends with its run, and files that it wrote after the last pass would be
+lost. Without the container the archive stays empty (`/api/transcripts/status` shows `nodes: []`) and a cluster console has no sessions to show.
+The `.cluster` change (owner decision 3 Dec 2026, "shipper plus store"):
+
+- Container `transcript-ship` in `ais/k8s/gateway-daemonset.yaml`, same image (same digest) as `gateway`, command `ais gateway transcript-ship`.
+- Volume `agent-identities`: `hostPath` `<repositories root>/.data/_host/identities`, type `DirectoryOrCreate` (a missing folder must never keep
+  the whole gateway pod in `ContainerCreating`; an empty root only raises `ais_transcript_root_empty`). Mount at `/agent-identities`,
+  `readOnly: true`, `recursiveReadOnly: Enabled`. Both containers run as uid 1000, the owner of those folders.
+- Env: `AIS_TRANSCRIPT_ROOT=/agent-identities`, `AIS_TRANSCRIPT_NODE` from `spec.nodeName`, `AIS_TRANSCRIPT_STORE_URL` and `AIS_TRANSCRIPT_BUCKET` as the
+  console sets them, `AIS_GATEWAY_DATABASE_URL` from the same Secret as the gateway, `AIS_TRANSCRIPT_AGE_RECIPIENT` (the public half of the sessions age
+  identity, not a secret), `AIS_TRANSCRIPT_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_SECRET_ACCESS_KEY` from a new sealed Secret with a write key for that bucket.
+- Resources: requests 20m CPU and 256 Mi, limits 200m CPU and 512 Mi. Port `9464` (`/healthz`, `/metrics`), liveness `httpGet /healthz` (period 30 s,
+  failure threshold 6), no readiness probe, no `terminationGracePeriodSeconds` change. The vmagent job scrapes the port. Add the alerts below.
+- The console deployment needs no change: it already holds the read settings. A cluster console ignores `AIS_SESSIONS_SOURCE`.
+
 - Read only, and symlink safe (`safe-open.ts`). The listing uses `lstat` and never lists a symlink. The open uses
   `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (no write, no symlink at the last name, no hang on a FIFO), then `fstat` on the open descriptor: it must
   be a regular file with the device and inode of the listing, and the real path of the descriptor (`/proc/self/fd/<n>`, Linux) must be under the
