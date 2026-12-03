@@ -16,6 +16,8 @@ export interface MemberRow<U extends PoolUsage = PoolUsage> {
   name: string;
   active: boolean;
   allowed: boolean;
+  retired?: boolean;
+  missing?: boolean;
   usage?: U;
 }
 
@@ -85,7 +87,12 @@ export async function poolStatus<U extends PoolUsage>(adapter: PoolAdapter<U>, d
   const rows = await Promise.all(
     pool.swapPool.accounts.map(async (name): Promise<MemberRow<U>> => {
       const member = members.find((m) => m.name === name);
-      const base = { name, active: pool.swapPool.active === name, allowed: isAllowed(pool, name) };
+      const base: MemberRow<U> = {
+        name,
+        active: pool.swapPool.active === name,
+        allowed: isAllowed(pool, name),
+        ...(!member ? { missing: true } : isRetired(member) ? { retired: true } : {}),
+      };
       if (!member || isRetired(member) || options.usage === false) return base;
       return { ...base, usage: await fetchUsage(member) };
     }),

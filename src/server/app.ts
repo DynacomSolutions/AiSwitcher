@@ -18,6 +18,7 @@ import { type SpendGuardScheduler } from "./spend-guard.ts";
 import { claudeSchedulerView, type ClaudeSwapStatusDto } from "./claude-swap-auto.ts";
 import type { PoolSwapStatusDto } from "../identities/pool/scheduler.ts";
 import { poolStatus } from "../identities/claude-swap-ops.ts";
+import { isRetired } from "../identities/retired.ts";
 import { HttpError } from "./types.ts";
 import { BreakdownSeriesError, breakdownSeriesRevision, normalizeBreakdownSeriesQuery, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
@@ -338,7 +339,8 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
     claudeSwap: async () => {
       const pools = [...(await (deps.poolKeys ?? registryPoolKeys)())].filter((k) => k.startsWith("claude/")).map((k) => k.slice("claude/".length));
       if (pools.length === 0) return undefined;
-      return Promise.all(pools.map(async (pool) => ({ pool, rows: (await poolStatus({}, pool, { usage: true })).rows })));
+      const statuses = await Promise.all(pools.map(async (pool) => ({ pool, status: await poolStatus({}, pool, { usage: true }) })));
+      return statuses.filter((s) => !isRetired(s.status.pool)).map((s) => ({ pool: s.pool, rows: s.status.rows }));
     },
     pools: async () => {
       if (deps.poolsUsage) return (await deps.poolsUsage()).pools;

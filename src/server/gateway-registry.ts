@@ -19,7 +19,6 @@ import { InvalidIdentitiesFileError } from "../identities/errors.ts";
 import { isMemberStoreTool, memberDir } from "../identities/gateway-members.ts";
 import { expandPath, translateHostPath } from "../identities/match.ts";
 import { isRetired } from "../identities/retired.ts";
-import { poolsOf } from "../identities/pool/swap-pool.ts";
 import { findIdentityByNameOrAlias, parseIdentitiesFile } from "../identities/store.ts";
 import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
 import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from "../gateway/home-mirror.ts";
@@ -30,7 +29,7 @@ import { BEDROCK_KEY_FILE, bedrockFingerprint, bedrockKeyContent, isBedrockApiKe
 import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { parseSubqKey, subqKeyContent, subqKeyFingerprint, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
-import { loadGatewayOnlyPoolRefs, type PoolRef } from "./pools-usage.ts";
+import { loadGatewayOnlyPoolRefs, poolRefsFromFile, type PoolRef } from "./pools-usage.ts";
 import { checkUpdateBody, GATEWAY_ONLY_READERS, listRegistries, registryDtoOf, updateInputOf, type CreateBody, type UpdateBody } from "./registries.ts";
 import { HttpError, type AuthEntryDto, type RegistriesDto, type RegistryDto } from "./types.ts";
 
@@ -590,15 +589,7 @@ export async function loadGatewayPoolRefs(
         const row = rows.find((r) => r.path === meta.path);
         if (!row) throw new HttpError(502, `the gateway store could not read the ${tool} registry`);
         const file = parseIdentitiesFile(JSON.parse(row.content.toString("utf8")));
-        for (const p of poolsOf(file)) {
-          const off = new Set(p.swapPool.disallowed ?? []);
-          out.push({
-            tool,
-            name: p.name,
-            ...(p.swapPool.active ? { active: p.swapPool.active } : {}),
-            members: p.swapPool.accounts.map((name) => ({ name, allowed: !off.has(name) })),
-          });
-        }
+        out.push(...poolRefsFromFile(tool, file));
       }
       return out;
     } catch (e) {

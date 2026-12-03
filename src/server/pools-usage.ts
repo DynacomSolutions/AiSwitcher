@@ -2,6 +2,7 @@ import { TOOL_CONFIGS, loadAll, type LoadedFile } from "../cli/identities/resolv
 import { poolsOf } from "../identities/pool/swap-pool.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { isRetired } from "../identities/retired.ts";
+import type { IdentitiesFile } from "../identities/types.ts";
 import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { geminiPoolMemberNames } from "../gateway/credentials.ts";
 import { loadGatewayIdentityUsage, type GatewayIdentityUsageView, type PoolMembership } from "../gateway/usage-view.ts";
@@ -109,21 +110,42 @@ export async function loadPoolsByProvider(files: () => Promise<LoadedFile[]> = (
   return poolsByProvider([...poolRefsWithRetired(await files()), ...(await loadGatewayOnlyPoolRefs())]);
 }
 
-export async function loadPoolRefs(): Promise<PoolRef[]> {
-  const files = await loadAll(Object.values(TOOL_CONFIGS));
+/**
+ * Active pool refs of one registry file: retired pools are skipped, each member is resolved through
+ * `findIdentityByNameOrAlias`, and retired or deleted members are excluded. `active` is omitted when
+ * it points at a retired or deleted identity.
+ */
+export function poolRefsFromFile(tool: string, file: IdentitiesFile): PoolRef[] {
   const out: PoolRef[] = [];
-  for (const f of files) {
-    for (const p of poolsOf(f.file)) {
-      const off = new Set(p.swapPool.disallowed ?? []);
-      out.push({
-        tool: f.cfg.toolName,
-        name: p.name,
-        ...(p.swapPool.active ? { active: p.swapPool.active } : {}),
-        members: p.swapPool.accounts.map((name) => ({ name, allowed: !off.has(name) })),
-      });
+  for (const p of poolsOf(file)) {
+    if (isRetired(p)) continue;
+    const off = new Set(p.swapPool.disallowed ?? []);
+    const members: PoolRef["members"] = [];
+    for (const name of p.swapPool.accounts) {
+      const found = findIdentityByNameOrAlias(file.identities, name);
+      if (!found || isRetired(found)) continue;
+      members.push({ name: found.name, allowed: !off.has(name) });
     }
+    const activeFound = p.swapPool.active ? findIdentityByNameOrAlias(file.identities, p.swapPool.active) : undefined;
+    const active = activeFound && !isRetired(activeFound) ? activeFound.name : undefined;
+    out.push({
+      tool,
+      name: p.name,
+      ...(active ? { active } : {}),
+      members,
+    });
   }
-  return [...out, ...(await loadGatewayOnlyPoolRefs())];
+  return out;
+}
+
+export async function loadPoolRefs(
+  files: () => Promise<LoadedFile[]> = () => loadAll(Object.values(TOOL_CONFIGS)),
+  gatewayOnlyPools: () => Promise<PoolRef[]> = loadGatewayOnlyPoolRefs,
+): Promise<PoolRef[]> {
+  const loaded = await files();
+  const out: PoolRef[] = [];
+  for (const f of loaded) out.push(...poolRefsFromFile(f.cfg.toolName, f.file));
+  return [...out, ...(await gatewayOnlyPools())];
 }
 
 /** Pool membership plus the gateway ledger by identity for today and the last 7 calendar days (server local time). */
