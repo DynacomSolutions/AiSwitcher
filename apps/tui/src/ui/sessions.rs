@@ -1,4 +1,4 @@
-//! Tab 6: recent sessions (last 30 days, every directory) from the session
+//! Tab 6: active sessions (changed in the last 15 minutes, every directory) from the session
 //! tree route, grouped per tool and identity, subagents indented under their
 //! parent. Scrollable.
 
@@ -48,11 +48,7 @@ pub fn build_lines(tools: &[SessionTreeSlice], now_ms: i64) -> Vec<Line<'static>
     }
     if !any {
         lines.push(Line::from(
-            Span::from(format!(
-                "no sessions recorded in the last {} days",
-                crate::app::SESSIONS_WINDOW_DAYS
-            ))
-            .dark_gray(),
+            Span::from("no active sessions (none changed in the last 15 minutes)").dark_gray(),
         ));
     }
     lines
@@ -205,6 +201,6 @@ mod tests {
     #[test]
     fn empty_answer_says_so() {
         let out = text(&build_lines(&[], 0));
-        assert!(out.contains("no sessions recorded in the last 30 days"));
+        assert!(out.contains("no active sessions"));
     }
 }

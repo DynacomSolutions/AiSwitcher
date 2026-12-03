@@ -61,8 +61,13 @@ const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::LocalModels,
 ];
 
-/// Lookback of the Sessions tab (tree route `days`) and the Breakdown tab.
-pub const SESSIONS_WINDOW_DAYS: i64 = 30;
+/// The Sessions tab asks for the active sessions only (`active=1`), the web
+/// page's default view: the server filters by file mtime before it parses
+/// anything, so the answer takes seconds. A 30 day tree scan runs 120s and
+/// then fails with HTTP 500 on the cluster console.
+pub const SESSIONS_PATH: &str = "/api/sessions/tree?active=1";
+
+/// Lookback of the Breakdown tab.
 pub const BREAKDOWN_WINDOW_DAYS: i64 = 30;
 
 /// Series query: day rows from the window start (a UTC day; the server cuts
@@ -90,7 +95,7 @@ impl Endpoint {
         match self {
             Self::Status | Self::Processes => Duration::from_secs(3),
             Self::Identities | Self::Auth | Self::LocalModels => Duration::from_secs(10),
-            // The tree route scans every identity; the server caches it for 15s.
+            // Same as the web page (`POLL.tree`, apps/web/src/lib/limits-reconciliation.ts).
             Self::Sessions => Duration::from_secs(30),
             // The series route reads rollups only, but a "building" answer
             // should settle soon after the collector finishes.
@@ -106,8 +111,8 @@ impl Endpoint {
         match self {
             Self::Limits => Duration::from_secs(50),
             Self::Usage => Duration::from_secs(USAGE_SCAN_CEILING_SECS),
-            // The tree scan runs up to 120s in the server (docs/API.md).
-            Self::Sessions => Duration::from_secs(130),
+            // An active-only tree answers in seconds. A slower call is shown as an error.
+            Self::Sessions => Duration::from_secs(45),
             Self::Breakdown => Duration::from_secs(30),
             _ => Duration::from_secs(20),
         }
@@ -120,7 +125,7 @@ impl Endpoint {
             Self::Identities => "/api/identities".to_string(),
             Self::Limits => "/api/limits".to_string(),
             Self::Usage => "/api/usage".to_string(),
-            Self::Sessions => format!("/api/sessions/tree?days={SESSIONS_WINDOW_DAYS}"),
+            Self::Sessions => SESSIONS_PATH.to_string(),
             Self::Auth => "/api/auth".to_string(),
             Self::Breakdown => breakdown_path(timefmt::now_ms()),
             Self::LocalModels => "/api/local-models".to_string(),
@@ -351,12 +356,16 @@ impl App {
 async fn fetch_loop(
     client: Arc<ConsoleClient>,
     endpoint: Endpoint,
+    interval: Duration,
     tx: mpsc::UnboundedSender<Msg>,
     notify: Arc<Notify>,
 ) {
     // tokio intervals fire immediately on the first tick, which doubles as
     // the initial load for every endpoint.
-    let mut ticker = tokio::time::interval(endpoint.interval());
+    let mut ticker = tokio::time::interval(interval);
+    // A request that outlasts the interval must not leave missed ticks that
+    // start the next request at once: one request per endpoint in flight.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut repoll = false;
     loop {
         if repoll {
@@ -532,6 +541,7 @@ pub async fn run(mut terminal: DefaultTerminal, settings: Settings) -> Result<()
         tokio::spawn(fetch_loop(
             Arc::clone(&client),
             endpoint,
+            endpoint.interval(),
             msg_tx.clone(),
             Arc::clone(&notifies[index]),
         ));
@@ -829,5 +839,173 @@ mod tests {
             press(&mut app, code);
             assert!(app.quitting, "{code:?} still quits");
         }
+    }
+
+    /// Synthetic loopback console: answers every request after `delay` with
+    /// `status` and `body`, counting requests and the most in flight at once.
+    struct Mock {
+        url: String,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn mock(status: u16, body: &'static str, delay: Duration) -> Mock {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let (h, p) = (Arc::clone(&hits), Arc::clone(&peak));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (h, p, live) = (Arc::clone(&h), Arc::clone(&p), Arc::clone(&live));
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(delay);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                });
+            }
+        });
+        Mock { url, hits, peak }
+    }
+
+    fn client(url: &str) -> ConsoleClient {
+        ConsoleClient::new(Settings {
+            base_url: url.to_string(),
+            token: Some("SYNTHETIC_FIXTURE-token".to_string()),
+            token_path: std::path::PathBuf::from("/nonexistent"),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn sessions_path_is_the_cheap_active_form_and_polls_like_the_web_page() {
+        assert_eq!(Endpoint::Sessions.path(), "/api/sessions/tree?active=1");
+        assert!(!Endpoint::Sessions.path().contains("days="));
+        assert_eq!(Endpoint::Sessions.interval(), Duration::from_secs(30));
+        assert!(Endpoint::Sessions.timeout() < Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn http_500_becomes_an_error_line_with_the_status() {
+        let m = mock(
+            500,
+            r#"{"error":"session tree scan failed"}"#,
+            Duration::ZERO,
+        );
+        let result = client(&m.url)
+            .get_json::<models::SessionTreeResponse>(
+                "/api/sessions/tree?active=1",
+                Duration::from_secs(5),
+            )
+            .await;
+        let mut state: FetchState<models::SessionTreeResponse> = FetchState::default();
+        assert!(!state.record(result));
+        let message = state.error.expect("error kept");
+        assert!(message.starts_with("HTTP 500:"), "{message}");
+        assert!(
+            state.data.is_none(),
+            "no data, so the tab shows the error, not an empty list"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_is_reported_and_keeps_the_last_good_data() {
+        let m = mock(200, r#"{"tools":[]}"#, Duration::from_millis(600));
+        let c = client(&m.url);
+        let mut state: FetchState<models::SessionTreeResponse> = FetchState::default();
+        state.record(Ok(models::SessionTreeResponse::default()));
+        let result = c
+            .get_json::<models::SessionTreeResponse>(
+                "/api/sessions/tree?active=1",
+                Duration::from_millis(100),
+            )
+            .await;
+        assert!(matches!(result, Err(ApiError::Transport(_))));
+        assert!(!state.record(result));
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("request failed:")
+        );
+        assert!(
+            state.data.is_some(),
+            "last good rows stay visible beside the error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_never_starts_a_second_request() {
+        use std::sync::atomic::Ordering;
+        // The interval (50ms) is far shorter than the answer (400ms).
+        let m = mock(200, r#"{"tools":[]}"#, Duration::from_millis(400));
+        let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+        let task = tokio::spawn(fetch_loop(
+            Arc::new(client(&m.url)),
+            Endpoint::Sessions,
+            Duration::from_millis(50),
+            tx,
+            Arc::new(Notify::new()),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Msg::Sessions(Ok(_)))));
+        // Right after the slow answer no burst of missed ticks fires at once.
+        assert_eq!(m.hits.load(Ordering::SeqCst), 1);
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        task.abort();
+        assert_eq!(
+            m.peak.load(Ordering::SeqCst),
+            1,
+            "never two requests in flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_building_repoll_waits_for_the_answer_before_asking_again() {
+        use std::sync::atomic::Ordering;
+        let building = r#"{"identities":[{"tool":"claude","identity":"a","state":"building"}],"kinds":[],"names":[],"columns":{}}"#;
+        let m = mock(200, building, Duration::from_millis(200));
+        let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+        let task = tokio::spawn(fetch_loop(
+            Arc::new(client(&m.url)),
+            Endpoint::Breakdown,
+            Duration::from_secs(60),
+            tx,
+            Arc::new(Notify::new()),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Msg::Breakdown(Ok(ref r))) if r.is_building()));
+        // The next ask comes after the 3s pause, not at once, and never overlaps.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(m.hits.load(Ordering::SeqCst), 1);
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        task.abort();
+        assert_eq!(m.peak.load(Ordering::SeqCst), 1);
     }
 }

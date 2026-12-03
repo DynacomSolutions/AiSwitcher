@@ -60,7 +60,7 @@ The server caches expensive reads.
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (file read only; the host collector rewrites it each cycle) |
-| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway). `ais tui` polls it every 60s (3s while an identity is `building`) |
+| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway). `ais tui` polls it every 60s (3s after an answer with a `building` identity, never overlapping; 30s request ceiling) |
 
 ## Endpoints
 
@@ -1279,8 +1279,10 @@ the table why no transcript can be read.
 
 `GET /api/sessions/tree?tool=&identity=&days=30&active=1`
 
-Clients: the Sessions page of the web app and the Sessions tab of `ais tui` (`days=30`, all identities, polled every 30s; the tab lists
-roots newest first with subagents indented under their parent, and a slice with no nodes and no `error` shows no header).
+Clients: the Sessions page of the web app and the Sessions tab of `ais tui`. Both default to `active=1` and poll every 30s. The TUI sends
+`?active=1` with no `days`, waits 45s at most, keeps one request in flight and shows an HTTP error with its status. The tab lists
+roots newest first with subagents indented under their parent, and a slice with no nodes and no `error` shows no header.
+A scan of 30 days or more over every identity can pass the 120s scan ceiling and answer 500 on a cluster console: do not use it as a default.
 
 What-spawned-what: parent/child links between sessions and the subagent
 threads/sidecar agents the tools record locally. Heavy JSONL/SQLite reads
