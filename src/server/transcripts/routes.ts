@@ -64,18 +64,26 @@ export function archiveMissing(deps: TranscriptRoutesDeps = {}): string[] {
 export const ARCHIVE_LIST_DEADLINE_MS = 6_000;
 export const ARCHIVE_TRANSCRIPT_DEADLINE_MS = 12_000;
 
-/** Ends a wait with a 504 after `ms`. The late result is dropped (the store call has its own limits). */
-export async function withDeadline<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+/**
+ * Ends a wait with a 504 after `ms` and aborts the work: `work` gets an AbortSignal that fires at the deadline, so an object store read
+ * stops at the deadline and frees its socket and buffers. A plain promise is accepted too (it is only dropped).
+ */
+export async function withDeadline<T>(work: Promise<T> | ((signal: AbortSignal) => Promise<T>), ms: number, what: string): Promise<T> {
+  const controller = new AbortController();
+  const running = typeof work === "function" ? work(controller.signal) : work;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new HttpError(504, `${what} did not answer in ${Math.round(ms / 1000)} s`)), ms);
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new HttpError(504, `${what} did not answer in ${Math.round(ms / 1000)} s`));
+    }, ms);
   });
   try {
-    return await Promise.race([work, late]);
+    return await Promise.race([running, late]);
   } finally {
     if (timer) clearTimeout(timer);
     // A late rejection of the dropped work must not become an unhandled rejection.
-    work.catch(() => undefined);
+    running.catch(() => undefined);
   }
 }
 
@@ -87,9 +95,9 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
     if (!a) throw new HttpError(503, `the transcript archive is not configured (set ${missingReaderSettings(env()).join(", ")})`);
     return a;
   };
-  const wrap = async <T,>(fn: () => Promise<T>, deadlineMs = ARCHIVE_LIST_DEADLINE_MS): Promise<T> => {
+  const wrap = async <T,>(fn: (signal: AbortSignal) => Promise<T>, deadlineMs = ARCHIVE_LIST_DEADLINE_MS): Promise<T> => {
     try {
-      return await withDeadline(fn(), deps.deadlineMs ?? deadlineMs, "the transcript archive");
+      return await withDeadline((signal) => fn(signal), deps.deadlineMs ?? deadlineMs, "the transcript archive");
     } catch (err) {
       if (err instanceof HttpError) throw err;
       if (err instanceof ArchiveReadError) throw new HttpError(502, err.message);
@@ -131,7 +139,7 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
       ...(generation !== undefined ? { generation } : {}),
       tail: intParam(c, "tail", 500, 1, 2000),
     };
-    const out = await wrap(() => a.transcript(key), ARCHIVE_TRANSCRIPT_DEADLINE_MS);
+    const out = await wrap((signal) => a.transcript(key, { signal }), ARCHIVE_TRANSCRIPT_DEADLINE_MS);
     if (!out) throw new HttpError(404, "session not found in the archive");
     return c.json(out, 200, noStore);
   });
