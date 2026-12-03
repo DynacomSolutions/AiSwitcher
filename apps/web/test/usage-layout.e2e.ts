@@ -1,0 +1,247 @@
+// End-to-end: the Usage page and the Breakdown page keep header, filter bar and tab row still while data arrives.
+//
+// Not picked up by plain `bun test` (the file name has no .test. part). Run from the repo root with:
+//   (cd apps/web && pnpm install --frozen-lockfile && pnpm build) && bun test ./apps/web/test/usage-layout.e2e.ts
+// Env: AIS_E2E_CHROMIUM (binary), AIS_E2E_EVIDENCE (dir for screenshots), AIS_WEB_E2E_SCRATCH (run folder).
+//
+// No daemon runs here. A small static server serves apps/web/dist and answers the usage routes with synthetic data of the
+// size of a live console (many sources, so the status box wraps on a phone), each answer late and at a different time.
+// A frame recorder samples the top of the filter bar and of the tab row on every frame from the first paint on.
+// Both must stay within 1 px from the first frame to the last, at 360, 390 and 1440 px, on every tab.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { extname, join, normalize } from "node:path";
+import { Cdp, type Session } from "../../chrome-extension/test/e2e/cdp.ts";
+import type { BreakdownSeriesIdentity, BreakdownSeriesResponse, UsageProjectRow, UsageResponse, UsageResult, UsageSeriesResponse } from "../src/types/api.ts";
+
+const repoRoot = join(import.meta.dir, "../../..");
+const distDir = process.env.AIS_WEB_DIST ?? join(repoRoot, "apps/web/dist");
+const chromium = process.env.AIS_E2E_CHROMIUM
+  ?? ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/local/bin/chromium"].find(p => existsSync(p));
+const evidence = process.env.AIS_E2E_EVIDENCE;
+const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? join(repoRoot, "apps/web/node_modules/.cache/ais-web-e2e");
+
+const NOW = Date.now();
+const iso = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();
+const dayKey = (back: number) => iso(-back * 86_400_000).slice(0, 10);
+
+/* ----------------------------------- fixture: the size of a live console ----------------------------------- */
+
+const PROVIDERS = ["anthropic", "openai", "xai", "moonshot", "zai", "bedrock", "gemini"];
+const MODELS = ["synthetic-model-a", "synthetic-model-b", "synthetic-model-c"];
+const APPS = ["synthetic-app-1", "synthetic-app-2", "synthetic-app-3"];
+const IDENTITIES = PROVIDERS.flatMap((p) => [1, 2, 3].map((n) => ({ provider: p, name: `SYNTHETIC_FIXTURE-${p}-${n}` })));
+const identityDto = (name: string) => ({ name, label: name, configDir: `/x/${name}`, configDirExists: true, effectiveColour: "#000000" });
+const REGISTRIES = [
+  { toolName: "claude", path: "p", identities: IDENTITIES.filter((i) => i.provider === "anthropic").map((i) => identityDto(i.name)) },
+  { toolName: "codex", path: "p", identities: IDENTITIES.filter((i) => i.provider === "openai").map((i) => identityDto(i.name)) },
+];
+
+const DAYS = 45;
+function cube(): UsageSeriesResponse {
+  const rows: { day: number; provider: string; identity: string; app: string; model: string }[] = [];
+  for (let d = 0; d < DAYS; d++) for (const id of IDENTITIES) for (const m of MODELS) rows.push({ day: d, provider: id.provider, identity: id.name, app: APPS[d % APPS.length]!, model: m });
+  const dict = {
+    day: Array.from({ length: DAYS }, (_, i) => dayKey(DAYS - 1 - i)), provider: PROVIDERS, identity: IDENTITIES.map((i) => i.name), pool: [] as string[],
+    app: APPS, consumer: [] as string[], model: MODELS, source: ["gateway"] as Array<"gateway" | "host">, costKind: ["estimate"] as Array<"estimate" | "real">,
+  };
+  return {
+    generatedAt: iso(0), zone: "UTC", dayRule: "synthetic", from: dayKey(DAYS - 1), to: dayKey(0), noModelLabel: "(no model reported)", modelRule: "synthetic", appRule: "synthetic", costRule: "synthetic",
+    gatewayAppGrain: true, segments: [{ from: dayKey(DAYS - 1), to: dayKey(0), grain: "day" }], rows: rows.length, dict,
+    columns: {
+      day: rows.map((r) => r.day), provider: rows.map((r) => PROVIDERS.indexOf(r.provider)), identity: rows.map((r) => dict.identity.indexOf(r.identity)), pool: rows.map(() => -1),
+      app: rows.map((r) => APPS.indexOf(r.app)), consumer: rows.map(() => -1), model: rows.map((r) => MODELS.indexOf(r.model)), source: rows.map(() => 0), costKind: rows.map(() => 0),
+      input: rows.map(() => 1_000_000), output: rows.map(() => 200_000), cacheRead: rows.map(() => 5_000_000), cacheWrite: rows.map(() => 300_000), reasoning: rows.map(() => 0), messages: rows.map(() => 12), cost: rows.map(() => 1.25),
+    },
+    errors: [],
+  };
+}
+
+/** 21 sources, some with an error or still pending: the status box then wraps to two lines on a phone, as live. */
+function usageDoc(): UsageResponse {
+  const results: UsageResult[] = IDENTITIES.map((id, i) => ({
+    provider: id.provider, identity: { name: id.name, label: id.name, configDir: `/x/${id.name}` },
+    ...(i % 7 === 3 ? { error: "synthetic failure" } : i % 7 === 5 ? { pending: true as const } : {
+      report: { entries: [], totalInput: 10, totalOutput: 10, totalCacheRead: 10, totalCacheWrite: 10, totalMessages: 3, totalCost: 1 },
+      dateSpan: { firstMs: NOW - 86_400_000, lastMs: NOW },
+    }),
+  }));
+  return { results, generatedAt: iso(0) };
+}
+
+const PROJECT_LABELS = Array.from({ length: 30 }, (_, i) => `synthetic-org-${i % 6}/synthetic-repo-${i}`);
+function projectsDoc(): { rows: UsageProjectRow[]; generatedAt: string; source: "gateway-ledger"; complete: boolean; projectDataFrom: string } {
+  const rows: UsageProjectRow[] = PROJECT_LABELS.map((label, i) => ({
+    path: "", project: label, source: "ledger", provider: "anthropic", identity: IDENTITIES[i % 3]!.name, tool: "claude", date: dayKey(i % 20),
+    cost: 3 + i, input: 1000 * i, output: 500 * i, cacheRead: 0, cacheWrite: 0, messages: 5, lastMs: NOW - i * 3_600_000,
+  } as UsageProjectRow));
+  return { rows, generatedAt: iso(0), source: "gateway-ledger", complete: true, projectDataFrom: dayKey(30) };
+}
+
+function breakdownDoc(): BreakdownSeriesResponse {
+  const identities: BreakdownSeriesIdentity[] = [{ id: "claude.alpha", tool: "claude", identity: "alpha", kind: "identity", state: "ready", filesRead: 3 }];
+  const days = Array.from({ length: 30 }, (_, i) => dayKey(29 - i));
+  const cols = { day: [] as number[], kind: [] as number[], name: [] as number[], calls: [] as number[], input: [] as number[], output: [] as number[], cacheRead: [] as number[], cacheWrite: [] as number[], costUsd: [] as number[] };
+  days.forEach((_, d) => {
+    [[0, 0], [1, 1], [2, 2]].forEach(([k, n]) => {
+      cols.day.push(d); cols.kind.push(k!); cols.name.push(n!); cols.calls.push(4); cols.input.push(100); cols.output.push(10); cols.cacheRead.push(0); cols.cacheWrite.push(0); cols.costUsd.push(1);
+    });
+  });
+  return {
+    estimate: true, label: "ESTIMATES from local session logs.", attribution: "rule", generatedAt: iso(0), zone: "UTC", range: { from: null, to: null },
+    identities, days, kinds: ["conversation", "mcp", "tool"], names: ["conversation", "mcp:chrome", "Bash"], models: [], columns: cols, rows: cols.day.length,
+    totals: { calls: 360, input: 9000, output: 900, cacheRead: 0, cacheWrite: 0, costUsd: 90 }, grain: "day", truncated: false, complete: true, notes: [],
+  };
+}
+
+/** Each route answers late, at its own time, as the live console does. */
+const DELAYS: Record<string, number> = { "/api/usage": 4_000, "/api/usage/series": 1_200, "/api/usage/projects": 2_500, "/api/usage/breakdown/series": 1_500, "/api/identities": 300, "/api/pools/usage": 700 };
+const answered = new Set<string>();
+
+/* ----------------------------------- harness ----------------------------------- */
+
+let server: ReturnType<typeof Bun.serve> | undefined;
+let runDir = "";
+let shortTmp = "";
+let chrome: ReturnType<typeof Bun.spawn> | undefined;
+let cdp: Cdp | undefined;
+let page: Session;
+let base = "";
+
+const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png", ".webmanifest": "application/manifest+json" };
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+function body(path: string): unknown {
+  switch (path) {
+    case "/api/usage": return usageDoc();
+    case "/api/usage/series": return cube();
+    case "/api/usage/projects": return projectsDoc();
+    case "/api/usage/breakdown/series": return breakdownDoc();
+    case "/api/identities": return { registries: REGISTRIES };
+    case "/api/pools/usage": return { todayKey: dayKey(0), weekStartKey: dayKey(6), pools: [], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } };
+    default: return undefined;
+  }
+}
+
+async function serve(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const doc = body(url.pathname);
+  if (doc !== undefined) {
+    await sleep(DELAYS[url.pathname] ?? 0);
+    answered.add(url.pathname);
+    return json(doc);
+  }
+  if (url.pathname === "/api/gateway/usage") return json({ configured: false, rows: [] });
+  if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
+  if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
+  const file = normalize(join(distDir, url.pathname));
+  if (file.startsWith(distDir) && extname(file) && (await Bun.file(file).exists())) {
+    return new Response(Bun.file(file), { headers: { "content-type": MIME[extname(file)] ?? "application/octet-stream" } });
+  }
+  return new Response(Bun.file(join(distDir, "index.html")), { headers: { "content-type": MIME[".html"]! } });
+}
+
+async function waitFor<T>(what: string, ms: number, fn: () => Promise<T | undefined | false>): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn().catch(() => undefined);
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(50);
+  }
+}
+
+async function setViewport(width: number, height: number, mobile: boolean): Promise<void> {
+  await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+}
+
+async function shot(name: string): Promise<void> {
+  if (!evidence) return;
+  await mkdir(evidence, { recursive: true });
+  const r = await page.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
+  await writeFile(join(evidence, name), Buffer.from(r.data, "base64"));
+}
+
+// The recorder samples on every frame from the first paint: the top of the filter bar, of the tab row and of the title.
+const RECORDER = `(() => { window.__rec = []; const top = (e) => (e ? Math.round(e.getBoundingClientRect().top * 10) / 10 : null);
+  const f = () => { const m = document.querySelector('main'); if (m) { const t = top(m.querySelector('h1')); const b = top(m.querySelector('[role=group][aria-label=Filters]')); const n = top(m.querySelector('nav[aria-label="Page sections"]')); if (t !== null || b !== null || n !== null) window.__rec.push({ t, b, n }); } requestAnimationFrame(f); };
+  requestAnimationFrame(f); })();`;
+
+beforeAll(async () => {
+  if (!chromium) throw new Error("no Chromium found; set AIS_E2E_CHROMIUM");
+  if (!existsSync(join(distDir, "index.html"))) throw new Error(`apps/web is not built (${distDir}/index.html missing); run pnpm build in apps/web`);
+  server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: serve });
+  base = `http://127.0.0.1:${server.port}`;
+  await mkdir(scratchRoot, { recursive: true });
+  runDir = await mkdtemp(join(scratchRoot, "ais-web-usage-layout-e2e-"));
+  shortTmp = await mkdtemp(join(existsSync("/dev/shm") ? "/dev/shm" : scratchRoot, "ais-ul-"));
+  chrome = Bun.spawn([
+    chromium, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+    `--user-data-dir=${join(runDir, "profile")}`, "--remote-debugging-port=0", "about:blank",
+  ], { stdout: "ignore", stderr: Bun.file(join(runDir, "chromium.log")), env: { ...process.env, TMPDIR: shortTmp } });
+  const wsUrl = await waitFor("DevToolsActivePort", 45_000, async () => {
+    const f = Bun.file(join(runDir, "profile", "DevToolsActivePort"));
+    if (!(await f.exists())) return undefined;
+    const [p, path] = (await f.text()).trim().split("\n");
+    return p && path ? `ws://127.0.0.1:${p}${path}` : undefined;
+  });
+  cdp = await Cdp.connect(wsUrl);
+  const { targetInfos } = await cdp.send<{ targetInfos: { targetId: string; type: string }[] }>("Target.getTargets");
+  const tab = targetInfos.find(t => t.type === "page");
+  if (!tab) throw new Error("no page target");
+  page = await cdp.attach(tab.targetId);
+  await page.send("Page.enable");
+  await page.send("Runtime.enable");
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: RECORDER });
+}, 120_000);
+
+afterAll(async () => {
+  try { cdp?.close(); } catch { /* gone */ }
+  if (chrome) { chrome.kill(); await chrome.exited; }
+  if (server) await server.stop(true);
+  if (shortTmp) await rm(shortTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  if (runDir) await rm(runDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+}, 60_000);
+
+type Frame = { t: number | null; b: number | null; n: number | null };
+const range = (frames: Frame[], key: keyof Frame) => {
+  const v = frames.map((f) => f[key]).filter((x): x is number => x !== null);
+  return v.length === 0 ? { min: NaN, max: NaN, spread: NaN } : { min: Math.min(...v), max: Math.max(...v), spread: Math.max(...v) - Math.min(...v) };
+};
+
+const ROUTES: { path: string; needs: string[] }[] = [
+  { path: "/usage", needs: ["/api/usage", "/api/usage/series"] },
+  { path: "/usage/models", needs: ["/api/usage", "/api/usage/series"] },
+  { path: "/usage/sources", needs: ["/api/usage", "/api/usage/series"] },
+  { path: "/usage/projects", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"] },
+  { path: "/usage/repos", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"] },
+  { path: "/usage/orgs", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"] },
+  { path: "/breakdown", needs: ["/api/usage/breakdown/series"] },
+];
+
+describe("Usage and Breakdown hold the title, the filter bar and the tab row while data arrives", () => {
+  for (const [width, height, mobile] of [[360, 800, true], [390, 844, true], [1440, 900, false]] as const) {
+    for (const route of ROUTES) {
+      test(`${width} px ${route.path}: filter bar and tab row move at most 1 px from the first frame to the loaded page`, async () => {
+        await setViewport(width, height, mobile);
+        answered.clear();
+        await page.send("Page.navigate", { url: `${base}${route.path}` });
+        await waitFor("the tab row", 20_000, async () => page.eval<boolean>("!!document.querySelector('main nav[aria-label=\"Page sections\"]')"));
+        await waitFor("every answer", 30_000, async () => route.needs.every((p) => answered.has(p)));
+        await sleep(900);
+        const frames = await page.eval<Frame[]>("window.__rec");
+        const filter = range(frames, "b");
+        const tabs = range(frames, "n");
+        const title = range(frames, "t");
+        console.log(`${width}px ${route.path}: frames ${frames.length}, title ${title.min}..${title.max}, filter bar ${filter.min}..${filter.max}, tab row ${tabs.min}..${tabs.max}`);
+        await shot(`usage-layout-${route.path.replaceAll("/", "-").slice(1)}-${width}.png`);
+        expect(frames.length).toBeGreaterThan(10);
+        expect(filter.spread, "filter bar top").toBeLessThanOrEqual(1);
+        expect(tabs.spread, "tab row top").toBeLessThanOrEqual(1);
+      }, 90_000);
+    }
+  }
+});

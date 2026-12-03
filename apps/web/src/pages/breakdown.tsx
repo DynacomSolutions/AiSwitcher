@@ -347,8 +347,9 @@ export function BreakdownPage() {
     <div className="space-y-5">
       <PageHeader
         title="Breakdown"
-        description={`What used the most tokens and estimated cost: tool calls, MCP servers, code edits. ${decoded ? (ledger ? "Estimates from the gateway ledger" : "Local-log estimates") : "Estimates"}, not real spend.`}
+        description="What used the most tokens and estimated cost: tool calls, MCP servers, code edits. Estimates, not real spend. The cards and the chart name the source."
         updatedAt={series.dataUpdatedAt}
+        reserveUpdated
       />
 
       <FilterBar

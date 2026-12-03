@@ -552,6 +552,7 @@ export function UsagePage() {
         title="Usage"
         description="Local token and cost estimates per upstream provider, aggregated by the server."
         updatedAt={series.dataUpdatedAt}
+        reserveUpdated
       />
 
       <FilterBar
@@ -564,8 +565,6 @@ export function UsagePage() {
         <MultiSelect label="App" options={(options?.apps ?? []).map((a) => ({ value: a, label: a }))} selected={state.app} onChange={(app) => change({ app })} />
         <PeriodSelect value={state.since} onChange={(since) => change({ since })} disabled={cube === undefined} />
       </FilterBar>
-
-      <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />
 
       <PageTabs tabs={TABS} active={active} base={USAGE_BASE} search={search} />
 
@@ -620,6 +619,10 @@ export function UsagePage() {
           <Skeleton className="h-64 w-full rounded-xl" />
         )
       ) : null}
+
+      {/* Last on the page: the usage answer is the slowest, and its box wraps to a height nobody knows before it arrives.
+          Above the tabs it pushed the tab row down by its own height when it came in. */}
+      <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />
     </div>
   );
 }
