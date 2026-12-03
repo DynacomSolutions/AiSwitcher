@@ -35,63 +35,39 @@ endpoint `GET /api/herdr-bridge` and its scheduler, the Herdr tab titles set by
 the session sidecar and the Pi extension, the overview panel's bridge poll and
 highlight markers, and the Herdr-driven `ais claude-swap continue` step. See `history.md`.
 
-`ais herdr` and `apps/tui/src/herdr.rs` stay for now. The live image tty1 boot
-runs `exec /usr/bin/ais herdr` (`image/archiso/airootfs/etc/profile.d/ais-live-boot.sh`)
-and Herdr stays installed in the live image. In live mode the command only execs
-the raw herdr client. Outside live mode the right-hand overview panel still works
-(cost, limit bars, resets, breach marker). It polls only `/api/limits`, `/api/usage`
-and `/api/spend-guard`, and it no longer marks which identities have open herdr
-panes. `ais upgrade` keeps its herdr row. An open owner question decides whether to
-cut `ais herdr` down to the raw launcher and drop the overview mode.
+`ais herdr` and `apps/tui/src/herdr.rs` stay as a plain launcher. The live image
+tty1 boot runs `exec /usr/bin/ais herdr`
+(`image/archiso/airootfs/etc/profile.d/ais-live-boot.sh`) and Herdr stays
+installed in the live image. In live mode the command execs the raw herdr client
+directly without starting the console daemon. Outside live mode, the right-hand
+overview panel renders cost, limit bars, resets and breach markers. It polls
+only `/api/limits`, `/api/usage` and `/api/spend-guard`, and does not mark open
+herdr panes. `ais upgrade` keeps its herdr row.
 
-## `ais herdr` wrapper (2026-09-11, task-ais-herdr-wrapper)
+## `ais herdr` plain launcher
 
-`src/cli/herdr.ts` + `apps/tui/src/overview.rs` implement the user-facing
-wrapper: `ais herdr` opens a dedicated `ais-herdr` tmux session with the
-REAL herdr client on the LEFT pane and `aistui --overview` on the RIGHT
-pane, landing focus on herdr. The overview is a MODE of aistui (same
-binary, `--overview` argv flag), not a second binary: a compact,
-width-responsive single screen (per identity: estimated cost, session/week
-(/month) limit bars, next reset, spend-guard breach marker). It once
-highlighted the identities whose herdr panes were open, driven by
-`/api/herdr-bridge`; the endpoint and the highlights were removed on 2 Dec 2026.
+`src/cli/herdr.ts`, `apps/tui/src/herdr.rs` and `apps/tui/src/overview.rs`
+implement the foreground launcher:
 
-- **herdr is never bundled, vendored, or installed by ais.** The wrapper
-  only LOCATES the user's own binary through `resolveHerdrBinary()`
-  (shared/herdr-bin.ts: AIS_HERDR_BIN override > PATH > ~/.local/bin/herdr)
-  and executes it; a missing herdr is a clear error. herdr updates stay fully independent
-  (`ais upgrade` no longer has a herdr row).
-- **Session semantics.** `ais-herdr` exists -> attach (never duplicate);
-  `--new` kills and recreates; `--panel-width=N` (16..80, default 42)
-  sizes the right pane via `split-window -l`; `--panel-cmd=<cmd>` replaces
-  the panel command for power users; `--raw` execs plain herdr with no
-  wrapper at all; `--tmux-socket=<name>` / `AIS_TMUX_SOCKET` runs the whole
-  thing on an isolated tmux server (how the live verification below ran
-  without touching the user's session); stdin that is not a TTY creates
-  the session detached and prints the attach command instead of attaching
-  (scripting/headless use).
-- **Nesting guard.** Running tmux inside a herdr pane (herdr panes carry
-  `HERDR_*` env vars, verified live: HERDR_PANE_ID, HERDR_WORKSPACE_ID)
-  or inside another tmux (`TMUX`) is refused with a `--force` escape
-  hatch; nested pane-managers are a foot-gun.
-- **Honest failure display.** The window sets `remain-on-exit on`, so a
-  dead herdr client (e.g. `--remote` against a host without herdr) keeps
-  its last output visible instead of vanishing with the pane.
-- **Console credentials never touch argv.** AIS_CONSOLE_URL /
-  AIS_CONSOLE_TOKEN reach the right pane through `tmux set-environment`
-  (session env, inherited by panes spawned afterwards), the same
-  never-print-the-token discipline as everywhere else.
-- **Remote mode.** `--remote=<ssh-target>` runs `herdr --remote <target>`
-  on the left (herdr's own documented form, verified against 0.8.2). The
-  right panel then defaults to LOCAL ais data and shows an
-  AIS_OVERVIEW_NOTE line that says so.
-  `--remote-ais` additionally mirrors the remote machine's console: the
-  hidden `ais __herdr_panel --remote=<target>` subcommand (running INSIDE
-  the right pane, so the tunnel's lifetime is exactly the pane's) reads
-  the remote's `~/.ais/web/server.json` over ssh (BatchMode + strict host
-  key checking, same discipline as sync), starts `ssh -N -L
-  127.0.0.1:<free>:127.0.0.1:<remote-port>`, verifies the tunnelled
-  console answers, and execs `aistui --overview` against it with the
-  remote token. ANY failure (no server.json, ssh refused, tunnel dead)
-  tears the tunnel down and falls back to the LOCAL console with
-  AIS_OVERVIEW_NOTE explaining it - the panel never fakes a remote view.
+- **Herdr stays independent.** AIS never bundles, vendors or installs herdr.
+  `resolveHerdrBinary()` (`src/shared/herdr-bin.ts`) checks `AIS_HERDR_BIN`,
+  then `PATH`, then `~/.local/bin/herdr`. Missing herdr returns a clear error.
+- **Live and `--raw` modes.** When `AIS_LIVE=1` or `--raw` is set, `ais herdr`
+  execs the resolved `herdr` binary directly (passing `--remote <target>` when
+  given) and does not start the console daemon.
+- **Native overview wrapper.** Otherwise `ais herdr` requires an interactive
+  TTY, checks the `HERDR_*` nesting guard (`--force` bypasses it), resolves
+  `aistui` (with one-shot release self-heal) and runs `aistui herdr` in the
+  foreground with herdr on the left and the local overview panel on the right
+  (`--panel-width=16..80`, default `42`).
+- **Console credentials and idle shutdown.** `AIS_CONSOLE_URL` and
+  `AIS_CONSOLE_TOKEN` pass to `aistui` through environment variables, never
+  `argv`. A console daemon started by `ais herdr` exits after
+  `HERDR_CONSOLE_IDLE_SHUTDOWN_MS` of idle time unless
+  `AIS_HERDR_KEEP_CONSOLE=1` is set.
+- **Remote passthrough.** `--remote=<ssh-target>` passes `--remote <target>` to
+  the real `herdr` client. The overview panel always reads the local console and
+  shows `AIS_OVERVIEW_LABEL` and `AIS_OVERVIEW_NOTE` to say so.
+- **Removed flags.** Unknown flags fail with `CliUsageError`. The remote-console
+  SSH tunnel (`--remote-ais`) and old tmux-era flags (`--new`, `--panel-cmd`,
+  `--tmux-socket`) are removed.

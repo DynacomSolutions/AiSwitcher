@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 /**
  * Resolution of the third-party herdr binary for every AIS caller (the
- * metadata bridge, `ais herdr`'s wrapper, `ais upgrade`'s herdr row).
+ * `ais herdr` launcher and `ais upgrade`'s herdr row).
  *
  * herdr is NEVER bundled, vendored, or installed by ais: updates must stay
  * independent, so this only ever LOCATES a herdr the user already has.
