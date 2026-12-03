@@ -159,12 +159,16 @@ export class TranscriptShipper {
 
   // Health and metrics state. Health reads the loop beat only. Store and index reachability are metrics, never liveness.
   private lastProgressMs: number;
-  /** Whether the last call to the store and to Postgres worked. They start as up: the first probe corrects them. */
+  /** Whether the last call to the store and to Postgres worked. They start as up: the first probe corrects them. The metric for the store shows only after `storeChecked`. */
   storeUp = true;
   indexUp = true;
   failuresTotal = 0;
   /** Files skipped by the open checks (symlink, FIFO, swapped file, path outside the root). */
   unsafeSkips = 0;
+  /** Files that vanished between the listing and the open (deleted, moved or renamed). Normal, not unsafe. */
+  goneSkips = 0;
+  /** True once a call to the object store has ended. Until then `ais_transcript_store_up` has no series. */
+  storeChecked = false;
   /** True when the last pass found no transcript file under the root (a missing or empty mount). */
   rootEmpty = false;
   lastShipSeconds = 0;
@@ -227,6 +231,8 @@ export class TranscriptShipper {
     } catch (err) {
       if (err instanceof ObjectStoreError) this.storeUp = false;
       throw err;
+    } finally {
+      this.storeChecked = true;
     }
   }
 
@@ -351,7 +357,8 @@ export class TranscriptShipper {
         return await this.shipFileOnce(f, key);
       } catch (err) {
         if (err instanceof UnsafeFile) {
-          this.unsafeSkips += 1;
+          if (err.reason === "missing") this.goneSkips += 1;
+          else this.unsafeSkips += 1;
           this.log(`${f.tool}/${f.identity} ${f.sessionId}: skipped (${err.reason})`);
           return { parts: 0, bytes: 0 };
         }

@@ -2666,7 +2666,8 @@ One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on 
   `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (no write, no symlink at the last name, no hang on a FIFO), then `fstat` on the open descriptor: it must
   be a regular file with the device and inode of the listing, and the real path of the descriptor (`/proc/self/fd/<n>`, Linux) must be under the
   real root (this catches a parent folder that became a symlink). Any other result skips the file, logs the reason (never a path) and counts
-  `ais_transcript_files_skipped_unsafe_total`. The shipper never writes, renames, truncates or deletes a file. The mount must be read only too.
+  `ais_transcript_files_skipped_unsafe_total`. A file that is gone at the open (deleted, moved to `archived_sessions/`, or renamed during a long
+  pass) is normal: it is skipped quietly and counted in `ais_transcript_files_gone_total`, never as unsafe. The shipper never writes, renames, truncates or deletes a file. The mount must be read only too.
   Tests: symlink swap after the listing, FIFO, a file swapped for a new inode, a parent folder swapped for a symlink (same inode through a hard
   link), and a read-only tree whose content, size, times and names stay the same.
 - Which files: `classify.ts`. `claude/<identity>/projects/<project-key>/<session>.jsonl` (also the sibling folder
@@ -2713,7 +2714,7 @@ One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on 
 - Live files: a file ships at most once per `AIS_TRANSCRIPT_FLUSH_GAP_SECONDS` (30), unless a whole part is waiting. A last line without a
   line end waits, and ships alone when the file did not change for `AIS_TRANSCRIPT_SETTLE_SECONDS` (300).
 - History import: the first pass walks the whole root and ships everything, newest file first, with `AIS_TRANSCRIPT_CONCURRENCY` (3) files at
-  once. The process sets CPU nice 10 and the lowest best-effort IO class (`io-priority.ts`, Linux, best effort). The node row in
+  once. The process sets CPU nice 10 and the idle IO class (class 3, level 0, `io-priority.ts`, Linux; a failed call is ignored). The node row in
   `ais_transcript_node` counts `files_total`, `files_shipped`, `bytes_total`, `bytes_shipped`, `failures` and `last_ship_at`, and sets
   `import_complete_at` once, in the first pass that leaves nothing pending. An empty or missing root never completes the import (it may be an
   unmounted folder): the row stays open and `ais_transcript_root_empty` reads 1. A failed file waits (30 s, doubling, at most 15 minutes) and the
@@ -2748,8 +2749,10 @@ One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on 
   a 90 s limit for each attempt. A database that is down at start never ends the process.
 - `GET /metrics` (Prometheus text, label `node`): `ais_transcript_files_pending`, `ais_transcript_bytes_pending`,
   `ais_transcript_last_ship_timestamp_seconds` (0 before the first ship), `ais_transcript_ship_failures_total`,
-  `ais_transcript_store_up` and `ais_transcript_index_up` (1 when the last call worked, else 0; both 0 before the start steps worked),
-  `ais_transcript_root_empty` (1 when the last pass found no transcript file), `ais_transcript_files_skipped_unsafe_total`, and the extras
+  `ais_transcript_store_up` and `ais_transcript_index_up` (1 when the last call worked, else 0). `index_up` is 0 before the start steps worked,
+  so an alert sees a node that never became ready. `store_up` has no series until the first object store call ends, so a database outage at
+  start never reads as a store outage. `ais_transcript_root_empty` (1 when the last pass found no transcript file),
+  `ais_transcript_files_skipped_unsafe_total`, `ais_transcript_files_gone_total` (files that vanished before the open), and the extras
   `ais_transcript_files_total`, `ais_transcript_bytes_total`, `ais_transcript_files_diverged`, `ais_transcript_last_scan_timestamp_seconds`.
   Scrape it into VictoriaMetrics next to the other node metrics.
 - Suggested alert rules for `.cluster` (watchdog):
@@ -2779,9 +2782,9 @@ One extra container of the `ais-gateway-node` DaemonSet, so one shipper runs on 
   expr: increase(kube_pod_container_status_restarts_total{container="transcript-ship"}[30m]) > 2
 ```
 
-  A node with no transcript metric at all is also a gap: alert on `absent` per node, or on a node that runs `ais-gateway-node` and has no sample.
+  A node with no transcript metric at all is also a gap: alert on `absent` per node, or on a node that runs a `ais-transcript-ship` pod and has no sample.
   Set the low priority in the container spec too (small CPU request, a low CPU limit, and the IO weight where the runtime has one): the
-  process asks for nice 10 and the lowest best-effort IO class (`io-priority.ts`), but a container may refuse it.
+  process asks for nice 10 and the idle IO class (`io-priority.ts`), but a container may refuse it.
 
 ### Console read (`src/server/transcripts/`)
 

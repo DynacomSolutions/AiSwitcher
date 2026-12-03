@@ -399,6 +399,20 @@ describe("transcript shipper", () => {
     expect(store.puts).toHaveLength(2);
   });
 
+  test("the store metric has no series before the first store call ends, then 1 or 0; the index metric reads 0 before the start steps", async () => {
+    const r = await root();
+    await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
+    const { shipper, store } = make(r);
+    expect(renderShipperMetrics(undefined, "node-a")).not.toContain("ais_transcript_store_up");
+    expect(renderShipperMetrics(undefined, "node-a")).toContain('ais_transcript_index_up{node="node-a"} 0');
+    expect(renderShipperMetrics(shipper, "node-a")).not.toContain("ais_transcript_store_up");
+    await shipper.scanOnce();
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_store_up{node="node-a"} 1');
+    store.down = true;
+    await expect(shipper.scanOnce()).rejects.toThrow();
+    expect(renderShipperMetrics(shipper, "node-a")).toContain('ais_transcript_store_up{node="node-a"} 0');
+  });
+
   test("health fails only when the loop is stuck; a store or index outage shows as up metrics and keeps liveness green", async () => {
     const r = await root();
     await writeRel(r, CLAUDE_A, claudeLines("a", 0, 2).join("\n") + "\n");
