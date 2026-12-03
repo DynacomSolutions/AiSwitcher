@@ -1,13 +1,27 @@
-import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "@/lib/api";
 import type { AccountTree } from "@/lib/account-tree";
 import { adjustRefreshCounts, applyRefreshedLimits, isIdentityRefreshing, limitsRefetchInterval, POLL, reconcileLimits } from "@/lib/limits-reconciliation";
+import { keepNewerByTimestamp, type TimestampValue } from "@/lib/monotonic";
 import { resetLogPollMs, resetLogRequest, type ResetLogFilters } from "@/lib/reset-log";
 import { MODELS_POLL_MS } from "@/lib/models-check";
 import type { LimitsResponse, LoginFlowStatus, ResetLogQuery, ResetLogResponse } from "@/types/api";
 
 export { POLL, reconcileLimits, limitsRefetchInterval } from "@/lib/limits-reconciliation";
+export { keepNewerByTimestamp } from "@/lib/monotonic";
+
+function monotonicQueryFn<T>(
+  client: QueryClient,
+  queryKey: QueryKey,
+  fetcher: (signal: AbortSignal) => Promise<T>,
+  getTimestamp: (value: NoInfer<T>) => TimestampValue,
+): (context: { signal: AbortSignal }) => Promise<T> {
+  return async ({ signal }) => {
+    const incoming = await fetcher(signal);
+    return keepNewerByTimestamp(client.getQueryData<T>(queryKey), incoming, getTimestamp);
+  };
+}
 
 export const qk = {
   status: ["status"] as const,
@@ -59,17 +73,19 @@ export function useStatusQuery() {
 }
 
 export function useProcessesQuery() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.processes,
-    queryFn: api.getProcesses,
+    queryFn: monotonicQueryFn(client, qk.processes, () => api.getProcesses(), (data) => data.scannedAt),
     refetchInterval: POLL.live,
   });
 }
 
 export function useSpendGuardQuery() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.spendGuard,
-    queryFn: api.getSpendGuard,
+    queryFn: monotonicQueryFn(client, qk.spendGuard, () => api.getSpendGuard(), (data) => data.lastCycleAt),
     refetchInterval: POLL.slow,
   });
 }
@@ -83,9 +99,10 @@ export function useIdentitiesQuery() {
 }
 
 export function usePermissionsQuery() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.permissions,
-    queryFn: () => api.getPermissions(),
+    queryFn: monotonicQueryFn(client, qk.permissions, () => api.getPermissions(), (data) => data.generatedAt),
     refetchInterval: POLL.slow,
   });
 }
@@ -109,7 +126,7 @@ export function useLimitsQuery() {
         if (!authoritative) return latest;
         const results = latest.results.map((row) => row.toolName === "codex" && row.identity.name === pending.identity.name
           ? { ...authoritative, identity: row.identity } : row);
-        return reconcileLimits(latest, { ...latest, results });
+        return reconcileLimits(latest, { ...latest, results, fetchedAt: scoped.fetchedAt });
       }
       const incoming = await api.getLimits(undefined, signal);
       return reconcileLimits(client.getQueryData<LimitsResponse>(qk.limits), incoming);
@@ -164,9 +181,10 @@ export function useRefreshLimits() {
 
 /** `enabled: false` skips the read (the scan is heavy on the server). */
 export function useUsageQuery(enabled = true) {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.usage,
-    queryFn: ({ signal }) => api.getUsage(signal),
+    queryFn: monotonicQueryFn(client, qk.usage, (signal) => api.getUsage(signal), (data) => data.generatedAt),
     enabled,
     staleTime: POLL.slow,
   });
@@ -174,9 +192,10 @@ export function useUsageQuery(enabled = true) {
 
 /** The usage day cube. Pages filter and bucket it themselves, so a filter change makes no request. */
 export function useUsageSeriesQuery() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.usageSeries,
-    queryFn: ({ signal }) => api.getUsageSeries(signal),
+    queryFn: monotonicQueryFn(client, qk.usageSeries, (signal) => api.getUsageSeries(signal), (data) => data.generatedAt),
     staleTime: POLL.slow,
   });
 }
@@ -208,9 +227,11 @@ export function useGatewayUsageQuery(days: number) {
  * while the next one loads. `enabled: false` skips the read (an empty selection, or the tree is not known yet).
  */
 export function useBreakdownSeriesQuery(params: Record<string, string>, enabled: boolean) {
+  const client = useQueryClient();
+  const queryKey = qk.breakdownSeriesFor(params);
   return useQuery({
-    queryKey: qk.breakdownSeriesFor(params),
-    queryFn: ({ signal }) => api.getBreakdownSeries(params, signal),
+    queryKey,
+    queryFn: monotonicQueryFn(client, queryKey, (signal) => api.getBreakdownSeries(params, signal), (data) => data.generatedAt),
     enabled,
     staleTime: POLL.slow,
     placeholderData: keepPreviousData,
@@ -219,9 +240,10 @@ export function useBreakdownSeriesQuery(params: Record<string, string>, enabled:
 
 /** The server reads the host collector's aggregate. The page filters by provider, identity and period. */
 export function useUsageProjectsQuery(enabled: boolean) {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.usageProjects,
-    queryFn: ({ signal }) => api.getUsageProjects(signal),
+    queryFn: monotonicQueryFn(client, qk.usageProjects, (signal) => api.getUsageProjects(signal), (data) => data.generatedAt),
     enabled,
     staleTime: POLL.slow,
     placeholderData: keepPreviousData,
@@ -231,16 +253,23 @@ export function useUsageProjectsQuery(enabled: boolean) {
 /** The what-spawned-what tree. Polls lightly while the page is open so new
  * roots appear on their own; the server caches for 15s. */
 export function useSessionTreeQuery(tool: string, identity: string, days: number, active: boolean, enabled = true) {
+  const client = useQueryClient();
+  const queryKey = qk.sessionTree(tool, identity, days, active);
   return useQuery({
     enabled,
-    queryKey: qk.sessionTree(tool, identity, days, active),
-    queryFn: () =>
-      api.getSessionTree(
-        tool.length > 0 ? tool : undefined,
-        identity.length > 0 ? identity : undefined,
-        days,
-        active,
-      ),
+    queryKey,
+    queryFn: monotonicQueryFn(
+      client,
+      queryKey,
+      () =>
+        api.getSessionTree(
+          tool.length > 0 ? tool : undefined,
+          identity.length > 0 ? identity : undefined,
+          days,
+          active,
+        ),
+      (data) => data.generatedAt,
+    ),
     refetchInterval: POLL.tree,
     placeholderData: keepPreviousData,
   });
@@ -248,16 +277,23 @@ export function useSessionTreeQuery(tool: string, identity: string, days: number
 
 /** Agent sessions of every node from the gateway ledger (active and finished). The server reads the ledger at most every 10 seconds for each day range. `provider` and `identity` are comma lists. */
 export function useGatewaySessionsQuery(provider: string, identity: string, days: number, active: boolean, enabled = true) {
+  const client = useQueryClient();
+  const queryKey = ["gateway-sessions", provider, identity, days, active] as const;
   return useQuery({
     enabled,
-    queryKey: ["gateway-sessions", provider, identity, days, active] as const,
-    queryFn: () =>
-      api.getGatewaySessions(
-        provider.length > 0 ? provider : undefined,
-        identity.length > 0 ? identity : undefined,
-        days,
-        active,
-      ),
+    queryKey,
+    queryFn: monotonicQueryFn(
+      client,
+      queryKey,
+      () =>
+        api.getGatewaySessions(
+          provider.length > 0 ? provider : undefined,
+          identity.length > 0 ? identity : undefined,
+          days,
+          active,
+        ),
+      (data) => data.asOf,
+    ),
     refetchInterval: POLL.tree,
     placeholderData: keepPreviousData,
   });
@@ -286,9 +322,11 @@ export function useSessionTranscriptQuery(
 
 /** The transcript archive: sessions of every node from the index and object store, with import progress per node. */
 export function useArchiveSessionsQuery(tool: string, identity: string, days: number) {
+  const client = useQueryClient();
+  const queryKey = qk.archiveSessions(tool, identity, days);
   return useQuery({
-    queryKey: qk.archiveSessions(tool, identity, days),
-    queryFn: () => api.getArchiveSessions(tool || undefined, identity || undefined, days),
+    queryKey,
+    queryFn: monotonicQueryFn(client, queryKey, () => api.getArchiveSessions(tool || undefined, identity || undefined, days), (data) => data.generatedAt),
     refetchInterval: POLL.tree,
     placeholderData: keepPreviousData,
   });
@@ -321,9 +359,12 @@ export function useAuthRefreshQuery() {
 }
 
 export function useLoginFlowQuery(flowId: string | null) {
+  const client = useQueryClient();
+  const queryKey = qk.loginFlow(flowId ?? "");
+  const queryFn = monotonicQueryFn(client, queryKey, () => api.getLoginFlow(flowId as string), (data) => data.updatedAt);
   return useQuery({
-    queryKey: qk.loginFlow(flowId ?? ""),
-    queryFn: () => api.getLoginFlow(flowId as string),
+    queryKey,
+    queryFn,
     enabled: flowId !== null,
     refetchInterval: (query) => (flowIsLive(query.state.data?.status) ? POLL.flow : false),
   });
@@ -375,9 +416,10 @@ export function useResetLogQuery(filters: ResetLogFilters, tree: AccountTree | u
 
 /** The model list check of every identity and pool: counts only. */
 export function useModelsIndexQuery() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.modelsIndex,
-    queryFn: ({ signal }) => api.getModelsIndex(signal),
+    queryFn: monotonicQueryFn(client, qk.modelsIndex, (signal) => api.getModelsIndex(signal), (data) => data.generatedAt),
     staleTime: 0,
     refetchInterval: MODELS_POLL_MS,
     placeholderData: keepPreviousData,
@@ -386,9 +428,11 @@ export function useModelsIndexQuery() {
 
 /** The model list check of one identity or pool, with the stages of every list. */
 export function useModelsDetailQuery(id: string) {
+  const client = useQueryClient();
+  const queryKey = qk.modelsDetail(id);
   return useQuery({
-    queryKey: qk.modelsDetail(id),
-    queryFn: ({ signal }) => api.getModelsDetail(id, signal),
+    queryKey,
+    queryFn: monotonicQueryFn(client, queryKey, (signal) => api.getModelsDetail(id, signal), (data) => data.generatedAt),
     staleTime: 0,
     refetchInterval: MODELS_POLL_MS,
   });
@@ -396,9 +440,10 @@ export function useModelsDetailQuery(id: string) {
 
 /** Resolved token pricing reference table across all known providers and models. */
 export function usePricingQuery() {
+  const client = useQueryClient();
   return useQuery({
     queryKey: qk.pricing,
-    queryFn: ({ signal }) => api.getPricing(signal),
+    queryFn: monotonicQueryFn(client, qk.pricing, (signal) => api.getPricing(signal), (data) => data.fetchedAt),
     refetchInterval: 300_000,
     staleTime: 300_000,
     placeholderData: keepPreviousData,

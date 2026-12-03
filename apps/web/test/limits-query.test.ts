@@ -15,6 +15,21 @@ const codexRow = (identity: string, usedPercent: number, captured: number, reset
   ...(resetPendingUntil ? { resetPendingUntil } : {}),
 });
 const payload = (...results: ToolLimitResult[]): LimitsResponse => ({ results, cached: false, fetchedAt: capturedAt(100) });
+const toolRow = (
+  toolName: ToolLimitResult["toolName"],
+  provider: string,
+  identity: string,
+  usedPercent: number,
+  captured?: number,
+): ToolLimitResult => ({
+  toolName,
+  provider,
+  identity: { name: `SYNTHETIC_FIXTURE-${identity}`, label: identity, configDir: "synthetic" },
+  windows: [{ label: "session (5h)", category: "session", usedPercent }],
+  status: "live",
+  gatewayManaged: true,
+  ...(captured !== undefined ? { capturedAt: capturedAt(captured) } : {}),
+});
 
 describe("limits query reset reconciliation", () => {
   test("keeps fast polling when a newer reading still shows full usage", () => {
@@ -68,6 +83,49 @@ describe("limits query reset reconciliation", () => {
     const result = reconcileLimits(initial, payload(hostFallback));
     expect(result.results[0]).toMatchObject({ gatewayManaged: true, capturedAt: capturedAt(1), windows: [{ usedPercent: 90 }] });
   });
+
+  test("rejects older or undated capturedAt rows for claude, codex and gemini while accepting equal or newer rows", () => {
+    const cases: Array<[ToolLimitResult["toolName"], string]> = [
+      ["claude", "anthropic"],
+      ["codex", "openai"],
+      ["gemini", "google"],
+    ];
+    for (const [tool, provider] of cases) {
+      const current = { ...payload(toolRow(tool, provider, "member-a", 42, 200)), fetchedAt: capturedAt(250) };
+
+      // Strictly older capturedAt is rejected; fresher fetchedAt is kept.
+      const older = { ...payload(toolRow(tool, provider, "member-a", 10, 150)), fetchedAt: capturedAt(180) };
+      const afterOlder = reconcileLimits(current, older);
+      expect(afterOlder.results[0]).toMatchObject({ capturedAt: capturedAt(200), windows: [{ usedPercent: 42 }] });
+      expect(afterOlder.fetchedAt).toBe(capturedAt(250));
+
+      // Missing capturedAt cannot overwrite a dated row.
+      const undated = { ...payload(toolRow(tool, provider, "member-a", 5, undefined)), fetchedAt: capturedAt(260) };
+      const afterUndated = reconcileLimits(current, undated);
+      expect(afterUndated.results[0]).toMatchObject({ capturedAt: capturedAt(200), windows: [{ usedPercent: 42 }] });
+      expect(afterUndated.fetchedAt).toBe(capturedAt(260));
+
+      // Equal capturedAt is accepted.
+      const equal = { ...payload(toolRow(tool, provider, "member-a", 43, 200)), fetchedAt: capturedAt(250) };
+      const afterEqual = reconcileLimits(current, equal);
+      expect(afterEqual.results[0]).toMatchObject({ capturedAt: capturedAt(200), windows: [{ usedPercent: 43 }] });
+
+      // Newer capturedAt is accepted.
+      const newer = { ...payload(toolRow(tool, provider, "member-a", 55, 300)), fetchedAt: capturedAt(310) };
+      const afterNewer = reconcileLimits(current, newer);
+      expect(afterNewer.results[0]).toMatchObject({ capturedAt: capturedAt(300), windows: [{ usedPercent: 55 }] });
+      expect(afterNewer.fetchedAt).toBe(capturedAt(310));
+    }
+  });
+
+  test("preserves gatewayManaged rows against host fallbacks for claude and gemini", () => {
+    for (const [tool, provider] of [["claude", "anthropic"], ["gemini", "google"]] as const) {
+      const current = payload(toolRow(tool, provider, "member-a", 60, 100));
+      const hostFallback = { ...toolRow(tool, provider, "member-a", 0, 200), gatewayManaged: false };
+      const next = reconcileLimits(current, payload(hostFallback));
+      expect(next.results[0]).toMatchObject({ gatewayManaged: true, capturedAt: capturedAt(100), windows: [{ usedPercent: 60 }] });
+    }
+  });
 });
 
 describe("manual refresh of limits", () => {
@@ -110,6 +168,30 @@ describe("manual refresh of limits", () => {
     const current = payload(codexRow("member-a", 90, 1));
     expect(applyRefreshedLimits(current, [payload()])).toBe(current);
     expect(applyRefreshedLimits(undefined, [current])).toBeUndefined();
+  });
+
+  test("does not regress a card to an older or undated capturedAt row, and keeps the fresher fetchedAt", () => {
+    const current = {
+      ...payload(
+        toolRow("claude", "anthropic", "member-a", 65, 200),
+        toolRow("gemini", "google", "member-b", 30, 200),
+      ),
+      fetchedAt: capturedAt(250),
+    };
+    const olderClaude = { ...payload(toolRow("claude", "anthropic", "member-a", 15, 100)), fetchedAt: capturedAt(120) };
+    const undatedGemini = { ...payload(toolRow("gemini", "google", "member-b", 0, undefined)), fetchedAt: capturedAt(120) };
+
+    const next = applyRefreshedLimits(current, [olderClaude, undatedGemini]);
+    expect(next?.results[0]).toMatchObject({ capturedAt: capturedAt(200), windows: [{ usedPercent: 65 }] });
+    expect(next?.results[1]).toMatchObject({ capturedAt: capturedAt(200), windows: [{ usedPercent: 30 }] });
+    expect(next?.fetchedAt).toBe(capturedAt(250));
+
+    // When two refresh responses cover the same card out of order, the fresher one wins.
+    const fresherClaude = { ...payload(toolRow("claude", "anthropic", "member-a", 70, 300)), fetchedAt: capturedAt(310) };
+    const staleClaude = { ...payload(toolRow("claude", "anthropic", "member-a", 20, 210)), fetchedAt: capturedAt(220) };
+    const merged = applyRefreshedLimits(current, [fresherClaude, staleClaude]);
+    expect(merged?.results[0]).toMatchObject({ capturedAt: capturedAt(300), windows: [{ usedPercent: 70 }] });
+    expect(merged?.fetchedAt).toBe(capturedAt(310));
   });
 });
 
