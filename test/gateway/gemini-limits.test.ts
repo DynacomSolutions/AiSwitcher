@@ -1578,32 +1578,138 @@ describe("gemini limits: usage limits act like the other providers", () => {
     expect(body.error.status).toBe("RESOURCE_EXHAUSTED");
   });
 
-  test("503 MODEL_CAPACITY_EXHAUSTED is a short backoff for the model, not a hold on the member", async () => {
-    const r = await rig(() => limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("20s")]));
+  test("503 MODEL_CAPACITY_EXHAUSTED <= 30s waits and retries upstream; succeeds without emitting 503", async () => {
+    const waits: number[] = [];
+    let attemptCount = 0;
+    const r = await rig(
+      () => (++attemptCount === 1 ? limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("20s")]) : ok("recovered")),
+      { sleep: async (rigRef, ms) => { waits.push(ms); rigRef.clock += ms; } },
+    );
+    const first = await r.call("gemini-busy");
+    expect(first.status).toBe(200);
+    expect(await answerBody(first)).toBe("recovered");
+    expect(waits).toEqual([20_000]);
+    // Pool tried the other eligible member on retry.
+    expect(r.who()).toEqual(["a", "b"]);
+  });
+
+  test("503 MODEL_CAPACITY_EXHAUSTED <= 30s passes Google's 503 through when the retry still fails, and a later call inside the backoff waits and succeeds", async () => {
+    const waits: number[] = [];
+    let attemptCount = 0;
+    const r = await rig(
+      () => (++attemptCount <= 2 ? limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("20s")]) : ok("after backoff")),
+      { sleep: async (_rigRef, ms) => { waits.push(ms); } },
+    );
     const first = await r.call("gemini-busy");
     expect(first.status).toBe(503);
-    expect(first.headers.get("retry-after")).toBeNull(); // Google sent none, and the gateway writes none
-    expect(r.who()).toEqual(["a"]); // no rotation: the model is full for everyone
-    // No member is held: only the model has a backoff.
+    expect(first.headers.get("retry-after")).toBeNull();
+    expect(first.headers.get("x-ais-gateway-error")).toBeNull();
+    expect(r.who()).toEqual(["a", "b"]);
+    expect(waits).toEqual([20_000]);
     expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "model_capacity", until: T0 + 20_000, reason: "MODEL_CAPACITY_EXHAUSTED", model: "gemini-busy" }]);
     expect(requestLog(r).at(-1)).toMatchObject({ status: "upstream_error", http: 503, reason: "model_capacity" });
-    // The same model, inside the backoff: the gateway answers at once and Google hears nothing.
+    // Another call inside the <= 30s backoff waits out the remaining delay and continues upstream.
+    r.clock = T0 + 5_000;
     const again = await r.call("gemini-busy");
-    expect(again.status).toBe(503);
-    expect(again.headers.get("x-ais-gateway-error")).toBe("model_capacity");
-    expect(Number(again.headers.get("retry-after"))).toBeGreaterThan(0);
-    const shaped = (await again.json()) as { error: { code: number; status: string; message: string } };
-    expect(shaped.error).toMatchObject({ code: 503, status: "UNAVAILABLE" });
-    expect(shaped.error.message).toContain("no capacity for model gemini-busy");
-    expect(r.calls).toHaveLength(1);
-    expect(requestLog(r).at(-1)).toMatchObject({ status: "rejected", http: 503, reason: "model_capacity:backoff" });
-    // Another model is not affected and the member is not held.
+    expect(again.status).toBe(200);
+    expect(await answerBody(again)).toBe("after backoff");
+    expect(waits).toEqual([20_000, 15_000]);
+    // Another model is not affected and does not wait.
     await r.call("gemini-other");
-    expect(r.calls).toHaveLength(2);
-    // After the backoff the model is asked again.
-    r.clock = T0 + 21_000;
-    await r.call("gemini-busy");
-    expect(r.calls).toHaveLength(3);
+    expect(waits).toEqual([20_000, 15_000]);
+  });
+
+  test("client abort during a <= 30s model capacity wait cancels promptly", async () => {
+    const ac = new AbortController();
+    let sleepStarted: (() => void) | undefined;
+    const waiting = new Promise<void>((resolve) => { sleepStarted = resolve; });
+    let aborted = false;
+    const r = await rig(() => ok("unreachable"), {
+      sleep: (_rigRef, _ms, signal) =>
+        new Promise<void>((resolve) => {
+          sleepStarted?.();
+          if (signal.aborted) {
+            aborted = true;
+            return resolve();
+          }
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve();
+          }, { once: true });
+        }),
+    });
+    r.state.setModelBackoff("gemini-busy", T0 + 15_000, "MODEL_CAPACITY_EXHAUSTED");
+    const pending = r.gw.fetch(
+      new Request("http://gw/gem/v1internal:generateContent", {
+        method: "POST",
+        headers: { authorization: `Bearer ${r.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gemini-busy", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } }),
+        signal: ac.signal,
+      }),
+    );
+    await waiting;
+    ac.abort();
+    const res = await pending;
+    expect(aborted).toBe(true);
+    expect(res.status).toBe(499);
+    expect(r.calls).toHaveLength(0);
+  });
+
+  test("503 MODEL_CAPACITY_EXHAUSTED > 30s tries the next eligible pool member, then returns 429 with retry-after and RetryInfo when none is left", async () => {
+    const waits: number[] = [];
+    // When member b is healthy, failing over from member a's > 30s 503 succeeds on b without waiting.
+    const failoverRig = await rig(
+      (_c, who) => (who === "a" ? limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("60s")]) : ok("from b")),
+      { sleep: async (_rigRef, ms) => { waits.push(ms); } },
+    );
+    const failoverRes = await failoverRig.call("gemini-busy");
+    expect(failoverRes.status).toBe(200);
+    expect(await answerBody(failoverRes)).toBe("from b");
+    expect(failoverRig.who()).toEqual(["a", "b"]);
+    expect(waits).toEqual([]);
+    // Subsequent call during the > 30s backoff goes straight to unheld member b.
+    const nextRes = await failoverRig.call("gemini-busy");
+    expect(nextRes.status).toBe(200);
+    expect(failoverRig.who()).toEqual(["a", "b", "b"]);
+
+    // When every pool member returns > 30s 503, the gateway returns 429 with retry-after and RetryInfo for until.
+    const rejections: string[] = [];
+    const exhaustedRig = await rig(
+      () => limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("60s")]),
+      { rejections, sleep: async (_rigRef, ms) => { waits.push(ms); } },
+    );
+    const limited = await exhaustedRig.call("gemini-busy");
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expect(limited.headers.get("x-ais-gateway-error")).toBe("provider_limit");
+    const limitedBody = (await limited.json()) as { error: { code: number; status: string; message: string; details?: Array<Record<string, unknown>> } };
+    expect(limitedBody.error.code).toBe(429);
+    expect(limitedBody.error.status).toBe("RESOURCE_EXHAUSTED");
+    expect(limitedBody.error.message).toContain(`Resets at ${new Date(T0 + 60_000).toISOString()}.`);
+    expect(limitedBody.error.details).toEqual([{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "60s" }]);
+    expect(exhaustedRig.who()).toEqual(["a", "b"]);
+    expect(waits).toEqual([]);
+    expect(rejections).toEqual(["model_capacity"]);
+
+    // A later call while all members are still held returns 429 immediately without hitting upstream.
+    const cached = await exhaustedRig.call("gemini-busy");
+    expect(cached.status).toBe(429);
+    expect(cached.headers.get("retry-after")).toBe("60");
+    expect(exhaustedRig.calls).toHaveLength(2);
+    expect(rejections).toEqual(["model_capacity", "model_capacity"]);
+
+    // A pinned single-identity app also returns 429 with retry-after and RetryInfo on > 30s 503.
+    const pinnedRig = await rig(
+      () => limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("45s")]),
+      { app: { target: { kind: "pin", identity: "a" } } },
+    );
+    const pinnedRes = await pinnedRig.call("gemini-busy");
+    expect(pinnedRes.status).toBe(429);
+    expect(pinnedRes.headers.get("retry-after")).toBe("45");
+    const pinnedBody = (await pinnedRes.json()) as { error: { message: string; details?: Array<Record<string, unknown>> } };
+    expect(pinnedBody.error.message).toContain(`Resets at ${new Date(T0 + 45_000).toISOString()}.`);
+    expect(pinnedBody.error.details).toEqual([{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "45s" }]);
+    expect(pinnedRig.calls).toHaveLength(1);
   });
 
   test("a 503 that is not a capacity refusal sets no backoff", async () => {
@@ -2452,22 +2558,26 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
     expect(text).toContain("seen by gateway replica pod-synthetic-1 only");
   });
 
-  test("a capacity 503 keeps the retry-after Google sent; the gateway's own capped backoff is not written into it", async () => {
+  test("a short capacity 503 keeps the retry-after Google sent when retry still fails; a long capacity 503 returns 429 with capped retry-after", async () => {
     const r = await rig(() => new Response(errBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED")]), { status: 503, headers: { "content-type": "application/json", "retry-after": "900" } }));
     const res = await r.call("gemini-busy");
     expect(res.status).toBe(503);
     expect(res.headers.get("retry-after")).toBe("900");
     expect(r.state.holdsOf("a", r.clock)).toEqual([{ kind: "model_capacity", until: T0 + 30_000, reason: "MODEL_CAPACITY_EXHAUSTED", model: "gemini-busy" }]);
     const long = await rig(() => new Response(errBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("600s")]), { status: 503, headers: { "content-type": "application/json", "retry-after": "600" } }));
-    expect((await long.call("gemini-busy")).headers.get("retry-after")).toBe("600");
+    const longRes = await long.call("gemini-busy");
+    expect(longRes.status).toBe(429);
+    expect(longRes.headers.get("retry-after")).toBe("120");
+    const longBody = (await longRes.json()) as { error: { details?: Array<Record<string, unknown>> } };
+    expect(longBody.error.details).toEqual([{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "120s" }]);
   });
 
-  test("a call refused inside a model backoff is counted as model_capacity, not no_headroom", async () => {
+  test("a call refused inside a long model backoff is counted as model_capacity, not no_headroom", async () => {
     const rejections: string[] = [];
-    const r = await rig(() => limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("20s")]), { rejections });
+    const r = await rig(() => limitBody(503, "UNAVAILABLE", [INFO("MODEL_CAPACITY_EXHAUSTED"), RETRY("60s")]), { rejections });
     await r.call("gemini-busy");
     await r.call("gemini-busy");
-    expect(rejections).toEqual(["model_capacity"]);
+    expect(rejections).toEqual(["model_capacity", "model_capacity"]);
   });
 
   test("the gateway's own Gemini 429 carries a RetryInfo entry with the delay; a provider's own answer is not touched", async () => {
