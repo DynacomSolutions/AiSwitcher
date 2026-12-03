@@ -48,7 +48,6 @@ The server caches expensive reads.
 | `/api/status`, `/api/processes` | 3s |
 | `/api/identities`, `/api/auth` | 10s |
 | `/api/local-models` | 10s (connectivity is file-cached: 60s online, 5s offline) |
-| `/api/sessions` | 15s |
 | `/api/sessions/tree` | 30s (server caches 15s) |
 | `/api/sessions/transcript` | 3s for an open chat (server caches 4s; appended lines appear within one poll interval) |
 | `/api/files/*` | on demand |
@@ -56,13 +55,12 @@ The server caches expensive reads.
 | `/api/usage` | 60s for polling clients (server caches the default read for up to 60s) |
 | `/api/usage/series` | 60s (same cache and refresh path as `/api/usage`, topic `usage-series`; send `If-None-Match`) |
 | `/api/spend-guard` | 60s |
-| `/api/usage/breakdown` | 300s (server caches 60s; heavy local JSONL scan) |
 | `/api/gateway/usage`, `/api/gateway/apps` | 60s |
 | `/api/logs/resets` | 60s, first page only (a page opened with "Load more" stops the poll) |
 | `/api/models`, `/api/models/:id` | 60s (the gateway caches a run for 30s) |
 | `/api/pricing` | 300s (reads in-memory LiteLLM cache, built-in tables, and recent live models) |
 | `/api/usage/projects` | 120s (gateway rollup read on a cluster console; file read on a host install, the host collector rewrites it each cycle) |
-| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway) |
+| `/api/usage/breakdown/series` | on the `usage-breakdown` event; revalidate with `If-None-Match` (gateway rollup read, or rollup file reads without a gateway). `ais tui` polls it every 60s (3s after an answer with a `building` identity, never overlapping; 30s request ceiling) |
 
 ## Endpoints
 
@@ -948,7 +946,7 @@ probe, model list, account call, search call or speech call). Only the retired `
 usage through a live tool stays. The stored rows stay in the gateway store;
 only this answer leaves them out.
 
-`/api/usage` and `/api/usage/breakdown` are stale-while-revalidate. Once a scan
+`/api/usage` is stale-while-revalidate. Once a scan
 has succeeded, a request older than the server TTL returns the last-good
 payload immediately with `stale: true` and starts one background refresh. A
 failed refresh keeps serving the last-good payload and sets `lastError` and
@@ -1026,62 +1024,11 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
   host source that failed or is still pending, and a source with no per-day
   split. A failure is never a zero row.
 
-### Usage breakdown
+### Usage breakdown attribution
 
-`GET /api/usage/breakdown?identity=&tool=&days=30`
-
-Per-tool-call token and cost breakdown for one identity's local logs, read
-in the scan worker (like `/api/usage` but heavier: raw session JSONL, so
-the child ceiling is 240s; a request that outlasts it answers 504 with a
-clear error and a smaller `days` scans proportionally less). `identity` and
-`tool` are optional but recommended: unscoped scans walk every registry
-entry.
-
-```jsonc
-{
-  "results": [
-    {
-      "identity": "workco",
-      "tool": "claude",
-      "windowDays": 30,
-      "generatedAt": "...",
-      "filesRead": 7,
-      "categories": [           // estCostUsd-desc
-        {
-          "kind": "tool",       // tool | mcp | edit | web | conversation
-          "name": "Bash",       // mcp rows: "mcp:<server>", with server set
-          "server": undefined,  // MCP server name when kind is "mcp"
-          "callCount": 2649,
-          "inputTokens": 0,
-          "outputTokens": 2635004,
-          "cacheReadTokens": 0,
-          "cacheWriteTokens": 0,
-          "estCostUsd": 130.64,
-          "lastUsedAt": "2026-09-04T...",
-          "tools": [ /* mcp only: per-tool rows inside the server */ ]
-        }
-      ],
-      "projects": [             // estCostUsd-desc; claude/codex only
-        {
-          "path": "/work/acme/widget", // git root of the session cwd; raw cwd if no .git; "" if no cwd
-          "repo": "acme/widget",       // from the origin remote (any host); absent without one
-          "org": "acme",
-          "host": "example.com",
-          "source": "git",             // git | plain | missing | unknown
-          "inferred": undefined,       // true when repo/org were inferred for a missing folder
-          "turns": 412,
-          "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0,
-          "estCostUsd": 12.3,
-          "lastUsedAt": "2026-09-04T..."
-        }
-      ],
-      "unavailable": undefined, // set (with reason) for tools without per-call local data
-      "notes": [ /* e.g. models with no list price, excluded from estCostUsd */ ]
-    }
-  ],
-  "generatedAt": "..."
-}
-```
+`GET /api/usage/breakdown` was removed on 3 Dec 2026 (owner decision). It read host files and the cluster console has no use for it.
+The route answers 404. The Breakdown page of the web app and the Breakdown tab of `ais tui` read `GET /api/usage/breakdown/series`.
+`ais usage breakdown [identity] [--tool=] [--days=30] [--json]` still reads the local logs directly and keeps the per-project rows.
 
 All figures are ESTIMATES under one documented attribution rule (see
 `src/cli/usage/breakdown.ts`): prompt-side tokens (input, cache read,
@@ -1118,8 +1065,12 @@ The `usage-breakdown` topic carries the rollup revision in this mode.
 Day rows of the same per-tool-call breakdown, for charts. It reads only the
 collector's daily rollup files (`<cache>/usage/breakdown-daily/<key>.json`,
 one per identity or pool folder). A request never scans or parses a
-transcript. The old endpoint above keeps its window and per-project rows;
-this one has no 365 day cap.
+transcript. The `ais usage breakdown` command keeps its window and per-project rows;
+this route has no 365 day cap.
+
+The only other client besides the web page is the Breakdown tab of `ais tui`. It asks for `from=<30 days ago, UTC day>&group=identity,name`, sums the
+days per (kind, name) for the selected identity, and shows `state`, `complete`, `source`, `toolDataFrom` and `notes` as they come. An identity that
+is `building` or `missing` shows that state and no figures, never a zero. Every figure keeps its estimate label.
 
 Query (all optional):
 
@@ -1221,11 +1172,11 @@ and the row cap.
 Day keys use the usage snapshot's zone rule: the zone Tokscale buckets in (its
 `scanner.bucketTimezone`, when Tokscale accepts it), otherwise the host's local
 zone. A zone change rebuilds the rollups from the projection cache. The
-attribution rule is the one of the endpoint above, and `kind` and `name` follow
+attribution rule is the one of the section above, and `kind` and `name` follow
 its rows (`mcp:<server>` for a server, the raw `mcp__<server>__<tool>` name
-with `detail=1`). One difference from the old endpoint, for Codex only: when a
-turn's call falls inside the old endpoint's window edge but its token event does
-not (or the reverse), the old endpoint gives that output to the conversation
+with `detail=1`). One difference from `ais usage breakdown`, for Codex only: when a
+turn's call falls inside the command's window edge but its token event does
+not (or the reverse), the command gives that output to the conversation
 row, while the rollup, which has no window, always gives it to the tool. Over
 all time the two agree. A rollup counts the files that exist: a deleted
 transcript leaves the rollup at the next collector refresh. Cost is priced when
@@ -1274,10 +1225,9 @@ message, and Claude workspace keys are decoded by walking the host filesystem.
 
 ### Sessions
 
-`GET /api/sessions?cwd=&tool=&identity=` (cwd defaults to the server's cwd)
-
-Same shape as `ais resume --json`: `ToolResumeResult[]` flattened into
-`{ results: [...] }`.
+`GET /api/sessions?cwd=&tool=&identity=` was removed on 3 Dec 2026 (owner decision). It read host files, took about 10 s and
+returned nothing in a pod. The route answers 404. The Sessions tab of `ais tui` reads `GET /api/sessions/tree`. `ais resume --json`
+still lists resumable sessions for one directory from the CLI.
 
 ### Agent sessions of every node
 
@@ -1331,6 +1281,11 @@ the table why no transcript can be read.
 ### Session trees
 
 `GET /api/sessions/tree?tool=&identity=&days=30&active=1`
+
+Clients: the Sessions page of the web app and the Sessions tab of `ais tui`. Both default to `active=1` and poll every 30s. The TUI sends
+`?active=1` with no `days`, waits 45s at most, keeps one request in flight and shows an HTTP error with its status. The tab lists
+roots newest first with subagents indented under their parent, and a slice with no nodes and no `error` shows no header.
+A scan of 30 days or more over every identity can pass the 120s scan ceiling and answer 500 on a cluster console: do not use it as a default.
 
 What-spawned-what: parent/child links between sessions and the subagent
 threads/sidecar agents the tools record locally. Heavy JSONL/SQLite reads
@@ -1954,4 +1909,4 @@ The web page keeps the filter in the URL: absent means "Used models only" is on,
 
 ### Placeholder model ids in usage
 
-Usage reports (`/api/usage`, `/api/usage/breakdown`, gateway usage) never list a placeholder model id (`src/shared/model-id.ts`). Tokens and cost on such a row stay in every total. They appear under the fixed model name `(no model reported)`, which the web model filters leave out. A placeholder row with no tokens and no cost is dropped.
+Usage reports (`/api/usage`, gateway usage) never list a placeholder model id (`src/shared/model-id.ts`). Tokens and cost on such a row stay in every total. They appear under the fixed model name `(no model reported)`, which the web model filters leave out. A placeholder row with no tokens and no cost is dropped.

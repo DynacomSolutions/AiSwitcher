@@ -865,29 +865,6 @@ export interface UsageProjectsResponse {
   truncatedBefore?: string;
 }
 
-/* Sessions (resume) */
-
-export interface ResumableSession {
-  toolName: ToolName;
-  identity: Identity;
-  sessionId: string;
-  cwd: string;
-  label: string;
-  lastActiveAt: string;
-}
-
-export interface ToolResumeResult {
-  toolName: ToolName;
-  identity: Identity;
-  sessions: ResumableSession[];
-  /** Set on a genuine read failure; may coexist with a non-empty list. */
-  error?: string;
-}
-
-export interface SessionsResponse {
-  results: ToolResumeResult[];
-}
-
 /* Session trees (what spawned which agent) */
 
 export interface SessionTreeNode {

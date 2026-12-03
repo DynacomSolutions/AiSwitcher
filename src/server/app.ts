@@ -19,9 +19,7 @@ import { claudeSchedulerView, type ClaudeSwapStatusDto } from "./claude-swap-aut
 import type { PoolSwapStatusDto } from "../identities/pool/scheduler.ts";
 import { poolStatus } from "../identities/claude-swap-ops.ts";
 import { HttpError } from "./types.ts";
-import { readUsageBreakdownEnvelope, requestUsageBreakdownRefresh } from "../cli/usage/breakdown-snapshot.ts";
 import { BreakdownSeriesError, breakdownSeriesRevision, normalizeBreakdownSeriesQuery, readBreakdownSeries, type BreakdownSeriesDeps, type SeriesDimension } from "../cli/usage/breakdown-series.ts";
-import { collectTargets } from "../cli/usage/run.ts";
 import { readUsageProjects } from "../cli/usage/projects.ts";
 import type { AgentInfoDto, AuthEntryDto, GatewayAgentsDto, GatewaySessionsDto, LoginFlowManagerLike, RegistriesDto } from "./types.ts";
 import type { GeminiLoginManagerLike } from "./gemini-login.ts";
@@ -725,27 +723,6 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // Per-project usage. With a gateway admin (a cluster console) it comes from the ledger project rollup; on a host install it comes from the
   // collector's projects.json. Read only: this request never scans anything.
   app.get("/api/usage/projects", async (c) => c.json(await events.read("usage-projects")));
-  // The shared breakdown snapshot is read immediately; this API request only
-  // queues a refresh marker. The host collector owns all history scans.
-  // Host-only: the gateway ledger records no tool-call categories, so it cannot answer the breakdown.
-  app.get("/api/usage/breakdown", async (c) => {
-    const query = {
-      ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
-      ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
-      days: numberQuery(c, "days", 30),
-    };
-    await collectTargets({
-      ...(query.tool ? { tool: query.tool } : {}),
-      ...(query.identity ? { identity: query.identity } : {}),
-    }); // validate registry filters without reading usage history
-    let envelope = readUsageBreakdownEnvelope(query);
-    if (envelope.stale || envelope.pending) {
-      requestUsageBreakdownRefresh(query);
-      envelope = readUsageBreakdownEnvelope(query);
-    }
-    return c.json(envelope);
-  });
-
   // Day rows of the breakdown from the collector's daily rollups. A request reads rollup files only and never scans;
   // an identity with no rollup answers `building` and leaves one marker for the collector.
   const ledgerBodies = new Map<string, import("../cli/usage/breakdown-series.ts").BreakdownSeriesResponse>();
@@ -802,16 +779,6 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
 
   /* -------------------------------- sessions ------------------------------- */
-
-  app.get("/api/sessions", async (c) => {
-    const result = await runScanIsolated("sessions", {
-      cwd: queryValue(c, "cwd"),
-      ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
-      ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
-    }, 30_000);
-    if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "session scan failed");
-    return c.json(result.payload);
-  });
 
   // Agent sessions of every node, from the gateway session ledger (active and historical). The console's own folders
   // cannot list them: agent pods write their transcripts on their own nodes.

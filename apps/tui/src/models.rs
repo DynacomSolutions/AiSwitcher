@@ -302,83 +302,190 @@ pub struct DateSpan {
     pub last_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SessionsResponse {
-    #[serde(default)]
-    pub results: Vec<ToolResumeGroup>,
-}
+/* Breakdown (per tool call, from GET /api/usage/breakdown/series) */
 
-/* Breakdown (per tool call) */
-
+/// Mirrors BreakdownSeriesResponse from src/cli/usage/breakdown-series.ts.
+/// Only the fields the Breakdown tab reads are typed. Every figure is an
+/// ESTIMATE (the server sets `estimate` and a `label`).
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct BreakdownResponse {
+pub struct BreakdownSeries {
+    /// `gateway-ledger` or `transcripts`.
     #[serde(default)]
-    pub results: Vec<BreakdownResult>,
-    /// Server has no value yet (first scan still running); not an error.
+    pub source: Option<String>,
+    /// Ledger source only: first day with tool data; earlier days count
+    /// under the conversation kind only.
+    #[serde(default, rename = "toolDataFrom")]
+    pub tool_data_from: Option<String>,
     #[serde(default)]
-    pub pending: bool,
-}
-
-/// Mirrors BreakdownResult from src/cli/usage/breakdown.ts.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct BreakdownResult {
+    pub zone: Option<String>,
     #[serde(default)]
-    pub identity: Option<String>,
+    pub range: SeriesRange,
     #[serde(default)]
-    pub tool: Option<String>,
-    #[serde(default, rename = "windowDays", alias = "window_days")]
-    pub window_days: Option<u64>,
-    #[serde(default, rename = "filesRead", alias = "files_read")]
-    pub files_read: Option<u64>,
+    pub identities: Vec<SeriesIdentity>,
     #[serde(default)]
-    pub categories: Vec<BreakdownCategory>,
+    pub kinds: Vec<String>,
     #[serde(default)]
-    pub retired: bool,
+    pub names: Vec<String>,
     #[serde(default)]
-    pub unavailable: Option<String>,
+    pub columns: SeriesColumns,
+    /// False while any identity is not `ready` (or the ledger rollup lags).
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default)]
     pub notes: Vec<String>,
 }
 
-/// Mirrors BreakdownCategory. Detail-only fields (per-tool rows, cache
-/// writes) are not rendered by this view and stay untyped.
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct BreakdownCategory {
+pub struct SeriesRange {
     #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default, rename = "callCount", alias = "call_count")]
-    pub call_count: Option<f64>,
-    #[serde(default, rename = "inputTokens", alias = "input_tokens")]
-    pub input_tokens: Option<f64>,
-    #[serde(default, rename = "outputTokens", alias = "output_tokens")]
-    pub output_tokens: Option<f64>,
-    #[serde(default, rename = "estCostUsd", alias = "est_cost_usd")]
-    pub est_cost_usd: Option<f64>,
+    pub from: Option<String>,
 }
 
-/// Mirrors ToolResumeResult from src/cli/resume/types.ts.
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct ToolResumeGroup {
-    #[serde(default, rename = "toolName", alias = "tool_name")]
-    pub tool_name: Option<String>,
+pub struct SeriesIdentity {
     #[serde(default)]
-    pub identity: IdentityRef,
+    pub tool: Option<String>,
     #[serde(default)]
-    pub sessions: Vec<SessionRow>,
+    pub identity: Option<String>,
+    /// `identity` or `pool`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// `ready`, `stale`, `building` or `missing`.
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, rename = "filesRead")]
+    pub files_read: Option<u64>,
+    #[serde(default)]
+    pub retired: bool,
+    #[serde(default, rename = "filesBehind")]
+    pub files_behind: Option<u64>,
+    #[serde(default, rename = "unpricedModels")]
+    pub unpriced_models: Vec<String>,
+}
+
+/// Columnar rows: row `i` is element `i` of every array. `identity` and
+/// `name` hold indexes into `identities` and `names` (requested with
+/// `group=identity,name`); `day` is not read, the tab sums over all days.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SeriesColumns {
+    #[serde(default)]
+    pub kind: Vec<i64>,
+    #[serde(default)]
+    pub identity: Vec<i64>,
+    #[serde(default)]
+    pub name: Vec<i64>,
+    #[serde(default)]
+    pub calls: Vec<f64>,
+    #[serde(default)]
+    pub input: Vec<f64>,
+    #[serde(default)]
+    pub output: Vec<f64>,
+    #[serde(default, rename = "costUsd")]
+    pub cost_usd: Vec<f64>,
+}
+
+/// One summed (kind, name) row of one identity over the requested window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BreakdownCategory {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub call_count: f64,
+    pub input_tokens: f64,
+    pub output_tokens: f64,
+    pub est_cost_usd: f64,
+}
+
+impl BreakdownSeries {
+    /// True while a rollup is still being built (the collector has not
+    /// finished): the poller asks again soon instead of waiting a minute.
+    pub fn is_building(&self) -> bool {
+        self.identities
+            .iter()
+            .any(|i| i.state.as_deref() == Some("building"))
+    }
+
+    /// Sums the rows of one identity (index into `identities`) by kind and
+    /// name, most expensive first. Out-of-range indexes are skipped, never
+    /// panicked on.
+    pub fn categories_for(&self, identity_index: usize) -> Vec<BreakdownCategory> {
+        let c = &self.columns;
+        let mut out: Vec<BreakdownCategory> = Vec::new();
+        for row in 0..c.kind.len() {
+            let owner = c.identity.get(row).copied().unwrap_or(-1);
+            if usize::try_from(owner).ok() != Some(identity_index) {
+                continue;
+            }
+            let kind = usize::try_from(c.kind[row])
+                .ok()
+                .and_then(|i| self.kinds.get(i))
+                .cloned();
+            let name = c
+                .name
+                .get(row)
+                .and_then(|i| usize::try_from(*i).ok())
+                .and_then(|i| self.names.get(i))
+                .cloned();
+            let at = |v: &Vec<f64>| v.get(row).copied().unwrap_or(0.0);
+            let slot = match out.iter_mut().find(|x| x.kind == kind && x.name == name) {
+                Some(slot) => slot,
+                None => {
+                    out.push(BreakdownCategory {
+                        kind,
+                        name,
+                        ..Default::default()
+                    });
+                    out.last_mut().expect("just pushed")
+                }
+            };
+            slot.call_count += at(&c.calls);
+            slot.input_tokens += at(&c.input);
+            slot.output_tokens += at(&c.output);
+            slot.est_cost_usd += at(&c.cost_usd);
+        }
+        out.sort_by(|a, b| b.est_cost_usd.total_cmp(&a.est_cost_usd));
+        out
+    }
+}
+
+/* Sessions (from GET /api/sessions/tree) */
+
+/// Mirrors the tree answer of src/cli/sessions/types.ts.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionTreeResponse {
+    #[serde(default)]
+    pub tools: Vec<SessionTreeSlice>,
+}
+
+/// One (tool, identity) slice. `error` is a partial read failure. A tool with
+/// no tree reader (`unavailable` on the wire) has no nodes and renders nothing.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionTreeSlice {
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<SessionNode>,
     #[serde(default)]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct SessionRow {
-    #[serde(default, rename = "sessionId", alias = "session_id")]
-    pub session_id: Option<String>,
+pub struct SessionNode {
     #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default, rename = "lastActiveAt", alias = "last_active_at")]
-    pub last_active_at: Option<String>,
+    pub id: Option<String>,
+    #[serde(default, rename = "parentId")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    pub updated_at: Option<String>,
+    #[serde(default, rename = "inProgress")]
+    pub in_progress: bool,
+    #[serde(default)]
+    pub depth: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -472,7 +579,8 @@ mod gateway_agents_tests {
         assert_eq!(gateway.total, Some(2));
         assert_eq!(gateway.groups[0].identities[0].sessions, 2);
         let failed: Processes =
-            serde_json::from_str(r#"{"gateway":{"total":null,"error":"admin unreachable"}}"#).unwrap();
+            serde_json::from_str(r#"{"gateway":{"total":null,"error":"admin unreachable"}}"#)
+                .unwrap();
         let gateway = failed.gateway.unwrap();
         assert_eq!(gateway.total, None);
         assert_eq!(gateway.error.as_deref(), Some("admin unreachable"));

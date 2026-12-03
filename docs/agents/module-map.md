@@ -536,7 +536,13 @@ src/
                             aistui, passing AIS_CONSOLE_URL/AIS_CONSOLE_TOKEN via env;
                             when nothing resolves, ONE self-heal download of
                             aistui-<platform> from the matching release first
-                            (shared/aistui-bin.ts), original not-found error as fallback
+                            (shared/aistui-bin.ts), original not-found error as fallback.
+                            The TUI Sessions tab reads GET /api/sessions/tree and the
+                            Breakdown tab reads GET /api/usage/breakdown/series
+                            (apps/tui/src/ui/sessions.rs, breakdown.rs, models.rs). The old
+                            routes GET /api/sessions and GET /api/usage/breakdown were
+                            removed on 3 Dec 2026; the engines behind `ais resume` and
+                            `ais usage breakdown` (cli/resume, cli/usage/breakdown*.ts) stay
     herdr.ts                 `ais herdr`: runs the NATIVE wrapper, `aistui herdr`
                             (apps/tui/src/herdr.rs): the real herdr client embedded
                             in a PTY on the LEFT, the overview rendered natively on
