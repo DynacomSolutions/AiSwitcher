@@ -152,11 +152,11 @@ function Sidebar() {
       <NavList />
       <div className="space-y-1 border-t p-4 text-xs text-muted-foreground">
         <p>Loopback console for AiProfileSwitcher</p>
-        {status.data?.aisHome ? (
-          <p className="truncate font-mono" title={status.data.aisHome}>
-            {status.data.aisHome}
-          </p>
-        ) : null}
+        {/* One line is always reserved: the path comes with the status answer, and the footer sits at the bottom, so a line that
+            came in late pushed the first line up by its own height. */}
+        <p className="h-4 truncate font-mono" title={status.data?.aisHome} data-slot="sidebar-ais-home">
+          {status.data?.aisHome ?? ""}
+        </p>
       </div>
     </aside>
   );
