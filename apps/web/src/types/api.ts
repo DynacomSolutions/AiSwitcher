@@ -826,7 +826,12 @@ export interface UsageProjectRow {
   repo?: string;
   org?: string;
   host?: string;
-  source: "git" | "plain" | "missing" | "unknown";
+  /** `ledger`: a row of the gateway database. It holds a repository label (`project`), never a folder, so `path` is empty. */
+  source: "git" | "plain" | "missing" | "unknown" | "ledger";
+  /** Ledger rows only: the label `org/repo` the wrapper reported, or "" when the request reported none. */
+  project?: string;
+  /** Ledger rows only: requests with tokens and no price. Their cost is missing from `cost`. */
+  unpriced?: number;
   /** repo/org inferred for a folder that is gone from the host. */
   inferred?: true;
   /** Display name: the inferred repository's name, else the workspace label. */
@@ -850,6 +855,14 @@ export interface UsageProjectsResponse {
   generatedAt?: string;
   /** The collector has not written projects.json yet. */
   pending?: boolean;
+  /** `gateway-ledger` on a cluster console, `file` on a host install (absent on an old console). */
+  source?: "gateway-ledger" | "file";
+  /** Ledger only: a full pass of the rollup reached today. */
+  complete?: boolean;
+  /** Ledger only: first day with a reported project, or null when none yet. */
+  projectDataFrom?: string | null;
+  /** Ledger only: the oldest day kept when the answer was cut. */
+  truncatedBefore?: string;
 }
 
 /* Sessions (resume) */

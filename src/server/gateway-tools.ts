@@ -65,7 +65,7 @@ export function mapGatewayToolsDaily(json: unknown): ToolsDailyView | undefined 
   return { ...rev, rows, truncated: body.truncated === true, truncatedBefore: typeof body.truncatedBefore === "string" ? body.truncatedBefore : null };
 }
 
-async function adminGet(path: string, deps: LoadGatewayToolsDeps): Promise<{ configured: false } | { configured: true; res?: Response; error?: string; outdated?: true }> {
+export async function adminGet(path: string, deps: LoadGatewayToolsDeps): Promise<{ configured: false } | { configured: true; res?: Response; error?: string; outdated?: true }> {
   const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
   const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false };

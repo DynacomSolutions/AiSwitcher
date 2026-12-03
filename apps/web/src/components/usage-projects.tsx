@@ -9,7 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useUsageProjectsQuery } from "@/hooks/queries";
 import { Button } from "@/components/ui/button";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
-import { filterProjectRows, groupProjects, projectCoverage, type ProjectGrouping } from "@/lib/usage-projects";
+import { filterProjectRows, groupProjects, NO_PROJECT_LABEL, projectCoverage, type ProjectGrouping } from "@/lib/usage-projects";
 import { periodLabel, type SinceDays } from "@/lib/usage-period";
 
 const ROW_LIMIT = 25;
@@ -51,7 +51,25 @@ export function UsageProjects({
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? rows : rows.slice(0, ROW_LIMIT);
 
-  const description = (
+  const ledger = query.data?.source === "gateway-ledger";
+  const unpriced = filtered.reduce((sum, row) => sum + (row.unpriced ?? 0), 0);
+  const description = ledger ? (
+    <>
+      Estimated cost per {copy.noun === "working directory" ? "repository" : copy.noun}, {periodLabel(since)}, from the gateway ledger (served requests).
+      Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.
+      <span className="mt-1 block" data-testid="projects-ledger-note">
+        {query.data?.projectDataFrom
+          ? `Project data starts on ${query.data.projectDataFrom}. Earlier requests, and tools that do not report a project, show as ${NO_PROJECT_LABEL}.`
+          : `No project reported yet. Requests show as ${NO_PROJECT_LABEL} until agents start through an updated wrapper.`}
+        {query.data?.complete === false ? " The rollup is still catching up." : ""}
+        {unpriced > 0 ? ` ${formatCount(unpriced)} requests have no price, so their cost is not in the totals.` : ""}
+      </span>
+      <span className="mt-1 block tabular-nums">
+        Covers {formatMoney(coverage.projectsCost)} of {formatMoney(coverage.usageCost)} estimated for this period
+        {coverage.remainder >= 0.005 ? "; the rest comes from other sources of the Usage page." : "."}
+      </span>
+    </>
+  ) : (
     <>
       Estimated cost per {copy.noun}, {periodLabel(since)}, from the same native usage records as the totals above.
       Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.

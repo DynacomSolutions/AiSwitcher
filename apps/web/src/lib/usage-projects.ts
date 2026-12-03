@@ -3,6 +3,9 @@ import type { UsageProjectRow } from "../types/api";
 
 export type ProjectGrouping = "project" | "repo" | "org";
 
+/** The label of requests that reported no project (old rows, tools that send none). Honest, never a made-up project. */
+export const NO_PROJECT_LABEL = "(no project reported)";
+
 export interface ProjectFilters {
   provider: string;
   identity: string;
@@ -44,6 +47,7 @@ function lastSegment(path: string, name?: string): string {
 
 /** Aggregate rows into the chosen grouping, biggest cost first. */
 export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping): GroupRow[] {
+  const ledgerGroups = new Set<string>();
   const groups = new Map<string, GroupRow & { paths: Set<string>; repos: Set<string>; present: number; rows: number; lastMs: number }>();
   for (const p of rows) {
     let key: string;
@@ -51,7 +55,18 @@ export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping
     let sub: string | undefined;
     let title: string | undefined;
     let noRemote = false;
-    if (grouping === "project") {
+    if (p.source === "ledger") {
+      // A ledger row holds a repository label only. By project and by repository are the same list; by org uses the owner part.
+      const repo = p.project ?? p.repo ?? "";
+      const org = p.org ?? "";
+      if (grouping === "org") {
+        key = org !== "" ? `org:${org}` : "none";
+        label = org !== "" ? org : NO_PROJECT_LABEL;
+      } else {
+        key = `ledger:${repo}`;
+        label = repo !== "" ? repo : NO_PROJECT_LABEL;
+      }
+    } else if (grouping === "project") {
       key = p.path;
       label = p.path === "" ? "(no working directory)" : lastSegment(p.path, p.name);
       sub = p.path === "" ? undefined : p.repo ? `${p.repo}${p.inferred ? " (inferred from folder name)" : ""} · ${p.path}` : p.path;
@@ -91,11 +106,14 @@ export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping
     row.lastMs = Math.max(row.lastMs, p.lastMs);
     row.paths.add(p.path);
     if (p.repo) row.repos.add(p.repo);
+    if (p.source === "ledger") ledgerGroups.add(key);
     row.rows += 1;
     if (p.source !== "missing") row.present += 1;
   }
   const out = [...groups.values()].map((g) => {
-    if (grouping === "org" && g.rows > 0) {
+    if (ledgerGroups.has(g.key)) {
+      g.sub = grouping === "org" && g.repos.size > 0 ? `${g.repos.size} ${g.repos.size === 1 ? "repository" : "repositories"}` : undefined;
+    } else if (grouping === "org" && g.rows > 0) {
       const n = g.repos.size;
       g.sub = n > 0 ? `${n} ${n === 1 ? "repository" : "repositories"}` : `${g.paths.size} ${g.paths.size === 1 ? "directory" : "directories"}`;
     } else if (grouping === "repo" && g.paths.size > 1) {
