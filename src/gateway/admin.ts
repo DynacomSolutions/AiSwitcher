@@ -934,7 +934,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const by = c.req.query("by");
     if (by !== undefined && by !== "app") return err(400, "by must be app");
     const view = await store.usageToolsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(appName ? { app: appName } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "app" ? { byApp: true } : {}) }, deps.toolsZone ?? "UTC");
-    if (!view) return err(503, "the tool rollup has not run yet");
+    if (!view) return Response.json({ error: "the tool rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json({ ...view, ...(by === "app" ? { by: "app" } : {}), estimate: true });
   });
 
@@ -942,7 +942,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // and reads the rows only when the revision, or its own query, changed.
   hono.get("/usage/tools/revision", async (c) => {
     const rev = await store.usageToolsRevision(deps.toolsZone ?? "UTC");
-    if (!rev) return err(503, "the tool rollup has not run yet");
+    if (!rev) return Response.json({ error: "the tool rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json(rev);
   });
 
@@ -967,7 +967,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const by = c.req.query("by");
     if (by !== undefined && by !== "client") return err(400, "by must be client");
     const view = await store.usageProjectsDaily({ ...(from ? { from } : {}), ...(to ? { to } : {}), ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(by === "client" ? { byClient: true } : {}) }, deps.toolsZone ?? "UTC");
-    if (!view) return err(503, "the project rollup has not run yet");
+    if (!view) return Response.json({ error: "the project rollup has not run yet", code: "rollup_not_run" }, { status: 503 });
     return c.json({ ...view, ...(by === "client" ? { by: "client" } : {}), estimate: true });
   });
 
