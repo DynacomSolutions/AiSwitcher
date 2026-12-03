@@ -354,11 +354,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
   the report's EST. COST, unpriced models are listed in `notes`, and
   nothing is ever presented as real billed spend. Scans stream line by line
   with the spend-guard's file pruning (listRecentFiles), run in the
-  isolated scan worker behind `/api/usage/breakdown` (60s server cache,
-  240s child ceiling; a 12GB codex store needs minutes), and the CLI is
+  isolated scan worker (the `/api/usage/breakdown` route was removed on 3 Dec 2026; the CLI and the host collector keep this engine; 240s child ceiling; a 12GB codex store needs minutes), and the CLI is
   `ais usage breakdown [identity] [--tool=] [--days=30] [--json]`.
   **Daily rollup and series API (2026-12-02).** The per-query path
-  above stays for `ais usage breakdown` and `GET /api/usage/breakdown`. It
+  above stays for `ais usage breakdown` (the `GET /api/usage/breakdown` route is gone). It
   is NOT served from the rollup, on purpose: its answer has per-project rows,
   `lastUsedAt` and `filesRead`, and its window cuts at an exact instant, none
   of which a day-keyed sum can reproduce byte for byte. Its request queue,
