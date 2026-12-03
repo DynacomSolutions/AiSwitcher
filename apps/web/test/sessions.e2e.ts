@@ -179,17 +179,24 @@ afterAll(async () => {
 
 const cls = () => page.eval<number>("window.__cls ?? 0");
 const countText = () => page.eval<string>("document.querySelector('main [data-slot=source-count]')?.textContent ?? ''");
-const gatewayRows = () => page.eval<number>("document.querySelectorAll('main table tbody tr').length");
+const gatewayRows = () => page.eval<number>("[...document.querySelectorAll('main table tbody tr')].filter((r) => !r.closest('[aria-busy=true]')).length");
+/** The skeleton reserves the row count of the last answer in this tab. A test sets it to the size of its fixture. */
+async function seedRows(n: number): Promise<void> {
+  await page.send("Page.navigate", { url: `${base}/api/status` });
+  await sleep(200);
+  await page.eval(`sessionStorage.setItem('ais.sessions.gateway-rows', '${n}')`);
+}
 const windowButton = () => page.eval<{ disabled: boolean; title: string; text: string }>(`(() => { const b = [...document.querySelectorAll('main [role=group][aria-label=Filters] button')].find(x => x.textContent.trim().startsWith('Window')); return { disabled: b.disabled || b.getAttribute('aria-disabled') === 'true', title: b.closest('[data-window-reason]').getAttribute('title') ?? '', text: b.textContent.trim() }; })()`);
 
 describe("Sessions page at 390 px", () => {
-  // Eight active sessions, as on the live console. The skeleton reserves eight rows, so the list swaps in place.
+  // Eight active sessions. The skeleton reserves the row count the tab saw last (eight here), so the list swaps in place.
   const EIGHT = Array.from({ length: 8 }, (_, i) => session(`22222222-aaaa-4aaa-8aaa-00000000000${i}`, i % 2 ? "codex" : "claude", i % 2 ? "beta" : "alpha", i + 1, true));
   test("slow sources do not shift the page: under 0.05 from navigation start to 8 s after load", async () => {
     await setViewport(390, 800, true);
     gatewayDelayMs = 700; archiveDelayMs = 1_800; registryDelayMs = 1_200; treeDelayMs = 3_000;
     archiveSessions = [];
     gatewayRowsOut = EIGHT;
+    await seedRows(8);
     try {
       await page.send("Page.navigate", { url: `${base}/sessions` });
       await waitFor("the table", 20_000, async () => (await gatewayRows()) >= 8);
@@ -234,12 +241,43 @@ describe("Sessions page at 390 px", () => {
   }, 60_000);
 });
 
+describe("Sessions page layout shift in the live order", () => {
+  // The live console: about 22 gateway rows, answers 2 to 6 s after load, and a count line that wraps to two lines at 390 px.
+  const LIVE = Array.from({ length: 22 }, (_, i) => session(`33333333-aaaa-4aaa-8aaa-0000000000${String(i).padStart(2, "0")}`, i % 3 ? "claude" : "codex", i % 3 ? "alpha" : "beta", i + 1, true));
+  const ARCHIVED = Array.from({ length: 6 }, (_, i) => ({ node: "node-synthetic-1", tool: "claude", identity: "alpha", projectKey: "p", sessionId: `44444444-aaaa-4aaa-8aaa-00000000000${i}`, generation: 0, bytes: 10, parts: 1, firstEventAt: null, lastEventAt: iso(i + 2), lastShippedAt: iso(i + 2), divergedGenerations: 0, ledger: null }));
+  for (const [width, height, mobile, limit] of [[390, 844, true, 0.02], [1440, 900, false, 0.02]] as const) {
+    test(`at ${width} px the late answers (gateway 2.5 s, identities 3.5 s, archive 4.5 s, host 6 s) shift the page under ${limit}`, async () => {
+      await setViewport(width, height, mobile);
+      gatewayDelayMs = 2_500; registryDelayMs = 3_500; archiveDelayMs = 4_500; treeDelayMs = 6_000;
+      archiveSessions = ARCHIVED;
+      gatewayRowsOut = LIVE;
+      await page.send("Page.navigate", { url: `${base}/api/status` });
+      await sleep(200);
+      await page.eval("sessionStorage.clear()");
+      try {
+        await page.send("Page.navigate", { url: `${base}/sessions` });
+        await waitFor("the table", 20_000, async () => (await gatewayRows()) >= 22);
+        await waitFor("the host read", 15_000, async () => (await countText()).includes("This node"));
+        await sleep(4_000);
+        const shifts = await page.eval<unknown>("window.__shifts ?? []");
+        const value = await cls();
+        console.log(`CLS ${width}px = ${value.toFixed(4)} ${JSON.stringify(shifts)}`);
+        await shot(`d14-sessions-cls-${width}.png`);
+        expect(value, JSON.stringify(shifts)).toBeLessThan(limit);
+      } finally {
+        gatewayDelayMs = 0; archiveDelayMs = 0; registryDelayMs = 0; treeDelayMs = 0; gatewayRowsOut = undefined; archiveSessions = [];
+      }
+    }, 90_000);
+  }
+});
+
 describe("Sessions page", () => {
   for (const [width, mobile] of [[1440, false], [390, true]] as const) {
     test(`at ${width} px the gateway table shows before the slow host read, with no layout shift`, async () => {
       await setViewport(width, mobile ? 800 : 900, mobile);
       treeDelayMs = 3_000;
       archiveSessions = [];
+      await seedRows(3);
       await open("/sessions", async () => (await gatewayRows()) >= 3);
       // The host read has not answered: its count is absent, the gateway count is there.
       expect(await countText()).toBe("Gateway: 3 sessions, 2 active");

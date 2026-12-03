@@ -1,5 +1,5 @@
 import { Circle } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 
 import { IdentityChip } from "@/components/badges";
@@ -21,8 +21,30 @@ const MAX_DAYS = GATEWAY_MAX_DAYS;
 /** The server rule text, held until the answer comes, so the description keeps its length and the card below does not move. */
 const ACTIVE_RULE = "gateway sessions active in the last 10 min";
 
-/** The rows the skeleton reserves. It matches the table frame: same header, same columns, so the data swaps in place. */
-const SKELETON_ROWS = 8;
+/**
+ * The rows the skeleton reserves. It matches the table frame: same header, same columns, so the data swaps in place.
+ * The live ledger holds about 20 rows, so the first visit reserves 20. Later visits reserve the row count of the last answer.
+ */
+const DEFAULT_SKELETON_ROWS = 20;
+const ROWS_KEY = "ais.sessions.gateway-rows";
+const MAX_SKELETON_ROWS = 60;
+
+function rememberedRows(): number {
+  try {
+    const n = Number(window.sessionStorage.getItem(ROWS_KEY));
+    return Number.isInteger(n) && n >= 1 ? Math.min(n, MAX_SKELETON_ROWS) : DEFAULT_SKELETON_ROWS;
+  } catch {
+    return DEFAULT_SKELETON_ROWS;
+  }
+}
+
+function rememberRows(n: number): void {
+  try {
+    if (n >= 1) window.sessionStorage.setItem(ROWS_KEY, String(n));
+  } catch {
+    // A browser without storage keeps the default.
+  }
+}
 
 function TableFrame({ children }: { children: React.ReactNode }) {
   return (
@@ -45,11 +67,11 @@ function TableFrame({ children }: { children: React.ReactNode }) {
   );
 }
 
-function SkeletonRows() {
+function SkeletonRows({ rows }: { rows: number }) {
   return (
     <div aria-busy="true" aria-label="Loading agent sessions">
       <TableFrame>
-        {Array.from({ length: SKELETON_ROWS }).map((_, i) => (
+        {Array.from({ length: rows }).map((_, i) => (
           <TableRow key={i}>
             {Array.from({ length: 9 }).map((__, j) => (
               <TableCell key={j}>
@@ -84,6 +106,11 @@ export function GatewaySessionsCard({
   onOpenArchive: (target: ArchiveRef) => void;
 }) {
   const data = query.data;
+  const [skeletonRows] = useState(rememberedRows);
+  const loadedRows = data && data.error === null ? rows?.length : undefined;
+  useEffect(() => {
+    if (loadedRows !== undefined && loadedRows > 0) rememberRows(loadedRows);
+  }, [loadedRows]);
   const archive = useArchiveSessionsQuery("", "", Math.min(days, MAX_DAYS));
   const archiveState: ArchiveState = archive.data
     ? "ready"
@@ -97,8 +124,9 @@ export function GatewaySessionsCard({
     <Card className="gap-4">
       <CardHeader>
         <CardTitle className="text-base">
-          Agent sessions on every node{" "}
-          <span className="ml-1 align-middle font-normal text-muted-foreground tabular-nums">
+          Agent sessions on every node
+          {/* Its own line with reserved height, so a count that is short or long never changes how the title wraps. */}
+          <span data-slot="session-count" className="block min-h-5 text-sm font-normal text-muted-foreground tabular-nums">
             {rows && data && data.error === null ? `(${rows.length}${data.truncated ? "+" : ""}${data.activeCount ? `, ${rows.filter((r) => r.active).length} active` : ""})` : ""}
           </span>
         </CardTitle>
@@ -109,7 +137,7 @@ export function GatewaySessionsCard({
       </CardHeader>
       <CardContent>
         {query.isPending ? (
-          <SkeletonRows />
+          <SkeletonRows rows={skeletonRows} />
         ) : !data ? (
           <ErrorBanner message={`The agent sessions are unavailable: ${query.error?.message ?? "the console API did not answer"}.`} />
         ) : data.error !== null ? (
@@ -122,7 +150,7 @@ export function GatewaySessionsCard({
         ) : (
           <>
             {/* One line is always reserved: the archive answers after the ledger, and its note must not push the table down. */}
-            <p className="mb-2 min-h-4 text-xs text-muted-foreground" data-slot="transcript-note">{note}</p>
+            <p className="mb-2 min-h-8 text-xs text-muted-foreground md:min-h-4" data-slot="transcript-note">{note}</p>
             <TableFrame>
               {rows.map((s) => {
                 const ref = refs.get(s.sessionId) ?? null;
