@@ -2815,6 +2815,72 @@ describe("automatic Claude reset integration", () => {
       expect(answers.map((answer) => answer.status)).toEqual([200, 200, 200]);
       expect(overlap).toBe(1);
     });
+
+    test("it awaits the post-reset usage refresh before returning", async () => {
+      let current = 100;
+      let releaseRefresh!: () => void;
+      let refreshStarted!: () => void;
+      const started = new Promise<void>((resolve) => { refreshStarted = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+      let fetchCalls = 0;
+      const g = await boot({
+        poolMembers: async () => [identity],
+        canonical: async (_provider, member) => member,
+        keepAliveAccounts: async () => [],
+        usageFor: undefined,
+        fetchUsage: async (_provider, _member, opts) => {
+          fetchCalls++;
+          if (opts?.fresh) {
+            refreshStarted();
+            await gate;
+          }
+          return {
+            status: "live",
+            maxUtilization: current,
+            windows: [{ label: "seven-day", utilization: current }],
+            capturedAt: new Date(Date.now() + fetchCalls * 1_000).toISOString(),
+          };
+        },
+        claudeReset: async (member, grant) => {
+          current = 0;
+          return { identity: member, grantId: grant, result: "reset", resetsLeft: 1, cleared: ["seven_day"] };
+        },
+      });
+      const headers = { authorization: `Bearer ${ADMIN}` };
+      const spendPromise = fetch(`http://127.0.0.1:${g.adminPort}/limits/claude/${identity}/resets/${grantId}`, { method: "POST", headers });
+      let settled = false;
+      void spendPromise.then(() => { settled = true; });
+      await started;
+      await Bun.sleep(25);
+      expect(settled).toBe(false);
+      releaseRefresh();
+      const spent = await spendPromise;
+      expect(spent.status).toBe(200);
+      const limits = await (await fetch(`http://127.0.0.1:${g.adminPort}/limits?provider=claude`, { headers })).json() as {
+        limits: Array<{ provider: string; identity: string; maxUtilization?: number; windows?: Array<{ utilization?: number }> }>;
+      };
+      expect(limits.limits.find((e) => e.provider === "claude" && e.identity === identity)).toMatchObject({
+        maxUtilization: 0,
+        windows: [{ label: "seven-day", utilization: 0 }],
+      });
+    });
+
+    test("it still returns 200 if the post-reset usage refresh throws or times out", async () => {
+      for (const mode of ["throw", "timeout"] as const) {
+        const call = await manual({
+          claudeResetRefreshTimeoutMs: 50,
+          fetchUsage: async (_provider, _member, opts) => {
+            if (!opts?.fresh) return { status: "live", maxUtilization: 100, capturedAt: new Date().toISOString() };
+            if (mode === "throw") throw new Error("synthetic refresh failure");
+            await new Promise(() => {});
+            return undefined;
+          },
+          claudeReset: async (member, grant) => ({ identity: member, grantId: grant, result: "reset", cleared: ["seven_day"] }),
+        });
+        const answer = await call();
+        expect(answer.status).toBe(200);
+      }
+    });
   });
 
   test("a refused usage read is not proof of a full week, so nothing is spent", async () => {

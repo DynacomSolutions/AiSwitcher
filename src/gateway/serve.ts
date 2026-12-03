@@ -152,6 +152,8 @@ export interface GatewayHooks {
   spendReset?(identity: string, grantId: string): Promise<unknown>;
   /** Tests: replaces the Claude POST inside the redemption lock, so the lock and the claim fence still apply. */
   claudeReset?(identity: string, grantId: string): Promise<unknown>;
+  /** Tests: bounds the post-reset Claude usage refresh (default 8 s). */
+  claudeResetRefreshTimeoutMs?: number;
   /** Tests: replaces the one Codex consume behind POST /limits/codex/:identity/resets/use. */
   spendCodexReset?(identity: string, redeemRequestId: string, signal?: AbortSignal): Promise<unknown>;
   autoReset?: { store: AutoResetStore; pools: (provider: AutoResetProvider) => Promise<AutoResetPool[]> };
@@ -1462,7 +1464,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         throw Object.assign(new Error("An automatic Claude reset on this account has no recorded outcome yet"), { status: 409 });
       }
       const out = await (hooks.claudeReset ?? ((name, grant) => useClaudeReset(name, grant, { noRefresh: true })))(identity, grantId);
-      void usage.refreshNow("claude", identity).catch(() => {});
+      await bounded(usage.refreshNow("claude", identity), hooks.claudeResetRefreshTimeoutMs ?? 8_000, "Claude post-reset usage refresh").catch(() => {});
       return out;
     })),
     spendCodexReset: hooks.spendCodexReset ?? (async (identity, redeemRequestId, signal) => {

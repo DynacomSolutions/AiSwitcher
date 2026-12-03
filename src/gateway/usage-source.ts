@@ -642,11 +642,28 @@ export function createUsageSource(opts: {
   return {
     async get(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined> {
       const key = keyOf(provider, identity);
-      if (provider === "gemini" && opts.shared) {
-        // A different replica's refusal can supersede a local reading before its TTL expires.
+      if (opts.shared) {
         const beforeLoad = entries.get(key);
         const latest = await loadShared(provider, identity);
-        if (latest) useGeminiObservation(identity, latest, true, beforeLoad);
+        if (latest) {
+          if (provider === "gemini") {
+            // A different replica's refusal can supersede a local reading before its TTL expires.
+            useGeminiObservation(identity, latest, true, beforeLoad);
+          } else if (hasFigure(latest.reading) && latest.ageMs >= 0) {
+            const current = entries.get(key);
+            if (!hasFigure(current?.value) || capturedMs(latest.reading) > capturedMs(current?.value)) {
+              const freshShared = latest.ageMs < ttl && !latest.reading.stale;
+              const value = freshShared ? latest.reading : staleOf(latest.reading);
+              const at = freshShared ? now() - latest.ageMs + jitter() : now() - ttl;
+              entries.set(key, { value, at, publishedAt: current?.publishedAt });
+              if (freshShared) {
+                opts.onRead?.(provider, "shared");
+                if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
+              }
+              notifyReading(provider, identity, value);
+            }
+          }
+        }
       }
       const e = entries.get(key);
       const readAt = now();
