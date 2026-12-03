@@ -99,6 +99,7 @@ export const T3_KIND_BINARIES: Record<InstanceKind, readonly string[]> = {
   "acp-kimi": ["kimi"],
   "acp-zai": [ZCODE_BINARY, ZCODE_ACP_BINARY],
   "acp-gemini": ["agy"],
+  antigravity: ["agy"],
   "opencode-subq": ["opencode"],
 };
 

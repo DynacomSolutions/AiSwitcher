@@ -113,10 +113,11 @@ export function browserCell(p: string, clients: BrowserClient[] | undefined, has
   return yes(clients.map((c) => `${c.id}:${c.kind}`).join(","));
 }
 
-/** The T3 kinds a provider's instances can have (the plan of a pool app). */
+/** The T3 kinds a provider's instances can have (the plan of a pool app, in both Gemini forms). */
 const t3KindsOf = (provider: string): InstanceKind[] => {
   const app = { name: `t3-${provider}-pool`, provider, style: "anthropic", target: { kind: "pool" as const }, state: "active" };
-  return [...new Set(planT3Instances([app]).map((i) => i.kind))];
+  const kinds = [false, true].flatMap((geminiNative) => planT3Instances([app], { geminiNative }).map((i) => i.kind));
+  return [...new Set(kinds)];
 };
 const cliInputs = (): CliGapInputs => ({
   specs: UPGRADE_SPECS,
@@ -307,8 +308,8 @@ describe("provider contract", () => {
     expect(gaps.join("\n")).toMatch(/acp-zai runs zcode-acp/);
   });
 
-  test("every T3 kind of every provider is covered, and Gemini has one kind", () => {
-    expect(t3KindsOf("gemini")).toEqual(["acp-gemini"]);
+  test("every T3 kind of every provider is covered, and Gemini lists both kinds", () => {
+    expect(t3KindsOf("gemini").sort()).toEqual(["acp-gemini", "antigravity"]);
     for (const p of PROVIDERS) if (!allowedFor(p, "t3")) expect(t3KindsOf(p).length).toBeGreaterThan(0);
   });
 
