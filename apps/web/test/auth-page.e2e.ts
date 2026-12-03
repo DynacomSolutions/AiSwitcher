@@ -73,6 +73,16 @@ function authStub(answers: Record<string, unknown>): void {
   const stub = (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const u = new URL(raw, location.href);
+    if (u.origin === location.origin && u.pathname === "/api/events") {
+      // Synthetic ready stream: keeps ConsoleEvents idle on the daemon so background scans do not stall static serving.
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("event: ready\ndata: {}\n\n"));
+          init?.signal?.addEventListener("abort", () => { try { controller.close(); } catch { /* closed */ } }, { once: true });
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    }
     const answer = u.origin === location.origin && (init?.method ?? "GET") === "GET" && Object.hasOwn(answers, u.pathname) ? answers[u.pathname] : undefined;
     return answer === undefined
       ? real(input, init)
@@ -108,7 +118,7 @@ async function waitFor<T>(what: string, ms: number, fn: () => Promise<T | undefi
     const v = await fn().catch(() => undefined);
     if (v) return v;
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await sleep(250);
+    await sleep(50);
   }
 }
 
@@ -127,7 +137,7 @@ async function setViewport(width: number, height: number): Promise<void> {
 async function openIdentities(search = "", rows = KEYS.length, path = "/identities"): Promise<void> {
   await page.send("Page.navigate", { url: `${base}${path}${search}` });
   await waitFor("account cards", 20_000, async () => (await page.eval<number>(`document.querySelectorAll('main [data-slot=card][data-key]').length`)) === rows);
-  await sleep(300);
+  await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 }
 
 /** Opens the detail route of one account (a side sheet on a wide screen, a page on a phone) and waits for its login part. */
@@ -135,7 +145,7 @@ async function openDetail(key: string): Promise<void> {
   const [tool, ...rest] = key.split("/");
   await page.send("Page.navigate", { url: `${base}/identities/${tool}/${rest.join("/")}` });
   await waitFor("the detail", 20_000, () => page.eval<boolean>(`!!document.querySelector('[data-slot=account-detail] [data-slot=login-section]:not([aria-busy])')`));
-  await sleep(300);
+  await page.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 }
 
 interface Measure { scrollWidth: number; clientWidth: number; offenders: string[]; clipped: string[]; spills: string[]; gaps: string[]; tables: number; text: string }
@@ -419,8 +429,8 @@ for (const width of WIDTHS) {
         expect(m.spills, detail).toEqual([]);
         expect(m.gaps, detail).toEqual([]);
       }
-      await openIdentities();
       if (evidence && [360, 1280, 1440, 1920].includes(width)) {
+        await openIdentities();
         await mkdir(evidence, { recursive: true });
         await writeFile(join(evidence, `identities-cards-${width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
       }

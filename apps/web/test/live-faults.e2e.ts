@@ -78,6 +78,15 @@ function stub(answers: Record<string, unknown>): void {
     if (u.origin === location.origin && Object.hasOwn(answers, u.pathname)) {
       return Promise.resolve(new Response(JSON.stringify(answers[u.pathname]), { status: 200, headers: { "content-type": "application/json" } }));
     }
+    if (u.origin === location.origin && u.pathname === "/api/events") {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("event: ready\ndata: {}\n\n"));
+          init?.signal?.addEventListener("abort", () => { try { controller.close(); } catch { /* closed */ } }, { once: true });
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    }
     return real(input, init);
   };
   window.fetch = Object.assign(fake, { preconnect: window.fetch.preconnect });
