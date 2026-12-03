@@ -93,21 +93,27 @@ class ScanFailure extends Error {
   }
 }
 
-const failureOf = (error: unknown): { ok: false; error: string; status: number } => ({
+/** The status of the last failed scan of a cache key. The cache rethrows a later cold failure as a plain Error, which loses the status. */
+const failureStatus = new Map<string, number>();
+
+const failureOf = (error: unknown, key?: string): { ok: false; error: string; status: number } => ({
   ok: false,
   error: error instanceof Error ? error.message : String(error),
-  status: error instanceof ScanFailure ? error.status : error instanceof CliUsageError ? 400 : 500,
+  status: error instanceof ScanFailure ? error.status : (key !== undefined ? failureStatus.get(key) : undefined) ?? (error instanceof CliUsageError ? 400 : 500),
 });
 
-async function cachedScan<T>(
+export async function cachedScan<T>(
   kind: "tree" | "transcript" | "limits",
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
+  spawn: typeof spawnScanWorker = spawnScanWorker,
 ): Promise<ScanResult<T>> {
   const cache = cacheFor(kind)!;
   const key = JSON.stringify({ ...params, kind });
   const fetcher = async () => {
-    const result = await spawnScanWorker<T>(kind, params, timeoutMs);
+    const result = await spawn<T>(kind, params, timeoutMs);
+    if (!result.ok) failureStatus.set(key, result.status ?? 500);
+    else failureStatus.delete(key);
     if (!result.ok) throw new ScanFailure(result.error ?? `${kind} scan failed`, result.status ?? 500);
     return result;
   };
@@ -122,7 +128,7 @@ async function cachedScan<T>(
       swr = await cache.getSwr(key, fetcher, undefined, {
       });
     } catch (error) {
-      return failureOf(error);
+      return failureOf(error, key);
     }
     if (swr.value.payload && typeof swr.value.payload === "object") {
       const payload = swr.value.payload as Record<string, unknown>;
@@ -142,7 +148,7 @@ async function cachedScan<T>(
   try {
     got = maxAgeMs !== undefined ? await cache.get(key, fetcher, maxAgeMs) : await cache.get(key, fetcher);
   } catch (error) {
-    return failureOf(error);
+    return failureOf(error, key);
   }
   const { value, cached } = got;
   if (value.payload && typeof value.payload === "object") {

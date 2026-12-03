@@ -1241,8 +1241,9 @@ decoded by walking the host filesystem; a folder that no longer exists keeps
     (not Claude or Codex) are a `404` that names the archive list. No archive settings is a `503`. A part that fails its checks is a `502`.
     A store that does not answer is a `504`.
 
-On a host install an identity that no registry holds is a `404` on the transcript route (before: `500`), and a scan that fails keeps
-its own status (a timeout is `504`).
+On a host install an identity that no registry holds is a `404` on both the tree and the transcript route (before: `400` on the tree and
+`500` on the transcript), and a scan that fails keeps its own status, also on a repeated request (a timeout is `504`). The web page and `ais tui`
+show the message of any non-2xx answer and read no status code.
 
 ### Sessions
 

@@ -149,6 +149,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   pricing?: PricingRouteDeps;
   /** The transcript archive routes (`/api/transcripts/*`); default: the AIS_TRANSCRIPT_* environment. */
   transcripts?: TranscriptRoutesDeps;
+  /** Test seam: the host scan runner of the tree and transcript routes. Default: the isolated scan child (`workers.ts`). */
+  sessionScan?: typeof runScanIsolated;
   /** Environment of the sessions source switch (`sessions-store.ts`); default process.env. A pod reads the archive, a host reads files. */
   sessionsEnv?: NodeJS.ProcessEnv;
   /** Test seam for the gateway usage merge on GET /api/usage; defaults to the gateway admin API. */
@@ -794,13 +796,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         active: queryValue(c, "active") === "1",
       }), 200, { "cache-control": "no-store" });
     }
-    const result = await runScanIsolated("tree", {
+    const result = await (deps.sessionScan ?? runScanIsolated)("tree", {
       ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
       ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
       days: numberQuery(c, "days", 30),
       active: queryValue(c, "active") === "1",
     }, 120_000);
-    if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "session tree scan failed");
+    if (!result.ok) throw new HttpError(scanFailureStatus(result.status, result.error), result.error ?? "session tree scan failed");
     return c.json(result.payload);
   });
 
@@ -814,7 +816,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         tail,
       }), 200, { "cache-control": "no-store" });
     }
-    const result = await runScanIsolated("transcript", {
+    const result = await (deps.sessionScan ?? runScanIsolated)("transcript", {
       tool: requireString(queryValue(c, "tool") ?? "", "tool"),
       identity: requireString(queryValue(c, "identity") ?? "", "identity"),
       id: requireString(queryValue(c, "id") ?? "", "id"),

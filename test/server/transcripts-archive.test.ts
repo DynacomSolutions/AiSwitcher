@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
+import { cachedScan } from "../../src/server/workers.ts";
 import { runScan } from "../../src/server/scan-worker.ts";
-import { scanFailureStatus } from "../../src/server/sessions-store.ts";
+import { logStoreFailure, resetStoreFailureLog, scanFailureStatus } from "../../src/server/sessions-store.ts";
+import { withDeadline } from "../../src/server/transcripts/routes.ts";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
 import { ArchiveReadError, TranscriptArchive, type ArchiveQuery, type ArchiveReadStore, type ArchiveSessionRow, type LedgerSession } from "../../src/server/transcripts/archive.ts";
@@ -62,7 +64,7 @@ class FakeReadStore implements ArchiveReadStore {
   async find(ref: { tool: string; identity: string; sessionId: string }) {
     return this.rows()
       .filter((r) => r.tool === ref.tool && r.identity === ref.identity && r.sessionId === ref.sessionId && r.shippedBytes > 0)
-      .sort((a, b) => b.generation - a.generation)[0];
+      .sort((a, b) => (b.lastEventAtMs ?? b.lastShippedAtMs ?? 0) - (a.lastEventAtMs ?? a.lastShippedAtMs ?? 0) || b.generation - a.generation || b.fileId - a.fileId)[0];
   }
 
   async ledger(keys: string[]) {
@@ -323,4 +325,97 @@ describe("Sessions routes of a cluster console (read the archive, never host fol
     expect(scanFailureStatus(504, "transcript scan timed out after 30s")).toBe(504);
     expect(scanFailureStatus(undefined, "boom")).toBe(500);
   }, 40_000);
+
+  test("the transcript by ref picks the newest copy over nodes, even when an old copy has a higher generation", async () => {
+    const old = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 4).join("\n") + "\n" }, "node-a");
+    await shipped({ [CLAUDE_A]: claudeLines("a", 0, 10).join("\n") + "\n" }, "node-b", old.index, old.store);
+    old.index.files.find((f) => f.node === "node-a")!.generation = 1;
+    const app = podApp({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(old.index), old.store, ARCHIVE_OPTS) } });
+    const body = (await (await app.request(`/api/sessions/transcript?tool=claude&identity=alpha&id=${UUID_A}`, { headers })).json()) as { transcript: { totalTurns: number } };
+    expect(body.transcript.totalTurns).toBe(10);
+  });
+
+  test("a failed archive read logs its kind once a minute, with no value in the line", async () => {
+    resetStoreFailureLog();
+    const hang = new Promise<never>(() => undefined);
+    const store = { nodes: () => hang, sessions: () => Promise.reject(new Error("secret-host.invalid refused")), parts: () => hang, session: () => hang, find: () => hang, ledger: () => hang } as unknown as ArchiveReadStore;
+    const lines: string[] = [];
+    const warn = console.warn;
+    console.warn = (...a: unknown[]) => void lines.push(a.join(" "));
+    try {
+      const app = podApp({ transcripts: { archive: new TranscriptArchive(store, new MemoryStore(), ARCHIVE_OPTS) } });
+      for (let i = 0; i < 3; i++) await app.request("/api/sessions/tree", { headers });
+    } finally {
+      console.warn = warn;
+    }
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("archive read failed");
+    expect(lines[0]).not.toContain("secret-host");
+    expect(logStoreFailure("x", undefined, 0)).toBe(true);
+    expect(logStoreFailure("x", undefined, 30_000)).toBe(false);
+    expect(logStoreFailure("x", undefined, 61_000)).toBe(true);
+  });
+
+  test("the deadline aborts the object store read, so no socket or buffer outlives it", async () => {
+    let aborted = false;
+    let calls = 0;
+    const store = new MemoryStore();
+    const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 6).join("\n") + "\n" });
+    a.store.get = (_key: string, opts?: { signal?: AbortSignal }) => {
+      calls += 1;
+      return new Promise<never>((_, reject) => {
+        opts?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      });
+    };
+    void store;
+    const app = podApp({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS), deadlineMs: 150 } });
+    expect((await app.request(`/api/sessions/transcript?tool=claude&identity=alpha&id=${UUID_A}`, { headers })).status).toBe(504);
+    await Bun.sleep(20);
+    expect(calls).toBe(1);
+    expect(aborted).toBe(true);
+  });
+
+  test("withDeadline gives the work a signal that fires at the deadline and not before a result", async () => {
+    let seen: AbortSignal | undefined;
+    await expect(withDeadline((signal) => { seen = signal; return new Promise<never>(() => undefined); }, 50, "x")).rejects.toThrow("did not answer");
+    expect(seen?.aborted).toBe(true);
+    let ok: AbortSignal | undefined;
+    expect(await withDeadline(async (signal) => { ok = signal; return 7; }, 1000, "x")).toBe(7);
+    expect(ok?.aborted).toBe(false);
+  });
+
+  test("host mode is unchanged: the file scan runs, no archive read, and an unknown identity is a 404 on tree and transcript", async () => {
+    const boom = () => { throw new Error("the archive must not be read in host mode"); };
+    const store = { nodes: boom, sessions: boom, parts: boom, session: boom, find: boom, ledger: boom } as unknown as ArchiveReadStore;
+    const kinds: string[] = [];
+    // The scan child reports an unknown identity as a usage error (400); the route must say 404.
+    const sessionScan = (async (kind: string, params: { identity?: string }) => {
+      kinds.push(kind);
+      if (params.identity === "no-such-identity-zz") return { ok: false, status: 400, error: 'No identity named "no-such-identity-zz" found.' };
+      return { ok: true, payload: kind === "tree" ? { tools: [], generatedAt: "2026-12-03T00:00:00.000Z", days: 1, cached: false } : { transcript: { turns: [] }, cached: false } };
+    }) as unknown as ConsoleAppDeps["sessionScan"];
+    const host = createApp({ ...base, sessionsEnv: {}, sessionScan, transcripts: { archive: new TranscriptArchive(store, new MemoryStore(), ARCHIVE_OPTS) } });
+    expect((await host.request("/api/sessions/tree?tool=claude&identity=no-such-identity-zz&days=1", { headers })).status).toBe(404);
+    expect((await host.request("/api/sessions/transcript?tool=claude&identity=no-such-identity-zz&id=x", { headers })).status).toBe(404);
+    const ok = (await (await host.request("/api/sessions/tree?days=1", { headers })).json()) as { source?: string; tools: unknown[] };
+    expect(ok.source).toBeUndefined();
+    expect(kinds).toEqual(["tree", "transcript", "tree"]);
+  });
+
+  test("a failed scan keeps its status through the cache, on the first and on the repeated request", async () => {
+    const fail = async () => ({ ok: false as const, status: 400, error: 'No identity named "zz" found.' });
+    for (const kind of ["tree", "transcript"] as const) {
+      const params = { tool: "claude", identity: `zz-${kind}`, id: "x" };
+      const first = await cachedScan(kind, params, 1000, fail as never);
+      expect(first).toMatchObject({ ok: false, status: 400 });
+      const again = await cachedScan(kind, params, 1000, fail as never);
+      expect(again).toMatchObject({ ok: false, status: 400 });
+    }
+    const timeout = await cachedScan("transcript", { tool: "claude", identity: "t", id: "y" }, 1000, (async () => ({ ok: false as const, status: 504, error: "transcript scan timed out after 30s" })) as never);
+    expect(timeout.status).toBe(504);
+    expect(scanFailureStatus(timeout.status, timeout.error)).toBe(504);
+  });
 });
