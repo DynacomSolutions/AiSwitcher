@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
+import { runScan } from "../../src/server/scan-worker.ts";
+import { scanFailureStatus } from "../../src/server/sessions-store.ts";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
 import { ArchiveReadError, TranscriptArchive, type ArchiveQuery, type ArchiveReadStore, type ArchiveSessionRow, type LedgerSession } from "../../src/server/transcripts/archive.ts";
@@ -42,6 +44,7 @@ class FakeReadStore implements ArchiveReadStore {
     }
     return [...newest.values()]
       .filter((r) => (!q.tool || r.tool === q.tool) && (!q.identity || r.identity === q.identity) && (!q.node || r.node === q.node))
+      .filter((r) => q.sinceMs === undefined || (r.lastEventAtMs ?? r.lastShippedAtMs ?? 0) >= q.sinceMs)
       .sort((a, b) => (b.lastEventAtMs ?? 0) - (a.lastEventAtMs ?? 0))
       .slice(0, q.limit);
   }
@@ -53,6 +56,12 @@ class FakeReadStore implements ArchiveReadStore {
   async session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }) {
     return this.rows()
       .filter((r) => r.node === key.node && r.tool === key.tool && r.identity === key.identity && r.projectKey === key.projectKey && r.sessionId === key.sessionId && (key.generation === undefined || r.generation === key.generation))
+      .sort((a, b) => b.generation - a.generation)[0];
+  }
+
+  async find(ref: { tool: string; identity: string; sessionId: string }) {
+    return this.rows()
+      .filter((r) => r.tool === ref.tool && r.identity === ref.identity && r.sessionId === ref.sessionId && r.shippedBytes > 0)
       .sort((a, b) => b.generation - a.generation)[0];
   }
 
@@ -228,4 +237,92 @@ describe("GET /api/transcripts/*", () => {
     expect(res.status).toBe(502);
     expect(JSON.stringify(await res.json())).not.toContain("Prompt 0");
   });
+});
+
+describe("Sessions routes of a cluster console (read the archive, never host folders)", () => {
+  const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
+  const headers = { Host: "127.0.0.1:47129" };
+  const POD = { KUBERNETES_SERVICE_HOST: "synthetic-api" } as NodeJS.ProcessEnv;
+  const podApp = (extra: Partial<ConsoleAppDeps>) => createApp({ ...base, sessionsEnv: POD, ...extra });
+
+  test("the tree comes from the index: slices per tool and identity, a subagent under its session, and an honest source", async () => {
+    const sub = `claude/alpha.projects/-srv-example-repo/${UUID_A}/subagents/agent-ab12.jsonl`;
+    const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 4).join("\n") + "\n", [sub]: claudeLines("s", 0, 2).join("\n") + "\n", [CODEX_C]: claudeLines("c", 0, 3).join("\n") + "\n" });
+    const app = podApp({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS) } });
+    const started = Date.now();
+    const res = await app.request("/api/sessions/tree?days=3650", { headers });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { source: string; available: boolean; tools: { tool: string; identity: string; nodes: { id: string; parentId?: string; depth: number; title: string; agentName?: string }[] }[] };
+    expect(body).toMatchObject({ source: "store", available: true });
+    const claude = body.tools.find((t) => t.tool === "claude")!;
+    expect(claude.nodes.find((n) => n.id === UUID_A)).toMatchObject({ depth: 0, title: "repo" });
+    expect(claude.nodes.find((n) => n.id === `${UUID_A}/ab12`)).toMatchObject({ parentId: UUID_A, depth: 1, agentName: "ab12" });
+    expect(body.tools.find((t) => t.tool === "codex")!.nodes).toHaveLength(1);
+    // Only sessions of the last 15 minutes with the active filter: the fixtures are old.
+    const active = (await (await app.request("/api/sessions/tree?days=3650&active=1", { headers })).json()) as { tools: unknown[]; available: boolean };
+    expect(active.tools).toHaveLength(0);
+    expect(active.available).toBe(true);
+    const one = (await (await app.request("/api/sessions/tree?days=3650&tool=codex", { headers })).json()) as { tools: { tool: string }[] };
+    expect(one.tools.map((t) => t.tool)).toEqual(["codex"]);
+  });
+
+  test("a store with no data answers 200 with the reason, not a 500", async () => {
+    const empty = new TranscriptArchive(new FakeReadStore(new MemoryIndex()), new MemoryStore(), ARCHIVE_OPTS);
+    const app = podApp({ transcripts: { archive: empty } });
+    const body = (await (await app.request("/api/sessions/tree", { headers })).json()) as { available: boolean; reason: string; tools: unknown[] };
+    expect(body).toMatchObject({ available: false, tools: [] });
+    expect(body.reason).toContain("no transcript shipper has reported");
+    const list = (await (await app.request("/api/sessions", { headers })).json()) as { available: boolean; results: unknown[] };
+    expect(list).toMatchObject({ available: false, results: [] });
+  });
+
+  test("without archive settings the tree names the missing settings and the transcript is a 503", async () => {
+    const app = podApp({ transcripts: { env: {} } });
+    const body = (await (await app.request("/api/sessions/tree", { headers })).json()) as { available: boolean; reason: string };
+    expect(body.available).toBe(false);
+    expect(body.reason).toContain("AIS_TRANSCRIPT_STORE_URL");
+    expect((await app.request("/api/sessions/transcript?tool=claude&identity=alpha&id=x", { headers })).status).toBe(503);
+  });
+
+  test("a store that never answers ends in the deadline, not after minutes", async () => {
+    const hang = new Promise<never>(() => undefined);
+    const store = { nodes: () => hang, sessions: () => hang, parts: () => hang, session: () => hang, find: () => hang, ledger: () => hang } as unknown as ArchiveReadStore;
+    const app = podApp({ transcripts: { archive: new TranscriptArchive(store, new MemoryStore(), ARCHIVE_OPTS), deadlineMs: 150 } });
+    const started = Date.now();
+    const tree = (await (await app.request("/api/sessions/tree", { headers })).json()) as { available: boolean; reason: string };
+    expect(tree.available).toBe(false);
+    expect(tree.reason).toContain("did not answer");
+    const transcript = await app.request("/api/sessions/transcript?tool=claude&identity=alpha&id=x", { headers });
+    expect(transcript.status).toBe(504);
+    expect((await app.request("/api/transcripts/sessions", { headers })).status).toBe(504);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  test("the transcript is read by tool, identity and session id from the archive; an unknown name is a 404", async () => {
+    const a = await shipped({ [CLAUDE_A]: claudeLines("a", 0, 6).join("\n") + "\n" });
+    const app = podApp({ transcripts: { archive: new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS) } });
+    const ok = await app.request(`/api/sessions/transcript?tool=claude&identity=alpha&id=${UUID_A}&tail=3`, { headers });
+    expect(ok.status).toBe(200);
+    const body = (await ok.json()) as { transcript: { turns: unknown[]; totalTurns: number }; source: string };
+    expect(body.transcript.turns).toHaveLength(3);
+    expect(body.transcript.totalTurns).toBe(6);
+    expect(body.source).toBe("store");
+    expect((await app.request(`/api/sessions/transcript?tool=claude&identity=unknown&id=${UUID_A}`, { headers })).status).toBe(404);
+    expect((await app.request("/api/sessions/transcript?tool=claude&identity=alpha&id=nope", { headers })).status).toBe(404);
+    expect((await app.request("/api/sessions/transcript?tool=claude&identity=alpha", { headers })).status).toBe(400);
+  });
+
+  test("status names the source, and a host install still reads files", async () => {
+    const pod = (await (await podApp({}).request("/api/status", { headers })).json()) as { sessionsSource: string };
+    expect(pod.sessionsSource).toBe("store");
+    const host = createApp({ ...base, sessionsEnv: {} });
+    expect(((await (await host.request("/api/status", { headers })).json()) as { sessionsSource: string }).sessionsSource).toBe("files");
+    // A name that no registry holds is a 404 on a host too, never a 500. The scan child reports it as a usage error (400).
+    const scan = await runScan({ kind: "transcript", tool: "claude", identity: "no-such-identity-zz", id: "x", configs: [] });
+    expect(scan.ok).toBe(false);
+    expect(scanFailureStatus(scan.status, scan.error)).toBe(404);
+    expect(scanFailureStatus(504, "transcript scan timed out after 30s")).toBe(504);
+    expect(scanFailureStatus(undefined, "boom")).toBe(500);
+  }, 40_000);
 });

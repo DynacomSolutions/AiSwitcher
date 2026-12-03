@@ -85,6 +85,13 @@ export interface SessionTreeEnvelope {
   generatedAt: string;
   /** Lookback window actually applied (days). */
   days: number;
+  /** Where the tree came from. Absent means the host files. A cluster console answers `store` (the transcript archive). */
+  source?: "store";
+  /** `store` only: false when the archive has no data to show; `reason` says why. Never a 500 for a store with no data. */
+  available?: boolean;
+  reason?: string;
+  /** `store` only: the newest sessions only, the list was cut. */
+  truncated?: boolean;
 }
 
 /** One normalized transcript turn. A chat-UI bubble maps 1:1 to a turn. */

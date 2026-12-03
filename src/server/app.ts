@@ -88,6 +88,7 @@ import {
 import { createAgentScanner } from "./agent-identity.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
+import { scanFailureStatus, sessionsSourceOf, storeSessionList, storeTranscript, storeTree } from "./sessions-store.ts";
 import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
 import { WidgetService } from "./widgets.ts";
 import * as filesApi from "./files.ts";
@@ -150,6 +151,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   pricing?: PricingRouteDeps;
   /** The transcript archive routes (`/api/transcripts/*`); default: the AIS_TRANSCRIPT_* environment. */
   transcripts?: TranscriptRoutesDeps;
+  /** Environment of the sessions source switch (`sessions-store.ts`); default process.env. A pod reads the archive, a host reads files. */
+  sessionsEnv?: NodeJS.ProcessEnv;
   /** Test seam for the gateway usage merge on GET /api/usage; defaults to the gateway admin API. */
   gatewayModelUsage?: () => Promise<GatewayModelUsageView>;
   /** Test seam for the imported host history on GET /api/usage; defaults to the gateway admin API. */
@@ -382,6 +385,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       home: homedir(),
       aisHome: aisHome(),
       tools,
+      // "store": a cluster console reads sessions from the transcript archive. "files": a host install reads its own folders.
+      sessionsSource: sessionsSourceOf(deps.sessionsEnv),
     });
   });
 
@@ -782,7 +787,12 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   /* -------------------------------- sessions ------------------------------- */
 
+  // A cluster console (`sessionsSourceOf` = "store") never scans host folders: the three routes below answer from the transcript
+  // archive within seconds. A host install keeps the file readers.
+  const fromStore = (): boolean => sessionsSourceOf(deps.sessionsEnv) === "store";
+
   app.get("/api/sessions", async (c) => {
+    if (fromStore()) return c.json(storeSessionList());
     const result = await runScanIsolated("sessions", {
       cwd: queryValue(c, "cwd"),
       ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
@@ -810,6 +820,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // scan child like every other heavy local read. docs/API.md carries the
   // exact DTO contract for both.
   app.get("/api/sessions/tree", async (c) => {
+    if (fromStore()) {
+      return c.json(await storeTree(deps.transcripts ?? {}, {
+        ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
+        ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
+        days: Math.min(3650, Math.max(1, numberQuery(c, "days", 30))),
+        active: queryValue(c, "active") === "1",
+      }), 200, { "cache-control": "no-store" });
+    }
     const result = await runScanIsolated("tree", {
       ...(queryValue(c, "tool") ? { tool: queryValue(c, "tool") } : {}),
       ...(queryValue(c, "identity") ? { identity: queryValue(c, "identity") } : {}),
@@ -821,13 +839,23 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
 
   app.get("/api/sessions/transcript", async (c) => {
+    if (fromStore()) {
+      const tail = Math.min(2000, Math.max(1, numberQuery(c, "tail", 500)));
+      return c.json(await storeTranscript(deps.transcripts ?? {}, {
+        tool: requireString(queryValue(c, "tool") ?? "", "tool"),
+        identity: requireString(queryValue(c, "identity") ?? "", "identity"),
+        id: requireString(queryValue(c, "id") ?? "", "id"),
+        tail,
+      }), 200, { "cache-control": "no-store" });
+    }
     const result = await runScanIsolated("transcript", {
       tool: requireString(queryValue(c, "tool") ?? "", "tool"),
       identity: requireString(queryValue(c, "identity") ?? "", "identity"),
       id: requireString(queryValue(c, "id") ?? "", "id"),
       tail: numberQuery(c, "tail", 500),
     }, 30_000);
-    if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "transcript read failed");
+    // A name that no registry holds is a missing session, not a server fault.
+    if (!result.ok) throw new HttpError(scanFailureStatus(result.status, result.error), result.error ?? "transcript read failed");
     if (result.payload === null || (result.payload as { transcript?: unknown })?.transcript == null) {
       throw new HttpError(404, "session not found");
     }

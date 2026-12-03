@@ -88,6 +88,20 @@ export function invalidateLimitsCache(): void {
  * scan-worker.ts's own limitsEnvelope did) rather than the fixed default,
  * since that is a documented API parameter, not an internal cache detail. Only the separate
  * `noCache` flag (a manual refresh) skips the cache: `maxAge=0` or a negative value keeps the floor. */
+/** A failed scan child, with the HTTP status it chose (a cache fetcher can only throw, so the status travels on the error). */
+class ScanFailure extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ScanFailure";
+  }
+}
+
+const failureOf = (error: unknown): { ok: false; error: string; status: number } => ({
+  ok: false,
+  error: error instanceof Error ? error.message : String(error),
+  status: error instanceof ScanFailure ? error.status : error instanceof CliUsageError ? 400 : 500,
+});
+
 async function cachedScan<T>(
   kind: "tree" | "transcript" | "limits" | "sessions",
   params: Omit<ScanRequest, "kind">,
@@ -97,7 +111,7 @@ async function cachedScan<T>(
   const key = JSON.stringify({ ...params, kind });
   const fetcher = async () => {
     const result = await spawnScanWorker<T>(kind, params, timeoutMs);
-    if (!result.ok) throw new Error(result.error ?? `${kind} scan failed`);
+    if (!result.ok) throw new ScanFailure(result.error ?? `${kind} scan failed`, result.status ?? 500);
     return result;
   };
   const maxAgeMs = kind === "limits" && typeof params.maxAgeS === "number" ? (params.noCache === true ? 0 : Math.max(5, params.maxAgeS)) * 1000 : undefined;
@@ -111,7 +125,7 @@ async function cachedScan<T>(
       swr = await cache.getSwr(key, fetcher, undefined, {
       });
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error), status: error instanceof CliUsageError ? 400 : 500 };
+      return failureOf(error);
     }
     if (swr.value.payload && typeof swr.value.payload === "object") {
       const payload = swr.value.payload as Record<string, unknown>;
@@ -127,7 +141,13 @@ async function cachedScan<T>(
     }
     return swr.value;
   }
-  const { value, cached } = maxAgeMs !== undefined ? await cache.get(key, fetcher, maxAgeMs) : await cache.get(key, fetcher);
+  let got;
+  try {
+    got = maxAgeMs !== undefined ? await cache.get(key, fetcher, maxAgeMs) : await cache.get(key, fetcher);
+  } catch (error) {
+    return failureOf(error);
+  }
+  const { value, cached } = got;
   if (value.payload && typeof value.payload === "object") {
     (value.payload as { cached?: boolean }).cached = cached;
   }

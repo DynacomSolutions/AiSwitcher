@@ -140,6 +140,11 @@ if (!url && process.env.CI && !optOut) {
       expect(out.nodes[0]).toMatchObject({ node: "node-a", importComplete: true });
       const t = await archive.transcript({ node: "node-a", tool: "claude", identity: "alpha", projectKey: "-srv-example-repo", sessionId: UUID_A });
       expect((t!.transcript as { totalTurns: number }).totalTurns).toBe(6);
+      // The Sessions deep link names no node: found by tool, identity and session id.
+      const byRef = await archive.transcriptByRef({ tool: "claude", identity: "alpha", sessionId: UUID_A });
+      expect((byRef!.transcript as { totalTurns: number }).totalTurns).toBe(6);
+      expect(await archive.transcriptByRef({ tool: "claude", identity: "alpha", sessionId: "nope" })).toBeUndefined();
+      expect(await archive.transcriptByRef({ tool: "claude", identity: "other", sessionId: UUID_A })).toBeUndefined();
     });
   });
 }
