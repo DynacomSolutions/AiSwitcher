@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, TriangleAlert, X } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { FilterBar } from "@/components/data";
@@ -144,6 +144,83 @@ function MobilePricingCard({ row }: { row: PricingModelRow }) {
   );
 }
 
+const SHAPE_KEY = "ais.pricing.shape";
+type Shape = { chips: number; note: boolean };
+
+function readShape(): Shape {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(SHAPE_KEY) ?? "null") as Partial<Shape> | null;
+    if (raw && typeof raw.chips === "number" && raw.chips >= 0 && raw.chips < 60) return { chips: raw.chips, note: raw.note === true };
+  } catch {
+    // Storage blocked or bad JSON: use the default.
+  }
+  return { chips: 8, note: false };
+}
+
+function writeShape(shape: Shape) {
+  try {
+    sessionStorage.setItem(SHAPE_KEY, JSON.stringify(shape));
+  } catch {
+    // Storage blocked: the next visit uses the default.
+  }
+}
+
+/** Same frame as the provider chips, the count line and the note line, before the data arrives. */
+function PricingChipsSkeleton({ shape }: { shape: Shape }) {
+  return (
+    <div className="space-y-3" aria-hidden data-slot="pricing-chips">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {Array.from({ length: shape.chips + 1 }, (_, i) => (
+          <span key={i} className={cn("h-7 animate-pulse rounded-md bg-muted", i === 0 ? "w-14" : "w-[5.5rem]")} />
+        ))}
+      </div>
+      <p className="text-meta text-transparent tabular-nums">
+        <span className="animate-pulse rounded bg-muted">Showing 000 of 000</span>
+      </p>
+      {shape.note ? <p className="text-xs text-transparent">No recent usage data is available, so every model shows.</p> : null}
+    </div>
+  );
+}
+
+/** The real table head (so the first row starts where it will), with pulsing rows. A phone gets cards. */
+function PricingTableSkeleton({ query, onSort }: { query: PricingQueryState; onSort: (column: PricingSortKey) => void }) {
+  return (
+    <div aria-busy="true" aria-label="Loading pricing table">
+      <div className="hidden overflow-x-auto rounded-lg border md:block">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <SortableHead label="Provider" column="provider" query={query} onSort={onSort} />
+              <SortableHead label="Model" column="model" query={query} onSort={onSort} />
+              <SortableHead label="Input ($/1M)" column="inputPer1M" query={query} onSort={onSort} align="right" />
+              <SortableHead label="Output ($/1M)" column="outputPer1M" query={query} onSort={onSort} align="right" />
+              <SortableHead label="Cache Read ($/1M)" column="cacheReadPer1M" query={query} onSort={onSort} align="right" />
+              <SortableHead label="Cache Write ($/1M)" column="cacheWritePer1M" query={query} onSort={onSort} align="right" />
+              <SortableHead label="Source" column="source" query={query} onSort={onSort} />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {Array.from({ length: 10 }, (_, i) => (
+              <TableRow key={i}>
+                {Array.from({ length: 7 }, (_, c) => (
+                  <TableCell key={c}>
+                    <span className="inline-block h-4 w-full max-w-24 animate-pulse rounded bg-muted" />
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+      <div className="space-y-2 md:hidden">
+        {Array.from({ length: 4 }, (_, i) => (
+          <div key={i} className="h-[132px] animate-pulse rounded-lg border bg-muted/40" />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** `/pricing` displays reference USD per 1M token rates for every known provider and model. */
 export function PricingPage() {
   const pricingQuery = usePricingQuery();
@@ -190,6 +267,12 @@ export function PricingPage() {
     [data, query.provider.join(","), query.q, query.unpriced, query.usedOnly, query.sort, query.dir],
   );
 
+  // The loaded blocks below the filter row leave a mark, so the next visit reserves the same chip count and note line.
+  const lastShape = useMemo(readShape, []);
+  useEffect(() => {
+    if (data) writeShape({ chips: baseProviders.length, note: !usageAvailable });
+  }, [data, baseProviders.length, usageAvailable]);
+
   const fetchedLabel = data?.fetchedAt ? `LiteLLM cache updated ${relTime(data.fetchedAt)}` : "Using built-in fallback rates";
 
   return (
@@ -198,14 +281,16 @@ export function PricingPage() {
         title="Pricing"
         description="Reference token rates (USD per 1M tokens) used to estimate usage cost across providers."
         updatedAt={pricingQuery.dataUpdatedAt || undefined}
+        reserveUpdated
       />
 
       {pricingQuery.error ? (
         <ErrorBanner message={pricingQuery.error instanceof Error ? pricingQuery.error.message : "Failed to load pricing."} />
       ) : null}
 
+      {/* Every item is one line of 22 px, so the unpriced button (taller than text) never changes the strip height. */}
       {data ? (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground [&>*]:inline-flex [&>*]:h-[22px] [&>*]:items-center" data-slot="pricing-strip">
           <span>{fetchedLabel}</span>
           <span className="tabular-nums">{baseRows.length} models</span>
           <span className="tabular-nums">{baseCounts.litellm} LiteLLM</span>
@@ -216,7 +301,7 @@ export function PricingPage() {
               type="button"
               onClick={() => updateQuery({ unpriced: !query.unpriced })}
               className={cn(
-                "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium transition-colors",
+                "gap-1 rounded-md border px-2 font-medium transition-colors",
                 query.unpriced
                   ? "border-amber-500 bg-amber-500/20 text-amber-700 dark:text-amber-300"
                   : "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300",
@@ -227,7 +312,19 @@ export function PricingPage() {
             </button>
           ) : null}
         </div>
-      ) : null}
+      ) : (
+        <div
+          aria-hidden
+          className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-transparent select-none [&>*]:inline-flex [&>*]:h-[22px] [&>*]:items-center"
+          data-slot="pricing-strip"
+        >
+          {["LiteLLM cache updated 5 minutes ago", "000 models", "000 LiteLLM", "00 fallback", "00 aliases"].map((t) => (
+            <span key={t}>
+              <span className="animate-pulse rounded bg-muted">{t}</span>
+            </span>
+          ))}
+        </div>
+      )}
 
       <FilterBar activeCount={(query.provider.length > 0 ? 1 : 0) + (query.q.trim() !== "" ? 1 : 0) + (query.unpriced ? 1 : 0)} onClear={clearFilters}>
         <div className="relative w-full min-w-48 max-w-xs shrink-0 sm:w-72">
@@ -288,7 +385,7 @@ export function PricingPage() {
       </FilterBar>
 
       {data ? (
-        <div className="space-y-3">
+        <div className="space-y-3" data-slot="pricing-chips">
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by provider">
             <Button
               type="button"
@@ -327,10 +424,12 @@ export function PricingPage() {
             <p className="text-xs text-muted-foreground">No recent usage data is available, so every model shows.</p>
           ) : null}
         </div>
-      ) : null}
+      ) : (
+        <PricingChipsSkeleton shape={lastShape} />
+      )}
 
       {pricingQuery.isPending ? (
-        <p className="text-sm text-muted-foreground">Loading pricing table...</p>
+        <PricingTableSkeleton query={query} onSort={handleSort} />
       ) : !data ? null : rows.length === 0 ? (
         <EmptyState
           title="No matching models"
