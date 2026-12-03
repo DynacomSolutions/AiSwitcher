@@ -186,7 +186,8 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return new RegExp(`"${p}"`).test(set) ? yes("LIMITS_PROVIDERS and the limits reader") : no("not in gateway-limits-reader LIMIT_TOOLS");
     }
     case "page-usage": {
-      const icon = new RegExp(`\\b${p}:\\s*[{"]`).test(read("apps/web/src/components/provider-icon.tsx"));
+      const iconSource = `${read("apps/web/src/components/provider-icon.tsx")}\n${read("apps/web/src/lib/provider-icon.ts")}`;
+      const icon = new RegExp(`\\b${p}:\\s*[{"]`).test(iconSource);
       return icon && namedOrNoList("src/server/gateway-usage.ts", p) ? yes("ledger rows, icon and label") : no("no provider icon or label, or a provider list without it");
     }
     case "page-models":

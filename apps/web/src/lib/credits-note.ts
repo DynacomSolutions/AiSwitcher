@@ -20,3 +20,13 @@ export function visibleOverage(overage: OverageInfo | undefined): OverageInfo | 
   if (!overage) return undefined;
   return overage.active || (overage.spentUsd !== undefined && overage.spentUsd > 0) ? overage : undefined;
 }
+
+/** True when a pool provider writes automatic reset logs. */
+export function hasResetLog(provider: string): boolean {
+  return provider === "claude" || provider === "codex";
+}
+
+/** Extra-usage line for a pool member: Codex uses its credits note, other providers render their label only while credits are on and left. */
+export function poolMemberExtraNote(provider: string, extra: ExtraUsageInfo | undefined): string | undefined {
+  return provider === "codex" ? creditsNote(extra) : geminiCreditsLabel(extra);
+}

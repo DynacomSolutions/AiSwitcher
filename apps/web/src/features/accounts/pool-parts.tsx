@@ -9,7 +9,7 @@ import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { accountPath, poolPath } from "@/features/accounts/paths";
 import type { PoolModel, SectionState } from "@/features/accounts/model";
-import { creditsNote } from "@/lib/credits-note";
+import { hasResetLog, poolMemberExtraNote } from "@/lib/credits-note";
 import { clampPercent, formatMoney, formatTokens } from "@/lib/format";
 import { partialLabel, sessionLimitNote, type MemberPeriod, type PeriodTotal } from "@/lib/pool-usage";
 import { formatResetTimes } from "@/lib/reset-time";
@@ -162,44 +162,47 @@ export function PoolMemberRows({ pool, state }: { pool: PoolModel; state: Sectio
         <span>7d tokens</span>
         <span>Worst window</span>
       </div>
-      {summary.members.filter((m) => shown.has(m.name)).map((m) => (
-        <div key={m.name} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-baseline gap-x-3 text-sm">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <Link className="truncate underline-offset-4 hover:underline" to={accountPath(pool.provider, m.name)} title={m.name}>
-              {m.name}
-              {m.name === summary.active ? " (active)" : ""}
-              {m.allowed ? "" : " (excluded)"}
-            </Link>
-            <ResetLogLink identity={m.name} className="size-6" />
-          </span>
-          <span className="tabular-nums">{pool.usageReady ? memberTokens(m.week) : "…"}</span>
-          <span className="tabular-nums" title={m.worstLabel ?? m.limitMissing}>
-            {m.worstPercent !== undefined ? `${clampPercent(m.worstPercent).toFixed(0)}%` : `n/a: ${m.limitMissing}`}
-          </span>
-          {m.noSessionLimit ? (
-            <div data-slot="member-no-session-limit" className="col-span-3 text-xs text-muted-foreground">No session limit on this plan</div>
-          ) : null}
-          {m.worstResetsAtMs !== undefined || creditsNote(m.extraUsage) ? (
-            <div className="col-span-3 space-y-0.5 text-xs text-muted-foreground">
-              {m.worstResetsAtMs !== undefined ? (
-                <div>
-                  {/* A non-breaking space binds the separator to the times, so a wrapped line never starts with it. */}
-                  Resets {formatResetTimes(m.worstResetsAtMs)}
-                  {" · "}
-                  <ResetCountdown ms={m.worstResetsAtMs} />
-                </div>
-              ) : null}
-              {creditsNote(m.extraUsage) ? <div>{creditsNote(m.extraUsage)}</div> : null}
-            </div>
-          ) : null}
-          {m.account ? (
-            <div className="col-span-3 space-y-0.5 text-xs">
-              <div className="break-all text-muted-foreground">{m.account.email ?? m.account.label ?? m.account.accountId}</div>
-              <AccountWarnings account={m.account} />
-            </div>
-          ) : null}
-        </div>
-      ))}
+      {summary.members.filter((m) => shown.has(m.name)).map((m) => {
+        const extraNote = poolMemberExtraNote(pool.provider, m.extraUsage);
+        return (
+          <div key={m.name} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-baseline gap-x-3 text-sm">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Link className="truncate underline-offset-4 hover:underline" to={accountPath(pool.provider, m.name)} title={m.name}>
+                {m.name}
+                {m.name === summary.active ? " (active)" : ""}
+                {m.allowed ? "" : " (excluded)"}
+              </Link>
+              {hasResetLog(pool.provider) ? <ResetLogLink identity={m.name} className="size-6" /> : null}
+            </span>
+            <span className="tabular-nums">{pool.usageReady ? memberTokens(m.week) : "…"}</span>
+            <span className="tabular-nums" title={m.worstLabel ?? m.limitMissing}>
+              {m.worstPercent !== undefined ? `${clampPercent(m.worstPercent).toFixed(0)}%` : `n/a: ${m.limitMissing}`}
+            </span>
+            {m.noSessionLimit ? (
+              <div data-slot="member-no-session-limit" className="col-span-3 text-xs text-muted-foreground">No session limit on this plan</div>
+            ) : null}
+            {m.worstResetsAtMs !== undefined || extraNote ? (
+              <div className="col-span-3 space-y-0.5 text-xs text-muted-foreground">
+                {m.worstResetsAtMs !== undefined ? (
+                  <div>
+                    {/* A non-breaking space binds the separator to the times, so a wrapped line never starts with it. */}
+                    Resets {formatResetTimes(m.worstResetsAtMs)}
+                    {" · "}
+                    <ResetCountdown ms={m.worstResetsAtMs} />
+                  </div>
+                ) : null}
+                {extraNote ? <div>{extraNote}</div> : null}
+              </div>
+            ) : null}
+            {m.account ? (
+              <div className="col-span-3 space-y-0.5 text-xs">
+                <div className="break-all text-muted-foreground">{m.account.email ?? m.account.label ?? m.account.accountId}</div>
+                <AccountWarnings account={m.account} />
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
