@@ -104,7 +104,7 @@ function Viewer({ target, onClose }: { target: Target; onClose: () => void }) {
  * Archive of every node's agent sessions, read from the Postgres index and the object store (never from a local folder),
  * joined with the gateway ledger. Shows "import x of y files" per node until its history is in.
  */
-export function TranscriptArchivePanel({ tool, identity, days, match }: { tool: string; identity: string; days: number; match?: (provider: string, identity: string) => boolean }) {
+export function TranscriptArchivePanel({ tool, identity, days, match, cluster = false }: { tool: string; identity: string; days: number; match?: (provider: string, identity: string) => boolean; cluster?: boolean }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const query = useArchiveSessionsQuery(tool, identity, days);
   const open = parseTarget(searchParams.get(PARAM));
@@ -116,8 +116,11 @@ export function TranscriptArchivePanel({ tool, identity, days, match }: { tool: 
   };
   const rows = useMemo(() => (query.data?.sessions ?? []).filter((s) => !match || match(s.tool, s.identity)), [query.data, match]);
 
-  // A server without the archive settings answers 503 on this route: the panel says nothing then.
-  if (query.isError && /not configured/.test(query.error.message)) return null;
+  const notConfigured = query.isError && /not configured/.test(query.error.message);
+  // A host install without the archive settings has no archive: the panel says nothing. A cluster console has no other
+  // transcript source, so it says what is missing.
+  if (notConfigured && !cluster) return null;
+  const noShipper = cluster && query.data !== undefined && query.data.nodes.length === 0 && rows.length === 0;
   return (
     <Card>
       <CardHeader className="space-y-2 pb-2">
@@ -126,10 +129,14 @@ export function TranscriptArchivePanel({ tool, identity, days, match }: { tool: 
         <div className="min-h-4 space-y-1">{query.data?.nodes.map((n) => <NodeProgress key={n.node} node={n} />)}</div>
       </CardHeader>
       <CardContent className="space-y-3">
-        {query.isError ? <ErrorBanner message={query.error.message} /> : null}
+        {query.isError ? <ErrorBanner message={notConfigured ? `This console has no transcript archive yet: ${query.error.message}` : query.error.message} /> : null}
         {open ? <Viewer target={open} onClose={() => setOpen(null)} /> : null}
         {/* While the archive answers, the empty line holds the height of its "no sessions" sentence. */}
-        {(query.data && rows.length === 0) || query.isPending ? <p className="min-h-4 text-xs text-muted-foreground">{query.data ? "No archived sessions in this window yet." : ""}</p> : null}
+        {(query.data && rows.length === 0) || query.isPending ? (
+          <p className={cluster ? "min-h-10 text-xs text-muted-foreground md:min-h-4" : "min-h-4 text-xs text-muted-foreground"} data-slot="archive-empty">
+            {noShipper ? "No agent node has shipped transcripts yet. The shipper runs in the gateway pods of the agent nodes." : query.data ? "No archived sessions in this window yet." : ""}
+          </p>
+        ) : null}
         <ul className="divide-y text-xs">
           {rows.map((s) => (
             <li key={`${s.node}/${s.tool}/${s.identity}/${s.projectKey}/${s.sessionId}`}>

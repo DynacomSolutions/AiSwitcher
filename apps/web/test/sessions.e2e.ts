@@ -44,6 +44,12 @@ let gatewayDelayMs = 0;
 let archiveDelayMs = 0;
 let registryDelayMs = 0;
 let archiveSessions: Record<string, unknown>[] = [];
+// A cluster console says `store` in /api/status: no host tree, the archive is the transcript source.
+let sessionsSource: "store" | undefined;
+let statusDelayMs = 0;
+let archiveNodes: Record<string, unknown>[] = [];
+let archiveMissing = false;
+let treeRequests = 0;
 let gatewayOver: Record<string, unknown> = {};
 let gatewayRowsOut: typeof SESSIONS | undefined;
 const gatewayRequests: string[] = [];
@@ -68,17 +74,22 @@ async function serve(req: Request): Promise<Response> {
     return json(gatewayDoc(gatewayRowsOut ?? SESSIONS, gatewayOver));
   }
   if (url.pathname === "/api/sessions/tree") {
+    treeRequests += 1;
     if (treeDelayMs > 0) await new Promise((r) => setTimeout(r, treeDelayMs));
     return json(emptyTree());
   }
   if (url.pathname === "/api/transcripts/sessions") {
     if (archiveDelayMs > 0) await new Promise((r) => setTimeout(r, archiveDelayMs));
   }
-  if (url.pathname === "/api/transcripts/sessions") return json({ enabled: true, days: 30, sessions: archiveSessions, nodes: [], generatedAt: new Date().toISOString() });
+  if (url.pathname === "/api/transcripts/sessions" && archiveMissing) return json({ error: "the transcript archive is not configured (set AIS_TRANSCRIPT_STORE_URL)" }, 503);
+  if (url.pathname === "/api/transcripts/sessions") return json({ enabled: true, days: 30, sessions: archiveSessions, nodes: archiveNodes, generatedAt: new Date().toISOString() });
   if (url.pathname === "/api/identities" && registryDelayMs > 0) await new Promise((r) => setTimeout(r, registryDelayMs));
   if (url.pathname === "/api/identities") return json({ registries: [{ toolName: "claude", path: "p", identities: [identity("alpha"), identity("gamma")] }, { toolName: "codex", path: "p", identities: [identity("beta")] }] });
   if (url.pathname === "/api/pools/usage") return json({ todayKey: "2026-11-25", weekStartKey: "2026-11-19", pools: [{ tool: "claude", name: "team", members: [{ name: "alpha" }, { name: "gamma" }] }], gateway: { today: { configured: false, rows: [] }, week: { configured: false, rows: [] } } });
-  if (url.pathname === "/api/status") return json({ ok: true, version: "0.0.0-synthetic" });
+  if (url.pathname === "/api/status") {
+    if (statusDelayMs > 0) await new Promise((r) => setTimeout(r, statusDelayMs));
+    return json({ ok: true, version: "0.0.0-synthetic", ...(sessionsSource ? { sessionsSource } : {}) });
+  }
   if (url.pathname.startsWith("/api/")) return json({ error: "not part of this test" }, 404);
   const file = normalize(join(distDir, url.pathname));
   if (file.startsWith(distDir) && extname(file) && (await Bun.file(file).exists())) {
@@ -358,5 +369,66 @@ describe("Sessions page", () => {
     await clickAt(`[...document.querySelectorAll('main table button')].find(b => b.textContent.includes('Read'))`);
     await waitFor("the archive address", 5_000, async () => (await search()).includes("archive="));
     expect(decodeURIComponent(await search())).toContain('["node-synthetic-1","claude","alpha","p","11111111-aaaa-4aaa-8aaa-000000000001",0]');
+  }, 60_000);
+});
+
+describe("Sessions page in a cluster console (the archive is the only transcript source)", () => {
+  const LIVE = Array.from({ length: 22 }, (_, i) => session(`66666666-aaaa-4aaa-8aaa-0000000000${String(i).padStart(2, "0")}`, i % 3 ? "claude" : "codex", i % 3 ? "alpha" : "beta", i + 1, true));
+  const ARCHIVED = Array.from({ length: 6 }, (_, i) => ({ node: "node-synthetic-1", tool: "claude", identity: "alpha", projectKey: "p", sessionId: `77777777-aaaa-4aaa-8aaa-00000000000${i}`, generation: 0, bytes: 10, parts: 1, firstEventAt: null, lastEventAt: iso(i + 2), lastShippedAt: iso(i + 2), divergedGenerations: 0, ledger: null }));
+  const NODE = { node: "node-synthetic-1", filesTotal: 6, filesShipped: 6, bytesTotal: 60, bytesShipped: 60, filesDiverged: 0, failures: 0, lastShipAt: iso(1), lastScanAt: iso(1), lastError: null, importComplete: true, importLabel: null };
+  const reset = () => { sessionsSource = undefined; statusDelayMs = 0; archiveNodes = []; archiveMissing = false; archiveSessions = []; gatewayDelayMs = 0; archiveDelayMs = 0; registryDelayMs = 0; treeDelayMs = 0; gatewayRowsOut = undefined; };
+
+  for (const [width, height, mobile, limit] of [[390, 844, true, 0.02], [1440, 900, false, 0.02]] as const) {
+    test(`at ${width} px it shows the gateway table then the archive, reads no host tree, and shifts under ${limit}`, async () => {
+      await setViewport(width, height, mobile);
+      sessionsSource = "store"; statusDelayMs = 1_000; gatewayDelayMs = 2_500; registryDelayMs = 3_500; archiveDelayMs = 4_500;
+      archiveSessions = ARCHIVED; archiveNodes = [NODE]; gatewayRowsOut = LIVE;
+      await page.send("Page.navigate", { url: `${base}/api/status` });
+      await sleep(1_200);
+      await page.eval("sessionStorage.clear()");
+      treeRequests = 0;
+      try {
+        await page.send("Page.navigate", { url: `${base}/sessions` });
+        await waitFor("the table", 20_000, async () => (await gatewayRows()) >= 22);
+        await waitFor("the archive rows", 15_000, async () => (await mainText()).includes("node-synthetic-1"));
+        await sleep(4_000);
+        const shifts = await page.eval<unknown>("window.__shifts ?? []");
+        const value = await cls();
+        console.log(`CLS cluster ${width}px = ${value.toFixed(4)} ${JSON.stringify(shifts)}`);
+        const text = await mainText();
+        expect(text).not.toContain("local transcripts");
+        expect(text).not.toContain("This node");
+        expect(text).toContain("Archive: all nodes");
+        expect(await countText()).toBe("Gateway: 22 sessions, 22 active");
+        expect(treeRequests).toBe(0);
+        await shot(`d15-sessions-cluster-${width}.png`);
+        expect(value, JSON.stringify(shifts)).toBeLessThan(limit);
+      } finally {
+        reset();
+      }
+    }, 90_000);
+  }
+
+  test("a store with no shipper says so, and a console without archive settings says what is missing", async () => {
+    await setViewport(1440, 900, false);
+    sessionsSource = "store";
+    try {
+      archiveSessions = []; archiveNodes = [];
+      await open("/sessions", async () => (await mainText()).includes("No agent node has shipped transcripts yet"));
+      archiveMissing = true;
+      await open("/sessions", async () => (await mainText()).includes("This console has no transcript archive yet"));
+      expect(await mainText()).toContain("AIS_TRANSCRIPT_STORE_URL");
+      expect(treeRequests).toBe(0);
+    } finally {
+      reset();
+    }
+  }, 60_000);
+
+  test("a host install still reads its tree", async () => {
+    await setViewport(1440, 900, false);
+    treeRequests = 0;
+    await open("/sessions", async () => (await countText()).includes("This node"));
+    expect(treeRequests).toBeGreaterThan(0);
+    expect(await mainText()).toContain("Session trees on this node");
   }, 60_000);
 });

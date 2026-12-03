@@ -88,6 +88,8 @@ export interface StatusResponse {
   home: string;
   aisHome: string;
   tools: ToolStatus[];
+  /** "store": a cluster console reads sessions from the transcript archive and has no host transcripts. "files": a host install. */
+  sessionsSource?: "store" | "files";
 }
 
 /* Processes */
@@ -912,6 +914,10 @@ export interface SessionTreeResponse {
   tools: ToolSessionTree[];
   generatedAt: string;
   days: number;
+  source?: "store";
+  /** Store tree only: false when the archive has no data to show; `reason` says why. */
+  available?: boolean;
+  reason?: string;
 }
 
 /* Session transcript (chat view) */
