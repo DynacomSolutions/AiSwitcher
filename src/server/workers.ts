@@ -35,12 +35,11 @@ export interface ScanSpawn {
   requestedPort?: undefined;
 }
 
-/** Request-local SWR caches for tree, transcript, sessions and limits.
+/** Request-local SWR caches for tree, transcript and limits.
  * Usage and breakdown have durable shared stores with collector-owned
  * refreshes, so this process cache must not mask their freshness state. */
 const treeCache = new PollCache(15_000);
 const transcriptCache = new PollCache(4_000);
-const sessionsCache = new PollCache(15_000);
 const limitsCache = new PollCache(45_000);
 
 async function pendingPayload(kind: "usage" | "breakdown", params: Omit<ScanRequest, "kind">): Promise<ScanResult<unknown>> {
@@ -66,8 +65,6 @@ function cacheFor(kind: ScanKind): PollCache | undefined {
       return treeCache;
     case "transcript":
       return transcriptCache;
-    case "sessions":
-      return sessionsCache;
     case "limits":
       return limitsCache;
     default:
@@ -89,7 +86,7 @@ export function invalidateLimitsCache(): void {
  * since that is a documented API parameter, not an internal cache detail. Only the separate
  * `noCache` flag (a manual refresh) skips the cache: `maxAge=0` or a negative value keeps the floor. */
 async function cachedScan<T>(
-  kind: "tree" | "transcript" | "limits" | "sessions",
+  kind: "tree" | "transcript" | "limits",
   params: Omit<ScanRequest, "kind">,
   timeoutMs: number,
 ): Promise<ScanResult<T>> {
@@ -101,11 +98,11 @@ async function cachedScan<T>(
     return result;
   };
   const maxAgeMs = kind === "limits" && typeof params.maxAgeS === "number" ? (params.noCache === true ? 0 : Math.max(5, params.maxAgeS)) * 1000 : undefined;
-  // usage/breakdown/tree/sessions are the slow scans (tokscale can run for
-  // minutes; tree/sessions walk every transcript): serve the last-good value
+  // usage/breakdown/tree are the slow scans (tokscale can run for
+  // minutes; tree walks every transcript): serve the last-good value
   // immediately and refresh in the background. Only usage/breakdown have a
-  // "pending" seed; a cold tree/sessions request waits for its first scan.
-  if (kind === "tree" || kind === "sessions") {
+  // "pending" seed; a cold tree request waits for its first scan.
+  if (kind === "tree") {
     let swr;
     try {
       swr = await cache.getSwr(key, fetcher, undefined, {
@@ -152,11 +149,11 @@ function baseArgs(): string[] {
   return setsid ? [setsid, ...inner] : inner;
 }
 
-/** Tree/transcript/sessions/limits use request-local SWR. Usage and
+/** Tree/transcript/limits use request-local SWR. Usage and
  * breakdown read shared snapshot stores instead. Exported as a pure predicate so the routing
  * decision itself is unit-testable without spawning anything. */
-const CACHED_SCAN_KINDS = new Set<ScanKind>(["tree", "transcript", "limits", "sessions"]);
-export function isCachedScanKind(kind: ScanKind): kind is "tree" | "transcript" | "limits" | "sessions" {
+const CACHED_SCAN_KINDS = new Set<ScanKind>(["tree", "transcript", "limits"]);
+export function isCachedScanKind(kind: ScanKind): kind is "tree" | "transcript" | "limits" {
   return CACHED_SCAN_KINDS.has(kind);
 }
 
