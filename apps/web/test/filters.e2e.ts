@@ -645,4 +645,24 @@ describe("Version on a phone", () => {
     await waitFor("the version in the sheet", 5_000, async () => page.eval<boolean>(`document.querySelector('[data-slot=mobile-version]')?.textContent === 'v0.0.0-synthetic'`));
     await shot("d11-version-menu-390.png");
   }, 60_000);
+
+  for (const width of [360, 390]) {
+    test(`nothing covers the version in the drawer header, even with the close button focused (${width}px)`, async () => {
+      await setViewport(width, 800);
+      await open("/identities", async () => page.eval<boolean>(`!!document.querySelector('button[aria-label="Open navigation menu"]')`));
+      await clickAt(`document.querySelector('button[aria-label="Open navigation menu"]')`);
+      await waitFor("the version in the sheet", 5_000, async () => page.eval<boolean>(`document.querySelector('[data-slot=mobile-version]')?.textContent === 'v0.0.0-synthetic'`));
+      // Focus the close button, so its ring shows.
+      await page.eval(`[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.includes('Close menu')).focus()`);
+      await sleep(400);
+      const gap = await page.eval<{ gap: number; ring: number }>(`(() => {
+        const v = document.querySelector('[data-slot=mobile-version]').getBoundingClientRect();
+        const b = [...document.querySelectorAll('[role=dialog] button')].find((x) => x.textContent.includes('Close menu')).getBoundingClientRect();
+        // The ring is 2 px wide with a 2 px offset: 4 px outside the button.
+        return { gap: b.left - v.right, ring: 4 };
+      })()`);
+      expect(gap.gap, "space between the version and the close button").toBeGreaterThanOrEqual(gap.ring);
+      await shot(`d14-version-${width}.png`);
+    }, 60_000);
+  }
 });
