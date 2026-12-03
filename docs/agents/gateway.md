@@ -452,7 +452,8 @@ SubQ is the simplest gateway provider: a static API key, no OAuth, no refresh, n
   active SubQ apps; display names are `<Identity> (SubQ)` and `★ Pool (SubQ)`. The entry is an `acpRegistry` entry for the registry agent
   `opencode` (`commandPath` = the `opencode` binary of the host shim folder, or of the pod binary folder), the same on a host and in a pod, with
   `OPENCODE_CONFIG_DIR` = the instance folder and `XDG_DATA_HOME` = `<folder>/data`. `applyOpencodeSubq` (`sync.ts`) writes the folder
-  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `baseURL` = `<gateway root>/<app>`, `apiKey`
+  `opencode.json` (`src/t3/instances/subq.ts`): one provider `subq` (`@ai-sdk/openai-compatible`), `enabled_providers: ["subq"]` (so OpenCode's
+  built-in `opencode/*` and `opencode-go/*` models never appear), `baseURL` = `<gateway root>/<app>`, `apiKey`
   = `{file:token}`, and the models `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.2`, `subq-snap-latest`, each with `temperature: false`
   (OpenCode then sends no temperature: SubQ Savant takes it omitted or `1`, and nothing here overrides that). The default model is
   `subq/subq-savant-latest`. The token goes to the 0600 file `<folder>/token` only, never to argv, the log, `settings.json` or the entry

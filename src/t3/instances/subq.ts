@@ -22,7 +22,8 @@ export const SUBQ_TOKEN_FILE = "token";
 
 /**
  * The text of the folder `opencode.json`. `existing` is the text now on disk (undefined: none). Only the keys of this instance are set; any
- * other key and any other provider of the file stay. The key is a `{file:token}` reference, never the token. A model entry has
+ * other key and any other provider of the file stay. `enabled_providers` is set to `["subq"]` so OpenCode's built-in `opencode/*` and
+ * `opencode-go/*` models never appear. The key is a `{file:token}` reference, never the token. A model entry has
  * `temperature: false`: OpenCode then sends no temperature, and SubQ Savant takes only an omitted temperature or 1 (the gateway adds none).
  * Throws when `existing` is not a JSON object (the file is the user's: it is never overwritten).
  */
@@ -44,6 +45,7 @@ export function subqOpencodeText(existing: string | undefined, gatewayUrl: strin
   const options: Json = { ...obj(mine.options), baseURL: gatewayUrl, apiKey: `{file:${SUBQ_TOKEN_FILE}}` };
   const models = Object.fromEntries(SUBQ_MODELS.map((m) => [m.id, { ...obj(obj(mine.models)?.[m.id]), name: m.name, temperature: false }]));
   own.provider = { ...providers, [SUBQ_PROVIDER_ID]: { npm: "@ai-sdk/openai-compatible", ...mine, name: "SubQ (gateway)", options, models: { ...obj(mine.models), ...models } } };
+  own.enabled_providers = [SUBQ_PROVIDER_ID];
   if (typeof own.model !== "string" || own.model === "") own.model = `${SUBQ_PROVIDER_ID}/${SUBQ_DEFAULT_MODEL}`;
   return `${JSON.stringify(own, null, 2)}\n`;
 }

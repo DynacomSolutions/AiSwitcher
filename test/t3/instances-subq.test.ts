@@ -83,8 +83,10 @@ describe("sync: SubQ", () => {
     expect(Object.keys(p.models)).toEqual(["subq-savant-1.4", "subq-savant-latest", "subq-snap-1.2", "subq-snap-latest"]);
     for (const m of SUBQ_MODELS) expect(p.models[m.id]).toEqual({ name: m.name, temperature: false });
     expect(cfg.model).toBe("subq/subq-savant-latest");
+    expect(cfg.enabled_providers).toEqual(["subq"]);
     const pool = JSON.parse(await readFile(join(folder("t3-subq-pool"), "opencode.json"), "utf8"));
     expect(pool.provider.subq.options.baseURL).toBe(`${ROOT}/agents-subq`);
+    expect(pool.enabled_providers).toEqual(["subq"]);
     // The token sits in a 0600 file of the instance folder, read through {file:token}.
     expect((await readFile(join(folder("t3-subq-dynacom"), "token"), "utf8")).trim()).toBe(TOKEN);
     expect((await stat(join(folder("t3-subq-dynacom"), "token"))).mode & 0o777).toBe(0o600);
@@ -115,6 +117,20 @@ describe("sync: SubQ", () => {
     expect((await run()).filter((i) => i.id.startsWith("t3-subq-") && i.status !== "current").map((i) => i.id)).toEqual(["t3-subq-dynacom"]);
     expect(JSON.parse(await readFile(path, "utf8")).theme).toBe("mine");
     expect((await run()).every((i) => i.status === "current")).toBe(true);
+  });
+
+  test("upgrades an existing v0.5.181 opencode.json without enabled_providers on disk", async () => {
+    await run();
+    const path = join(folder("t3-subq-pool"), "opencode.json");
+    const cfg = JSON.parse(await readFile(path, "utf8"));
+    delete cfg.enabled_providers;
+    cfg.theme = "legacy";
+    await writeFile(path, `${JSON.stringify(cfg, null, 2)}\n`);
+    const items = await run();
+    expect(items.find((i) => i.id === "t3-subq-pool")?.status).toBe("updated");
+    const updated = JSON.parse(await readFile(path, "utf8"));
+    expect(updated.enabled_providers).toEqual(["subq"]);
+    expect(updated.theme).toBe("legacy");
   });
 
   test("a rotated token is written again and a missing token skips the instance", async () => {
@@ -156,10 +172,40 @@ describe("sync: SubQ", () => {
 });
 
 describe("subqOpencodeText", () => {
-  test("keeps another provider and a chosen model, and refuses a non-object file", () => {
-    const text = subqOpencodeText(JSON.stringify({ model: "other/x", provider: { other: { name: "O" } } }), `${ROOT}/a`);
+  test("fresh opencode.json restricts enabled_providers to subq only", () => {
+    const cfg = JSON.parse(subqOpencodeText(undefined, `${ROOT}/a`));
+    expect(cfg.enabled_providers).toEqual(["subq"]);
+    expect(cfg.model).toBe("subq/subq-savant-latest");
+    expect(cfg.provider.subq.options.baseURL).toBe(`${ROOT}/a`);
+  });
+
+  test("upgrades an existing v0.5.181 opencode.json without enabled_providers and keeps user keys", () => {
+    const v05181 = JSON.stringify({
+      $schema: "https://opencode.ai/config.json",
+      permission: { "*": "allow", external_directory: "allow" },
+      theme: "mine",
+      provider: {
+        subq: {
+          npm: "@ai-sdk/openai-compatible",
+          name: "SubQ (gateway)",
+          options: { baseURL: `${ROOT}/agents-subq`, apiKey: "{file:token}" },
+          models: { "subq-savant-latest": { name: "SubQ Savant (latest)", temperature: false } },
+        },
+      },
+      model: "subq/subq-savant-latest",
+    });
+    const cfg = JSON.parse(subqOpencodeText(v05181, `${ROOT}/agents-subq`));
+    expect(cfg.enabled_providers).toEqual(["subq"]);
+    expect(cfg.theme).toBe("mine");
+    expect(cfg.model).toBe("subq/subq-savant-latest");
+    expect(cfg.provider.subq.options.baseURL).toBe(`${ROOT}/agents-subq`);
+  });
+
+  test("keeps another provider and a chosen model, restricts enabled_providers, and refuses a non-object file", () => {
+    const text = subqOpencodeText(JSON.stringify({ model: "other/x", enabled_providers: ["opencode", "subq"], provider: { other: { name: "O" } } }), `${ROOT}/a`);
     const cfg = JSON.parse(text);
     expect(cfg.model).toBe("other/x");
+    expect(cfg.enabled_providers).toEqual(["subq"]);
     expect(cfg.provider.other).toEqual({ name: "O" });
     expect(cfg.provider.subq.options.baseURL).toBe(`${ROOT}/a`);
     expect(() => subqOpencodeText("[]", ROOT)).toThrow(/not a JSON object/);
