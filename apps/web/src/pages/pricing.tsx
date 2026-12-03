@@ -2,6 +2,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown, Search, TriangleAlert, X } from "lucid
 import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 
+import { FilterBar } from "@/components/data";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { ProviderIcon } from "@/components/provider-icon";
 import { Badge } from "@/components/ui/badge";
@@ -228,6 +229,64 @@ export function PricingPage() {
         </div>
       ) : null}
 
+      <FilterBar activeCount={(query.provider.length > 0 ? 1 : 0) + (query.q.trim() !== "" ? 1 : 0) + (query.unpriced ? 1 : 0)} onClear={clearFilters}>
+        <div className="relative w-full min-w-48 max-w-xs shrink-0 sm:w-72">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            type="search"
+            value={query.q}
+            onChange={(e) => updateQuery({ q: e.target.value })}
+            placeholder="Search models, providers, aliases"
+            aria-label="Search models"
+            disabled={!data}
+            className="h-10 pr-8 pl-8 text-meta md:h-8"
+          />
+          {query.q ? (
+            <button
+              type="button"
+              onClick={() => updateQuery({ q: "" })}
+              aria-label="Clear search"
+              className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            >
+              <X className="size-3.5" aria-hidden />
+            </button>
+          ) : null}
+        </div>
+        <Select value={query.sort} onValueChange={(v) => updateQuery({ sort: v as PricingSortKey })} disabled={!data}>
+          <SelectTrigger className="h-10 w-36 shrink-0 text-meta md:hidden" aria-label="Sort by">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {SORT_OPTIONS.map((opt) => (
+              <SelectItem key={opt.key} value={opt.key}>
+                {opt.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-10 shrink-0 px-2 md:hidden"
+          disabled={!data}
+          aria-label={query.dir === "asc" ? "Sort descending" : "Sort ascending"}
+          onClick={() => updateQuery({ dir: query.dir === "asc" ? "desc" : "asc" })}
+        >
+          {query.dir === "asc" ? <ArrowUp className="size-3.5" aria-hidden /> : <ArrowDown className="size-3.5" aria-hidden />}
+        </Button>
+        <label className="inline-flex h-10 shrink-0 items-center gap-1.5 text-xs md:h-8">
+          <input
+            type="checkbox"
+            checked={query.usedOnly}
+            disabled={!data || !usageAvailable}
+            onChange={(e) => updateQuery({ usedOnly: e.target.checked })}
+            className="size-3.5 accent-primary"
+          />
+          Used models only
+        </label>
+      </FilterBar>
+
       {data ? (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by provider">
@@ -261,75 +320,9 @@ export function PricingPage() {
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-0 flex-1 sm:max-w-sm">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-              <Input
-                type="search"
-                value={query.q}
-                onChange={(e) => updateQuery({ q: e.target.value })}
-                placeholder="Search models, providers, or aliases..."
-                aria-label="Search models"
-                className="h-8 pr-8 pl-8 text-sm"
-              />
-              {query.q ? (
-                <button
-                  type="button"
-                  onClick={() => updateQuery({ q: "" })}
-                  aria-label="Clear search"
-                  className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                >
-                  <X className="size-3.5" aria-hidden />
-                </button>
-              ) : null}
-            </div>
-
-            <div className="flex items-center gap-2 md:hidden">
-              <Select value={query.sort} onValueChange={(v) => updateQuery({ sort: v as PricingSortKey })}>
-                <SelectTrigger className="h-8 w-36 text-xs" aria-label="Sort by">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SORT_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.key} value={opt.key}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 px-2"
-                aria-label={query.dir === "asc" ? "Sort descending" : "Sort ascending"}
-                onClick={() => updateQuery({ dir: query.dir === "asc" ? "desc" : "asc" })}
-              >
-                {query.dir === "asc" ? <ArrowUp className="size-3.5" aria-hidden /> : <ArrowDown className="size-3.5" aria-hidden />}
-              </Button>
-            </div>
-
-            <label className="inline-flex items-center gap-1.5 text-xs">
-              <input
-                type="checkbox"
-                checked={query.usedOnly}
-                disabled={!usageAvailable}
-                onChange={(e) => updateQuery({ usedOnly: e.target.checked })}
-                className="size-3.5 accent-primary"
-              />
-              Used models only
-            </label>
-
-            {hasPricingFilters(query) ? (
-              <Button type="button" variant="outline" size="sm" className="h-8 text-xs" onClick={clearFilters}>
-                Clear filters
-              </Button>
-            ) : null}
-
-            <span className="ml-auto text-xs text-muted-foreground tabular-nums">
-              Showing {rows.length} of {baseRows.length}
-            </span>
-          </div>
+          <p className="text-meta text-muted-foreground tabular-nums">
+            Showing {rows.length} of {baseRows.length}
+          </p>
           {!usageAvailable ? (
             <p className="text-xs text-muted-foreground">No recent usage data is available, so every model shows.</p>
           ) : null}
