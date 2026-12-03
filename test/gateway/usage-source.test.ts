@@ -1113,6 +1113,66 @@ describe("usage source with shared readings", () => {
     await src.prefill("claude", "id3");
     expect(reads.at(-1)).toBe("claude/shared");
   });
+
+  test("a newer shared Claude reading supersedes another replica's cached pre-reset reading inside ttl", async () => {
+    const c = clock();
+    const shared = mk(c);
+    const preReset: PoolUsage = {
+      status: "live", maxUtilization: 100, windows: [{ label: "seven-day", utilization: 100 }],
+      capturedAt: new Date(c.now()).toISOString(),
+    };
+    let current = preReset;
+    const replicaA = createUsageSource({ fetchUsage: async () => current, shared, now: c.now, ttlMs: 45_000, random: () => 0 });
+    const replicaB = createUsageSource({ fetchUsage: async () => current, shared, now: c.now, ttlMs: 45_000, random: () => 0 });
+
+    await replicaA.prefill("claude", "acct");
+    await replicaB.prefill("claude", "acct");
+    expect((await replicaA.get("claude", "acct"))?.maxUtilization).toBe(100);
+    expect((await replicaB.get("claude", "acct"))?.maxUtilization).toBe(100);
+
+    c.advance(5_000);
+    const postReset: PoolUsage = {
+      status: "live", maxUtilization: 0, windows: [{ label: "seven-day", utilization: 0 }],
+      capturedAt: new Date(c.now()).toISOString(),
+    };
+    current = postReset;
+    await replicaA.refreshNow("claude", "acct");
+
+    // Well inside ttl, replicaB must see the newer shared post-reset reading instead of flip-flopping to 100%.
+    expect(await replicaB.get("claude", "acct")).toEqual(postReset);
+    expect(await replicaB.get("claude", "acct")).toEqual(postReset);
+
+    // An older shared row must not overwrite a newer local publication.
+    c.advance(1_000);
+    const published: PoolUsage = {
+      status: "live", maxUtilization: 5, windows: [{ label: "seven-day", utilization: 5 }],
+      capturedAt: new Date(c.now()).toISOString(),
+    };
+    await replicaB.publish("claude", "acct", published);
+    await shared.save("claude", "acct", postReset, 1_000);
+    expect(await replicaB.get("claude", "acct")).toEqual(published);
+  });
+
+  test("adopting a newer shared non-Gemini reading in get clears lastFailure", async () => {
+    const c = clock();
+    const shared = mk(c);
+    const replicaA = createUsageSource({
+      fetchUsage: async () => ({ status: "live", maxUtilization: 0, capturedAt: new Date(c.now()).toISOString() }),
+      shared, now: c.now, ttlMs: 45_000, random: () => 0,
+    });
+    const replicaB = createUsageSource({
+      fetchUsage: async () => ({ status: "unavailable", error: "usage endpoint answered HTTP 500", capturedAt: new Date(c.now()).toISOString() }),
+      shared, now: c.now, ttlMs: 45_000, random: () => 0,
+    });
+
+    await replicaB.prefill("claude", "acct");
+    expect(replicaB.lastFailure("claude", "acct")?.error).toContain("HTTP 500");
+
+    c.advance(5_000);
+    await replicaA.refreshNow("claude", "acct");
+    expect((await replicaB.get("claude", "acct"))?.maxUtilization).toBe(0);
+    expect(replicaB.lastFailure("claude", "acct")).toBeUndefined();
+  });
 });
 
 describe("usage read outcome log", () => {
