@@ -5,7 +5,6 @@ export const POLL = {
   live: 3_000,
   flow: 1_500,
   registry: 10_000,
-  sessions: 15_000,
   /** /api/sessions/tree: heavy unscoped scans, server caches 15s. */
   tree: 30_000,
   /** An open transcript, polled only while the chat is in progress. */

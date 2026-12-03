@@ -29,7 +29,6 @@ export const qk = {
   modelsIndex: ["models-index"] as const,
   modelsDetail: (id: string) => ["models-detail", id] as const,
   pricing: ["pricing"] as const,
-  sessions: (cwd: string) => ["sessions", cwd] as const,
   sessionTree: (tool: string, identity: string, days: number, active: boolean) =>
     ["sessions", "tree", tool, identity, days, active] as const,
   sessionTranscript: (tool: string, identity: string, id: string, tail: number) =>
@@ -225,15 +224,6 @@ export function useUsageProjectsQuery(enabled: boolean) {
     queryFn: ({ signal }) => api.getUsageProjects(signal),
     enabled,
     staleTime: POLL.slow,
-    placeholderData: keepPreviousData,
-  });
-}
-
-export function useSessionsQuery(cwd: string) {
-  return useQuery({
-    queryKey: qk.sessions(cwd),
-    queryFn: () => api.getSessions(cwd.trim().length > 0 ? cwd.trim() : undefined),
-    refetchInterval: POLL.sessions,
     placeholderData: keepPreviousData,
   });
 }

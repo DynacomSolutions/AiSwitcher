@@ -22,7 +22,6 @@ import type {
   RegistriesResponse,
   RegistryDto,
   RetireResultDto,
-  SessionsResponse,
   SessionTreeResponse,
   GatewaySessionsResponse,
   SpendGuardResponse,
@@ -259,7 +258,6 @@ export const api = {
 
   getUsageProjects: (signal?: AbortSignal) => request<UsageProjectsResponse>("/api/usage/projects", { signal }),
 
-  getSessions: (cwd?: string) => request<SessionsResponse>(withParams("/api/sessions", { cwd })),
 
   getSessionTree: (tool?: string, identity?: string, days?: number, active?: boolean) =>
     request<SessionTreeResponse>(withParams("/api/sessions/tree", {

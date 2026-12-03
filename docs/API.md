@@ -1030,6 +1030,8 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
 
 `GET /api/usage/breakdown?identity=&tool=&days=30`
 
+The only client is `ais tui` (Breakdown tab). The web app reads `/api/usage/breakdown/series`. In a cluster console this route reads host files and is not a data source; the owner decision of 3 Dec 2026 is to remove it once the TUI tab moves to the series route.
+
 Per-tool-call token and cost breakdown for one identity's local logs, read
 in the scan worker (like `/api/usage` but heavier: raw session JSONL, so
 the child ceiling is 240s; a request that outlasts it answers 504 with a
@@ -1272,6 +1274,8 @@ decoded by walking the host filesystem; a folder that no longer exists keeps
 ### Sessions
 
 `GET /api/sessions?cwd=&tool=&identity=` (cwd defaults to the server's cwd)
+
+The only client is `ais tui` (Sessions tab). The web app has no caller (removed 3 Dec 2026). The owner decision of 3 Dec 2026 is to remove this route once the TUI tab moves to `/api/sessions/tree`.
 
 Same shape as `ais resume --json`: `ToolResumeResult[]` flattened into
 `{ results: [...] }`.
