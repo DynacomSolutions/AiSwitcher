@@ -1,6 +1,6 @@
 import { ShareBar } from "@/components/data/share-bar";
 import type * as React from "react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { EmptyState, ErrorBanner } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -8,9 +8,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useUsageProjectsQuery } from "@/hooks/queries";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
 import { filterProjectRows, groupProjects, ledgerNotes, projectCoverage, type ProjectGrouping } from "@/lib/usage-projects";
 import { periodLabel, type SinceDays } from "@/lib/usage-period";
+import { cn } from "@/lib/utils";
 
 const ROW_LIMIT = 25;
 
@@ -21,6 +23,95 @@ const COPY: Record<ProjectGrouping, { title: string; noun: string; head: string 
   repo: { title: "By repository", noun: "repository", head: "Repository" },
   org: { title: "By GitHub org", noun: "remote owner", head: "Org" },
 };
+
+/** Column widths in px. The table is fixed layout, so the header cells keep their width and place from the first frame to the loaded table. */
+const COLUMNS = [256, 80, 96, 96, 96, 104, 176, 160] as const;
+const HEADS = ["", "Turns", "Input", "Output", "Cache", "Est. cost", "Share", "Last used"] as const;
+const SKELETON_ROWS_DEFAULT = 1;
+
+// What the last answer looked like, so the next visit reserves the same frame: the source (the host file has no ledger note) and
+// the row count per grouping. A first visit assumes the cluster console and one row (the live shape).
+const SHAPE_KEY = "ais.usage.projects.shape";
+interface Shape { ledger: boolean; rows: Record<ProjectGrouping, number> }
+function readShape(): Shape {
+  const shape: Shape = { ledger: true, rows: { project: SKELETON_ROWS_DEFAULT, repo: SKELETON_ROWS_DEFAULT, org: SKELETON_ROWS_DEFAULT } };
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(SHAPE_KEY) ?? "null") as { ledger?: unknown; rows?: Partial<Record<ProjectGrouping, unknown>> } | null;
+    if (raw) {
+      if (raw.ledger === false) shape.ledger = false;
+      for (const g of ["project", "repo", "org"] as const) {
+        const n = raw.rows?.[g];
+        if (typeof n === "number" && n >= 1 && n <= ROW_LIMIT) shape.rows[g] = Math.floor(n);
+      }
+    }
+  } catch {
+    // Storage blocked or bad JSON: use the default.
+  }
+  return shape;
+}
+function writeShape(shape: Shape) {
+  try {
+    sessionStorage.setItem(SHAPE_KEY, JSON.stringify(shape));
+  } catch {
+    // Storage blocked: the next visit uses the default.
+  }
+}
+
+/** A text slot whose height is the tallest of its variants at the current width. The visible text and the reserved variants
+ * share one grid cell, so the answer changes the words and never the height. The reserved variants are not read aloud. */
+function Slot({ visible, reserved, className, testId }: { visible: React.ReactNode; reserved: string[]; className?: string; testId?: string }) {
+  return (
+    <span className={cn("grid", className)} data-testid={testId}>
+      <span className="col-start-1 row-start-1">{visible}</span>
+      {reserved.map((text) => (
+        <span key={text} aria-hidden className="invisible col-start-1 row-start-1 select-none">{text}</span>
+      ))}
+    </span>
+  );
+}
+
+function ColumnGroup() {
+  return (
+    <colgroup>
+      {COLUMNS.map((w, i) => (
+        <col key={i} style={{ width: w }} />
+      ))}
+    </colgroup>
+  );
+}
+
+function ProjectsHead({ head }: { head: string }) {
+  return (
+    <TableHeader>
+      <TableRow className="hover:bg-transparent">
+        {HEADS.map((h, i) => (
+          <TableHead key={h || "name"} className={i >= 1 && i <= 5 ? "text-right" : undefined}>{i === 0 ? head : h}</TableHead>
+        ))}
+      </TableRow>
+    </TableHeader>
+  );
+}
+
+/** The real head and column widths, with pulsing rows of the height of a loaded row. */
+function ProjectsTableSkeleton({ head, rows }: { head: string; rows: number }) {
+  return (
+    <Table className="table-fixed" aria-hidden>
+      <ColumnGroup />
+      <ProjectsHead head={head} />
+      <TableBody>
+        {Array.from({ length: rows }, (_, r) => (
+          <TableRow key={r} className="hover:bg-transparent">
+            {COLUMNS.map((_w, c) => (
+              <TableCell key={c}>
+                <Skeleton className="h-4 w-full" />
+              </TableCell>
+            ))}
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
+  );
+}
 
 /** Per project / repository / GitHub org usage from the native usage store. */
 export function UsageProjects({
@@ -51,36 +142,56 @@ export function UsageProjects({
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? rows : rows.slice(0, ROW_LIMIT);
 
-  const ledger = query.data?.source === "gateway-ledger";
+  // Before the answer, the frame follows the last answer of this session (see SHAPE_KEY).
+  const [shape] = useState(readShape);
+  const loaded = query.data !== undefined;
+  const ledger = query.data ? query.data.source === "gateway-ledger" : shape.ledger;
   const unpriced = filtered.reduce((sum, row) => sum + (row.unpriced ?? 0), 0);
-  const description = ledger ? (
+  const noteVariants = [ledgerNotes({ projectDataFrom: "0000-00-00" }, 0).join(" "), ledgerNotes({}, 0).join(" ")];
+  const coversText = (figures: { projectsCost: number; usageCost: number }, rest: string) =>
+    `Covers ${formatMoney(figures.projectsCost)} of ${formatMoney(figures.usageCost)} estimated for this period${rest}`;
+  // The widest figures and the longest ending: the slot is as tall as the tallest line the answer can give at this width.
+  const widest = { projectsCost: 999_999.99, usageCost: 999_999.99 };
+  const coversRest = coverage.remainder >= 0.005
+    ? (ledger ? "; the rest comes from other sources of the Usage page." : `; the remaining ${formatMoney(coverage.remainder)} has no session logs behind it (for example AWS Bedrock billing).`)
+    : ".";
+  const coversReserved = ledger
+    ? coversText(widest, "; the rest comes from other sources of the Usage page.")
+    : coversText(widest, `; the remaining ${formatMoney(999_999.99)} has no session logs behind it (for example AWS Bedrock billing).`);
+  const description = (
     <>
-      Estimated cost per {copy.noun === "working directory" ? "repository" : copy.noun}, {periodLabel(since)}, from the gateway ledger (served requests).
-      Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.
-      <span className="mt-1 block" data-testid="projects-ledger-note">
-        {query.data ? ledgerNotes(query.data, unpriced).join(" ") : null}
+      <span className={loaded ? undefined : "invisible"}>
+        {ledger ? (
+          <>
+            Estimated cost per {copy.noun === "working directory" ? "repository" : copy.noun}, {periodLabel(since)}, from the gateway ledger (served requests).
+          </>
+        ) : (
+          <>
+            Estimated cost per {copy.noun}, {periodLabel(since)}, from the same native usage records as the totals above.
+          </>
+        )}
+        {" "}Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.
       </span>
-      <span className="mt-1 block tabular-nums">
-        Covers {formatMoney(coverage.projectsCost)} of {formatMoney(coverage.usageCost)} estimated for this period
-        {coverage.remainder >= 0.005 ? "; the rest comes from other sources of the Usage page." : "."}
-      </span>
-    </>
-  ) : (
-    <>
-      Estimated cost per {copy.noun}, {periodLabel(since)}, from the same native usage records as the totals above.
-      Estimates, never real billed spend. The provider, identity and period filters apply; the model filter does not.
-      <span className="mt-1 block tabular-nums">
-        Covers {formatMoney(coverage.projectsCost)} of {formatMoney(coverage.usageCost)} estimated for this period
-        {coverage.remainder >= 0.005
-          ? `; the remaining ${formatMoney(coverage.remainder)} has no session logs behind it (for example AWS Bedrock billing).`
-          : "."}
-      </span>
+      {ledger ? (
+        <Slot className="mt-1" testId="projects-ledger-note" visible={query.data ? ledgerNotes(query.data, unpriced).join(" ") : null} reserved={noteVariants} />
+      ) : null}
+      <Slot
+        className="mt-1 tabular-nums"
+        visible={loaded ? coversText(coverage, coversRest) : null}
+        reserved={[coversReserved]}
+      />
     </>
   );
 
+  useEffect(() => {
+    if (!query.data) return;
+    const stored = readShape();
+    writeShape({ ledger: query.data.source === "gateway-ledger", rows: { ...stored.rows, [grouping]: Math.min(Math.max(rows.length, 1), ROW_LIMIT) } });
+  }, [query.data, rows.length, grouping]);
+
   let body: React.ReactNode;
   if (query.isLoading || (query.data?.pending && (query.data.rows.length === 0))) {
-    body = <div className="mx-6 h-48 animate-pulse rounded-xl bg-muted" />;
+    body = <ProjectsTableSkeleton head={copy.head} rows={shape.rows[grouping]} />;
   } else if (query.isError && !query.data) {
     body = (
       <div className="px-6">
@@ -95,19 +206,9 @@ export function UsageProjects({
     );
   } else {
     body = (
-      <Table>
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead>{copy.head}</TableHead>
-            <TableHead className="text-right">Turns</TableHead>
-            <TableHead className="text-right">Input</TableHead>
-            <TableHead className="text-right">Output</TableHead>
-            <TableHead className="text-right">Cache</TableHead>
-            <TableHead className="text-right">Est. cost</TableHead>
-            <TableHead className="w-32">Share</TableHead>
-            <TableHead>Last used</TableHead>
-          </TableRow>
-        </TableHeader>
+      <Table className="table-fixed">
+        <ColumnGroup />
+        <ProjectsHead head={copy.head} />
         <TableBody>
           {shown.map((row) => (
             <TableRow key={row.key}>
