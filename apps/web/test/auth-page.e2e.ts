@@ -64,8 +64,8 @@ const ANSWERS: Record<string, unknown> = {
   "/api/limits/auto-reset": { configured: false },
   "/api/usage": { results: [], generatedAt: new Date(NOW).toISOString(), cached: true },
 };
-/** Identity keys the list must show, one row each. */
-const KEYS = AUTH.entries.map((e) => `${e.toolName}/${e.identity}`);
+/** Active identity keys the list must show, one row each. Retired entries stay hidden. */
+const KEYS = AUTH.entries.filter((e) => e.state !== "retired").map((e) => `${e.toolName}/${e.identity}`);
 
 /** Runs in the page before each document: it answers the auth routes with the synthetic data. */
 function authStub(answers: Record<string, unknown>): void {
@@ -262,12 +262,13 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
       expect(m.tables, detail).toBe(0);
       expect(m.text).not.toContain("Scheduled credential renewal");
       // A compact card keeps the name, the provider and the login state. The login fields moved to the detail.
-      for (const text of ["Logged in", "Expired", "Retired", "Via gateway"]) expect(m.text.toLowerCase(), text).toContain(text.toLowerCase());
+      for (const text of ["Logged in", "Expired", "Via gateway"]) expect(m.text.toLowerCase(), text).toContain(text.toLowerCase());
+      expect(m.text.toLowerCase(), "retired identity stays hidden").not.toContain("synthetic_fixture-retired");
       for (const label of ["Last renewal", "Next renewal", "Renewed by", "Renewal status", "Detail and last error"]) expect(m.text.toLowerCase(), label).not.toContain(label.toLowerCase());
       expect(await page.eval<number>(`document.querySelectorAll('main [data-slot=login-section]').length`)).toBe(0);
-      // The primary action stays on a card that needs a login. A retired login offers none.
+      // The primary action stays on a card that needs a login. A retired login stays hidden.
       expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name"] [data-slot=login-actions] button').length`)).toBe(1);
-      expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-retired"] [data-slot=login-actions]').length`)).toBe(0);
+      expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-retired"]').length`)).toBe(0);
       expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
       expect(m.offenders, detail).toEqual([]);
       if (evidence) {
@@ -295,8 +296,6 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
         if (key === "kimi/SYNTHETIC_FIXTURE-kimi-plain") {
           expect(await page.eval<string>(`[...document.querySelectorAll(${JSON.stringify(DETAIL)} + ' button')].find(b => b.textContent.trim() === 'Refresh token').title`)).toContain("only when it has expired");
         }
-        // A retired login offers no fix.
-        if (key === "codex/SYNTHETIC_FIXTURE-retired") expect(await page.eval<number>(`document.querySelectorAll(${JSON.stringify(DETAIL)} + ' [data-slot=login-actions]').length`)).toBe(0);
         expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
         expect(m.offenders, detail).toEqual([]);
         expect(m.clipped, detail).toEqual([]);
@@ -325,12 +324,11 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
       // The URL alone reproduces the view.
       await openIdentities("?status=attention&sort=attention", 1);
       expect(await rowKeys()).toEqual(["codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name"]);
-      // A card of a provider lists its names in order, and a retired login comes last.
-      await openIdentities("?provider=codex&sort=name", 3);
+      // A card of a provider lists its active names in order.
+      await openIdentities("?provider=codex&sort=name", 2);
       expect(await rowKeys()).toEqual([
         "codex/SYNTHETIC_FIXTURE-codex-healthy",
         "codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name",
-        "codex/SYNTHETIC_FIXTURE-retired",
       ]);
       // Typing in the filter writes the URL with history replace.
       await openIdentities();
@@ -477,7 +475,7 @@ describe("old Auth and Limits addresses", () => {
     await waitFor("the redirect", 20_000, async () => (await rowKeys()).length === KEYS.length);
     expect(await pathAndSearch()).toBe("/identities");
     await page.send("Page.navigate", { url: `${base}/limits/openai` });
-    await waitFor("the codex cards", 20_000, async () => (await rowKeys()).length === 3);
+    await waitFor("the codex cards", 20_000, async () => (await rowKeys()).length === 2);
     expect(await pathAndSearch()).toBe("/identities?provider=codex");
   }, 60_000);
 
