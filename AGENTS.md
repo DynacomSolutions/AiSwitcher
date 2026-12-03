@@ -161,6 +161,10 @@ Console, reporting and credentials:
   (`.ais/gateway-members/bedrock/<identity>/api-key.json`), write-only via `POST /api/auth/bedrock-key`, never on a host disk. The
   upstream host is built only from the stored region after the strict check `BEDROCK_REGION`; never accept a host from a client or a file
   (`docs/agents/gateway.md`, "bedrock").
+- T3 native drivers (owner rule, 3 Dec 2026): never swap a T3 provider off its
+  native driver onto a custom or generic ACP driver without explicit owner
+  approval. Keep every provider on its native T3 driver wherever one exists for
+  feature support and parity (`docs/agents/gateway.md`).
 - One credential per (identity, provider): OAuth copies are views of one logical
   token (freshest wins); pi sync is ADD-ONLY for existing entries; a pool
   identity's refresh token must never fork. The pi single instance never copies
