@@ -11,6 +11,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::api::{ApiError, ConsoleClient};
 use crate::config::Settings;
 use crate::models;
+use crate::timefmt;
 use crate::ui;
 
 /// Usage and breakdown request ceiling: the default 10 minute tokscale
@@ -60,6 +61,28 @@ const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::LocalModels,
 ];
 
+/// Lookback of the Sessions tab (tree route `days`) and the Breakdown tab.
+pub const SESSIONS_WINDOW_DAYS: i64 = 30;
+pub const BREAKDOWN_WINDOW_DAYS: i64 = 30;
+
+/// Series query: day rows from the window start (a UTC day; the server cuts
+/// days in its own zone, so the edge can differ by one day), summed by the
+/// tab over days, grouped by identity and name.
+pub fn breakdown_path(now_ms: i64) -> String {
+    let from = jiff::Timestamp::from_millisecond(now_ms)
+        .map(|ts| ts.to_zoned(jiff::tz::TimeZone::UTC).date())
+        .ok()
+        .and_then(|today| {
+            today
+                .checked_sub(jiff::Span::new().days(BREAKDOWN_WINDOW_DAYS))
+                .ok()
+        });
+    match from {
+        Some(day) => format!("/api/usage/breakdown/series?from={day}&group=identity,name"),
+        None => "/api/usage/breakdown/series?group=identity,name".to_string(),
+    }
+}
+
 const PENDING_REPOLL: Duration = Duration::from_secs(3);
 
 impl Endpoint {
@@ -67,11 +90,11 @@ impl Endpoint {
         match self {
             Self::Status | Self::Processes => Duration::from_secs(3),
             Self::Identities | Self::Auth | Self::LocalModels => Duration::from_secs(10),
-            Self::Sessions => Duration::from_secs(15),
-            Self::Limits | Self::Usage => Duration::from_secs(60),
-            // The breakdown scan streams raw session JSONL: the heaviest
-            // endpoint, so it polls the least often.
-            Self::Breakdown => Duration::from_secs(300),
+            // The tree route scans every identity; the server caches it for 15s.
+            Self::Sessions => Duration::from_secs(30),
+            // The series route reads rollups only, but a "building" answer
+            // should settle soon after the collector finishes.
+            Self::Limits | Self::Usage | Self::Breakdown => Duration::from_secs(60),
         }
     }
 
@@ -83,22 +106,24 @@ impl Endpoint {
         match self {
             Self::Limits => Duration::from_secs(50),
             Self::Usage => Duration::from_secs(USAGE_SCAN_CEILING_SECS),
-            Self::Breakdown => Duration::from_secs(USAGE_SCAN_CEILING_SECS),
+            // The tree scan runs up to 120s in the server (docs/API.md).
+            Self::Sessions => Duration::from_secs(130),
+            Self::Breakdown => Duration::from_secs(30),
             _ => Duration::from_secs(20),
         }
     }
 
-    const fn path(self) -> &'static str {
+    fn path(self) -> String {
         match self {
-            Self::Status => "/api/status",
-            Self::Processes => "/api/processes",
-            Self::Identities => "/api/identities",
-            Self::Limits => "/api/limits",
-            Self::Usage => "/api/usage",
-            Self::Sessions => "/api/sessions",
-            Self::Auth => "/api/auth",
-            Self::Breakdown => "/api/usage/breakdown?days=30",
-            Self::LocalModels => "/api/local-models",
+            Self::Status => "/api/status".to_string(),
+            Self::Processes => "/api/processes".to_string(),
+            Self::Identities => "/api/identities".to_string(),
+            Self::Limits => "/api/limits".to_string(),
+            Self::Usage => "/api/usage".to_string(),
+            Self::Sessions => format!("/api/sessions/tree?days={SESSIONS_WINDOW_DAYS}"),
+            Self::Auth => "/api/auth".to_string(),
+            Self::Breakdown => breakdown_path(timefmt::now_ms()),
+            Self::LocalModels => "/api/local-models".to_string(),
         }
     }
 
@@ -134,15 +159,17 @@ impl Endpoint {
     }
 }
 
+// One short-lived message per poll; boxing the series answer would only add a copy.
+#[allow(clippy::large_enum_variant)]
 enum Msg {
     Status(Result<models::Status, ApiError>),
     Processes(Result<models::Processes, ApiError>),
     Identities(Result<models::IdentitiesResponse, ApiError>),
     Limits(Result<models::LimitsResponse, ApiError>),
     Usage(Result<models::UsageResponse, ApiError>),
-    Sessions(Result<models::SessionsResponse, ApiError>),
+    Sessions(Result<models::SessionTreeResponse, ApiError>),
     Auth(Result<models::AuthResponse, ApiError>),
-    Breakdown(Result<models::BreakdownResponse, ApiError>),
+    Breakdown(Result<models::BreakdownSeries, ApiError>),
     LocalModels(Result<models::LocalModelsResponse, ApiError>),
 }
 
@@ -193,9 +220,9 @@ pub struct App {
     pub identities: FetchState<models::IdentitiesResponse>,
     pub limits: FetchState<models::LimitsResponse>,
     pub usage: FetchState<models::UsageResponse>,
-    pub sessions: FetchState<models::SessionsResponse>,
+    pub sessions: FetchState<models::SessionTreeResponse>,
     pub auth: FetchState<models::AuthResponse>,
-    pub breakdown: FetchState<models::BreakdownResponse>,
+    pub breakdown: FetchState<models::BreakdownSeries>,
     pub local_models: FetchState<models::LocalModelsResponse>,
     /// Model name the run loop must hand the terminal to (`ais local start`).
     pub pending_start: Option<String>,
@@ -347,33 +374,35 @@ async fn fetch_loop(
         }
         let msg = match endpoint {
             Endpoint::Status => {
-                Msg::Status(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Status(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::Processes => {
-                Msg::Processes(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Processes(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::Identities => {
-                Msg::Identities(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Identities(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::Limits => {
-                Msg::Limits(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Limits(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::Usage => {
-                Msg::Usage(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Usage(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::Sessions => {
-                Msg::Sessions(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Sessions(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
-            Endpoint::Auth => Msg::Auth(client.get_json(endpoint.path(), endpoint.timeout()).await),
+            Endpoint::Auth => {
+                Msg::Auth(client.get_json(&endpoint.path(), endpoint.timeout()).await)
+            }
             Endpoint::Breakdown => {
-                Msg::Breakdown(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::Breakdown(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
             Endpoint::LocalModels => {
-                Msg::LocalModels(client.get_json(endpoint.path(), endpoint.timeout()).await)
+                Msg::LocalModels(client.get_json(&endpoint.path(), endpoint.timeout()).await)
             }
         };
         repoll = matches!(&msg, Msg::Usage(Ok(r)) if r.pending)
-            || matches!(&msg, Msg::Breakdown(Ok(r)) if r.pending);
+            || matches!(&msg, Msg::Breakdown(Ok(r)) if r.is_building());
         if tx.send(msg).is_err() {
             return; // main loop gone: nothing left to feed
         }
