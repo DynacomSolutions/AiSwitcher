@@ -4,6 +4,8 @@ import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter
 import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
+import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
+import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -86,6 +88,10 @@ export interface GatewayStore {
   usageToolsDaily(filter: ToolsDailyFilter, zone: string, maxRows?: number): Promise<ToolsDailyView | undefined>;
   /** The cheap revision of the served rollup (one row read), or undefined when the rollup has never run. */
   usageToolsRevision(zone: string): Promise<ToolsRevision | undefined>;
+  /** Rolls the ledger up into the daily project rollup (idempotent; safe on every replica; see projects-rollup-pg.ts). The memory store computes on read. */
+  rollupProjectsDaily(zone: string, opts?: RollupProjectsArgs): Promise<RollupProjectsResult>;
+  /** The daily project rollup rows, or undefined when the rollup has never run. */
+  usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined>;
   /**
    * Imports history rows. A row with the same key (source, generation, provider, identity, day, model) is replaced
    * exactly, so importing one generation again is idempotent. A new generation adds rows. Nothing is ever deleted.
@@ -510,6 +516,44 @@ export class MemoryGatewayStore implements GatewayStore {
   async usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {
     const view = await this.usageToolsDaily({}, zone, 0);
     return view ? { zone: view.zone, rolledThrough: view.rolledThrough, toolDataFrom: view.toolDataFrom, backfilled: view.backfilled, updatedAt: view.updatedAt } : undefined;
+  }
+
+  async rollupProjectsDaily(): Promise<RollupProjectsResult> {
+    return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
+  }
+
+  async usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ProjectsDailyView | undefined> {
+    const dayOf = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" });
+    const by = new Map<string, ProjectsDailyRow>();
+    let projectDataFrom: string | null = null;
+    let last = "";
+    let lastTs = "";
+    for (const r of this.usage) {
+      if (r.status !== "ok") continue;
+      const day = dayOf.format(new Date(r.ts));
+      if (day > last) last = day;
+      if (r.ts > lastTs) lastTs = r.ts;
+      if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue;
+      if ((filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
+      if (r.project !== undefined && (projectDataFrom === null || day < projectDataFrom)) projectDataFrom = day;
+      const client = filter.byClient === true ? r.client ?? "" : "";
+      const key = [day, r.provider, r.identity, client, r.project ?? ""].join("\u0000");
+      let a = by.get(key);
+      if (!a) {
+        a = { day, provider: r.provider, identity: r.identity, client, project: r.project ?? "", requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, lastTs: null };
+        by.set(key, a);
+      }
+      a.requests += 1;
+      a.inputTokens += r.inputTokens; a.outputTokens += r.outputTokens; a.cacheReadTokens += r.cacheReadTokens; a.cacheWriteTokens += r.cacheWriteTokens;
+      if (r.estCostUsd !== undefined) a.estCostUsd += r.estCostUsd;
+      else if (r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheWriteTokens > 0) a.unpricedRequests += 1;
+      if (a.lastTs === null || r.ts > a.lastTs) a.lastTs = r.ts;
+    }
+    if (this.usage.length === 0) return undefined;
+    const all = [...by.values()].sort((x, y) => y.day.localeCompare(x.day) || x.provider.localeCompare(y.provider) || x.identity.localeCompare(y.identity) || x.client.localeCompare(y.client) || x.project.localeCompare(y.project));
+    const capped = capNewestDays(all, maxRows);
+    const next = new Date(Date.parse(`${last}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+    return { zone, rolledThrough: next, projectDataFrom, backfilled: true, updatedAt: lastTs, truncated: capped.truncatedBefore !== null, truncatedBefore: capped.truncatedBefore, rows: capped.rows.reverse() };
   }
 
   private history = new Map<string, UsageHistoryStored>();

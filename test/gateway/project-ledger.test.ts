@@ -1,0 +1,116 @@
+import { describe, expect, test } from "bun:test";
+import { createAdminApp } from "../../src/gateway/admin.ts";
+import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { CachedGatewayStore } from "../../src/gateway/cache-store.ts";
+import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
+import { noopMetrics } from "../../src/gateway/metrics.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { generateToken } from "../../src/gateway/tokens.ts";
+import type { UsageRow } from "../../src/gateway/types.ts";
+
+const ADMIN = "adm-test-value-0001-0123456789abcdef";
+
+/** One request through the proxy with the given headers. Returns the store and the headers the fake provider saw. */
+async function run(headers: Record<string, string>): Promise<{ store: MemoryGatewayStore; seen: Headers }> {
+  let seen = new Headers();
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      seen = req.headers;
+      await req.arrayBuffer();
+      return new Response('{"model":"claude-x","usage":{"input_tokens":3,"output_tokens":2}}', { headers: { "content-type": "application/json" } });
+    },
+  });
+  const store = new MemoryGatewayStore();
+  const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
+  const t = generateToken();
+  await store.putApp({ name: "a", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+  await store.addToken({ app: "a", prefix: t.prefix, hash: t.hash, createdAt: new Date().toISOString() });
+  const deps: GatewayDeps = {
+    store,
+    ledger,
+    creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: "x" }), refreshAfter401: async () => ({ identity: "alice", accessToken: "y" }) } as unknown as GatewayDeps["creds"],
+    usageFor: async () => undefined,
+    poolMembers: async () => ["alice"],
+    fetch: ((input: string | URL | Request, init?: RequestInit) => fetch(`http://127.0.0.1:${upstream.port}${new URL(String(input)).pathname}`, init)) as typeof fetch,
+    now: () => new Date(),
+    metrics: noopMetrics,
+    log: () => {},
+  };
+  const res = await createGatewayApp(deps).fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...headers }, body: JSON.stringify({ model: "claude-x" }) }));
+  await res.arrayBuffer();
+  await ledger.flush();
+  upstream.stop(true);
+  await ledger.close();
+  return { store, seen };
+}
+
+const projectsOf = async (store: MemoryGatewayStore): Promise<string[]> => ((await store.usageProjectsDaily({}, "UTC"))?.rows ?? []).map((r) => r.project);
+
+describe("the proxy writes the project label to the ledger", () => {
+  test("a valid X-AIS-Project reaches the ledger and never the provider", async () => {
+    const { store, seen } = await run({ "x-ais-project": "acme/widget", "user-agent": "claude-cli/2.1.321 (external, sdk-cli)" });
+    expect(await projectsOf(store)).toEqual(["acme/widget"]);
+    expect(seen.has("x-ais-project")).toBe(false);
+  });
+
+  test("a request with no header, or a value that is not org/repo, has no project", async () => {
+    expect(await projectsOf((await run({})).store)).toEqual([""]);
+    for (const bad of ["widget", "/var/work/widget", "acme//widget", "../etc/passwd", "a b/c", "acme/.hidden", `${"x".repeat(101)}/repo`, "a/b/c/d/e"]) {
+      const { store, seen } = await run({ "x-ais-project": bad });
+      expect(await projectsOf(store)).toEqual([""]);
+      expect(seen.has("x-ais-project")).toBe(false);
+    }
+  });
+});
+
+describe("the project daily view of the memory store and the admin route", () => {
+  const base = { app: "a", provider: "claude" as const, cacheReadTokens: 0, cacheWriteTokens: 0, httpStatus: 200, latencyMs: 1, streamed: false, model: "m", client: "claude-cli" };
+  const row = (ts: string, extra: Partial<UsageRow>): UsageRow => ({ ...base, ts, identity: "alice", status: "ok", inputTokens: 10, outputTokens: 5, estCostUsd: 1, ...extra });
+
+  async function admin(rows: UsageRow[]) {
+    const inner = new MemoryGatewayStore();
+    const store = new CachedGatewayStore(inner);
+    await store.warm();
+    await inner.appendUsage(rows);
+    const app = createAdminApp({ store, adminToken: ADMIN, now: () => new Date("2026-11-22T04:00:00.000Z") });
+    return { inner, call: (path: string) => app.request(`http://admin.test${path}`, { headers: { authorization: `Bearer ${ADMIN}` } }) };
+  }
+
+  test("sums served requests per day and project, counts unpriced requests and keeps old rows under the empty project", async () => {
+    const { call } = await admin([
+      row("2026-11-20T10:00:00.000Z", {}),
+      row("2026-11-21T10:00:00.000Z", { project: "acme/widget" }),
+      row("2026-11-21T11:00:00.000Z", { project: "acme/widget", estCostUsd: undefined }),
+      row("2026-11-21T12:00:00.000Z", { project: "acme/widget", status: "rejected", inputTokens: 0, outputTokens: 0 }),
+      row("2026-11-21T13:00:00.000Z", { project: "acme/other", client: "codex_exec" }),
+    ]);
+    const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>>; projectDataFrom: string; estimate: boolean; backfilled: boolean };
+    expect(body.estimate).toBe(true);
+    expect(body.projectDataFrom).toBe("2026-11-21");
+    const find = (day: string, project: string) => body.rows.find((r) => r.day === day && r.project === project)!;
+    expect(find("2026-11-20", "")).toMatchObject({ requests: 1, inputTokens: 10, estCostUsd: 1, unpricedRequests: 0, client: "" });
+    expect(find("2026-11-21", "acme/widget")).toMatchObject({ requests: 2, inputTokens: 20, outputTokens: 10, estCostUsd: 1, unpricedRequests: 1 });
+    expect(find("2026-11-21", "acme/other")).toMatchObject({ requests: 1, client: "" });
+    const byClient = (await (await call("/usage/projects/daily?by=client")).json()) as { rows: Array<Record<string, any>>; by: string };
+    expect(byClient.by).toBe("client");
+    expect(byClient.rows.find((r) => r.project === "acme/other")!.client).toBe("codex_exec");
+  });
+
+  test("filters, bad queries and the empty ledger", async () => {
+    const { call } = await admin([row("2026-11-21T10:00:00.000Z", { project: "acme/widget" }), row("2026-11-21T10:00:00.000Z", { project: "acme/x", provider: "codex" })]);
+    const only = (await (await call("/usage/projects/daily?provider=codex&from=2026-11-21&to=2026-11-21")).json()) as { rows: Array<Record<string, any>> };
+    expect(only.rows.map((r) => r.project)).toEqual(["acme/x"]);
+    expect((await call("/usage/projects/daily?from=nope")).status).toBe(400);
+    expect((await call("/usage/projects/daily?provider=nope")).status).toBe(400);
+    expect((await call("/usage/projects/daily?by=app")).status).toBe(400);
+    expect((await (await admin([])).call("/usage/projects/daily")).status).toBe(503);
+  });
+
+  test("401 without the admin token", async () => {
+    const inner = new MemoryGatewayStore();
+    const app = createAdminApp({ store: new CachedGatewayStore(inner), adminToken: ADMIN, now: () => new Date() });
+    expect((await app.request("http://admin.test/usage/projects/daily")).status).toBe(401);
+  });
+});

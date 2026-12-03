@@ -18,6 +18,7 @@ import { CLIENT_RETRY_AFTER_CAP_SECONDS, PoolHoldGate, confirmedPoolAnswers, ful
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import type { RunawayTracker } from "./runaway.ts";
 import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "./session-key.ts";
+import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { badFiles, fileIds, filesBase, fileVerdict, isChatRequest, isUploadRequest, KnownBadFiles, MAX_FILE_CHECKS, MEDIA_REMOVED_HEADER, mediaAware, mentionedFileIds, rejectedUpload, withoutFiles, type FileVerdict } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
@@ -274,7 +275,8 @@ export function stripHopByHop(headers: Headers): void {
 export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers): Headers {
   const headers = new Headers(incoming);
   stripHopByHop(headers);
-  for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding"]) headers.delete(h);
+  // `x-ais-project` is the wrapper's project label for the ledger. It stays at the gateway and never goes to a provider.
+  for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding", PROJECT_HEADER.toLowerCase()]) headers.delete(h);
   // Cloudflare (tunnel, Access) adds its own headers, including Access JWTs and client ids/secrets: none of them goes to a provider.
   // Proxy metadata (client and pod addresses, request ids, envoy/forwarding headers) stays inside too.
   for (const name of [...headers.keys()]) if (name.startsWith("cf-") || name.startsWith("x-envoy-") || name.startsWith("x-forwarded-") || PROXY_METADATA.has(name)) headers.delete(name);
@@ -651,6 +653,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // The client's own session id and tool family: a header read now, the body tail once the body is read.
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
   const client = clientFamily(req.headers.get("user-agent"));
+  // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
+  const project = validProjectLabel(req.headers.get(PROJECT_HEADER));
   let recorded = false;
   /** Gemini only: the Code Assist method and what the last upstream call used (the User-Agent kind and the host), the login's project (never logged) and what Google said. */
   const geminiCall: { method?: string; ua?: string; host?: "daily"; project?: string; google?: GeminiRefusalLog } = {};
@@ -689,6 +693,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       streamed,
       ...(sessionKey ? { sessionKey } : {}),
       ...(client ? { client } : {}),
+      ...(project ? { project } : {}),
       ...(ttfbMs !== undefined ? { ttfbMs } : {}),
       ...(meta?.stopReason ? { stopReason: meta.stopReason } : {}),
       ...(meta ? { toolCalls: meta.toolCalls, ...(meta.toolNames.length > 0 ? { toolNames: meta.toolNames } : {}) } : {}),
@@ -2011,6 +2016,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         ...(model !== undefined ? { model } : {}),
         ...(sessionKey ? { sessionKey } : {}),
         ...(client ? { client } : {}),
+        ...(project ? { project } : {}),
       });
     } catch {
       // Observation must never affect the response.

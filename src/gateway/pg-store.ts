@@ -6,6 +6,8 @@ import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
+import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
 import { planRollupRange, rollupAggregateSql, rollupSource } from "./usage-rollup.ts";
 import init0001 from "./migrations/0001_init.sql" with { type: "text" };
@@ -33,6 +35,7 @@ import autoResetEveryPool0022 from "./migrations/0022_auto_reset_every_pool.sql"
 import usageToolsDaily0033 from "./migrations/0033_usage_tools_daily.sql" with { type: "text" };
 import appConsumerSubq0034 from "./migrations/0034_app_consumer_subq.sql" with { type: "text" };
 import appConsumerBedrock0035 from "./migrations/0035_app_consumer_bedrock.sql" with { type: "text" };
+import usageProjectsDaily0036 from "./migrations/0036_usage_projects_daily.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -84,6 +87,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0033_usage_tools_daily", sql: usageToolsDaily0033 },
   { version: "0034_app_consumer_subq", sql: appConsumerSubq0034 },
   { version: "0035_app_consumer_bedrock", sql: appConsumerBedrock0035 },
+  { version: "0036_usage_projects_daily", sql: usageProjectsDaily0036 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -475,6 +479,7 @@ export class PgGatewayStore implements GatewayStore {
       streamed: r.streamed,
       session_key: r.sessionKey ?? null,
       client: r.client ?? null,
+      project: r.project ?? null,
       ttfb_ms: r.ttfbMs ?? null,
       stop_reason: r.stopReason ?? null,
       tool_calls: r.toolCalls ?? null,
@@ -921,6 +926,14 @@ export class PgGatewayStore implements GatewayStore {
 
   usageToolsRevision(zone: string): Promise<ToolsRevision | undefined> {
     return readToolsRevision(this.sql, zone);
+  }
+
+  rollupProjectsDaily(zone: string, opts: RollupProjectsArgs = {}): Promise<RollupProjectsResult> {
+    return rollupProjectsDaily(this.sql, { zone, ...opts });
+  }
+
+  usageProjectsDaily(filter: ProjectsDailyFilter, zone: string, maxRows?: number): Promise<ProjectsDailyView | undefined> {
+    return readProjectsDaily(this.sql, filter, zone, maxRows);
   }
 
   private dailyRows(rows: Record<string, unknown>[], byApp = false): ModelDailyUsageRow[] {

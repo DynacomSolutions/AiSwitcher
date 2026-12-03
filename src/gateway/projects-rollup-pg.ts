@@ -1,0 +1,197 @@
+import type { SQL } from "bun";
+import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
+import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
+
+/**
+ * The pod-side daily project rollup (migration 0036). The gateway leader calls `rollupProjectsDaily` on the same timer as the tool rollup
+ * (serve.ts). It follows the same rules as `tools-rollup-pg.ts` and nothing else: rows and state keyed by ZONE, whole days recomputed and
+ * replaced in one transaction, a pass that loses the advisory lock reports `skipped` (the caller runs it again), a statement and a lock timeout
+ * on every chunk, and a zone that is served only while complete (else the newest complete zone, so history never looks empty).
+ * Only served requests (`status = 'ok'`) count. Old rows have no project and fall under the empty project.
+ */
+
+export const PROJECTS_ROLLUP_TRAIL_DAYS = 1;
+export const PROJECTS_ROLLUP_WIDE_TRAIL_DAYS = 3;
+export const PROJECTS_ROLLUP_CHUNK_DAYS = 7;
+export const PROJECTS_ROLLUP_MAX_CHUNKS = 2;
+export const PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS = 60_000;
+export const PROJECTS_ROLLUP_LOCK_TIMEOUT_MS = 5_000;
+/** Own advisory lock key, so a project pass never waits for a tool pass. */
+export const PROJECTS_ROLLUP_LOCK_KEY = 7_410_132;
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/u;
+
+export interface RollupProjectsOptions {
+  zone: string;
+  now?: Date;
+  chunkDays?: number;
+  maxChunks?: number;
+  trailDays?: number;
+  statementTimeoutMs?: number;
+  lockTimeoutMs?: number;
+  /** Recompute from this day (inclusive), whatever the stored position is. */
+  from?: string;
+}
+
+export type RollupProjectsArgs = Omit<RollupProjectsOptions, "zone">;
+
+export interface RollupProjectsResult {
+  chunks: number;
+  rolledThrough: string | null;
+  behind: boolean;
+  /** True when another replica held the lock and this call did nothing (or could not finish the zone). */
+  skipped: boolean;
+}
+
+const num = (v: unknown): number => Number(v ?? 0);
+
+/** Writes the rows of [fromDay, toDay) for one zone and moves its position, in one transaction. False when another replica holds the lock. */
+async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, statementMs: number, lockMs: number): Promise<boolean> {
+  return await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return false;
+    await tx`SELECT zone FROM gateway_usage_projects_state WHERE zone = ${zone} FOR UPDATE`;
+    await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
+    await tx.unsafe(
+      `INSERT INTO gateway_usage_projects_daily
+         (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
+       SELECT $1::text, (ts AT TIME ZONE $1::text)::date, provider, identity, COALESCE(client, ''), COALESCE(project, ''),
+         COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+         COALESCE(SUM(est_cost_usd), 0),
+         COUNT(*) FILTER (WHERE est_cost_usd IS NULL AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0),
+         MAX(ts)
+       FROM gateway_usage
+       WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok'
+       GROUP BY 2, provider, identity, COALESCE(client, ''), COALESCE(project, '')`,
+      [zone, fromDay, toDay],
+    );
+    const first = (await tx.unsafe(
+      `SELECT to_char(MIN(ts) AT TIME ZONE $1::text, 'YYYY-MM-DD') AS day FROM gateway_usage
+       WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok' AND project IS NOT NULL`,
+      [zone, fromDay, toDay],
+    ))[0] as { day: string | null } | undefined;
+    const projectDay = first?.day ?? null;
+    await tx`
+      INSERT INTO gateway_usage_projects_state (zone, rolled_through, project_data_from)
+      VALUES (${zone}, ${toDay}::date, ${projectDay}::date)
+      ON CONFLICT (zone) DO UPDATE SET
+        rolled_through = greatest(gateway_usage_projects_state.rolled_through, EXCLUDED.rolled_through),
+        project_data_from = CASE
+          WHEN gateway_usage_projects_state.project_data_from IS NULL THEN EXCLUDED.project_data_from
+          WHEN EXCLUDED.project_data_from IS NULL THEN gateway_usage_projects_state.project_data_from
+          ELSE least(gateway_usage_projects_state.project_data_from, EXCLUDED.project_data_from) END,
+        updated_at = now()`;
+    return true;
+  });
+}
+
+/** Marks the zone complete and removes zones nobody writes any more. False when another replica held the lock: the zone is then NOT complete. */
+async function completeZone(sql: SQL, zone: string, statementMs: number, lockMs: number): Promise<boolean> {
+  return await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
+    if (got[0]?.got !== true) return false;
+    await tx`UPDATE gateway_usage_projects_state SET complete = true WHERE zone = ${zone}`;
+    await tx`DELETE FROM gateway_usage_projects_daily d WHERE d.zone <> ${zone} AND NOT EXISTS (SELECT 1 FROM gateway_usage_projects_state s WHERE s.zone = d.zone AND s.updated_at > now() - interval '1 hour')`;
+    await tx`DELETE FROM gateway_usage_projects_state WHERE zone <> ${zone} AND updated_at <= now() - interval '1 hour'`;
+    return true;
+  });
+}
+
+/** One rollup pass. Throws on a database error; the caller logs it and tries again on its next tick. */
+export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions): Promise<RollupProjectsResult> {
+  const { zone } = opts;
+  const now = opts.now ?? new Date();
+  const chunkDays = Math.max(1, opts.chunkDays ?? PROJECTS_ROLLUP_CHUNK_DAYS);
+  const maxChunks = Math.max(1, opts.maxChunks ?? PROJECTS_ROLLUP_MAX_CHUNKS);
+  const trail = Math.max(0, opts.trailDays ?? PROJECTS_ROLLUP_TRAIL_DAYS);
+  const statementMs = opts.statementTimeoutMs ?? PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS;
+  const lockMs = opts.lockTimeoutMs ?? PROJECTS_ROLLUP_LOCK_TIMEOUT_MS;
+  if (opts.from !== undefined && !DAY.test(opts.from)) throw new Error("from must be YYYY-MM-DD");
+  const today = dayInZone(now, zone);
+  const end = addDays(today, 1);
+
+  const state = (await sql`SELECT to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through FROM gateway_usage_projects_state WHERE zone = ${zone}`)[0] as { rolled_through: string } | undefined;
+  let start: string;
+  if (state === undefined) {
+    const first = (await sql`SELECT to_char(min(ts) AT TIME ZONE ${zone}::text, 'YYYY-MM-DD') AS day FROM gateway_usage`)[0] as { day: string | null } | undefined;
+    if (!first?.day) return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
+    start = first.day;
+  } else {
+    const trailing = addDays(today, -trail);
+    start = state.rolled_through < trailing ? state.rolled_through : trailing;
+  }
+  if (opts.from !== undefined && opts.from < start) start = opts.from;
+
+  let chunks = 0;
+  let cursor = start;
+  while (cursor < end) {
+    if (chunks >= maxChunks) return { chunks, rolledThrough: cursor, behind: true, skipped: false };
+    const next = addDays(cursor, chunkDays) < end ? addDays(cursor, chunkDays) : end;
+    const written = await writeChunk(sql, zone, cursor, next, statementMs, lockMs);
+    if (!written) return { chunks, rolledThrough: cursor, behind: false, skipped: true };
+    chunks += 1;
+    cursor = next;
+  }
+  if (!(await completeZone(sql, zone, statementMs, lockMs))) return { chunks, rolledThrough: end, behind: false, skipped: true };
+  return { chunks, rolledThrough: end, behind: false, skipped: false };
+}
+
+interface ServedState { zone: string; rolled_through: string; project_data_from: string | null; complete: boolean; updated_at: unknown }
+
+/** The state row to serve: the configured zone when complete, else the newest complete zone, else the configured zone, else any. */
+async function servedState(sql: SQL, zone: string): Promise<ServedState | undefined> {
+  return (await sql`
+    SELECT zone, to_char(rolled_through, 'YYYY-MM-DD') AS rolled_through, to_char(project_data_from, 'YYYY-MM-DD') AS project_data_from, complete, updated_at
+    FROM gateway_usage_projects_state
+    ORDER BY (complete AND zone = ${zone}) DESC, complete DESC, (zone = ${zone}) DESC, updated_at DESC
+    LIMIT 1`)[0] as ServedState | undefined;
+}
+
+const revisionOf = (st: ServedState): ProjectsRevision => ({
+  zone: st.zone,
+  rolledThrough: st.rolled_through,
+  projectDataFrom: st.project_data_from,
+  backfilled: st.complete === true,
+  updatedAt: st.updated_at instanceof Date ? st.updated_at.toISOString() : new Date(String(st.updated_at)).toISOString(),
+});
+
+export async function readProjectsRevision(sql: SQL, zone: string): Promise<ProjectsRevision | undefined> {
+  const st = await servedState(sql, zone);
+  return st ? revisionOf(st) : undefined;
+}
+
+/** Reads the rollup rows of the served zone. At most `maxRows` rows: the NEWEST days are kept. Undefined when the rollup has never run. */
+export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, zone: string, maxRows = TOOLS_DAILY_MAX_ROWS): Promise<ProjectsDailyView | undefined> {
+  const st = await servedState(sql, zone);
+  if (!st) return undefined;
+  const clientCol = filter.byClient === true ? "client" : "''::text";
+  const groupClient = filter.byClient === true ? ", client" : "";
+  const found = (await sql.unsafe(
+    `SELECT to_char(day, 'YYYY-MM-DD') AS day, provider, identity, ${clientCol} AS client, project, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens,
+       SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+       SUM(est_cost_usd) AS est_cost_usd, SUM(unpriced_requests) AS unpriced_requests, MAX(last_ts) AS last_ts
+     FROM gateway_usage_projects_daily
+     WHERE zone = $1::text AND ($2::date IS NULL OR day >= $2::date) AND ($3::date IS NULL OR day <= $3::date)
+       AND ($4::text IS NULL OR provider = $4::text) AND ($5::text IS NULL OR identity = $5::text)
+     GROUP BY day, provider, identity${groupClient}, project
+     ORDER BY day DESC, provider, identity, client, project
+     LIMIT ${maxRows + 1}`,
+    [st.zone, filter.from ?? null, filter.to ?? null, filter.provider ?? null, filter.identity ?? null],
+  )) as Record<string, unknown>[];
+  const capped = capNewestDays(found as Array<Record<string, unknown> & { day: string }>, maxRows);
+  return {
+    ...revisionOf(st),
+    truncated: capped.truncatedBefore !== null,
+    truncatedBefore: capped.truncatedBefore,
+    rows: capped.rows.reverse().map((r): ProjectsDailyRow => ({
+      day: String(r.day), provider: String(r.provider), identity: String(r.identity), client: String(r.client), project: String(r.project),
+      requests: num(r.requests), inputTokens: num(r.input_tokens), outputTokens: num(r.output_tokens), cacheReadTokens: num(r.cache_read_tokens),
+      cacheWriteTokens: num(r.cache_write_tokens), estCostUsd: num(r.est_cost_usd), unpricedRequests: num(r.unpriced_requests),
+      lastTs: r.last_ts instanceof Date ? r.last_ts.toISOString() : r.last_ts === null || r.last_ts === undefined ? null : new Date(String(r.last_ts)).toISOString(),
+    })),
+  };
+}
