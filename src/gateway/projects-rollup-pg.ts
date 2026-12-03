@@ -16,6 +16,10 @@ export const PROJECTS_ROLLUP_CHUNK_DAYS = 7;
 export const PROJECTS_ROLLUP_MAX_CHUNKS = 2;
 export const PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS = 60_000;
 export const PROJECTS_ROLLUP_LOCK_TIMEOUT_MS = 5_000;
+/** Time limit of one admin read of the rollup rows. */
+export const PROJECTS_READ_TIMEOUT_MS = 20_000;
+/** At most this many distinct projects per provider, account and day are kept. The rest of that day count under the empty project (a runaway client cannot grow the table). */
+export const PROJECTS_PER_IDENTITY_DAY_MAX = 200;
 /** Own advisory lock key, so a project pass never waits for a tool pass. */
 export const PROJECTS_ROLLUP_LOCK_KEY = 7_410_132;
 
@@ -31,6 +35,8 @@ export interface RollupProjectsOptions {
   lockTimeoutMs?: number;
   /** Recompute from this day (inclusive), whatever the stored position is. */
   from?: string;
+  /** Distinct projects kept per provider, account and day (default PROJECTS_PER_IDENTITY_DAY_MAX). */
+  maxProjects?: number;
 }
 
 export type RollupProjectsArgs = Omit<RollupProjectsOptions, "zone">;
@@ -45,8 +51,14 @@ export interface RollupProjectsResult {
 
 const num = (v: unknown): number => Number(v ?? 0);
 
+/** True for a Postgres statement timeout (SQLSTATE 57014). */
+export function isStatementTimeout(err: unknown): boolean {
+  const e = err as { code?: unknown; errno?: unknown; message?: unknown } | null;
+  return e?.code === "57014" || e?.errno === "57014" || /statement timeout/iu.test(String(e?.message ?? ""));
+}
+
 /** Writes the rows of [fromDay, toDay) for one zone and moves its position, in one transaction. False when another replica holds the lock. */
-async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, statementMs: number, lockMs: number): Promise<boolean> {
+async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, statementMs: number, lockMs: number, maxProjects: number): Promise<boolean> {
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
@@ -54,24 +66,32 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
     if (got[0]?.got !== true) return false;
     await tx`SELECT zone FROM gateway_usage_projects_state WHERE zone = ${zone} FOR UPDATE`;
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
+    // `top` keeps the busiest projects of each provider, account and day; the others fall under the empty project.
     await tx.unsafe(
       `INSERT INTO gateway_usage_projects_daily
          (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
-       SELECT $1::text, (ts AT TIME ZONE $1::text)::date, provider, identity, COALESCE(client, ''), COALESCE(project, ''),
-         COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
-         COALESCE(SUM(est_cost_usd), 0),
-         COUNT(*) FILTER (WHERE est_cost_usd IS NULL AND (COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0),
-         MAX(ts)
-       FROM gateway_usage
-       WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok'
-       GROUP BY 2, provider, identity, COALESCE(client, ''), COALESCE(project, '')`,
-      [zone, fromDay, toDay],
+       WITH base AS (
+         SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(client, '') AS client, COALESCE(project, '') AS project,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
+         FROM gateway_usage
+         WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok'
+       ), top AS (
+         SELECT day, provider, identity, project FROM (
+           SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
+           FROM base WHERE project <> '' GROUP BY day, provider, identity, project
+         ) ranked WHERE rn <= $4::int
+       )
+       SELECT $1::text, b.day, b.provider, b.identity, b.client, COALESCE(t.project, ''),
+         COUNT(*), COALESCE(SUM(b.input_tokens), 0), COALESCE(SUM(b.output_tokens), 0), COALESCE(SUM(b.cache_read_tokens), 0), COALESCE(SUM(b.cache_write_tokens), 0),
+         COALESCE(SUM(b.est_cost_usd), 0),
+         COUNT(*) FILTER (WHERE b.est_cost_usd IS NULL AND (COALESCE(b.input_tokens, 0) + COALESCE(b.output_tokens, 0) + COALESCE(b.cache_read_tokens, 0) + COALESCE(b.cache_write_tokens, 0)) > 0),
+         MAX(b.ts)
+       FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
+       GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`,
+      [zone, fromDay, toDay, maxProjects],
     );
-    const first = (await tx.unsafe(
-      `SELECT to_char(MIN(ts) AT TIME ZONE $1::text, 'YYYY-MM-DD') AS day FROM gateway_usage
-       WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok' AND project IS NOT NULL`,
-      [zone, fromDay, toDay],
-    ))[0] as { day: string | null } | undefined;
+    // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.
+    const first = (await tx`SELECT to_char(min(day), 'YYYY-MM-DD') AS day FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date AND project <> ''`)[0] as { day: string | null } | undefined;
     const projectDay = first?.day ?? null;
     await tx`
       INSERT INTO gateway_usage_projects_state (zone, rolled_through, project_data_from)
@@ -105,7 +125,8 @@ async function completeZone(sql: SQL, zone: string, statementMs: number, lockMs:
 export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions): Promise<RollupProjectsResult> {
   const { zone } = opts;
   const now = opts.now ?? new Date();
-  const chunkDays = Math.max(1, opts.chunkDays ?? PROJECTS_ROLLUP_CHUNK_DAYS);
+  let chunkDays = Math.max(1, opts.chunkDays ?? PROJECTS_ROLLUP_CHUNK_DAYS);
+  const maxProjects = Math.max(1, Math.trunc(opts.maxProjects ?? PROJECTS_PER_IDENTITY_DAY_MAX));
   const maxChunks = Math.max(1, opts.maxChunks ?? PROJECTS_ROLLUP_MAX_CHUNKS);
   const trail = Math.max(0, opts.trailDays ?? PROJECTS_ROLLUP_TRAIL_DAYS);
   const statementMs = opts.statementTimeoutMs ?? PROJECTS_ROLLUP_STATEMENT_TIMEOUT_MS;
@@ -131,7 +152,17 @@ export async function rollupProjectsDaily(sql: SQL, opts: RollupProjectsOptions)
   while (cursor < end) {
     if (chunks >= maxChunks) return { chunks, rolledThrough: cursor, behind: true, skipped: false };
     const next = addDays(cursor, chunkDays) < end ? addDays(cursor, chunkDays) : end;
-    const written = await writeChunk(sql, zone, cursor, next, statementMs, lockMs);
+    let written: boolean;
+    try {
+      written = await writeChunk(sql, zone, cursor, next, statementMs, lockMs, maxProjects);
+    } catch (err) {
+      // A chunk too big for the statement timeout (a first backfill of a busy ledger) is halved and tried again, so the rollup cannot stall for ever.
+      if (isStatementTimeout(err) && chunkDays > 1) {
+        chunkDays = Math.max(1, Math.floor(chunkDays / 2));
+        continue;
+      }
+      throw err;
+    }
     if (!written) return { chunks, rolledThrough: cursor, behind: false, skipped: true };
     chunks += 1;
     cursor = next;
@@ -170,7 +201,10 @@ export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, z
   if (!st) return undefined;
   const clientCol = filter.byClient === true ? "client" : "''::text";
   const groupClient = filter.byClient === true ? ", client" : "";
-  const found = (await sql.unsafe(
+  // The read has its own time limit: a slow read ends with an error and never holds a connection for ever.
+  const found = (await sql.begin(async (tx) => {
+    await tx.unsafe(`SET LOCAL statement_timeout = ${PROJECTS_READ_TIMEOUT_MS}`);
+    return await tx.unsafe(
     `SELECT to_char(day, 'YYYY-MM-DD') AS day, provider, identity, ${clientCol} AS client, project, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens,
        SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
        SUM(est_cost_usd) AS est_cost_usd, SUM(unpriced_requests) AS unpriced_requests, MAX(last_ts) AS last_ts
@@ -181,7 +215,8 @@ export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, z
      ORDER BY day DESC, provider, identity, client, project
      LIMIT ${maxRows + 1}`,
     [st.zone, filter.from ?? null, filter.to ?? null, filter.provider ?? null, filter.identity ?? null],
-  )) as Record<string, unknown>[];
+    );
+  })) as Record<string, unknown>[];
   const capped = capNewestDays(found as Array<Record<string, unknown> & { day: string }>, maxRows);
   return {
     ...revisionOf(st),

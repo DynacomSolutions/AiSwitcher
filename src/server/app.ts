@@ -308,7 +308,7 @@ async function loadUsageProjects(deps: ConsoleAppDeps): Promise<unknown> {
     return { source: "file", ...(readUsageProjects() ?? { pending: true, rows: [] }) };
   }
   if (gateway.view) return buildLedgerProjects(gateway.view);
-  if (gateway.error?.includes("has not run yet")) return EMPTY_LEDGER_PROJECTS;
+  if (gateway.notRun) return EMPTY_LEDGER_PROJECTS;
   throw new HttpError(gateway.outdated ? 503 : 502, `gateway project rollup unavailable: ${gateway.error ?? "empty answer"}`);
 }
 

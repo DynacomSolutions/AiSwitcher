@@ -108,13 +108,15 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
   });
 
   test("before the rollup has run once the answer is empty and honest, not the host file", async () => {
-    const body = (await (await call({ gatewayProjectsDaily: async () => ({ configured: true, error: "the gateway project rollup has not run yet" }), env: {} })).json()) as Record<string, any>;
+    const body = (await (await call({ gatewayProjectsDaily: async () => ({ configured: true, error: "the gateway project rollup has not run yet", notRun: true }), env: {} })).json()) as Record<string, any>;
     expect(body).toMatchObject({ source: "gateway-ledger", complete: false, projectDataFrom: null, rows: [] });
   });
 
   test("an old gateway or a failed read is an error, never the host file", async () => {
     expect((await call({ gatewayProjectsDaily: async () => ({ configured: true, error: "x", outdated: true }), env: {} })).status).toBe(503);
     expect((await call({ gatewayProjectsDaily: async () => ({ configured: true, error: "admin unreachable" }), env: {} })).status).toBe(502);
+    // A 503 that is not the "not run yet" answer is an error row, never an empty answer served for two minutes.
+    expect((await call({ gatewayProjectsDaily: async () => ({ configured: true, error: "admin answered 503" }), env: {} })).status).toBe(502);
   });
 
   test("a cluster console without a gateway admin says so; a host install keeps the file source", async () => {
@@ -124,7 +126,7 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
   });
 
   test("the mapper drops malformed rows and the loader reads the admin route", async () => {
-    const { mapGatewayProjectsDaily, loadGatewayProjectsDaily } = await import("../../src/server/gateway-projects.ts");
+    const { mapGatewayProjectsDaily, loadGatewayProjectsDaily, projectsHistoryFrom } = await import("../../src/server/gateway-projects.ts");
     expect(mapGatewayProjectsDaily({ ...view, rows: [null, { day: 3 }, view.rows[0]] })!.rows).toHaveLength(1);
     expect(mapGatewayProjectsDaily(null)).toBeUndefined();
     const seen: string[] = [];
@@ -133,12 +135,18 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
     try {
       const ok = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async (u: string | URL | Request) => (seen.push(String(u)), new Response(JSON.stringify(view)))) as unknown as typeof fetch });
       expect(ok.view?.rows).toHaveLength(2);
-      expect(seen).toEqual(["http://gateway.invalid/usage/projects/daily"]);
+      // The read starts at the history window, never at the beginning of the ledger.
+      expect(seen).toEqual([`http://gateway.invalid/usage/projects/daily?from=${projectsHistoryFrom()}`]);
+      expect(projectsHistoryFrom(new Date("2026-12-03T05:00:00.000Z"))).toBe("2025-12-02");
       const old = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("", { status: 404 })) as unknown as typeof fetch });
       expect(old.outdated).toBe(true);
       expect(old.error).toContain("project rollup");
-      const early = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("", { status: 503 })) as unknown as typeof fetch });
+      const early = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => Response.json({ code: "rollup_not_run" }, { status: 503 })) as unknown as typeof fetch });
+      expect(early).toMatchObject({ notRun: true });
       expect(early.error).toContain("has not run yet");
+      const plain = await loadGatewayProjectsDaily({ secretsPath: secrets, fetch: (async () => new Response("overloaded", { status: 503 })) as unknown as typeof fetch });
+      expect(plain.notRun).toBeUndefined();
+      expect(plain.error).toBe("admin answered 503");
     } finally {
       await Bun.file(secrets).delete();
     }

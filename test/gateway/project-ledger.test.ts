@@ -55,9 +55,14 @@ describe("the proxy writes the project label to the ledger", () => {
     expect(seen.has("x-ais-project")).toBe(false);
   });
 
+  test("the label is stored in lower case and allows one subgroup, so one repository gives one row", async () => {
+    expect(await projectsOf((await run({ "x-ais-project": "Acme/Widget" })).store)).toEqual(["acme/widget"]);
+    expect(await projectsOf((await run({ "x-ais-project": "group/sub/widget" })).store)).toEqual(["group/sub/widget"]);
+  });
+
   test("a request with no header, or a value that is not org/repo, has no project", async () => {
     expect(await projectsOf((await run({})).store)).toEqual([""]);
-    for (const bad of ["widget", "/var/work/widget", "acme//widget", "../etc/passwd", "a b/c", "acme/.hidden", `${"x".repeat(101)}/repo`, "a/b/c/d/e"]) {
+    for (const bad of ["widget", "/var/work/widget", "acme//widget", "../etc/passwd", "a b/c", "acme/.hidden", `${"x".repeat(101)}/repo`, "a/b/c/d", "a/b/c/d/e"]) {
       const { store, seen } = await run({ "x-ais-project": bad });
       expect(await projectsOf(store)).toEqual([""]);
       expect(seen.has("x-ais-project")).toBe(false);
@@ -106,6 +111,26 @@ describe("the project daily view of the memory store and the admin route", () =>
     expect((await call("/usage/projects/daily?provider=nope")).status).toBe(400);
     expect((await call("/usage/projects/daily?by=app")).status).toBe(400);
     expect((await (await admin([])).call("/usage/projects/daily")).status).toBe(503);
+  });
+
+  test("an empty ledger answers 503 with the machine-readable code the console reads", async () => {
+    const res = await (await admin([])).call("/usage/projects/daily");
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { code?: string }).code).toBe("rollup_not_run");
+  });
+
+  test("more than 200 projects of one account and day: the busiest 200 stay, the rest count under no project", async () => {
+    const many: UsageRow[] = [];
+    for (let i = 0; i < 205; i += 1) many.push(row("2026-11-21T10:00:00.000Z", { project: `acme/repo-${String(i).padStart(3, "0")}`, inputTokens: 1 }));
+    // repo-204 is the busiest, so it stays; the last by name among the ties go.
+    many.push(row("2026-11-21T11:00:00.000Z", { project: "acme/repo-204", inputTokens: 1 }));
+    const { call } = await admin(many);
+    const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>> };
+    const named = body.rows.filter((r) => r.project !== "");
+    expect(named).toHaveLength(200);
+    expect(named.some((r) => r.project === "acme/repo-204")).toBe(true);
+    expect(body.rows.find((r) => r.project === "")!.requests).toBe(5);
+    expect(body.rows.reduce((n, r) => n + r.requests, 0)).toBe(206);
   });
 
   test("401 without the admin token", async () => {

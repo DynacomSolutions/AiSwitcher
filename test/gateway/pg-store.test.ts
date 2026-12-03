@@ -1150,6 +1150,18 @@ if (!url && process.env.CI && !optOut) {
       expect((await s.usageProjectsDaily({}, ZONE))!.zone).toBe(ZONE);
     });
 
+    test("a day keeps its busiest projects only; the rest count under no project and the totals stay exact", async () => {
+      const s = await fresh();
+      const rows: UsageRow[] = [];
+      for (let i = 0; i < 5; i += 1) for (let n = 0; n <= i; n += 1) rows.push({ ...base, ts: at(1, 3 + n), identity: "m1", model: "ma", inputTokens: 1, outputTokens: 1, estCostUsd: 1, project: `acme/r${i}` });
+      await s.appendUsage(rows);
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20, maxProjects: 2 });
+      const view = (await s.usageProjectsDaily({}, ZONE))!;
+      expect(view.rows.map((r) => [r.project, r.requests]).sort()).toEqual([["", 6], ["acme/r3", 4], ["acme/r4", 5]]);
+      expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(rows.length);
+      expect(view.projectDataFrom).toBe(at(1).slice(0, 10));
+    });
+
     test("an empty ledger rolls up nothing and the read answers undefined", async () => {
       const s = await fresh();
       expect(await s.rollupProjectsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 0, rolledThrough: null });

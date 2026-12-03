@@ -4,7 +4,7 @@ import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter
 import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
-import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
+import { PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -528,6 +528,17 @@ export class MemoryGatewayStore implements GatewayStore {
     let projectDataFrom: string | null = null;
     let last = "";
     let lastTs = "";
+    // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
+    const perDay = new Map<string, Map<string, number>>();
+    for (const r of this.usage) {
+      if (r.status !== "ok" || !r.project) continue;
+      const key = [dayOf.format(new Date(r.ts)), r.provider, r.identity].join("\u0000");
+      const counts = perDay.get(key) ?? new Map<string, number>();
+      counts.set(r.project, (counts.get(r.project) ?? 0) + 1);
+      perDay.set(key, counts);
+    }
+    const kept = new Map<string, Set<string>>();
+    for (const [key, counts] of perDay) kept.set(key, new Set([...counts].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).slice(0, PROJECTS_PER_IDENTITY_DAY_MAX).map(([name]) => name)));
     for (const r of this.usage) {
       if (r.status !== "ok") continue;
       const day = dayOf.format(new Date(r.ts));
@@ -535,12 +546,13 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.ts > lastTs) lastTs = r.ts;
       if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue;
       if ((filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
-      if (r.project !== undefined && (projectDataFrom === null || day < projectDataFrom)) projectDataFrom = day;
+      const project = r.project !== undefined && kept.get([day, r.provider, r.identity].join("\u0000"))?.has(r.project) ? r.project : "";
+      if (project !== "" && (projectDataFrom === null || day < projectDataFrom)) projectDataFrom = day;
       const client = filter.byClient === true ? r.client ?? "" : "";
-      const key = [day, r.provider, r.identity, client, r.project ?? ""].join("\u0000");
+      const key = [day, r.provider, r.identity, client, project].join("\u0000");
       let a = by.get(key);
       if (!a) {
-        a = { day, provider: r.provider, identity: r.identity, client, project: r.project ?? "", requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, lastTs: null };
+        a = { day, provider: r.provider, identity: r.identity, client, project, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, lastTs: null };
         by.set(key, a);
       }
       a.requests += 1;
