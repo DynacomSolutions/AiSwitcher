@@ -217,9 +217,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
-    # The five e2e files take about 10 minutes in total on a fast host (mobile-layout 470 s, auth-page 120 s, others 40 s),
-    # before install and build. 30 minutes leaves room for a slower runner. A hung test fails by its own timeouts first.
-    timeout-minutes: 30
+    # The eight e2e files take about 30 minutes in total on a hosted runner (331 tests: the run of 3 Dec 2026 ended at 1788 s, with every
+    # test passing, and the 30 minute limit cancelled the job at 1800 s). 50 minutes leaves room for a slower runner.
+    # A hung test fails by its own timeouts first.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
