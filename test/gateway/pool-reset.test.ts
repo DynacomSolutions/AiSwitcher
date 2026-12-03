@@ -491,3 +491,11 @@ describe("pool reset log", () => {
     expect(broken.metrics.render()).toContain('ais_gateway_reset_log_write_failures_total{provider="codex"} 1');
   });
 });
+
+describe("derived Gemini pool", () => {
+  test("agent-pool resolves for a pool review when members exist, so the console link to it never 404s", async () => {
+    const { derivedGeminiPools } = await import("../../src/gateway/serve.ts");
+    expect(derivedGeminiPools(["a", "b", "a"])).toEqual([{ tool: "gemini", pool: "agent-pool", members: ["a", "b"] }]);
+    expect(derivedGeminiPools([])).toEqual([]);
+  });
+});

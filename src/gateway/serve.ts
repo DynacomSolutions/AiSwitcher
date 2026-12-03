@@ -25,6 +25,7 @@ import { PgRefreshBackend } from "./pg-refresh-backend.ts";
 import { bounded, guardRefresh, JOURNAL_RETENTION_MS, MemoryRefreshBackend, RefreshGuardRetryable, RefreshRefused, type RefreshGuardBackend } from "./refresh-guard.ts";
 import { isRetired } from "../identities/retired.ts";
 import { allowedAccounts, appPoolMemberNames, findPool, isSwapPool, poolsOf } from "../identities/pool/swap-pool.ts";
+import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { loadIdentitiesFile } from "../identities/store.ts";
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { isOperationalPath, publicHostsFromEnv, viaPublicHost } from "./public-host.ts";
@@ -407,6 +408,11 @@ export function watchCredentialReads(creds: GatewayDeps["creds"], alerter: Alert
 }
 
 export { appPoolMemberNames };
+
+/** The Gemini `agent-pool`, derived from its members. No member, no pool. The console lists the same pool, so its link must resolve here. */
+export function derivedGeminiPools(members: string[]): NamedGatewayPool[] {
+  return members.length > 0 ? [{ tool: "gemini", pool: GEMINI_POOL_NAME, members: [...new Set(members)] }] : [];
+}
 
 /** Named Codex pools can authorise only accounts in the gateway routing union. */
 export const codexAutoResetPools = namedGatewayPools;
@@ -1174,9 +1180,11 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
   const clock = () => now().getTime();
   async function namedPools(provider: GatewayProvider): Promise<NamedGatewayPool[]> {
-    const file = await loadRegistryFor(provider);
     const members = await poolMembers(provider);
     const names = await Promise.all(members.map((name) => canonical(provider, name)));
+    // Gemini keeps no registry: its one pool is derived from the member store, as the console's pool list derives it.
+    if (provider === "gemini") return derivedGeminiPools(names);
+    const file = await loadRegistryFor(provider);
     return namedGatewayPools(file, names).map(({ name, members }) => ({ tool: provider, pool: name, members }));
   }
 
