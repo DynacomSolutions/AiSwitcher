@@ -43,9 +43,9 @@ export interface GeminiCreditReading {
   at: string;
 }
 
-/** How long a live model list is kept for the model bound. */
+/** How long a live model list is kept before a refresh read. */
 const LIVE_MODELS_TTL_MS = 30_000;
-/** A list that could not be read again is used for this long at most; later, the model bound answers 503. */
+/** A cached live model list is reused for this long at most before expiring. */
 const LIVE_MODELS_STALE_MS = 10 * 60_000;
 
 /** The last list when it is not older than the stale limit. */
@@ -62,30 +62,48 @@ export class GeminiState {
 
   private readonly modelSets = new Map<string, { at: number; ids: Set<string> }>();
   private readonly modelLoads = new Map<string, Promise<Set<string> | undefined>>();
+  private readonly modelGen = new Map<string, number>();
+
+  /** Returns the cached live model ids for `app` if present and within the stale window, without triggering a network read. */
+  cachedLiveModels(app: string, nowMs: number): ReadonlySet<string> | undefined {
+    return staleIds(this.modelSets.get(app), nowMs);
+  }
+
+  /** Stores a freshly read live model list for `app` (for example from `GET /models`). */
+  noteLiveModels(app: string, ids: Set<string>, nowMs: number): void {
+    if (ids.size === 0) return;
+    this.modelSets.set(app, { at: nowMs, ids });
+  }
+
+  /** Clears the cached live model list for `app` so the next read refreshes cleanly. */
+  invalidateLiveModels(app: string): void {
+    this.modelSets.delete(app);
+    this.modelGen.set(app, (this.modelGen.get(app) ?? 0) + 1);
+  }
 
   /**
-   * The model ids of an app's live pool list (the list `GET models` answers), for the model bound of a Gemini model call. The list is
-   * read through `load` and kept for 30 seconds; concurrent calls share one read. When a read fails, the last list is used (and kept), and
-   * with no earlier list the answer is `undefined`: the caller says so, it never lets an unchecked model through.
+   * The model ids of an app's live pool list (the list `GET models` answers). The list is read through `load` and kept for
+   * 30 seconds; concurrent calls share one read. When a read fails, the last list is used (and kept) until the stale limit.
    */
   async liveModels(app: string, nowMs: number, load: () => Promise<Set<string>>): Promise<Set<string> | undefined> {
     const have = this.modelSets.get(app);
     if (have && nowMs - have.at < LIVE_MODELS_TTL_MS) return have.ids;
     const running = this.modelLoads.get(app);
-    if (running) return (await running) ?? staleIds(have, nowMs);
+    if (running) return (await running) ?? staleIds(this.modelSets.get(app), nowMs);
+    const gen = this.modelGen.get(app) ?? 0;
     const read = load().then(
       (ids) => {
         if (ids.size === 0) return undefined;
-        this.modelSets.set(app, { at: nowMs, ids });
+        if ((this.modelGen.get(app) ?? 0) === gen) this.modelSets.set(app, { at: nowMs, ids });
         return ids;
       },
       () => undefined,
     );
     this.modelLoads.set(app, read);
     try {
-      return (await read) ?? staleIds(have, nowMs);
+      return (await read) ?? staleIds(this.modelSets.get(app), nowMs);
     } finally {
-      this.modelLoads.delete(app);
+      if (this.modelLoads.get(app) === read) this.modelLoads.delete(app);
     }
   }
 

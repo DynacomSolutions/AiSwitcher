@@ -32,7 +32,7 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiSuspension, parseCodeAssistPath, levelModelId, parsePublicCall, publicFrameOf, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt } from "./gemini-wire.ts";
 import { GeminiState, type GeminiHoldTiming } from "./gemini-state.ts";
 import type { HoldShare } from "./hold-share.ts";
 import { HoldSync } from "./hold-sync.ts";
@@ -729,19 +729,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return new Response(JSON.stringify(refusalBody({ ...r, status: status as 403 | 404 }, req.method, app.name, rest)), { status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } });
   };
 
-  /** The live model bound of a public call: undefined when the model is in the app's live list, else the answer (404, or 503 when no list can be read). */
-  /** The live list ids that the last model bound check read (for `levelModelId`). */
-  let geminiKnown: ReadonlySet<string> | undefined;
-  const geminiModelBound = async (wanted: string): Promise<Response | undefined> => {
-    // The list read has its own time limit: a client that leaves must not fail the other calls that share the read.
-    const known = await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id))));
-    if (known === undefined) return reject(503, "the live model list is not available, so the model cannot be checked", identityForRow, wanted, "model_list_unavailable", "model_list_unavailable");
-    geminiKnown = known;
-    if (known.has(wanted)) return undefined;
-    const shown = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(wanted) ? `models/${wanted}` : "the model";
-    return reject(404, `${shown} is not in the live model list of this app`, identityForRow, undefined, "model_not_found", "model_not_found");
-  };
-
   let identity = identityForRow;
   let model: string | undefined;
   /** The listed level id of a public Gemini call, when it differs from the path model. */
@@ -901,7 +888,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return out.res;
     }
     if (modelsList) {
-      const listed = await poolModels({ app, deps, style, url: app.provider === "gemini" ? modelsList.url : listUrl(app.provider, modelsList.url, url.search), incoming: req.headers, signal: ctrl.signal, single: modelsList.models === "one", ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}) });
+      const listed = await poolModels({
+        app,
+        deps,
+        style,
+        url: app.provider === "gemini" ? modelsList.url : listUrl(app.provider, modelsList.url, url.search),
+        incoming: req.headers,
+        signal: ctrl.signal,
+        single: modelsList.models === "one",
+        ...(modelsList.modelId !== undefined ? { modelId: modelsList.modelId } : {}),
+        ...(app.provider === "gemini" && modelsList.models !== "one" ? { onListed: (ids) => geminiState.noteLiveModels(app.name, ids, deps.now().getTime()) } : {}),
+      });
       req.signal.removeEventListener("abort", onAbort);
       if (listed.status < 400) {
         record(identityForRow, "ok", listed.status, undefined, false);
@@ -942,17 +939,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
-  // The model bound: a PUBLIC Gemini model call (`/v1beta/models/<m>:<method>`) must name a model of the app's live pool list (the list that
-  // `GET models` answers). No static list. A Code Assist call (`/v1internal:<method>`) keeps the behaviour of main: agy uses tab, command, image
-  // and other models there that the chat list does not hold, and a Code Assist `countTokens` body has no top-level model.
-  if (publicCall) {
-    const bound = await geminiModelBound(publicCall.model);
-    if (bound) return bound;
+  // Use any already-cached live model list opportunistically for thinking-level model mapping;
+  // never block a chat request to fetch the live model list or reject pre-flight when unavailable.
+  const geminiKnown = publicCall ? geminiState.cachedLiveModels(app.name, deps.now().getTime()) : undefined;
+  if (publicCall && geminiKnown && body.kind === "buffered") {
     // agy names the base model and puts the level in the body: the listed level id is the model that Code Assist knows.
-    if (geminiKnown && body.kind === "buffered") {
-      const levelled = levelModelId(publicCall.model, body.bytes, geminiKnown);
-      if (levelled !== publicCall.model) model = publicModel = levelled;
-    }
+    const levelled = levelModelId(publicCall.model, body.bytes, geminiKnown);
+    if (levelled !== publicCall.model) model = publicModel = levelled;
   }
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") sessionKey = sessionKeyFromBodyTail(body.bytes);
@@ -1653,17 +1646,44 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return AbortSignal.any([ctrl.signal, controller.signal]);
   };
 
+  let capacityWaited = false;
+  const waitForModelCapacity = async (delayMs: number): Promise<void> => {
+    ctrl.signal.throwIfAborted();
+    shortWaitUsed = true;
+    checkShortWaitDrain();
+    const signal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
+    await (deps.sleep ?? defaultSleep)(Math.max(0, delayMs), signal);
+    ctrl.signal.throwIfAborted();
+    checkShortWaitDrain();
+  };
+  const modelCapacityLimitResponse = (until: number, reason: string): Response => {
+    const now = deps.now();
+    deps.metrics.rejection(app.name, "model_capacity");
+    record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
+    const label = model !== undefined ? `model ${model}` : "this model";
+    return genericLimitResponse(style, Math.ceil(until / 1000), now, `AIS gateway: Google reports no capacity for ${label}`, "rate");
+  };
+  const holdModelCapacity = (name: string, until: number): void => {
+    const key = modelScopedKey(name);
+    if (key === undefined) return;
+    exhausted.set(key, until);
+    holds.set(key, { kind: "burst", long: true });
+  };
+
   if (app.provider === "gemini" && !side && isModelCall(req.method, rest)) {
-    // Google said this model has no capacity (503 MODEL_CAPACITY_EXHAUSTED). No member is to blame, so none is held: the model
-    // is left alone for a short time, and the client is told when to retry.
+    // Google said this model has no capacity (503 MODEL_CAPACITY_EXHAUSTED). Short backoffs wait and continue upstream;
+    // longer backoffs try another unheld pool member or return a standard 429 with the reset time so clients snooze.
     const now = deps.now().getTime();
     const until = geminiState.modelBackoffUntil(model, now);
     if (until !== undefined) {
-      const secs = Math.max(1, Math.ceil((until - now) / 1000));
-      deps.metrics.rejection(app.name, "model_capacity");
-      const res = reject(503, `Google reports no capacity for model ${model}; the gateway waits before it asks again, retry in about ${secs} s`, identityForRow, model, "model_capacity:backoff", "model_capacity");
-      res.headers.set("retry-after", String(secs));
-      return res;
+      const remainingMs = until - now;
+      if (remainingMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
+        capacityWaited = true;
+        await waitForModelCapacity(remainingMs);
+      } else {
+        const alt = app.target.kind === "pool" ? await pickIdentity(app, deps, await exhaustedNames(), model) : undefined;
+        if (!alt || !("identity" in alt)) return modelCapacityLimitResponse(until, "model_capacity:backoff");
+      }
     }
   }
   let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model);
@@ -2122,6 +2142,30 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
 
 
+  type GeminiCapacityCheck =
+    | { capacity: false; res: Response }
+    | { capacity: true; res: Response; delayMs: number; until: number };
+  const checkGeminiCapacity = async (res: Response, name: string, signal?: AbortSignal): Promise<GeminiCapacityCheck> => {
+    if (app.provider !== "gemini" || side || !isModelCall(req.method, rest) || res.status !== 503) {
+      return { capacity: false, res };
+    }
+    const p = await peek(res, ERROR_PEEK_BYTES, signal);
+    if (ctrl.signal.aborted) {
+      void discard(p.res);
+      ctrl.signal.throwIfAborted();
+    }
+    if (!p.whole) return { capacity: false, res: p.res };
+    const now = deps.now().getTime();
+    const limit = classifyGeminiError(503, p.bytes, now);
+    if (limit.kind !== "capacity") return { capacity: false, res: p.res };
+    const secs = Math.min(GEMINI_CAPACITY_BACKOFF_MAX_S, Math.max(1, Math.ceil(limit.retryAfterSec ?? GEMINI_CAPACITY_BACKOFF_DEFAULT_S)));
+    const delayMs = secs * 1000;
+    const until = now + delayMs;
+    if (model !== undefined) geminiState.setModelBackoff(model, until, "MODEL_CAPACITY_EXHAUSTED");
+    if (delayMs > MODEL_CAPACITY_WAIT_MAX_MS && app.target.kind === "pool") holdModelCapacity(name, until);
+    return { capacity: true, res: p.res, delayMs, until };
+  };
+
   /** A bounded stream prefix may confirm subscription exhaustion before the client sees any response event. */
   const retryable = async (res: Response, signal?: AbortSignal): Promise<{ retry?: RetryInfo; res: Response }> => {
     if (side || !isModelCall(req.method, rest)) return { res };
@@ -2370,14 +2414,41 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
     }
     let cur: Response | undefined = first;
-    if (!poolReplay && app.target.kind === "pool" && cur) {
-      // A body that cannot be replayed (streamed, over the replay cap) gets no failover, but its quota answer still holds
-      // the member back, so the next request does not land on the same full member.
-      const q = await isQuota(cur, pick.identity);
-      cur = q.res;
-      if (q.quota) {
-        holdQuota(pick.identity, cur);
-        if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
+    if (!poolReplay && cur) {
+      if (app.target.kind === "pool") {
+        // A body that cannot be replayed (streamed, over the replay cap) gets no failover, but its quota answer still holds
+        // the member back, so the next request does not land on the same full member.
+        const q = await isQuota(cur, pick.identity);
+        cur = q.res;
+        if (q.quota) {
+          holdQuota(pick.identity, cur);
+          if (ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
+        }
+      }
+      if (app.provider === "gemini" && !side && isModelCall(req.method, rest) && cur.status === 503) {
+        const cap = await checkGeminiCapacity(cur, servedBy);
+        cur = cap.res;
+        if (cap.capacity) {
+          if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
+            if (!capacityWaited && replayable) {
+              capacityWaited = true;
+              await discard(cur);
+              await waitForModelCapacity(cap.delayMs);
+              cur = await attempt(servedBy, ctrl.signal, servedBy);
+              const cap2 = await checkGeminiCapacity(cur, servedBy);
+              cur = cap2.res;
+              if (cap2.capacity && cap2.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
+                await discard(cur);
+                req.signal.removeEventListener("abort", onAbort);
+                return modelCapacityLimitResponse(cap2.until, "model_capacity:backoff");
+              }
+            }
+          } else {
+            await discard(cur);
+            req.signal.removeEventListener("abort", onAbort);
+            return modelCapacityLimitResponse(cap.until, "model_capacity:backoff");
+          }
+        }
       }
     }
     if (poolReplay) {
@@ -2386,35 +2457,69 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       let suspended = false;
       /** Set while the answer in `cur` is an overload or server error: the next member gets the request. It is not quota, so no member is held back for it. */
       let retry: RetryInfo | undefined;
+      /** Set while the answer in `cur` is a long Gemini model capacity backoff (> 30 s): try another eligible member, or return 429 when none is left. */
+      let capacityFailover = false;
+      let capacityLongUntil: number | undefined;
       /** Members that answered an overload or server error: not asked again for this request, whatever a short-hold wait clears. */
       const overloaded = new Set<string>();
       if (cur) {
-        const q = await isQuota(cur, pick.identity);
-        cur = q.res;
-        quota = q.quota;
-        suspended = q.suspended === true;
-        if (quota && !suspended) holdQuota(pick.identity, cur);
-        else if (!q.relay) {
-          const o = await classify(cur);
-          cur = o.res;
-          retry = o.retry;
-          if (retry?.quota) {
-            quota = true;
-            holdQuota(pick.identity, cur!);
-            retry = undefined;
-          } else if (retry) overloaded.add(pick.identity);
-          if (!cur) credErr = credErr ?? new Error("upstream answer unreadable");
+        const cap = await checkGeminiCapacity(cur, pick.identity);
+        cur = cap.res;
+        if (cap.capacity) {
+          if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
+            if (!capacityWaited && replayable) {
+              capacityWaited = true;
+              await discard(cur);
+              cur = undefined;
+              await waitForModelCapacity(cap.delayMs);
+              const excluded = new Set([...(await exhaustedNames()), pick.identity]);
+              const alt = await pickIdentity(app, deps, excluded, model);
+              const retryName = "identity" in alt ? alt.identity : pick.identity;
+              cur = await attempt(retryName, ctrl.signal, retryName);
+              servedBy = retryName;
+              identity = await canon(retryName);
+              const cap2 = await checkGeminiCapacity(cur, retryName);
+              cur = cap2.res;
+              if (cap2.capacity && cap2.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
+                capacityFailover = true;
+                capacityLongUntil = cap2.until;
+              }
+            }
+          } else {
+            capacityFailover = true;
+            capacityLongUntil = cap.until;
+          }
         }
-        if ((quota || suspended || !cur || retry) && ownGeminiTrial?.member === pick.identity) releaseGeminiTrial?.();
+        if (cur && !capacityFailover) {
+          const q = await isQuota(cur, servedBy);
+          cur = q.res;
+          quota = q.quota;
+          suspended = q.suspended === true;
+          if (quota && !suspended) holdQuota(servedBy, cur);
+          else if (!q.relay) {
+            const o = await classify(cur);
+            cur = o.res;
+            retry = o.retry;
+            if (retry?.quota) {
+              quota = true;
+              holdQuota(servedBy, cur!);
+              retry = undefined;
+            } else if (retry) overloaded.add(servedBy);
+            if (!cur) credErr = credErr ?? new Error("upstream answer unreadable");
+          }
+          if ((quota || suspended || !cur || retry) && ownGeminiTrial?.member === servedBy) releaseGeminiTrial?.();
+        } else if (capacityFailover && ownGeminiTrial?.member === servedBy) {
+          releaseGeminiTrial?.();
+        }
       }
       // Every quota answer before the first byte marks that member exhausted until its reset (or briefly for a burst
       // 429), and a credential failure holds the member back; then the next eligible member gets the replayed body,
       // until one answers or none is left (the last answer then stands, or the credential error if there was none).
       const tried = new Set<string>();
-      let name = pick.identity;
+      let name = servedBy;
       const whileRecovering = <T>(work: () => Promise<T>): Promise<T> => recoverySignal ? untilStopped(recoverySignal, work) : work();
       try {
-        while (quota || suspended || !cur || retry) {
+        while (quota || suspended || !cur || retry || capacityFailover) {
           tried.add(name);
           const next = await whileRecovering(async () => pickIdentity(app, deps, new Set([...(await exhaustedNames()), ...tried, ...overloaded]), model));
           if (ownGeminiTrial && (!("identity" in next) || next.identity !== ownGeminiTrial.member)) releaseGeminiTrial?.();
@@ -2471,6 +2576,39 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             tried.add(name);
             continue;
           }
+          // Check for Gemini 503 MODEL_CAPACITY_EXHAUSTED on the failover response.
+          if (app.provider === "gemini" && !side && isModelCall(req.method, rest) && second.status === 503) {
+            let cap = await checkGeminiCapacity(second, name, recoverySignal);
+            second = cap.res;
+            if (cap.capacity) {
+              if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS && !capacityWaited && replayable) {
+                capacityWaited = true;
+                await discard(second);
+                await waitForModelCapacity(cap.delayMs);
+                second = await whileRecovering(() => attempt(name, recoverySignal));
+                cap = await checkGeminiCapacity(second, name, recoverySignal);
+                second = cap.res;
+              }
+              if (cap.capacity) {
+                const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
+                if (cur) void discard(cur);
+                cur = second;
+                identity = to;
+                servedBy = next.identity;
+                quota = false;
+                suspended = false;
+                retry = undefined;
+                if (ownGeminiTrial?.member === name) releaseGeminiTrial?.();
+                if (cap.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
+                  capacityFailover = true;
+                  capacityLongUntil = capacityLongUntil === undefined ? cap.until : Math.min(capacityLongUntil, cap.until);
+                  continue;
+                }
+                capacityFailover = false;
+                break;
+              }
+            }
+          }
           // The new answer is read before the old one goes: a body that breaks (in `isQuota` or `classify`) leaves the old answer standing.
           let sq: Awaited<ReturnType<typeof isQuota>>;
           let o: { retry?: RetryInfo; res?: Response };
@@ -2502,7 +2640,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             releaseAutoReset?.();
             recoverySignal = undefined;
           }
-          if ((quota || suspended) && !sq.quota && o.res.status >= 400) {
+          if ((quota || suspended || capacityFailover) && !sq.quota && o.res.status >= 400) {
             // Once one member is exhausted or suspended, a real error from the next member is the useful answer.
             // Do not hide it by trying another login or by synthesising a whole-pool limit.
             if (cur) void discard(cur);
@@ -2510,11 +2648,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             quota = false;
             suspended = false;
             retry = undefined;
+            capacityFailover = false;
             identity = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
             servedBy = next.identity;
             break;
           }
-          const left = quota || suspended ? "quota" : retry ? retry.reason : "credential";
+          const left = quota || suspended ? "quota" : capacityFailover ? "model_capacity" : retry ? retry.reason : "credential";
           const from = identity;
           const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
           if (cur) void discard(cur);
@@ -2530,6 +2669,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           quota = sq.quota;
           suspended = sq.suspended === true;
           retry = o.retry;
+          capacityFailover = false;
           if (quota && !suspended) holdQuota(name, cur);
           else if (retry) overloaded.add(name);
           if ((quota || suspended || retry) && ownGeminiTrial?.member === name) releaseGeminiTrial?.();
@@ -2545,6 +2685,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (quota && credErr && !firstQuota) {
         void discard(cur);
         throw credErr;
+      }
+      if (capacityFailover && capacityLongUntil !== undefined) {
+        await discard(cur);
+        req.signal.removeEventListener("abort", onAbort);
+        return modelCapacityLimitResponse(capacityLongUntil, "model_capacity:backoff");
       }
       if (quota && firstQuota && recoverySignal) {
         const original = firstQuota;
@@ -2661,6 +2806,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;
+    if (isGeminiModelNotFound(up.status, p.whole ? p.bytes : undefined)) {
+      geminiState.invalidateLiveModels(app.name);
+    }
     if (limit.kind === "capacity") {
       // The model has no room (503 MODEL_CAPACITY_EXHAUSTED): a short backoff for the model, no hold on the member. Google's answer
       // passes as it came, its headers included: the capped delay is the one the gateway keeps for its own backoff answer, not one it writes.
@@ -2817,6 +2965,8 @@ const GEMINI_FALSE_429_HOLD_MS = 60_000;
 /** A model with no capacity (503) is left alone this long when Google names no delay, and never longer than the cap. */
 const GEMINI_CAPACITY_BACKOFF_DEFAULT_S = 30;
 const GEMINI_CAPACITY_BACKOFF_MAX_S = 120;
+/** Longest model capacity backoff (503 MODEL_CAPACITY_EXHAUSTED) the gateway waits out before retrying upstream. */
+const MODEL_CAPACITY_WAIT_MAX_MS = 30_000;
 /** How often (per member, per replica) one request may probe a member held for quota while the pool has no headroom. */
 const QUOTA_PROBE_INTERVAL_MS = 5 * 60_000;
 const FULL_POOL_PROBE_PREFIX = "full-pool:";

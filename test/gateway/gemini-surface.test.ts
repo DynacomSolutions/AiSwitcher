@@ -39,6 +39,7 @@ interface Rig {
   logs: string[];
   token: string;
   store: CapturingStore;
+  geminiState: GeminiState;
   request(path: string, init?: RequestInit & { auth?: boolean }): Promise<Response>;
   rows(): Promise<UsageRow[]>;
 }
@@ -49,12 +50,13 @@ const part = (text: string, extra: Record<string, unknown> = {}) => ({ candidate
 const usageMetadata = { promptTokenCount: 100, candidatesTokenCount: 20, cachedContentTokenCount: 40, thoughtsTokenCount: 5, totalTokenCount: 125 };
 const LIST = { models: { [MAIN]: { displayName: "Synthetic 1" }, [LITE]: { displayName: "Synthetic Lite" } } };
 
-/** A pool app `gem` of one member. The live model list comes through `fetch` (the real model bound). */
-async function rig(answer: (call: Call) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"] } = {}): Promise<Rig> {
+/** A pool app `gem` of one member. */
+async function rig(answer: (call: Call) => Response | Promise<Response>, over: { members?: string[]; creds?: GatewayDeps["creds"]; list?: () => Response | Promise<Response> } = {}): Promise<Rig> {
   const calls: Call[] = [];
   const logs: string[] = [];
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+  const geminiState = new GeminiState();
   const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
   await store.putApp(app);
   const t = generateToken();
@@ -80,14 +82,14 @@ async function rig(answer: (call: Call) => Response | Promise<Response>, over: {
       const body = typeof init?.body === "string" ? init.body : init?.body ? dec.decode(init.body as Uint8Array) : "";
       const call: Call = { url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body, redirect: init?.redirect };
       calls.push(call);
-      if (url.endsWith("/v1internal:fetchAvailableModels") && !call.headers.has("x-test-own-list")) return Response.json(LIST);
+      if (url.endsWith("/v1internal:fetchAvailableModels") && !call.headers.has("x-test-own-list")) return over.list ? over.list() : Response.json(LIST);
       return answer(call);
     }) as unknown as typeof fetch,
     now: () => NOW,
     metrics: noopMetrics,
     log: (line) => void logs.push(line),
     sleep: async () => {},
-    geminiState: new GeminiState(),
+    geminiState,
   };
   const gw = createGatewayApp(deps);
   return {
@@ -95,6 +97,7 @@ async function rig(answer: (call: Call) => Response | Promise<Response>, over: {
     logs,
     token: t.token,
     store,
+    geminiState,
     request: async (path, init = {}) => {
       const { auth = true, ...rest } = init;
       const headers = { ...(auth ? { "x-goog-api-key": t.token } : {}), ...(rest.headers as Record<string, string> | undefined) };
@@ -258,34 +261,66 @@ describe("gemini surface: the public v1beta routes", () => {
     expect(row).toMatchObject({ model: MAIN, inputTokens: 60, outputTokens: 25, cacheReadTokens: 40 });
   });
 
-  test("countTokens: the Cloud Code envelope, the model bound, no usage tokens", async () => {
+  test("countTokens: the Cloud Code envelope, no pre-flight model list fetch, no usage tokens", async () => {
     const r = await rig(() => Response.json({ totalTokens: 7 }));
     const res = await r.request(`/gem/v1beta/models/${MAIN}:countTokens`, post({ contents: publicBody.contents, generateContentRequest: undefined }));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ totalTokens: 7 });
     const sent = JSON.parse(upstreamCalls(r)[0]!.body) as unknown;
     expect(sent).toEqual({ request: { model: `models/${MAIN}`, contents: publicBody.contents } });
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(0);
     const [row] = await r.rows();
     expect(row).toMatchObject({ inputTokens: 0, outputTokens: 0 });
-    const unknown = await r.request("/gem/v1beta/models/gemini-nope:countTokens", post({ contents: publicBody.contents }));
-    expect(unknown.status).toBe(404);
   });
 
-  test("an unknown model is a 404 in Google error JSON and nothing goes upstream; the list is the live pool list", async () => {
-    const r = await rig(() => Response.json(wrapEvent(part("x"))));
+  test("a chat call succeeds without fetching the live model list, even when the live list endpoint is unavailable", async () => {
+    const r = await rig(() => Response.json(wrapEvent(part("ok"))), {
+      list: () => new Response(JSON.stringify({ error: { code: 503, message: "Unavailable", status: "UNAVAILABLE" } }), { status: 503, headers: { "content-type": "application/json" } }),
+    });
+    const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(publicBody));
+    expect(res.status).toBe(200);
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(0);
+    expect(upstreamCalls(r)).toHaveLength(1);
+    expect(r.geminiState.cachedLiveModels("gem", NOW.getTime())).toBeUndefined();
+  });
+
+  test("an unknown model is forwarded upstream, returns the upstream error, and invalidates the cached live model list", async () => {
+    const upstream404 = JSON.stringify({ error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" } });
+    const r = await rig(() => new Response(upstream404, { status: 404, headers: { "content-type": "application/json" } }));
+    // Populate the cached live models list via GET /models first.
+    const listed = await r.request("/gem/v1beta/models");
+    expect(listed.status).toBe(200);
+    expect(r.geminiState.cachedLiveModels("gem", NOW.getTime())?.has(MAIN)).toBe(true);
+    // Call an unknown model: it must reach upstream, return the upstream 404, and invalidate the cache.
     const res = await r.request("/gem/v1beta/models/gemini-not-in-the-pool:generateContent", post(publicBody));
     expect(res.status).toBe(404);
     const body = (await res.json()) as { error: { code: number; status: string; message: string } };
-    expect(body.error).toMatchObject({ code: 404, status: "NOT_FOUND" });
-    expect(upstreamCalls(r)).toHaveLength(0);
+    expect(body.error).toMatchObject({ code: 404, status: "NOT_FOUND", message: "Requested entity was not found." });
+    expect(res.headers.get("x-ais-gateway-error")).toBeNull();
+    expect(upstreamCalls(r)).toHaveLength(1);
+    expect(r.geminiState.cachedLiveModels("gem", NOW.getTime())).toBeUndefined();
+    // A subsequent GET /models refreshes and repopulates the cache cleanly.
+    const listedAgain = await r.request("/gem/v1beta/models");
+    expect(listedAgain.status).toBe(200);
+    expect(r.geminiState.cachedLiveModels("gem", NOW.getTime())?.has(MAIN)).toBe(true);
   });
 
-  test("a model call with no readable model list is refused 503, never let through unchecked", async () => {
-    const r = await rig(() => Response.json(wrapEvent(part("x"))), { members: [] });
-    const res = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(publicBody));
-    expect(res.status).toBe(503);
-    expect(res.headers.get("x-ais-gateway-error")).toBe("model_list_unavailable");
-    expect(upstreamCalls(r)).toHaveLength(0);
+  test("cached live model list is used opportunistically for thinking-level mapping without extra list fetches", async () => {
+    const listWithLevels = { models: { [MAIN]: { displayName: "Synthetic 1" }, [`${MAIN}-medium`]: { displayName: "Synthetic 1 Medium" } } };
+    const r = await rig(() => Response.json(wrapEvent(part("ok"))), { list: () => Response.json(listWithLevels) });
+    // Before GET /models, no cache exists: chat call sends base model and makes zero list fetches.
+    const bodyWithLevel = { ...publicBody, generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } } };
+    const before = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(bodyWithLevel));
+    expect(before.status).toBe(200);
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(0);
+    expect((JSON.parse(upstreamCalls(r)[0]!.body) as { model: string }).model).toBe(MAIN);
+    // After GET /models populates the cache, the next chat call maps to the level model without fetching the list again.
+    expect((await r.request("/gem/v1beta/models")).status).toBe(200);
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(1);
+    const after = await r.request(`/gem/v1beta/models/${MAIN}:generateContent`, post(bodyWithLevel));
+    expect(after.status).toBe(200);
+    expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(1);
+    expect((JSON.parse(upstreamCalls(r)[1]!.body) as { model: string }).model).toBe(`${MAIN}-medium`);
   });
 
   test("auth: x-goog-api-key, Authorization Bearer and the key query all work; a wrong key is 401; the key never reaches the log", async () => {

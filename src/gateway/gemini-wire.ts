@@ -1018,6 +1018,16 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
   return { kind: "other" };
 }
 
+/** True when Google's error response indicates a missing or unknown model (HTTP 404 or a NOT_FOUND / model_not_found payload). */
+export function isGeminiModelNotFound(status: number, bytes?: Uint8Array): boolean {
+  if (status === 404) return true;
+  if (!bytes || bytes.length === 0) return false;
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  if (!err) return false;
+  if (err.status === "NOT_FOUND" || err.code === "model_not_found") return true;
+  return errorInfos(bytes).some((d) => d.reason === "MODEL_NOT_FOUND");
+}
+
 /** One credit balance of the SSE `remainingCredits` list. */
 export interface GeminiCreditBalance {
   creditType: string;
