@@ -33,6 +33,8 @@ export interface ViewProps {
   /** State of the reads that pool figures need (usage and limits). */
   poolState: SectionState;
   autoReset: AutoResetResponse | undefined;
+  /** The reset setting read is still pending (a pool then holds the frame of its control). */
+  autoResetPending?: boolean;
   /** The query string of the page: detail links keep the filters. */
   search: string;
 }
@@ -68,7 +70,7 @@ function AccountGrid({ accounts, sections, search }: { accounts: readonly Accoun
  * A pool as a group: its title, setting and pooled figures, then each member as a card. A member is not shown outside it.
  * On a phone the group has no box (a divider only): a box would take 26 px from each card and wrap its reset times earlier.
  */
-function PoolGroup({ section, sections, poolState, search }: { section: PoolSection; sections: AccountSections; poolState: SectionState; search: string }) {
+function PoolGroup({ section, sections, poolState, search, autoResetPending }: { section: PoolSection; sections: AccountSections; poolState: SectionState; search: string; autoResetPending: boolean }) {
   const { pool, members } = section;
   return (
     <section data-slot="pool-group" aria-label={`Pool ${pool.name}`} className="space-y-3 border-t pt-3 md:rounded-xl md:border md:bg-muted/20 md:p-4">
@@ -76,7 +78,7 @@ function PoolGroup({ section, sections, poolState, search }: { section: PoolSect
         <PoolTitle pool={pool} search={search} />
         <ToolBadge tool={pool.provider} />
       </div>
-      <PoolAutoReset pool={pool} />
+      <PoolAutoReset pool={pool} pending={autoResetPending} />
       <PoolSummaryBlock pool={pool} state={poolState} />
       {members.length > 0 ? <AccountGrid accounts={members} sections={sections} search={search} /> : null}
     </section>
@@ -88,7 +90,7 @@ function SubHeading({ children }: { children: React.ReactNode }) {
 }
 
 /** Per provider: a section for each provider, with its pools as groups and its other accounts as cards. */
-export function ProviderView({ model, filters, sections, poolState, search }: ViewProps) {
+export function ProviderView({ model, filters, sections, poolState, search, autoResetPending = false }: ViewProps) {
   const refresh = useAccountRefresh();
   const list = providerSections(model, filters);
   if (list.length === 0) return <NoMatch />;
@@ -111,7 +113,7 @@ export function ProviderView({ model, filters, sections, poolState, search }: Vi
               </div>
             </div>
             {section.pools.map((p) => (
-              <PoolGroup key={p.pool.key} section={p} sections={sections} poolState={poolState} search={search} />
+              <PoolGroup key={p.pool.key} section={p} sections={sections} poolState={poolState} search={search} autoResetPending={autoResetPending} />
             ))}
             {section.direct.length > 0 ? (
               <div className="space-y-3">
@@ -165,7 +167,7 @@ export function IdentityView({ model, filters, sections, search }: ViewProps) {
 }
 
 /** One pool as a card: pooled usage, reset state, the automatic reset setting and its members as compact rows. */
-export function PoolCard({ pool, poolState, search }: { pool: PoolModel; poolState: SectionState; search: string }) {
+export function PoolCard({ pool, poolState, search, autoResetPending = false }: { pool: PoolModel; poolState: SectionState; search: string; autoResetPending?: boolean }) {
   return (
     <Card data-key={pool.key} className="gap-4">
       <CardHeader className="space-y-0">
@@ -175,7 +177,7 @@ export function PoolCard({ pool, poolState, search }: { pool: PoolModel; poolSta
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        <PoolAutoReset pool={pool} />
+        <PoolAutoReset pool={pool} pending={autoResetPending} />
         <PoolSummaryBlock pool={pool} state={poolState} />
         <Separator />
         <PoolMemberRows pool={pool} state={poolState} />
@@ -185,7 +187,7 @@ export function PoolCard({ pool, poolState, search }: { pool: PoolModel; poolSta
 }
 
 /** Pools: one card for each pool. */
-export function PoolsView({ model, filters, poolState, search }: ViewProps) {
+export function PoolsView({ model, filters, poolState, search, autoResetPending = false }: ViewProps) {
   const list = poolSectionsFor(model, filters);
   if (list.length === 0) return <EmptyState title="No pools" description={model.pools.length === 0 ? "No identity pool exists yet." : "No pool matches these filters."} />;
   return (
@@ -193,7 +195,7 @@ export function PoolsView({ model, filters, poolState, search }: ViewProps) {
       <h2 className="text-section font-semibold">Pools</h2>
       <div className={CARD_GRID}>
         {list.map((p) => (
-          <PoolCard key={p.pool.key} pool={{ ...p.pool, members: p.members }} poolState={poolState} search={search} />
+          <PoolCard key={p.pool.key} pool={{ ...p.pool, members: p.members }} poolState={poolState} search={search} autoResetPending={autoResetPending} />
         ))}
       </div>
     </section>

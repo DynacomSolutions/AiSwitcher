@@ -23,9 +23,13 @@ const ACTIVE_RULE = "gateway sessions active in the last 10 min";
 
 /**
  * The rows the skeleton reserves. It matches the table frame: same header, same columns, so the data swaps in place.
- * The live ledger holds about 20 rows, so the first visit reserves 20. Later visits reserve the row count of the last answer.
+ * A later visit in the same tab reserves the row count of the last answer, so the table bottom holds. A first visit cannot know the
+ * count. The live ledger answers 10 to 14 rows, and an answer after a skeleton of 20 rows pulled the bottom of the page up by 396 to
+ * 440 px (a collapse moves the footer and the sections below, and the reader sees it). So the default is small: a table that grows
+ * only moves what is below it, and 8 rows end near or below the fold on a phone and on a 900 px screen. A default under the real
+ * count costs growth below the fold; a default over it costs a collapse.
  */
-const DEFAULT_SKELETON_ROWS = 20;
+const DEFAULT_SKELETON_ROWS = 8;
 const ROWS_KEY = "ais.sessions.gateway-rows";
 const MAX_SKELETON_ROWS = 60;
 

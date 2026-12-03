@@ -21,6 +21,7 @@ import { visibleResetLines } from "@/features/accounts/reset-lines";
 import { supportsFix } from "@/lib/api";
 import { creditsNote, geminiCreditsLabel, visibleOverage } from "@/lib/credits-note";
 import { relTime } from "@/lib/format";
+import { rememberedHeight, useRememberHeight } from "@/lib/remembered-height";
 import { cn } from "@/lib/utils";
 import type { ToolLimitResult, ToolName } from "@/types/api";
 
@@ -34,7 +35,7 @@ export interface AccountSections {
 const LOGIN_MIN = "min-h-[9.5rem]";
 const LIMITS_MIN = "min-h-[8rem]";
 /** Only the compact skeleton reserves room (two bars). The loaded card is as tall as its content, so a card with few rows has no empty area. */
-const COMPACT_SKELETON_MIN = "min-h-[3.75rem]";
+const COMPACT_SKELETON_DEFAULT_PX = 64;
 
 const TONE_VARIANT = { ok: "success", warning: "warning", destructive: "destructive", muted: "secondary" } as const;
 
@@ -271,7 +272,8 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
 
 /** The limit windows of a compact card: one bar each, plus active notes, overage, holds, reset credits and last claim when present. */
 function CompactLimits({ account, state }: { account: Account; state: SectionState }) {
-  if (state === "loading") return <CompactSkeleton />;
+  const remember = useRememberHeight(`limits:${account.key}`);
+  if (state === "loading") return <CompactSkeleton name={`limits:${account.key}`} />;
   const lines = visibleResetLines(account);
   const windows = account.limits.flatMap((row) => {
     if (row.status === "unavailable" || row.status === "pending") return [];
@@ -283,7 +285,7 @@ function CompactLimits({ account, state }: { account: Account; state: SectionSta
   const noSession = account.limits.some((r) => r.noSessionLimit && !r.windows.some((w) => w.category === "session"));
   const unavailable = account.limits.find((r) => r.status === "unavailable" || r.status === "pending");
   return (
-    <div data-slot="limits-section" className="space-y-2">
+    <div data-slot="limits-section" className="space-y-2" ref={remember}>
       {windows.length > 0 ? (
         <div className="space-y-2">
           {noSession ? <p data-slot="no-session-limit" className="text-caption text-muted-foreground">No session limit on this plan</p> : null}
@@ -311,12 +313,20 @@ function CompactLimits({ account, state }: { account: Account; state: SectionSta
   );
 }
 
-function CompactSkeleton() {
+/**
+ * The frame of the limit bars. Each window has the lines of `CompactWindow` (its label line takes its height from the same text size),
+ * and the whole has the height of the last visit's loaded bars, else two windows.
+ */
+function CompactSkeleton({ name }: { name?: string }) {
   return (
-    <div data-slot="limits-section" aria-busy="true" className={cn("space-y-2", COMPACT_SKELETON_MIN)}>
+    <div data-slot="limits-section" aria-busy="true" className="space-y-2" style={{ minHeight: name ? rememberedHeight(name, COMPACT_SKELETON_DEFAULT_PX) : COMPACT_SKELETON_DEFAULT_PX }}>
       {[0, 1].map((i) => (
         <div key={i} className="space-y-1">
-          <Skeleton className="h-4 w-full" />
+          <div className="flex items-center gap-3 text-meta">
+            <span aria-hidden className="invisible w-0">0</span>
+            <Skeleton className="h-3.5 w-24" />
+            <Skeleton className="ml-auto h-3.5 w-16" />
+          </div>
           <Skeleton className="h-1.5 w-full" />
         </div>
       ))}

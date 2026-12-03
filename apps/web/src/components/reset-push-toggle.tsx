@@ -121,40 +121,53 @@ export function ResetPushToggle() {
     }
   };
 
-  if (state === "loading") return null;
   const on = state === "on";
+  const copy = {
+    unsupported: unsupportedReason(),
+    denied: "Notifications are blocked for this site. Allow them in the browser's site settings.",
+    on: "On for this device. Get pool alerts at 90% usage and reset expiry reminders.",
+    off: "Get pool alerts at 90% usage and reminders 7 days, 3 days and 24 hours before a reset expires.",
+  } as const;
+  const loading = state === "loading";
   return (
-    <Card className="py-3">
+    <Card className="py-3" aria-busy={loading || undefined}>
       <CardContent className="flex flex-wrap items-center justify-between gap-3 px-4">
         <div className="flex min-w-0 items-start gap-2 text-sm">
           {on ? <BellRing aria-hidden className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" /> : <BellOff aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />}
           <div className="min-w-0">
             <div className="font-medium">Reset and pool notifications</div>
-            <div className="text-xs text-muted-foreground">
-              {state === "unsupported"
-                ? unsupportedReason()
-                : state === "denied"
-                  ? "Notifications are blocked for this site. Allow them in the browser's site settings."
-                  : on
-                    ? "On for this device. Get pool alerts at 90% usage and reset expiry reminders."
-                    : "Get pool alerts at 90% usage and reminders 7 days, 3 days and 24 hours before a reset expires."}
+            {/* The browser answers after the first paint. The text slot holds its tallest variant, so the answer changes the words and never the height. */}
+            <div className="grid text-xs text-muted-foreground">
+              <div className="col-start-1 row-start-1">{loading ? "" : copy[state]}</div>
+              {(Object.keys(copy) as Array<keyof typeof copy>).map((key) => (
+                <div key={key} aria-hidden className="invisible col-start-1 row-start-1 select-none">{copy[key]}</div>
+              ))}
             </div>
           </div>
         </div>
-        {state === "off" ? (
-          <Button size="sm" disabled={busy} onClick={() => void turnOn()}>
-            Turn on
-          </Button>
-        ) : on ? (
-          <div className="flex gap-2">
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => void sendTest()}>
-              Send test
-            </Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void turnOff()}>
-              Turn off
-            </Button>
+        {/* The controls hold the widest set (Send test and Turn off), so a button never changes how the row wraps. */}
+        <div className="grid">
+          {state === "off" ? (
+            <div className="col-start-1 row-start-1 flex items-center justify-end">
+              <Button size="sm" disabled={busy} onClick={() => void turnOn()}>
+                Turn on
+              </Button>
+            </div>
+          ) : on ? (
+            <div className="col-start-1 row-start-1 flex gap-2">
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void sendTest()}>
+                Send test
+              </Button>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void turnOff()}>
+                Turn off
+              </Button>
+            </div>
+          ) : null}
+          <div aria-hidden inert className="invisible col-start-1 row-start-1 flex gap-2">
+            <Button size="sm" variant="outline" tabIndex={-1}>Send test</Button>
+            <Button size="sm" variant="ghost" tabIndex={-1}>Turn off</Button>
           </div>
-        ) : null}
+        </div>
       </CardContent>
     </Card>
   );

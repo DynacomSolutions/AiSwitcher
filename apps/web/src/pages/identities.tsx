@@ -69,7 +69,7 @@ export function IdentitiesPage() {
   const correctedSearch = unknownProvider ? writeUrlState(accountsSchema, { ...state, provider: filters.provider }, new URLSearchParams(location.search)).toString() : "";
 
   const sections = { login: data.login, limits: data.limits };
-  const view: ViewProps = { model, filters, sections, poolState: data.pool, autoReset: data.autoReset, search };
+  const view: ViewProps = { model, filters, sections, poolState: data.pool, autoReset: data.autoReset, autoResetPending: data.autoResetPending, search };
   // Closing a pool replaces its entry, so Back from the Pools list returns to the page that linked it (a Gateway app).
   const closeDetail = () => navigate({ pathname: IDENTITIES_PATH, search }, { replace: route.kind === "pool" });
   const pageView = viewBehindDetail(route, state.view);
@@ -126,19 +126,21 @@ export function IdentitiesPage() {
           {unknownProvider ? <Navigate to={{ pathname: location.pathname, search: correctedSearch ? `?${correctedSearch}` : "" }} replace /> : null}
           <PageHeader
             title="Identities"
+            reserveUpdated
             description="Login, limits and renewal of every identity, per provider, per identity or per pool. The server caches upstream fetches for 45 seconds. Refresh reads the provider again."
             updatedAt={data.updatedAt}
             actions={
               <div className="flex items-center gap-2">
-                {gatewayRegistries.length > 0 ? (
-                  <Button size="sm" onClick={() => setAdding(true)}>
+                {/* Until every read has answered the button holds its place (disabled). Its arrival changed the wrap of the header row: the filter bar moved 24 px on a phone. */}
+                {gatewayRegistries.length > 0 || !data.settled ? (
+                  <Button size="sm" disabled={gatewayRegistries.length === 0} onClick={() => setAdding(true)}>
                     <Plus aria-hidden />
                     Add identity
                   </Button>
                 ) : null}
                 <Button
                   size="sm"
-                  variant={gatewayRegistries.length > 0 ? "outline" : "default"}
+                  variant={gatewayRegistries.length > 0 || !data.settled ? "outline" : "default"}
                   disabled={wrappedTools.length === 0}
                   onClick={() => setCreating(true)}
                 >

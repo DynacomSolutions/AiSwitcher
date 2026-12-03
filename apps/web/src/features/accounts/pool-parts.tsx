@@ -6,6 +6,7 @@ import { ResetCountdown } from "@/components/reset-countdown";
 import { ResetLogLink } from "@/components/reset-log-link";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import { rememberedHeight, useRememberHeight } from "@/lib/remembered-height";
 import { Skeleton } from "@/components/ui/skeleton";
 import { accountPath, poolPath } from "@/features/accounts/paths";
 import type { PoolModel, SectionState } from "@/features/accounts/model";
@@ -47,6 +48,23 @@ function TotalBlock({ title, total }: { title: string; total: PeriodTotal }) {
   );
 }
 
+/** The frame of a pooled figure while the usage read is pending: the same four lines as `TotalBlock`, so the figures arrive in place. */
+function TotalBlockSkeleton() {
+  return (
+    <div className="space-y-1" aria-hidden>
+      <Skeleton className="h-4 w-16" />
+      <Skeleton className="h-7 w-32" />
+      <Skeleton className="h-5 w-20" />
+      <Skeleton className="h-4 w-44 max-w-full" />
+    </div>
+  );
+}
+
+/** The usage grid height of a pool with no partial warning: caption, figure, cost and source line of `TotalBlock`, with their gaps. */
+const USAGE_GRID_DEFAULT_PX = 90;
+/** The pooled limit windows of a typical pool: a caption and two windows. */
+const POOL_SUMMARY_DEFAULT_PX = USAGE_GRID_DEFAULT_PX + 16 + 96;
+
 function memberTokens(p: MemberPeriod): string {
   if ("missing" in p.native || "missing" in p.gateway) {
     const known = ("missing" in p.native ? 0 : p.native.tokens) + ("missing" in p.gateway ? 0 : p.gateway.tokens);
@@ -56,11 +74,17 @@ function memberTokens(p: MemberPeriod): string {
 }
 
 /** The control for a pool of a provider with a reset API, or nothing for a provider without one (no reset line for a type the provider lacks). */
-export function PoolAutoReset({ pool }: { pool: PoolModel }) {
+export function PoolAutoReset({ pool, pending = false }: { pool: PoolModel; pending?: boolean }) {
   const view = pool.autoResetView;
+  const remember = useRememberHeight(`auto-reset:${pool.key}`);
+  if (pending && !view) {
+    // The setting has not answered. A visit that saw the control before holds its height, so the answer moves nothing below it.
+    const px = rememberedHeight(`auto-reset:${pool.key}`, 0);
+    return px > 0 ? <div data-slot="auto-reset-pending" aria-hidden style={{ height: px }} /> : null;
+  }
   if (!view) return null;
   if (!view.supported) return null;
-  return pool.autoReset ? <AutoResetControl provider={view.provider} setting={pool.autoReset} /> : null;
+  return pool.autoReset ? <div ref={remember}><AutoResetControl provider={view.provider} setting={pool.autoReset} /></div> : null;
 }
 
 /** The title row of a pool: a link to its detail, the provider, the member count and the active member. */
@@ -81,32 +105,36 @@ export function PoolTitle({ pool, search, link = true }: { pool: PoolModel; sear
 /** Pooled usage (today, 7 days) and pooled limit windows. Its own loading state: the figures need the usage and limits reads. */
 export function PoolSummaryBlock({ pool, state }: { pool: PoolModel; state: SectionState }) {
   const summary = pool.summary;
+  const rememberSummary = useRememberHeight(`pool-summary:${pool.key}`);
+  const rememberUsage = useRememberHeight(`pool-usage:${pool.key}`);
+  const usageHeight = rememberedHeight(`pool-usage:${pool.key}`, USAGE_GRID_DEFAULT_PX);
   if (!summary) {
     if (state === "error") return <p className="text-meta text-muted-foreground">Pool usage could not be loaded.</p>;
     // The reads have answered and the pool has no usage row (a pool that only the automatic reset setting names).
     if (state === "ready") return <p className="text-meta text-muted-foreground" data-slot="pool-summary-none">No usage figures for this pool.</p>;
+    // The frame has the height of the loaded block (the last visit's reading, else a pool with two windows and no partial warning).
     return (
-      <div className="space-y-2" aria-busy="true" data-slot="pool-summary-loading">
-        <div className="grid grid-cols-2 gap-4">
-          <Skeleton className="h-24" />
-          <Skeleton className="h-24" />
+      <div className="flex flex-col gap-4" aria-busy="true" data-slot="pool-summary-loading" style={{ height: rememberedHeight(`pool-summary:${pool.key}`, POOL_SUMMARY_DEFAULT_PX) }}>
+        <div className="grid shrink-0 grid-cols-2 gap-4" style={{ height: usageHeight }}>
+          <TotalBlockSkeleton />
+          <TotalBlockSkeleton />
         </div>
-        <Skeleton className="h-10" />
+        <Skeleton className="min-h-0 grow" />
       </div>
     );
   }
   const sessionNote = sessionLimitNote(summary);
   return (
-    <div className="space-y-4" data-slot="pool-summary">
+    <div className="space-y-4" data-slot="pool-summary" ref={rememberSummary}>
       {pool.usageReady ? (
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-2 gap-4" ref={rememberUsage}>
           <TotalBlock title="Today" total={summary.today} />
           <TotalBlock title="Last 7 days" total={summary.week} />
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-4" aria-busy="true" data-slot="pool-usage-loading">
-          <Skeleton className="h-24" />
-          <Skeleton className="h-24" />
+        <div className="grid grid-cols-2 gap-4 overflow-hidden" aria-busy="true" data-slot="pool-usage-loading" style={{ height: usageHeight }}>
+          <TotalBlockSkeleton />
+          <TotalBlockSkeleton />
         </div>
       )}
       {summary.windows.length > 0 || sessionNote ? (
