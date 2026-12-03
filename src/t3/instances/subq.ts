@@ -1,6 +1,7 @@
 // The T3 Code instance of a SubQ account or pool (`t3-subq-<x>`). T3 Code has no SubQ driver, but SubQ is OpenAI-compatible and the
-// gateway serves it as an OpenAI-style app, so the instance is the OpenCode ACP agent (`agentId: "opencode"`) with a folder `opencode.json`
-// whose one provider names the gateway app. The same entry runs on a host and in a pod. It holds only the gateway app token, never a SubQ key.
+// gateway serves it as an OpenAI-style app, so the instance is a local OpenCode ACP entry (`source: "local"`, `commandArgs: ["acp"]`,
+// no `agentId`) with a folder `opencode.json` whose one provider names the gateway app. The same entry runs on a host and in a pod.
+// It holds only the gateway app token, never a SubQ key.
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);

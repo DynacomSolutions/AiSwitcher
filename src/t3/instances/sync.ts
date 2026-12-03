@@ -54,7 +54,7 @@ export interface SyncT3InstancesOptions {
   fetch?: typeof fetch;
   /** Where T3 reads the Gemini limits (the `http` usage limit source, quota-source.ts). Without it the sync leaves `usageLimitSources` alone. */
   quotaSource?: GeminiQuotaSource;
-  /** Keep existing instances, except for managed Gemini launch repairs and the earlier Z.AI migration. */
+  /** Keep existing instances, except for managed Gemini launch repairs, the earlier Z.AI migration, and legacy registry SubQ entries. */
   onlyMissing?: boolean;
   check?: boolean;
   /** Scoped token writes share the rollback boundary of the settings publication. */
@@ -179,7 +179,7 @@ async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   const gemini = p.kind === "acp-gemini" || p.kind === "antigravity";
-  if (!gemini && c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
+  if (!gemini && c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id])) && !(p.kind === "opencode-subq" && isLegacySubqEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
   // The ZCode CLI speaks Anthropic messages (`anthropic-messages`) and the gateway forwards by app style, so the instance
   // needs an anthropic-style app. With only an OpenAI-style zai app in the list the instance stays as it is.
   if (p.kind === "acp-zai" && p.style !== "anthropic") return { id: p.id, status: "skipped", detail: `app ${p.app} is ${p.style} style; the Z.AI ACP instance needs an anthropic-style app, so the instance is unchanged` };
@@ -483,10 +483,18 @@ async function findZcodeBinary(c: Ctx, name: "zcode-acp" | "zcode"): Promise<str
   return undefined;
 }
 
+/** True for a SubQ entry of the earlier form: the shared `opencode` registry agent. */
+const isLegacySubqEntry = (entry: unknown): boolean => {
+  const cfg = obj(obj(entry)?.config);
+  return cfg?.source === "registry" || cfg?.agentId !== undefined;
+};
+
 /**
- * SubQ (host and pod alike): the OpenCode ACP agent, with a folder that holds `opencode.json` (one `subq` provider on the gateway app URL)
- * and the app token file. The usage driver is not used: SubQ publishes no limits, and the usage writer would add an OpenCode Go login.
- * The token comes from `tokenFor` (a pod: the gateway instance-token route) or the host token source, and goes to the 0600 file only.
+ * SubQ (host and pod alike): a local OpenCode ACP entry (`source: "local"`, `commandArgs: ["acp"]`, no `agentId`) with a folder that holds
+ * `opencode.json` (one `subq` provider on the gateway app URL) and the app token file. Using `source: "local"` prevents T3 Code from sharing
+ * the `opencode` registry model cache between `t3-subq-*` and `t3-opencode-*`. The usage driver is not used: SubQ publishes no limits, and the
+ * usage writer would add an OpenCode Go login. The token comes from `tokenFor` (a pod: the gateway instance-token route) or the host token
+ * source, and goes to the 0600 file only.
  */
 async function applyOpencodeSubq(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
   const folder = folderOf(c, p.id);
@@ -494,7 +502,8 @@ async function applyOpencodeSubq(c: Ctx, p: PlannedInstance, url: string, token:
   let existed = false;
   let changed = await putEntry(c, p.id, (existing) => {
     existed = existing !== undefined;
-    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...obj(existing?.config), source: "registry", agentId: "opencode", commandPath: c.bin("opencode") }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
+    const { agentId: _agentId, ...rest } = obj(existing?.config) ?? {};
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...rest, source: "local", commandPath: c.bin("opencode"), commandArgs: ["acp"] }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
   });
   const cfgPath = join(folder, "opencode.json");
   const text = subqOpencodeText(await fileText(cfgPath), url);
