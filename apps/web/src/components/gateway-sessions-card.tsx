@@ -18,6 +18,8 @@ import type { GatewaySessionRow, GatewaySessionsResponse } from "@/types/api";
 /** The gateway keeps at most this many days of the list the page asks for. */
 export const GATEWAY_MAX_DAYS = 30;
 const MAX_DAYS = GATEWAY_MAX_DAYS;
+/** The server rule text, held until the answer comes, so the description keeps its length and the card below does not move. */
+const ACTIVE_RULE = "gateway sessions active in the last 10 min";
 
 /** The rows the skeleton reserves. It matches the table frame: same header, same columns, so the data swaps in place. */
 const SKELETON_ROWS = 8;
@@ -101,7 +103,7 @@ export function GatewaySessionsCard({
           </span>
         </CardTitle>
         <CardDescription>
-          From the gateway session ledger, so agents in every pod are listed ({data?.rule ?? "gateway sessions"} are active).
+          From the gateway session ledger, so agents in every pod are listed ({data?.rule ?? ACTIVE_RULE} are active).
           {days > MAX_DAYS ? ` The list reaches back ${MAX_DAYS} days at most.` : ""}
         </CardDescription>
       </CardHeader>
@@ -119,7 +121,8 @@ export function GatewaySessionsCard({
           />
         ) : (
           <>
-            {note ? <p className="mb-2 text-xs text-muted-foreground">{note}</p> : null}
+            {/* One line is always reserved: the archive answers after the ledger, and its note must not push the table down. */}
+            <p className="mb-2 min-h-4 text-xs text-muted-foreground" data-slot="transcript-note">{note}</p>
             <TableFrame>
               {rows.map((s) => {
                 const ref = refs.get(s.sessionId) ?? null;
