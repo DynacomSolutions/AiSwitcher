@@ -276,8 +276,8 @@ function CompactRowExtras({ result }: { result: ToolLimitResult }) {
 /** The limit windows of a compact card: one bar each, plus active notes, overage, holds, reset credits and last claim when present. */
 function CompactLimits({ account, state, place }: { account: Account; state: SectionState; place: CardPlace }) {
   const key = `limits:${place}:${account.key}`;
-  // Only a card whose bars have all arrived is kept: an error line, a note instead of bars or a card still waiting for its read is not.
-  const settled = state === "ready" && account.limits.length > 0 && account.limits.every((r) => r.status !== "unavailable" && r.status !== "pending" && r.windows.length > 0);
+  // Remember any normal ready state (including zero-window accounts such as Bedrock without a budget), never error or transient unavailable/pending rows.
+  const settled = state === "ready" && account.limits.every((r) => r.status !== "unavailable" && r.status !== "pending");
   const remember = useRememberHeight(key, settled);
   if (state === "loading") return <CompactSkeleton name={key} />;
   const lines = visibleResetLines(account);
@@ -324,18 +324,24 @@ function CompactLimits({ account, state, place }: { account: Account; state: Sec
  * and the whole has the height of the last visit's loaded bars, else two windows.
  */
 function CompactSkeleton({ name }: { name?: string }) {
+  const height = name ? rememberedHeight(name, COMPACT_SKELETON_DEFAULT_PX) : COMPACT_SKELETON_DEFAULT_PX;
+  const singleLine = height < 40;
   return (
-    <div data-slot="limits-section" aria-busy="true" className="space-y-2" style={{ minHeight: name ? rememberedHeight(name, COMPACT_SKELETON_DEFAULT_PX) : COMPACT_SKELETON_DEFAULT_PX }}>
-      {[0, 1].map((i) => (
-        <div key={i} className="space-y-1">
-          <div className="flex items-center gap-3 text-meta">
-            <span aria-hidden className="invisible w-0">0</span>
-            <Skeleton className="h-3.5 w-24" />
-            <Skeleton className="ml-auto h-3.5 w-16" />
+    <div data-slot="limits-section" aria-busy="true" className="space-y-2 overflow-hidden" style={{ height }}>
+      {singleLine ? (
+        <Skeleton className="h-4 w-32" />
+      ) : (
+        [0, 1].map((i) => (
+          <div key={i} className="space-y-1">
+            <div className="flex items-center gap-3 text-meta">
+              <span aria-hidden className="invisible w-0">0</span>
+              <Skeleton className="h-3.5 w-24" />
+              <Skeleton className="ml-auto h-3.5 w-16" />
+            </div>
+            <Skeleton className="h-1.5 w-full" />
           </div>
-          <Skeleton className="h-1.5 w-full" />
-        </div>
-      ))}
+        ))
+      )}
     </div>
   );
 }
@@ -365,13 +371,23 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
   const authEntry = account.auth?.entry ?? null;
   const hasApiKeyAction = authEntry !== null && (supportsFix(authEntry, "subq-key") || supportsFix(authEntry, "zai-key") || supportsFix(authEntry, "bedrock-key"));
   const hasAccountWarning = Boolean(account.accountInfo?.mismatch || (account.accountInfo?.sharedWith?.length ?? 0) > 0);
+  // On narrow viewports (360/390 px), late badges (Cached/Unavailable) or login actions (Set API key / Log in) can wrap the header row.
+  // Remember the settled header height per place and width so repeat visits hold the header height while auth and limits load.
+  const headerKey = `card-header:${place}:${account.key}`;
+  const headerSettled = compact && sections.login === "ready" && sections.limits === "ready" && !account.auth?.error;
+  const rememberHeader = useRememberHeight(headerKey, headerSettled);
+  const headerMinHeight = compact && (sections.login === "loading" || sections.limits === "loading") ? rememberedHeight(headerKey, 0) : 0;
   const frame = (children: React.ReactNode) => embedded ? (
     <div data-key={account.key} data-slot="account-row" className={cn(compact ? "space-y-3 py-3 first:pt-0 last:pb-0" : "space-y-4 py-4 first:pt-0 last:pb-0", account.leftOut && "opacity-70")}>{children}</div>
   ) : (
     <Card data-key={account.key} data-variant={variant} className={cn(compact ? "gap-3 py-4" : "gap-4", account.leftOut && "opacity-70")}>{children}</Card>
   );
   return frame(<>
-      <CardHeader className={cn("space-y-0", embedded && "px-0")}>
+      <CardHeader
+        ref={compact ? rememberHeader : undefined}
+        style={headerMinHeight > 0 ? { minHeight: headerMinHeight } : undefined}
+        className={cn("space-y-0", embedded && "px-0")}
+      >
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 grow items-center gap-2">
             {embedded ? null : <ColourDot account={account} />}
