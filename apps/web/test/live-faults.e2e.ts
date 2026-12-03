@@ -283,7 +283,7 @@ describe("zero reset lines", () => {
         for (const re of NO_ZERO_LINE) expect(text, `${route} ${re}`).not.toMatch(re);
         // A real limit window keeps its own countdown.
         expect(text).toMatch(/\bin \d+[dhm]/);
-        if (route.endsWith("pools")) await shot(`d11-pools-no-credits-${width}.png`);
+        if (route.endsWith("pools")) await shot(`d11-pools-no-credit-line-${width}.png`);
       }, 60_000);
     }
     test(`the pool panel and an account detail show no zero reset line (${width}px)`, async () => {
