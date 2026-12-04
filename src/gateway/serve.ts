@@ -128,7 +128,7 @@ export interface GatewayOptions {
   sessionsRestore?: { token: string };
   /**
    * The t3-instances scope (instances-token.ts): the namespaces whose apps may hand a token to a T3 instance.
-   * Off when absent. AIS_GATEWAY_INSTANCES_NAMESPACES sets it in the CLI (default `dev`).
+   * Off when absent. AIS_GATEWAY_INSTANCES_NAMESPACES sets it in the CLI (default `dev` and `agents`).
    */
   instances?: { namespaces: readonly string[] };
 }

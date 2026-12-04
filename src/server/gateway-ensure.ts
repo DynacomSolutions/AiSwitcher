@@ -1,3 +1,4 @@
+import { DEFAULT_POOL_APPS_NAMESPACE } from "../gateway/instances-token.ts";
 import { accessSync, constants as fsConstants, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { userInfo } from "node:os";
@@ -285,8 +286,6 @@ const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity!
 /** The pool app name and the pin app name patterns of src/t3/instances/plan.ts. */
 export const poolAppName = (provider: string): string => `agents-${provider}`;
 
-/** Namespace of the automatic pool apps (`agents-<provider>`): agent pods read their Secret there. */
-export const DEFAULT_POOL_APPS_NAMESPACE = "agents";
 const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
 export const pinAppName = (provider: string, identity: string): string => `t3-${provider}-${identity}`;
 

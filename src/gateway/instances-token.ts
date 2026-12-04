@@ -33,3 +33,6 @@ export function instanceAppToken(adminToken: string, app: string, generation: nu
   const part = (label: string): Buffer => createHmac("sha256", adminToken).update(`${APP_CONTEXT}\n${app}\n${generation}\n${window}\n${label}`).digest();
   return tokenFromBytes(part("prefix"), part("secret"), INSTANCE_PREFIX_MARK);
 }
+
+/** Namespace of the automatic pool apps (`agents-<provider>`): agent pods read their Secret there, and the t3-instances scope covers it. */
+export const DEFAULT_POOL_APPS_NAMESPACE = "agents";

@@ -138,7 +138,9 @@ test("instances-token prints the derived scope token and refuses extra words", a
 
 test("the gateway namespaces come from the environment: default dev, empty turns the scope off", async () => {
   const { instancesFromEnv } = await import("../../src/cli/gateway/dispatch.ts");
-  expect(instancesFromEnv({})).toEqual({ namespaces: ["dev"] });
+  expect(instancesFromEnv({})).toEqual({ namespaces: ["dev", "agents"] });
   expect(instancesFromEnv({ AIS_GATEWAY_INSTANCES_NAMESPACES: "dev, stage" })).toEqual({ namespaces: ["dev", "stage"] });
+  // An explicit value replaces the default: `agents` is not added.
+  expect(instancesFromEnv({ AIS_GATEWAY_INSTANCES_NAMESPACES: "stage" })).toEqual({ namespaces: ["stage"] });
   expect(instancesFromEnv({ AIS_GATEWAY_INSTANCES_NAMESPACES: "" })).toBeUndefined();
 });
