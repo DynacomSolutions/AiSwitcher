@@ -310,7 +310,7 @@ export const api = {
   refreshKimiToken: (identity: string) =>
     request<unknown>("/api/auth/kimi-refresh", { method: "POST", body: { identity } }),
   startLogin: (tool: string, identity: string) =>
-    request<LoginStartResult>("/api/auth/login", { method: "POST", body: { tool, identity } }),
+    request<LoginStartResult>("/api/auth/login", { method: "POST", body: { tool, identity, redirectToConsole: true } }),
   getLoginFlows: () => request<LoginFlowsResponse>("/api/auth/flows"),
   getLoginFlow: (flowId: string) => request<LoginFlow>(`/api/auth/flows/${encodeURIComponent(flowId)}`),
   submitLoginFlow: (flowId: string, code: string) =>

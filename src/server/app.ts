@@ -73,6 +73,7 @@ import { favouritesStateDir, readSnapshots, renderSnapshots } from "../t3/favour
 import { renderReadinessMetrics } from "./limits-warm.ts";
 import type { ResetExpiryNotifier } from "./reset-expiry-push.ts";
 import { mountBrowserAuthorize, type BrowserAuthConfig } from "./browser-authorize.ts";
+import { consoleLoopbackCallbackUrl, mountOAuthCallback } from "./oauth-callback.ts";
 import { loadBrowserBindings, revokeBrowserBinding, type BrowserBindingsView } from "./browser-bindings.ts";
 
 import {
@@ -377,6 +378,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   // Extension sign-in page (outside /api: opened by launchWebAuthFlow, guarded by its own CSRF cookie).
   mountBrowserAuthorize(app, deps.browserAuth);
+  // OAuth provider callback (outside /api: top-level browser redirect, guarded by Host check and OAuth state).
+  mountOAuthCallback(app, {
+    port: deps.port,
+    allowedHosts: deps.allowedHosts,
+    geminiLogins: deps.geminiLogins,
+    loginFlows: deps.loginFlows,
+  });
 
   /* ----------------------------- widget panels ----------------------------- */
   // Read-only panel summaries for dashboards. Mounted after the guard above, so they need the same access as every other /api route.
@@ -917,7 +925,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const toolName = requireString(body.tool, "tool");
     if (toolName === "gemini") {
       if (!deps.geminiLogins) throw new HttpError(503, "Google One AI sign-in is not running");
-      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity")) });
+      const redirectUri = body.redirectToConsole === true ? consoleLoopbackCallbackUrl(c.req.header("Host"), deps.port) : undefined;
+      return c.json({ kind: "managed", flow: await deps.geminiLogins.start(requireString(body.identity, "identity"), redirectUri ? { redirectUri } : undefined) });
     }
     if (!(toolName in TOOL_CONFIGS)) throw new HttpError(404, `unknown tool "${toolName}"`);
     return c.json(
