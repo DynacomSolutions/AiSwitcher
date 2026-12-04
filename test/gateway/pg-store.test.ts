@@ -85,6 +85,10 @@ if (!url && process.env.CI && !optOut) {
       await sql`DROP TABLE IF EXISTS gateway_usage_tools_state CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_projects_daily CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage_projects_state CASCADE`;
+      await sql`DROP VIEW IF EXISTS ais_session_tree CASCADE`;
+      await sql`DROP TABLE IF EXISTS ais_session_path CASCADE`;
+      await sql`DROP TABLE IF EXISTS ais_session_part CASCADE`;
+      await sql`DROP TABLE IF EXISTS ais_session_file CASCADE`;
       // The continuous aggregate depends on the hypertable, so it goes first.
       await sql`DROP MATERIALIZED VIEW IF EXISTS gateway_usage_15m CASCADE`;
       await sql`DROP TABLE IF EXISTS gateway_usage CASCADE`;
@@ -1166,6 +1170,46 @@ if (!url && process.env.CI && !optOut) {
       const s = await fresh();
       expect(await s.rollupProjectsDaily(ZONE, { now: NOW })).toMatchObject({ chunks: 0, rolledThrough: null });
       expect(await s.usageProjectsDaily({}, ZONE)).toBeUndefined();
+    });
+
+    test("attributes empty-project requests from ais_session_file without double-counting or overriding X-AIS-Project", async () => {
+      const s = await fresh();
+      const head = "a".repeat(64);
+      const db = new SQL(url as string);
+      try {
+        await db.unsafe(
+          `INSERT INTO ais_session_file (node, root, rel_path, generation, kind, origin, session_ref, project, cwd, head_sha256, updated_at)
+           VALUES
+             ('n1', 'r1', 'p1.jsonl', 0, 'claude', 'pod', 'sess-explicit-01', 'Acme/Other', NULL, $1, now()),
+             ('n1', 'r1', 'p2.jsonl', 0, 'claude', 'pod', 'sess-pooled-0001', 'Acme/Widget', NULL, $1, now()),
+             ('n1', 'r1', 'p2.jsonl', 1, 'claude', 'pod', 'sess-pooled-0001', NULL, NULL, $1, now()),
+             ('n1', 'r1', 'p3.jsonl', 0, 'codex', 'pod', 'sess-cwd-only-01', NULL, '/srv/repositories/.worktrees/Org-A/task-9/Repo-X/src', $1, now()),
+             ('n1', 'r1', 'p4.jsonl', 0, 'claude', 'pod', 'sess-invalid-001', '.hidden/bad', '/var/work/scratch', $1, now())`,
+          [head],
+        );
+      } finally {
+        await db.close();
+      }
+      const rows: UsageRow[] = [
+        { ...base, ts: at(1, 3), identity: "m1", model: "ma", sessionKey: "sess-explicit-01", project: "acme/explicit", inputTokens: 100, outputTokens: 5, estCostUsd: 2 },
+        { ...base, ts: at(1, 4), identity: "m1", model: "ma", sessionKey: "sess-pooled-0001", inputTokens: 40, outputTokens: 5, estCostUsd: 0.4 },
+        { ...base, ts: at(1, 5), identity: "m2", model: "ma", sessionKey: "sess-pooled-0001", inputTokens: 60, outputTokens: 5, estCostUsd: 0.6 },
+        { ...base, provider: "codex", ts: at(1, 6), identity: "m1", model: "mb", sessionKey: "sess-cwd-only-01", inputTokens: 25, outputTokens: 5, estCostUsd: 0.25 },
+        { ...base, ts: at(1, 7), identity: "m1", model: "ma", sessionKey: "sess-invalid-001", inputTokens: 15, outputTokens: 5, estCostUsd: 0.15 },
+      ];
+      await s.appendUsage(rows);
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const view = (await s.usageProjectsDaily({}, ZONE))!;
+      const find = (provider: string, identity: string, project: string) =>
+        view.rows.find((r) => r.provider === provider && r.identity === identity && r.project === project);
+      expect(find("claude", "m1", "acme/explicit")).toMatchObject({ requests: 1, inputTokens: 100, estCostUsd: 2 });
+      expect(find("claude", "m1", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 40, estCostUsd: 0.4 });
+      expect(find("claude", "m2", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 60, estCostUsd: 0.6 });
+      expect(find("codex", "m1", "org-a/repo-x")).toMatchObject({ requests: 1, inputTokens: 25, estCostUsd: 0.25 });
+      expect(find("claude", "m1", "")).toMatchObject({ requests: 1, inputTokens: 15, estCostUsd: 0.15 });
+      expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(rows.length);
+      expect(view.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(240);
+      expect(view.projectDataFrom).toBe(at(1).slice(0, 10));
     });
   });
 

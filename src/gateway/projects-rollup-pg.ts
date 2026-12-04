@@ -1,4 +1,6 @@
 import type { SQL } from "bun";
+import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
@@ -7,7 +9,13 @@ import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools
  * (serve.ts). It follows the same rules as `tools-rollup-pg.ts` and nothing else: rows and state keyed by ZONE, whole days recomputed and
  * replaced in one transaction, a pass that loses the advisory lock reports `skipped` (the caller runs it again), a statement and a lock timeout
  * on every chunk, and a zone that is served only while complete (else the newest complete zone, so history never looks empty).
- * Only served requests (`status = 'ok'`) count. Old rows have no project and fall under the empty project.
+ *
+ * Attribution priority for each served request (`status = 'ok'`):
+ *  1. `gateway_usage.project` from `X-AIS-Project` when present.
+ *  2. The session's `project` (or normalised `cwd`) from `ais_session_file`, joined by `(kind = provider, session_ref = session_key)` on the
+ *     newest generation that holds a project or cwd. This attributes traffic that calls the gateway without wrapper shims (such as T3 Code
+ *     threads) while keeping token and request totals exact and without double-counting.
+ *  3. The empty project `''` when neither source has a valid `org/repo` label.
  */
 
 export const PROJECTS_ROLLUP_TRAIL_DAYS = 1;
@@ -57,6 +65,74 @@ export function isStatementTimeout(err: unknown): boolean {
   return e?.code === "57014" || e?.errno === "57014" || /statement timeout/iu.test(String(e?.message ?? ""));
 }
 
+/** Normalises a session's stored `project` or `cwd` into a valid lower-case `org/repo` label, or undefined. */
+export function projectLabelFromSession(project: string | null | undefined, cwd?: string | null): string | undefined {
+  const raw = project && project.trim() !== "" ? project : projectFromCwd(cwd);
+  return validProjectLabel(raw);
+}
+
+/**
+ * Chunk rollup statement for `[fromDay, toDay)`.
+ * `missing_keys` narrows the `ais_session_file` lookup to distinct `(provider, session_key)` pairs in this chunk that lack `X-AIS-Project`.
+ * Each pair does one index lookup on `ais_session_file_session_generation (kind, session_ref, generation)` and normalises `project` or `cwd`
+ * to the same lower-case 2-to-3 segment shape as `validProjectLabel`. `top` keeps the busiest projects of each provider, account and day.
+ */
+export const PROJECTS_ROLLUP_INSERT_SQL = `INSERT INTO gateway_usage_projects_daily
+  (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
+WITH raw_base AS (
+  SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(client, '') AS client,
+         NULLIF(project, '') AS project, NULLIF(session_key, '') AS session_key,
+         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
+  FROM gateway_usage
+  WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok'
+), missing_keys AS (
+  SELECT DISTINCT provider, session_key
+  FROM raw_base
+  WHERE project IS NULL AND session_key IS NOT NULL
+), session_projects AS (
+  SELECT k.provider, k.session_key, s.project
+  FROM missing_keys k
+  JOIN LATERAL (
+    SELECT lower(trim(raw_proj)) AS project
+    FROM (
+      SELECT COALESCE(
+        NULLIF(trim(f.project), ''),
+        CASE
+          WHEN f.cwd ~ '/\\.worktrees/[^/]+/[^/]+/[^/]+' THEN
+            regexp_replace(f.cwd, '^.*/\\.worktrees/([^/]+)/[^/]+/([^/]+)(/.*)?$', '\\1/\\2')
+          WHEN f.cwd ~ '/repositories/[^./][^/]*/[^/]+' THEN
+            regexp_replace(f.cwd, '^.*/repositories/([^./][^/]*)/([^/]+)(/.*)?$', '\\1/\\2')
+          ELSE NULL
+        END
+      ) AS raw_proj
+      FROM ais_session_file f
+      WHERE f.kind = k.provider AND f.session_ref = k.session_key
+        AND (f.project IS NOT NULL OR f.cwd IS NOT NULL)
+      ORDER BY f.generation DESC
+      LIMIT 1
+    ) newest
+    WHERE raw_proj IS NOT NULL
+      AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99}){1,2}$'
+  ) s ON true
+), base AS (
+  SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, '') AS project,
+         r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
+  FROM raw_base r
+  LEFT JOIN session_projects sp ON r.project IS NULL AND sp.provider = r.provider AND sp.session_key = r.session_key
+), top AS (
+  SELECT day, provider, identity, project FROM (
+    SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
+    FROM base WHERE project <> '' GROUP BY day, provider, identity, project
+  ) ranked WHERE rn <= $4::int
+)
+SELECT $1::text, b.day, b.provider, b.identity, b.client, COALESCE(t.project, ''),
+  COUNT(*), COALESCE(SUM(b.input_tokens), 0), COALESCE(SUM(b.output_tokens), 0), COALESCE(SUM(b.cache_read_tokens), 0), COALESCE(SUM(b.cache_write_tokens), 0),
+  COALESCE(SUM(b.est_cost_usd), 0),
+  COUNT(*) FILTER (WHERE b.est_cost_usd IS NULL AND (COALESCE(b.input_tokens, 0) + COALESCE(b.output_tokens, 0) + COALESCE(b.cache_read_tokens, 0) + COALESCE(b.cache_write_tokens, 0)) > 0),
+  MAX(b.ts)
+FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
+GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`;
+
 /** Writes the rows of [fromDay, toDay) for one zone and moves its position, in one transaction. False when another replica holds the lock. */
 async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, statementMs: number, lockMs: number, maxProjects: number): Promise<boolean> {
   return await sql.begin(async (tx) => {
@@ -66,30 +142,7 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
     if (got[0]?.got !== true) return false;
     await tx`SELECT zone FROM gateway_usage_projects_state WHERE zone = ${zone} FOR UPDATE`;
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
-    // `top` keeps the busiest projects of each provider, account and day; the others fall under the empty project.
-    await tx.unsafe(
-      `INSERT INTO gateway_usage_projects_daily
-         (zone, day, provider, identity, client, project, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, unpriced_requests, last_ts)
-       WITH base AS (
-         SELECT (ts AT TIME ZONE $1::text)::date AS day, provider, identity, COALESCE(client, '') AS client, COALESCE(project, '') AS project,
-                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts
-         FROM gateway_usage
-         WHERE ts >= ($2::date)::timestamp AT TIME ZONE $1::text AND ts < ($3::date)::timestamp AT TIME ZONE $1::text AND status = 'ok'
-       ), top AS (
-         SELECT day, provider, identity, project FROM (
-           SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
-           FROM base WHERE project <> '' GROUP BY day, provider, identity, project
-         ) ranked WHERE rn <= $4::int
-       )
-       SELECT $1::text, b.day, b.provider, b.identity, b.client, COALESCE(t.project, ''),
-         COUNT(*), COALESCE(SUM(b.input_tokens), 0), COALESCE(SUM(b.output_tokens), 0), COALESCE(SUM(b.cache_read_tokens), 0), COALESCE(SUM(b.cache_write_tokens), 0),
-         COALESCE(SUM(b.est_cost_usd), 0),
-         COUNT(*) FILTER (WHERE b.est_cost_usd IS NULL AND (COALESCE(b.input_tokens, 0) + COALESCE(b.output_tokens, 0) + COALESCE(b.cache_read_tokens, 0) + COALESCE(b.cache_write_tokens, 0)) > 0),
-         MAX(b.ts)
-       FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
-       GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`,
-      [zone, fromDay, toDay, maxProjects],
-    );
+    await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, maxProjects]);
     // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.
     const first = (await tx`SELECT to_char(min(day), 'YYYY-MM-DD') AS day FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date AND project <> ''`)[0] as { day: string | null } | undefined;
     const projectDay = first?.day ?? null;

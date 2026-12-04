@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { SQL } from "bun";
-import { isStatementTimeout, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
+import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
 
 /**
  * A fake SQL client for a first backfill of a busy ledger: a chunk longer than `limitDays` ends with a statement timeout (SQLSTATE 57014).
@@ -50,4 +50,33 @@ test("isStatementTimeout reads the SQLSTATE and the message", () => {
   expect(isStatementTimeout(Object.assign(new Error("x"), { code: "57014" }))).toBe(true);
   expect(isStatementTimeout(new Error("canceling statement due to statement timeout"))).toBe(true);
   expect(isStatementTimeout(new Error("deadlock"))).toBe(false);
+});
+
+describe("session-based project attribution helpers", () => {
+  test("projectLabelFromSession normalises stored project or cwd to lower-case org/repo", () => {
+    expect(projectLabelFromSession("Acme/Widget", null)).toBe("acme/widget");
+    expect(projectLabelFromSession("  Group/Sub/Widget  ", "/srv/repositories/other/repo")).toBe("group/sub/widget");
+    expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/Org-A/task-1/Repo-X/src")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession("", "/srv/repositories/.worktrees/Org-A/.base/Repo-X")).toBe("org-a/repo-x");
+    expect(projectLabelFromSession(undefined, "/srv/repositories/Org-A/Repo-X")).toBe("org-a/repo-x");
+  });
+
+  test("projectLabelFromSession rejects invalid project shapes and non-repository folders", () => {
+    expect(projectLabelFromSession("single-segment", null)).toBeUndefined();
+    expect(projectLabelFromSession(".hidden/repo", null)).toBeUndefined();
+    expect(projectLabelFromSession("../etc/passwd", null)).toBeUndefined();
+    expect(projectLabelFromSession("a/b/c/d", null)).toBeUndefined();
+    expect(projectLabelFromSession(null, "/srv/repositories/.data/org-a/repo-x")).toBeUndefined();
+    expect(projectLabelFromSession(null, "/srv/repositories/.worktrees/org-a/task-1")).toBeUndefined();
+    expect(projectLabelFromSession(null, "/var/work/scratch")).toBeUndefined();
+    expect(projectLabelFromSession(null, null)).toBeUndefined();
+  });
+
+  test("PROJECTS_ROLLUP_INSERT_SQL preserves regex escapes and joins ais_session_file on distinct missing keys", () => {
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("FROM ais_session_file f");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("f.kind = k.provider AND f.session_ref = k.session_key");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'/\\.worktrees/[^/]+/[^/]+/[^/]+'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("'\\1/\\2'");
+    expect(PROJECTS_ROLLUP_INSERT_SQL).toContain("COALESCE(r.project, sp.project, '')");
+  });
 });
