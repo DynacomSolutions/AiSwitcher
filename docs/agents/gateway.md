@@ -129,70 +129,26 @@ Answers the gateway builds itself carry `x-ais-gateway-error: <reason>`, and the
 status 529 or `overloaded_error`: those belong to the provider. Answers that pass through from a provider carry
 `x-ais-gateway-upstream: <provider>`.
 
-Claude Code in API-key mode (the gateway token via `apiKeyHelper`) retries a 429 only when `retry-after` is
-60 s or less; a longer wait ends the request with `Request rejected (429)`.
-
-### Full pool hold (pool apps, claude)
-
-Facts from the Claude Code 2.1.159 bundle (read only): the client retries a failed request at most 10 times
-(`CLAUDE_CODE_MAX_RETRIES`). It waits the `retry-after` value, and when that value is over 60 s it throws
-`retry_after_too_long` and ends the request. Its persistent retry mode (`CLAUDE_CODE_RETRY_WATCHDOG`) is off by default.
-So a plain 429 cannot keep a worker alive through a pool that stays full for hours (the stops of 24 Nov 2026).
+### Full Claude pools and short holds
 
 No custom "members held" error (owner rule, 2 Dec 2026). The gateway never answers with a message that says a pool member is
 "held" or "briefly held" (the old `pool_members_held` reason). A member that meets a rate limit is skipped and the next eligible
 member gets the request. When no member can serve it:
 - A member answered with a 429 in this request, a member would be free if the short holds were ignored, and none of the pool is
-  quota-exhausted: the provider's own 429 reaches the client as it is (Codex and other pools). A Gemini pool answers with the
-  standard rate limit text and the real reset, because a soft refusal can carry a quota body that the gateway downgraded. A Claude
-  pool gets the same generic `rate` answer as below, because the full-pool hold (`holdOrCap`) replays from any 429.
+  quota-exhausted: the provider's own 429 reaches the client as it is (Claude, Codex and other pools). A Gemini pool answers with
+  the standard rate limit text and the real reset, because a soft refusal can carry a quota body that the gateway downgraded.
 - The pool was refused before any upstream call, and a member would be free if the short holds were ignored: the generic limit
   answer (`genericLimitResponse` with kind `rate`) for every provider, with the real end of the hold as its reset, plus
   `retry-after`. The gateway never builds a provider-native usage answer for a short hold (no `five_hour` claim, no
   `5h-utilization`, no `usage_limit_reached`), because a short hold is not a usage limit. The text keeps the form
   `You've hit your rate limit (...). Resets at <ISO>.` that clients and the ACP relay read.
 
-Design: the gateway holds the request, it does not answer 429. A pool app (never a pinned app) whose claude request wants
-a stream, has a buffered body (up to the 32 MiB replay cap) and meets a full pool with a wait over 55 s gets
-`200 text/event-stream` at once. That ends the client's 10 minute header timeout. The gateway sends an SSE `ping` every
-15 s, so the client's stream idle watchdog stays quiet. Every 30 s it sends the buffered request through the proxy again
-(same app, same token, same selection and failover). When a member has room, the answer of that replay is the rest of the
-stream. Every 429 that the gateway would return to a streamed claude pool request counts as a full pool: the
-out-of-capacity answer, a provider 429 passed through, and a replay that meets a provider 429. A replay that meets such a
-429 waits. A replay that fails for another reason ends the stream with an SSE `error` event in the provider's shape,
-which the client reads as a normal API error. Upstream calls stay bounded: a member that quota held is probed at most
-once per 5 min per replica, so the calls do not grow with the number of held requests.
-The served answer sends its `request-id` and `anthropic-ratelimit-unified-*` values as one SSE comment line
-(`: ais-replay ...`), because the 200 headers went out when the hold began. The client does not see them as headers.
-
-- Time limit: 6 h (`AIS_GATEWAY_POOL_HOLD_MAX_S`). After it the stream ends with the `rate_limit_error` event that carries
-  the reset text, so T3 Code can still snooze the thread until the reset.
-- Limits per replica: 200 held requests (`AIS_GATEWAY_POOL_HOLD_MAX_REQUESTS`) and 256 MiB of held bodies
-  (`AIS_GATEWAY_POOL_HOLD_MAX_BODY_MB`). A request over a limit gets the plain 429. Check and ping steps:
-  `AIS_GATEWAY_POOL_HOLD_CHECK_S`, `AIS_GATEWAY_POOL_HOLD_PING_S`.
-- Other full-pool answers (not streamed, over the replay cap, or a hold over its limit) keep the native 429 shape, but
-  `retry-after` is capped at 55 s, so the client retries (up to 10 times) instead of ending the request.
-  A non-streamed request against a full pool gets `retry-after: 55`. The client retries for about 9 minutes, then it
-  fails. The snooze text of the limit answer reaches the client only after these retries.
-- A served stream keeps its body in the held-bytes count until the stream ends, because the request body stays in memory
-  while the stream runs. The 256 MiB cap therefore holds when many holds are served at once.
-- Unknown reset (the 300 s default) is held the same way: the hold looks at the pool, not at the reset text.
-- Pod drain: a held request is not an in-flight upstream call. On SIGTERM the process aborts one drain signal. Every hold
-  ends at once with a socket reset before any message event (`controller.error()`, `ECONNRESET` in a Bun client), and it
-  aborts a replay that has not answered yet. Claude Code retries a reset as a stream, up to 2 times. An SSE `error` event
-  before `message_start` is wrong here: the client then resends the request without streaming, and a request that is not
-  streamed is never held. The router sends the retry to a pod that is ready. The old pod stops accepting and has nothing
-  held, so the drain waits only for real streams. A request already served after its wait is a normal stream and finishes.
-  Check the reset live through Envoy after the first release.
-- Client setting: `CLAUDE_ENABLE_STREAM_WATCHDOG` must stay off (unset) for apps that use held requests. The watchdog
-  counts only message events, not `ping`, so it would abort a healthy hold.
-- Ledger: a held request writes no row while it waits and no rejection metric. It writes one row when the hold ends:
-  the real final status when served, `rejected` 429 on timeout, `client_aborted` 499 when the client leaves, `rejected`
-  503 on drain.
-- A client that leaves ends its hold and frees its slot and its bytes. The held request holds no upstream connection and
-  no body budget, only its buffered body.
-- Metrics: `ais_gateway_pool_holds_total{app,event}` with events `held`, `served`, `failed`, `timeout`, `drained`,
-  `cancelled`. Code: `src/gateway/pool-hold.ts`; tests: `test/gateway/pool-hold.test.ts`.
+Owner rule: the gateway is a proxy, not a harness. Full Claude pools do not open a synthetic `200 text/event-stream` hold stream
+and do not cap `retry-after` at 55 s. When every eligible Claude pool member is at its reserve or quota limit, the gateway returns
+HTTP `429` in Anthropic's native limit shape (`anthropicLimitResponse` with `anthropic-ratelimit-unified-*` headers, the real
+`retry-after` in seconds, and `You've hit your ... limit (...). Resets at <ISO>Z.`). Claude Code and T3 Code read the reset time
+and resume at reset, just like other pools. Pool member switching and retry on another member with headroom stay active.
+Tests: `test/gateway/pool-hold.test.ts`.
 
 ### Pool headroom metric
 
@@ -1590,7 +1546,6 @@ The gateway spends a reset only when all of these are true:
   The member is kept and its holds are released before any stop check, so a drain or the deadline right after the restore starts no wait.
   A replay that is a proven quota refusal is the exception: a 402, a 429 that proves the quota, or a usage-limit event in a passing stream. For Claude the 429 headers prove it (`provesSubscriptionExhaustion`). For other providers a bounded read of the body proves it (a usage-limit error). The gateway holds that member again, `recover` returns nothing, and the 5 min wait starts as after a failed renewal. A proven Codex 429 gets the long hold until the `resets_at` time of its body, as a first proven quota 429 does (without that time, the 5 min default). A Claude 429 holds until its reset header. A 402 on the replay sets no hold, because `holdQuota` sets none for a 402 without the exhaustion marker. Only the 5 min wait starts. Otherwise each request could cost a send, usage reads and a replay until a hold formed.
   A short rate-limit 429 on the replay (no `rejected` status for Claude, no usage-limit body for Codex) proves nothing about the quota. `recover` returns the restored member, no hold is set and no wait starts.
-  Media repair cannot change this probe. Only kimi is `mediaAware`, and kimi has no auto-reset, so no test can reach that path.
   Inside the wait, the client gets the gateway's own full-pool answer.
   A changed reset time, or a provider answer below 400, ends the wait at once.
 - A live usage read of every routed member proves a full weekly window with no paid headroom. Codex names it `week` and Claude names it `seven-day`.
@@ -1672,28 +1627,15 @@ An inventory refresh, natural reset or change in usage does not clear this guard
 
 ### Kimi uploads the provider marked as failed (`src/gateway/media-recovery.ts`)
 
-kimi-code uploads every image and video to Kimi's file service (`POST /v1/files`) and sends the returned id in the chat
+kimi-code uploads each image and video to Kimi's file service (`POST /v1/files`) and sends the returned id in the chat
 request as `ms://<id>`, caching the id on disk. Kimi answers some uploads `200` with `"status":"error"` (measured 18 Nov
 2026: `image moderation unavailable` for images with a side under about 16 px, `parsing failed` for bytes it cannot read).
-kimi-code does not read `status`. Every chat request naming such a file is refused with `400 Invalid request Error`, and
-because the client replays its whole history each turn, the session fails for ever while its turns look complete
-(incident 18 Nov 2026, board 4.213). The same image is accepted when it is sent inline.
 
 - **Upload**: a 2xx answer to `POST [/v1]/files` whose body says `status: "error"` is answered `422` (OpenAI error shape,
   `upload rejected by provider: <status_details>`). kimi-code then sends the image inline and keeps no id. The request log
   shows `"reason":"upload_rejected"` with the provider's note.
-- **Chat**: when `POST [/v1]/chat/completions` is refused with 400 and its body names `ms://` files, each file (at
-  most 256, eight at a time, 15 s in all) is looked up with the member's login (`GET .../v1/files/<id>`). The parts whose
-  file is failed (`status: "error"`) are replaced by the text `[image removed: rejected by provider]` (or
-  `[video removed: ...]`) and the request is sent once more. The answer carries `x-ais-gateway-media-removed: <parts>`,
-  the log a `media_removed` line and `"reason":"media_removed"` on the request line, and
-  `ais_gateway_media_removed_total{app}` counts the parts.
-- An app pinned to one identity is also repaired when the refusal is 404 and the lookup says a file is gone. A pool app
-  is not: a file belongs to the account that uploaded it, so "not found" may only mean another member holds it.
-- Ids found bad are kept per replica (24 h, at most 2000), so later turns of the same conversation are repaired before
-  the first send. Another replica learns the id on its own first refusal.
-- Nothing else is touched: inline (`data:`) media, other providers, a refusal where every named file is usable, and a
-  lookup that fails or is unclear all leave the provider's answer as it is. A body over the replay limit is not repaired.
+- **Chat**: the gateway never rewrites `ms://` media parts in Kimi chat request bodies and never looks up or retries refused
+  chat requests. Upstream 4xx answers pass through to the client unchanged.
 
 A turn that still fails is silent in T3 Code: kimi-code's ACP server ends a failed turn with `stopReason: "end_turn"` and
 only logs the error (its own design note says ACP has no failed stop reason). Neither the gateway nor AIS can change

@@ -1730,7 +1730,7 @@ describe("native limit answers", () => {
     expect(res.headers.get("anthropic-ratelimit-unified-status")).toBe("rejected");
     expect(res.headers.get("anthropic-ratelimit-unified-reset")).toBe("1793622600");
     expect(res.headers.get("anthropic-ratelimit-unified-representative-claim")).toBe("five_hour");
-    expect(res.headers.get("retry-after")).toBe("55"); // capped for the client; the reset headers and the text keep the real reset
+    expect(res.headers.get("retry-after")).toBe("9000");
     const message = ((await res.clone().json()) as { error: { message: string } }).error.message;
     expect(message).toContain("(reset after 2h 30m 0s)");
     expect(message).toMatch(/^You\'ve hit your [^\n]*\blimit\b/);
@@ -3250,32 +3250,19 @@ describe("automatic Claude pool reset proxy", () => {
     expect(recoveries).toBe(0);
   });
 
-  test("a refused probe without a recovery releases the followers when the refusal is known, not when the leader ends", async () => {
+  test("a refused probe without a recovery releases the followers and starts the wait", async () => {
     const token = await addClaudePool();
     const answerProbe = Promise.withResolvers<void>();
     const probeSent = Promise.withResolvers<void>();
-    const thirdCall = Promise.withResolvers<void>();
-    const endReplay = Promise.withResolvers<void>();
     let recoveries = 0;
     deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
-    // A reading in the marginal age band makes the leader read its proof again after the refusal. The read finds room, so the
-    // leader sends the request once more and its replay stays open (the gate below): the leader's request does not end.
-    const marginal = (): PoolUsage => ({ ...fullWeek(), capturedAt: new Date(NOW.getTime() - 60_000).toISOString() });
-    usage.a = marginal();
-    usage.b = marginal();
-    deps.refreshUsage = async (_provider, id) => { usage[id] = live(10); };
-    let calls = 0;
+    usage.a = fullWeek();
+    usage.b = fullWeek();
     handler = async () => {
-      const n = ++calls;
-      if (n === 1) {
-        // A refusal of one model window is no reset case: no recovery runs for it.
-        probeSent.resolve();
-        await answerProbe.promise;
-        return exhausted("7d_oi");
-      }
-      if (n === 2) await endReplay.promise;
-      else thirdCall.resolve();
-      return new Response(anthropicJson, { headers: { "content-type": "application/json" } });
+      // A refusal of one model window is no reset case: no recovery runs for it.
+      probeSent.resolve();
+      await answerProbe.promise;
+      return exhausted("7d_oi");
     };
     const gateway = createGatewayApp(deps);
     const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
@@ -3287,19 +3274,15 @@ describe("automatic Claude pool reset proxy", () => {
       await followers.until(1);
       expect(seen).toHaveLength(1);
       answerProbe.resolve();
-      // One replay is held open at the provider. The other request must reach the provider while it is: the follower is
-      // released when the refusal is known, not when the leader's request ends.
-      await thirdCall.promise;
-      endReplay.resolve();
-      for (const answer of await Promise.all([leader, follower])) {
-        expect(answer.status).toBe(200);
-        await answer.arrayBuffer();
-      }
+      const [leaderRes, followerRes] = await Promise.all([leader, follower]);
+      expect(leaderRes.status).toBe(429);
+      expect(followerRes.status).toBe(429);
+      await Promise.all([leaderRes.arrayBuffer(), followerRes.arrayBuffer()]);
+      expect(seen).toHaveLength(1);
       expect(recoveries).toBe(0);
     } finally {
       followers.restore();
       answerProbe.resolve();
-      endReplay.resolve();
     }
   });
 
@@ -3543,14 +3526,15 @@ describe("short-hold answers of a pool (no custom hold text, no fabricated usage
     expect(text).not.toContain("held");
   };
 
-  test("Claude pool, every member answered a burst 429 in this request (after upstream): generic rate answer with the hold reset", async () => {
-    const { clock, run, who } = await claudePool();
+  test("Claude pool, every member answered a burst 429 in this request (after upstream): provider 429 reaches the client unchanged", async () => {
+    const { run, who } = await claudePool();
     handler = scoped429;
-    const startMs = clock.ms;
     const res = await run();
     const text = await res.text();
     expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]); // upstream was reached
-    expectGenericRate(res, text, startMs);
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("30");
+    expect(text).toBe('{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}');
   });
 
   test("Claude pool, every member still burst-held (before upstream): generic rate answer with the hold reset", async () => {

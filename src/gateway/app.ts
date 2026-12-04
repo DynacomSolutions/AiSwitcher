@@ -14,17 +14,16 @@ import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
-import { CLIENT_RETRY_AFTER_CAP_SECONDS, PoolHoldGate, confirmedPoolAnswers, fullPoolAnswers, heldReplays, heldStreamResponse, poolHoldFromEnv, visiblePoolErrors, wantsStream } from "./pool-hold.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
 import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
-import { badFiles, fileIds, filesBase, fileVerdict, isChatRequest, isUploadRequest, KnownBadFiles, MAX_FILE_CHECKS, MEDIA_REMOVED_HEADER, mediaAware, mentionedFileIds, rejectedUpload, withoutFiles, type FileVerdict } from "./media-recovery.ts";
+import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
 import type { ProviderAdapter, ProviderCredential, RequestRefusal } from "./providers/index.ts";
-import { claudeCompatibilityLimitMessage, fullWindowReset, geminiMemberAvailability, genericLimitResponse, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
+import { fullWindowReset, geminiMemberAvailability, genericLimitResponse, nativeLimitResponse, summariseLimit, type GeminiBlocker, type LimitCandidate } from "./native-limit.ts";
 import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
@@ -107,10 +106,8 @@ export interface GatewayDeps {
   sideCountHealth?(ok: boolean): void;
   /** Waits `ms` or until `signal` aborts; tests inject a fake clock. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
-  /** Aborts when the gateway stops: a request held for a full pool ends at once with a retryable error (pool-hold.ts). */
+  /** Aborts when the gateway stops, ending short waits and automatic reset probes early. */
   drainSignal?: AbortSignal;
-  /** Limits of the full-pool hold (pool-hold.ts). Defaults come from AIS_GATEWAY_POOL_HOLD_* variables. */
-  poolHold?: Partial<import("./pool-hold.ts").PoolHoldLimits>;
   /** Detects runaway sessions (runaway.ts). Detection only: it never blocks, slows or refuses a request. Absent in most tests. */
   runaway?: RunawayTracker;
   /** Optional metadata-only OTLP/HTTP span exporter (otel.ts). Absent when disabled (zero overhead). */
@@ -137,32 +134,7 @@ export const REPLAY_LIMIT_BYTES = 32 * 1024 * 1024;
 const AUTO_RESET_HOLD_MS = 25_000;
 /** Quota errors (403) are only inspected up to this size; the same bound holds for the error summary in the request log. */
 export const ERROR_PEEK_BYTES = 64 * 1024;
-/** Longest all file lookups for one refused request may take together (media-recovery.ts). */
-const FILE_CHECK_BUDGET_MS = 15_000;
-const MARGINAL_QUOTA_REFRESH_BUDGET_MS = 2_500;
-const MARGINAL_QUOTA_REFRESH_COOLDOWN_MS = 30_000;
-
-/** Waits for the real usage source, then reads its updated cache within a fixed request budget. */
-async function refreshMarginalUsage(deps: GatewayDeps, provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined> {
-  if (!deps.refreshUsage) return undefined;
-  const read = deps.refreshUsage(provider, identity).then(() => deps.usageFor(provider, identity));
-  return bounded(read, MARGINAL_QUOTA_REFRESH_BUDGET_MS, "pool quota refresh").catch(() => undefined);
-}
-
-/** Returns quota use from windows that have not reset. Expired windows never prove a current quota limit. */
-function quotaProofUtilisation(usage: PoolUsage, model: string | undefined, nowMs: number): number | undefined {
-  const scoped = usageForModel(usage, model);
-  if (!scoped) return undefined;
-  if (usage.windows?.length) {
-    const active = (scoped.windows ?? []).filter((window) => {
-      const reset = Date.parse(window.resetsAt ?? "");
-      return !Number.isFinite(reset) || reset > nowMs;
-    });
-    const values = active.flatMap((window) => Number.isFinite(window.utilization) ? [window.utilization] : []);
-    return values.length ? Math.max(...values) : undefined;
-  }
-  return typeof scoped.maxUtilization === "number" && Number.isFinite(scoped.maxUtilization) ? scoped.maxUtilization : undefined;
-}
+const CODEX_PROBE_WAIT_MS = 2_500;
 
 /** Headers a front proxy adds that identify the client or the path to it. */
 const PROXY_METADATA = new Set(["cdn-loop", "forwarded", "x-real-ip", "x-request-id", "x-client-ip", "true-client-ip"]);
@@ -535,8 +507,6 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const exhausted = new Map<string, number>();
   /** Provider-confirmed subscription exhaustion, keyed by member and (when needed) requested model scope. */
   const provenQuota = new Map<string, number>();
-  /** Coalesces marginal quota refreshes and limits retries after a failed or inconclusive refresh. */
-  const marginalQuotaRefreshes = new Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>();
   const resetCredits: ResetCreditsCache = {};
   const accountState = deps.accountState ?? newAccountState(deps.kvCache);
   const sideGate = new Gate(SIDE_COUNT_MAX_INFLIGHT);
@@ -549,7 +519,6 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const probes = new Map<string, number>();
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
-  const knownBad = new KnownBadFiles();
   const geminiState = deps.geminiState ?? new GeminiState(undefined, deps.kvCache);
   const geminiHoldSync = deps.holdShare && new HoldSync({
     provider: "gemini",
@@ -565,7 +534,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
         provenQuota.delete(h.key);
         holds.set(h.key, existing?.false429 ? { kind: "burst", long: false, false429: existing.false429 } : { kind: "burst", long: false });
       } else {
-        provenQuota.set(h.key, until); // the quick proven-quota answer of holdOrCap works on every replica
+        provenQuota.set(h.key, until);
         holds.delete(h.key);
         probes.set(h.key, deps.now().getTime() + QUOTA_PROBE_INTERVAL_MS); // another replica probes; this one waits its turn
       }
@@ -580,10 +549,8 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     },
     onError: (op) => deps.metrics.holdShareError?.(op),
   });
-  const holdGate = new PoolHoldGate({ ...poolHoldFromEnv(), ...deps.poolHold });
-  const hold: HoldCtl = { gate: holdGate, replay: (r) => handle(r) };
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, marginalQuotaRefreshes, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, knownBad, hold, geminiState, geminiQuotaChecks, geminiHoldSync)
+    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, geminiQuotaChecks, geminiHoldSync)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -603,7 +570,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, holdSync?: HoldSync): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, holdSync?: HoldSync): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -675,16 +642,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let toolErrors: number | undefined;
   /** True once an upload answer was read ahead (`peek`): its bytes reach the pump late, so it has no TTFB. */
   let peekedUpload = false;
-  /** True for a replay of a held request, and for a request that may be held: its 429 refusals write no row (see `startHold`). */
-  let quietRefusals = false;
   /** Route kind recorded on the ledger row. Defaults to "side" until the route is classified in `run`. */
   let routeKind: RouteKind = "side";
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
     if (recorded) return;
-    // A replay of a held request, and a request that is about to be held, write no refusal row: the hold writes one row when it ends.
-    if (quietRefusals && status === "rejected" && httpStatus === 429) return;
     recorded = true;
     const latencyMs = Math.round(performance.now() - started);
     const c = counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -1424,128 +1387,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       throw err;
     }
   };
-  /** Claude pool traffic is the only traffic the full-pool hold covers. A side route and a pinned app keep their own answers. */
-  const claudePool = app.target.kind === "pool" && app.provider === "claude" && !side;
-  /** This request is a replay of a held request: it never starts a second hold and writes no refusal row. */
-  const replaying = heldReplays.has(req);
-  /** True when this request is a streamed request that a hold could keep (the replica cap is checked when it starts). */
-  const holdable = (): boolean => claudePool && !replaying && body.kind === "buffered" && !req.signal.aborted && !deps.drainSignal?.aborted && wantsStream(body.bytes);
-  /** Answers that are a started hold, so the caller does not count them as refusals. */
-  const heldMarks = new WeakSet<Response>();
-  /**
-   * Holds the streamed request open (pool-hold.ts) in place of the 429 that the client would get, and returns the held
-   * answer. Returns undefined when it cannot be held. The ledger gets one row when the hold ends without an answer.
-   */
-  const startHold = (limitText: string, reason: string): Response | undefined => {
-    if (!holdable() || body.kind !== "buffered") return undefined;
-    const bytes = body.bytes;
-    if (!hold.gate.tryEnter(bytes.length)) return undefined;
-    req.signal.removeEventListener("abort", onAbort);
-    log(JSON.stringify({ event: "pool_hold", app: app.name, provider: app.provider, ...(model !== undefined ? { model } : {}) }));
-    const heldRes = heldStreamResponse({
-      limits: hold.gate.limits,
-      gate: hold.gate,
-      bytes: bytes.length,
-      now: deps.now,
-      sleep: deps.sleep ?? defaultSleep,
-      drain: deps.drainSignal,
-      limitMessage: () => claudeCompatibilityLimitMessage(limitText, deps.now()),
-      onEvent: (e) => {
-        deps.metrics.poolHold?.(app.name, e);
-        // A served replay wrote its own row with the real status. Any other end writes the one row of this request.
-        quietRefusals = false;
-        if (e === "timeout") record(identityForRow, "rejected", 429, undefined, true, undefined, model, `${reason}:hold_timeout`);
-        else if (e === "cancelled") record(identityForRow, "client_aborted", 499, undefined, true, undefined, model, "hold_cancelled");
-        else if (e === "drained") record(identityForRow, "rejected", 503, undefined, true, undefined, model, "hold_drained");
-      },
-      replay: (signal) => {
-        // The replay body is the buffered bytes: its own length is the truth, whatever framing the original request had.
-        const headers = new Headers(req.headers);
-        headers.set("content-length", String(bytes.length));
-        headers.delete("transfer-encoding");
-        const again = new Request(req.url, { method: req.method, headers, body: bytes, signal });
-        heldReplays.add(again);
-        return hold.replay(again);
-      },
-    });
-    heldMarks.add(heldRes);
-    return heldRes;
-  };
-  /**
-   * A 429 that the gateway would return to a Claude pool request means the pool is full. A streamed request is held; any
-   * other request keeps a retry-after the client accepts (55 s, as Claude Code ends a request on more than 60 s).
-   */
-  const holdOrCap = async (out: Response, why: string): Promise<Response> => {
-    fullPoolAnswers.add(out);
-    // End now when every live member has a still-valid, provider-confirmed limit for this request scope.
-    // A burst 429, credential hold, or overload never enters this proof set, so those requests still wait and fail over.
-    const members = app.target.kind === "pool" ? await eligibleMembers(app, deps).catch(() => []) : [];
-    const nowMs = deps.now().getTime();
-    const outcomes = members.length > 0 ? await Promise.all(members.map(async (name) => {
-      const account = provenQuota.get(exKey(name));
-      const scopedProof = scopedKey(name);
-      const scoped = scopedProof === undefined ? undefined : provenQuota.get(scopedProof);
-      if ((account !== undefined && account > nowMs) || (scoped !== undefined && scoped > nowMs)) return { proven: true, available: false };
-      // A current provider usage reading can prove quota exhaustion. Reserve and stale readings cannot.
-      const reading = await deps.usageFor(app.provider, name).catch(() => undefined);
-      const capturedAt = Date.parse(reading?.capturedAt ?? "");
-      if (!reading || reading.stale || reading.noPlan || (reading.status !== "live" && reading.status !== "rate-limited") || !Number.isFinite(capturedAt)) return { proven: false, available: false };
-      const ageMs = nowMs - capturedAt;
-      if (ageMs <= 45_000) {
-        const util = quotaProofUtilisation(reading, model, nowMs);
-        return { proven: util !== undefined && util >= 100, available: false };
-      }
-      // A marginal full window selects an account for a fresh read. It does not prove quota by itself.
-      if (ageMs > 90_000 || !reading.windows?.some((window) =>
-        window.model === undefined && window.utilization >= 100 && Date.parse(window.resetsAt ?? "") > nowMs,
-      )) return { proven: false, available: false };
-      const refreshKey = exKey(name);
-      const prior = marginalQuotaRefreshes.get(refreshKey);
-      let refreshed: PoolUsage | undefined;
-      if (prior && !prior.settled) {
-        refreshed = await prior.promise;
-      } else if (prior && nowMs - prior.at < MARGINAL_QUOTA_REFRESH_COOLDOWN_MS) {
-        refreshed = await deps.usageFor(app.provider, name).catch(() => undefined);
-      } else if (deps.refreshUsage) {
-        const state = { at: nowMs, settled: false, promise: Promise.resolve(undefined) as Promise<PoolUsage | undefined> };
-        state.promise = refreshMarginalUsage(deps, app.provider, name);
-        marginalQuotaRefreshes.set(refreshKey, state);
-        void state.promise.then(() => { state.settled = true; });
-        refreshed = await state.promise;
-      }
-      const refreshedAt = Date.parse(refreshed?.capturedAt ?? "");
-      if (!refreshed || refreshed.stale || refreshed.noPlan || (refreshed.status !== "live" && refreshed.status !== "rate-limited") || !Number.isFinite(refreshedAt) || nowMs - refreshedAt > 45_000) return { proven: false, available: false };
-      const util = quotaProofUtilisation(refreshed, model, deps.now().getTime());
-      return { proven: util !== undefined && util >= 100, available: util !== undefined && util < (app.reservePercent ?? DEFAULT_RESERVE_PERCENT), refreshed };
-    })) : [];
-    const allProven = outcomes.length > 0 && outcomes.every((outcome) => outcome.proven);
-    if (allProven) {
-      if (outcomes.some((outcome) => outcome.refreshed)) {
-        // The confirming read can report a different reset from the reading that first blocked this request.
-        const usages = await memberUsages(app, deps, model);
-        out = nativeLimitResponse(app.provider, usages, app.reservePercent ?? DEFAULT_RESERVE_PERCENT, deps.now(), limitResets, true) ?? out;
-        fullPoolAnswers.add(out);
-      }
-      confirmedPoolAnswers.add(out);
-      return out;
-    }
-    if (outcomes.some((outcome) => outcome.available) && !replaying && body.kind === "buffered") {
-      const headers = new Headers(req.headers);
-      headers.set("content-length", String(body.bytes.length));
-      headers.delete("transfer-encoding");
-      const retry = new Request(req.url, { method: req.method, headers, body: body.bytes, signal: req.signal });
-      heldReplays.add(retry);
-      return hold.replay(retry);
-    }
-    if (!replaying) {
-      const limitText = await out.clone().text().then((t) => { try { return (JSON.parse(t) as { error?: { message?: string } }).error?.message ?? why; } catch { return why; } }).catch(() => why);
-      const held = startHold(limitText, why);
-      if (held) return held;
-    }
-    const ra = Number(out.headers.get("retry-after"));
-    if (Number.isFinite(ra) && ra > CLIENT_RETRY_AFTER_CAP_SECONDS) out.headers.set("retry-after", String(CLIENT_RETRY_AFTER_CAP_SECONDS));
-    return out;
-  };
   /**
    * Find the first eligible Gemini member with a known recovery time. A short provider rate limit gets the standard rate-limit
    * answer with the real reset. A soft refusal can carry a quota body that the gateway downgraded, so this answer also replaces
@@ -1627,7 +1468,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * about the hold, not about usage. Else the provider's native limit answer, whose reset is the earliest across the pool
    * (readings plus the members' own 429 resets). With `why`, a provider without a native shape gets the generic limit answer; without it, the caller keeps the upstream answer.
    * With `afterUpstream` (a member answered this request with a 429), a pool that is only briefly rate limited returns undefined
-   * so that the provider's own 429 stands, except for a Claude pool (its answer feeds the hold) and Gemini (its own answer has the real reset).
+   * so that the provider's own 429 stands, except for Gemini (its own answer has the real reset).
    */
   const outOfCapacity = async (rejectKind: "no-headroom" | "reserve" | "no-identities", reason: string, why?: string, afterUpstream = false): Promise<Response | undefined> => {
     if (app.provider === "gemini" && rejectKind !== "no-identities") return geminiPoolLimit(reason, why);
@@ -1656,7 +1497,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const trueReset = unreadable ? fullWindowReset(await memberUsages(app, deps, model), app.reservePercent ?? DEFAULT_RESERVE_PERCENT, deps.now()) : undefined;
       if (h?.kind === "burst" && "identity" in free && trueReset === undefined) {
         const secs = Math.min(60, Math.max(1, Math.ceil(((exhausted.get(reasonKey(free.identity) ?? "") ?? 0) - deps.now().getTime()) / 1000)));
-        if (afterUpstream && !claudePool) return undefined;
+        if (afterUpstream) return undefined;
         record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
         // The standard rate-limit answer (kind "rate"), with the real end of the short hold as its reset time. A short hold
         // is not a usage limit, so no provider-native usage shape (5h-utilization, usage_limit_reached) is built for it.
@@ -1760,10 +1601,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model);
   while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model);
-  if (replaying && "reject" in picked && picked.reject === "no-headroom" && app.target.kind === "pool") {
-    // A held replay must contact full-looking members. Their real, scope-specific answer ends the hold promptly.
-    picked = await pickIdentity(app, deps, await exhaustedNames(), model, true);
-  }
   if ("reject" in picked && picked.reject === "no-headroom" && app.target.kind === "pool") {
     // Nobody has headroom and a quota hold stands in the way. The hold only ends early on a live usage reading, and the
     // usage endpoint itself answers 429 for full accounts, so a reset spent out of band (or an early provider reset) would
@@ -1837,7 +1674,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (!autoResetSignal.aborted) picked = await pickIdentity(app, deps, await exhaustedNames(), model);
     }
     if (canProbe) {
-      releaseCodexProbe = await codexProbeGate.acquire(MARGINAL_QUOTA_REFRESH_BUDGET_MS, autoResetSignal);
+      releaseCodexProbe = await codexProbeGate.acquire(CODEX_PROBE_WAIT_MS, autoResetSignal);
       if (releaseCodexProbe) {
         const probe = await untilStopped(autoResetSignal, () => fullCandidate(true)).catch(() => undefined);
         if (probe !== undefined && !autoResetSignal.aborted) {
@@ -1857,39 +1694,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (pick.reject === "login-dead") return allPoolLoginsDead();
     const why = pick.reject === "reserve" ? "identity is at its usage reserve" : pick.reject === "no-identities" ? `no identities configured for ${app.provider}` : "no pool member has headroom below the reserve";
     const reason = pick.reject === "no-headroom" && app.target.kind === "pool" && (await exhaustedNames()).size > 0 ? "no-headroom:exhausted" : pick.reject;
-    // A request that may be held writes its refusal metric and row only when it is not held after all.
-    const mayHold = pick.reject !== "no-identities" && holdable();
-    quietRefusals = replaying || mayHold;
-    if (!quietRefusals) deps.metrics.rejection(app.name, pick.reject === "reserve" ? "reserve" : pick.reject === "no-identities" ? "no_identities" : "no_headroom");
+    deps.metrics.rejection(app.name, pick.reject === "reserve" ? "reserve" : pick.reject === "no-identities" ? "no_identities" : "no_headroom");
     // Out of capacity (or at the reserve): answer in the provider's own limit shape so its CLI shows its built-in limit handling.
-    let out = await outOfCapacity(pick.reject, reason, why);
-    if (out && claudePool && out.status === 429 && pick.reject !== "no-identities") out = await holdOrCap(out, why);
-    if (!replaying && mayHold && out?.status === 429 && !heldMarks.has(out)) {
-      // Not held (the replica is at its cap): the refusal is counted and written as for any other.
-      quietRefusals = false;
-      deps.metrics.rejection(app.name, pick.reject === "reserve" ? "reserve" : "no_headroom");
-      if (out?.status === 429) record(identityForRow, "rejected", 429, undefined, false, undefined, model, reason);
-    }
-    quietRefusals = replaying;
+    const out = await outOfCapacity(pick.reject, reason, why);
     if (out) return out;
     return reject(429, why, identityForRow, model, reason);
   }
 
   const upstreamUrl = (route?.kind === "upstream" ? route.url : adapter.upstreamBase(style) + rest) + url.search;
   const replayable = body.kind !== "stream";
-  /** A chat request of a provider whose file references the gateway can check (media-recovery.ts). */
-  const mediaChat = !side && route === undefined && mediaAware(app.provider) && isChatRequest(req.method, rest);
-  /** Media parts replaced by a text note in the request the answer belongs to. */
-  let mediaRemoved = 0;
-  if (mediaChat && body.kind === "buffered" && knownBad.size > 0) {
-    // Files this replica already found failed or gone: a later turn of the same conversation is repaired before the first send.
-    // The body is only parsed when its bytes mention one of them.
-    const fixed = withoutFiles(body.bytes, knownBad.among(app.provider, mentionedFileIds(body.bytes), nowMs));
-    if (fixed) {
-      body = { kind: "buffered", bytes: fixed.bytes };
-      mediaRemoved = fixed.removed;
-    }
-  }
 
   /** Answers that the adapter's `prepare` refused (slug as value): not sent upstream, so never an upstream error. */
   const refusals = new WeakMap<Response, string>();
@@ -2460,37 +2273,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** The pool member (as named in the pool) whose answer the client gets. */
   let servedBy = pick.identity;
   let up: Response;
-  /**
-   * A chat request the provider refused: each file it names is looked up with the member's login; the parts whose file is
-   * failed or gone become a text note and the request is sent once more. Returns `refused` when nothing can be repaired.
-   */
-  const repairMedia = async (refused: Response): Promise<Response> => {
-    const base = filesBase(app.provider);
-    if (body.kind !== "buffered" || base === undefined) return refused;
-    const ids = fileIds(body.bytes);
-    if (ids.length === 0 || ids.length > MAX_FILE_CHECKS) return refused;
-    const cred = await deps.creds.get(app.provider, servedBy);
-    const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(FILE_CHECK_BUDGET_MS)]);
-    // A file belongs to the account that uploaded it: for a pool, "not found" may only mean another member holds it.
-    const goneIsBad = app.target.kind === "pin";
-    const lookup = async (id: string): Promise<FileVerdict> => {
-      const headers = upstreamHeaders(adapter, cred, req.headers);
-      headers.delete("content-type");
-      const res = await deps.fetch(`${base}/${encodeURIComponent(id)}`, { method: "GET", headers, signal, redirect: "manual" });
-      const p = await peek(res, ERROR_PEEK_BYTES);
-      if (!p.whole) await discard(p.res);
-      return p.whole ? fileVerdict(res.status, p.bytes, goneIsBad) : "unknown";
-    };
-    const bad = await badFiles(ids, lookup);
-    for (const id of bad) knownBad.add(app.provider, id, deps.now().getTime());
-    const fixed = withoutFiles(body.bytes, bad);
-    if (!fixed) return refused;
-    body = { kind: "buffered", bytes: fixed.bytes };
-    const again = await attempt(servedBy);
-    await discard(refused);
-    mediaRemoved += fixed.removed;
-    return again;
-  };
   try {
     // Every Code Assist call of Gemini gets the failover, model method or not.
     const poolReplay = app.target.kind === "pool" && replayable && !side && (isModelCall(req.method, rest) || codeAssist !== undefined);
@@ -2836,14 +2618,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       if (quota && !suspended) {
         // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
         // a limit: its answer reaches the client as it is.
-        quietRefusals = replaying || holdable();
-        let out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve", true);
-        if (out && claudePool && out.status === 429) {
-          out = await holdOrCap(out, "no pool member has headroom below the reserve");
-          quietRefusals = false;
-          if (!replaying && !heldMarks.has(out)) record(identity, "rejected", 429, undefined, false, undefined, model, "no-headroom:exhausted");
-        }
-        quietRefusals = replaying;
+        const out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve", true);
         if (out) {
           await discard(cur);
           req.signal.removeEventListener("abort", onAbort);
@@ -2853,13 +2628,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (!cur) throw credErr;
     up = cur;
-    if (mediaChat && (up.status === 400 || (up.status === 404 && app.target.kind === "pin"))) {
-      try {
-        up = await repairMedia(up);
-      } catch {
-        // The repair could not run (lookup or resend failed): the provider's refusal stands.
-      }
-    }
     if (app.target.kind === "pool" && !side && up.status < 400) {
       if (!ownGeminiTrial || (up.ok && !refusals.has(up))) releaseHolds(servedBy);
       clearFullPoolProbe(); // The provider accepted the request: the pool has room, so no wait.
@@ -2892,18 +2660,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (rejected) {
       await discard(up);
       req.signal.removeEventListener("abort", onAbort);
-      if (rejected.id) knownBad.add(app.provider, rejected.id, deps.now().getTime());
       const details = redactText(rejected.details, 200);
       record(identity, "upstream_error", 422, undefined, false, undefined, model, "upload_rejected", { type: "file_status_error", message: details });
       return providerError("openai", 422, `upload rejected by provider: ${details}`, "upload_rejected");
-    }
-  }
-  if (mediaRemoved > 0) {
-    try {
-      deps.metrics.mediaRemoved?.(app.name, mediaRemoved);
-      log(JSON.stringify({ event: "media_removed", app: app.name, provider: app.provider, identity, ...(model !== undefined ? { model } : {}), parts: mediaRemoved, http: up.status }));
-    } catch {
-      // Observation must never affect the response.
     }
   }
 
@@ -2953,7 +2712,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   headers.delete(GEMINI_SCOPE_HEADER);
   // A provider's answer passes through unchanged: this header only says whose answer it is. A limit answer the gateway made itself has its own header.
   if (!headers.has(GATEWAY_ERROR_HEADER)) headers.set(GATEWAY_UPSTREAM_HEADER, app.provider);
-  if (mediaRemoved > 0) headers.set(MEDIA_REMOVED_HEADER, String(mediaRemoved));
   stripHopByHop(headers);
   if (headers.has("content-encoding")) {
     headers.delete("content-encoding");
@@ -2991,7 +2749,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const tapStatus = plainCall ? undefined : tap.status();
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = !plainCall && httpStatus < 400 && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, mediaRemoved > 0 ? "media_removed" : (refused ?? geminiReason), errorPeek?.summary(), meta);
+    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap.isSse(), tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta);
   };
 
   if (!up.body) {
@@ -3029,9 +2787,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   });
   // A client that vanishes before pulling again: the request signal ends the upstream read.
   req.signal.addEventListener("abort", () => finish("client_aborted"), { once: true });
-  const response = new Response(out, { status: httpStatus, statusText: up.statusText, headers });
-  if (replaying && httpStatus === 429) visiblePoolErrors.add(response);
-  return response;
+  return new Response(out, { status: httpStatus, statusText: up.statusText, headers });
   }
 }
 
@@ -3110,12 +2866,6 @@ async function waitForFlight(flight: FullPoolFlight, signal: AbortSignal): Promi
   }
 }
 /** Longest a request waits in total for short member holds to end before the client gets the 429. */
-/** The full-pool hold of one replica, and the way it sends a buffered request through the proxy again. */
-interface HoldCtl {
-  gate: PoolHoldGate;
-  replay(req: Request): Promise<Response>;
-}
-
 /** Includes the quota check and the cooldown before a short-hold retry. */
 const SHORT_HOLD_WAIT_BUDGET_MS = 90_000;
 const SHORT_HOLD_MAX_WAITS = 8;
