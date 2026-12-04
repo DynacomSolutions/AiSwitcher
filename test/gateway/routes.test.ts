@@ -142,6 +142,23 @@ describe("model lists", () => {
     expect(res.headers.get("etag")).toMatch(/^W\/"[0-9a-f]{32}"$/);
   });
 
+  test("codex model-list proxy forwards only the query string the client sent and never injects a default client_version", async () => {
+    await addApp("app", "codex", "openai", { target: { kind: "pin", identity: "a" } });
+    reply = () => new Response(JSON.stringify({ models: [{ slug: "m1", visibility: "list" }] }), { headers: { "content-type": "application/json" } });
+    for (const path of ["/models", "/backend-api/codex/models"]) {
+      seen = [];
+      const res = await call("app", path, { method: "GET" });
+      expect(res.status).toBe(200);
+      expect(seen).toHaveLength(1);
+      expect(new URL(seen[0]!.url).search).toBe("");
+    }
+    seen = [];
+    const custom = await call("app", "/backend-api/codex/models?client_version=0.180.0", { method: "GET" });
+    expect(custom.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(new URL(seen[0]!.url).search).toBe("?client_version=0.180.0");
+  });
+
   test("a single model id and the query string are forwarded", async () => {
     await addApp("app", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
     await call("app", "/v1/models/claude-x?limit=5", { method: "GET" });

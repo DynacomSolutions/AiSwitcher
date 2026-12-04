@@ -4,6 +4,8 @@ import { instancesToken } from "../../src/gateway/instances-token.ts";
 import type { GatewayDeps } from "../../src/gateway/app.ts";
 import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { createModelsCheckCache, isEntryId, runModelsCheck, type ModelsCheckEntry } from "../../src/gateway/models-check.ts";
+import { listUrl } from "../../src/gateway/models-union.ts";
+import { CODEX_LIST_CLIENT_VERSION, codexListClientVersion } from "../../src/gateway/providers/codex.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import type { GatewayApp, GatewayProvider, UsageRow } from "../../src/gateway/types.ts";
 import { createApp } from "../../src/server/app.ts";
@@ -501,6 +503,15 @@ describe("codex rows of the model list check", () => {
     expect(cx.apps[0]).toMatchObject({ verdict: "match" });
     expect(urls.length).toBeGreaterThan(0);
     for (const u of urls) expect(new URL(u).searchParams.get("client_version")).toMatch(/^\d+\.\d+\.\d+$/);
+  });
+
+  test("internal codex listUrl uses CODEX_VERSION when valid semver and falls back otherwise", () => {
+    const base = "https://chatgpt.com/backend-api/codex/models";
+    expect(codexListClientVersion({ CODEX_VERSION: "0.181.0" })).toBe("0.181.0");
+    expect(codexListClientVersion({ CODEX_VERSION: "not-a-version" })).toBe(CODEX_LIST_CLIENT_VERSION);
+    expect(codexListClientVersion({})).toBe(CODEX_LIST_CLIENT_VERSION);
+    expect(listUrl("codex", base, "", { CODEX_VERSION: "0.181.0" })).toBe(`${base}?client_version=0.181.0`);
+    expect(listUrl("codex", base, "?client_version=0.175.0", { CODEX_VERSION: "0.181.0" })).toBe(`${base}?client_version=0.175.0`);
   });
 
   test("a provider refusal keeps its status and a redacted cause: no token, link, e-mail address or id", async () => {
