@@ -3,51 +3,35 @@ import net from "node:net";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { queryCarriesToken } from "./app.ts";
-import { BLOCKED_CONNECT_HOSTS, CONNECT_TOTAL_DEADLINE_MS, checkDestination, connectRefusalLabel, type ConnectRefusalLabel, dialChecked, hostMatchesPatterns, isLoopbackAddress, logHost, localInterfaceRanges, normaliseConnectHost, type Cidr, type Verdict } from "./connect-guard.ts";
+import { connectRefusalLabel, type ConnectRefusalLabel, isLoopbackAddress, logHost, normaliseConnectHost } from "./connect-guard.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX } from "./errors.ts";
 import { collapseSlashes } from "./routes.ts";
 import type { ApiStyle, GatewayProvider } from "./types.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../identities/claude-gateway-entry.ts";
 
 /**
- * The gateway's CONNECT proxy, for gateway-routed clients (they set HTTPS_PROXY and NODE_EXTRA_CA_CERTS).
+ * The gateway's CONNECT proxy for vendor usage/preload hosts and pod-local TLS health checks.
  *
- * Some clients ask for their limits at a fixed host, never at their configurable base URL, so with a gateway login they
- * get a refusal and show no limits. This proxy:
- * - tunnels a CONNECT to a PUBLIC destination untouched (plain TCP pipe, no TLS termination) only when a node deny list or
- *   `none` is set (without one it refuses, fail closed), except
- * - a CONNECT to a destination that is not public is refused with 403 for every client and opens no tunnel: loopback,
- *   private, shared, link-local, reserved and multicast addresses, the node addresses the operator lists, and a name that
- *   resolves to any of them (connect-guard.ts). A name is resolved once and the checked address is dialled, so there is no
- *   second lookup. The gateway's own pod-local probe is the one exemption (`isProbeTarget`). Without this the proxy would be
- *   an open forward proxy to the cluster network.
- * - the Antigravity CLI (proxy user `agy`) may only tunnel to the hosts of `agyAllowHosts` (default none); every other host
- *   gets 403, and the blocked Google hosts below keep their 502.
- * - CONNECT to one of the hosts on port 443 (INTERCEPTED_HOSTS), whose TLS it terminates with the certificate the
- *   cluster issues (cert-manager, mounted as `tls.crt`/`tls.key`/`ca.crt`; the proxy makes no certificates). A host is
- *   only intercepted when the loaded certificate covers its name. Otherwise it stays a plain tunnel, so a certificate
- *   that lags behind a rollout never breaks plain traffic.
- *   - api.anthropic.com (Claude Code): every request that carries a gateway app token (`aisg_...`), whatever its method
- *     or path, is handed to the gateway's own route for that claude app (`/<app>/<path>`): usage, profile, reset credits
- *     and the rest of Anthropic's account API, with the login of the member the app maps to. A kimi or zai app token
- *     (Claude Code on an Anthropic-style gateway app) may only `GET /api/oauth/usage` and `GET /api/oauth/profile`, which
- *     the gateway answers itself; any other request gets a JSON 404 and is never forwarded.
- *   - opencode.ai (opencode): only `GET /zen/go/v1/usage`, served as `/v1/usage` for an opencode app.
- *   - cli-chat-proxy.grok.com (grok): only `GET /v1/billing` (query kept), served for a grok app.
- *   On every intercepted host a gateway token on a method or path that is not served is answered 403 and never sent on,
- *   and a gateway token that is not valid for the host's provider is answered 401 and never sent on.
- *   A request with any other bearer, or none, is forwarded to the real host unchanged: the same method, path and query,
- *   the client's headers after the hop-by-hop cleaning, the body bytes untouched, no token swap and no header added; the
- *   compressed answer passes as it is.
+ * This proxy never acts as a general forward proxy. It permits CONNECT only to:
+ * - The three intercepted vendor hosts on port 443 (`INTERCEPTED_HOSTS`), when the loaded certificate covers the host
+ *   name (`tls.crt`/`tls.key`/`ca.crt` mounted from cert-manager; the proxy makes no certificates):
+ *   - `api.anthropic.com` (Claude Code / T3): every request that carries a gateway app token (`aisg_...`), whatever its
+ *     method or path, goes to the gateway's own route for that claude app (`/<app>/<path>`). A kimi or zai app token
+ *     (Anthropic-style gateway app) may only `GET /api/oauth/usage` and `GET /api/oauth/profile`; any other request
+ *     gets a JSON 404 and is never forwarded.
+ *   - `opencode.ai` (opencode): only `GET /zen/go/v1/usage`, served as `/v1/usage` for an opencode app.
+ *   - `cli-chat-proxy.grok.com` (grok): only `GET /v1/billing` (query kept), served for a grok app.
+ *   On every intercepted host a gateway token on a method or path that is not served is answered 403 (or 404 for
+ *   kimi/zai on `api.anthropic.com`) and never sent on. A gateway token that is not valid for the host's provider is
+ *   answered 401 and never sent on. A request with any other bearer, or none, is forwarded to the real host unchanged.
  *   A request for a host that is not intercepted is answered 421.
- * - CONNECT to a host in BLOCKED_CONNECT_HOSTS is answered `502 Bad Gateway` at once and opens no tunnel (no TLS, no
- *   certificate). Older Antigravity workloads send `Proxy-Authorization: Basic` with the user `agy` (`AGY_PROXY_USER`). agy calls
- *   `GET www.googleapis.com/oauth2/v2/userinfo` once per session and sends its bearer with it, which is the gateway app
- *   token in a pod; agy tolerates the 502 and continues. Every other client of the proxy (no such header, or another
- *   user) gets the plain tunnel to those hosts, exactly as before: the T3 server pods use this proxy for Anthropic too.
- *   The Gemini route needs no intercepted host: the CLI runs with `--cloud_code_endpoint=<gateway app URL>`, so every
- *   Code Assist call arrives at the gateway as a plain request.
- * No pool member login is read or sent by this file; the gateway route adds it.
+ * - The pod-local TLS health host (`CONNECT_HEALTH_HOST`, `ais-gateway-health.invalid`) on port 443, always intercepted
+ *   locally whenever the inner TLS server has a certificate loaded.
+ * - The gateway's own pod-local loopback probe (`isProbeTarget`), only when the peer address is loopback.
+ *
+ * Every other CONNECT target (any other host, any other port, or an intercepted host not covered by the certificate)
+ * is refused with `403 Forbidden` and opens no tunnel. No pool member login is read or sent by this file; the gateway
+ * route adds it.
  */
 export interface InterceptedHost {
   /** The providers whose app tokens are accepted on this host. */
@@ -79,26 +63,6 @@ export const INTERCEPTED_HOSTS: Readonly<Record<string, InterceptedHost>> = {
   "cli-chat-proxy.grok.com": { providers: ["grok"], servePath: (method, path) => (method === "GET" && path === "/v1/billing" ? "/v1/billing" : undefined) },
 };
 
-/** Hosts the Antigravity CLI may not reach through this proxy (defined in `connect-guard.ts`, with the T3 agy audit as the other reader). */
-export { BLOCKED_CONNECT_HOSTS };
-/** The proxy user of the Antigravity CLI: the AIS sync writes its proxy URL as `http://agy@<host:port>`. */
-export const AGY_PROXY_USER = "agy";
-
-/**
- * The user of a `Proxy-Authorization: Basic` header of a CONNECT head, or undefined when there is none. Only the user is
- * read: a password is ignored, and the value is never logged.
- */
-export function proxyUserOf(head: string): string | undefined {
-  for (const line of head.split("\r\n").slice(1)) {
-    const m = /^proxy-authorization\s*:\s*basic\s+([A-Za-z0-9+/=]*)\s*$/i.exec(line);
-    if (!m) continue;
-    const decoded = Buffer.from(m[1] ?? "", "base64").toString("utf8");
-    const at = decoded.indexOf(":");
-    const user = at === -1 ? decoded : decoded.slice(0, at);
-    return user || undefined;
-  }
-  return undefined;
-}
 /** Why a plain HTTP request was refused: almost always a client with HTTPS_PROXY set and no NO_PROXY for its own (loopback) base URL. */
 export const NOT_CONNECT_BODY =
   "ais gateway CONNECT proxy: only CONNECT tunnels are accepted here, and this was a plain HTTP request. " +
@@ -128,31 +92,14 @@ export interface UsageProxyOptions {
   fetch?: typeof fetch;
   /** Where intercepted requests that are not served go (tests point it elsewhere). */
   passthroughOrigin?: string | ((host: string) => string);
-  /** Test hook: where a plain CONNECT goes instead of the requested host:port. It runs after the destination check; `ip` is the checked address that would be dialled. */
-  connectTarget?(host: string, port: number, ip?: string): { host: string; port: number };
+  /** Test hook: where a pod-local probe tunnel connects instead of loopback host:port. */
+  connectTarget?(host: string, port: number): { host: string; port: number };
   /**
    * True for a CONNECT that is the gateway's own pod-local probe (its readiness and liveness checks tunnel to the proxy
    * port on loopback). Such a tunnel is not counted as client traffic and is still served while the proxy refuses new
    * tunnels, so a draining pod answers /healthz and /readyz to the kubelet until it exits.
    */
   isProbeTarget?(host: string, port: number): boolean;
-  /**
-   * Extra refused destinations (the node public addresses), as addresses or ranges. The addresses of this process's own
-   * interfaces are always refused too. FAIL CLOSED: when this is absent or empty the proxy refuses every tunnel except the
-   * probe and the intercepted hosts (403, "node deny list not set"). `"none"` is the explicit opt-out: the private ranges and the
-   * own interfaces are still refused, and nothing more.
-   */
-  denyAddresses?: readonly Cidr[] | "none";
-  /** Tests: one deadline for the name lookup and the dials of one CONNECT (default CONNECT_TOTAL_DEADLINE_MS). */
-  connectDeadlineMs?: number;
-  /**
-   * Host names the Antigravity CLI (proxy user `agy`) may tunnel to: an exact name or `*.suffix`. Default none: agy needs no
-   * tunnel (its Code Assist calls go to the gateway app and its one account call is blocked). A CONNECT of agy to any other
-   * host is answered 403.
-   */
-  agyAllowHosts?: readonly string[];
-  /** Tests: resolves a name to its addresses (default: the system resolver, asked once per CONNECT). */
-  resolveHost?(name: string): Promise<string[]>;
   /** Tests: how long a silent tunnel counts as busy (default TUNNEL_BUSY_MS). */
   tunnelBusyMs?: number;
   log?(line: string): void;
@@ -327,12 +274,6 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
   const tunnelActivity = new Map<net.Socket, number>();
   let lastArrivalAt = 0;
   let refusing = false;
-  /** Refused destinations: the operator list plus the addresses of this process's own interfaces. */
-  const operatorDeny: readonly Cidr[] = opts.denyAddresses === "none" ? [] : (opts.denyAddresses ?? []);
-  const deny: Cidr[] = [...operatorDeny, ...localInterfaceRanges()];
-  /** No node deny list and no opt-out: only the probe and the intercepted hosts get a tunnel. */
-  const failClosed = opts.denyAddresses !== "none" && operatorDeny.length === 0;
-  log(failClosed ? "gateway: connect-proxy node deny list not set: every tunnel except the probe and the intercepted hosts is refused (AIS_GATEWAY_CONNECT_DENY_ADDRESSES)" : opts.denyAddresses === "none" ? "gateway: connect-proxy node deny list opted out (none): only the private ranges and own interfaces are refused" : `gateway: connect-proxy node deny list set (${operatorDeny.length} entries)`);
   // One log line per refusal, at most REFUSAL_LOG_PER_SECOND a second, so a scan cannot flood the log; the rest is counted.
   let logWindow = 0;
   let logCount = 0;
@@ -376,110 +317,75 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       const line = head.subarray(0, head.indexOf("\r\n")).toString("latin1");
       const m = /^CONNECT\s+(\[[^\]]+\]|[^\s:]+):(\d{1,5})\s+HTTP\/1\.[01]$/i.exec(line);
       if (!m) return fail("405 Method Not Allowed", NOT_CONNECT_BODY);
-      // One normal form (lower case, one trailing dot removed) for every check below: blocked, probe, intercept, allowlist, guard, log.
+      // One normal form (lower case, one trailing dot removed) for every check below: probe, intercept, log.
       const host = normaliseConnectHost(m[1]!.replace(/^\[|\]$/g, ""));
       const port = Number(m[2]);
       if (port < 1 || port > 65535) return fail("400 Bad Request");
-      const user = proxyUserOf(head.subarray(0, end).toString("latin1"));
-      const isAgy = user === AGY_PROXY_USER;
-      /** One refusal: the status line, one log line (client user, host, port, reason; never a header value) and no tunnel. */
+      /** One refusal: the status line, one log line (host, port, reason; never a header value) and no tunnel. */
       const refuse = (status: string, reason: string): void => {
         try {
           opts.onRefusal?.(connectRefusalLabel(reason));
         } catch {
           // A failing counter never changes the answer.
         }
-        logRefusal(`gateway: connect-proxy refused CONNECT user=${isAgy ? "agy" : user ? "other" : "-"} host=${logHost(host)} port=${port} reason=${reason}`);
+        logRefusal(`gateway: connect-proxy refused CONNECT host=${logHost(host)} port=${port} reason=${reason}`);
         fail(status, status.startsWith("403") ? `${GATEWAY_MESSAGE_PREFIX}CONNECT refused: ${reason}\n` : "");
       };
-      // After one strip, an empty host, a host that still ends in a dot and a host with an empty label are not names: refuse them
-      // for every client before the blocked check, so a second trailing dot cannot dodge the agy blocked list.
+      // After one strip, an empty host, a host that still ends in a dot and a host with an empty label are not valid names.
       if (host === "" || host.endsWith(".") || host.includes("..")) return refuse("400 Bad Request", "bad-host");
-      // A blocked host gets no tunnel for the Antigravity CLI, before any counting or probing; every other client passes.
-      if (isAgy && BLOCKED_CONNECT_HOSTS.has(host)) return refuse("502 Bad Gateway", "agy blocked host");
       // The pod-local TLS health host is intercepted whenever the inner TLS server has a certificate loaded.
       const healthCheck = port === 443 && host === CONNECT_HEALTH_HOST;
       // The probe is the kubelet's own check from inside the pod: only a loopback peer may use the exemption.
       const probe = isLoopbackAddress(client.remoteAddress) && (opts.isProbeTarget?.(host, port) === true || healthCheck);
-      // The Antigravity CLI tunnels only to the hosts on its allowlist (default none). The probe is never agy's.
-      if (isAgy && !hostMatchesPatterns(host, opts.agyAllowHosts ?? [])) return refuse("403 Forbidden", "agy host not allowed");
+      const intercept = port === 443 && (covered.has(host) || healthCheck);
+      // Only the three intercepted vendor hosts (when covered by the certificate), the pod-local health host and the
+      // loopback probe are permitted. Every other host or port is refused with 403 and opens no tunnel.
+      if (!probe && !intercept) return refuse("403 Forbidden", "host not allowed");
       if (!probe) {
         lastArrivalAt = Date.now();
         // A draining gateway: the client retries on another replica (the Service no longer lists this pod).
         if (refusing) return fail("503 Service Unavailable", "ais gateway is draining; retry\n");
       }
-      const intercept = port === 443 && (covered.has(host) || healthCheck);
-      // The pod-local probe and an intercepted host (the loopback TLS end) name a fixed, known target. Everything else is
-      // checked: a name is resolved once and the checked address is dialled.
-      const fixed = probe || intercept;
-      const deadlineAt = Date.now() + (opts.connectDeadlineMs ?? CONNECT_TOTAL_DEADLINE_MS);
-      void (async (): Promise<void> => {
-        let verdict: Verdict = { ok: true, addresses: [] };
-        if (!fixed && failClosed) return refuse("403 Forbidden", "node deny list not set");
-        // One deadline covers the lookup and the dials: the lookup may use at most what the deadline leaves.
-        if (!fixed) verdict = await checkDestination(host, { deny, resolveTimeoutMs: Math.max(1, Math.min(5000, deadlineAt - Date.now())), ...(opts.resolveHost ? { resolve: opts.resolveHost } : {}) });
-        if (client.destroyed) return;
-        if (!verdict.ok) return refuse(verdict.status === 403 ? "403 Forbidden" : "502 Bad Gateway", verdict.reason);
-        let upstream: net.Socket;
-        let open = false;
-        if (fixed) {
-          // The probe dials the loopback literal, never a name.
-          const t = intercept ? { host: "127.0.0.1", port: tlsServer.port as number } : { host: host === "::1" ? "::1" : "127.0.0.1", port };
-          const hooked = intercept ? t : (opts.connectTarget?.(host, port) ?? t);
-          upstream = net.connect(hooked.port, hooked.host);
-        } else if (opts.connectTarget) {
-          const hooked = opts.connectTarget(host, port, verdict.addresses[0]);
-          upstream = net.connect(hooked.port, hooked.host);
-        } else {
-          try {
-            upstream = await dialChecked(verdict.addresses, port, undefined, undefined, deadlineAt);
-          } catch {
-            if (!client.destroyed) fail("502 Bad Gateway");
-            return;
-          }
-          open = true;
-          if (client.destroyed) {
-            upstream.destroy();
-            return;
-          }
-        }
-        const uncount = (): void => void tunnelActivity.delete(client);
-        const touch = (): void => {
-          if (tunnelActivity.has(client)) tunnelActivity.set(client, Date.now());
-        };
-        const onOpen = (): void => {
-          if (client.destroyed) {
-            upstream.destroy();
-            return;
-          }
-          open = true;
-          if (!probe) {
-            tunnelActivity.set(client, Date.now());
-            client.on("data", touch);
-            upstream.on("data", touch);
-          }
-          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-          if (rest.length > 0) upstream.write(rest);
-          client.pipe(upstream);
-          upstream.pipe(client);
-          client.resume();
-        };
-        upstream.on("error", () => {
-          if (!open) fail("502 Bad Gateway");
-          else client.destroy();
-        });
-        client.on("error", () => upstream.destroy());
-        client.on("close", () => {
-          uncount();
+      // The probe dials the loopback literal, never a name; intercepted hosts dial the loopback TLS listener.
+      const t = intercept ? { host: "127.0.0.1", port: tlsServer.port as number } : { host: host === "::1" ? "::1" : "127.0.0.1", port };
+      const hooked = intercept ? t : (opts.connectTarget?.(host, port) ?? t);
+      const upstream = net.connect(hooked.port, hooked.host);
+      let open = false;
+      const uncount = (): void => void tunnelActivity.delete(client);
+      const touch = (): void => {
+        if (tunnelActivity.has(client)) tunnelActivity.set(client, Date.now());
+      };
+      const onOpen = (): void => {
+        if (client.destroyed) {
           upstream.destroy();
-        });
-        upstream.on("close", () => {
-          uncount();
-          client.destroy();
-        });
-        if (open) onOpen();
-        else upstream.once("connect", onOpen);
-      })();
+          return;
+        }
+        open = true;
+        if (!probe) {
+          tunnelActivity.set(client, Date.now());
+          client.on("data", touch);
+          upstream.on("data", touch);
+        }
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (rest.length > 0) upstream.write(rest);
+        client.pipe(upstream);
+        upstream.pipe(client);
+        client.resume();
+      };
+      upstream.on("error", () => {
+        if (!open) fail("502 Bad Gateway");
+        else client.destroy();
+      });
+      client.on("error", () => upstream.destroy());
+      client.on("close", () => {
+        uncount();
+        upstream.destroy();
+      });
+      upstream.on("close", () => {
+        uncount();
+        client.destroy();
+      });
+      upstream.once("connect", onOpen);
     };
     client.on("data", onData);
     client.on("error", () => client.destroy());

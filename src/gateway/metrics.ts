@@ -214,7 +214,7 @@ const LAG_BUCKETS = [1, 5, 15, 30, 60, 120, 300, 900, 3600, 21600, 86400];
 export class PrometheusMetrics implements GatewayMetrics {
   private readonly requests = new Counter("ais_gateway_requests_total", "Proxied requests by outcome.");
   private readonly tokens = new Counter("ais_gateway_tokens_total", "Tokens used by proxied requests.");
-  private readonly connectRefused = new Counter("ais_gateway_connect_refused_total", "CONNECT requests the proxy refused, by reason (private, node, bad-host, agy-allowlist, agy-blocked, no-deny-list, unresolved, other).");
+  private readonly connectRefused = new Counter("ais_gateway_connect_refused_total", "CONNECT requests the proxy refused, by reason (host-not-allowed, private, node, bad-host, agy-allowlist, agy-blocked, no-deny-list, unresolved, other).");
   private readonly toolCalls = new Counter("ais_gateway_tool_calls_total", "Tool calls the model made in answers, by provider and model.");
   private readonly toolErrors = new Counter("ais_gateway_tool_errors_total", "Tool results flagged as errors in requests, by provider and model.");
   private readonly ttfb = new Map<string, { l: Record<string, string>; h: Histogram }>();
