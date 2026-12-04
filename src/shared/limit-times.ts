@@ -43,8 +43,6 @@ export function formatLimitTimes(ms: number, zones: string[] = limitTimeZonesFro
  * server's own time zone, so a UTC pod and a host show the same text. A non-finite instant (NaN from a malformed wire value) has no
  * label: it returns undefined instead of throwing a RangeError.
  */
-export function formatResetLabel(ms: number): string;
-export function formatResetLabel(ms: number | undefined): string | undefined;
 export function formatResetLabel(ms: number | undefined): string | undefined {
   if (ms === undefined || !Number.isFinite(ms) || Number.isNaN(new Date(ms).getTime())) return undefined;
   const rounded = Math.ceil(ms / 60_000) * 60_000;

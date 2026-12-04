@@ -301,7 +301,7 @@ export async function loadGatewayLimits(deps: LoadGatewayLimitsDeps = {}): Promi
   try {
     // The Gemini agent-pool is derived from the member rows (gemini-pool.ts): the gateway has no row for it, so a read of the pool
     // reads every member and keeps the pool row.
-    const poolOnly = deps.identity === GEMINI_POOL_NAME && (deps.provider === undefined || deps.provider === "gemini");
+    const poolOnly = deps.identity === GEMINI_POOL_NAME && deps.provider === "gemini";
     const withPool = poolOnly || (deps.identity === undefined && (deps.provider === undefined || deps.provider === "gemini"));
     const query = new URLSearchParams();
     if (deps.provider) query.set("provider", deps.provider);

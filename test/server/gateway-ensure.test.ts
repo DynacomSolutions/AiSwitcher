@@ -411,6 +411,36 @@ describe("ensureGatewayApps", () => {
       expect(e.status().notes).toHaveLength(1);
     });
 
+    test("in a pod an apply timeout is retried instead of skipping the Secret permanently", async () => {
+      let applyCalls = 0;
+      const e = ensurer(
+        { gemini: { pins: [], pool: true } },
+        {
+          kubectl: async (args) => {
+            if (args[0] === "auth") return { code: 0, stderr: "yes" };
+            applyCalls += 1;
+            if (applyCalls === 1) return { code: 1, stderr: "kubectl timed out after 20 s (i/o timeout)" };
+            return { code: 0, stderr: "" };
+          },
+          env: { KUBERNETES_SERVICE_HOST: "kubernetes.default.svc.invalid" },
+        },
+      );
+      const first = await e.run();
+      expect(applyCalls).toBe(1);
+      expect(first.failed).toHaveLength(1);
+      expect(first.failed[0]!.reason).toContain("kube Secret failed");
+      expect(e.status().notes).toBeUndefined();
+      expect(e.status().pendingDelivery).toEqual(["agents-gemini"]);
+      expect(minted).toHaveLength(1);
+      clock += RETRY_MIN_MS;
+      const second = await e.run();
+      expect(applyCalls).toBe(2);
+      expect(second.failed).toEqual([]);
+      expect(e.status().pendingDelivery).toEqual([]);
+      expect(minted).toHaveLength(1);
+      expect(readFileSync(secretsPath, "utf8")).toContain("gw_agents-gemini_SYNTHETIC_FIXTURE");
+    });
+
     test("the access probe and the apply both carry a request timeout", async () => {
       const calls: string[][] = [];
       const e = ensurer({ gemini: { pins: [], pool: true } }, { kubectl: async (args) => (calls.push(args), { code: 0, stderr: "" }) });

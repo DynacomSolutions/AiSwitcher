@@ -97,12 +97,15 @@ describe("the pool holds only the rows the gateway marks as pool members", () =>
     expect(none.error).toContain("no member in the gateway pool");
   });
 
-  test("an older gateway marks nothing: the local member list decides, and without it the row lists none and says why", () => {
+  test("an older gateway marks nothing: the local member list decides, and without it or with an empty store the row lists none and says why", () => {
     const mapped = rowsOf(row("sample-a", 50, { poolMember: undefined }), row(PINNED, 5, { poolMember: undefined }));
     expect(geminiPoolRow(mapped, ["sample-a"])!.identity.swapPool).toEqual({ accounts: ["sample-a"], active: "sample-a" });
     const blind = geminiPoolRow(mapped)!;
     expect(blind.identity.swapPool).toEqual({ accounts: [] });
     expect(blind.error).toContain("older version");
+    const emptyStore = geminiPoolRow(mapped, [])!;
+    expect(emptyStore.identity.swapPool).toEqual({ accounts: [] });
+    expect(emptyStore.error).toContain("older version");
   });
 
   test("the active member skips a revoked login and a member held as a whole, and keeps one held for a single model", () => {
@@ -133,6 +136,7 @@ describe("ais limits and /api/limits read the pool from the gateway rows", () =>
     expect(asked).toEqual(["http://admin.test/limits?provider=gemini"]);
     expect(rows.map((r) => r.identity.name)).toEqual([MEMBER, OTHER, GEMINI_POOL_NAME]);
     const text = formatLimitsReport(rows, new Date("2026-11-29T08:00:00.000Z")).replace(/\x1b\[[0-9;]*m/g, "");
+    expect(text).toContain("Google One AI (2 identities)");
     expect(text).toContain(`${GEMINI_POOL_NAME}`);
     expect(text).toContain(`→ members: *${MEMBER} (active), ${OTHER}`);
   });
@@ -149,6 +153,12 @@ describe("ais limits and /api/limits read the pool from the gateway rows", () =>
     expect(pool.rows[0]!.identity.swapPool?.accounts).toEqual([MEMBER, OTHER]);
     // The named read through the CLI source answers the pool too.
     expect((await fetchGeminiLimits(GEMINI_POOL_NAME, true, { fetch, secretsPath })).map((r) => r.identity.name)).toEqual([GEMINI_POOL_NAME]);
+    // Without provider: "gemini", identity: "agent-pool" passes through and does not drop other providers' rows.
+    const claudePool = { provider: "claude", identity: GEMINI_POOL_NAME, status: "unavailable", windows: [], error: "x" };
+    const crossAsked: string[] = [];
+    const cross = await loadGatewayLimits({ fetch: adminFetch([claudePool], crossAsked), secretsPath, identity: GEMINI_POOL_NAME });
+    expect(crossAsked).toEqual([`http://admin.test/limits?identity=${GEMINI_POOL_NAME}`]);
+    expect(cross.rows.map((r) => `${r.toolName}/${r.identity.name}`)).toEqual([`claude/${GEMINI_POOL_NAME}`]);
   });
 
   test("an older gateway: the pool is the local member list, and the row says so when this host has none", async () => {

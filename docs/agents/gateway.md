@@ -862,10 +862,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     (shown as used percent) and `resetTime`. A bucket with no number or `disabled: true` is left out: an unknown share is never zero.
     The parser is tolerant (row 24.440): it finds `buckets` lists at any depth, reads the window from its name or the bucket id,
     accepts snake case, `usedFraction`, and a reset as text, epoch (below 1e11 is seconds) or `{seconds}`, and a bucket id found twice is
-    one bucket. A bucket with a reset but no figure is read as used up (proto3 JSON omits a zero) ONLY when all of this holds: another
-    bucket of the same answer states `remainingFraction`, `remaining_fraction` or `usedFraction` (the field name is proved), its reset is
-    later than now, no `disabled` or `unlimited` flag is set in any form (`true`, `"true"`, `1`), and it holds no other number, flag or
-    object that could be a figure under another name. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
+    one bucket (a stated figure wins over inferred or unknown, then the lowest remaining share wins). A bucket with a reset but no figure
+    is read as used up (proto3 JSON omits a zero) ONLY when all of this holds: another bucket of the same answer states `remainingFraction`,
+    `remaining_fraction` or `usedFraction` (the field name is proved), its reset is later than now, no `disabled` or `unlimited` flag is
+    set in any form (`true`, `"true"`, `1`), and it holds no unknown key. Otherwise the share is UNKNOWN: the bucket is not a window (so it never feeds
     `utilisationOf`, the pick or a hold) and appears only as a `note` line, `<scope> <window>: unknown, resets at <ICT> (<UK>)`. The
     Models page applies the same rule to per-model `quotaInfo`. A per-model window named by a model id matches that exact id only (`scopedModelMatches`),
     never a substring; a display name (`Fable`) still matches by containment.

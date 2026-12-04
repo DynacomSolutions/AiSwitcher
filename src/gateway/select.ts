@@ -36,7 +36,7 @@ export function scopedModelMatches(windowModel: string, requestModel: string | u
 }
 
 /** A model id as a quota window names it: lower case, hyphens, dots or colons, at least one hyphen, no spaces. A display name has none of these. */
-const MODEL_ID = /^(models\/)?[A-Za-z0-9][A-Za-z0-9._:]*(-[A-Za-z0-9._:]+)+$/;
+const MODEL_ID = /^(models\/)?[a-z0-9][a-z0-9._:]*(-[a-z0-9._:]+)+$/;
 const bareModelId = (id: string): string => id.trim().toLowerCase().replace(/^models\//, "");
 
 /**

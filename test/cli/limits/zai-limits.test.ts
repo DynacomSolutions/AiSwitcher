@@ -5,7 +5,7 @@ import { formatResetLabel } from "../../../src/shared/limit-times.ts";
 /** Same formatting the adapter itself applies, recomputed here so the
  * assertions pin the epoch-ms->display-string mapping without hardcoding
  * one machine's locale output. */
-function expectedResetsAt(ms: number): string {
+function expectedResetsAt(ms: number): string | undefined {
   return formatResetLabel(ms);
 }
 
