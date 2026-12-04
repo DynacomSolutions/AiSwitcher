@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
-import { badFiles, fileIds, fileVerdict, KnownBadFiles, MEDIA_PLACEHOLDER, MEDIA_REMOVED_HEADER, mentionedFileIds, rejectedUpload, withoutFiles } from "../../src/gateway/media-recovery.ts";
+import { rejectedUpload } from "../../src/gateway/media-recovery.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -22,15 +22,9 @@ interface Seen {
   body: string;
 }
 
-/**
- * A stand-in for the Kimi Coding API, with the behaviour measured against the real one on 18 Nov 2026: an upload is
- * always answered 200, a failed one with `status: "error"`; a chat request naming a failed file is refused with
- * `400 Invalid request Error`, one naming an unknown file with 404; `GET /files/<id>` answers the status alone.
- */
 class StubKimi {
   readonly files = new Map<string, "ready" | "error">();
   readonly seen: Seen[] = [];
-  lookupStatus = 200;
   private n = 0;
   readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => this.handle(req) });
 
@@ -47,12 +41,6 @@ class StubKimi {
       const status = body.includes(REJECT_MARK) ? "error" : "ready";
       this.files.set(id, status);
       return this.json({ id, object: "file", purpose: "image", status, status_details: status === "error" ? "image moderation unavailable" : "" });
-    }
-    const one = /^\/coding\/v1\/files\/([^/]+)$/.exec(path);
-    if (req.method === "GET" && one) {
-      if (this.lookupStatus !== 200) return this.json({ error: { message: "try later", type: "server_error" } }, this.lookupStatus);
-      const status = this.files.get(one[1] as string);
-      return status ? this.json({ status }) : this.json(NOT_FOUND, 404);
     }
     if (req.method === "POST" && path === "/coding/v1/chat/completions") {
       const named = [...body.matchAll(/ms:\/\/([A-Za-z0-9._-]+)/g)].map((m) => m[1] as string);
@@ -86,7 +74,7 @@ const app = (over: Partial<GatewayApp> = {}): GatewayApp => ({
   owner: "o",
   namespace: "ns",
   provider: "kimi",
-  style: "anthropic", // as the T3 Kimi apps are registered; the client still speaks the OpenAI-style API under /v1
+  style: "anthropic",
   target: { kind: "pin", identity: "id1" },
   state: "active",
   createdAt: "2026-11-01T00:00:00.000Z",
@@ -148,7 +136,6 @@ const upload = (bytes: string) => {
 };
 
 const image = (id: string) => ({ type: "image_url", image_url: { url: `ms://${id}`, id } });
-/** A conversation as kimi-code sends it: the images of a tool result are parts of the `tool` message. */
 const conversation = (ids: string[], extra = "") =>
   JSON.stringify({
     model: "k3",
@@ -167,92 +154,12 @@ const rows = async (): Promise<UsageRow[]> => {
   return written;
 };
 
-describe("request bodies", () => {
-  const body = enc.encode(conversation(["file_a", "file_b", "file_a"]));
-
-  test("fileIds lists each provider file once, in order", () => {
-    expect(fileIds(body)).toEqual(["file_a", "file_b"]);
-    expect(fileIds(enc.encode(JSON.stringify({ messages: [{ role: "user", content: "ms://file_in_text" }] })))).toEqual([]);
-    expect(fileIds(enc.encode("not json ms://file_a"))).toEqual([]);
-    expect(fileIds(enc.encode(JSON.stringify({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }] })))).toEqual([]);
-  });
-
-  test("mentionedFileIds finds every id in the raw bytes without parsing them", () => {
-    expect(mentionedFileIds(body)).toEqual(["file_a", "file_b"]);
-    expect(mentionedFileIds(enc.encode("not json ms://file_a\" ms://file-b.1_x, ms:// ms://"))).toEqual(["file_a", "file-b.1_x"]);
-    expect(mentionedFileIds(enc.encode(`ms://${"a".repeat(300)}`))).toEqual([]);
-    expect(mentionedFileIds(enc.encode("{}"))).toEqual([]);
-  });
-
-  test("withoutFiles replaces only the parts naming a bad file", () => {
-    const out = withoutFiles(body, new Set(["file_a"]));
-    expect(out?.removed).toBe(2);
-    const messages = (JSON.parse(dec.decode(out!.bytes)) as { messages: Array<{ role: string; content: unknown }> }).messages;
-    expect(messages[2]!.content).toEqual([{ type: "text", text: "<image>" }, { type: "text", text: MEDIA_PLACEHOLDER.image }, { type: "text", text: "</image>" }]);
-    expect(messages[3]!.content).toEqual([{ type: "text", text: "<image>" }, image("file_b"), { type: "text", text: "</image>" }]);
-    expect(messages[0]!.content).toBe("look at these");
-    expect(withoutFiles(body, new Set(["file_other"]))).toBeUndefined();
-    expect(withoutFiles(body, new Set())).toBeUndefined();
-  });
-
-  test("a video part gets the video note", () => {
-    const b = enc.encode(JSON.stringify({ messages: [{ role: "user", content: [{ type: "video_url", video_url: { url: "ms://file_v" } }] }] }));
-    expect(fileIds(b)).toEqual(["file_v"]);
-    expect(dec.decode(withoutFiles(b, new Set(["file_v"]))!.bytes)).toContain(MEDIA_PLACEHOLDER.video);
-  });
-});
-
-describe("provider answers", () => {
+describe("upload rejection", () => {
   test("rejectedUpload reads only a failed file object", () => {
     expect(rejectedUpload(enc.encode(JSON.stringify({ id: "file_1", status: "error", status_details: "parsing failed" })))).toEqual({ id: "file_1", details: "parsing failed" });
     expect(rejectedUpload(enc.encode(JSON.stringify({ id: "file_1", status: "error", status_details: "" })))).toEqual({ id: "file_1", details: "file processing failed" });
     expect(rejectedUpload(enc.encode(JSON.stringify({ id: "file_1", status: "ready" })))).toBeUndefined();
     expect(rejectedUpload(enc.encode("<html>"))).toBeUndefined();
-  });
-
-  test("fileVerdict: failed is bad, gone is bad only for one account, anything unclear is unknown", () => {
-    expect(fileVerdict(200, enc.encode('{"status":"error"}'), false)).toBe("bad");
-    expect(fileVerdict(404, enc.encode("{}"), true)).toBe("bad");
-    expect(fileVerdict(404, enc.encode("{}"), false)).toBe("unknown");
-    expect(fileVerdict(200, enc.encode('{"status":"ready"}'), true)).toBe("ok");
-    expect(fileVerdict(200, enc.encode("{}"), true)).toBe("unknown");
-    expect(fileVerdict(500, enc.encode('{"status":"error"}'), true)).toBe("unknown");
-    expect(fileVerdict(401, enc.encode("{}"), true)).toBe("unknown");
-  });
-
-  test("badFiles keeps a part whose lookup throws", async () => {
-    const bad = await badFiles(["a", "b", "c"], async (id) => {
-      if (id === "b") throw new Error("network");
-      return id === "c" ? "bad" : "ok";
-    });
-    expect([...bad]).toEqual(["c"]);
-  });
-
-  test("KnownBadFiles is per provider, bounded and time-limited", () => {
-    const k = new KnownBadFiles();
-    k.add("kimi", "file_1", 0);
-    expect([...k.among("kimi", ["file_1", "file_2"], 1)]).toEqual(["file_1"]);
-    expect(k.among("zai", ["file_1"], 1).size).toBe(0);
-    expect(k.among("kimi", ["file_1"], 25 * 3_600_000).size).toBe(0);
-    for (let i = 0; i < 2100; i++) k.add("kimi", `f${i}`, 0);
-    expect(k.size).toBe(2000);
-    expect(k.among("kimi", ["f0"], 1).size).toBe(0);
-    expect(k.among("kimi", ["f2099"], 1).size).toBe(1);
-  });
-});
-
-describe("a session poisoned by a failed upload", () => {
-  test("the provider refuses every request that names the file (the wedge, as measured)", async () => {
-    const direct = (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${kimi.server.port}${path}`, init);
-    const form = new FormData();
-    form.set("file", new File([REJECT_MARK], "synthetic.png", { type: "image/png" }));
-    const up = (await (await direct("/coding/v1/files", { method: "POST", body: form })).json()) as { id: string; status: string };
-    expect(up.status).toBe("error");
-    for (let turn = 0; turn < 3; turn++) {
-      const res = await direct("/coding/v1/chat/completions", { method: "POST", body: conversation([up.id]) });
-      expect(res.status).toBe(400);
-      expect(await res.json()).toEqual(INVALID);
-    }
   });
 
   test("an upload the provider marked as failed is answered as an error, so the client keeps no file id", async () => {
@@ -271,104 +178,51 @@ describe("a session poisoned by a failed upload", () => {
     expect(JSON.parse(res.text)).toMatchObject({ id: "file_synthetic1", status: "ready" });
     expect(events("request")[0]).toMatchObject({ status: "ok", http: 200 });
   });
-
-  test("a refused chat request is sent again without the failed file, the rest intact", async () => {
-    kimi.files.set("file_bad", "error");
-    kimi.files.set("file_good", "ready");
-    const res = await chat(conversation(["file_good", "file_bad"]));
-    expect(res.status).toBe(200);
-    expect(JSON.parse(res.text)).toMatchObject({ choices: [{ message: { content: "ok" } }] });
-    expect(res.headers.get(MEDIA_REMOVED_HEADER)).toBe("1");
-    const chats = kimi.chats();
-    expect(chats.length).toBe(2);
-    expect(chats[0]!.body).toContain("ms://file_bad");
-    expect(chats[1]!.body).not.toContain("ms://file_bad");
-    expect(chats[1]!.body).toContain("ms://file_good");
-    expect(chats[1]!.body).toContain(MEDIA_PLACEHOLDER.image);
-    expect(kimi.lookups().map((s) => s.path).sort()).toEqual(["/coding/v1/files/file_bad", "/coding/v1/files/file_good"]);
-    expect(events("media_removed")).toEqual([{ event: "media_removed", app: "k", provider: "kimi", identity: "id1", model: "k3", parts: 1, http: 200 }]);
-    expect(events("request")[0]).toMatchObject({ status: "ok", http: 200, reason: "media_removed" });
-    const r = await rows();
-    expect(r.length).toBe(1);
-    expect(r[0]).toMatchObject({ status: "ok", httpStatus: 200 });
-  });
-
-  test("later turns are repaired before the first send", async () => {
-    kimi.files.set("file_bad", "error");
-    expect((await chat(conversation(["file_bad"]))).status).toBe(200);
-    kimi.seen.length = 0;
-    const res = await chat(conversation(["file_bad"], " again"));
-    expect(res.status).toBe(200);
-    expect(res.headers.get(MEDIA_REMOVED_HEADER)).toBe("1");
-    expect(kimi.seen.map((s) => `${s.method} ${s.path}`)).toEqual(["POST /coding/v1/chat/completions"]);
-    expect(kimi.seen[0]!.body).not.toContain("ms://");
-  });
-
-  test("a failed upload is remembered: a client that kept the id anyway is repaired before the first send", async () => {
-    await upload(REJECT_MARK);
-    kimi.seen.length = 0;
-    expect((await chat(conversation(["file_synthetic1"]))).status).toBe(200);
-    expect(kimi.seen.map((s) => `${s.method} ${s.path}`)).toEqual(["POST /coding/v1/chat/completions"]);
-  });
-
-  test("a file the provider no longer has (404) is removed too", async () => {
-    const res = await chat(conversation(["file_gone"]));
-    expect(res.status).toBe(200);
-    expect(res.headers.get(MEDIA_REMOVED_HEADER)).toBe("1");
-    expect(kimi.chats()[1]!.body).toContain(MEDIA_PLACEHOLDER.image);
-  });
-
-  test("a pool app is repaired with the member that answered", async () => {
-    token = await addApp(app({ name: "kp", target: { kind: "pool" } }));
-    kimi.files.set("file_bad", "error");
-    const res = await call("/kp/v1/chat/completions", { method: "POST", body: conversation(["file_bad"]) });
-    expect(res.status).toBe(200);
-    expect(res.headers.get(MEDIA_REMOVED_HEADER)).toBe("1");
-  });
-
-  test("a pool app keeps a file its member does not have: another member may hold it", async () => {
-    token = await addApp(app({ name: "kp", target: { kind: "pool" } }));
-    const res = await call("/kp/v1/chat/completions", { method: "POST", body: conversation(["file_elsewhere"]) });
-    expect(res.status).toBe(404);
-    expect(kimi.seen.length).toBe(1);
-    kimi.files.set("file_bad", "error");
-    const mixed = await call("/kp/v1/chat/completions", { method: "POST", body: conversation(["file_bad", "file_elsewhere"]) });
-    expect(mixed.status).toBe(404); // the 404 is not looked into for a pool
-  });
 });
 
-describe("refusals the gateway does not repair", () => {
-  test("a 400 for another reason passes through once, and the log says why", async () => {
-    kimi.files.set("file_good", "ready");
-    const res = await chat(conversation(["file_good"], " SYNTHETIC_FIXTURE_OTHER_400"));
-    expect(res.status).toBe(400);
-    expect(JSON.parse(res.text)).toMatchObject({ error: { type: "invalid_request_error" } });
-    expect(res.headers.get(MEDIA_REMOVED_HEADER)).toBeNull();
-    expect(kimi.chats().length).toBe(1);
-    expect(events("media_removed")).toEqual([]);
-    expect(events("request")[0]).toMatchObject({ status: "upstream_error", http: 400, upstream: { type: "invalid_request_error", message: "role must be one of 'system', 'user', 'assistant', 'tool'" } });
-  });
-
-  test("a request with no provider file is never looked up", async () => {
-    const res = await chat(JSON.stringify({ model: "k3", messages: [{ role: "user", content: "SYNTHETIC_FIXTURE_OTHER_400" }] }));
-    expect(res.status).toBe(400);
-    expect(kimi.seen.length).toBe(1);
-  });
-
-  test("when the file lookup fails the refusal stands", async () => {
+describe("Kimi chat requests with ms:// media pass through without body rewrite", () => {
+  test("upstream 400 on a failed ms:// file passes through unchanged with no lookup or retry", async () => {
     kimi.files.set("file_bad", "error");
-    kimi.lookupStatus = 500;
-    const res = await chat(conversation(["file_bad"]));
+    kimi.files.set("file_good", "ready");
+    const body = conversation(["file_good", "file_bad"]);
+    const res = await chat(body);
     expect(res.status).toBe(400);
     expect(JSON.parse(res.text)).toEqual(INVALID);
+    expect(res.headers.get("x-ais-gateway-media-removed")).toBeNull();
     expect(kimi.chats().length).toBe(1);
+    expect(kimi.chats()[0]!.body).toBe(body);
+    expect(kimi.lookups()).toEqual([]);
+    expect(events("media_removed")).toEqual([]);
     expect(events("request")[0]).toMatchObject({ status: "upstream_error", http: 400, upstream: { type: "invalid_request_error", message: "Invalid request Error" } });
   });
 
-  test("another provider's chat request is left alone", async () => {
-    token = await addApp(app({ name: "z", provider: "zai", style: "openai" }));
-    const res = await call("/z/chat/completions", { method: "POST", body: conversation(["file_bad"]) });
-    expect(res.status).toBe(404);
-    expect(kimi.seen.length).toBe(1);
+  test("upstream 404 on a missing ms:// file passes through unchanged for pinned and pool apps", async () => {
+    const body = conversation(["file_gone"]);
+    const pinned = await chat(body);
+    expect(pinned.status).toBe(404);
+    expect(JSON.parse(pinned.text)).toEqual(NOT_FOUND);
+    expect(kimi.chats().length).toBe(1);
+    expect(kimi.chats()[0]!.body).toBe(body);
+    expect(kimi.lookups()).toEqual([]);
+
+    kimi.seen.length = 0;
+    token = await addApp(app({ name: "kp", target: { kind: "pool" } }));
+    const pooled = await call("/kp/v1/chat/completions", { method: "POST", body });
+    expect(pooled.status).toBe(404);
+    expect(JSON.parse(pooled.text)).toEqual(NOT_FOUND);
+    expect(kimi.chats().length).toBe(1);
+    expect(kimi.chats()[0]!.body).toBe(body);
+    expect(kimi.lookups()).toEqual([]);
+  });
+
+  test("a failed upload does not rewrite later chat turns that name its ms:// id", async () => {
+    await upload(REJECT_MARK);
+    kimi.seen.length = 0;
+    const body = conversation(["file_synthetic1"]);
+    const res = await chat(body);
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.text)).toEqual(INVALID);
+    expect(kimi.chats().length).toBe(1);
+    expect(kimi.chats()[0]!.body).toBe(body);
   });
 });

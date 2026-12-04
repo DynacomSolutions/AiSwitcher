@@ -86,14 +86,10 @@ export interface GatewayMetrics {
   sessionsRestoreBytes?(bytes: number): void;
   /** A restore failure inside the gateway (SESSIONS_RESTORE_ERROR_KINDS). */
   sessionsRestoreError?(kind: string): void;
-  /** Media parts replaced by a text note because the provider refused the file they name (media-recovery.ts). */
-  mediaRemoved?(app: string, parts: number): void;
   /** An error event inside a response that began with HTTP 200 (stream or body). Labels are bounded by the implementation. */
   streamError?(e: { app: string; provider: string; event: string; errorType?: string | undefined }): void;
   /** Requests currently queued for request-body budget. */
   bodyBudgetWaiting?(n: number): void;
-  /** A request held open for a full pool: it started (held), got served after the wait, failed, ran out of time, ended by a shutdown, or its client left. */
-  poolHold?(app: string, event: "held" | "served" | "failed" | "timeout" | "drained" | "cancelled"): void;
   /** Members of a provider's pool with a weekly figure, and how many of them are below `threshold` percent weekly use. No member names. */
   poolHeadroom?(provider: string, threshold: number, withHeadroom: number, withReading: number): void;
   /** Seconds a request waited for body budget (0 when it did not have to wait). */
@@ -237,7 +233,6 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly loginExpiry = new Gauge("ais_gateway_login_expiry_timestamp_seconds", "Unix time the stored login's access token expires.");
   private readonly loginLifetime = new Gauge("ais_gateway_login_lifetime_seconds", "Access-token lifetime of the stored login (expiry minus mint time, or the provider default when the mint time is unknown).");
   private readonly loginRevokedGauge = new Gauge("ais_gateway_login_revoked", "1 while the stored login is diagnosed dead (only a new login helps), else 0.");
-  private readonly poolHolds = new Counter("ais_gateway_pool_holds_total", "Requests held open for a full pool, by app and event (held, served, failed, timeout, drained, cancelled).");
   /** App hierarchy for dashboard joins. Labels app (the key), consumer (the app group), provider and target (`pool` or `pin`; never the pinned identity). */
   private readonly appInfo = new ReplacingGauge("ais_gateway_app_info", "Active gateway apps (keys) with their consumer, provider and target kind (pool or pin). Always 1. Every replica exports every app: join with * on(app) group_left(consumer) group by (app, consumer) (ais_gateway_app_info).");
   private readonly poolHeadroomGauge = new Gauge("ais_gateway_pool_members_with_headroom", "Pool members whose weekly use is below the threshold percent, by provider. Members without a reading are not counted.");
@@ -247,7 +242,6 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly failOpens = new Counter("ais_gateway_fail_open_total", "Safety checks skipped so the request could proceed.");
   private readonly geminiRefusals = new Counter("ais_gateway_gemini_refusals_total", "Gemini 429 answers from the provider, by app, requested model and kind (quota or rate).");
   private readonly holdShareErrors = new Counter("ais_gateway_hold_share_errors_total", "Shared provider hold table calls that failed; the replica kept its own holds.");
-  private readonly mediaRemovals = new Counter("ais_gateway_media_removed_total", "Media parts replaced by a text note because the provider refused the file they name.");
   private readonly unreadable = new Counter("ais_gateway_credential_unreadable_total", "Credential reads that failed at warm-up, per app identity.");
   private readonly streamErrors = new Counter("ais_gateway_stream_errors_total", "Error events inside a response that began with HTTP 200, by app, provider, event and error type.");
   private readonly streamErrorTypes = new Set<string>();
@@ -392,9 +386,6 @@ export class PrometheusMetrics implements GatewayMetrics {
     }
     this.streamErrors.inc({ app: e.app, provider: e.provider, event, error_type: errorType });
   }
-  mediaRemoved(app: string, parts: number): void {
-    this.mediaRemovals.inc({ app }, parts);
-  }
 
   browserCall(tool: string, outcome: string, seconds: number): void {
     // Labels come from fixed sets only, whatever the caller passed.
@@ -477,10 +468,6 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   bodyBudgetWaiting(n: number): void {
     this.budgetWaiting = n;
-  }
-
-  poolHold(app: string, event: "held" | "served" | "failed" | "timeout" | "drained" | "cancelled"): void {
-    this.poolHolds.inc({ app, event });
   }
 
   poolHeadroom(provider: string, threshold: number, withHeadroom: number, withReading: number): void {
@@ -588,7 +575,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.poolHolds, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.mediaRemovals, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
     for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());

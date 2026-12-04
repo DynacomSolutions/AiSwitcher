@@ -76,7 +76,6 @@ describe("pool failover on overload and server errors before content", () => {
       now: () => new Date(clock),
       metrics: { ...noopMetrics, failover: (app: string, reason: string) => { failovers.push({ app, reason }); } },
       log: (line) => logs.push(line),
-      poolHold: { maxMs: 6 * HOURS, checkMs: 30_000, pingMs: 15_000 },
     };
     const app = mk("pool", { kind: "pool" });
     await store.putApp(app);
@@ -228,22 +227,17 @@ describe("pool failover on overload and server errors before content", () => {
     expect(who).toEqual(["a"]);
   });
 
-  test("a held replay keeps reserve members out of real upstream requests", async () => {
+  test("reserve members stay out of real upstream requests and return native 429", async () => {
     usage = { a: weekly(95, T0.getTime() + 3 * HOURS), b: weekly(95, T0.getTime() + 3 * HOURS) };
     await store.putApp({ ...mk("pool", { kind: "pool" }), reservePercent: 90 });
-    deps.usageFor = async (_p, id) => {
-      const r = usage[id];
-      const reset = Date.parse(r?.windows?.[0]?.resetsAt ?? "");
-      return r && reset <= clock ? weekly(10, clock + 7 * 24 * HOURS) : r;
-    };
-    deps.sleep = async (ms) => { clock += ms; usage = { a: live(10), b: live(20) }; };
     let n = 0;
     handler = () => (n++ === 0 ? overloaded(529, "req_first") : okStream());
     const res = await post(createGatewayApp(deps), { stream: true });
+    expect(res.status).toBe(429);
     const text = await res.text();
-    expect(text).toContain("event: ping");
-    expect(text).toContain("overloaded_error");
-    expect(who).toEqual(["a"]);
+    expect(text).not.toContain("event: ping");
+    expect(text).toContain("Resets at");
+    expect(who).toEqual([]);
     expect(failovers).toEqual([]);
   });
 
