@@ -1,5 +1,5 @@
 import type * as React from "react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 
 import { TimeSeriesChart, ChartSkeleton, CHART_HEIGHT } from "@/components/charts/TimeSeriesChart";
@@ -53,12 +53,32 @@ const METRICS: { value: BreakdownMetric; label: string }[] = [
 const AXIS_MONEY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2 });
 const TOOL_OPTIONS = BREAKDOWN_TOOLS.map((t) => ({ value: t, label: t }));
 const KIND_OPTIONS = KIND_ORDER.filter((k) => k !== "other").map((k) => ({ value: k, label: kindLabel(k) }));
-/** The table shows this many rows at most. The ranking itself holds all of them. */
+/** The table shows this many rows initially and expands up to MAX_CONSUMER_ROWS on click. */
+const INITIAL_CONSUMER_ROWS = 25;
 const MAX_CONSUMER_ROWS = 100;
-const CONSUMER_SKELETON_ROWS = 8;
+const CONSUMER_SKELETON_ROWS_DEFAULT = 8;
+const CONSUMER_ROWS_KEY = "ais.breakdown.consumers.rows";
+const CONSUMER_ROW_CLASS = "h-11";
 /** Column widths in px (name, calls, input, output, cache read, cache write, cost, share). Fixed layout: the skeleton rows and the
  * loaded rows share the same columns, so the header cells keep their place from the first frame. */
 const CONSUMER_COLUMNS = [256, 88, 96, 96, 112, 112, 104, 176] as const;
+
+function readConsumerRows(): number {
+  try {
+    const n = Number(window.sessionStorage.getItem(CONSUMER_ROWS_KEY));
+    return Number.isInteger(n) && n >= 1 ? Math.min(n, INITIAL_CONSUMER_ROWS) : CONSUMER_SKELETON_ROWS_DEFAULT;
+  } catch {
+    return CONSUMER_SKELETON_ROWS_DEFAULT;
+  }
+}
+
+function writeConsumerRows(count: number): void {
+  try {
+    if (count >= 1) window.sessionStorage.setItem(CONSUMER_ROWS_KEY, String(Math.min(count, INITIAL_CONSUMER_ROWS)));
+  } catch {
+    // A browser without storage keeps the default.
+  }
+}
 const DASH = "-";
 
 const browserToday = (): string => dayInZone(Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -204,8 +224,17 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
   emptyText: string | null;
   failed: boolean;
 }) {
-  const shown = rows.slice(0, MAX_CONSUMER_ROWS);
+  const [showAll, setShowAll] = useState(false);
+  const [skeletonRows] = useState(readConsumerRows);
+  const capped = rows.slice(0, MAX_CONSUMER_ROWS);
+  const shown = showAll ? capped : capped.slice(0, INITIAL_CONSUMER_ROWS);
   const columns = 8;
+
+  useEffect(() => {
+    if (loading || failed || capped.length === 0) return;
+    writeConsumerRows(capped.length);
+  }, [loading, failed, capped.length]);
+
   return (
     <Card className="gap-3">
       <CardHeader>
@@ -235,11 +264,11 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
           </TableHeader>
           <TableBody>
             {loading
-              ? Array.from({ length: CONSUMER_SKELETON_ROWS }, (_, i) => (
-                  <TableRow key={i} className="hover:bg-transparent" aria-hidden>
+              ? Array.from({ length: skeletonRows }, (_, i) => (
+                  <TableRow key={i} className={`${CONSUMER_ROW_CLASS} hover:bg-transparent`} aria-hidden>
                     {Array.from({ length: columns }, (__, c) => (
                       <TableCell key={c}>
-                        <Skeleton className="h-4 w-full" />
+                        <Skeleton className="h-5 w-full" />
                       </TableCell>
                     ))}
                   </TableRow>
@@ -253,7 +282,7 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
                   </TableRow>
                 )
                 : shown.map((row) => (
-                    <TableRow key={`${row.kind}/${row.name}`}>
+                    <TableRow key={`${row.kind}/${row.name}`} className={CONSUMER_ROW_CLASS}>
                       <TableCell className="max-w-72">
                         <span className="flex items-center gap-2">
                           <Badge variant="muted">{kindLabel(row.kind)}</Badge>
@@ -273,8 +302,15 @@ function ConsumersTab({ rows, metric, loading, emptyText, failed }: {
                   ))}
           </TableBody>
         </Table>
-        {rows.length > MAX_CONSUMER_ROWS ? (
-          <p className="px-6 pt-3 text-meta text-muted-foreground">Showing the top {MAX_CONSUMER_ROWS} of {formatCount(rows.length)} consumers.</p>
+        {!loading && capped.length > INITIAL_CONSUMER_ROWS ? (
+          <div className="flex flex-wrap items-center gap-3 px-6 pt-2">
+            <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setShowAll((v) => !v)}>
+              {showAll ? `Show top ${INITIAL_CONSUMER_ROWS}` : `Show top ${capped.length}`}
+            </Button>
+            {showAll && rows.length > MAX_CONSUMER_ROWS ? (
+              <p className="text-meta text-muted-foreground">Showing the top {MAX_CONSUMER_ROWS} of {formatCount(rows.length)} consumers.</p>
+            ) : null}
+          </div>
         ) : null}
       </CardContent>
     </Card>

@@ -165,6 +165,33 @@ let gatewayRows = SESSION_ROWS;
 let projectsShape: "live" | "many" = "live";
 /** A console with no gateway registry (and no identities at all). */
 let registryEmpty = false;
+/** Includes a Bedrock provider (alphabetically first, zero limit windows, wrapped API key action at 360/390 px). */
+let bedrockFirst = false;
+const BEDROCK_IDS = ["SYNTHETIC_FIXTURE-bedrock-a"];
+const breakdownConsumersDoc = (count = 120) => {
+  const days = [dayKey(0)];
+  const kinds = ["conversation", "mcp", "tool"];
+  const names = Array.from({ length: count }, (_, i) => (i === 0 ? "conversation" : `synthetic-consumer-${String(i).padStart(3, "0")}`));
+  const columns = {
+    day: names.map(() => 0),
+    kind: names.map((_, i) => i % 3),
+    name: names.map((_, i) => i),
+    calls: names.map((_, i) => count - i),
+    input: names.map((_, i) => (count - i) * 1000),
+    output: names.map((_, i) => (count - i) * 200),
+    cacheRead: names.map(() => 0),
+    cacheWrite: names.map(() => 0),
+    costUsd: names.map((_, i) => (count - i) * 0.25),
+  };
+  return {
+    estimate: true, label: "ESTIMATES from the gateway ledger.", attribution: "rule", generatedAt: iso(0), zone: "UTC",
+    source: "gateway-ledger", toolDataFrom: dayKey(30), complete: true, range: { from: null, to: null },
+    identities: [{ id: ["claude", "alpha"].join("."), tool: "claude", identity: "alpha", kind: "identity", state: "ready", filesRead: 1 }],
+    days, kinds, names, models: [], columns, rows: count,
+    totals: { calls: count * 10, input: count * 10_000, output: count * 2_000, cacheRead: 0, cacheWrite: 0, costUsd: count * 2 },
+    grain: "day", truncated: false, notes: [],
+  };
+};
 /** API paths that answer 500. */
 const FAIL = new Set<string>();
 const answered = new Set<string>();
@@ -172,15 +199,26 @@ const DOCS: Record<string, () => unknown> = {
   "/api/usage": usageDoc,
   "/api/usage/series": cube,
   "/api/usage/projects": () => (projectsShape === "live" ? projectsDoc() : projectsManyDoc()),
+  "/api/usage/breakdown/series": () => breakdownConsumersDoc(120),
   "/api/sessions/gateway": () => ({
     sessions: gatewayRows, total: gatewayRows.length, activeCount: gatewayRows.filter((r) => r.active).length, truncated: false, days: 30,
     rule: "gateway sessions active in the last 10 min", error: null, asOf: iso(0),
   }),
   "/api/sessions/tree": () => ({ tools: [], generatedAt: iso(0), days: 30, cached: false, stale: false }),
   "/api/transcripts/sessions": () => ({ enabled: true, days: 30, sessions: [], nodes: [], generatedAt: iso(0) }),
-  "/api/identities": () => ({ registries: registryEmpty ? [] : REGISTRIES }),
+  "/api/identities": () => ({
+    registries: registryEmpty ? [] : [
+      ...(bedrockFirst ? [{ toolName: "bedrock", path: "p", readOnly: true, identities: BEDROCK_IDS.map(identityDto) }] : []),
+      ...REGISTRIES,
+    ],
+  }),
   "/api/pools/usage": () => (registryEmpty ? { ...poolsDoc(), pools: [] } : poolsDoc()),
-  "/api/auth": () => (registryEmpty ? { entries: [] } : AUTH),
+  "/api/auth": () => ({
+    entries: registryEmpty ? [] : [
+      ...(bedrockFirst ? BEDROCK_IDS.map((identity) => ({ toolName: "bedrock", identity, kind: "apikey", state: "ok", fixable: ["bedrock-key"] })) : []),
+      ...AUTH.entries,
+    ],
+  }),
   "/api/auth/refresh": () => ({ results: [], rows: [], gateway: { state: "ok" } }),
   "/api/limits": () => (registryEmpty ? { cached: false, fetchedAt: iso(0), results: [] } : limitsDoc()),
   "/api/limits/auto-reset": () => (registryEmpty ? { configured: false } : autoResetDoc()),
@@ -261,6 +299,7 @@ const RECORDER = `(() => { window.__f = []; window.__ls = 0;
     for (const e of m.querySelectorAll('[data-slot=account-row][data-key], [data-slot=card][data-key]')) put('card:' + e.getAttribute('data-key'), e);
     const hh = {}; for (const sel of ['pool-summary-loading', 'pool-summary', 'pool-usage-loading', 'limits-section', 'login-section', 'auto-reset', 'pool-members-loading']) { const e = m.querySelector('[data-slot=' + sel + ']'); if (e) hh[sel] = r(e.getBoundingClientRect().height); }
     const pg = m.querySelector('[data-slot=pool-group]'); if (pg) hh.poolGroup = r(pg.getBoundingClientRect().height);
+    const fg = m.querySelector('[data-slot=provider-section]'); if (fg) hh.firstGroup = r(fg.getBoundingClientRect().height);
     const cd = m.querySelector('[data-slot=pool-group] [data-key]'); if (cd) hh.card = r(cd.getBoundingClientRect().height);
     const ps = m.querySelector('[data-slot=pool-group]'); if (ps) hh.poolKids = [...ps.children].map((c) => Math.round(c.getBoundingClientRect().height)).join(',');
     window.__f.push({ hh,  t: performance.now(), bottom: t ? r(t.getBoundingClientRect().bottom) : null, rows: body.length, rowH: body[0] ? r(body[0].getBoundingClientRect().height) : null, skel: m.querySelectorAll('[data-slot=skeleton], .animate-pulse').length, doc: r(document.documentElement.scrollHeight), k });
@@ -487,6 +526,7 @@ async function freshTab(): Promise<void> {
 const storedKeys = () => page.eval<string[]>("Object.keys(sessionStorage).filter((k) => k.startsWith('ais.skeleton-height.'))");
 function resetFlags(): void {
   registryEmpty = false;
+  bedrockFirst = false;
   FAIL.clear();
   partialPool = false;
   idShape = "plain";
@@ -667,6 +707,60 @@ describe("Identities: the push toggle card is as tall as its own content once se
           }
         } finally {
           await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: stub.identifier });
+        }
+      }, 90_000);
+    }
+  }
+});
+
+describe("Identities: first provider group holds its height at 360 and 390 px (zero-window card and wrapped action button)", () => {
+  for (const [width, height, mobile] of VIEWPORTS) {
+    test(`second visit, ${width} px: first provider group height moves at most 4 px`, async () => {
+      resetFlags();
+      bedrockFirst = true;
+      idShape = "live";
+      await setViewport(width, height, mobile);
+      const needs = Object.keys(STEPS_LIVE);
+      await visit("/identities", "second", needs, STEPS_LIVE);
+      await waitFor("the provider groups", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main [data-slot=provider-section]').length === 4"));
+      await sleep(1_200);
+      const frames = await page.eval<Frame[]>("window.__f");
+      const shift = await page.eval<number>("window.__ls");
+      const groupHs = frames.map((f) => f.hh.firstGroup).filter((h): h is number => typeof h === "number");
+      console.log(`${width}px bedrock-first identities: first group height ${groupHs[0]} -> ${groupHs[groupHs.length - 1]}, spread ${spread(groupHs).toFixed(1)} px, layout shift ${shift.toFixed(4)}`);
+      await shot(`identities-first-group-${width}.png`);
+      expect(groupHs.length).toBeGreaterThan(5);
+      expect(spread(groupHs), "first provider group height").toBeLessThanOrEqual(4);
+      expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+    }, 90_000);
+  }
+});
+
+describe("Breakdown Top consumers: table height holds with 120 consumers", () => {
+  for (const which of ["first", "second"] as const) {
+    for (const [width, height, mobile] of VIEWPORTS) {
+      test(`${which} visit, ${width} px: initial 25 rows with expand toggle and stable table bottom`, async () => {
+        resetFlags();
+        await setViewport(width, height, mobile);
+        const needs = ["/api/usage/breakdown/series"];
+        await visit("/breakdown/consumers", which, needs, { "/api/usage/breakdown/series": 1_800 });
+        await waitFor("the loaded consumers table", 10_000, async () => page.eval<boolean>("document.querySelectorAll('main table tbody tr:not([aria-hidden])').length === 25"));
+        await sleep(1_000);
+        const frames = await page.eval<Frame[]>("window.__f");
+        const shift = await page.eval<number>("window.__ls");
+        const bottoms = frames.filter((f) => f.bottom !== null).map((f) => f.bottom as number);
+        const rowHs = frames.filter((f) => f.rowH !== null).map((f) => f.rowH as number);
+        const expandText = await page.eval<string>("[...document.querySelectorAll('main button')].find((b) => /Show top 100/.test(b.textContent || ''))?.textContent?.trim() || ''");
+        console.log(`${which} ${width}px breakdown consumers: bottom ${bottoms[0]} -> ${bottoms[bottoms.length - 1]}, spread ${spread(bottoms).toFixed(1)} px, rowH ${rowHs[0]} -> ${rowHs[rowHs.length - 1]}, shift ${shift.toFixed(4)}`);
+        await shot(`breakdown-consumers-${which}-${width}.png`);
+        expect(expandText).toBe("Show top 100");
+        expect(spread(rowHs), "first row height").toBeLessThanOrEqual(1);
+        expect(shift, "cumulative layout shift").toBeLessThan(0.005);
+        if (which === "second") {
+          expect(spread(bottoms), "table bottom on second visit").toBeLessThanOrEqual(4);
+        } else {
+          expect(bottoms[bottoms.length - 1]! - bottoms[0]!, "first visit growth bounded under 1000 px").toBeLessThan(1000);
+          expect(Math.min(...bottoms), "table never shrinks").toBeGreaterThanOrEqual(bottoms[0]! - 4);
         }
       }, 90_000);
     }
