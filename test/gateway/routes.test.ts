@@ -149,8 +149,9 @@ describe("model lists", () => {
       seen = [];
       const res = await call("app", path, { method: "GET" });
       expect(res.status).toBe(200);
-      expect(seen).toHaveLength(1);
-      expect(new URL(seen[0]!.url).search).toBe("");
+      // The first read goes upstream; the second path shares the account's cached list (models-cache.ts).
+      expect(seen).toHaveLength(path === "/models" ? 1 : 0);
+      if (seen[0]) expect(new URL(seen[0].url).search).toBe("");
     }
     seen = [];
     const custom = await call("app", "/backend-api/codex/models?client_version=0.180.0", { method: "GET" });
@@ -205,7 +206,8 @@ describe("pool model lists are the union of every member's list", () => {
       expect(body.models.find((m) => m.slug === "gpt-reserve")?.visibility).toBe("hide");
       // The union has its own ETag, never one member's.
       expect(res.headers.get("etag")).toMatch(/^W\/"[0-9a-f]{32}"$/);
-      expect(seen.map(memberOf).sort()).toEqual(["a", "b"]);
+      // Only the first round reads upstream; the second is served from the cached lists of both accounts.
+      expect(seen.map(memberOf).sort()).toEqual(busy === "a" ? ["a", "b"] : []);
       for (const s of seen) {
         expect(new URL(s.url).search).toBe("?client_version=0.167.2");
         expect(s.headers.get("chatgpt-account-id")).toBe("acct");
@@ -307,10 +309,10 @@ describe("model lists never hit the reserve", () => {
       const res = await call("cx", path, { method: "GET" });
       expect(res.status).toBe(200);
       expect(((await res.json()) as { models: Array<{ slug: string }> }).models.map((m) => m.slug)).toEqual(["gpt-6.2-astra"]);
-      expect(seen.map((s) => s.headers.get("authorization"))).toEqual(["Bearer tok-a"]);
+      // One upstream read in all; the other paths use the account's cached list.
+      expect(seen.map((s) => s.headers.get("authorization"))).toEqual(path === "/models" || path.includes("client_version") ? ["Bearer tok-a"] : []); // a new query is a new cache key
       expect(requests.at(-1)).toMatchObject({ app: "cx", provider: "codex", status: "ok", httpStatus: 200 });
     }
-    expect(seen).toHaveLength(1);
   });
 
   test("only GET /codex/models is a list: the rest of /codex/* keeps the reserve", async () => {

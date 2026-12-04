@@ -5,6 +5,7 @@ import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
 import { codexListClientVersion } from "./providers/codex.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
+import { CodexModelsCache } from "./models-cache.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
@@ -85,6 +86,17 @@ export function withoutAisQuota<T>(value: T): T {
   return out as T;
 }
 
+/** One Codex list cache for each gateway (its deps), shared by every app on it. */
+const codexCaches = new WeakMap<object, CodexModelsCache>();
+function codexCacheOf(deps: GatewayDeps): CodexModelsCache {
+  let c = codexCaches.get(deps);
+  if (!c) {
+    c = new CodexModelsCache(deps.kvCache, (e) => deps.metrics?.codexModelsCache?.(e), deps.log ?? ((l) => console.info(l)), () => deps.now().getTime());
+    codexCaches.set(deps, c);
+  }
+  return c;
+}
+
 export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const { app, deps, style, url, signal } = input;
   let names: string[];
@@ -107,7 +119,11 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const ask = async (name: string): Promise<MemberAnswer> => {
     try {
       const cred = await deps.creds.get(app.provider, name);
-      const res = await fetchMemberList(deps, adapter, cred, url, incoming, signal);
+      // Codex: one read per account for every app and replica (models-cache.ts). The shared read is not tied to this request's signal.
+      const res = app.provider === "codex"
+        ? await codexCacheOf(deps).read(name, url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s))
+        : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
+      if (!res) return { name };
       if (!res.ok) return { name, res };
       const text = await res.text();
       let json: unknown;

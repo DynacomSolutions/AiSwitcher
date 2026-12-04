@@ -1612,6 +1612,20 @@ Free text goes through `redactText`. `grant_id` is a credit or grant ID only.
 
 Codex lists models only for a named client. The real CLI sends `?client_version=`. Proxied client requests forward only the query string the client sent and never inject a default `client_version`. Internal gateway reads (`models-check` and `listAppModels`) call `listUrl` (`models-union.ts`), which adds `codexListClientVersion()` (`CODEX_VERSION` env var if valid semver, else `CODEX_LIST_CLIENT_VERSION` in `providers/codex.ts`) because upstream returns HTTP 400 without it. Without it the check showed "Provider request failed" for every codex row (30 Nov 2026), while codex turns still worked. The index row carries `upstreamFailedStatus` and `upstreamFailedDetail`, so the page shows the HTTP status and a short cause. The cause passes `redactText`, `redactLinks` and a UUID filter. A pool with no active member says "the gateway pool has no active member" instead of "no pool member answered".
 
+### Codex model list cache (`src/gateway/models-cache.ts`)
+
+Cause (5 Dec 2026): about 45 Codex workers read `GET /<app>/models` at the same time, and upstream answered every read with 429. T3 then used a stale catalogue without `gpt-6.2-sol`, and `thread/start` stalled.
+
+The gateway now keeps one Codex model list for each upstream account (identity). Every app on that account, and every gateway replica, shares it. Storage is L1 memory plus the HoardDB KV (`SwrCache`, key prefix `codex-models:`, the key also holds the URL because of `client_version`). No new store.
+
+- Fresh for 5 minutes. After that, a stale list is served at once and one background read refreshes it (stale window 24 hours).
+- Single flight: one upstream read for each account at a time on a replica. The shared read has its own 15 s timeout, so one client abort does not cancel it for the others.
+- An upstream 429, 5xx or bad body is never cached. A stale list is served with 200 and one `codex_models_stale_served` log line. A failed read starts a 30 s backoff for that account on that replica.
+- With no list ever cached, the upstream error passes through unchanged. The gateway never answers with an empty list.
+- Hold check: `/models` answers before the member pick and before any hold code. A 429 on `/models` sets no hold and does not count against the account. A test proves that `/responses` still goes upstream after it.
+- The only gateway-made `/models` reads are the model list check (admin `GET /models-check`) and the Gemini live list (`listAppModels`). Both use the same cache for Codex. They do not cause the storm: the client fan-out does.
+- Metric `ais_gateway_codex_models_cache_total{event}`: `hit`, `stale`, `upstream`, `upstream_error`.
+
 ### Codex reset outcomes that need reconciliation
 
 Before a pool or automatic reset POST, the gateway commits an account guard in PostgreSQL under the shared redemption lock.
