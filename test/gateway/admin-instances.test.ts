@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { favouritesToken } from "../../src/gateway/favourites-token.ts";
 import { instancesToken } from "../../src/gateway/instances-token.ts";
+import { instancesFromEnv } from "../../src/cli/gateway/dispatch.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { verifyToken } from "../../src/gateway/tokens.ts";
 
@@ -28,6 +29,14 @@ beforeEach(async () => {
 afterEach(() => undefined);
 
 describe("t3-instances scope", () => {
+  test("with the default namespaces, the pool app in agents hands out an instance token", async () => {
+    const def = createAdminApp({ store, adminToken: ADMIN, now: () => now, instances: { ...instancesFromEnv({})!, log: (l) => logs.push(l) } });
+    await def.request("http://admin.test/apps/agents-codex", { method: "PUT", headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json" }, body: JSON.stringify({ ...base, namespace: "agents", provider: "codex", style: "openai" }) });
+    const res = await def.request("http://admin.test/apps/agents-codex/instance-token", { method: "POST", headers: { authorization: `Bearer ${scope()}` } });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { app: string }).app).toBe("agents-codex");
+  });
+
   test("lists apps with names, provider, mode, target and namespace only", async () => {
     await put("agents-codex", { provider: "codex", style: "openai", namespace: "prod" });
     await put("agents-grok", { provider: "grok", style: "openai" });

@@ -3,6 +3,7 @@ import { CliUsageError } from "../errors.ts";
 import { resolveRemoteBase } from "./local-remote.ts";
 import { runKubectl } from "./kube-secret.ts";
 import { runAppCommand, runUsageCommand, type GatewayCliDeps } from "./apps.ts";
+import { DEFAULT_POOL_APPS_NAMESPACE } from "../../gateway/instances-token.ts";
 import { localGatewayTlsPort } from "../../gateway/local-tls.ts";
 import { CONNECT_RELAY_DEFAULT_PORT, parseUpstreams, startConnectRelay, type ConnectRelay } from "../../gateway/connect-relay.ts";
 import { installDrainHandlers, LOCAL_GATEWAY_DEFAULT_PORT, startLocalGateway } from "../../gateway/local.ts";
@@ -236,10 +237,10 @@ export function sessionsRestoreFromEnv(env: Record<string, string | undefined>):
 
 export const INSTANCES_NAMESPACES_ENV = "AIS_GATEWAY_INSTANCES_NAMESPACES";
 
-/** The namespaces for the t3-instances scope: a comma list, default `dev`. An empty value turns the scope off. */
+/** The namespaces for the t3-instances scope: a comma list, default `dev` and the pool apps namespace (`agents`). An empty value turns the scope off. */
 export function instancesFromEnv(env: Record<string, string | undefined>): { namespaces: string[] } | undefined {
   const raw = env[INSTANCES_NAMESPACES_ENV];
-  if (raw === undefined) return { namespaces: ["dev"] };
+  if (raw === undefined) return { namespaces: ["dev", DEFAULT_POOL_APPS_NAMESPACE] };
   const namespaces = raw.split(",").map((n) => n.trim()).filter(Boolean);
   return namespaces.length > 0 ? { namespaces } : undefined;
 }
