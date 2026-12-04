@@ -1,19 +1,25 @@
 /**
  * Settings of the console's database session reader, from the environment.
  *
- * `AIS_SESSIONS_SOURCE` is `files` (default), `db` or `auto`. The reader shares the object store and age settings of
- * the enrichment loop (`enrich-config.ts`). The enrichment flag is not needed here. The database URL is
- * `AIS_SESSIONS_DATABASE_URL`, else `AIS_GATEWAY_DATABASE_URL`.
+ * `AIS_SESSIONS_SOURCE` is `db`, `files` or `auto`. When unset or empty, the mode defaults to `db` if all
+ * database, object store and age settings are present, and falls back to `files` otherwise. The reader shares
+ * the object store and age settings of the enrichment loop (`enrich-config.ts`). The enrichment flag is not
+ * needed here. The database URL is `AIS_SESSIONS_DATABASE_URL`, else `AIS_GATEWAY_DATABASE_URL`.
  */
 
 export type SessionsSourceMode = "files" | "db" | "auto";
 
 export const SESSIONS_SOURCE_ENV = "AIS_SESSIONS_SOURCE";
 
-/** The mode. An unknown or empty value means `files`: a typo never moves the live page to the database. */
+/**
+ * The mode. When unset or empty, defaults to `db` if all database, object store and age settings are present,
+ * and falls back to `files` otherwise. An unknown value falls back to `files`.
+ */
 export function sessionsSourceMode(env: Record<string, string | undefined>): SessionsSourceMode {
   const v = env[SESSIONS_SOURCE_ENV]?.trim().toLowerCase();
-  return v === "db" || v === "auto" ? v : "files";
+  if (v === "files" || v === "db" || v === "auto") return v;
+  if (!v) return missingReaderSettings(env).length === 0 ? "db" : "files";
+  return "files";
 }
 
 export interface SessionsReaderConfig {

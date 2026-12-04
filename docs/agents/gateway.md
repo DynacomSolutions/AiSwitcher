@@ -2833,11 +2833,13 @@ sessions of every node, past and live, joined with the gateway ledger (`gateway_
 
 ## Console Sessions page from the database (`src/server/sessions-db/`)
 
-The console Sessions page (`/api/sessions/tree`, `/api/sessions/transcript`) can read the session store instead of the host
-folders. The default stays the files. Row 20.312 moves the default.
+The console Sessions page (`/api/sessions/tree`, `/api/sessions/transcript`) reads Claude and Codex sessions from the session
+store by default when all database, object store and age settings are present (Row 20.312). Otherwise it falls back to host
+files.
 
-- Switch: `AIS_SESSIONS_SOURCE=files|db|auto`. An empty or unknown value means `files`.
-  - `files`: no database is touched.
+- Switch: `AIS_SESSIONS_SOURCE=files|db|auto`. When unset or empty, it defaults to `db` if all database, object store and age
+  settings are present, and falls back to `files` otherwise. An unknown value falls back to `files`.
+  - `files`: no database is touched. Use `AIS_SESSIONS_SOURCE=files` to force host files even when database settings exist.
   - `db`: Claude and Codex sessions come from the database. Missing settings make a read fail, and the error names the
     settings, never values. The driver connect limit is 10 s. A failed read is an error (the tree slice carries `error`, a transcript answers `502`).
   - `auto`: the database when its settings are complete and it answers a probe, else the files. The probe waits 3 s at most

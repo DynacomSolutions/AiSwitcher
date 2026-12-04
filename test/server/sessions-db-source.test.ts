@@ -276,17 +276,28 @@ describe("source selection", () => {
     AIS_SESSIONS_S3_SECRET_ACCESS_KEY: "ksecret",
     AIS_SESSIONS_AGE_IDENTITY: "AGE-SECRET-KEY-1TEST",
   };
-  test("the default and unknown values are files", () => {
+  test("defaults to db when all reader settings exist, otherwise files; explicit and unknown values work", () => {
     expect(sessionsSourceMode({})).toBe("files");
     expect(sessionsSourceMode({ AIS_SESSIONS_SOURCE: "" })).toBe("files");
+    expect(sessionsSourceMode({ ...settings, AIS_SESSIONS_AGE_IDENTITY: undefined })).toBe("files");
+    expect(sessionsSourceMode(settings)).toBe("db");
+    expect(sessionsSourceMode({ ...settings, AIS_SESSIONS_SOURCE: "" })).toBe("db");
+    expect(sessionsSourceMode({ ...settings, AIS_SESSIONS_SOURCE: "files" })).toBe("files");
+    expect(sessionsSourceMode({ ...settings, AIS_SESSIONS_SOURCE: " FILES " })).toBe("files");
     expect(sessionsSourceMode({ AIS_SESSIONS_SOURCE: "dbb" })).toBe("files");
+    expect(sessionsSourceMode({ ...settings, AIS_SESSIONS_SOURCE: "dbb" })).toBe("files");
     expect(sessionsSourceMode({ AIS_SESSIONS_SOURCE: " AUTO " })).toBe("auto");
     expect(sessionsSourceMode({ AIS_SESSIONS_SOURCE: "db" })).toBe("db");
   });
-  test("files touches no database even when every setting is present", async () => {
+  test("unset AIS_SESSIONS_SOURCE opens db when every setting is present", async () => {
+    const f = await makeFixture();
+    const h = await openSessionsSource({ ...settings }, { store: f.store, parts: f.objects });
+    expect(h).toMatchObject({ mode: "db", used: "db", fallback: false });
+  });
+  test("explicit files touches no database even when every setting is present", async () => {
     const f = await makeFixture();
     f.store.failWith = new Error("must not be called");
-    const h = await openSessionsSource({ ...settings }, { store: f.store });
+    const h = await openSessionsSource({ ...settings, AIS_SESSIONS_SOURCE: "files" }, { store: f.store });
     expect(h).toMatchObject({ mode: "files", used: "files", fallback: false });
     expect(f.store.calls).toBe(0);
   });
