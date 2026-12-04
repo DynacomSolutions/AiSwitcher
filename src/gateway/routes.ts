@@ -36,16 +36,19 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  * - speech to text: ChatGPT's `backend-api/transcribe`, the endpoint behind ChatGPT dictation for a ChatGPT login (multipart
  *   audio, bytes passed through untouched). Named from memory of the ChatGPT backend, not present in the installed codex
  *   0.145 binary, and not proven live.
- * - Codex reset credits: `/wham/rate-limit-reset-credits` (also `/api/codex/...`), taken from the strings of the installed
- *   codex binary; its summary carries `available_count`.
+ * - Codex reset credits: `/wham/rate-limit-reset-credits` (also `/api/codex/...`). Pinned apps forward this route to
+ *   upstream (`PIN_FORWARD`). Pool apps sum `available_count` across allowed members because a pool has no single
+ *   upstream account.
  * - Codex accounts check: `/wham/accounts/check` (also `/accounts/check[/<version>]`), which codex 0.167 calls on `account/read`
  *   ("workspace routing discovery") and requires to list the selected workspace, i.e. the placeholder login's `ais-<app>` id.
  *   Forwarded with the member's login it would list real workspaces, so the gateway serves a one-workspace answer built from
  *   the app alone, for pool and pinned apps alike (no upstream call, no member data).
  * - Codex usage: `/wham/usage` (and `/api/codex/usage`), what codex 0.166 calls for `account/rateLimits/read` when its
- *   config sets `chatgpt_base_url` (T3 Code reads usage this way). Codex adds `/backend-api` to that base, so every codex
- *   served path is also accepted under `/backend-api`. Any other `/backend-api/*` path (plugins, `ps/plugins/*`) is
- *   ChatGPT account detail: `deny`, answered 404 with no upstream call and no login.
+ *   config sets `chatgpt_base_url` (T3 Code reads usage this way). Pinned apps forward this route to upstream
+ *   (`PIN_FORWARD`). Pool apps serve the least-used member's polled windows because a pool has no single upstream
+ *   account. Codex adds `/backend-api` to that base, so every codex served path is also accepted under `/backend-api`.
+ *   Other `/backend-api/*` account paths forward to upstream with the member's login, except credential-minting paths
+ *   which are denied with 403.
  */
 export type Route =
   | { kind: "upstream"; url: string; side: boolean; /** A model list: "list" the collection, "one" a single model. Every app gets the union over its allowed members (models-union.ts). A pin is a one-member pool. */ models?: "list" | "one"; /** The id of the one model asked for ("one" lists of a provider whose answer is cut from its list). */ modelId?: string }

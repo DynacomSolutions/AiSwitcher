@@ -138,4 +138,33 @@ describe("the project daily view of the memory store and the admin route", () =>
     const app = createAdminApp({ store: new CachedGatewayStore(inner), adminToken: ADMIN, now: () => new Date() });
     expect((await app.request("http://admin.test/usage/projects/daily")).status).toBe(401);
   });
+
+  test("attributes requests without X-AIS-Project from session metadata without double-counting", async () => {
+    const { inner, call } = await admin([
+      // Request with explicit X-AIS-Project keeps it even when the session names another repository.
+      row("2026-11-20T10:00:00.000Z", { sessionKey: "sess-explicit-01", project: "acme/explicit", inputTokens: 100, estCostUsd: 2 }),
+      // Pooled session spanning two identities, neither carrying X-AIS-Project: both inherit the session project.
+      row("2026-11-20T11:00:00.000Z", { identity: "alice", sessionKey: "sess-pooled-0001", inputTokens: 40, estCostUsd: 0.4 }),
+      row("2026-11-20T11:30:00.000Z", { identity: "bob", sessionKey: "sess-pooled-0001", inputTokens: 60, estCostUsd: 0.6 }),
+      // Session whose project comes only from cwd normalisation (worktree layout).
+      row("2026-11-20T12:00:00.000Z", { provider: "codex", identity: "alice", sessionKey: "sess-cwd-only-01", inputTokens: 25, estCostUsd: 0.25 }),
+      // Request with no matching session stays under the empty project.
+      row("2026-11-20T13:00:00.000Z", { sessionKey: "sess-unknown-001", inputTokens: 15, estCostUsd: 0.15 }),
+    ]);
+    inner.putSessionProject("claude", "sess-explicit-01", { project: "Acme/Other" });
+    inner.putSessionProject("claude", "sess-pooled-0001", { project: "Acme/Widget" });
+    inner.putSessionProject("codex", "sess-cwd-only-01", { cwd: "/srv/repositories/.worktrees/Org-A/task-9/Repo-X/src" });
+    const body = (await (await call("/usage/projects/daily")).json()) as { rows: Array<Record<string, any>>; projectDataFrom: string };
+    expect(body.projectDataFrom).toBe("2026-11-20");
+    const find = (provider: string, identity: string, project: string) =>
+      body.rows.find((r) => r.provider === provider && r.identity === identity && r.project === project);
+    expect(find("claude", "alice", "acme/explicit")).toMatchObject({ requests: 1, inputTokens: 100, estCostUsd: 2 });
+    expect(find("claude", "alice", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 40, estCostUsd: 0.4 });
+    expect(find("claude", "bob", "acme/widget")).toMatchObject({ requests: 1, inputTokens: 60, estCostUsd: 0.6 });
+    expect(find("codex", "alice", "org-a/repo-x")).toMatchObject({ requests: 1, inputTokens: 25, estCostUsd: 0.25 });
+    expect(find("claude", "alice", "")).toMatchObject({ requests: 1, inputTokens: 15, estCostUsd: 0.15 });
+    // Total requests and input tokens equal the raw served rows (no double-counting).
+    expect(body.rows.reduce((n, r) => n + r.requests, 0)).toBe(5);
+    expect(body.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(240);
+  });
 });

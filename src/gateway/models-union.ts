@@ -3,7 +3,7 @@ import { stripHopByHop, upstreamHeaders } from "./app.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
-import { CODEX_LIST_CLIENT_VERSION } from "./providers/codex.ts";
+import { codexListClientVersion } from "./providers/codex.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
 import { routeFor } from "./routes.ts";
 import { allowedMembers } from "./select.ts";
@@ -22,12 +22,13 @@ import type { ApiStyle, GatewayApp } from "./types.ts";
  */
 
 /**
- * The upstream URL of a model list for a request whose own query is `search` (with its `?`, or ""). Codex needs `client_version`:
- * a client that sent one keeps it, and every other caller gets the default one. Other providers get `search` unchanged.
+ * The upstream URL of an internal model-list read (`models-check` and `listAppModels`) whose query is `search` (with its `?`, or "").
+ * Codex rejects model-list calls without `client_version` (HTTP 400), so internal reads add `codexListClientVersion(env)` when none is set.
+ * Proxied client requests do not call this helper. They forward only the query string the client sent.
  */
-export function listUrl(provider: string, url: string, search = ""): string {
+export function listUrl(provider: string, url: string, search = "", env: Record<string, string | undefined> = process.env): string {
   if (provider !== "codex" || new URLSearchParams(search).has("client_version")) return url + search;
-  return `${url}${search ? `${search}&` : "?"}client_version=${CODEX_LIST_CLIENT_VERSION}`;
+  return `${url}${search ? `${search}&` : "?"}client_version=${codexListClientVersion(env)}`;
 }
 
 /** Request headers that would let the provider answer 304 (no body to merge). */

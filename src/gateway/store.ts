@@ -4,7 +4,7 @@ import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter
 import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
-import { PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -522,6 +522,16 @@ export class MemoryGatewayStore implements GatewayStore {
     return view ? { zone: view.zone, rolledThrough: view.rolledThrough, toolDataFrom: view.toolDataFrom, backfilled: view.backfilled, updatedAt: view.updatedAt } : undefined;
   }
 
+  private sessionProjects = new Map<string, string>();
+
+  /** Records a session's project or cwd for the project daily fallback (parity with `ais_session_file` in Postgres). */
+  putSessionProject(provider: string, sessionKey: string, meta: { project?: string | null; cwd?: string | null }): void {
+    const label = projectLabelFromSession(meta.project, meta.cwd);
+    const key = `${provider}\u0000${sessionKey}`;
+    if (label) this.sessionProjects.set(key, label);
+    else this.sessionProjects.delete(key);
+  }
+
   async rollupProjectsDaily(): Promise<RollupProjectsResult> {
     return { chunks: 0, rolledThrough: null, behind: false, skipped: false };
   }
@@ -532,13 +542,19 @@ export class MemoryGatewayStore implements GatewayStore {
     let projectDataFrom: string | null = null;
     let last = "";
     let lastTs = "";
+    const resolvedProject = (r: UsageRow): string | undefined => {
+      if (r.project && r.project !== "") return r.project;
+      return r.sessionKey ? this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`) : undefined;
+    };
     // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
     const perDay = new Map<string, Map<string, number>>();
     for (const r of this.usage) {
-      if (r.status !== "ok" || !r.project) continue;
+      if (r.status !== "ok") continue;
+      const proj = resolvedProject(r);
+      if (!proj) continue;
       const key = [dayOf.format(new Date(r.ts)), r.provider, r.identity].join("\u0000");
       const counts = perDay.get(key) ?? new Map<string, number>();
-      counts.set(r.project, (counts.get(r.project) ?? 0) + 1);
+      counts.set(proj, (counts.get(proj) ?? 0) + 1);
       perDay.set(key, counts);
     }
     const kept = new Map<string, Set<string>>();
@@ -550,7 +566,8 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.ts > lastTs) lastTs = r.ts;
       if ((filter.from && day < filter.from) || (filter.to && day > filter.to)) continue;
       if ((filter.provider && r.provider !== filter.provider) || (filter.identity && r.identity !== filter.identity)) continue;
-      const project = r.project !== undefined && kept.get([day, r.provider, r.identity].join("\u0000"))?.has(r.project) ? r.project : "";
+      const rawProject = resolvedProject(r);
+      const project = rawProject !== undefined && kept.get([day, r.provider, r.identity].join("\u0000"))?.has(rawProject) ? rawProject : "";
       if (project !== "" && (projectDataFrom === null || day < projectDataFrom)) projectDataFrom = day;
       const client = filter.byClient === true ? r.client ?? "" : "";
       const key = [day, r.provider, r.identity, client, project].join("\u0000");

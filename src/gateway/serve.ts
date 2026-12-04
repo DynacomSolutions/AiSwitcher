@@ -73,6 +73,7 @@ import { CachedGatewayStore } from "./cache-store.ts";
 import { CredentialCache, GatewayCredentialError, geminiPoolMemberNames, loadRegistryFor, loginCommand, type RefreshFn } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, providerError } from "./errors.ts";
 import { errorTag, LedgerBuffer } from "./ledger-buffer.ts";
+import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
@@ -177,6 +178,8 @@ export interface GatewayHooks {
    */
   connectRetry?: { initialMs?: number; maxMs?: number; healthzLimitMs?: number; attemptTimeoutMs?: number };
   ledger?: { max: number; flushMs: number };
+  /** Tests: replaces or disables (null) the OTLP/HTTP span exporter. Default: enabled only when OTEL_EXPORTER_OTLP_* is set. */
+  otel?: OtelExporter | null;
   /** How often the app and token cache is re-read for changes made by other instances. */
   refreshIntervalMs?: number;
   alertCheckMs?: number;
@@ -749,7 +752,12 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const store = new CachedGatewayStore(inner);
   const publicHosts = hooks.publicHosts ?? publicHostsFromEnv();
   const ledger = new LedgerBuffer(store, hooks.ledger ?? { max: 50_000, flushMs: 2_000 });
-  const metrics = new PrometheusMetrics({ ledgerDepth: () => ledger.depth, ledgerDropped: () => ledger.dropped });
+  const otel = hooks.otel === undefined ? createOtelExporterFromEnv(process.env) : (hooks.otel ?? undefined);
+  const metrics = new PrometheusMetrics({
+    ledgerDepth: () => ledger.depth,
+    ledgerDropped: () => ledger.dropped,
+    ...(otel ? { otelDropped: () => otel.dropped, otelQueueDepth: () => otel.depth } : {}),
+  });
   const runaway = new RunawayTracker(runawayFromEnv(process.env));
   metrics.sections.push(() => runaway.render(LIMITS_PROVIDERS));
   metrics.publicHostsConfigured(publicHosts.length);
@@ -1351,6 +1359,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     store,
     ledger,
     runaway,
+    ...(otel ? { otel } : {}),
     creds,
     usageFor: hooks.usageFor ?? (async (provider, identity) => usage.get(provider, await canonical(provider, identity))),
     ...(hooks.usageFor ? {} : { refreshUsage: async (provider: GatewayProvider, identity: string) => usage.refreshNow(provider, await canonical(provider, identity)) }),
@@ -2202,6 +2211,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       await Promise.allSettled([...inflightRefreshes]);
       // The ledger flush, the relay and the leader lock do not wait for chat turns: a long turn must not hold them until the kill ceiling.
       await ledger.close();
+      await otel?.close().catch(() => undefined);
       // Reset log rows that are still being written (the writes are fired, not awaited) end before the database closes.
       await bounded(resetLogger.drain(), 5_000, "reset log writes").catch(() => undefined);
       await relay?.stop().catch(() => undefined);
