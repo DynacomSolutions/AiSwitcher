@@ -79,15 +79,20 @@ export async function allowedMembers(app: GatewayApp, deps: Pick<GatewayDeps, "p
   return deps.poolMembers(app.provider);
 }
 
+async function filterLoggedOut(
+  app: GatewayApp,
+  names: string[],
+  deps: Partial<Pick<GatewayDeps, "creds">>,
+): Promise<string[]> {
+  const loggedOut = deps.creds?.loggedOut;
+  if (app.target.kind !== "pool" || !loggedOut || names.length === 0) return names;
+  return (await Promise.all(names.map(async (name) => ((await loggedOut(app.provider, name).catch(() => false)) ? undefined : name))))
+    .filter((name): name is string => name !== undefined);
+}
+
 /** Members that selection can actually use. Keep logged-out filtering shared with pool capacity checks. */
 export async function eligibleMembers(app: GatewayApp, deps: Pick<GatewayDeps, "poolMembers"> & Partial<Pick<GatewayDeps, "creds">>): Promise<string[]> {
-  let names = await allowedMembers(app, deps);
-  const loggedOut = deps.creds?.loggedOut;
-  if (app.target.kind === "pool" && loggedOut) {
-    names = (await Promise.all(names.map(async (name) => ((await loggedOut(app.provider, name).catch(() => false)) ? undefined : name))))
-      .filter((name): name is string => name !== undefined);
-  }
-  return names;
+  return filterLoggedOut(app, await allowedMembers(app, deps), deps);
 }
 
 /** The usage readings of the members an app may use, for the native limit answer (reset times), as they apply to `model`; `unfiltered` keeps every per-model window. */
@@ -128,7 +133,7 @@ export async function pickIdentity(
   exclude?: string | ReadonlySet<string>,
   model?: string,
   allowFull = false,
-): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" }> {
+): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" | "login-dead" }> {
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
   if (app.target.kind === "pin") {
     const pinned = usageForModel(await usageOf(deps, app, app.target.identity), model);
@@ -136,9 +141,11 @@ export async function pickIdentity(
     if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned)) return { reject: "reserve" };
     return { identity: app.target.identity };
   }
-  let names = await eligibleMembers(app, deps);
-  // Nothing to choose from at all (as opposed to everything being full): say so.
-  if (names.length === 0) return { reject: "no-identities" };
+  const configured = await allowedMembers(app, deps);
+  // Nothing configured at all (as opposed to every member being logged out or full): say so.
+  if (configured.length === 0) return { reject: "no-identities" };
+  let names = await filterLoggedOut(app, configured, deps);
+  if (names.length === 0) return { reject: "login-dead" };
   const skip = typeof exclude === "string" ? new Set([exclude]) : exclude;
   if (skip && skip.size > 0) names = names.filter((n) => !skip.has(n));
   const rows = await Promise.all(

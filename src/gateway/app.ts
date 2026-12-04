@@ -1681,6 +1681,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     holds.set(key, { kind: "burst", long: true });
   };
 
+  const allPoolLoginsDead = (): Response => {
+    record(identityForRow, "credential_error", 502, undefined, false, undefined, model, "credential:login-dead");
+    return providerError(style, 502, `all ${app.provider} pool logins are logged out (saved logins cannot be refreshed); sign in again on the console Auth page`, "credential_unavailable");
+  };
+
   if (app.provider === "gemini" && !side && isModelCall(req.method, rest)) {
     // Google said this model has no capacity (503 MODEL_CAPACITY_EXHAUSTED). Short backoffs wait and continue upstream;
     // longer backoffs try another unheld pool member or return a standard 429 with the reset time so clients snooze.
@@ -1693,6 +1698,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         await waitForModelCapacity(remainingMs);
       } else {
         const alt = app.target.kind === "pool" ? await pickIdentity(app, deps, await exhaustedNames(), model) : undefined;
+        if (alt && "reject" in alt && alt.reject === "login-dead") return allPoolLoginsDead();
         if (!alt || !("identity" in alt)) return modelCapacityLimitResponse(until, "model_capacity:backoff");
       }
     }
@@ -1793,6 +1799,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   const pick = picked;
   if ("reject" in pick) {
+    if (pick.reject === "login-dead") return allPoolLoginsDead();
     const why = pick.reject === "reserve" ? "identity is at its usage reserve" : pick.reject === "no-identities" ? `no identities configured for ${app.provider}` : "no pool member has headroom below the reserve";
     const reason = pick.reject === "no-headroom" && app.target.kind === "pool" && (await exhaustedNames()).size > 0 ? "no-headroom:exhausted" : pick.reject;
     // A request that may be held writes its refusal metric and row only when it is not held after all.
@@ -2536,7 +2543,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if (ownGeminiTrial && (!("identity" in next) || next.identity !== ownGeminiTrial.member)) releaseGeminiTrial?.();
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
-            if (quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
+            if (next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
               const waited = await waitForShortHold(app.provider === "gemini" ? overloaded : undefined);
               let acceptedElsewhere = false;
               if (remainingWait() > 0) {
