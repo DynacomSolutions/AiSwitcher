@@ -190,6 +190,8 @@ interface StoredApp {
   state: string;
   namespace: string;
   owner: string;
+  /** API style as the admin list shows it, when it does. */
+  style?: string;
   target: EnsureTarget;
   /** ISO time the app was created, when the gateway tells. */
   createdAt?: string;
@@ -216,7 +218,7 @@ function parseApps(json: Record<string, unknown>): StoredApp[] {
     if (typeof a.name !== "string" || typeof a.provider !== "string" || !t) return [];
     const target: EnsureTarget | undefined = t.kind === "pool" ? { kind: "pool" } : t.kind === "pin" && typeof t.identity === "string" ? { kind: "pin", identity: t.identity } : undefined;
     if (!target) return [];
-    return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", target, ...(typeof a.createdAt === "string" ? { createdAt: a.createdAt } : {}), ...parseTokens(a.tokens) }];
+    return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", ...(typeof a.style === "string" ? { style: a.style } : {}), target, ...(typeof a.createdAt === "string" ? { createdAt: a.createdAt } : {}), ...parseTokens(a.tokens) }];
   });
 }
 
@@ -278,6 +280,10 @@ const targetLabel = (t: EnsureTarget): string => (t.kind === "pin" ? t.identity!
 
 /** The pool app name and the pin app name patterns of src/t3/instances/plan.ts. */
 export const poolAppName = (provider: string): string => `agents-${provider}`;
+
+/** Namespace of the automatic pool apps (`agents-<provider>`): agent pods read their Secret there. */
+export const DEFAULT_POOL_APPS_NAMESPACE = "agents";
+const poolAppsNamespace = (): string => process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE || DEFAULT_POOL_APPS_NAMESPACE;
 export const pinAppName = (provider: string, identity: string): string => `t3-${provider}-${identity}`;
 
 const APP_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -609,6 +615,14 @@ export class GatewayAppsEnsurer {
       const name = target.kind === "pool" ? poolAppName(provider) : pinAppName(provider, target.identity!.toLowerCase());
       if (found) {
         result.existing.push({ name: found.name, provider, target });
+        // An automatic pool app (standard name, pool target) belongs in the pool namespace. Move the record only: tokens stay as they are.
+        if (target.kind === "pool" && found.name === name && found.namespace !== poolAppsNamespace()) {
+          const ns = poolAppsNamespace();
+          const style = found.style ?? ENSURE_PROVIDERS[provider]!.style;
+          // The admin call throws on a failed answer, and the pass reports that as a failure of this app.
+          await admin.call("PUT", `/apps/${name}`, { owner: found.owner || userInfo().username, namespace: ns, provider, style, target });
+          this.log(`[ais] gateway apps ensure: moved ${name} from namespace ${found.namespace || "(none)"} to ${ns}`);
+        }
         // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart. Never mint here: a mint
         // is a rotation (it expires the tokens other holders use), and two replicas could both do it. A person rotates by hand.
         if (found.name === name && !this.pending.has(name) && this.emptyAndOld(found)) {
@@ -631,7 +645,7 @@ export class GatewayAppsEnsurer {
         );
       }
       const same = apps.filter((a) => a.provider === provider && a.state === "active");
-      const namespace = process.env.AIS_GATEWAY_APPS_NAMESPACE || mostCommon(same.map((a) => a.namespace).filter(Boolean)) || mostCommon(apps.filter((a) => a.state === "active").map((a) => a.namespace).filter(Boolean));
+      const namespace = target.kind === "pool" ? poolAppsNamespace() : process.env.AIS_GATEWAY_APPS_NAMESPACE || mostCommon(same.map((a) => a.namespace).filter(Boolean)) || mostCommon(apps.filter((a) => a.state === "active").map((a) => a.namespace).filter(Boolean));
       if (!namespace) return fail("no namespace known: set AIS_GATEWAY_APPS_NAMESPACE or create one app by hand");
       const owner = process.env.AIS_GATEWAY_APPS_OWNER || mostCommon(same.map((a) => a.owner).filter(Boolean)) || mostCommon(apps.map((a) => a.owner).filter(Boolean)) || userInfo().username;
       const url = await proxyUrl(cli, {}, name);

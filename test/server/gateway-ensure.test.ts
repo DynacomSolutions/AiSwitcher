@@ -54,6 +54,7 @@ function fakeFetch(): typeof fetch {
       // Create-only, as the gateway answers it: an existing name is never changed.
       if (have && new Headers(init?.headers).get("if-none-match") === "*") return reply(409, { error: `app "${name}" already exists` });
       if (!have) apps.push({ ...body, name, state: "active", createdAt: new Date(clock).toISOString(), tokens: [] });
+      else Object.assign(have, body);
       return reply(have ? 200 : 201, { name });
     }
     const tok = /^\/apps\/([^/]+)\/tokens$/.exec(url.pathname);
@@ -120,6 +121,65 @@ describe("ensureGatewayApps", () => {
     const file = readFileSync(secretsPath, "utf8");
     expect(file).toContain("gw_agents-gemini_SYNTHETIC_FIXTURE");
     expect(file).toContain("gw_t3-gemini-alice_SYNTHETIC_FIXTURE");
+  });
+
+  describe("pool app namespace", () => {
+    const saved = { pool: process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE, apps: process.env.AIS_GATEWAY_APPS_NAMESPACE };
+    afterEach(() => {
+      for (const [k, v] of [["AIS_GATEWAY_POOL_APPS_NAMESPACE", saved.pool], ["AIS_GATEWAY_APPS_NAMESPACE", saved.apps]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    test("a new pool app gets the agents namespace, even when other apps sit in dev", async () => {
+      delete process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE;
+      process.env.AIS_GATEWAY_APPS_NAMESPACE = "dev";
+      apps = [existingApp({ name: "t3-gemini-bob", provider: "gemini", namespace: "dev", target: { kind: "pin", identity: "bob" } })];
+      await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(apps.find((a) => a.name === "agents-gemini")?.namespace).toBe("agents");
+      expect(kube[0]).toContain('"namespace":"agents"');
+    });
+
+    test("AIS_GATEWAY_POOL_APPS_NAMESPACE overrides the pool namespace", async () => {
+      process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE = "pools";
+      await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(apps.find((a) => a.name === "agents-gemini")?.namespace).toBe("pools");
+    });
+
+    test("an existing pool app in dev moves to agents, and its tokens and other fields stay", async () => {
+      delete process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE;
+      apps = [existingApp({ name: "agents-gemini", provider: "gemini", namespace: "dev", target: { kind: "pool" }, tokens: [{ prefix: "gwlive01", createdAt: new Date(clock).toISOString() }] })];
+      const r = await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(r.failed).toEqual([]);
+      expect(r.created).toEqual([]);
+      const app = apps[0]!;
+      expect(app.namespace).toBe("agents");
+      expect(app.owner).toBe("owner-a");
+      expect(app.tokens).toHaveLength(1);
+      expect(minted).toEqual([]);
+      // A second pass is idempotent.
+      puts.length = 0;
+      await ensurer({ gemini: { pins: [], pool: true } }).run();
+      expect(puts).toEqual([]);
+    });
+
+    test("pin apps and pool apps under other names keep their namespace", async () => {
+      delete process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE;
+      apps = [
+        existingApp({ name: "t3-gemini-alice", provider: "gemini", namespace: "dev", target: { kind: "pin", identity: "alice" } }),
+        existingApp({ name: "my-own-pool", provider: "gemini", namespace: "dev", target: { kind: "pool" } }),
+      ];
+      await ensurer({ gemini: { pins: ["alice"], pool: true } }).run();
+      expect(apps.map((a) => a.namespace)).toEqual(["dev", "dev"]);
+      expect(puts).toEqual([]);
+    });
+
+    test("a new pin app still follows AIS_GATEWAY_APPS_NAMESPACE", async () => {
+      process.env.AIS_GATEWAY_APPS_NAMESPACE = "dev";
+      await ensurer({ gemini: { pins: ["alice"], pool: false } }).run();
+      expect(apps.find((a) => a.name === "t3-gemini-alice")?.namespace).toBe("dev");
+    });
   });
 
   test("does nothing when apps with the same targets exist under other names", async () => {

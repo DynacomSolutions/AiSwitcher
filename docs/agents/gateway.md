@@ -226,8 +226,15 @@ already holds the admin credential and uses the same token delivery as `ais gate
 - Apps are matched by TARGET (provider and pinned identity, or provider and pool), never by name. An app under any other
   name counts. Revoked apps do not count. An existing app is never changed, renamed or revoked.
 - New names follow `src/t3/instances/plan.ts`: pool `agents-<provider>`, pin `t3-<provider>-<identity>`. Style is fixed per
-  provider (claude anthropic, codex openai, gemini gemini). Namespace and owner come from `AIS_GATEWAY_APPS_NAMESPACE` and
+  provider (claude anthropic, codex openai, gemini gemini). Pin app namespace and owner come from `AIS_GATEWAY_APPS_NAMESPACE` and
   `AIS_GATEWAY_APPS_OWNER`, else from the existing apps of the provider.
+- Pool apps (`agents-<provider>`) use the namespace `AIS_GATEWAY_POOL_APPS_NAMESPACE`, default `agents`. Agent pods read the kube Secret
+  `ais-gateway-agents-<provider>` there. The Secret has the keys `AIS_GATEWAY_URL`, `AIS_GATEWAY_USERNAME` and `AIS_GATEWAY_TOKEN`
+  (`writeAppSecret`, `src/cli/gateway/kube-secret.ts`). The kube probe `auth can-i create secrets` runs for that namespace.
+- An existing pool app under the standard name with another namespace is moved in each pass. The pass sends a plain `PUT /apps/<name>`
+  with the same owner, style and target. Tokens, consumer and creation time stay. The pass moves only the record. It does not copy a
+  token into the new namespace, because the console holds no minted token after a restart. A person runs `ais gateway app rotate
+  <app>` to deliver the Secret there. Pin apps and pool apps under other names are never moved.
 - If a new name is taken by an active app with another target, the pass reports a failure and changes nothing. A revoked app
   under the standard name is final: the failure says so and asks for an app under another name (`ais gateway app add`).
 - Create-only write, so two console replicas cannot both create the app and no app made between the read and the write is
