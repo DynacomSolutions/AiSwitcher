@@ -283,12 +283,13 @@ describe("connect guard: refusal metric labels (board row 23.466)", () => {
   });
 
   test("the reasons of the proxy itself map, an unknown text is other, and every label is in the fixed set", () => {
+    expect(connectRefusalLabel("host not allowed")).toBe("host-not-allowed");
     expect(connectRefusalLabel("node deny list not set")).toBe("no-deny-list");
     expect(connectRefusalLabel("agy host not allowed")).toBe("agy-allowlist");
     expect(connectRefusalLabel("agy blocked host")).toBe("agy-blocked");
     expect(connectRefusalLabel("bad-host")).toBe("bad-host");
     expect(connectRefusalLabel("something new")).toBe("other");
-    for (const r of ["node deny list not set", "agy host not allowed", "agy blocked host", "bad-host", "bad-ip-literal", "name did not resolve", "address private", "address denied-address", "x"]) {
+    for (const r of ["host not allowed", "node deny list not set", "agy host not allowed", "agy blocked host", "bad-host", "bad-ip-literal", "name did not resolve", "address private", "address denied-address", "x"]) {
       expect(CONNECT_REFUSAL_LABELS as readonly string[]).toContain(connectRefusalLabel(r));
     }
   });

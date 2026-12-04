@@ -268,16 +268,19 @@ export type Verdict =
   | { ok: false; status: 403 | 502; reason: string };
 
 /** Fixed label set of `ais_gateway_connect_refused_total`; `other` is the overflow label. */
-export const CONNECT_REFUSAL_LABELS = ["private", "node", "bad-host", "agy-allowlist", "agy-blocked", "no-deny-list", "unresolved", "other"] as const;
+export const CONNECT_REFUSAL_LABELS = ["host-not-allowed", "private", "node", "bad-host", "agy-allowlist", "agy-blocked", "no-deny-list", "unresolved", "other"] as const;
 export type ConnectRefusalLabel = (typeof CONNECT_REFUSAL_LABELS)[number];
 
 /**
- * The metric label of one refusal reason text (the text the log line and the 403 body carry): `private` for every refused
- * address class, `node` for the operator list and own interfaces, `bad-host`, `agy-allowlist`, `agy-blocked`, `no-deny-list`
- * and `unresolved` (the 502 of a name that did not resolve). Anything else is `other`.
+ * The metric label of one refusal reason text (the text the log line and the 403 body carry): `host-not-allowed` for
+ * hosts outside the fixed allow-list, `private` for every refused address class, `node` for the operator list and own
+ * interfaces, `bad-host`, `agy-allowlist`, `agy-blocked`, `no-deny-list` and `unresolved` (the 502 of a name that did
+ * not resolve). Anything else is `other`.
  */
 export function connectRefusalLabel(reason: string): ConnectRefusalLabel {
   switch (reason) {
+    case "host not allowed":
+      return "host-not-allowed";
     case "node deny list not set":
       return "no-deny-list";
     case "agy host not allowed":
