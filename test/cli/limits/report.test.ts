@@ -316,6 +316,7 @@ describe("swap pool row", () => {
 
   test("lists every member with only the active one starred, and stays out of the aggregates", () => {
     const out = formatLimitsReport([claudeAcme(), pool()], NOW, "⠋", { width: 100, columns: false });
+    expect(out).toContain("Anthropic (1 identity)");
     expect(out).toContain("→ members: *identity-a (active), identity-b, identity-c");
     expect(out).toContain("sessions          [██████░░░░░░░░░░░░░░]  25%".slice(0, 8));
     expect(out.split("\n")[0]).toContain(" 25%"); // 71 would shift the session average

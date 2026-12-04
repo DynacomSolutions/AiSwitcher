@@ -74,7 +74,7 @@ export function geminiPoolRow(rows: readonly ToolLimitResult[], localMembers?: r
   const active = geminiPoolActive(members, nowMs, reservePercent);
   const capturedAt = members.map((r) => r.capturedAt).filter((c): c is string => c !== undefined).sort().at(-1);
   const error = names.length === 0
-    ? marked || local ? "pool: no member in the gateway pool" : "pool: this gateway does not say which logins are pool members (older version)"
+    ? marked || (local !== undefined && local.size > 0) ? "pool: no member in the gateway pool" : "pool: this gateway does not say which logins are pool members (older version)"
     : active !== undefined ? `pool: limits come from its members (the gateway tries ${active} first)` : "pool: limits come from its members (no member is available)";
   return {
     toolName: "gemini",

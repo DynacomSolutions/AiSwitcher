@@ -2617,6 +2617,8 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
     ["a disabled flag as a string", { disabled: "true" }],
     ["a disabled flag as a number", { disabled: 1 }],
     ["an unknown flag", { exempt: true }],
+    ["an unknown string flag (isUnlimited)", { isUnlimited: "true" }],
+    ["an unknown string status (UNLIMITED)", { status: "UNLIMITED" }],
     ["a past reset", { resetTime: "2020-01-01T00:00:00Z" }],
     ["an epoch 0 reset as {seconds}", { resetTime: { seconds: "0" } }],
     ["an epoch 0 reset as a number", { resetTime: 0 }],
@@ -2678,10 +2680,24 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
   test("a bucket id found at two depths is one window", () => {
     const out = parseQuotaSummary({ buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.5, resetTime: FUTURE }], quota: { buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.5, resetTime: FUTURE }, { bucketId: "gemini-weekly", remainingFraction: 0.2, resetTime: FUTURE }] } }, T0)!;
     expect(out.map((b) => b.id)).toEqual(["gemini-5h", "gemini-weekly"]);
-    // A known figure wins over an unknown copy of the same id.
+    // A stated figure wins over an unknown copy of the same id.
     const mixed = parseQuotaSummary({ buckets: [{ bucketId: "gemini-weekly", resetTime: FUTURE, unlimited: true }], quota: { buckets: [{ bucketId: "gemini-weekly", remainingFraction: 0.2, resetTime: FUTURE }] } }, T0)!;
     expect(mixed).toHaveLength(1);
     expect(mixed[0]!.remaining).toBe(0.2);
+    // A stated figure wins over an inferred zero in either order.
+    const inferredFirst = parseQuotaSummary({ buckets: [{ bucketId: "gemini-weekly", resetTime: FUTURE }], quota: { buckets: [{ bucketId: "gemini-weekly", remainingFraction: 0.6, resetTime: FUTURE }] } }, T0)!;
+    expect(inferredFirst).toHaveLength(1);
+    expect(inferredFirst[0]!.remaining).toBe(0.6);
+    const statedFirst = parseQuotaSummary({ buckets: [{ bucketId: "gemini-weekly", remainingFraction: 0.6, resetTime: FUTURE }], quota: { buckets: [{ bucketId: "gemini-weekly", resetTime: FUTURE }] } }, T0)!;
+    expect(statedFirst).toHaveLength(1);
+    expect(statedFirst[0]!.remaining).toBe(0.6);
+    // When both copies state a figure, the lowest remaining share wins regardless of order.
+    const highFirst = parseQuotaSummary({ buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.8, resetTime: FUTURE }], quota: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.2, resetTime: FUTURE }] } }, T0)!;
+    expect(highFirst).toHaveLength(1);
+    expect(highFirst[0]!.remaining).toBe(0.2);
+    const lowFirst = parseQuotaSummary({ buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.2, resetTime: FUTURE }], quota: { buckets: [{ bucketId: "gemini-5h", remainingFraction: 0.8, resetTime: FUTURE }] } }, T0)!;
+    expect(lowFirst).toHaveLength(1);
+    expect(lowFirst[0]!.remaining).toBe(0.2);
   });
 
   test("the shape log never shows a map key that is not a plain identifier", () => {
@@ -2726,7 +2742,9 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
     expect(scopedModelMatches("gemini-4", "gemini-4-neon")).toBe(false);
     expect(scopedModelMatches("gemini-4-neon", "gemini-4-neon-lite")).toBe(false);
     expect(scopedModelMatches("claude-sonnet-5-5", "claude-sonnet-5-5-thinking")).toBe(false);
-    // A display name still matches by containment (Claude's per-model windows).
+    // A display name (including uppercase hyphenated names) matches by containment, not as an exact model id.
+    expect(scopedModelMatches("GPT-4", "gpt-4o")).toBe(true);
+    expect(scopedModelMatches("Opus-5", "claude-opus-5-5")).toBe(true);
     expect(scopedModelMatches("Fable", "claude-fable-5-2")).toBe(true);
   });
 });

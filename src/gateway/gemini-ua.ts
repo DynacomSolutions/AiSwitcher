@@ -14,6 +14,13 @@ export function geminiUserAgent(_kind: GeminiCallKind, env: Record<string, strin
   return ANTIGRAVITY_CLIENT_USER_AGENT;
 }
 
+/** Logs a startup warning when `AIS_GATEWAY_GEMINI_USER_AGENT` overrides the default Antigravity User-Agent. */
+export function warnGeminiUserAgentOverride(log: (line: string) => void = (line) => console.warn(line), env: Record<string, string | undefined> = process.env): boolean {
+  if (!env.AIS_GATEWAY_GEMINI_USER_AGENT?.trim()) return false;
+  log("gateway: AIS_GATEWAY_GEMINI_USER_AGENT is set; overriding the default Antigravity User-Agent for Gemini list and quota reads");
+  return true;
+}
+
 /** The kind of a client `User-Agent` for the request log: `client-1.5.20`, `antigravity-1.0` or `other`. Never the string itself. */
 export function geminiUaKind(ua: string | null | undefined): "client-1.5.20" | "antigravity-1.0" | "other" | undefined {
   if (!ua) return undefined;

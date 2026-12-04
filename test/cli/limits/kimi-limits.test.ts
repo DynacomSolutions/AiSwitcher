@@ -12,7 +12,7 @@ import { formatResetLabel } from "../../../src/shared/limit-times.ts";
 /** Same formatting the adapter itself applies, recomputed here so the
  * assertions pin the ISO->display-string mapping without hardcoding one
  * machine's locale output. */
-function expectedResetsAt(iso: string): string {
+function expectedResetsAt(iso: string): string | undefined {
   return formatResetLabel(Date.parse(iso));
 }
 

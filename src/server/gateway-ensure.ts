@@ -291,6 +291,9 @@ const clean = (e: unknown, secrets: string[] = []): string => secrets.reduce((m,
 /** kubectl failures that mean "this process has no kube access", as opposed to a failure of one apply. */
 const NO_KUBE = /connection refused|was refused|no configuration has been provided|current-context is not set|unable to load in-cluster|couldn't get current server API|forbidden|unauthorized|executable file not found|ENOENT|no such host|i\/o timeout/i;
 
+/** kubectl apply failures that mean RBAC or auth explicitly refused the Secret write (never a timeout or transient error). */
+const KUBE_REFUSED = /\b(?:forbidden|unauthorized)\b/i;
+
 const noKubeNote = (app: string): string => `no kube access in this pod; T3 gets the token through /apps/${app}/instance-token`;
 
 /** True when a T3 instance uses the app, so T3 reaches it through the instance-token route and needs no delivered token. */
@@ -540,9 +543,10 @@ export class GatewayAppsEnsurer {
           try {
             await writeAppSecret(p.namespace, p.name, { url: p.url, username: p.name, token: p.token }, short);
           } catch (e) {
-            // In a pod a refusal on the apply (no Role, API refuses) means there is no kube access here: skip the Secret, keep the token in the file.
+            // In a pod an explicit RBAC/auth refusal on the apply (Forbidden/Unauthorized) skips the Secret and keeps the token in the file.
+            // A timeout or other transient error is retried on the next pass, never skipped permanently.
             // On a host (no KUBERNETES_SERVICE_HOST) Forbidden or any other kube failure is a real failure: the consumer would get no Secret.
-            if (!this.inPod() || !NO_KUBE.test(e instanceof Error ? e.message : String(e))) throw e;
+            if (!this.inPod() || !KUBE_REFUSED.test(e instanceof Error ? e.message : String(e))) throw e;
             this.note(p.name, t3Uses(p));
           }
         }

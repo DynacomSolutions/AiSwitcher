@@ -1161,7 +1161,7 @@ function flagSet(v: unknown): boolean {
   return true;
 }
 
-/** Keys of a bucket that this reader understands. Any other key that holds a number, an object or a flag may be a figure under another name. */
+/** Keys of a bucket that this reader understands. Any other key with a non-nullish value makes a missing figure unknown. */
 const KNOWN_BUCKET_KEYS = new Set(["bucketId", "bucket_id", "id", "window", "resetTime", "reset_time", "remainingFraction", "remaining_fraction", "usedFraction", "used_fraction", "disabled", "unlimited"]);
 
 /** The share still free of one bucket as the bucket states it, or NaN when it states no figure. */
@@ -1172,12 +1172,10 @@ function statedRemaining(b: Json): number {
   return Number.isFinite(used) ? 1 - used : Number.NaN;
 }
 
-/** True when the bucket holds a key this reader does not know and that could carry a figure (a number, a numeric string, an object, a flag). */
-function mayHideFigure(b: Json): boolean {
+/** True when the bucket holds any key this reader does not understand (including string flags like `isUnlimited: "true"` or `status: "UNLIMITED"`). */
+function hasUnknownKey(b: Json): boolean {
   for (const [k, v] of Object.entries(b)) {
-    if (KNOWN_BUCKET_KEYS.has(k)) continue;
-    if (typeof v === "number" || typeof v === "boolean" || isObj(v) || Array.isArray(v)) return true;
-    if (typeof v === "string" && Number.isFinite(numberOf(v))) return true;
+    if (!KNOWN_BUCKET_KEYS.has(k) && v !== undefined && v !== null) return true;
   }
   return false;
 }
@@ -1186,23 +1184,24 @@ function mayHideFigure(b: Json): boolean {
  * proto3 JSON leaves out a zero, so a used-up bucket may carry a reset time and no `remainingFraction`. That is read as 0 left only when
  * every part of the claim is proved: another bucket of the same answer states its figure under `remainingFraction`, `remaining_fraction`
  * or `usedFraction` (so the field name is known), this bucket has a reset time after `now`, it is not disabled or unlimited in any form,
- * and it holds no key that could be a figure under another name. Anything else is unknown (NaN), never zero.
+ * and it holds no unknown key. Anything else is unknown (NaN), never zero.
  */
 export function inferRemaining(b: Json, resetsAt: string | undefined, fieldProved: boolean, now: number): number {
   const stated = statedRemaining(b);
   if (Number.isFinite(stated)) return stated;
   const futureReset = resetsAt !== undefined && Date.parse(resetsAt) > now;
   const named = ["remainingFraction", "remaining_fraction", "usedFraction", "used_fraction"].some((k) => k in b);
-  return fieldProved && futureReset && !named && !flagSet(b.disabled) && !flagSet(b.unlimited) && !mayHideFigure(b) ? 0 : Number.NaN;
+  return fieldProved && futureReset && !named && !flagSet(b.disabled) && !flagSet(b.unlimited) && !hasUnknownKey(b) ? 0 : Number.NaN;
 }
 
 /**
  * The buckets of `retrieveUserQuotaSummary` (`groups[].buckets[]`: bucketId, window, resetTime, remainingFraction, disabled).
  * The reader is tolerant: it finds the bucket lists wherever they sit (a wrapper object, groups, camel or snake case), reads the
- * window from its name or the bucket id, and reads a reset as text, epoch or `{seconds}`. A bucket id that appears twice is one bucket
- * (a known figure wins over an unknown one). A disabled bucket with a figure is left out, and so is a bucket with neither figure nor
- * reset. A bucket with a reset but no trusted figure is kept WITHOUT `remaining` (see `inferRemaining`): an unknown share is never
- * read as zero. Undefined when the body holds no bucket list at all.
+ * window from its name or the bucket id, and reads a reset as text, epoch or `{seconds}`. A bucket id that appears twice is one bucket:
+ * a stated figure wins over an inferred or unknown one, an inferred figure wins over unknown, and the lowest remaining share wins ties.
+ * A disabled bucket with a figure is left out, and so is a bucket with neither figure nor reset. A bucket with a reset but no trusted
+ * figure is kept WITHOUT `remaining` (see `inferRemaining`): an unknown share is never read as zero. Undefined when the body holds no
+ * bucket list at all.
  */
 export function parseQuotaSummary(body: unknown, now: number = Date.now()): GeminiQuotaBucket[] | undefined {
   const lists: unknown[][] = [];
@@ -1222,21 +1221,29 @@ export function parseQuotaSummary(body: unknown, now: number = Date.now()): Gemi
   if (lists.length === 0) return undefined;
   const objects = lists.flat().filter(isObj);
   const fieldProved = objects.some((b) => Number.isFinite(statedRemaining(b)));
-  const byId = new Map<string, GeminiQuotaBucket>();
+  const byId = new Map<string, { bucket: GeminiQuotaBucket; rank: number }>();
   for (const b of objects) {
     const id = typeof b.bucketId === "string" ? b.bucketId : typeof b.bucket_id === "string" ? b.bucket_id : typeof b.id === "string" ? b.id : "";
     if (id === "") continue;
     const resetsAt = instantOf(b.resetTime ?? b.reset_time);
+    const stated = Number.isFinite(statedRemaining(b));
     const frac = inferRemaining(b, resetsAt, fieldProved, now);
     const known = Number.isFinite(frac);
-    if (flagSet(b.disabled) && Number.isFinite(statedRemaining(b))) continue;
+    if (flagSet(b.disabled) && stated) continue;
     if (!known && resetsAt === undefined) continue;
     const scope = geminiScopeOfBucket(id);
     const bucket: GeminiQuotaBucket = { id, window: windowName(b.window, id), ...(scope ? { scope } : {}), ...(known ? { remaining: clamp01(frac) } : {}), ...(resetsAt ? { resetsAt } : {}) };
+    const rank = stated ? 2 : known ? 1 : 0;
     const have = byId.get(id);
-    if (have === undefined || (have.remaining === undefined && bucket.remaining !== undefined)) byId.set(id, bucket);
+    if (
+      have === undefined
+      || rank > have.rank
+      || (rank === have.rank && bucket.remaining !== undefined && have.bucket.remaining !== undefined && bucket.remaining < have.bucket.remaining)
+    ) {
+      byId.set(id, { bucket, rank });
+    }
   }
-  return [...byId.values()];
+  return [...byId.values()].map((e) => e.bucket);
 }
 
 /** A map key that can be shown in a log line: a plain identifier. Anything else (an email, a path, an id) is shown as `<key>`. */

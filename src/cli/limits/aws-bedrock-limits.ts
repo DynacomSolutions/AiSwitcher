@@ -123,7 +123,7 @@ export async function fetchAccountBudgetWires(
   }
 }
 
-function formatResetsAt(date: Date): string {
+function formatResetsAt(date: Date): string | undefined {
   return formatResetLabel(date.getTime());
 }
 

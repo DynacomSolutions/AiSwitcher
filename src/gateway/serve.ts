@@ -17,7 +17,7 @@ import { PgLeader } from "./pg-leader.ts";
 import { usageDayZoneFromEnv } from "./tools-rollup.ts";
 import { TOOLS_ROLLUP_WIDE_TRAIL_DAYS } from "./tools-rollup-pg.ts";
 import { GEMINI_KEEP_ALIVE_TICK_MS, geminiKeepAliveOnce } from "./gemini-renewal.ts";
-import { geminiUserAgent } from "./gemini-ua.ts";
+import { geminiUserAgent, warnGeminiUserAgentOverride } from "./gemini-ua.ts";
 import { getGatewayListener, releaseGatewayListener } from "./pg-listen.ts";
 import { getGatewaySql, releaseGatewaySql } from "./pg-pool.ts";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
@@ -1966,6 +1966,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   geminiKeepAliveTimer.unref?.();
   // Google One AI User-Agent of the gateway's own reads (gemini-ua.ts): the model list and the quota summary. One line says which strings go out.
   console.warn(JSON.stringify({ event: "gemini-ua-policy", list: geminiUserAgent("list"), summary: geminiUserAgent("summary") }));
+  warnGeminiUserAgentOverride();
   // Side-panel chat: broker, frames, catalogue. Built after the server, because a test's MCP URL needs the bound port.
   let chat: { broker: ChatBroker; frames: ChatFrames; store: ChatStore } | undefined;
   if (chatOn) {

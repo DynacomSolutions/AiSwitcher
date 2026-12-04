@@ -332,7 +332,8 @@ function measure(groups: ToolLimitResult[][], extraRows: Row[], ctx: Ctx): Width
 }
 
 function buildSection(provider: string, group: ToolLimitResult[], ctx: Ctx, widths: Widths): string[] {
-  const header = `${bold(usageProviderLabel(provider))} ${dim(`(${identityCount(group.length)})`)}`;
+  const nonPool = group.filter((r) => r.identity.swapPool === undefined).length;
+  const header = `${bold(usageProviderLabel(provider))} ${dim(`(${identityCount(nonPool > 0 ? nonPool : group.length)})`)}`;
   const { sorted, aggregateRows, blocks, dataRows } = sectionRows(group, ctx);
   if (ctx.compact) return [header, ...sorted.map((r) => compactLine(r, widths.name, widths.label, ctx))];
   const prefixWidth = widths.prefix;

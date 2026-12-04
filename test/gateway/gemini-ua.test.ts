@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { geminiUaKind, geminiUserAgent } from "../../src/gateway/gemini-ua.ts";
+import { geminiUaKind, geminiUserAgent, warnGeminiUserAgentOverride } from "../../src/gateway/gemini-ua.ts";
 import { fetchMemberList } from "../../src/gateway/models-union.ts";
 import { availableModelsRequest, mapAvailableModels } from "../../src/gateway/gemini-wire.ts";
 import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
@@ -33,9 +33,16 @@ describe("the User-Agent of the gateway's own reads is chosen for each kind of c
     expect(Object.keys(geminiAdapter.authHeaders(cred, new Headers()))).toEqual(["authorization"]);
   });
 
-  test("the env override wins for both kinds", () => {
+  test("the env override wins for both kinds and warns at startup", () => {
     const env = { AIS_GATEWAY_GEMINI_USER_AGENT: " custom-client/9 " };
     for (const kind of ["list", "summary"] as const) expect(geminiUserAgent(kind, env)).toBe("custom-client/9");
+    const warnings: string[] = [];
+    expect(warnGeminiUserAgentOverride((line) => warnings.push(line), {})).toBe(false);
+    expect(warnGeminiUserAgentOverride((line) => warnings.push(line), { AIS_GATEWAY_GEMINI_USER_AGENT: "   " })).toBe(false);
+    expect(warnings).toEqual([]);
+    expect(warnGeminiUserAgentOverride((line) => warnings.push(line), env)).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("AIS_GATEWAY_GEMINI_USER_AGENT");
   });
 
   test("a client call keeps the User-Agent of the client: the adapter sets the credential header and nothing else", async () => {
