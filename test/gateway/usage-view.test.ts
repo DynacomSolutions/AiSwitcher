@@ -130,6 +130,14 @@ describe("gateway model usage", () => {
       { provider: "claude", identity: "m1", app: "x", model: "sonnet", inputTokens: 5, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0, firstTs: "2026-11-06T00:00:00.000Z", lastTs: "2026-11-06T01:00:00.000Z" },
       { provider: "claude", identity: "m1", app: "x", model: null, inputTokens: 2, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0 },
     ]);
+    expect(mapGatewayModelUsage({
+      models: [
+        { provider: "claude", identity: "m1", app: "x", model: null, routeKind: "model", requests: 2 },
+        { provider: "claude", identity: "m1", app: "x", model: null, routeKind: "side", requests: 1 },
+        { provider: "claude", identity: "m1", app: "x", model: null, routeKind: null, requests: 1 },
+        { provider: "claude", identity: "m1", app: "x", model: null, routeKind: "bogus", requests: 1 },
+      ],
+    }).map((r) => r.routeKind)).toEqual(["model", "side", null, undefined]);
     expect(mapGatewayModelUsage(null)).toEqual([]);
     expect(mapGatewayModelUsage({ models: "x" })).toEqual([]);
   });

@@ -135,8 +135,10 @@ session, and it can hold a user name or id, which the console shows as it is.
 - `gateway.rule` and `gateway.windowMinutes`: the rule as text, for example
   `gateway sessions active in the last 10 min, plus one per app and account with model requests but no session id`, and its window.
 - `gateway.noSessionId`: how many of `total` are agents with no session id (one per app,
-  provider and account). `0` when `error` is set. Only model requests count: a ledger row with no model and no tokens
-  (an account call, a model list or a dashboard probe) never makes an agent.
+  provider and account). `0` when `error` is set. Only model-route requests count: account calls,
+  model lists and dashboard probes are tagged as non-model routes (`route_kind`) and never make an agent,
+  while model-route refusals with no model name still count. Legacy rows without `route_kind` fall back
+  to the model/token rule.
 - `gateway.groups`: one entry per gateway app and provider: `app`, `provider`,
   `sessions`, `noSessionId` (how many of the sessions have no session id), `identities` (the account that served the latest request of each session,
   with the sessions it serves now, most first) and `lastSeen`. The sessions of all

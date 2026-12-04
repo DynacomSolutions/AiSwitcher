@@ -224,6 +224,19 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(await s.usageByModel(new Date("2027-01-01T00:00:00.000Z"))).toEqual([]);
   });
 
+  test("usageByModel with byRouteKind splits rows by route_kind and keeps legacy null distinct", async () => {
+    const s = await makeStore();
+    await s.appendUsage([
+      { ...row("a", "2026-11-02T01:00:00.000Z", 0, 0), identity: "m1", status: "rejected", httpStatus: 429, routeKind: "model" },
+      { ...row("a", "2026-11-02T01:01:00.000Z", 0, 0), identity: "m1", routeKind: "side" },
+      { ...row("a", "2026-11-02T01:02:00.000Z", 0, 0), identity: "m1", routeKind: "account" },
+      { ...row("a", "2026-11-02T01:03:00.000Z", 0, 0), identity: "m1" },
+    ]);
+    const split = await s.usageByModel(new Date("2026-11-02T00:00:00.000Z"), undefined, { byRouteKind: true });
+    expect(split.map((r) => r.routeKind).sort((a, b) => String(a).localeCompare(String(b)))).toEqual(["account", "model", null, "side"]);
+    expect(split.every((r) => r.requests === 1 && r.model === null)).toBe(true);
+  });
+
   test("usageBySession keeps the largest client name when one session uses two clients on two models", async () => {
     const s = await makeStore();
     const sid = "7dd18d34-5612-43dc-8fd7-4d25e975320f";

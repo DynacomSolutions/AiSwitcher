@@ -44,7 +44,7 @@ import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
 
 export { scanModel };
-import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "./types.ts";
+import type { ApiStyle, GatewayApp, GatewayProvider, RouteKind, UsageRow } from "./types.ts";
 import { ErrorPeek, failureName, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
 import { estimateCostWarn, UsageTap } from "./usage.ts";
 import type { ResponseMeta, UsageCounts } from "./usage.ts";
@@ -671,6 +671,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let peekedUpload = false;
   /** True for a replay of a held request, and for a request that may be held: its 429 refusals write no row (see `startHold`). */
   let quietRefusals = false;
+  /** Route kind recorded on the ledger row. Defaults to "side" until the route is classified in `run`. */
+  let routeKind: RouteKind = "side";
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
@@ -704,6 +706,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ...(meta ? { toolCalls: meta.toolCalls, ...(meta.toolNames.length > 0 ? { toolNames: meta.toolNames } : {}) } : {}),
       // Only a served request counts its tool errors: a client resends the same body after a refusal or a failure.
       ...(status === "ok" && toolErrors !== undefined ? { toolErrors } : {}),
+      routeKind,
     };
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
@@ -818,6 +821,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
+  routeKind =
+    route?.kind === "account" || route?.kind === "serve"
+      ? "account"
+      : side || plainCall
+        ? "side"
+        : isModelCall(req.method, rest) || (req.method.toUpperCase() === "POST" && adapter.modelFromPath?.(rest) !== undefined)
+          ? "model"
+          : "side";
   /**
    * Side and served calls are counted per app and day, apart from tokens, in the gateway's shared store (so the limit holds across
    * replicas and restarts). If the store cannot answer in time the count falls back to this replica's memory, the failure is

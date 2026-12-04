@@ -113,8 +113,10 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   id (`noSessionId`, a floor: the gateway cannot split several agents of one app and account). A failed read of either ledger is an
   error, never a smaller count. The sessions page lists sessions with an id only.
   Only MODEL requests count (owner rule: a probe is no agent; fault 30 Nov, 38 of 60 groups were apps of a monitoring agent that sent one
-  request every 10 minutes). The gateway also writes a ledger row for each account call, model list and served pool answer. Such a row has no model
-  and no tokens (`isModelRequestRow` in `src/server/gateway-agents.ts` skips it). A refusal that names no model looks the same and is not counted.
+  request every 10 minutes). The gateway tags every ledger row with `route_kind` (`model`, `account` or `side`), and the count reads
+  `/usage/models?by=route_kind`. `isModelRequestRow` in `src/server/gateway-agents.ts` counts `model` rows even when a refusal has no model
+  or tokens (such as an early `daily_cap` hit), skips `account` and `side` rows, and falls back to the model/token rule on legacy rows with
+  `route_kind` null.
   The admin API has no in-flight count, so none is shown. Contract in `docs/API.md` (Live processes).
   Running pods (1 Dec 2026, trigger: Headlamp showed 9 agents while 13 to 14 agent-run pods ran): the ledgers list only agents with a
   request in the window, but a waiting agent still runs. When the console runs in the cluster and `AIS_AGENT_PODS_GROUP` names the

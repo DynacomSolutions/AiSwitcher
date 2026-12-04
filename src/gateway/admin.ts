@@ -847,14 +847,16 @@ export function createAdminApp(deps: AdminDeps): Hono {
   });
 
   // Ledger totals per provider, identity, app and model, so the console can show per-model usage.
-  // Same window rules as /usage/identities.
+  // Same window rules as /usage/identities. `by=route_kind` also splits by route_kind for the running-agent count.
   hono.get("/usage/models", async (c) => {
     const win = usageWindow((n) => c.req.query(n), deps.now());
     if (typeof win === "string") return err(400, win);
     const provider = c.req.query("provider");
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
-    const rows = (await store.usageByModel(win.since, win.until)).filter((r) => provider === undefined || r.provider === provider);
-    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), models: rows });
+    const by = c.req.query("by");
+    if (by !== undefined && by !== "route_kind") return err(400, "by must be route_kind");
+    const rows = (await store.usageByModel(win.since, win.until, by === "route_kind" ? { byRouteKind: true } : undefined)).filter((r) => provider === undefined || r.provider === provider);
+    return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), ...(by ? { by } : {}), models: rows });
   });
 
   // Client sessions with the split of their served requests over accounts: the account of the latest request is `activeIdentity`,

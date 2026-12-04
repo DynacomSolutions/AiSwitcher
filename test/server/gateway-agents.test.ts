@@ -246,6 +246,28 @@ describe("agents with no session id", () => {
     expect(down.total).toBeNull();
   });
 
+  test("routeKind counts model-route refusals with no model, skips account/side probes, and falls back on legacy rows", () => {
+    const rows = reqView([
+      // Model-route refusal with no model and no tokens (e.g. daily_cap before body read): IS counted.
+      { ...probeRow("t3-daily-cap", "claude", "alice", 2, 1), routeKind: "model" },
+      // Account and side/probe calls with no model: NOT counted.
+      { ...probeRow("probe-models-list", "codex", "carol", 3, 1), routeKind: "side" },
+      { ...probeRow("probe-account-usage", "claude", "bob", 4, 1), routeKind: "account" },
+      // Legacy row (routeKind = null, model = null, 0 tokens): NOT counted.
+      { ...probeRow("legacy-probe", "grok", "erin", 5, 1), routeKind: null },
+      // Legacy row (routeKind = null, model present): IS counted via fallback.
+      { ...probeRow("legacy-model-fail", "kimi", "frank", 1, 1), model: "synthetic-model-a", routeKind: null },
+      // Side probe on the same app/account as a model-route refusal does not inflate request count.
+      { ...probeRow("t3-daily-cap", "claude", "alice", 7, 1), routeKind: "side" },
+    ]);
+    const dto = summariseGatewayAgents(view([]), NOW, rows);
+    expect(dto.error).toBeNull();
+    expect(dto.total).toBe(2);
+    expect(dto.noSessionId).toBe(2);
+    expect(dto.sessions.map((s) => s.app).sort()).toEqual(["legacy-model-fail", "t3-daily-cap"]);
+    expect(dto.sessions.find((s) => s.app === "t3-daily-cap")?.requests).toBe(2);
+  });
+
   test("requests that carry a session id never count a second time", () => {
     const dto = summariseGatewayAgents(sessions, NOW, reqView([reqRow("agents-claude", "claude", "personal", 8, 6, 1)]));
     expect(dto.total).toBe(2);
@@ -620,6 +642,8 @@ describe("loadGatewaySessions reads the cut flag and the total", () => {
       expect(asked.at(-2)).toContain(`&until=${encodeURIComponent(until.toISOString())}`);
       expect(asked.at(-1)).toContain(`/usage/models?since=`);
       expect(asked.at(-1)).toContain(`&until=${encodeURIComponent(until.toISOString())}`);
+      await loadGatewayRecentUsage(new Date(ago(10)), { fetch: fakeFailed, secretsPath: secrets, until, byRouteKind: true });
+      expect(asked.at(-1)).toContain("&by=route_kind");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

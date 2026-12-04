@@ -1,5 +1,5 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
-import { consumerOf, type IdentityUsageRow, type ModelDailyUsageRow, type ModelUsageRow, type SessionUsage, type UsageHistoryRow } from "./types.ts";
+import { consumerOf, type IdentityUsageRow, type ModelDailyUsageRow, type ModelUsageRow, type RouteKind, type SessionUsage, type UsageHistoryRow } from "./types.ts";
 
 /** One row of the admin `GET /usage` answer: an app's tokens over a window. */
 export interface GatewayAppUsage {
@@ -71,6 +71,8 @@ export interface LoadGatewayUsageDeps {
   timeoutMs?: number;
   /** Upper bound of the window (rows before it). Used by a caller that reads two ledgers, so both describe the same instants. */
   until?: Date;
+  /** Pass `by=route_kind` to `/usage/models` so model-route refusals stay separate from account and probe calls. */
+  byRouteKind?: boolean;
 }
 
 /**
@@ -204,7 +206,7 @@ export async function loadGatewayRecentUsage(since: Date, deps: LoadGatewayUsage
   if (!url || !token) return { configured: false, rows: [] };
   const doFetch = deps.fetch ?? fetch;
   try {
-    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/models?since=${encodeURIComponent(since.toISOString())}${deps.until ? `&until=${encodeURIComponent(deps.until.toISOString())}` : ""}`, {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/models?since=${encodeURIComponent(since.toISOString())}${deps.until ? `&until=${encodeURIComponent(deps.until.toISOString())}` : ""}${deps.byRouteKind ? "&by=route_kind" : ""}`, {
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
     });
@@ -426,11 +428,18 @@ export function mapGatewayModelUsage(json: unknown): ModelUsageRow[] {
   for (const raw of list) {
     const r = raw as Record<string, unknown> | null;
     if (!r || typeof r.identity !== "string" || r.identity === "" || typeof r.provider !== "string") continue;
+    const rk: RouteKind | null | undefined =
+      r.routeKind === "model" || r.routeKind === "account" || r.routeKind === "side"
+        ? r.routeKind
+        : r.routeKind === null
+          ? null
+          : undefined;
     rows.push({
       provider: r.provider,
       identity: r.identity,
       app: typeof r.app === "string" ? r.app : "",
       model: typeof r.model === "string" && r.model !== "" ? r.model : null,
+      ...(rk !== undefined ? { routeKind: rk } : {}),
       inputTokens: n(r.inputTokens),
       outputTokens: n(r.outputTokens),
       cacheReadTokens: n(r.cacheReadTokens),

@@ -343,8 +343,8 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.usageByIdentity(since, until);
   }
 
-  usageByModel(since: Date, until?: Date): Promise<ModelUsageRow[]> {
-    return this.inner.usageByModel(since, until);
+  usageByModel(since: Date, until?: Date, opts?: { byRouteKind?: boolean }): Promise<ModelUsageRow[]> {
+    return this.inner.usageByModel(since, until, opts);
   }
 
   usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp?: boolean): Promise<ModelDailyUsageRow[]> {
