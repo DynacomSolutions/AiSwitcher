@@ -26,6 +26,8 @@ export const ANTIGRAVITY_SCOPES: readonly string[] = [
   "https://www.googleapis.com/auth/userinfo.profile",
   "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/experimentsandconfigs",
+  "openid",
+  "https://www.googleapis.com/auth/aicode",
 ];
 /** Code Assist hosts in the order the Antigravity tools probe them: daily first. */
 export const CODE_ASSIST_HOSTS: readonly string[] = ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"];

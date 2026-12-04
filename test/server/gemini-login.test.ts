@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { geminiFingerprint, readGeminiBlocked, readGeminiGrant, readGeminiRevoked, writeGeminiGrant, writeGeminiRevoked } from "../../src/identities/gemini-grant.ts";
+import { ensureFreshGeminiGrant, geminiFingerprint, readGeminiBlocked, readGeminiGrant, readGeminiRevoked, writeGeminiGrant, writeGeminiRevoked } from "../../src/identities/gemini-grant.ts";
 import { ANTIGRAVITY_REDIRECT_URI, type GeminiClient } from "../../src/identities/gemini-oauth.ts";
 import { createApp } from "../../src/server/app.ts";
 import { GeminiLoginManager } from "../../src/server/gemini-login.ts";
@@ -323,6 +323,53 @@ describe("GeminiLoginManager", () => {
     const [entry] = await m.authEntries();
     expect(entry!.state).toBe("expired");
     expect(entry!.detail).toContain("blocked by Google (account refused, HTTP 412)");
+  });
+
+  test("start generates an authorise URL with all 7 agy OAuth scopes", async () => {
+    const m = manager();
+    const started = await m.start("psychozone");
+    const url = new URL(started.authUrl!);
+    expect(url.searchParams.get("scope")?.split(" ")).toEqual([
+      "https://www.googleapis.com/auth/cloud-platform",
+      "https://www.googleapis.com/auth/userinfo.email",
+      "https://www.googleapis.com/auth/userinfo.profile",
+      "https://www.googleapis.com/auth/cclog",
+      "https://www.googleapis.com/auth/experimentsandconfigs",
+      "openid",
+      "https://www.googleapis.com/auth/aicode",
+    ]);
+  });
+
+  test("an existing 5-scope stored grant loads and refreshes without requesting new scopes", async () => {
+    await writeGeminiGrant(
+      "psychozone",
+      {
+        accessToken: "legacy-access-SYNTHETIC_FIXTURE",
+        refreshToken: "legacy-refresh-SYNTHETIC_FIXTURE",
+        expiresAt: now + 3_600_000,
+        projectId: "project-SYNTHETIC_FIXTURE",
+        email: "user@example.com",
+        mintedAt: now - 10_000,
+      },
+      root,
+    );
+    const m = manager();
+    const [entry] = await m.authEntries();
+    expect(entry).toMatchObject({ toolName: "gemini", identity: "psychozone", state: "ok" });
+
+    tokenAnswer = () => json(200, { access_token: "renewed-access-SYNTHETIC_FIXTURE", expires_in: 3600 });
+    const refreshed = await ensureFreshGeminiGrant("psychozone", {
+      root,
+      now: () => now + 3_500_000,
+      fetchImpl,
+      client: CLIENT,
+    });
+    expect(refreshed.accessToken).toBe("renewed-access-SYNTHETIC_FIXTURE");
+    expect(refreshed.refreshToken).toBe("legacy-refresh-SYNTHETIC_FIXTURE");
+    const body = new URLSearchParams(calls.find((c) => c.url.includes("oauth2.googleapis.com"))!.body);
+    expect(body.get("grant_type")).toBe("refresh_token");
+    expect(body.get("refresh_token")).toBe("legacy-refresh-SYNTHETIC_FIXTURE");
+    expect(body.get("scope")).toBeNull();
   });
 
   test("no log line carries a secret during a whole sign-in", async () => {

@@ -233,7 +233,7 @@ and omission of empty sources unless explicitly requested.
 ## Google One AI (Antigravity) login, provider "gemini"
 
 - Route: the Antigravity desktop OAuth client, code flow with PKCE S256. Scopes: cloud-platform, userinfo.email,
-  userinfo.profile, cclog, experimentsandconfigs. Token endpoint `oauth2.googleapis.com/token`. Using it is against Google's
+  userinfo.profile, cclog, experimentsandconfigs, openid, aicode. Token endpoint `oauth2.googleapis.com/token`. Using it is against Google's
   terms; Thomas chose it knowingly (29 Nov 2026). A 403 TOS_VIOLATION or 412 "suspended" answer is a hard stop that is shown, never retried.
 - One credential per (identity, provider): `<member store>/gemini/<identity>/antigravity.json` with `accessToken`,
   `refreshToken`, `expiresAt` (milliseconds since the epoch), `projectId`, and optional `tier`, `email`, `mintedAt`,

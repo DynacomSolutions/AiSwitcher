@@ -52,6 +52,8 @@ describe("PKCE and the authorise URL", () => {
       "https://www.googleapis.com/auth/userinfo.profile",
       "https://www.googleapis.com/auth/cclog",
       "https://www.googleapis.com/auth/experimentsandconfigs",
+      "openid",
+      "https://www.googleapis.com/auth/aicode",
     ]);
     expect(url.toString()).not.toContain(pkce.verifier);
     expect(url.toString()).not.toContain("client_secret");
