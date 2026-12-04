@@ -22,6 +22,9 @@ interface StoredApp {
   target: { kind: "pin"; identity: string } | { kind: "pool" };
   state: "active" | "revoked";
   consumer?: string;
+  models?: string[];
+  dailyTokens?: number;
+  reservePercent?: number;
   createdAt?: string;
   tokens?: Array<{ prefix: string; createdAt: string; expiresAt?: string }>;
 }
@@ -162,6 +165,20 @@ describe("ensureGatewayApps", () => {
       puts.length = 0;
       await ensurer({ gemini: { pins: [], pool: true } }).run();
       expect(puts).toEqual([]);
+    });
+
+    test("the move PUT carries models, dailyTokens and reservePercent", async () => {
+      delete process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE;
+      apps = [existingApp({ name: "agents-gemini", provider: "gemini", namespace: "dev", target: { kind: "pool" }, models: ["m-one", "m-two"], dailyTokens: 5000, reservePercent: 20 })];
+      const bodies: Array<Record<string, unknown>> = [];
+      const inner = fakeFetch();
+      const spy = ((input: unknown, init?: RequestInit) => {
+        if ((init?.method ?? "GET") === "PUT") bodies.push(JSON.parse(String(init?.body)));
+        return inner(input as never, init);
+      }) as unknown as typeof fetch;
+      await ensurer({ gemini: { pins: [], pool: true } }, { fetch: spy }).run();
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toMatchObject({ namespace: "agents", models: ["m-one", "m-two"], dailyTokens: 5000, reservePercent: 20 });
     });
 
     test("pin apps and pool apps under other names keep their namespace", async () => {

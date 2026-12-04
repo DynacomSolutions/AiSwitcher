@@ -192,6 +192,10 @@ interface StoredApp {
   owner: string;
   /** API style as the admin list shows it, when it does. */
   style?: string;
+  /** Hand-set limits and model list. The admin PUT keeps none of them, so a move sends them back. */
+  models?: string[];
+  dailyTokens?: number;
+  reservePercent?: number;
   target: EnsureTarget;
   /** ISO time the app was created, when the gateway tells. */
   createdAt?: string;
@@ -218,7 +222,7 @@ function parseApps(json: Record<string, unknown>): StoredApp[] {
     if (typeof a.name !== "string" || typeof a.provider !== "string" || !t) return [];
     const target: EnsureTarget | undefined = t.kind === "pool" ? { kind: "pool" } : t.kind === "pin" && typeof t.identity === "string" ? { kind: "pin", identity: t.identity } : undefined;
     if (!target) return [];
-    return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", ...(typeof a.style === "string" ? { style: a.style } : {}), target, ...(typeof a.createdAt === "string" ? { createdAt: a.createdAt } : {}), ...parseTokens(a.tokens) }];
+    return [{ name: a.name, provider: a.provider, state: a.state === "revoked" ? "revoked" : "active", namespace: typeof a.namespace === "string" ? a.namespace : "", owner: typeof a.owner === "string" ? a.owner : "", ...(typeof a.style === "string" ? { style: a.style } : {}), ...(Array.isArray(a.models) && a.models.every((m) => typeof m === "string") ? { models: a.models as string[] } : {}), ...(typeof a.dailyTokens === "number" ? { dailyTokens: a.dailyTokens } : {}), ...(typeof a.reservePercent === "number" ? { reservePercent: a.reservePercent } : {}), target, ...(typeof a.createdAt === "string" ? { createdAt: a.createdAt } : {}), ...parseTokens(a.tokens) }];
   });
 }
 
@@ -620,7 +624,16 @@ export class GatewayAppsEnsurer {
           const ns = poolAppsNamespace();
           const style = found.style ?? ENSURE_PROVIDERS[provider]!.style;
           // The admin call throws on a failed answer, and the pass reports that as a failure of this app.
-          await admin.call("PUT", `/apps/${name}`, { owner: found.owner || userInfo().username, namespace: ns, provider, style, target });
+          await admin.call("PUT", `/apps/${name}`, {
+            owner: found.owner || userInfo().username,
+            namespace: ns,
+            provider,
+            style,
+            target,
+            ...(found.models !== undefined ? { models: found.models } : {}),
+            ...(found.dailyTokens !== undefined ? { dailyTokens: found.dailyTokens } : {}),
+            ...(found.reservePercent !== undefined ? { reservePercent: found.reservePercent } : {}),
+          });
           this.log(`[ais] gateway apps ensure: moved ${name} from namespace ${found.namespace || "(none)"} to ${ns}`);
         }
         // An app made by this ensurer (standard name) with no deliverable token lost its token to a console restart. Never mint here: a mint
