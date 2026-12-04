@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  bucketLabel, clampStep, isDefaultView, lowerBound, MAX_ZOOM_STEP, minSlot, niceScale, pinchStep, plotWidth, rangeIndexes, scrollForCentre,
+  bucketLabel, clampStep, formatBarAriaLabel, isDefaultView, lowerBound, MAX_ZOOM_STEP, minSlot, niceScale, pinchStep, plotWidth, rangeIndexes, scrollForCentre,
   slotWidth, stepToFit, stepZoom, thinLabels, visibleIndexes,
 } from "../../apps/web/src/lib/chart-geometry.ts";
 
@@ -98,4 +98,17 @@ test("the y scale has round ticks and a maximum above the data", () => {
   expect(s.ticks[s.ticks.length - 1]).toBe(s.max);
   expect(niceScale(1_234_567).max).toBeGreaterThanOrEqual(1_234_567);
   expect(niceScale(Number.NaN).ticks).toEqual([0, 1]);
+});
+
+test("bar aria labels include date, series value, and bucket total", () => {
+  const fmt = (v: number) => `${v}k`;
+  expect(formatBarAriaLabel("2026-11-19", "anthropic", 120, 450, "day", fmt, "tokens")).toBe(
+    "2026-11-19, anthropic: 120k, total 450k tokens",
+  );
+  expect(formatBarAriaLabel("2026-11-16", "openai", 30, 80, "week", fmt, "est.")).toBe(
+    "Week of 2026-11-16, openai: 30k, total 80k est.",
+  );
+  expect(formatBarAriaLabel("2026-11-01", "gemini", 10, 10, "month", fmt)).toBe(
+    "2026-11-01, gemini: 10k, total 10k",
+  );
 });

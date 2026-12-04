@@ -132,3 +132,18 @@ export function niceScale(maximum: number, wanted = 4): NiceScale {
   for (let v = 0; v <= top + unit / 2; v += unit) ticks.push(Number(v.toPrecision(12)));
   return { max: ticks[ticks.length - 1]!, ticks };
 }
+
+/** Accessible label for one stacked bar segment: bucket date, series value, and bucket total. */
+export function formatBarAriaLabel(
+  bucketKey: string,
+  seriesKey: string,
+  seriesValue: number,
+  total: number,
+  granularity: ChartGranularity,
+  formatValue: (value: number) => string,
+  totalSuffix = "",
+): string {
+  const dateLabel = granularity === "week" ? `Week of ${bucketKey}` : bucketKey;
+  const suffix = totalSuffix ? ` ${totalSuffix}` : "";
+  return `${dateLabel}, ${seriesKey}: ${formatValue(seriesValue)}, total ${formatValue(total)}${suffix}`;
+}

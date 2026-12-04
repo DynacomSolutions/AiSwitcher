@@ -34,8 +34,9 @@ export function PageTabRedirect({ to }: { to: string }) {
 
 /** Horizontal route tabs: real links, so each tab is a shareable URL and the
  * browser back button works. On a narrow screen the row scrolls sideways with
- * scroll snapping and no scrollbar. A fade at each edge that still hides tabs
- * shows that more tabs wait there, and the active tab scrolls into view. */
+ * scroll snapping; the scrollbar is hidden on coarse pointers and stays
+ * available on fine pointers. A fade at each edge that still hides tabs shows
+ * that more tabs wait there, and the active tab scrolls into view. */
 export function PageTabs({
   tabs,
   active,
@@ -89,7 +90,7 @@ export function PageTabs({
       <nav
         ref={scroller}
         aria-label="Page sections"
-        className="relative snap-x snap-proximity scroll-px-10 overflow-x-auto rounded-lg [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="relative snap-x snap-proximity scroll-px-10 overflow-x-auto rounded-lg pointer-coarse:[scrollbar-width:none] pointer-coarse:[&::-webkit-scrollbar]:hidden pointer-fine:[scrollbar-width:thin]"
       >
         <div
           data-slot="tabs-list"
@@ -119,7 +120,7 @@ export function PageTabs({
         aria-hidden
         data-slot="tabs-fade-start"
         className={cn(
-          "pointer-events-none absolute inset-y-0 left-0 w-10 rounded-l-lg bg-gradient-to-r from-muted via-muted/70 to-transparent transition-opacity",
+          "pointer-events-none absolute top-0 left-0 h-9 w-10 rounded-l-lg bg-gradient-to-r from-muted via-muted/70 to-transparent transition-opacity",
           edges.start ? "opacity-100" : "opacity-0",
         )}
       />
@@ -127,7 +128,7 @@ export function PageTabs({
         aria-hidden
         data-slot="tabs-fade-end"
         className={cn(
-          "pointer-events-none absolute inset-y-0 right-0 w-10 rounded-r-lg bg-gradient-to-l from-muted via-muted/70 to-transparent transition-opacity",
+          "pointer-events-none absolute top-0 right-0 h-9 w-10 rounded-r-lg bg-gradient-to-l from-muted via-muted/70 to-transparent transition-opacity",
           edges.end ? "opacity-100" : "opacity-0",
         )}
       />
