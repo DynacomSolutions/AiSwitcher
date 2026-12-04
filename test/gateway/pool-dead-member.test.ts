@@ -41,8 +41,13 @@ describe("pool selection never picks a dead member", () => {
     expect(await pickIdentity(pool, deps)).toEqual({ identity: "healthy" });
   });
 
-  test("every member dead: no-identities, never a dead login", async () => {
+  test("every member dead: login-dead, never no-identities or a dead login", async () => {
     const deps = selectDeps({ a: live(5), b: undefined }, ["a", "b"]);
+    expect(await pickIdentity(pool, deps)).toEqual({ reject: "login-dead" });
+  });
+
+  test("zero configured members: no-identities", async () => {
+    const deps = selectDeps({}, [], []);
     expect(await pickIdentity(pool, deps)).toEqual({ reject: "no-identities" });
   });
 
@@ -167,5 +172,48 @@ describe("a streamed pool request never lands on a dead login", () => {
     const text = await res.text();
     expect(text).toContain(`Resets at ${resetIso}.`);
     expect(text).not.toContain("logged out");
+  });
+
+  test("every codex pool member logged out: 502 credential_unavailable and credential_error log, never 429", async () => {
+    const logs: Array<Record<string, unknown>> = [];
+    const rejections: Array<{ app: string; reason: string }> = [];
+    deps.log = (line) => {
+      try {
+        logs.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        // Ignore non-JSON log lines.
+      }
+    };
+    deps.metrics = {
+      ...noopMetrics,
+      rejection: (appName, reason) => rejections.push({ app: appName, reason }),
+    };
+    deps.poolMembers = async () => ["dead-1", "dead-2"];
+    (deps.creds as { loggedOut: (p: string, i: string) => Promise<boolean> }).loggedOut = async () => true;
+    const t = await addPool({ name: "codex-pool", provider: "codex", style: "openai" });
+    const gw = createGatewayApp(deps);
+    const body = JSON.stringify({ model: "gpt-6.2-sol", input: "hello" });
+    const r = await gw.request("http://gw.test/codex-pool/v1/responses", {
+      method: "POST",
+      body,
+      headers: { authorization: `Bearer ${t}`, "content-length": String(body.length), "content-type": "application/json" },
+    });
+    expect(r.status).toBe(502);
+    expect(r.headers.get("x-ais-gateway")).toBe("1");
+    expect(r.headers.get("x-ais-gateway-error")).toBe("credential_unavailable");
+    const parsed = (await r.json()) as { error?: { message?: string } };
+    expect(parsed.error?.message).toContain("all codex pool logins are logged out (saved logins cannot be refreshed); sign in again on the console Auth page");
+    expect(seenAuth).toEqual([]);
+    expect(gets).toEqual([]);
+    expect(rejections).toEqual([]);
+    const reqLog = logs.find((entry) => entry.event === "request");
+    expect(reqLog).toMatchObject({
+      event: "request",
+      app: "codex-pool",
+      provider: "codex",
+      status: "credential_error",
+      http: 502,
+      reason: "credential:login-dead",
+    });
   });
 });
