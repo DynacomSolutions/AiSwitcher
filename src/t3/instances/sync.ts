@@ -12,7 +12,7 @@ import { applyT3Instance, flushSettingsBatch, loadSettingsBatch, stable, type In
 import { syncT3UsageCredentials } from "../../identities/t3-usage-credentials.ts";
 import { aisNpmDir } from "../../shared/ais-home.ts";
 import { loadClaudeIdentities, noThirdPartyNames, t3ClaudeSource } from "../../shared/t3-claude-source.ts";
-import { grokTwinNative, isGrokTwinEntry, isManagedInstanceId, isNativeGeminiId, planT3Instances, type GatewayApp, type PlannedInstance } from "./plan.ts";
+import { alternateFormTarget, isManagedInstanceId, isPodUsageCompanionId, legacyTwinTarget, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
@@ -69,10 +69,9 @@ export interface SyncItem {
 }
 
 const TITLE = (s: string): string => s.split(/[-_]/).map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(" ");
-const PROVIDER_LABEL: Record<string, string> = { claude: "Claude", codex: "Codex", grok: "Grok", kimi: "Kimi", zai: "Z.AI", opencode: "OpenCode Go", gemini: "Gemini", subq: "SubQ" };
 /** The star puts every pool first: T3 Code sorts each driver's list by display name (docs/agents/gateway.md, "Order in T3 Code"). */
 const POOL_MARK = "★ ";
-const baseName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${PROVIDER_LABEL[p.provider] ?? p.provider})`;
+const baseName = (p: PlannedInstance): string => `${p.who === "pool" ? "Pool" : TITLE(p.who)} (${providerSpecOf(p.provider)?.label ?? p.provider})`;
 /** The name a new instance gets. A pool carries the star, a pin does not. */
 const displayName = (p: PlannedInstance): string => `${p.who === "pool" ? POOL_MARK : ""}${baseName(p)}`;
 /** The name this tool generated before the star. An existing pool entry with exactly this name is renamed. Pins never were renamed. */
@@ -162,64 +161,139 @@ async function claudeSource(c: Ctx, id: string): Promise<T3InstanceOptions["sour
 }
 
 const POOL_ACCENT = "#c62d2d";
-const PIN_ACCENT: Record<string, string> = { claude: "#df25eb", codex: "#c355c6" };
 
 /** Gives a new instance the accent colour of its provider. */
 async function putAccent(c: Ctx, p: PlannedInstance, item: SyncItem): Promise<SyncItem> {
-  const colour = p.who === "pool" ? POOL_ACCENT : PIN_ACCENT[p.provider];
+  const colour = p.who === "pool" ? POOL_ACCENT : providerSpecOf(p.provider)?.pinAccent;
   // On create only: a colour (or the lack of one) on an existing instance is the user's.
   if (!colour || item.status !== "created" || c.check) return item;
   await putEntry(c, p.id, (existing) => (existing && typeof existing.accentColor !== "string" ? { ...existing, accentColor: colour } : (existing ?? {})));
   return item;
 }
 
+interface ProtocolDriverHandler {
+  /** Uses Gemini's token and failure lifecycle. */
+  readonly geminiLifecycle?: boolean;
+  /** Legacy entry detector: when true, `onlyMissing` still migrates the entry. */
+  readonly isLegacyEntry?: (entry: unknown) => boolean;
+  /** Required gateway API style (e.g. ZCode requires `anthropic`). */
+  readonly requiredStyle?: string;
+  readonly wrongStyleDetail?: (p: PlannedInstance) => string;
+  /** Optional flavour rejection (e.g. Gemini ACP on `host`). */
+  readonly rejectFlavour?: (c: Ctx, p: PlannedInstance) => Promise<SyncItem | undefined>;
+  /** Retains an existing profile credential under `onlyMissing` instead of staging a new token. */
+  readonly retainCredentialOnOnlyMissing?: boolean;
+  /** Creates and retains a pod `<id>-usage` companion instance. */
+  readonly podUsageCompanion?: boolean;
+  /** Applies the planned instance to settings.json and its instance folder. */
+  readonly apply: (c: Ctx, p: PlannedInstance, url: string, token: string) => Promise<SyncItem>;
+}
+
+async function viaWriter(c: Ctx, p: PlannedInstance, url: string, token: string, driver: InstanceDriver, extra: Partial<T3InstanceOptions> = {}): Promise<SyncItem> {
+  const base = {
+    token,
+    home: c.home,
+    ...(c.o.gatewayDir ? { gatewayDir: c.o.gatewayDir } : {}),
+    ...(c.o.env ? { env: c.o.env } : {}),
+    ...(c.o.secretsPath ? { secretsPath: c.o.secretsPath } : {}),
+    ...(p.models?.length ? { models: [...p.models] } : {}),
+    check: c.check,
+    now: c.now,
+  };
+  const r = await applyT3Instance({
+    id: p.id,
+    driver,
+    app: p.app,
+    gatewayUrl: url,
+    name: displayName(p),
+    ...(earlierName(p) ? { renameFrom: earlierName(p) } : {}),
+    binary: c.bin(driver === "claude" ? "claude" : driver),
+    keepExisting: true,
+    batch: c.batch,
+    ...base,
+    ...extra,
+  });
+  return { id: p.id, status: r.status === "absent" ? "current" : r.status, ...(r.warnings?.length ? { detail: r.warnings.join("; ") } : {}) };
+}
+
+/** Declarative protocol-driver dispatch table indexed by `InstanceKind`. */
+const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = {
+  claude: {
+    apply: async (c, p, url, token) => viaWriter(c, p, url, token, "claude", { source: await claudeSource(c, p.id) }),
+  },
+  grok: {
+    // A pod runs the real grok in the agent pod through the agent-run shim: the entry names the shim, no launcher and no token.
+    apply: (c, p, url, token) => viaWriter(c, p, url, token, "grok", c.flavour === "pod" ? { agentPod: true } : {}),
+  },
+  opencode: {
+    podUsageCompanion: true,
+    apply: (c, p, url, token) => (c.flavour === "host" ? viaWriter(c, p, url, token, "opencode") : applyOpencodePod(c, p)),
+  },
+  codex: {
+    apply: applyCodex,
+  },
+  antigravity: {
+    geminiLifecycle: true,
+    apply: (c, p, _url, token) => applyAntigravity(c, p, token),
+  },
+  "acp-zai": {
+    isLegacyEntry: (entry) => isGlmEntry(entry),
+    requiredStyle: "anthropic",
+    wrongStyleDetail: (p) => `app ${p.app} is ${p.style} style; the Z.AI ACP instance needs an anthropic-style app, so the instance is unchanged`,
+    apply: applyZcode,
+  },
+  "acp-gemini": {
+    geminiLifecycle: true,
+    rejectFlavour: async (c, p) => {
+      if (c.flavour !== "host") return undefined;
+      await cleanRetainedGemini(c, p.id, true);
+      return { id: p.id, status: "failed", detail: AGY_HOST_ACP_PROBLEM };
+    },
+    apply: applyGeminiAcp,
+  },
+  "acp-kimi": {
+    retainCredentialOnOnlyMissing: true,
+    apply: applyKimiAcp,
+  },
+  "opencode-subq": {
+    isLegacyEntry: (entry) => isLegacySubqEntry(entry),
+    apply: applyOpencodeSubq,
+  },
+};
+
 async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   return putAccent(c, p, await applyInstance(c, p));
 }
 
 async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  const gemini = p.kind === "acp-gemini" || p.kind === "antigravity";
-  if (!gemini && c.o.onlyMissing && (await hasInstance(c, p.id)) && !(p.kind === "acp-zai" && isGlmEntry(instancesOf(c)[p.id])) && !(p.kind === "opencode-subq" && isLegacySubqEntry(instancesOf(c)[p.id]))) return { id: p.id, status: "current" };
-  // The ZCode CLI speaks Anthropic messages (`anthropic-messages`) and the gateway forwards by app style, so the instance
-  // needs an anthropic-style app. With only an OpenAI-style zai app in the list the instance stays as it is.
-  if (p.kind === "acp-zai" && p.style !== "anthropic") return { id: p.id, status: "skipped", detail: `app ${p.app} is ${p.style} style; the Z.AI ACP instance needs an anthropic-style app, so the instance is unchanged` };
-  const url = `${c.o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
-  if (p.kind === "acp-gemini" && c.flavour === "host") {
-    await cleanRetainedGemini(c, p.id, true);
-    return { id: p.id, status: "failed", detail: AGY_HOST_ACP_PROBLEM };
+  const handler = PROTOCOL_DRIVERS[p.kind];
+  const gemini = handler.geminiLifecycle === true;
+  const existing = instancesOf(c)[p.id];
+  if (!gemini && c.o.onlyMissing && existing !== undefined && !handler.isLegacyEntry?.(existing)) {
+    return { id: p.id, status: "current" };
   }
-  const token = gemini ? await agyAppToken(c.o, p.app) : c.o.tokenFor ? (await c.o.tokenFor(p.app))?.trim() : c.o.tokenDir ? (await fileText(join(c.o.tokenDir, p.app)))?.trim() : await readSecretsKey(appTokenKey(p.app), c.o.secretsPath);
+  if (handler.requiredStyle && p.style !== handler.requiredStyle) {
+    return {
+      id: p.id,
+      status: "skipped",
+      detail: handler.wrongStyleDetail?.(p) ?? `app ${p.app} is ${p.style} style; ${p.id} needs a ${handler.requiredStyle}-style app`,
+    };
+  }
+  const rejected = await handler.rejectFlavour?.(c, p);
+  if (rejected) return rejected;
+  const url = `${c.o.gatewayRoot.replace(/\/+$/, "")}/${p.app}`;
+  const token = gemini
+    ? await agyAppToken(c.o, p.app)
+    : c.o.tokenFor
+      ? (await c.o.tokenFor(p.app))?.trim()
+      : c.o.tokenDir
+        ? (await fileText(join(c.o.tokenDir, p.app)))?.trim()
+        : await readSecretsKey(appTokenKey(p.app), c.o.secretsPath);
   if (!token || !token.startsWith(GATEWAY_TOKEN_PREFIX)) {
     const detail = `no gateway token for app ${p.app}`;
     return gemini ? failGemini(c, p.id, detail) : { id: p.id, status: "skipped", detail };
   }
-  const base = { token, home: c.home, ...(c.o.gatewayDir ? { gatewayDir: c.o.gatewayDir } : {}), ...(c.o.env ? { env: c.o.env } : {}), ...(c.o.secretsPath ? { secretsPath: c.o.secretsPath } : {}), check: c.check, now: c.now };
-  const viaWriter = async (driver: InstanceDriver, extra: Partial<T3InstanceOptions> = {}): Promise<SyncItem> => {
-    const r = await applyT3Instance({ id: p.id, driver, app: p.app, gatewayUrl: url, name: displayName(p), ...(earlierName(p) ? { renameFrom: earlierName(p) } : {}), binary: c.bin(driver === "claude" ? "claude" : driver), keepExisting: true, batch: c.batch, ...base, ...extra });
-    return { id: p.id, status: r.status === "absent" ? "current" : r.status, ...(r.warnings?.length ? { detail: r.warnings.join("; ") } : {}) };
-  };
-  switch (p.kind) {
-    case "claude":
-      return viaWriter("claude", { source: await claudeSource(c, p.id) });
-    case "grok":
-      // A pod runs the real grok in the agent pod through the agent-run shim: the entry names the shim, no launcher and no token.
-      return viaWriter("grok", c.flavour === "pod" ? { agentPod: true } : {});
-    case "opencode":
-      if (c.flavour === "host") return viaWriter("opencode");
-      return applyOpencodePod(c, p);
-    case "codex":
-      return applyCodex(c, p, url, token);
-    case "antigravity":
-      return applyAntigravity(c, p, token);
-    case "acp-zai":
-      return applyZcode(c, p, url, token);
-    case "acp-gemini":
-      return applyGeminiAcp(c, p, url, token);
-    case "acp-kimi":
-      return applyKimiAcp(c, p, url, token);
-    case "opencode-subq":
-      return applyOpencodeSubq(c, p, url, token);
-  }
+  return handler.apply(c, p, url, token);
 }
 
 async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
@@ -230,7 +304,7 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     const cfg = obj(existing?.config);
     // An existing home path is kept (the pool home may be an identity folder).
     if (typeof cfg?.homePath === "string" && cfg.homePath !== "") home = cfg.homePath;
-    return { ...existing, driver: "codex", ...lead(existing, p), config: { ...cfg, binaryPath: c.bin("codex"), homePath: home } };
+    return { ...existing, driver: "codex", ...lead(existing, p), config: { ...cfg, binaryPath: c.bin("codex"), homePath: home, ...(p.models?.length ? { customModels: [...p.models] } : {}) } };
   });
   if (c.check) {
     try {
@@ -549,9 +623,9 @@ async function applyOpencodePod(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   let existed = false;
   const a = await putEntry(c, p.id, (existing) => {
     existed = existing !== undefined;
-    return { ...existing, driver: "acpRegistry", ...lead(existing, p, " chat"), config: { ...obj(existing?.config), source: "registry", agentId: "opencode", commandPath: c.bin("opencode") }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
+    return { ...existing, driver: "acpRegistry", ...lead(existing, p, " chat"), config: { ...obj(existing?.config), source: "registry", agentId: "opencode", commandPath: c.bin("opencode"), ...(p.models?.length ? { customModels: [...p.models] } : {}) }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
   });
-  const b = await putEntry(c, usageId, (existing) => ({ ...existing, driver: "opencode", ...lead(existing, p), config: { ...obj(existing?.config), binaryPath: c.bin("opencode") }, environment: [env("OPENCODE_CONFIG_DIR", usageFolder), env("XDG_DATA_HOME", usageFolder)] }));
+  const b = await putEntry(c, usageId, (existing) => ({ ...existing, driver: "opencode", ...lead(existing, p), config: { ...obj(existing?.config), binaryPath: c.bin("opencode"), ...(p.models?.length ? { customModels: [...p.models] } : {}) }, environment: [env("OPENCODE_CONFIG_DIR", usageFolder), env("XDG_DATA_HOME", usageFolder)] }));
   return { id: p.id, status: a || b ? (existed ? "updated" : "created") : "current" };
 }
 
@@ -599,34 +673,30 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     try {
       const item = await applyOne(c, p);
       out.push(item);
-      // Only-missing retains an existing Kimi profile, including its credential.
-      const retainedKimi = p.kind === "acp-kimi" && o.onlyMissing && !missingBefore.has(p.id);
+      const handler = PROTOCOL_DRIVERS[p.kind];
+      // Only-missing retains an existing profile credential when the protocol driver declares it (e.g. Kimi).
+      const retainedCredential = handler.retainCredentialOnOnlyMissing === true && o.onlyMissing && !missingBefore.has(p.id);
       // Every app of the plan gets its token file, whatever its item status, as before. A Gemini entry that did not pass validation never does.
-      const unusable = p.provider === "gemini" && (item.status === "skipped" || item.status === "failed");
-      if (!unusable && !retainedKimi) readyApps.add(p.app);
+      const unusable = handler.geminiLifecycle === true && (item.status === "skipped" || item.status === "failed");
+      if (!unusable && !retainedCredential) readyApps.add(p.app);
     } catch (e) {
       // A failed Gemini entry must not keep proxy variables, whatever made the run fail.
       const detail = e instanceof Error ? e.message : String(e);
-      out.push(p.provider === "gemini" ? await failGemini(c, p.id, detail).catch(() => ({ id: p.id, status: "failed" as const, detail })) : { id: p.id, status: "failed", detail });
+      out.push(PROTOCOL_DRIVERS[p.kind].geminiLifecycle === true ? await failGemini(c, p.id, detail).catch(() => ({ id: p.id, status: "failed" as const, detail })) : { id: p.id, status: "failed", detail });
     }
   }
   // Remove what the app list no longer asks for. An app that is planned but skipped or failed keeps its instance.
   const keep = new Set(plan.map((p) => p.id));
-  if (flavour === "pod") for (const p of plan) if (p.kind === "opencode") keep.add(`${p.id}-usage`);
-  const managed = (id: string): boolean => isManagedInstanceId(id, { planned: keep.has(id), entry: instancesOf(c)[id] }) || (flavour === "pod" && /^t3-opencode-.+-usage$/.test(id));
-  // Two Gemini forms of one instance never stay together. The `-acp` entry goes once its native twin was made or is current (switch
-  // on). A native-shaped entry goes once its `-acp` twin was made or is current (switch off, or a failed adapter check: the rollback).
+  if (flavour === "pod") for (const p of plan) if (PROTOCOL_DRIVERS[p.kind].podUsageCompanion) keep.add(`${p.id}-usage`);
+  const managed = (id: string): boolean => isManagedInstanceId(id, { planned: keep.has(id), entry: instancesOf(c)[id] }) || (flavour === "pod" && isPodUsageCompanionId(id));
+  // Two forms of one instance never stay together. A legacy ACP twin (e.g. Grok `grok-build`) goes once its native instance is ready.
+  // A multi-form provider (Gemini `-acp` vs native) drops the inactive form once the active form is made or current.
   // The twin replaces it, so these ids are outside the "more than half" guard below. A twin that was skipped or failed keeps the old entry.
-  // Grok has one direction only: the `-acp` twin of an earlier release goes once its native instance `t3-grok-<x>` is in place.
-  const grokNativeOf = (id: string): string | undefined => (isGrokTwinEntry(instancesOf(c)[id]) ? grokTwinNative(id) : undefined);
+  const legacyTargetOf = (id: string): string | undefined => legacyTwinTarget(id, instancesOf(c)[id]);
   const twinOf = (id: string): string | undefined => {
-    const grokNative = grokNativeOf(id);
-    if (grokNative !== undefined) return keep.has(grokNative) ? grokNative : undefined;
-    if (/^t3-gemini-.+-acp$/.test(id)) {
-      const native = id.slice(0, -"-acp".length);
-      return nativeBin !== undefined && keep.has(native) ? native : undefined;
-    }
-    return isNativeGeminiId(id) && !keep.has(id) && keep.has(`${id}-acp`) ? `${id}-acp` : undefined;
+    const legacy = legacyTargetOf(id);
+    if (legacy !== undefined) return keep.has(legacy) ? legacy : undefined;
+    return alternateFormTarget(id, keep);
   };
   // With onlyMissing, retain both existing IDs even when Gemini repairs the selected entry.
   const twinOk = (twin: string): boolean => {
@@ -649,7 +719,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
   });
   // A twin whose native instance is planned but not ready (skipped, failed, or left as it was by `onlyMissing`) stays, and the run says so.
   for (const id of Object.keys(instancesOf(c))) {
-    if (grokNativeOf(id) !== undefined && twinOf(id) !== undefined && !replaced.includes(id)) out.push({ id, status: "skipped", detail: `kept: the native instance ${twinOf(id)} is not ready` });
+    if (legacyTargetOf(id) !== undefined && twinOf(id) !== undefined && !replaced.includes(id)) out.push({ id, status: "skipped", detail: `kept: the native instance ${twinOf(id)} is not ready` });
   }
   for (const id of Object.keys(instancesOf(c))) {
     if (!id.startsWith("t3-gemini-") || !managed(id) || keep.has(id) || replaced.includes(id) || (!refuse && stale.includes(id))) continue;
@@ -671,9 +741,9 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       continue;
     }
     try {
-      // A user who ran Grok through the twin keeps running it: the native instance then becomes enabled. A twin that was disabled changes nothing.
-      const grokNative = replaced.includes(id) ? grokNativeOf(id) : undefined;
-      const twinEnabled = grokNative !== undefined && obj(instancesOf(c)[id])?.enabled === true;
+      // A user who ran a provider through a legacy twin keeps running it: the native instance then becomes enabled. A twin that was disabled changes nothing.
+      const legacyNative = replaced.includes(id) ? legacyTargetOf(id) : undefined;
+      const twinEnabled = legacyNative !== undefined && obj(instancesOf(c)[id])?.enabled === true;
       if (id.startsWith("t3-gemini-") && id.endsWith("-acp") && replaced.includes(id)) {
         const target = plan.find((p) => p.id === twinOf(id));
         // Disable the old host executable before touching its profile, even if cleanup fails.
@@ -685,9 +755,9 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
       }
       const r = await applyT3Instance({ id, driver: "claude", app: "", gatewayUrl: "", home, ...(o.env ? { env: o.env } : {}), check: c.check, remove: true, now: c.now, batch: c.batch });
       const item: SyncItem = { id, status: r.status === "removed" ? "removed" : "current" };
-      if (twinEnabled && r.status === "removed" && (c.check || obj(instancesOf(c)[grokNative!]) !== undefined)) {
-        if (!c.check && obj(instancesOf(c)[grokNative!]) !== undefined) await putEntry(c, grokNative!, (existing) => ({ ...existing, enabled: true }));
-        item.detail = `${grokNative} becomes enabled (the twin was enabled)`;
+      if (twinEnabled && r.status === "removed" && (c.check || obj(instancesOf(c)[legacyNative!]) !== undefined)) {
+        if (!c.check && obj(instancesOf(c)[legacyNative!]) !== undefined) await putEntry(c, legacyNative!, (existing) => ({ ...existing, enabled: true }));
+        item.detail = `${legacyNative} becomes enabled (the twin was enabled)`;
       }
       out.push(item);
     } catch (e) {
