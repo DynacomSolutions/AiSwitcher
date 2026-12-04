@@ -195,7 +195,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   itself. Thomas chose this route against Google's terms (29 Nov 2026); the console says so beside the button. It reuses the
   login routes: `POST /api/auth/login {tool:"gemini", identity}`, `/api/auth/flows*` and the login dialog of the Identities page (flow
   `toolName` "gemini", `mode` "oauth", failed flows carry `errorCode`). PKCE S256, redirect
-  `http://localhost:51121/oauth-callback`, no listener: the owner pastes the address the browser lands on, or the bare code.
+  `http://localhost:51121/oauth-callback` by default, or `http://<loopback-host>:<port>/auth/callback` when the WebUI sends `redirectToConsole: true` on a loopback Console host (`src/server/oauth-callback.ts`). `GET /auth/callback` sits outside `/api/*`, checks `allowedHost`, matches an active flow by constant-time `state` comparison (Gemini or managed CLI flows), completes the sign-in, strips query parameters, notifies the dialog via `BroadcastChannel`/`postMessage` and redirects to `/auth`. Manual paste remains available as a fallback for remote or fixed-port flows.
   A bad paste (state mismatch, foreign address) is a 400 and leaves the flow open. The first valid paste claims the flow
   before anything is awaited, so a code works once. A flow ends after 15 minutes. The OAuth client id and secret are public
   installed-app values but never live in this public repository: the deployment sets `AIS_GEMINI_OAUTH_CLIENT_ID` and

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, rmdir, rm, writeFile } from "node:fs/promises";
 import { credentialPathsForTool } from "./auth.ts";
 import { requireTool } from "./registries.ts";
@@ -18,7 +18,7 @@ import { hasMemberCopy, isMemberStoreTool, memberDir, memberLoginFile, memberSto
 import { classifyLogin, isPureGatewayEntry, refreshOf } from "../identities/gateway-routed.ts";
 import { gatewayAdoptLogin, gatewayResolveLoginIdentity } from "./gateway-login.ts";
 import { gatewayModeActive, type GatewayRegistryDeps } from "./gateway-registry.ts";
-import { HttpError, type LoginFlowDto, type LoginFlowStatus } from "./types.ts";
+import { HttpError, type LoginFlowDto, type LoginFlowStatus, type OAuthCallbackParams } from "./types.ts";
 
 /**
  * Daemon-managed per-identity login flows.
@@ -395,6 +395,8 @@ interface FlowRecord {
   credentialPaths: string[];
   /** True for a codex browser sign-in (holds the host's one callback port). */
   localCallback?: boolean;
+  /** True once GET /auth/callback has claimed this flow. */
+  callbackClaimed?: boolean;
   initialFingerprint?: string;
   fingerprint?: string;
   /** Rolling tail of the child's output, for failure messages only; it is
@@ -688,6 +690,44 @@ export class LoginFlowManager {
     return { ...record.dto };
   }
 
+  /** Matches an active flow by OAuth `state` from GET /auth/callback and
+   * completes it without manual copy/paste. Returns undefined when no flow
+   * holds this state. */
+  async handleCallback(params: OAuthCallbackParams): Promise<LoginFlowDto | undefined> {
+    if (!params.state) return undefined;
+    let matched: FlowRecord | undefined;
+    for (const record of this.flows.values()) {
+      const state = flowState(record.dto.authUrl);
+      if (state && safeEqual(state, params.state)) {
+        matched = record;
+        break;
+      }
+    }
+    if (!matched) return undefined;
+    if (matched.done) throw new HttpError(409, `login flow already ${matched.dto.status}`);
+    if (matched.callbackClaimed) {
+      throw new HttpError(409, "this sign-in already received its callback; start again if it failed");
+    }
+    if (params.error) {
+      throw new HttpError(400, "the provider reported that the sign-in was refused or cancelled; start again");
+    }
+    if (!params.code) {
+      throw new HttpError(400, "the callback has no authorisation code; start again");
+    }
+    if (!matched.dto.acceptsPaste) {
+      throw new HttpError(400, `${matched.dto.toolName}'s login flow does not accept an OAuth callback`);
+    }
+    if (matched.localCallback) {
+      const target = matched.dto.authUrl ? codexCallbackTarget(matched.dto.authUrl) : undefined;
+      if (!target) throw new HttpError(409, "codex has not printed its sign-in URL yet; wait for it to appear");
+      matched.callbackClaimed = true;
+      const callbackUrl = `http://127.0.0.1:${target.port}/auth/callback?code=${encodeURIComponent(params.code)}&state=${encodeURIComponent(params.state)}`;
+      return this.replayCodexCallback(matched, callbackUrl);
+    }
+    matched.callbackClaimed = true;
+    return this.submit(matched.dto.flowId, params.code);
+  }
+
   cancel(flowId: string): LoginFlowDto {
     const record = this.flows.get(flowId);
     if (!record) throw new HttpError(404, `unknown login flow "${flowId}"`);
@@ -895,6 +935,21 @@ export class LoginFlowManager {
       this.flows.delete(record.dto.flowId);
     }
   }
+}
+
+function flowState(authUrl: string | undefined): string | undefined {
+  if (!authUrl) return undefined;
+  try {
+    return new URL(authUrl).searchParams.get("state") ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
 function shellQuote(value: string): string {

@@ -1737,7 +1737,8 @@ Actions (all POST, JSON bodies):
 | `POST /api/auth/subq-key` | `{ identity, apiKey }` | gateway mode only: stores the SubQ key as an encrypted store row; write-only, never echoed (see "SubQ accounts") |
 | `POST /api/auth/bedrock-key` | `{ identity, apiKey, region }` | gateway mode only (503 without the store): saves the AWS Bedrock API key and region of a bedrock identity as the store row `.ais/gateway-members/bedrock/<identity>/api-key.json` (kind `login`, compare-and-swap). The region must match `^[a-z]{2}-[a-z0-9-]+-\d$` (400 otherwise), because the gateway builds the upstream host from it. The key is write-only: the answer is `{ ok, fingerprint, region }` and never holds the key. A retired identity is a 409, an unknown one a 404 |
 | `POST /api/auth/kimi-refresh` | `{ identity }` | refreshes OAuth token if expired (live fetch path) |
-| `POST /api/auth/login` | `{ tool, identity }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in |
+| `POST /api/auth/login` | `{ tool, identity, redirectToConsole? }` | starts a login; see below. `tool: "gemini"` starts the Google One AI (Antigravity) sign-in. Setting `redirectToConsole: true` on a loopback Console host uses `http://<host>:<port>/auth/callback` for Gemini so the browser returns automatically |
+| `GET /auth/callback` | `?state=...&code=...` | outside `/api/*`; guarded by the `Host` check and constant-time OAuth `state` match against an active flow. Completes the matching Gemini or managed CLI flow, notifies the open Console dialog via `BroadcastChannel` and `postMessage`, strips query parameters and redirects to `/auth` |
 | `GET /api/auth/flows` | – | all active/recent login flows (newest active first) |
 | `GET /api/auth/flows/:id` | – | one flow's current status |
 | `POST /api/auth/flows/:id/submit` | `{ code }` | inject a pasted code/URL (claude's paste path) |

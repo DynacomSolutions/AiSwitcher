@@ -127,11 +127,11 @@ export function generatePkce(random: (n: number) => Buffer = randomBytes): Pkce 
   return { verifier, challenge, state: random(24).toString("base64url") };
 }
 
-export function buildAuthorizeUrl(clientId: string, pkce: Pick<Pkce, "challenge" | "state">): string {
+export function buildAuthorizeUrl(clientId: string, pkce: Pick<Pkce, "challenge" | "state">, redirectUri: string = ANTIGRAVITY_REDIRECT_URI): string {
   const url = new URL(GEMINI_AUTH_URL);
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("response_type", "code");
-  url.searchParams.set("redirect_uri", ANTIGRAVITY_REDIRECT_URI);
+  url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("scope", ANTIGRAVITY_SCOPES.join(" "));
   url.searchParams.set("code_challenge", pkce.challenge);
   url.searchParams.set("code_challenge_method", "S256");
@@ -146,7 +146,7 @@ export function buildAuthorizeUrl(clientId: string, pkce: Pick<Pkce, "challenge"
  * path and carry the flow's state exactly once. A bare code has no state to check; the flow is single use and bound to its own
  * verifier, so a code from another attempt fails at the token endpoint. Messages never echo the pasted value.
  */
-export function parsePastedCode(raw: string, expectedState: string): string {
+export function parsePastedCode(raw: string, expectedState: string, redirectUri: string = ANTIGRAVITY_REDIRECT_URI): string {
   const value = raw.trim();
   if (!value) throw new GeminiLoginError("invalid_paste", "paste the address from the browser's address bar, or the code");
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
@@ -156,9 +156,9 @@ export function parsePastedCode(raw: string, expectedState: string): string {
     } catch {
       throw new GeminiLoginError("invalid_paste", "the pasted address is not a valid URL; copy the whole address");
     }
-    const redirect = new URL(ANTIGRAVITY_REDIRECT_URI);
+    const redirect = new URL(redirectUri);
     if (url.origin !== redirect.origin || url.pathname !== redirect.pathname || url.username || url.password) {
-      throw new GeminiLoginError("invalid_paste", `the pasted address must start with ${ANTIGRAVITY_REDIRECT_URI}`);
+      throw new GeminiLoginError("invalid_paste", `the pasted address must start with ${redirectUri}`);
     }
     if (url.searchParams.has("error")) throw new GeminiLoginError("denied", "Google reported that the sign-in was refused or cancelled; start again");
     const states = url.searchParams.getAll("state");
@@ -225,7 +225,7 @@ function tokenSet(json: TokenWire, now: number): TokenSet {
 }
 
 /** Authorisation code to tokens. invalid_grant here means the code was used, expired or belongs to another attempt. */
-export async function exchangeAuthorizationCode(client: GeminiClient, code: string, verifier: string, deps: { fetchImpl?: FetchLike; now?: () => number } = {}): Promise<TokenSet> {
+export async function exchangeAuthorizationCode(client: GeminiClient, code: string, verifier: string, deps: { fetchImpl?: FetchLike; now?: () => number; redirectUri?: string } = {}): Promise<TokenSet> {
   const now = (deps.now ?? Date.now)();
   const { status, json } = await postForm(deps.fetchImpl ?? fetch, GEMINI_TOKEN_URL, {
     grant_type: "authorization_code",
@@ -233,7 +233,7 @@ export async function exchangeAuthorizationCode(client: GeminiClient, code: stri
     client_secret: client.clientSecret,
     code,
     code_verifier: verifier,
-    redirect_uri: ANTIGRAVITY_REDIRECT_URI,
+    redirect_uri: deps.redirectUri ?? ANTIGRAVITY_REDIRECT_URI,
   });
   if (status < 200 || status >= 300) {
     if (oauthCode(json) === "invalid_grant") {

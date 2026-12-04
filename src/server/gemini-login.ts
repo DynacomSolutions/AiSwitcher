@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
@@ -10,9 +10,9 @@ import { GEMINI_POOL_NAME } from "../identities/pool/gemini-pool.ts";
 import { classifyGeminiIdentity, isGeminiIdentityExcluded } from "../identities/gemini-eligibility.ts";
 import { listGeminiRegistered, type GeminiRegisteredAccount } from "../identities/gemini-registry.ts";
 import { clearGeminiRevoked, geminiBlockedMarker, geminiBlockedPath, geminiFingerprint, geminiGrantPath, geminiLoginStatus, GEMINI_PROVIDER, isGeminiIdentityName, listGeminiBlockedIdentities, listGeminiIdentities, parseGeminiGrant, readGeminiBlocked, readGeminiGrant, writeGeminiBlocked, writeGeminiGrant, type GeminiBlocked, type GeminiGrant } from "../identities/gemini-grant.ts";
-import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchAccountEmail, GEMINI_CLIENT_ID_ENV, GEMINI_CLIENT_SECRET_ENV, generatePkce, GeminiLoginError, isGoogleBlock, loadCodeAssist, loadGeminiClient, parsePastedCode, type FetchLike, type GeminiClient, type Pkce } from "../identities/gemini-oauth.ts";
+import { ANTIGRAVITY_REDIRECT_URI, buildAuthorizeUrl, exchangeAuthorizationCode, fetchAccountEmail, GEMINI_CLIENT_ID_ENV, GEMINI_CLIENT_SECRET_ENV, generatePkce, GeminiLoginError, isGoogleBlock, loadCodeAssist, loadGeminiClient, parsePastedCode, type FetchLike, type GeminiClient, type Pkce } from "../identities/gemini-oauth.ts";
 import { gatewayModeActive, putGatewayCredential, readGatewayRow, type GatewayRegistryDeps } from "./gateway-registry.ts";
-import { HttpError, type AuthEntryDto, type LoginFlowDto, type LoginFlowStatus } from "./types.ts";
+import { HttpError, type AuthEntryDto, type LoginFlowDto, type LoginFlowStatus, type OAuthCallbackParams } from "./types.ts";
 
 /**
  * The console's Google One AI (Antigravity) sign-in. Unlike claude and codex there is no real CLI to run, so the console does
@@ -29,6 +29,15 @@ export const GEMINI_FLOW_TIMEOUT_MS = 15 * 60_000;
 
 export const GEMINI_INSTRUCTION =
   "Open the URL and sign in with the Google account that holds the Google One AI plan. Your browser then lands on a page that cannot load (an address starting with http://localhost:51121). Copy that full address from the address bar and paste it below. The bare code also works.";
+
+export const GEMINI_DIRECT_CALLBACK_INSTRUCTION =
+  "Open the URL and sign in with the Google account that holds the Google One AI plan. Your browser returns to AIS Console automatically. If you sign in on another device, paste the redirect URL or bare code below.";
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
 
 export interface GeminiLoginDeps {
   now?: () => number;
@@ -62,7 +71,8 @@ interface FlowRecord {
   dto: LoginFlowDto;
   verifier: string;
   state: string;
-  /** Set by the first valid paste, before anything is awaited: a second paste is refused. */
+  redirectUri: string;
+  /** Set by the first valid paste or callback, before anything is awaited: a second attempt is refused. */
   claimed: boolean;
   deadline: number;
   timeout?: ReturnType<typeof setTimeout>;
@@ -113,7 +123,7 @@ export class GeminiLoginManager {
     return this.view(this.record(flowId));
   }
 
-  async start(identityName: string): Promise<LoginFlowDto> {
+  async start(identityName: string, opts?: { redirectUri?: string }): Promise<LoginFlowDto> {
     const identity = await (this.deps.resolveIdentity ?? resolveGeminiIdentity)(identityName);
     for (const r of this.flows.values()) {
       if (r.dto.endedAt === undefined && r.dto.identity === identity) throw new HttpError(409, `a Google One AI sign-in for "${identity}" is already running`);
@@ -126,6 +136,8 @@ export class GeminiLoginManager {
       throw err;
     }
     const pkce = (this.deps.pkce ?? generatePkce)();
+    const redirectUri = opts?.redirectUri ?? ANTIGRAVITY_REDIRECT_URI;
+    const directCallback = opts?.redirectUri !== undefined && opts.redirectUri !== ANTIGRAVITY_REDIRECT_URI;
     const startedMs = this.now();
     const iso = new Date(startedMs).toISOString();
     const record: FlowRecord = {
@@ -135,14 +147,16 @@ export class GeminiLoginManager {
         identity,
         status: "waiting",
         mode: "oauth",
-        authUrl: buildAuthorizeUrl(client.clientId, pkce),
-        instruction: GEMINI_INSTRUCTION,
+        authUrl: buildAuthorizeUrl(client.clientId, pkce, redirectUri),
+        instruction: directCallback ? GEMINI_DIRECT_CALLBACK_INSTRUCTION : GEMINI_INSTRUCTION,
         acceptsPaste: true,
+        ...(directCallback ? { directCallback: true } : {}),
         startedAt: iso,
         updatedAt: iso,
       },
       verifier: pkce.verifier,
       state: pkce.state,
+      redirectUri,
       claimed: false,
       deadline: startedMs + this.timeoutMs,
     };
@@ -164,11 +178,37 @@ export class GeminiLoginManager {
     }
     let code: string;
     try {
-      code = parsePastedCode(pasted, record.state);
+      code = parsePastedCode(pasted, record.state, record.redirectUri);
     } catch (err) {
       if (err instanceof GeminiLoginError) throw new HttpError(400, err.message);
       throw err;
     }
+    return this.claimAndComplete(record, code);
+  }
+
+  /** Completes a matching flow from GET /auth/callback by constant-time state lookup. Returns undefined when no flow holds this state. */
+  async handleCallback(params: OAuthCallbackParams): Promise<LoginFlowDto | undefined> {
+    if (!params.state) return undefined;
+    let matched: FlowRecord | undefined;
+    for (const r of this.flows.values()) {
+      if (safeEqual(r.state, params.state)) {
+        matched = r;
+        break;
+      }
+    }
+    if (!matched) return undefined;
+    if (matched.dto.endedAt !== undefined) throw new HttpError(409, `the sign-in already ${matched.dto.status}`);
+    if (matched.claimed) throw new HttpError(409, "this sign-in already took a code (a code works once); start again if it failed");
+    if (this.now() >= matched.deadline) {
+      this.expire(matched);
+      throw new HttpError(400, "the sign-in timed out after 15 minutes; start again");
+    }
+    if (params.error) throw new HttpError(400, "Google reported that the sign-in was refused or cancelled; start again");
+    if (!params.code) throw new HttpError(400, "the callback has no authorisation code; start again");
+    return this.claimAndComplete(matched, params.code);
+  }
+
+  private async claimAndComplete(record: FlowRecord, code: string): Promise<LoginFlowDto> {
     record.claimed = true;
     if (record.timeout) clearTimeout(record.timeout);
     this.update(record, "callback");
@@ -240,7 +280,7 @@ export class GeminiLoginManager {
   private async complete(record: FlowRecord, code: string): Promise<void> {
     const client = await (this.deps.loadClient ?? (() => loadGeminiClient()))();
     const identity = record.dto.identity;
-    const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now };
+    const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now, redirectUri: record.redirectUri };
     const root = this.deps.root ?? memberStoreRoot();
     if (!this.deps.persist && (await gatewayModeActive(this.deps.gatewayStore ?? {}))) return this.completeInStore(record, code, root);
     const persist = this.deps.persist ?? ((id, p, kind) => pushLoginFile(`${GEMINI_PROVIDER}/${id}`, p, { root, ...(this.deps.persistOptions ?? {}), home: this.deps.persistOptions?.home ?? homedir() }, kind));
@@ -306,7 +346,7 @@ export class GeminiLoginManager {
     const gw = this.deps.gatewayStore ?? {};
     const client = await (this.deps.loadClient ?? (() => loadGeminiClient()))();
     const identity = record.dto.identity;
-    const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now };
+    const net = { ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}), now: this.now, redirectUri: record.redirectUri };
     const account = `${GEMINI_PROVIDER}/${identity}`;
     const rowOf = (abs: string): string => {
       const rel = relative(this.deps.persistOptions?.home ?? homedir(), abs);
@@ -427,5 +467,6 @@ export class GeminiLoginManager {
 }
 
 /** The surface app.ts needs, so tests can inject a fake. */
-export type GeminiLoginManagerLike = Pick<GeminiLoginManager, "has" | "list" | "get" | "start" | "submit" | "cancel" | "authEntries">;
+export type GeminiLoginManagerLike = Pick<GeminiLoginManager, "has" | "list" | "get" | "start" | "submit" | "cancel" | "authEntries"> &
+  Partial<Pick<GeminiLoginManager, "handleCallback">>;
 

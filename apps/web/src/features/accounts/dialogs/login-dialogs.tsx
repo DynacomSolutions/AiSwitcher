@@ -72,6 +72,31 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
     }
   }, [flow, qc]);
 
+  // Refresh immediately when GET /auth/callback completes in another tab.
+  useEffect(() => {
+    const onCallback = (data: unknown) => {
+      if (!data || typeof data !== "object") return;
+      const msg = data as { type?: unknown; flowId?: unknown };
+      if (msg.type !== "ais-oauth-callback" || msg.flowId !== flowId) return;
+      void qc.invalidateQueries({ queryKey: qk.loginFlow(flowId) });
+      void qc.invalidateQueries({ queryKey: qk.auth });
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      onCallback(event.data);
+    };
+    window.addEventListener("message", onMessage);
+    let channel: BroadcastChannel | undefined;
+    if (typeof BroadcastChannel === "function") {
+      channel = new BroadcastChannel("ais-oauth-callback");
+      channel.onmessage = (event) => onCallback(event.data);
+    }
+    return () => {
+      window.removeEventListener("message", onMessage);
+      channel?.close();
+    };
+  }, [flowId, qc]);
+
   const submitMutation = useMutation({
     mutationFn: (code: string) => api.submitLoginFlow(flowId, code),
     onSuccess: (updated) => {
@@ -101,9 +126,11 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
             Log in to {flow?.toolName ?? "..."}/{flow?.identity ?? "..."}
           </DialogTitle>
           <DialogDescription>
-            {flow?.toolName === "gemini"
-              ? "Google One AI (Antigravity) sign-in. Your browser is not on this machine, so open the link on any device that is, then paste the address it lands on."
-              : "The daemon is running this tool's own login flow. Your browser is not on this machine, so open the link on any device that is."}
+            {flow?.directCallback
+              ? "Open the link to sign in. Your browser returns to AIS Console automatically. Manual paste stays below if you sign in on another device."
+              : flow?.toolName === "gemini"
+                ? "Google One AI (Antigravity) sign-in. Your browser is not on this machine, so open the link on any device that is, then paste the address it lands on."
+                : "The daemon is running this tool's own login flow. Your browser is not on this machine, so open the link on any device that is."}
           </DialogDescription>
         </DialogHeader>
 
@@ -158,9 +185,11 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
                 <Input
                   className="font-mono text-xs"
                   placeholder={
-                    flow.toolName === "codex" || flow.toolName === "gemini"
-                      ? "Paste the full http://localhost address here"
-                      : "Paste the code (or the full redirect URL) here"
+                    flow.directCallback
+                      ? "Fallback: paste the redirect URL or code here"
+                      : flow.toolName === "codex" || flow.toolName === "gemini"
+                        ? "Paste the full http://localhost address here"
+                        : "Paste the code (or the full redirect URL) here"
                   }
                   value={paste}
                   onChange={(e) => setPaste(e.target.value)}

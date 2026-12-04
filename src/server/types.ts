@@ -336,6 +336,8 @@ export interface LoginFlowDto {
   instruction?: string;
   /** Whether POST /flows/:id/submit can inject a pasted code/URL. */
   acceptsPaste: boolean;
+  /** True when the provider redirects back to this Console's /auth/callback route automatically. */
+  directCallback?: boolean;
   error?: string;
   /** Stable reason code of a failed sign-in (gemini: state_mismatch, expired_code, invalid_grant, tos_violation, ...). */
   errorCode?: string;
@@ -355,6 +357,13 @@ export type LoginStartResultDto =
   | { kind: "managed"; flow: LoginFlowDto }
   | { kind: "terminal"; spawned: boolean; command: string };
 
+/** Query values passed to the Console's GET /auth/callback route. */
+export interface OAuthCallbackParams {
+  state: string;
+  code?: string;
+  error?: string;
+}
+
 /** Structural surface of LoginFlowManager that app.ts/auth.ts rely on,
  * declared here so auth.ts does not have to import the manager class
  * (login-flows.ts already imports credentialPathsForTool from auth.ts). */
@@ -364,6 +373,7 @@ export interface LoginFlowManagerLike {
   get(flowId: string): LoginFlowDto;
   submit(flowId: string, code: string): LoginFlowDto | Promise<LoginFlowDto>;
   cancel(flowId: string): LoginFlowDto;
+  handleCallback?(params: OAuthCallbackParams): Promise<LoginFlowDto | undefined>;
 }
 
 export interface FileRootDto {

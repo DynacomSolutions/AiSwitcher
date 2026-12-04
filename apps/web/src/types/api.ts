@@ -997,6 +997,8 @@ export interface LoginFlow {
   deviceCode?: string;
   instruction?: string;
   acceptsPaste: boolean;
+  /** True when the provider redirects back to this Console's /auth/callback route automatically. */
+  directCallback?: boolean;
   error?: string;
   /** Stable reason code of a failed sign-in (gemini: state_mismatch, expired_code, invalid_grant, tos_violation, ...). */
   errorCode?: string;
