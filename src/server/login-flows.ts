@@ -149,6 +149,27 @@ export function validateCodexCallback(raw: string, target: CodexCallbackTarget):
   return url.search;
 }
 
+/**
+ * Resolves a redirect Location from codex's callback listener when it points
+ * back at the same loopback port (and not `/auth/callback`). Codex responds to
+ * `/auth/callback` with a 302 to `http://localhost:<port>/success?...` and
+ * waits for `/success` before exiting; external redirects are never followed.
+ */
+export function localCodexRedirect(location: string | null | undefined, port: number): string | undefined {
+  if (!location) return undefined;
+  let next: URL;
+  try {
+    next = new URL(location, `http://127.0.0.1:${port}`);
+  } catch {
+    return undefined;
+  }
+  if (next.protocol !== "http:" || !isLocalHost(next.hostname) || Number(next.port || 80) !== port) {
+    return undefined;
+  }
+  if (next.pathname === "/auth/callback") return undefined;
+  return `http://127.0.0.1:${port}${next.pathname}${next.search}`;
+}
+
 function redact(text: string): string {
   return text.replace(TOKENISH_PATTERN, "<redacted>").slice(-400).trim();
 }
@@ -330,7 +351,14 @@ export interface LoginFlowManagerDeps {
    * convention is "resolve via resolveRealBinary, spawn the real binary". */
   resolveBin?: (name: string) => string | undefined;
   /** HTTP client for the codex callback replay (injectable). */
-  fetch?: (url: string, init: { redirect: "manual"; signal: AbortSignal }) => Promise<{ status: number }>;
+  fetch?: (
+    url: string,
+    init: { redirect: "manual"; signal: AbortSignal },
+  ) => Promise<{
+    status: number;
+    headers?: { get(name: string): string | null };
+    body?: { cancel?: () => Promise<unknown> | unknown } | null;
+  }>;
   flowTimeoutMs?: number;
   pollIntervalMs?: number;
   keepEndedMs?: number;
@@ -608,21 +636,46 @@ export class LoginFlowManager {
   }
 
   /** Validates the pasted localhost callback URL and replays it against
-   * codex's listener on this host. Completion is then detected the usual way
-   * (credential fingerprint change, process exit). */
+   * codex's listener on this host. Follows same-port loopback redirects
+   * (codex redirects `/auth/callback` to `/success` and only exits after
+   * `/success` is fetched), while never following external redirects. */
   private async replayCodexCallback(record: FlowRecord, pasted: string): Promise<LoginFlowDto> {
     const target = record.dto.authUrl ? codexCallbackTarget(record.dto.authUrl) : undefined;
     if (!target) throw new HttpError(409, "codex has not printed its sign-in URL yet; wait for it to appear");
     const query = validateCodexCallback(pasted, target);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10_000);
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let url: string | undefined = `http://127.0.0.1:${target.port}/auth/callback${query}`;
     try {
-      const res = await this.httpFetch(`http://127.0.0.1:${target.port}/auth/callback${query}`, {
-        redirect: "manual",
-        signal: controller.signal,
-      });
-      if (res.status >= 400) {
-        throw new HttpError(502, `codex's callback listener rejected the address (HTTP ${res.status}); start the sign-in again`);
+      for (let hop = 0; hop < 3 && url; hop++) {
+        let res: {
+          status: number;
+          headers?: { get(name: string): string | null };
+          body?: { cancel?: () => Promise<unknown> | unknown } | null;
+        };
+        try {
+          res = await this.httpFetch(url, {
+            redirect: "manual",
+            signal: controller.signal,
+          });
+        } catch (err) {
+          // A follow-up hop failing after `/auth/callback` already succeeded means
+          // the listener already shut down and exited.
+          if (hop > 0) break;
+          throw err;
+        }
+        try {
+          await res.body?.cancel?.();
+        } catch {
+          // Ignore body cancel errors when the local listener closes immediately.
+        }
+        if (res.status >= 400) {
+          throw new HttpError(502, `codex's callback listener rejected the address (HTTP ${res.status}); start the sign-in again`);
+        }
+        url =
+          res.status >= 300 && res.status < 400
+            ? localCodexRedirect(res.headers?.get("location"), target.port)
+            : undefined;
       }
     } catch (err) {
       if (err instanceof HttpError) throw err;
@@ -630,7 +683,8 @@ export class LoginFlowManager {
     } finally {
       clearTimeout(timer);
     }
-    this.touch(record);
+    await this.poll(record);
+    if (!record.done) this.touch(record);
     return { ...record.dto };
   }
 

@@ -8,6 +8,7 @@ import {
   extractPasteValue,
   firstAuthUrl,
   firstDeviceCode,
+  localCodexRedirect,
   type SpawnedChild,
 } from "../../src/server/login-flows.ts";
 import { HttpError } from "../../src/server/types.ts";
@@ -458,6 +459,114 @@ describe("codex browser sign-in", () => {
     } finally {
       server.stop(true);
     }
+  });
+
+  test("follows codex's local /success redirect so a single paste completes without stalling on callback", async () => {
+    const hits: string[] = [];
+    let credentialsWritten = false;
+    let adopted = false;
+    let onSuccessHit: (() => void) | undefined;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const u = new URL(req.url);
+        hits.push(u.pathname + u.search);
+        if (u.pathname === "/auth/callback") {
+          // Codex writes auth.json and redirects to localhost:<port>/success,
+          // staying alive until /success is requested.
+          credentialsWritten = true;
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `http://localhost:${u.port}/success?codex_streamlined_login=true` },
+          });
+        }
+        if (u.pathname === "/success") {
+          onSuccessHit?.();
+          return new Response("<html>ok</html>", { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const port = server.port as number;
+      const h = browserHarness({
+        fingerprint: async () => (credentialsWritten ? "auth.json:2:100" : undefined),
+        adoptLogin: async () => {
+          adopted = true;
+          return { outcome: "adopted", message: "adopted into gateway" };
+        },
+      });
+      const flow = await h.manager.start("codex", "work");
+      onSuccessHit = () => h.children[0]?.resolveExit(0);
+      h.children[0]?.push(`${authUrl(port)}\n`);
+      await Bun.sleep(10);
+
+      await h.manager.submit(
+        flow.flowId,
+        `http://localhost:${port}/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
+      );
+      await waitFor(() => h.manager.get(flow.flowId).status === "completed");
+
+      expect(hits).toEqual([
+        `/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
+        "/success?codex_streamlined_login=true",
+      ]);
+      expect(adopted).toBe(true);
+      expect(h.manager.get(flow.flowId).gateway?.outcome).toBe("adopted");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("localCodexRedirect only allows same-port http loopback non-callback paths", () => {
+    expect(localCodexRedirect("http://localhost:1455/success?ok=1", 1455)).toBe("http://127.0.0.1:1455/success?ok=1");
+    expect(localCodexRedirect("/success?ok=1", 1455)).toBe("http://127.0.0.1:1455/success?ok=1");
+    expect(localCodexRedirect("https://auth.example.com/success", 1455)).toBeUndefined();
+    expect(localCodexRedirect("http://localhost:1456/success", 1455)).toBeUndefined();
+    expect(localCodexRedirect("https://localhost:1455/success", 1455)).toBeUndefined();
+    expect(localCodexRedirect("http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c", 1455)).toBeUndefined();
+    expect(localCodexRedirect(null, 1455)).toBeUndefined();
+  });
+
+  test("does not follow an external hosted redirect and tolerates a listener that exits before /success", async () => {
+    const requested: string[] = [];
+    const hExternal = browserHarness({
+      fetch: async (url: string) => {
+        requested.push(url);
+        return { status: 302, headers: new Headers({ Location: "https://auth.example.com/success" }) };
+      },
+    });
+    const f1 = await hExternal.manager.start("codex", "work");
+    hExternal.children[0]?.push(`${authUrl(1455)}\n`);
+    await Bun.sleep(10);
+    await hExternal.manager.submit(
+      f1.flowId,
+      `http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
+    );
+    expect(requested).toEqual([`http://127.0.0.1:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`]);
+
+    const hClosed: string[] = [];
+    const hEarlyExit = browserHarness({
+      fetch: async (url: string) => {
+        hClosed.push(url);
+        if (hClosed.length === 1) {
+          return { status: 302, headers: new Headers({ Location: "http://localhost:1455/success" }) };
+        }
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    const f2 = await hEarlyExit.manager.start("codex", "work");
+    hEarlyExit.children[0]?.push(`${authUrl(1455)}\n`);
+    await Bun.sleep(10);
+    await hEarlyExit.manager.submit(
+      f2.flowId,
+      `http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
+    );
+    expect(hClosed).toEqual([
+      `http://127.0.0.1:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
+      "http://127.0.0.1:1455/success",
+    ]);
   });
 
   test("a second concurrent browser login names the identity already signing in", async () => {
