@@ -4,7 +4,7 @@ import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
-import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
 import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
@@ -37,6 +37,7 @@ import appConsumerSubq0034 from "./migrations/0034_app_consumer_subq.sql" with {
 import appConsumerBedrock0035 from "./migrations/0035_app_consumer_bedrock.sql" with { type: "text" };
 import usageProjectsDaily0036 from "./migrations/0036_usage_projects_daily.sql" with { type: "text" };
 import usageProjectsSessionBackfill0037 from "./migrations/0037_usage_projects_session_backfill.sql" with { type: "text" };
+import usageRouteKind0038 from "./migrations/0038_usage_route_kind.sql" with { type: "text" };
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -90,6 +91,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0035_app_consumer_bedrock", sql: appConsumerBedrock0035 },
   { version: "0036_usage_projects_daily", sql: usageProjectsDaily0036 },
   { version: "0037_usage_projects_session_backfill", sql: usageProjectsSessionBackfill0037 },
+  { version: "0038_usage_route_kind", sql: usageRouteKind0038 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -487,6 +489,7 @@ export class PgGatewayStore implements GatewayStore {
       tool_calls: r.toolCalls ?? null,
       tool_names: r.toolNames && r.toolNames.length > 0 ? JSON.stringify(r.toolNames) : null,
       tool_errors: r.toolErrors ?? null,
+      route_kind: r.routeKind ?? null,
     }));
     // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
     for (let i = 0; i < values.length; i += 2000) {
@@ -731,7 +734,8 @@ export class PgGatewayStore implements GatewayStore {
     }));
   }
 
-  async usageByModel(since: Date, until?: Date): Promise<ModelUsageRow[]> {
+  async usageByModel(since: Date, until?: Date, opts?: { byRouteKind?: boolean }): Promise<ModelUsageRow[]> {
+    if (opts?.byRouteKind) return this.usageByModelRaw(since, until, true);
     const viaRollup = await this.viaRollup(since, until, async (plan) => {
       const q = rollupAggregateSql(rollupSource(plan), "provider, identity, app, model", "provider, identity, app, model");
       const rows = (await this.sql.unsafe(q.text, q.params)) as Record<string, unknown>[];
@@ -766,36 +770,63 @@ export class PgGatewayStore implements GatewayStore {
         };
       });
     });
-    return viaRollup ?? this.usageByModelRaw(since, until);
+    return viaRollup ?? this.usageByModelRaw(since, until, false);
   }
 
-  private async usageByModelRaw(since: Date, until?: Date): Promise<ModelUsageRow[]> {
+  private async usageByModelRaw(since: Date, until: Date | undefined, byRouteKind: boolean): Promise<ModelUsageRow[]> {
     const to = until ? until.toISOString() : null;
-    const rows = await this.sql`
-      SELECT provider, identity, app, model,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-        COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
-        0 AS unpriced,
-        COUNT(*) AS requests,
-        MIN(ts) AS first_ts,
-        MAX(ts) AS last_ts
-      FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
-      GROUP BY provider, identity, app, model ORDER BY provider, identity, app, model`;
+    const rows = byRouteKind
+      ? await this.sql`
+          SELECT provider, identity, app, model, route_kind,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+            COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
+            0 AS unpriced,
+            COUNT(*) AS requests,
+            MIN(ts) AS first_ts,
+            MAX(ts) AS last_ts
+          FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          GROUP BY provider, identity, app, model, route_kind ORDER BY provider, identity, app, model, route_kind`
+      : await this.sql`
+          SELECT provider, identity, app, model,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+            COALESCE(SUM(est_cost_usd), 0) AS est_cost_usd,
+            0 AS unpriced,
+            COUNT(*) AS requests,
+            MIN(ts) AS first_ts,
+            MAX(ts) AS last_ts
+          FROM gateway_usage WHERE ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          GROUP BY provider, identity, app, model ORDER BY provider, identity, app, model`;
     // Rows stored without a cost are priced from tokens and model at read time.
-    const nulls = await this.sql`
-      SELECT provider, identity, app, model,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
-        COUNT(*) AS requests
-      FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
-      GROUP BY provider, identity, app, model`;
+    const nulls = byRouteKind
+      ? await this.sql`
+          SELECT provider, identity, app, model, route_kind,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+            COUNT(*) AS requests
+          FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          GROUP BY provider, identity, app, model, route_kind`
+      : await this.sql`
+          SELECT provider, identity, app, model,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+            COUNT(*) AS requests
+          FROM gateway_usage WHERE est_cost_usd IS NULL AND ts >= ${since.toISOString()}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
+          GROUP BY provider, identity, app, model`;
     const mkey = (m: unknown): string => (m === null || m === undefined ? "" : String(m));
-    const gkey = (r: Record<string, unknown>): string => `${String(r.provider)}\u0000${String(r.identity)}\u0000${String(r.app)}\u0000${mkey(r.model)}`;
+    const gkey = (r: Record<string, unknown>): string =>
+      byRouteKind
+        ? `${String(r.provider)}\u0000${String(r.identity)}\u0000${String(r.app)}\u0000${mkey(r.model)}\u0000${mkey(r.route_kind)}`
+        : `${String(r.provider)}\u0000${String(r.identity)}\u0000${String(r.app)}\u0000${mkey(r.model)}`;
     const extra = new Map<string, { cost: number; unpriced: number }>();
     for (const n of nulls as Record<string, unknown>[]) {
       const priced = priceNullCostGroup({
@@ -814,11 +845,14 @@ export class PgGatewayStore implements GatewayStore {
       e.unpriced += priced.unpriced;
       extra.set(gkey(n), e);
     }
+    const toRouteKind = (v: unknown): RouteKind | null =>
+      v === "model" || v === "account" || v === "side" ? v : null;
     return rows.map((r: Record<string, unknown>) => ({
       provider: String(r.provider),
       identity: String(r.identity),
       app: String(r.app),
       model: r.model === null || r.model === undefined ? null : String(r.model),
+      ...(byRouteKind ? { routeKind: toRouteKind(r.route_kind) } : {}),
       inputTokens: Number(r.input_tokens),
       outputTokens: Number(r.output_tokens),
       cacheReadTokens: Number(r.cache_read_tokens),

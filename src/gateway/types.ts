@@ -80,10 +80,15 @@ export interface IdentityUsageRow {
   requests: number;
 }
 
+/** Whether a ledger row came from a model generation route, an account/served route, or a side/other route. */
+export type RouteKind = "model" | "account" | "side";
+
 /** Ledger totals for one provider, identity, app and model over a window (the admin `GET /usage/models` row). */
 export interface ModelUsageRow extends IdentityUsageRow {
   /** The model the requests used; null when the proxy recorded no model. Never dropped: its tokens still count. */
   model: string | null;
+  /** Route kind when `/usage/models` is read with `by=route_kind` (`"model" | "account" | "side" | null`). Absent on default reads and older gateways. */
+  routeKind?: RouteKind | null;
   /** Earliest and latest ledger timestamp in the group (ISO instants), for the report's date span. */
   firstTs?: string;
   lastTs?: string;
@@ -231,6 +236,8 @@ export interface UsageRow {
   toolNames?: string[];
   /** `tool_result` blocks with `is_error: true` in the last message of the request (Anthropic Messages only). */
   toolErrors?: number;
+  /** Route classification: "model" for generation routes, "account" for account/served routes, "side" for lists, probes and other routes. */
+  routeKind?: RouteKind;
 }
 
 /** One imported history figure. A null `day` is an all-time figure; a null `model` covers every model of the day. */

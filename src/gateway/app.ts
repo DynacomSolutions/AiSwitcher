@@ -45,7 +45,7 @@ import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
 
 export { scanModel };
-import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "./types.ts";
+import type { ApiStyle, GatewayApp, GatewayProvider, RouteKind, UsageRow } from "./types.ts";
 import { ErrorPeek, failureName, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
 import { estimateCostWarn, UsageTap } from "./usage.ts";
 import type { ResponseMeta, UsageCounts } from "./usage.ts";
@@ -660,7 +660,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   const identityForRow = app.target.kind === "pin" ? await canon(app.target.identity) : "-";
   const trace = deps.otel?.startRequest(req.headers.get("traceparent"));
-  let routeKind = "model";
+  let otelRouteKind = "model";
   // The client's own session id and tool family: a header read now, the body tail once the body is read.
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
   const client = clientFamily(req.headers.get("user-agent"));
@@ -677,6 +677,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   let peekedUpload = false;
   /** True for a replay of a held request, and for a request that may be held: its 429 refusals write no row (see `startHold`). */
   let quietRefusals = false;
+  /** Route kind recorded on the ledger row. Defaults to "side" until the route is classified in `run`. */
+  let routeKind: RouteKind = "side";
   /** Gemini request log fields: the Code Assist method, the model id, the User-Agent kind and the host of the last call. None of them is secret. */
   const geminiLogFields = (): Record<string, string> => ({ ...(geminiCall.method ? { method: geminiCall.method } : {}), ...(model !== undefined ? { model } : {}), ...(geminiCall.ua ? { ua: geminiCall.ua } : {}), ...(geminiCall.host ? { host: geminiCall.host } : {}) });
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
@@ -710,6 +712,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ...(meta ? { toolCalls: meta.toolCalls, ...(meta.toolNames.length > 0 ? { toolNames: meta.toolNames } : {}) } : {}),
       // Only a served request counts its tool errors: a client resends the same body after a refusal or a failure.
       ...(status === "ok" && toolErrors !== undefined ? { toolErrors } : {}),
+      routeKind,
     };
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
@@ -734,7 +737,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           ...(row.model !== undefined ? { model: row.model } : {}),
           app: app.name,
           identity,
-          routeKind,
+          routeKind: otelRouteKind,
           httpStatus,
           status,
           ...(reason !== undefined ? { reason } : {}),
@@ -823,17 +826,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   async function run(): Promise<Response> {
   if (!pathAllowed(rest, style) && app.provider === "gemini") return refuseSurface({ status: 404, family: "unknown", slug: "path_not_allowed", reason: "Encoded slashes and dot segments are not allowed in the path." });
   if (!pathAllowed(rest, style)) {
-    routeKind = "deny";
+    otelRouteKind = "deny";
     return reject(400, "encoded slashes and dot segments are not allowed in the path", identityForRow, undefined, undefined, "path_not_allowed");
   }
   let route = routeFor(app.provider, style, req.method, rest);
   // ChatGPT account paths a codex client asks for under /backend-api (plugins and the like): never forwarded with a login.
   if (route?.kind === "deny" && route.refusal) {
-    routeKind = "deny";
+    otelRouteKind = "deny";
     return refuseSurface(route.refusal);
   }
   if (route?.kind === "deny") {
-    routeKind = "deny";
+    otelRouteKind = "deny";
     return reject(route.status, "this path is not available through the gateway", identityForRow, undefined, undefined, "path_denied");
   }
   // A pinned app has one identity, so a pool-served answer (usage, reset credits) is replaced by the provider's own for that identity.
@@ -851,7 +854,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
-  routeKind = route?.kind === "account"
+  routeKind =
+    route?.kind === "account" || route?.kind === "serve"
+      ? "account"
+      : side || plainCall
+        ? "side"
+        : isModelCall(req.method, rest) || (req.method.toUpperCase() === "POST" && adapter.modelFromPath?.(rest) !== undefined)
+          ? "model"
+          : "side";
+  otelRouteKind = route?.kind === "account"
     ? "account"
     : route?.kind === "serve"
       ? "serve"

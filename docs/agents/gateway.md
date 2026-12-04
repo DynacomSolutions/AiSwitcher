@@ -387,9 +387,10 @@ back; meeting it is the app's job.
 - Session id (ledger `session_key`): read-only, from `x-claude-code-session-id`, `session-id`, `session_id`, `x-session-id` and
   `x-opencode-session`, else from the end of a buffered body (`session_id` of Claude `metadata.user_id`, then `prompt_cache_key`). `prompt_cache_key` is chosen by the client. It may be one value per user or per project, so it can merge several conversations into one session, and it can hold a user name or a user id. The ledger stores it and the console shows it as it is. The gateway reads only a plain top-level field (the last one in the tail), never a copy inside a message.
   A request with none has no session row. The console count of running agents covers it through the request ledger (see
-  `console-web.md`, Running agents). That count reads MODEL requests only. An account call (usage, limits, billing, profile),
-  a model list and a served pool answer write a ledger row with no model and no tokens. A dashboard probe is such a row, so it
-  is no agent. A row with a model or any token is a model request.
+  `console-web.md`, Running agents). That count reads MODEL-route requests only (`GET /usage/models?by=route_kind`). The gateway tags each
+  ledger row with `route_kind` (`model`, `account` or `side`; migration `0038_usage_route_kind`). Account calls, model lists and served pool
+  answers record `account` or `side` and never make an agent, while model-route refusals with no model name still count. Legacy rows with
+  `route_kind` null fall back to the model/token rule.
 - **bedrock** (anthropic or openai, AWS Bedrock; `src/gateway/providers/bedrock.ts`, added 3 Dec 2026): a gateway-only provider, DB-first, with
   no host file. The credential is a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) sent as `Authorization: Bearer <key>` (a static key,
   `refreshable: false`) and the AWS region it belongs to. One provider serves both endpoints, picked by the style of the app:

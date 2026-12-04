@@ -78,8 +78,8 @@ export interface GatewayStore {
   bumpSideCount(app: string, day: string, signal?: AbortSignal): Promise<number>;
   /** Ledger totals per provider and identity for rows at or after `since` (before `until` when given). */
   usageByIdentity(since: Date, until?: Date): Promise<IdentityUsageRow[]>;
-  /** Ledger totals per provider, identity, app and model for rows at or after `since` (before `until` when given). */
-  usageByModel(since: Date, until?: Date): Promise<ModelUsageRow[]>;
+  /** Ledger totals per provider, identity, app and model for rows at or after `since` (before `until` when given). `byRouteKind` also splits by `routeKind`. */
+  usageByModel(since: Date, until?: Date, opts?: { byRouteKind?: boolean }): Promise<ModelUsageRow[]>;
   /** Ledger totals per day (bucketed in the IANA zone `tz`), provider, identity and model; apps are summed, or kept apart when `byApp` is true. Same window as usageByModel. */
   usageByModelDaily(since: Date, until: Date | undefined, tz: string, byApp?: boolean): Promise<ModelDailyUsageRow[]>;
   /** Rolls the ledger up into the daily tool rollup (idempotent; safe on every replica; see tools-rollup-pg.ts). The memory store has no rollup and computes on read. */
@@ -409,18 +409,22 @@ export class MemoryGatewayStore implements GatewayStore {
     return [...by.values()];
   }
 
-  async usageByModel(since: Date, until?: Date): Promise<ModelUsageRow[]> {
+  async usageByModel(since: Date, until?: Date, opts?: { byRouteKind?: boolean }): Promise<ModelUsageRow[]> {
     const from = since.getTime();
     const to = until?.getTime() ?? Infinity;
+    const byRouteKind = opts?.byRouteKind === true;
     const by = new Map<string, ModelUsageRow>();
     for (const r of this.usage) {
       const t = Date.parse(r.ts);
       if (t < from || t >= to) continue;
       const model = r.model ?? null;
-      const key = `${r.provider}\u0000${r.identity}\u0000${r.app}\u0000${model ?? ""}`;
+      const routeKind = byRouteKind ? (r.routeKind ?? null) : undefined;
+      const key = byRouteKind
+        ? `${r.provider}\u0000${r.identity}\u0000${r.app}\u0000${model ?? ""}\u0000${routeKind ?? ""}`
+        : `${r.provider}\u0000${r.identity}\u0000${r.app}\u0000${model ?? ""}`;
       let a = by.get(key);
       if (!a) {
-        a = { provider: r.provider, identity: r.identity, app: r.app, model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0, firstTs: r.ts, lastTs: r.ts };
+        a = { provider: r.provider, identity: r.identity, app: r.app, model, ...(byRouteKind ? { routeKind } : {}), inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, requests: 0, firstTs: r.ts, lastTs: r.ts };
         by.set(key, a);
       }
       a.inputTokens += r.inputTokens;

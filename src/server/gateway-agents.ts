@@ -61,15 +61,16 @@ function requestFailureReason(view: GatewayRecentUsageView): string | undefined 
 }
 
 /**
- * True when a ledger row of `/usage/models` holds model requests (a served or failed generation). The gateway also writes a row
- * for each account call (usage, limits, billing, profile), each model list and each served pool answer. Such a row has no model
- * and no tokens (`gateway/app.ts` `record` is called with no counts and no model). A health probe of a dashboard (for example
- * one call per app in each poll) is that kind of row. It is no agent, so it must not start an agent with no session id.
- * A row with a model, or with any token, is a model request. A refusal that names no model (for example a daily cap hit before
- * the body is read) has no model and no tokens too: it cannot be told from a probe and is not counted.
- * A row is a group of requests. When it holds both kinds (no model, some tokens), its request count and last time include the probes.
+ * True when a ledger row of `/usage/models` holds model requests (a served or failed generation). The gateway records
+ * `routeKind` on every ledger row (`"model"`, `"account"`, or `"side"`), and `/usage/models?by=route_kind` keeps them
+ * separate. A `"model"` row always counts, even when a refusal happens before the body is parsed (no model and no
+ * tokens, such as a `daily_cap` hit). An `"account"` or `"side"` row (usage, limits, billing, profile, model list,
+ * served pool answer or dashboard probe) never counts. Legacy rows with `routeKind` null or absent fall back to the
+ * model/token rule so historical probes are not counted.
  */
-export function isModelRequestRow(r: Pick<ModelUsageRow, "model" | "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): boolean {
+export function isModelRequestRow(r: Pick<ModelUsageRow, "model" | "routeKind" | "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">): boolean {
+  if (r.routeKind === "model") return true;
+  if (r.routeKind === "side" || r.routeKind === "account") return false;
   return r.model !== null || r.inputTokens > 0 || r.outputTokens > 0 || r.cacheReadTokens > 0 || r.cacheWriteTokens > 0;
 }
 
@@ -353,7 +354,7 @@ export interface GatewayAgentsSourceDeps {
 export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): () => Promise<GatewayAgentsDto> {
   const now = deps.now ?? (() => new Date());
   const readSessions = deps.sessions ?? ((since: Date, until: Date) => loadGatewaySessions(since, [], { until }));
-  const readRequests = deps.requests ?? ((since: Date, until: Date) => loadGatewayRecentUsage(since, { until }));
+  const readRequests = deps.requests ?? ((since: Date, until: Date) => loadGatewayRecentUsage(since, { until, byRouteKind: true }));
   const readApps = deps.apps ?? (() => loadGatewayAppRoutes());
   const readPods = deps.pods;
   const readPoolNames = deps.poolNames;
