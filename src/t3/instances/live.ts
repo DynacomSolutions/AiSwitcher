@@ -29,12 +29,16 @@ export async function fetchGatewayApps(admin: Admin): Promise<GatewayApp[]> {
     if (!t || (t.kind !== "pool" && (t.kind !== "pin" || !str(t.identity)))) {
       throw new Error("the gateway returned a malformed app list; nothing is changed");
     }
+    const models = Array.isArray(a.models)
+      ? [...new Set(a.models.filter((m): m is string => typeof m === "string" && m.trim() !== ""))]
+      : undefined;
     return {
       name: str(a.name),
       provider: str(a.provider),
       style: str(a.style),
       state: str(a.state),
       target: { kind: t.kind === "pin" ? "pin" : "pool", ...(typeof t.identity === "string" ? { identity: t.identity } : {}), ...(typeof t.provider === "string" ? { provider: t.provider } : {}) },
+      ...(models?.length ? { models } : {}),
     } as GatewayApp;
   });
 }

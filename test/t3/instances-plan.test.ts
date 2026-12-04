@@ -1,7 +1,27 @@
 import { describe, expect, test } from "bun:test";
-import { grokTwinNative, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
+import { GATEWAY_PROVIDERS } from "../../src/gateway/types.ts";
+import {
+  driverForKind,
+  grokTwinNative,
+  instanceIdsForApp,
+  isManagedInstanceId,
+  isPodUsageCompanionId,
+  parseInstanceId,
+  planT3Instances,
+  T3_PROVIDER_REGISTRY,
+  T3_PROVIDERS,
+  type GatewayApp,
+  type T3ProviderSpec,
+} from "../../src/t3/instances/plan.ts";
 
-const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = "anthropic"): GatewayApp => ({ name, provider, target, state, style });
+const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = "anthropic", models?: readonly string[]): GatewayApp => ({
+  name,
+  provider,
+  target,
+  state,
+  style,
+  ...(models ? { models } : {}),
+});
 const pool = { kind: "pool" } as const;
 const pin = (identity: string) => ({ kind: "pin", identity }) as const;
 
@@ -108,5 +128,69 @@ describe("collision-free ids", () => {
     expect(plan.map((p) => p.id)).toEqual(["t3-grok-pool", "t3-grok-x", "t3-opencode-x"]);
     expect(plan.find((p) => p.id === "t3-grok-x")?.app).toBe("t3-grok-x");
     expect(plan.find((p) => p.id === "t3-grok-pool")?.app).toBe("t3-grok-pool");
+  });
+});
+
+describe("dynamic provider registry", () => {
+  test("every gateway provider is declared in T3_PROVIDER_REGISTRY and maps to a valid T3 driver", () => {
+    expect(Object.keys(T3_PROVIDER_REGISTRY).sort()).toEqual([...GATEWAY_PROVIDERS].sort());
+    expect(T3_PROVIDERS).toEqual(GATEWAY_PROVIDERS.filter((p) => T3_PROVIDER_REGISTRY[p] !== null));
+    expect(driverForKind("claude")).toBe("claudeAgent");
+    expect(driverForKind("codex")).toBe("codex");
+    expect(driverForKind("antigravity")).toBe("antigravity");
+    expect(driverForKind("grok")).toBe("grok");
+    expect(driverForKind("opencode", "host")).toBe("opencode");
+    expect(driverForKind("opencode", "pod")).toBe("acpRegistry");
+    expect(driverForKind("acp-kimi")).toBe("acpRegistry");
+    expect(driverForKind("acp-zai")).toBe("acpRegistry");
+    expect(driverForKind("acp-gemini")).toBe("acpRegistry");
+    expect(driverForKind("opencode-subq")).toBe("acpRegistry");
+  });
+
+  test("generates pool, pin, and model entries dynamically across all active providers with zero duplicates", () => {
+    const apps: GatewayApp[] = [
+      ...T3_PROVIDERS.flatMap((provider) => [
+        app(`agents-${provider}`, provider, pool, "active", "anthropic", ["model-a", "model-b", "model-a", " "]),
+        app(`t3-${provider}-pool`, provider, pool, "active", "anthropic", ["model-a", "model-b"]),
+        app(`t3-${provider}-alpha`, provider, pin("alpha"), "active", "anthropic", ["model-pin"]),
+        app(`t3-${provider}-alpha-dup`, provider, pin("alpha"), "active", "openai", ["model-dup"]),
+      ]),
+    ];
+    const plan = planT3Instances(apps);
+    const ids = plan.map((p) => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(plan).toHaveLength(T3_PROVIDERS.length * 2);
+    expect(ids.filter((id) => id.startsWith("t3-grok-"))).toEqual(["t3-grok-alpha", "t3-grok-pool"]);
+    expect(ids.filter((id) => id.startsWith("t3-opencode-"))).toEqual(["t3-opencode-alpha", "t3-opencode-pool"]);
+    expect(plan.find((p) => p.id === POOL_CLAUDE)?.models).toEqual(["model-a", "model-b"]);
+    expect(plan.find((p) => p.id === "t3-claude-alpha")?.models).toEqual(["model-pin"]);
+  });
+
+  test("plans, parses, and owns a newly registered provider without code changes", () => {
+    const customRegistry: Record<string, T3ProviderSpec | null> = {
+      ...T3_PROVIDER_REGISTRY,
+      "synth-provider": {
+        label: "Synthetic",
+        kinds: [{ kind: "opencode", suffix: "", driver: "opencode" }],
+      },
+    };
+    const apps = [
+      app("agents-synth-provider", "synth-provider", pool, "active", "openai", ["synth-1"]),
+      app("t3-synth-provider-org", "synth-provider", pin("org"), "active", "openai"),
+    ];
+    const plan = planT3Instances(apps, { registry: customRegistry });
+    expect(plan).toEqual([
+      { id: "t3-synth-provider-org", kind: "opencode", provider: "synth-provider", app: "t3-synth-provider-org", who: "org", style: "openai" },
+      { id: "t3-synth-provider-pool", kind: "opencode", provider: "synth-provider", app: "agents-synth-provider", who: "pool", style: "openai", models: ["synth-1"] },
+    ]);
+    expect(isManagedInstanceId("t3-synth-provider-org", { registry: customRegistry })).toBe(true);
+    expect(parseInstanceId("t3-synth-provider-pool", customRegistry)).toEqual({ provider: "synth-provider", who: "pool" });
+  });
+
+  test("identifies pod usage companions from the registry", () => {
+    expect(isPodUsageCompanionId("t3-opencode-pool-usage")).toBe(true);
+    expect(isPodUsageCompanionId("t3-opencode-org-usage")).toBe(true);
+    expect(isPodUsageCompanionId("t3-claude-pool-usage")).toBe(false);
+    expect(isPodUsageCompanionId("t3-grok-pool-usage")).toBe(false);
   });
 });

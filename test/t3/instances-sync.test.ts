@@ -309,3 +309,31 @@ describe("the zai ACP instance", () => {
     expect((await settings()).providerInstances["t3-zai-pool-acp"]).toBeUndefined();
   });
 });
+
+describe("dynamic provider sync with models and deduplication", () => {
+  test("deduplicates duplicate Grok and OpenCode pool apps and propagates app models", async () => {
+    const apps: GatewayApp[] = [
+      { ...app("agents-claude", "claude", pool), models: ["claude-sonnet-4-6", "claude-opus-4-6"] },
+      { ...app("agents-codex", "codex", pool), models: ["gpt-5.4"] },
+      { ...app("agents-grok", "grok", pool), models: ["grok-code-fast-1"] },
+      app("t3-grok-pool", "grok", pool),
+      { ...app("agents-opencode", "opencode", pool), models: ["opencode-a", "opencode-b"] },
+      { ...app("t3-opencode-pool", "opencode", pool), models: ["opencode-other"] },
+    ];
+    await writeFile(secrets, (await readFile(secrets, "utf8")) + `AIS_GATEWAY_APP_AGENTS_GROK_TOKEN=${TOKEN}\nAIS_GATEWAY_APP_AGENTS_OPENCODE_TOKEN=${TOKEN}\n`);
+    const items = await run(apps);
+    expect(items.filter((i) => i.status === "failed")).toEqual([]);
+    const instances = (await settings()).providerInstances as Record<string, { driver: string; config?: { customModels?: string[] } }>;
+    const grokIds = Object.keys(instances).filter((id) => id.startsWith("t3-grok-"));
+    const opencodeIds = Object.keys(instances).filter((id) => id.startsWith("t3-opencode-"));
+    expect(grokIds).toEqual(["t3-grok-pool"]);
+    expect(opencodeIds).toEqual(["t3-opencode-pool"]);
+    expect(instances[POOL_CLAUDE]?.config?.customModels).toEqual(["claude-sonnet-4-6", "claude-opus-4-6"]);
+    expect(instances["codex-pool"]?.config?.customModels).toEqual(["gpt-5.4"]);
+    expect(instances["t3-grok-pool"]?.config?.customModels).toEqual(["grok-code-fast-1"]);
+    const opencodeCfg = JSON.parse(await readFile(join(home, ".t3", "gateway", "t3-opencode-pool", "opencode.json"), "utf8")) as {
+      provider?: { gateway?: { models?: Record<string, { name: string }> } };
+    };
+    expect(Object.keys(opencodeCfg.provider?.gateway?.models ?? {})).toEqual(["opencode-a", "opencode-b"]);
+  });
+});

@@ -8,7 +8,7 @@ import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { parse as parseTomlText } from "smol-toml";
 import { AGY_APP_ENV, AGY_ENDPOINT_FLAG, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_DISABLED_REASON, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, AGY_T3_LOGIN_FILE, LOGIN_FILE, agyAcpAcceptsApp, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, isAgyOverrideVariable, isAgyProxyVariable, t3AntigravityProfileDir, type AgyLaunchOptions, type AgyTokenOptions } from "./agy.ts";
 import { agyProfileReasons, readAgyProfile, type AgyProfile } from "./agy-profile.ts";
-import { isManagedInstanceId, planT3Instances, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
+import { isManagedInstanceId, planT3Instances, providerSpecOf, type GatewayApp, type InstanceKind, type PlannedInstance } from "./plan.ts";
 import { SUBQ_PROVIDER_ID } from "./subq.ts";
 import { TOKEN_STAMP_FILE, tokenStamp } from "./stamp.ts";
 import { ZCODE_PROVIDER_ID, zcodeProviderFileIssues } from "./zcode.ts";
@@ -435,9 +435,9 @@ export async function auditT3Instances(o: AuditOptions): Promise<AuditRow[]> {
       }));
       continue;
     }
-    // Pod OpenCode: the chat instance (ACP) has no opencode.json of its own. Its base URL is in the folder of its usage twin, which the
+    // Pod companion usage twin (e.g. OpenCode): the chat instance (ACP) has no opencode.json of its own. Its base URL is in the folder of its usage twin, which the
     // adapter and the usage login read; the twin's settings entry names the folder.
-    if (p.kind === "opencode" && entry.driver === "acpRegistry") {
+    if (providerSpecOf(p.provider)?.podUsageCompanion && entry.driver === "acpRegistry") {
       const twin = obj(instances[`${p.id}-usage`]);
       const named = (Array.isArray(twin?.environment) ? twin.environment : []).map(obj).find((e) => e?.name === "OPENCODE_CONFIG_DIR");
       folders.push(typeof named?.value === "string" && named.value !== "" ? named.value : join(root, `${p.id}-usage`));
