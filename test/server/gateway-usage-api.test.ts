@@ -107,6 +107,21 @@ describe("GET /api/usage/projects from the gateway ledger", () => {
     expect(body.rows[1].lastMs).toBe(Date.parse("2026-12-02T10:00:00.000Z"));
   });
 
+  test("session-attributed rows expose project, repo and org labels for all three tabs", async () => {
+    const withSubgroup = {
+      ...view,
+      rows: [
+        { day: "2026-12-03", provider: "codex", identity: "bob", client: "", project: "group/sub/repo-x", requests: 3, inputTokens: 30, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.3, unpricedRequests: 0, lastTs: "2026-12-03T12:00:00.000Z" },
+      ],
+    };
+    const res = await call({ gatewayProjectsDaily: async () => ({ configured: true, view: withSubgroup }), env: {} });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { rows: Array<Record<string, any>> };
+    expect(body.rows).toEqual([
+      expect.objectContaining({ project: "group/sub/repo-x", repo: "group/sub/repo-x", org: "group/sub", provider: "codex", identity: "bob", messages: 3 }),
+    ]);
+  });
+
   test("before the rollup has run once the answer is empty and honest, not the host file", async () => {
     const body = (await (await call({ gatewayProjectsDaily: async () => ({ configured: true, error: "the gateway project rollup has not run yet", notRun: true }), env: {} })).json()) as Record<string, any>;
     expect(body).toMatchObject({ source: "gateway-ledger", complete: false, projectDataFrom: null, rows: [] });

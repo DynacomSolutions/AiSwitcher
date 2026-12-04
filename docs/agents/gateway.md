@@ -2570,8 +2570,14 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   and at most 200 distinct projects per provider, account and day are kept (the busiest; the rest count under the empty project). The first
   project day comes from the rollup rows just written, not from a second scan of the ledger. Only served requests (`status = ok`) count. `est_cost_usd` is the sum of known costs and
   `unpriced_requests` counts requests with tokens and no price: a missing price is never a zero cost.
-- *Backfill.* None. Old rows have `project` NULL and fall under the empty project, shown as "(no project reported)". `project_data_from` is
-  the first day with a reported project, and the tabs say "Project data starts on <day>".
+- *Session fallback.* When a served request carries no `X-AIS-Project` (for example T3 Code threads in cluster pods that call the gateway directly)
+  and has a `session_key`, the rollup joins distinct missing `(provider, session_key)` pairs against `ais_session_file` by
+  `(kind = provider, session_ref = session_key)` on the newest generation that holds `project` or `cwd` (normalised with the `projectFromCwd`
+  layout rule to lower-case `org/repo` matching `validProjectLabel`). Requests with `X-AIS-Project` always keep it, unmatched requests stay under
+  `''` ("(no project reported)"), and totals never double-count. Migration `0037_usage_projects_session_backfill.sql` rewinds
+  `gateway_usage_projects_state` while keeping existing rows readable until replaced.
+- *Backfill.* Old rows without `X-AIS-Project` and without a matching `ais_session_file` row stay under the empty project, shown as "(no project reported)". `project_data_from` is
+  the first day with a reported or session-attributed project, and the tabs say "Project data starts on <day>".
 - *Read.* Admin `GET /usage/projects/daily` (see `docs/API.md`); the console `GET /api/usage/projects` serves `source: "gateway-ledger"` when a gateway
   admin is configured, else the host file (`source: "file"`). A cluster console without an admin answers 503, never the frozen file. The console reads the last 366 days only ("All time" on these tabs means that) and the admin read has a 20 s statement limit. A 503 means "not run yet" only when its body carries `code: "rollup_not_run"`; any other 503 is an error row. A host install that holds gateway admin credentials reads the ledger for these tabs too (as Breakdown does); only a host with none keeps the file.
 - *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
