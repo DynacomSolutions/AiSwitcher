@@ -1,11 +1,11 @@
-import { Bar, type BarDatum } from "@nivo/bar";
+import { Bar, type BarDatum, type BarItemProps } from "@nivo/bar";
 import { Minus, Plus } from "lucide-react";
 import type * as React from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
-  BAR_PADDING, bucketLabel, clampStep, estimateLabelWidth, isDefaultView, MAX_ZOOM_STEP, MIN_BAR_DESKTOP, MIN_BAR_TOUCH, niceScale, pinchStep,
+  BAR_PADDING, bucketLabel, clampStep, estimateLabelWidth, formatBarAriaLabel, isDefaultView, MAX_ZOOM_STEP, MIN_BAR_DESKTOP, MIN_BAR_TOUCH, niceScale, pinchStep,
   plotWidth, rangeIndexes, scrollForCentre, slotWidth, stepToFit, stepZoom, thinLabels, visibleIndexes, type ChartGranularity,
 } from "@/lib/chart-geometry";
 import { placeTooltip, TOOLTIP_MARGIN } from "@/lib/tooltip-position";
@@ -100,6 +100,70 @@ interface Hover {
   pinned: boolean;
 }
 
+interface ChartBarContextValue {
+  buckets: readonly TimeSeriesBucket[];
+  totals: readonly number[];
+  granularity: ChartGranularity;
+  formatValue: (value: number) => string;
+  totalSuffix: string;
+  pinnedIndex: number | null;
+  onFocusBar: (index: number, el: SVGRectElement) => void;
+  onBlurBar: () => void;
+  onTogglePin: (index: number, el: SVGRectElement) => void;
+  onDismiss: () => void;
+}
+
+const ChartBarContext = createContext<ChartBarContextValue | null>(null);
+
+/** Keyboard-focusable bar item for `@nivo/bar`. Supports Tab focus, Enter/Space pin toggle, and Escape dismiss. */
+function FocusableBarItem({ bar, borderRadius, isInteractive, onMouseEnter, onMouseLeave, onClick }: BarItemProps<BarDatum>) {
+  const ctx = useContext(ChartBarContext);
+  const width = Math.max(bar.width, 0);
+  const height = Math.max(bar.height, 0);
+  const focusable = isInteractive && width > 0 && height > 0;
+  const bucket = ctx?.buckets[bar.data.index];
+  const total = ctx?.totals[bar.data.index] ?? bar.data.value;
+  const label =
+    ctx && bucket
+      ? formatBarAriaLabel(bucket.key, String(bar.data.id), bar.data.value, total, ctx.granularity, ctx.formatValue, ctx.totalSuffix)
+      : undefined;
+  const isPinned = ctx?.pinnedIndex === bar.data.index;
+
+  const handleKeyDown = (event: React.KeyboardEvent<SVGRectElement>) => {
+    if (!ctx) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      ctx.onTogglePin(bar.data.index, event.currentTarget);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      ctx.onDismiss();
+    }
+  };
+
+  return (
+    <g transform={`translate(${bar.x}, ${bar.y})`}>
+      <rect
+        width={width}
+        height={height}
+        rx={borderRadius}
+        ry={borderRadius}
+        fill={bar.data.fill ?? bar.color}
+        tabIndex={focusable ? 0 : undefined}
+        role={focusable ? "button" : undefined}
+        aria-label={focusable ? label : undefined}
+        aria-pressed={focusable ? isPinned : undefined}
+        className={focusable ? "cursor-pointer focus:outline-none focus-visible:stroke-foreground focus-visible:stroke-2" : undefined}
+        onMouseEnter={isInteractive ? (event) => onMouseEnter?.(bar.data, event) : undefined}
+        onMouseLeave={isInteractive ? (event) => onMouseLeave?.(bar.data, event) : undefined}
+        onClick={isInteractive ? (event) => onClick?.({ color: bar.color, ...bar.data }, event) : undefined}
+        onFocus={focusable ? (event) => ctx?.onFocusBar(bar.data.index, event.currentTarget) : undefined}
+        onBlur={focusable ? () => ctx?.onBlurBar() : undefined}
+        onKeyDown={focusable ? handleKeyDown : undefined}
+      />
+    </g>
+  );
+}
+
 /** A tooltip that stays inside the viewport. It is fixed, measured, then clamped or flipped before the browser paints it. */
 function Tooltip({ x, y, children }: { x: number; y: number; children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -153,7 +217,11 @@ export function TimeSeriesChart({
   const slot = slotWidth(minBar, step);
   const plot = plotWidth(count, slot, width);
 
-  const scale = useMemo(() => niceScale(Math.max(0, ...buckets.map((b) => series.reduce((sum, s) => sum + (b.values[s] ?? 0), 0)))), [buckets, series]);
+  const bucketTotals = useMemo(
+    () => buckets.map((b) => series.reduce((sum, s) => sum + (b.values[s] ?? 0), 0)),
+    [buckets, series],
+  );
+  const scale = useMemo(() => niceScale(Math.max(0, ...bucketTotals)), [bucketTotals]);
   const labelWidth = useMemo(() => {
     const widest = keys.reduce((w, k) => Math.max(w, estimateLabelWidth(bucketLabel(k, granularity, count > 400), LABEL_FONT_PX)), 0);
     return widest;
@@ -254,7 +322,7 @@ export function TimeSeriesChart({
     if (pointers.current.size < 2) pinch.current = null;
   };
 
-  // Tooltip. A mouse shows it on hover. A tap pins it, and a press outside a bar closes it.
+  // Tooltip. A mouse shows it on hover, keyboard focus shows it on focus, and a tap or Enter/Space pins it.
   const [hover, setHover] = useState<Hover | null>(null);
   const [hoverData, setHoverData] = useState(buckets);
   if (hoverData !== buckets) {
@@ -262,10 +330,54 @@ export function TimeSeriesChart({
     setHover(null);
   }
   const pinned = hover?.pinned === true;
+  const focusReveal = useRef<SVGRectElement | null>(null);
+  const onFocusBar = useCallback((index: number, el: SVGRectElement) => {
+    focusReveal.current = el;
+    window.requestAnimationFrame(() => {
+      if (focusReveal.current === el) focusReveal.current = null;
+    });
+    const rect = el.getBoundingClientRect();
+    setHover({ x: rect.left + rect.width / 2, y: rect.top, index, pinned: false });
+  }, []);
+  const onBlurBar = useCallback(() => {
+    setHover((cur) => (cur?.pinned ? cur : null));
+  }, []);
+  const onTogglePin = useCallback((index: number, el: SVGRectElement) => {
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top;
+    setHover((cur) =>
+      cur && cur.index === index && cur.pinned
+        ? { x, y, index, pinned: false }
+        : { x, y, index, pinned: true },
+    );
+  }, []);
+  const onDismiss = useCallback(() => setHover(null), []);
+  const barContext = useMemo<ChartBarContextValue>(
+    () => ({
+      buckets,
+      totals: bucketTotals,
+      granularity,
+      formatValue,
+      totalSuffix,
+      pinnedIndex: hover?.pinned ? hover.index : null,
+      onFocusBar,
+      onBlurBar,
+      onTogglePin,
+      onDismiss,
+    }),
+    [buckets, bucketTotals, granularity, formatValue, totalSuffix, hover?.pinned, hover?.index, onFocusBar, onBlurBar, onTogglePin, onDismiss],
+  );
   useEffect(() => {
     if (!hover) return;
     const hide = () => setHover(null);
     const onScroll = (e: Event) => {
+      if (e.target === scroller.current && focusReveal.current && document.activeElement === focusReveal.current) {
+        const rect = focusReveal.current.getBoundingClientRect();
+        focusReveal.current = null;
+        setHover((cur) => (cur ? { ...cur, x: rect.left + rect.width / 2, y: rect.top } : null));
+        return;
+      }
       if (e.target === document || e.target === document.documentElement || e.target === scroller.current) {
         hide();
       }
@@ -327,7 +439,7 @@ export function TimeSeriesChart({
         <div
           ref={scroller}
           data-slot="time-series-scroller"
-          role="img"
+          role="region"
           aria-label={ariaLabel}
           className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden overscroll-x-contain"
           style={{ touchAction: "pan-x pan-y" }}
@@ -345,32 +457,35 @@ export function TimeSeriesChart({
             }
           >
             {width > 0 && count > 0 ? (
-              <Bar
-                data={data}
-                keys={[...series]}
-                indexBy="__key"
-                width={plot}
-                height={CHART_HEIGHT}
-                margin={MARGIN}
-                padding={BAR_PADDING}
-                valueScale={{ type: "linear", min: 0, max: scale.max }}
-                colors={({ id }) => colourOf(String(id))}
-                borderRadius={2}
-                animate={false}
-                axisTop={null}
-                axisRight={null}
-                axisLeft={null}
-                axisBottom={{ tickSize: 4, tickPadding: 6, tickRotation: 0, tickValues, format: (value: string) => bucketLabel(value, granularity, count > 400) }}
-                enableGridY
-                gridYValues={scale.ticks}
-                enableLabel={false}
-                theme={CHART_THEME}
-                isInteractive
-                tooltip={() => null}
-                onMouseEnter={(datum, event) => setHover((cur) => (cur?.pinned ? cur : { x: event.clientX, y: event.clientY, index: datum.index, pinned: false }))}
-                onMouseLeave={() => setHover((cur) => (cur?.pinned ? cur : null))}
-                onClick={(datum, event) => setHover({ x: event.clientX, y: event.clientY, index: datum.index, pinned: true })}
-              />
+              <ChartBarContext.Provider value={barContext}>
+                <Bar
+                  data={data}
+                  keys={[...series]}
+                  indexBy="__key"
+                  width={plot}
+                  height={CHART_HEIGHT}
+                  margin={MARGIN}
+                  padding={BAR_PADDING}
+                  valueScale={{ type: "linear", min: 0, max: scale.max }}
+                  colors={({ id }) => colourOf(String(id))}
+                  borderRadius={2}
+                  animate={false}
+                  axisTop={null}
+                  axisRight={null}
+                  axisLeft={null}
+                  axisBottom={{ tickSize: 4, tickPadding: 6, tickRotation: 0, tickValues, format: (value: string) => bucketLabel(value, granularity, count > 400) }}
+                  enableGridY
+                  gridYValues={scale.ticks}
+                  enableLabel={false}
+                  theme={CHART_THEME}
+                  isInteractive
+                  barComponent={FocusableBarItem}
+                  tooltip={() => null}
+                  onMouseEnter={(datum, event) => setHover((cur) => (cur?.pinned ? cur : { x: event.clientX, y: event.clientY, index: datum.index, pinned: false }))}
+                  onMouseLeave={() => setHover((cur) => (cur?.pinned ? cur : null))}
+                  onClick={(datum, event) => setHover({ x: event.clientX, y: event.clientY, index: datum.index, pinned: true })}
+                />
+              </ChartBarContext.Provider>
             ) : null}
           </div>
         </div>

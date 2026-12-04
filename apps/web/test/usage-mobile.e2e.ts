@@ -191,7 +191,13 @@ let base = "";
 
 async function setViewport(width: number, height: number): Promise<void> {
   await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: true });
-  await page.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile" });
+}
+
+async function setDesktopViewport(width: number, height: number): Promise<void> {
+  await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await page.send("Emulation.setEmitTouchEventsForMouse", { enabled: false, configuration: "desktop" });
 }
 
 async function setTheme(theme: "dark" | "light"): Promise<void> {
@@ -409,4 +415,125 @@ describe("Usage chart tooltip stays strictly inside viewport at phone width", ()
       }, 45_000);
     }
   }
+});
+
+describe("Usage chart bars are keyboard focusable and support Escape/Enter", () => {
+  test("focus opens tooltip, Enter pins across blur, and Escape dismisses it", async () => {
+    await setDesktopViewport(1024, 800);
+    await page.send("Page.navigate", { url: `${base}/usage?metric=tokens&g=day` });
+    await waitFor("focusable chart bars rendered", 15_000, async () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="time-series-plot"] rect[tabindex="0"]').length > 0`),
+    );
+    await sleep(150);
+    await page.eval(`document.querySelector('[data-slot="time-series-chart"]').scrollIntoView({ block: "center" })`);
+    await sleep(100);
+
+    const barInfo = await page.eval<{ role: string | null; ariaLabel: string | null; focused: boolean }>(`(() => {
+      const scroller = document.querySelector('[data-slot="time-series-scroller"]').getBoundingClientRect();
+      const rects = [...document.querySelectorAll('[data-slot="time-series-plot"] rect[tabindex="0"]')]
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 2 && r.height > 4 && r.left >= scroller.left + 1 && r.right <= scroller.right - 1;
+        });
+      const target = rects[Math.floor(rects.length / 2)];
+      if (!target) return { role: null, ariaLabel: null, focused: false };
+      target.focus();
+      return {
+        role: target.getAttribute("role"),
+        ariaLabel: target.getAttribute("aria-label"),
+        focused: document.activeElement === target,
+      };
+    })()`);
+    expect(barInfo.focused).toBe(true);
+    expect(barInfo.role).toBe("button");
+    expect(barInfo.ariaLabel).toMatch(/\d{4}-\d{2}-\d{2}.*total/i);
+
+    await waitFor("tooltip visible on focus", 5_000, async () =>
+      page.eval<boolean>(`(() => { const t = document.querySelector('[role="tooltip"]'); return !!t && getComputedStyle(t).visibility === "visible"; })()`),
+    );
+
+    // Escape dismisses the tooltip.
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor("tooltip dismissed on Escape", 5_000, async () =>
+      page.eval<boolean>(`!document.querySelector('[role="tooltip"]')`),
+    );
+
+    // Enter toggles pin on the focused bar, keeping the tooltip open after blur.
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await waitFor("tooltip pinned on Enter", 5_000, async () =>
+      page.eval<boolean>(`(() => {
+        const t = document.querySelector('[role="tooltip"]');
+        const active = document.activeElement;
+        return !!t && getComputedStyle(t).visibility === "visible" && active?.getAttribute("aria-pressed") === "true";
+      })()`),
+    );
+
+    // Space unpins the focused bar, then Enter pins it again so blur keeps it visible.
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+    await waitFor("tooltip unpinned on Space", 5_000, async () =>
+      page.eval<boolean>(`document.activeElement?.getAttribute("aria-pressed") === "false"`),
+    );
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await waitFor("tooltip re-pinned on Enter", 5_000, async () =>
+      page.eval<boolean>(`document.activeElement?.getAttribute("aria-pressed") === "true"`),
+    );
+
+    await page.eval(`document.activeElement?.blur()`);
+    await sleep(100);
+    const staysPinned = await page.eval<boolean>(`!!document.querySelector('[role="tooltip"]')`);
+    expect(staysPinned).toBe(true);
+
+    // Escape dismisses the pinned tooltip as well.
+    await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await waitFor("pinned tooltip dismissed on Escape", 5_000, async () =>
+      page.eval<boolean>(`!document.querySelector('[role="tooltip"]')`),
+    );
+  }, 30_000);
+});
+
+describe("Usage tab strip scrollbar respects pointer precision", () => {
+  test("fine pointer keeps the horizontal scrollbar accessible when overflowing", async () => {
+    await setDesktopViewport(420, 800);
+    await page.send("Page.navigate", { url: `${base}/usage` });
+    await waitFor("usage tabs ready", 15_000, async () =>
+      page.eval<boolean>(`!!document.querySelector('main nav[aria-label="Page sections"]') && !document.querySelector('main .animate-pulse')`),
+    );
+    await sleep(100);
+    const fine = await page.eval<{
+      pointerCoarse: boolean;
+      scrollbarWidth: string;
+      overflows: boolean;
+      pageOverflows: boolean;
+    }>(`(() => {
+      const nav = document.querySelector('main nav[aria-label="Page sections"]');
+      return {
+        pointerCoarse: window.matchMedia("(pointer: coarse)").matches,
+        scrollbarWidth: getComputedStyle(nav).scrollbarWidth,
+        overflows: nav.scrollWidth > nav.clientWidth,
+        pageOverflows: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    })()`);
+    expect(fine.pointerCoarse).toBe(false);
+    expect(fine.overflows).toBe(true);
+    expect(fine.scrollbarWidth).not.toBe("none");
+    expect(fine.pageOverflows).toBe(false);
+
+    // Coarse pointer keeps the scrollbar hidden at phone width.
+    await setViewport(390, 844);
+    await sleep(100);
+    const coarse = await page.eval<{ pointerCoarse: boolean; scrollbarWidth: string }>(`(() => {
+      const nav = document.querySelector('main nav[aria-label="Page sections"]');
+      return {
+        pointerCoarse: window.matchMedia("(pointer: coarse)").matches,
+        scrollbarWidth: getComputedStyle(nav).scrollbarWidth,
+      };
+    })()`);
+    expect(coarse.pointerCoarse).toBe(true);
+    expect(coarse.scrollbarWidth).toBe("none");
+  }, 30_000);
 });
