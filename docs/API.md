@@ -1436,8 +1436,10 @@ Codex transcripts come from the session store. A session that fits the 4 MiB
 read window gives the same payload as the file reader. A larger session
 decodes its tail only: `truncated` is `true`, `totalTurns` counts the turns of
 that window, and `session` takes title, folder and times from the index. A
-part that fails its integrity check answers `502`. The default source is
-`files`.
+part that fails its integrity check answers `502`. When `AIS_SESSIONS_SOURCE` is
+unset, the default is `db` if all database, object store and age settings are
+present, and `files` otherwise. Set `AIS_SESSIONS_SOURCE=files` to force host
+files.
 
 Contract notes:
 

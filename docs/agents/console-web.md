@@ -364,7 +364,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `available: false` and a reason, never a 500 after 120 s (that was the host tree scan on the pod's host mount). `GET /api/status` has `sessionsSource`
   (`store` or `files`). The page reads it: with `store` it shows the gateway table and the archive only (no `/api/sessions/tree` request, no "local
   transcripts" section, no "This node" count), and the archive panel says "No agent node has shipped transcripts yet" or what archive setting is missing.
-  A host install (`files`) is unchanged. The transcript route finds a session by tool, identity and id (`ArchiveReadStore.find`): the old deep link
+  A host install (`files` in `/api/status`) reads Claude and Codex sessions from the session database by default when all database, S3 and age settings are present (`AIS_SESSIONS_SOURCE` unset defaults to `db`; set `AIS_SESSIONS_SOURCE=files` to force host files, or leave those settings unset to fall back to `files`; see `docs/agents/gateway.md`). The transcript route finds a session by tool, identity and id (`ArchiveReadStore.find`): the old deep link
   `/sessions/<tool:identity:id>` still opens a Claude or Codex chat from the archive. A failed scan child kept no HTTP status through the cache before
   (`ScanFailure` in `workers.ts` now carries it), which is why an unknown identity was a 500: it is a 404. Layout shift stays under 0.02 (e2e
   `sessions.e2e.ts`, cluster cases). Where the shipper runs and what `.cluster` must set: `docs/agents/gateway.md`, "Transcript archive", "Where the shipper runs".

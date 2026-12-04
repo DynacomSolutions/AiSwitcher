@@ -68,8 +68,9 @@ function buildDb(cfg: SessionsReaderConfig, deps: OpenDeps, mode: SessionsSource
 /**
  * Chooses the source for one read.
  *
- * - `files` (the default, also for an unknown value): no database is touched.
- * - `db`: the database is required. Missing settings throw, naming the settings.
+ * - `db` (the default when database, object store and age settings are all set): the database is required.
+ *   Missing settings throw, naming the settings.
+ * - `files` (the default when those settings are not all set, also for an unknown value): no database is touched.
  * - `auto`: the database when its settings are complete and it answers, else the files. A failed read later falls back to the
  *   files too (`fallback`).
  */
