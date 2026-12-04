@@ -51,6 +51,8 @@ export interface GatewayMetrics {
   geminiRefusal?(app: string, model: string, kind: "quota" | "rate"): void;
   /** A call to the shared hold table failed and the replica kept its own holds. `op` is `put`, `remove` or `list`. */
   holdShareError?(op: "put" | "remove" | "list"): void;
+  /** Codex model list cache event: `hit`, `stale` (a stale list served), `upstream` (an upstream read) or `upstream_error`. */
+  codexModelsCache?(event: "hit" | "stale" | "upstream" | "upstream_error"): void;
   /** One browser tool call: `outcome` is "ok" or a browser error code. Tool is from a fixed set. */
   browserCall(tool: string, outcome: string, seconds: number): void;
   /** One request to the browser MCP endpoint. Both labels come from fixed sets (see MCP_METHOD_LABELS and MCP_OUTCOME_LABELS). */
@@ -242,6 +244,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly failOpens = new Counter("ais_gateway_fail_open_total", "Safety checks skipped so the request could proceed.");
   private readonly geminiRefusals = new Counter("ais_gateway_gemini_refusals_total", "Gemini 429 answers from the provider, by app, requested model and kind (quota or rate).");
   private readonly holdShareErrors = new Counter("ais_gateway_hold_share_errors_total", "Shared provider hold table calls that failed; the replica kept its own holds.");
+  private readonly codexModels = new Counter("ais_gateway_codex_models_cache_total", "Codex model list cache events: hit, stale (a stale list served), upstream (one read of the account) and upstream_error.");
   private readonly unreadable = new Counter("ais_gateway_credential_unreadable_total", "Credential reads that failed at warm-up, per app identity.");
   private readonly streamErrors = new Counter("ais_gateway_stream_errors_total", "Error events inside a response that began with HTTP 200, by app, provider, event and error type.");
   private readonly streamErrorTypes = new Set<string>();
@@ -370,6 +373,10 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   holdShareError(op: "put" | "remove" | "list"): void {
     this.holdShareErrors.inc({ op });
+  }
+
+  codexModelsCache(event: "hit" | "stale" | "upstream" | "upstream_error"): void {
+    this.codexModels.inc({ event });
   }
   /** One refused CONNECT. `reason` is a CONNECT_REFUSAL_LABELS value; anything else counts as "other". */
   connectRefusal(reason: string): void {
@@ -575,7 +582,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.rejections, this.failovers, this.failOpens, this.geminiRefusals, this.holdShareErrors, this.codexModels, this.streamErrors, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());
     for (const g of [this.lastSuccess, this.loginExpiry, this.loginLifetime, this.loginRevokedGauge, this.poolHeadroomGauge, this.poolReadingsGauge, this.appInfo]) out.push(...g.render());

@@ -227,6 +227,13 @@ export class SwrCache<T> {
     return hit.value;
   }
 
+  /** `fresh` or `stale` for an L1 value in the stale window, else undefined. No I/O. */
+  freshness(key: string, nowMs = this.now()): "fresh" | "stale" | undefined {
+    const hit = this.l1.get(key);
+    if (!hit || !this.isUsable(hit, nowMs)) return undefined;
+    return this.isFresh(hit, nowMs) ? "fresh" : "stale";
+  }
+
   /** Updates L1 immediately and fire-and-forget writes L2 with the stale TTL. */
   set(key: string, value: T, nowMs = this.now()): void {
     const env: SwrEnvelope<T> = {
