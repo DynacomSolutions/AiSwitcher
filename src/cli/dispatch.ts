@@ -202,6 +202,11 @@ export async function runCli(argv: string[]): Promise<void> {
       case "live":
         await runLiveCommand(rest, flags);
         break;
+      case "sessions": {
+        const { runSessionsCommand } = await import("./sessions/dispatch.ts");
+        await runSessionsCommand(argv.slice(1));
+        break;
+      }
       default:
         helpText([command]); // throws the one-line "did you mean" error for an unknown name
         throw new CliUsageError(`Unknown command "${command}". Run "ais help" for the list.`);

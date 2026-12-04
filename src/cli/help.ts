@@ -250,6 +250,16 @@ export const HELP: Record<string, HelpNode> = {
   },
   doctor: { usage: "ais doctor [--identity=] [--tool=] [--json]", desc: "Probe each identity for a hung or stuck session" },
   resume: { usage: "ais resume [session-id] [--identity=] [--tool=] [--json]", desc: "Pick or resume a session started in this directory" },
+  sessions: {
+    usage: "ais sessions verify-host --node=<name> --config-dir=<dir> [--days=30] [--rows=<file>] [--strict] [--json] [--out=<file>]",
+    desc: "Compare database session trees with host files",
+    subs: {
+      "verify-host": sub(
+        "ais sessions verify-host --node=<name> --config-dir=<dir> [--config-dir=<dir> ...] [--days=30] [--rows=<file>] [--strict] [--json] [--out=<file>] | --print-sql",
+        "Compare host session files with the database tree for one node (read-only). Exits 0 at 99.9% matched parity with 0 unexplained differences.",
+      ),
+    },
+  },
   web: {
     usage: "ais web [start|stop|status|open] [--port=] [--foreground]",
     desc: "Local web console",
