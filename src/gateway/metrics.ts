@@ -298,7 +298,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private durationCount = 0;
   private durationSum = 0;
 
-  constructor(private readonly gauges: { ledgerDepth(): number; ledgerDropped(): number }) {
+  constructor(private readonly gauges: { ledgerDepth(): number; ledgerDropped(): number; otelDropped?(): number; otelQueueDepth?(): number }) {
     // A zero sample, so the series exists (and its first real increase is visible to rate()) before any stream fails.
     this.streamErrors.inc({ app: "-", provider: "-", event: "none", error_type: "none" }, 0);
   }
@@ -632,6 +632,12 @@ export class PrometheusMetrics implements GatewayMetrics {
     out.push("# HELP ais_gateway_usage_warmup_cold_identities Identities still cold when the warm-up timeout fired (0 otherwise).", "# TYPE ais_gateway_usage_warmup_cold_identities gauge", `ais_gateway_usage_warmup_cold_identities ${uw.cold}`);
     out.push("# HELP ais_gateway_ledger_buffer_depth Usage rows waiting to be written.", "# TYPE ais_gateway_ledger_buffer_depth gauge", `ais_gateway_ledger_buffer_depth ${this.gauges.ledgerDepth()}`);
     out.push("# HELP ais_gateway_ledger_dropped_total Usage rows lost.", "# TYPE ais_gateway_ledger_dropped_total counter", `ais_gateway_ledger_dropped_total ${this.gauges.ledgerDropped()}`);
+    if (this.gauges.otelDropped) {
+      out.push("# HELP ais_gateway_otel_spans_dropped_total OpenTelemetry spans dropped before export.", "# TYPE ais_gateway_otel_spans_dropped_total counter", `ais_gateway_otel_spans_dropped_total ${this.gauges.otelDropped()}`);
+    }
+    if (this.gauges.otelQueueDepth) {
+      out.push("# HELP ais_gateway_otel_queue_depth OpenTelemetry spans waiting to be exported.", "# TYPE ais_gateway_otel_queue_depth gauge", `ais_gateway_otel_queue_depth ${this.gauges.otelQueueDepth()}`);
+    }
     for (const section of this.sections) out.push(...section());
     return `${out.join("\n")}\n`;
   }

@@ -16,6 +16,7 @@ import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
 import { CLIENT_RETRY_AFTER_CAP_SECONDS, PoolHoldGate, confirmedPoolAnswers, fullPoolAnswers, heldReplays, heldStreamResponse, poolHoldFromEnv, visiblePoolErrors, wantsStream } from "./pool-hold.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
+import { formatTraceparent, randomSpanId, type OtelExporter } from "./otel.ts";
 import type { RunawayTracker } from "./runaway.ts";
 import { clientFamily, sessionKeyFromBodyTail, sessionKeyFromHeaders } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
@@ -112,6 +113,8 @@ export interface GatewayDeps {
   poolHold?: Partial<import("./pool-hold.ts").PoolHoldLimits>;
   /** Detects runaway sessions (runaway.ts). Detection only: it never blocks, slows or refuses a request. Absent in most tests. */
   runaway?: RunawayTracker;
+  /** Optional metadata-only OTLP/HTTP span exporter (otel.ts). Absent when disabled (zero overhead). */
+  otel?: OtelExporter;
 }
 
 /** Side-count database calls in flight at once for the whole gateway process (all apps share one gate); the rest queue for a slot. */
@@ -602,6 +605,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
 
 async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, marginalQuotaRefreshes: Map<string, { at: number; settled: boolean; promise: Promise<PoolUsage | undefined> }>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, knownBad: KnownBadFiles, hold: HoldCtl, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, holdSync?: HoldSync): Promise<Response> {
   const started = performance.now();
+  const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
   const slash = url.pathname.indexOf("/", 1);
   const appName = decodeSegment(url.pathname.slice(1, slash === -1 ? undefined : slash));
@@ -655,6 +659,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
   };
   const identityForRow = app.target.kind === "pin" ? await canon(app.target.identity) : "-";
+  const trace = deps.otel?.startRequest(req.headers.get("traceparent"));
+  let routeKind = "model";
   // The client's own session id and tool family: a header read now, the body tail once the body is read.
   let sessionKey: string | undefined = sessionKeyFromHeaders(req.headers);
   const client = clientFamily(req.headers.get("user-agent"));
@@ -717,6 +723,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) log(JSON.stringify({ event: "runaway_session", session: runaway.sessionKey, app: runaway.app, provider: runaway.provider, identity: runaway.identity, reasons: runaway.reasons, requests: runaway.requests, tokens: runaway.tokens, toolErrorStreak: runaway.toolErrorStreak, windowSeconds: runaway.windowSeconds }));
+      if (trace && deps.otel) {
+        deps.otel.recordRootSpan({
+          traceId: trace.traceId,
+          spanId: trace.rootSpanId,
+          ...(trace.parentSpanId !== undefined ? { parentSpanId: trace.parentSpanId } : {}),
+          startTimeMs: startedWallMs,
+          endTimeMs: startedWallMs + Math.max(0, performance.now() - started),
+          provider: app.provider,
+          ...(row.model !== undefined ? { model: row.model } : {}),
+          app: app.name,
+          identity,
+          routeKind,
+          httpStatus,
+          status,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(counts ? { usage: { inputTokens: c.inputTokens, outputTokens: c.outputTokens, cacheReadTokens: c.cacheReadTokens, cacheWriteTokens: c.cacheWriteTokens } } : {}),
+        });
+      }
     } catch {
       // Observation must never affect the response.
     }
@@ -798,11 +822,20 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
   async function run(): Promise<Response> {
   if (!pathAllowed(rest, style) && app.provider === "gemini") return refuseSurface({ status: 404, family: "unknown", slug: "path_not_allowed", reason: "Encoded slashes and dot segments are not allowed in the path." });
-  if (!pathAllowed(rest, style)) return reject(400, "encoded slashes and dot segments are not allowed in the path", identityForRow, undefined, undefined, "path_not_allowed");
+  if (!pathAllowed(rest, style)) {
+    routeKind = "deny";
+    return reject(400, "encoded slashes and dot segments are not allowed in the path", identityForRow, undefined, undefined, "path_not_allowed");
+  }
   let route = routeFor(app.provider, style, req.method, rest);
   // ChatGPT account paths a codex client asks for under /backend-api (plugins and the like): never forwarded with a login.
-  if (route?.kind === "deny" && route.refusal) return refuseSurface(route.refusal);
-  if (route?.kind === "deny") return reject(route.status, "this path is not available through the gateway", identityForRow, undefined, undefined, "path_denied");
+  if (route?.kind === "deny" && route.refusal) {
+    routeKind = "deny";
+    return refuseSurface(route.refusal);
+  }
+  if (route?.kind === "deny") {
+    routeKind = "deny";
+    return reject(route.status, "this path is not available through the gateway", identityForRow, undefined, undefined, "path_denied");
+  }
   // A pinned app has one identity, so a pool-served answer (usage, reset credits) is replaced by the provider's own for that identity.
   if (route?.kind === "serve" && app.target.kind === "pin" && PIN_FORWARD[route.name]) route = { kind: "account", op: "forward", url: PIN_FORWARD[route.name] as string };
   /** A list, search or speech call is not a model call: no model allowlist, and its upstream errors never touch logins or the pool. */
@@ -818,6 +851,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (codeAssist) geminiCall.method = codeAssist.method;
   /** A Code Assist call that runs no model (loadCodeAssist, fetchAvailableModels, ...): no model allowlist, no daily token cap, and a ledger row with the status only. */
   const plainCall = codeAssist !== undefined && !codeAssist.model;
+  routeKind = route?.kind === "account"
+    ? "account"
+    : route?.kind === "serve"
+      ? "serve"
+      : route?.kind === "upstream" && route.models !== undefined
+        ? "models_list"
+        : side
+          ? "side"
+          : plainCall
+            ? "plain"
+            : "model";
   /**
    * Side and served calls are counted per app and day, apart from tokens, in the gateway's shared store (so the limit holds across
    * replicas and restarts). If the store cannot answer in time the count falls back to this replica's memory, the failure is
@@ -1846,11 +1890,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     r.family
       ? new Response(JSON.stringify(refusalBody({ status: r.status === 404 ? 404 : 403, family: r.family, slug: r.slug, reason: r.message }, req.method, app.name, rest)), { status: r.status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } })
       : providerError(style, r.status, r.message, r.slug);
-  const send = (cred: ProviderCredential, signal = ctrl.signal): Promise<Response> => {
+  const send = (cred: ProviderCredential, signal = ctrl.signal, attemptSpanId?: string): Promise<Response> => {
     // A client that is already gone gets no upstream call.
     if (req.signal.aborted || signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
     checkShortWaitDrain();
     let headers = upstreamHeaders(adapter, cred, req.headers);
+    if (trace && attemptSpanId) {
+      headers.set("traceparent", formatTraceparent(trace.traceId, attemptSpanId, trace.traceFlags));
+    }
     const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, signal, redirect: "manual" };
     // Bun's own 300 s fetch timeout must not abort a slow upstream LLM call (a long first-token wait).
     // The client abort, the drain and the call budget still cancel it through `signal`.
@@ -1931,59 +1978,101 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
   /** One attempt for `identity`, including at most one 401 refresh and retry. */
   const attempt = async (ident: string, signal = ctrl.signal, holdName = ident): Promise<Response> => {
-    let cred = await deps.creds.get(app.provider, ident);
-    const checkedSend = async (): Promise<Response> => {
-      if (app.provider === "gemini" && app.target.kind === "pool") {
-        // A refusal can arrive while this request gets or refreshes the credential.
-        const keys = holdKeysFor(holdName);
-        const trial = ownGeminiTrial?.member === holdName ? ownGeminiTrial : undefined;
-        if (geminiRetryPending(holdName, keys, deps.now().getTime()) ||
-          keys.some((key) => {
-            const soft = holds.get(key)?.false429;
-            return soft && (!trial || soft.trial !== trial.promise);
-          }) ||
-          trial?.holds.some(({ key, hold }) => holds.get(key)?.false429 !== hold)) {
-          throw geminiSendHeld;
-        }
-      }
-      const res = await send(cred, signal);
-      if (signal.aborted) {
-        void discard(res);
-        signal.throwIfAborted();
-      }
-      return res;
+    const attemptNum = trace ? trace.nextAttempt() : 0;
+    const attemptSpanId = trace ? randomSpanId() : undefined;
+    const attemptStartMono = trace ? performance.now() : 0;
+    const attemptStartWallMs = trace ? startedWallMs + Math.max(0, attemptStartMono - started) : 0;
+    const recordAttempt = (httpStatus: number | undefined, error: boolean, reason?: string): void => {
+      if (!trace || !deps.otel || !attemptSpanId) return;
+      deps.otel.recordAttemptSpan({
+        traceId: trace.traceId,
+        spanId: attemptSpanId,
+        parentSpanId: trace.rootSpanId,
+        startTimeMs: attemptStartWallMs,
+        endTimeMs: attemptStartWallMs + Math.max(0, performance.now() - attemptStartMono),
+        provider: app.provider,
+        ...(model !== undefined ? { model } : {}),
+        app: app.name,
+        identity: ident,
+        attempt: attemptNum,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        error,
+        ...(reason !== undefined ? { reason } : {}),
+      });
     };
-    let res = await checkedSend();
-    if (res.status === 401 && adapter.refreshable && !side) {
-      try {
-        cred = await deps.creds.refreshAfter401(app.provider, ident, cred.accessToken);
-      } catch (err) {
-        if (err instanceof RefreshCooldownError || err instanceof NotRefreshableError) {
-          if ((app.target.kind === "pool" && replayable) || codeAssist) {
-            // A pool member whose refresh cannot run is held back and the next member tries the request. A Code Assist call never
-            // gets the 401 itself: agy does not retry a 401, it ends the turn with an error (R8c), so the client gets the gateway's 502.
-            await discard(res);
-            throw err;
+    try {
+      let cred = await deps.creds.get(app.provider, ident);
+      const checkedSend = async (): Promise<Response> => {
+        if (app.provider === "gemini" && app.target.kind === "pool") {
+          // A refusal can arrive while this request gets or refreshes the credential.
+          const keys = holdKeysFor(holdName);
+          const trial = ownGeminiTrial?.member === holdName ? ownGeminiTrial : undefined;
+          if (geminiRetryPending(holdName, keys, deps.now().getTime()) ||
+            keys.some((key) => {
+              const soft = holds.get(key)?.false429;
+              return soft && (!trial || soft.trial !== trial.promise);
+            }) ||
+            trial?.holds.some(({ key, hold }) => holds.get(key)?.false429 !== hold)) {
+            throw geminiSendHeld;
           }
-          return res; // pass the upstream 401 through
         }
-        if (!replayable) return res; // The body cannot be replayed anyway: the client sees the 401.
+        const res = await send(cred, signal, attemptSpanId);
+        if (signal.aborted) {
+          void discard(res);
+          signal.throwIfAborted();
+        }
+        return res;
+      };
+      let res = await checkedSend();
+      if (res.status === 401 && adapter.refreshable && !side) {
+        try {
+          cred = await deps.creds.refreshAfter401(app.provider, ident, cred.accessToken);
+        } catch (err) {
+          if (err instanceof RefreshCooldownError || err instanceof NotRefreshableError) {
+            if ((app.target.kind === "pool" && replayable) || codeAssist) {
+              // A pool member whose refresh cannot run is held back and the next member tries the request. A Code Assist call never
+              // gets the 401 itself: agy does not retry a 401, it ends the turn with an error (R8c), so the client gets the gateway's 502.
+              await discard(res);
+              throw err;
+            }
+            recordAttempt(res.status, res.status >= 400);
+            return res; // pass the upstream 401 through
+          }
+          if (!replayable) {
+            recordAttempt(res.status, res.status >= 400);
+            return res; // The body cannot be replayed anyway: the client sees the 401.
+          }
+          await discard(res);
+          throw err;
+        }
+        // The credential is refreshed for the next request; a streamed body cannot be sent again.
+        if (!replayable) {
+          recordAttempt(res.status, res.status >= 400);
+          return res;
+        }
         await discard(res);
-        throw err;
+        res = await checkedSend();
+        // A second 401 on a Code Assist call never reaches the client (agy does not retry a 401: it ends the turn with an error, R9c).
+        // The member counts as a credential failure: a pool holds it back and gives the request to the next member, and the client gets
+        // the gateway's 502 when nobody serves.
+        if (res.status === 401 && codeAssist) {
+          await discard(res);
+          throw new GatewayCredentialError("refresh-failed", app.provider, ident);
+        }
       }
-      // The credential is refreshed for the next request; a streamed body cannot be sent again.
-      if (!replayable) return res;
-      await discard(res);
-      res = await checkedSend();
-      // A second 401 on a Code Assist call never reaches the client (agy does not retry a 401: it ends the turn with an error, R9c).
-      // The member counts as a credential failure: a pool holds it back and gives the request to the next member, and the client gets
-      // the gateway's 502 when nobody serves.
-      if (res.status === 401 && codeAssist) {
-        await discard(res);
-        throw new GatewayCredentialError("refresh-failed", app.provider, ident);
-      }
+      recordAttempt(res.status, res.status >= 400);
+      return res;
+    } catch (err) {
+      const reason = err === geminiSendHeld
+        ? "send_held"
+        : ctrl.signal.aborted || signal.aborted
+          ? "aborted"
+          : err instanceof GatewayCredentialError
+            ? `credential:${err.code}`
+            : failureName(err);
+      recordAttempt(undefined, true, reason);
+      throw err;
     }
-    return res;
   };
 
   /**
