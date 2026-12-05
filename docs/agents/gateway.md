@@ -2188,7 +2188,7 @@ its close, so a fresh connection opens, every channel is listened on again and t
 Before this fix a notice sent during the gap was lost without a sound. This fix stays on in every setup.
 
 Setting the session URL splits the pools and turns on the names, counters, guard and heartbeat. Bun opens a connection only
-on the first statement. The two URLs may be equal, so a first canary can point both at the same pooler.
+on the first statement. A canary can point both URLs at the same direct or session-mode endpoint.
 The two extra switches `AIS_DATABASE_METRICS=1` and `AIS_DATABASE_HEARTBEAT=1` turn on the counters and the heartbeat
 without a split (default: off). `AIS_GATEWAY_PG_APPLICATION_NAME=1` sends the name without a split.
 
@@ -2266,7 +2266,21 @@ the inside of string literals, quoted names and dollar quotes. It is a safety ne
 On the transaction route of a split setup a session-only statement is counted in
 `ais_database_session_statement_on_tx_total{workload,class}` and logged at most once per minute. It still runs, so the guard
 never turns a working call into an outage. Under `bun test` (`NODE_ENV=test`) it throws `SessionStatementOnTxRoute`.
-The proof for a canary is that this counter has no series.
+During the canary, check that this counter has no series. This check covers the statements that the guard can classify.
+
+### Limits of the split
+
+- The guard reads SQL from instrumented tagged templates and `sql.unsafe(...)`, including calls on wrapped transaction and reserved handles.
+  It counts `listen()` and `reserve()` by method name. It cannot see `sql.file(...)` or calls on unwrapped handles.
+- The classifier recognises direct `set_config` calls in SQL text, including view definitions and simple function bodies.
+  It cannot look up a stored view or routine. A query that reads a view can therefore run `set_config` without the guard seeing it.
+  The same limit applies to triggers, dynamic SQL and other work that PostgreSQL starts internally.
+- The classifier assumes standard-conforming strings. It treats a `set_config` flag it cannot identify as literal true as session-wide.
+  The production guard records what it detects. The caller still selects the route and must keep transaction-local work in an explicit transaction.
+- Use a direct or session-mode endpoint for session work, including when both URLs are equal or the split is off.
+  The routes do not verify pooler mode. Check startup parameter support, prepared statements, timeouts and connection budgets in the go-live checklist.
+- The pool operation gauges count queued work and exclude statements on reserved connections and calls to `sql.file(...)`.
+  Bun exposes no exact open, idle or waiting connection counts. Connection gauges depend on the driver's close notifications.
 
 ### Metrics
 
