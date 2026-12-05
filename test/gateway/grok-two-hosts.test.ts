@@ -265,7 +265,7 @@ describe("grok through the gateway", () => {
     expect(calls[0]!.headers.get("authorization")).toBe(`Bearer ${KEY_PREFIX}a`);
     expect(logs.some((l) => l.includes('"event":"failover"'))).toBe(false);
     const r = await rows();
-    expect(r.map((row) => [row.status, row.httpStatus])).toEqual([["upstream_error", 429], ["ok", 200], ["ok", 200]]);
+    expect(r.map((row) => [row.status, row.httpStatus])).toEqual([["ok", 200]]); // api-key and tokenize-text are meta: no ledger row
   });
 
   test("the side calls count against the side daily limit, and a model call does not", async () => {
