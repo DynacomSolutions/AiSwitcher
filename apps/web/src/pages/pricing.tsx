@@ -11,7 +11,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { usePricingQuery } from "@/hooks/queries";
-import { relTime } from "@/lib/format";
+import { useTicker } from "@/hooks/use-ticker";
+import { relSeconds, relTime } from "@/lib/format";
 import {
   applyUsedFilter,
   providerChipCounts,
@@ -221,6 +222,14 @@ function PricingTableSkeleton({ query, onSort }: { query: PricingQueryState; onS
   );
 }
 
+function StaleCatalogueAge({ updatedAt, notice = false }: { updatedAt: number; notice?: boolean }) {
+  const seconds = Math.max(0, Math.round((useTicker(1000) - updatedAt) / 1000));
+  const elapsed = seconds < 3 ? `${seconds}s ago` : relSeconds(seconds);
+  return notice
+    ? <>The price catalogue is stale. Last refreshed {elapsed}.</>
+    : <span className="inline-block min-h-4 min-w-[8rem] whitespace-nowrap text-xs text-muted-foreground tabular-nums">Updated {elapsed}</span>;
+}
+
 /** `/pricing` displays reference USD per 1M token rates for every known provider and model. */
 export function PricingPage() {
   const pricingQuery = usePricingQuery();
@@ -275,14 +284,16 @@ export function PricingPage() {
   }, [data, baseProviders.length, hasNote]);
 
   const fetchedLabel = data?.fetchedAt ? `LiteLLM cache updated ${relTime(data.fetchedAt)}` : "Using built-in fallback rates";
+  const catalogueTime = Date.parse(data?.catalogueRevision ?? "") || pricingQuery.dataUpdatedAt;
 
   return (
     <div className="min-w-0 space-y-4">
       <PageHeader
         title="Pricing"
         description="Reference token rates (USD per 1M tokens) used to estimate usage cost across providers."
-        updatedAt={pricingQuery.dataUpdatedAt || undefined}
-        reserveUpdated
+        updatedAt={data?.stale ? undefined : catalogueTime || undefined}
+        reserveUpdated={!data?.stale}
+        actions={data?.stale ? <StaleCatalogueAge updatedAt={catalogueTime} /> : undefined}
       />
 
       {pricingQuery.error ? (
@@ -423,7 +434,8 @@ export function PricingPage() {
           </p>
           {hasNote ? (
             <p className="text-xs text-muted-foreground">
-              {data.stale ? "The price catalogue is stale. " : null}
+              {data.stale ? <StaleCatalogueAge updatedAt={catalogueTime} notice /> : null}
+              {data.stale && !usageAvailable ? " " : null}
               {!usageAvailable ? "No recent usage data is available, so every model shows." : null}
             </p>
           ) : null}

@@ -21,7 +21,7 @@ const evidence = process.env.AIS_E2E_EVIDENCE;
 const scratchRoot = process.env.AIS_WEB_E2E_SCRATCH ?? join(repoRoot, "apps/web/node_modules/.cache/ais-web-e2e");
 
 const PROVIDERS = ["anthropic", "openai", "xai", "moonshot", "zai", "bedrock"];
-type Variant = { name: string; fetched: boolean; unpriced: number; usageAvailable: boolean; stale?: true };
+type Variant = { name: string; fetched: boolean; unpriced: number; usageAvailable: boolean; stale?: true; catalogueAgeSeconds?: number };
 const VARIANTS: Variant[] = [
   { name: "litellm with unpriced", fetched: true, unpriced: 2, usageAvailable: true },
   { name: "fallback rates", fetched: false, unpriced: 0, usageAvailable: true },
@@ -36,7 +36,14 @@ function pricingDoc(v: Variant) {
       source: unpriced ? "unpriced" : v.fetched ? "litellm" : "fallback", used: v.usageAvailable && i % 2 === 0,
     };
   });
-  return { fetchedAt: v.fetched ? new Date(Date.now() - 5 * 60_000).toISOString() : null, litellmUrl: "x", litellmCount: v.fetched ? 22 : 0, fallbackCount: v.fetched ? 0 : 24, aliasCount: 0, unpricedCount: v.unpriced, providers: PROVIDERS, usageAvailable: v.usageAvailable, models, stale: v.stale };
+  return {
+    fetchedAt: v.fetched ? new Date(Date.now() - 5 * 60_000).toISOString() : null,
+    litellmUrl: "x", litellmCount: v.fetched ? 22 : 0, fallbackCount: v.fetched ? 0 : 24,
+    aliasCount: 0, unpricedCount: v.unpriced, providers: PROVIDERS, usageAvailable: v.usageAvailable, models,
+    stale: v.stale,
+    catalogueRevision: v.catalogueAgeSeconds === undefined ? undefined : new Date(Date.now() - v.catalogueAgeSeconds * 1000).toISOString(),
+    snapshotAgeSeconds: v.catalogueAgeSeconds,
+  };
 }
 
 let pricingDelayMs = 3_000;
@@ -184,15 +191,28 @@ describe("Pricing page holds its frame while the data is late", () => {
     expect(Math.abs(((await page.eval<number | null>(FILTER_TOP)) ?? 0) - (before ?? 0))).toBeLessThanOrEqual(1);
   }, 60_000);
 
-  test("shows the stale catalogue notice with the last published prices", async () => {
-    variant = { ...VARIANTS[0]!, stale: true };
-    pricingDelayMs = 0;
-    await setViewport(390, 844, true);
-    await seedShape(variant);
-    await page.send("Page.navigate", { url: `${base}/pricing` });
-    await waitFor("the stale catalogue notice", 15_000, () =>
-      page.eval<boolean>("document.querySelector('main')?.innerText.includes('The price catalogue is stale.')"));
-    expect(await page.eval<boolean>(LOADED)).toBe(true);
-    await shot("pricing-stale-390.png");
-  }, 30_000);
+  for (const [width, height, mobile] of [[390, 844, true], [1440, 900, false]] as const) {
+    for (const theme of ["light", "dark"] as const) {
+      for (const state of ["fresh", "stale"] as const) {
+        test(`${width} px ${theme} ${state}: the header and notice match the catalogue age`, async () => {
+          variant = { ...VARIANTS[0]!, stale: state === "stale" ? true : undefined, catalogueAgeSeconds: state === "stale" ? 180 : 12 };
+          pricingDelayMs = 0;
+          await setViewport(width, height, mobile);
+          await seedShape(variant);
+          await page.send("Page.navigate", { url: `${base}/pricing` });
+          await waitFor("the loaded table", 15_000, () => page.eval<boolean>(LOADED));
+          await page.eval(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
+          const main = await page.eval<string>("document.querySelector('main').innerText");
+          if (state === "stale") {
+            expect(main).toContain("Updated 3m ago");
+            expect(main).toContain("The price catalogue is stale. Last refreshed 3m ago.");
+          } else {
+            expect(main).toMatch(/Updated 1[2-9]s ago/);
+            expect(main).not.toContain("The price catalogue is stale.");
+          }
+          await shot(`pricing-${state}-${width}-${theme}.png`);
+        }, 30_000);
+      }
+    }
+  }
 });

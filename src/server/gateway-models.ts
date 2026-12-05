@@ -9,7 +9,6 @@ import { HttpError } from "./types.ts";
 export interface GatewayModelsDeps {
   adminConfig?: typeof gatewayAdminConfig;
   fetch?: typeof fetch;
-  timeoutMs?: number;
   /** Called with each valid models-check report so other read-only views (such as /api/pricing) can observe catalogue models without triggering a new scan. */
   onReport?: (report: ModelsCheckReport) => void;
 }
@@ -73,7 +72,7 @@ export function createGatewayModelsReader(deps: GatewayModelsDeps = {}) {
       response = await (deps.fetch ?? fetch)(`${admin.url}/models-check${query.size ? `?${query}` : ""}`, {
         headers: { authorization: `Bearer ${admin.token}` },
         // The gateway reads each provider with its own 8 s limit and shares the reads, so a whole run is well inside this.
-        signal: AbortSignal.timeout(deps.timeoutMs ?? 75_000),
+        signal: AbortSignal.timeout(75_000),
         redirect: "error",
       });
     } catch {

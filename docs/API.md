@@ -1860,9 +1860,11 @@ Returns the resolved token pricing reference table for every known provider and 
 The local console uses the last catalogue it read through `/api/models` or `/api/models/:id`.
 In HA mode, all replicas use one versioned snapshot in the gateway store.
 The replica that refreshes it fetches the full admin catalogue and reads usage in the configured zone.
-A refresh can wait up to eight seconds for the catalogue. Other replicas can serve the last snapshot during the refresh.
-A failed provider entry or usage read keeps the previous snapshot.
-The response then includes `stale: true`, `catalogueRevision`, `usageRevision` and `snapshotAgeSeconds`.
+The request has a ten-second deadline. The catalogue read has an eight-second limit.
+If a snapshot exists, the replica serves it and refreshes it in the background when due.
+An empty catalogue, failed provider entry or stage, or failed usage read keeps the previous snapshot.
+Each HA response includes `catalogueRevision`, `usageRevision` and `snapshotAgeSeconds`.
+A failed refresh or catalogue at least 60 seconds old also sets `stale: true`.
 If the shared snapshot is unavailable, the route returns HTTP 503 with `{"error":"catalogue_unavailable"}` and `Retry-After: 5`.
 
 It combines:

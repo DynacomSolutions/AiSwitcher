@@ -248,8 +248,11 @@ Each snapshot records the catalogue report time, the price fetch time, and the u
 After 60 seconds, the next request can claim the refresh with a compare-and-swap.
 The gateway store version prevents a replica with an expired lease from replacing a newer snapshot.
 The catalogue and usage refresh together. The price table refreshes daily and keeps its last valid rates on failure.
-Pricing gives the catalogue request eight seconds. A failed provider entry causes the refresh to fail.
+Pricing gives the request ten seconds, including store reads and writes. Source reads have an eight-second limit.
+With a saved snapshot, the console serves it while the lease owner refreshes in the background.
+An empty catalogue or failed provider entry or stage causes the refresh to fail.
 The console keeps the last snapshot, marks it stale, and retries on demand after five seconds.
+The stale age measures time since the catalogue report.
 A replica treats a corrupt row as missing and uses its store version to claim a refresh.
 Set the same `AIS_CONSOLE_USAGE_ZONE` on all replicas. The default is UTC.
 Set `AIS_CONSOLE_HA` before process start. It applies to the whole process and must stay fixed for its lifetime.
