@@ -78,7 +78,7 @@ export const HELP: Record<string, HelpNode> = {
     },
   },
   gateway: {
-    usage: "ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|favourites-token|instances-token|pair ...",
+    usage: "ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|identity-tree-check|favourites-token|instances-token|pair ...",
     desc: "AI Gateway: token-authenticated proxy over AIS logins",
     examples: ["AIS_GATEWAY_DATABASE_URL=postgres://... AIS_GATEWAY_ADMIN_TOKEN=... ais gateway serve"],
     subs: {
@@ -137,6 +137,10 @@ export const HELP: Record<string, HelpNode> = {
       "transcript-ship": sub(
         "ais gateway transcript-ship",
         "Run the transcript shipper (its own DaemonSet, ais-transcript-ship). Reads the agent identity folders under AIS_TRANSCRIPT_ROOT read-only and ships every transcript, live and history, as append-only gzip parts to the HoardDB object store (AIS_TRANSCRIPT_STORE_URL, AIS_TRANSCRIPT_BUCKET, AIS_TRANSCRIPT_ACCESS_KEY_ID, AIS_TRANSCRIPT_SECRET_ACCESS_KEY), with an index in the gateway Postgres (AIS_GATEWAY_DATABASE_URL). AIS_TRANSCRIPT_NODE names the node. Serves GET /healthz and GET /metrics on AIS_TRANSCRIPT_HEALTH_PORT (default 9464). Never writes, renames or deletes a local file. Runs until SIGTERM",
+      ),
+      "identity-tree-check": sub(
+        "ais gateway identity-tree-check [--root <path>] [--json]",
+        "Scan the identity root on a Linux node as root. The read-only check reports login classes and backup or temporary file names. If --root is absent, use AIS_TRANSCRIPT_ROOT.",
       ),
       "favourites-token": sub(
         "ais gateway favourites-token",
