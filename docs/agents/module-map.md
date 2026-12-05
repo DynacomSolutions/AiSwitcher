@@ -415,7 +415,8 @@ src/
                                tools-rollup-pg.ts pod-side daily rollup + reader, migration 0033_usage_tools_daily.sql,
                                src/server/gateway-tools.ts admin loader, src/server/breakdown-ledger.ts series builder;
                                the Projects, Repos and Orgs tabs likewise: src/gateway/projects-rollup-pg.ts, migration
-                               0036_usage_projects_daily.sql, src/server/gateway-projects.ts loader and row mapping)
+                               0036_usage_projects_daily.sql, src/server/gateway-projects.ts loader and row mapping;
+                               src/gateway/transcript-project.ts archive rule (session id, else account and hour), migration 0042)
       pi-usage.ts providers.ts    recursive Pi JSONL usage reader + canonical upstream-provider
                                aliases; copied/forked messages are deduplicated before aggregation,
                                party members are provider-attributed, and native CLI bridges are marked

@@ -1346,6 +1346,54 @@ if (!url && process.env.CI && !optOut) {
       expect(view.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(240);
       expect(view.projectDataFrom).toBe(at(1).slice(0, 10));
     });
+
+    test("restores the project from ais_transcript_file by session id and by account and hour, with the totals unchanged", async () => {
+      const s = await fresh();
+      const db = new SQL(url as string);
+      const wt = "-srv-repositories--worktrees-Acme-task-9-Widget";
+      try {
+        await db.unsafe("DELETE FROM ais_transcript_file WHERE node = 'test-node'");
+        await db.unsafe(
+          `INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, generation, rel_path, first_event_at, last_event_at)
+           VALUES
+             ('test-node', 'claude', 'm1', $1, 'sess-archive-0001', 0, 'a.jsonl', $2::timestamptz, $3::timestamptz),
+             ('test-node', 'claude', 'm1', $1, 'old-session-0001', 0, 'b.jsonl', $4::timestamptz, $5::timestamptz),
+             ('test-node', 'claude', 'm1', '-srv-repositories-Acme-Other', 'old-session-0002', 0, 'c.jsonl', $6::timestamptz, $7::timestamptz),
+             ('test-node', 'codex', 'm1', '_', 'sess-codex-000001', 0, 'd.jsonl', $2::timestamptz, $3::timestamptz),
+             ('test-node', 'claude', 'm1', '-srv-repositories--worktrees-Acme-task-9-my-repo', 'sess-unknown-repo1', 0, 'e.jsonl', $2::timestamptz, $3::timestamptz),
+             ('test-node', 'claude', 'm1', '-srv-repositories-acme-app-server', 'sess-prefix-000001', 0, 'f.jsonl', $2::timestamptz, $3::timestamptz)`,
+          [wt, at(1, 2), at(1, 4), at(1, 5), at(1, 6), at(1, 8), at(1, 9)],
+        );
+      } finally {
+        await db.close();
+      }
+      const rows: UsageRow[] = [
+        { ...base, ts: at(1, 3), identity: "m1", model: "ma", sessionKey: "sess-archive-0001", inputTokens: 10, outputTokens: 1, estCostUsd: 1 },
+        { ...base, ts: at(1, 3), identity: "m1", model: "ma", sessionKey: "sess-archive-0001", project: "acme/explicit", inputTokens: 20, outputTokens: 1, estCostUsd: 2 },
+        // No session id: hour 5 of m1 sees one archive project; hour 5 of m2 has no archive file.
+        { ...base, ts: at(1, 5), identity: "m1", model: "ma", inputTokens: 40, outputTokens: 1, estCostUsd: 4 },
+        { ...base, ts: at(1, 5), identity: "m2", model: "ma", inputTokens: 60, outputTokens: 1, estCostUsd: 6 },
+        { ...base, provider: "codex", ts: at(1, 3), identity: "m1", model: "mb", sessionKey: "sess-codex-000001", inputTokens: 70, outputTokens: 1, estCostUsd: 7 },
+        // The labels the archive keys are read against (header labels of the same chunk).
+        { ...base, ts: at(1, 12), identity: "m3", model: "ma", project: "acme/widget", inputTokens: 1, outputTokens: 1, estCostUsd: 1 },
+        { ...base, ts: at(1, 12), identity: "m3", model: "ma", project: "acme/app", inputTokens: 3, outputTokens: 1, estCostUsd: 1 },
+        // Repro 1: acme/my-repo is not known. Repro 2: acme/app is known, acme/app-server is not. Neither may get a label.
+        { ...base, ts: at(1, 3), identity: "m1", model: "ma", sessionKey: "sess-unknown-repo1", inputTokens: 80, outputTokens: 1, estCostUsd: 8 },
+        { ...base, ts: at(1, 3), identity: "m1", model: "ma", sessionKey: "sess-prefix-000001", inputTokens: 90, outputTokens: 1, estCostUsd: 9 },
+      ];
+      await s.appendUsage(rows);
+      await s.rollupProjectsDaily(ZONE, { now: NOW, maxChunks: 20 });
+      const view = (await s.usageProjectsDaily({}, ZONE))!;
+      const sum = (project: string): number => view.rows.filter((r) => r.project === project).reduce((n, r) => n + r.inputTokens, 0);
+      expect(sum("acme/widget")).toBe(1 + 10 + 40);
+      expect(sum("acme/app")).toBe(3);
+      expect(sum("acme/explicit")).toBe(20);
+      expect(sum("")).toBe(60 + 70 + 80 + 90);
+      expect(view.rows.reduce((n, r) => n + r.requests, 0)).toBe(rows.length);
+      expect(view.rows.reduce((n, r) => n + r.inputTokens, 0)).toBe(10 + 20 + 40 + 60 + 70 + 1 + 3 + 80 + 90);
+      const cleanup = new SQL(url as string);
+      try { await cleanup.unsafe("DELETE FROM ais_transcript_file WHERE node = 'test-node'"); } finally { await cleanup.close(); }
+    });
   });
 
   describe("PgGatewayStore browser contract", () => {

@@ -6,6 +6,7 @@ import { priceNullCostGroup } from "./usage.ts";
 import { attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import { projectLabelFromSession, PROJECTS_PER_IDENTITY_DAY_MAX, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, uniqueProject } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView } from "./types.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
@@ -537,6 +538,13 @@ export class MemoryGatewayStore implements GatewayStore {
     else this.sessionProjects.delete(key);
   }
 
+  private archiveFiles: Array<{ tool: string; identity: string; projectKey: string; sessionId: string; generation: number; firstMs: number; lastMs: number }> = [];
+
+  /** Records a transcript archive file (parity with `ais_transcript_file` in Postgres) for the archive rule of `transcript-project.ts`. */
+  putArchiveFile(f: { tool: string; identity: string; projectKey: string; sessionId: string; generation?: number; firstEventAt: string; lastEventAt: string }): void {
+    this.archiveFiles.push({ tool: f.tool, identity: f.identity, projectKey: f.projectKey, sessionId: f.sessionId, generation: f.generation ?? 0, firstMs: Date.parse(f.firstEventAt), lastMs: Date.parse(f.lastEventAt) });
+  }
+
   async backfillCosts(): Promise<CostBackfillSummary> {
     return { updated: 0, repriced: 0, stillUnpriced: [], behind: false, skipped: false, failed: false };
   }
@@ -551,9 +559,22 @@ export class MemoryGatewayStore implements GatewayStore {
     let projectDataFrom: string | null = null;
     let last = "";
     let lastTs = "";
+    const known = new Set<string>();
+    for (const r of this.usage) if (r.status === "ok" && r.project && r.project !== "") known.add(r.project);
+    for (const label of this.sessionProjects.values()) known.add(label);
+    const archive = this.archiveFiles.filter((f) => ARCHIVE_PROJECT_TOOLS.includes(f.tool) && f.projectKey !== "_");
     const resolvedProject = (r: UsageRow): string | undefined => {
       if (r.project && r.project !== "") return r.project;
-      return r.sessionKey ? this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`) : undefined;
+      if (r.sessionKey) {
+        const fromSession = this.sessionProjects.get(`${r.provider}\u0000${r.sessionKey}`);
+        if (fromSession) return fromSession;
+        const file = archive.filter((f) => f.tool === r.provider && f.sessionId === r.sessionKey).sort((x, y) => y.generation - x.generation)[0];
+        return file ? decodeClaudeProjectKey(file.projectKey, known) : undefined;
+      }
+      if (!ARCHIVE_PROJECT_TOOLS.includes(r.provider)) return undefined;
+      const hourStart = Math.floor(Date.parse(r.ts) / 3_600_000) * 3_600_000;
+      const keys = archive.filter((f) => f.tool === r.provider && f.identity === r.identity && f.firstMs < hourStart + 3_600_000 && f.lastMs >= hourStart).map((f) => f.projectKey);
+      return keys.length > 0 ? uniqueProject(new Set(keys), known) : undefined;
     };
     // The busiest projects of each provider, account and day are kept; the others count under the empty project (as the pod rollup does).
     const perDay = new Map<string, Map<string, number>>();

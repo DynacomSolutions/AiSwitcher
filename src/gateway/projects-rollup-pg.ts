@@ -1,6 +1,7 @@
 import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
+import { ARCHIVE_PROJECT_TOOLS, decodeClaudeProjectKey, uniqueProject } from "./transcript-project.ts";
 import type { ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsRevision } from "./types.ts";
 import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools-rollup.ts";
 
@@ -15,7 +16,9 @@ import { addDays, capNewestDays, dayInZone, TOOLS_DAILY_MAX_ROWS } from "./tools
  *  2. The session's `project` (or normalised `cwd`) from `ais_session_file`, joined by `(kind = provider, session_ref = session_key)` on the
  *     newest generation that holds a project or cwd. This attributes traffic that calls the gateway without wrapper shims (such as T3 Code
  *     threads) while keeping token and request totals exact and without double-counting.
- *  3. The empty project `''` when neither source has a valid `org/repo` label.
+ *  3. The transcript archive (`ais_transcript_file`), which needs no enrichment: by session id, else, for a request with no session id, by
+ *     the same account and hour when exactly one project is left. The rule and its reasons are in `transcript-project.ts`.
+ *  4. The empty project `''` when no source has a valid `org/repo` label.
  */
 
 export const PROJECTS_ROLLUP_TRAIL_DAYS = 1;
@@ -114,11 +117,17 @@ WITH raw_base AS (
     WHERE raw_proj IS NOT NULL
       AND lower(trim(raw_proj)) ~ '^[a-z0-9_-][a-z0-9._-]{0,99}(/[a-z0-9_-][a-z0-9._-]{0,99}){1,2}$'
   ) s ON true
+), archive_projects AS (
+  SELECT x.provider, x.session_key, x.project FROM jsonb_to_recordset($5::text::jsonb) AS x(provider text, session_key text, project text)
+), window_projects AS (
+  SELECT x.provider, x.identity, x.bucket, x.project FROM jsonb_to_recordset($6::text::jsonb) AS x(provider text, identity text, bucket timestamptz, project text)
 ), base AS (
-  SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, '') AS project,
+  SELECT r.day, r.provider, r.identity, r.client, COALESCE(r.project, sp.project, ap.project, wp.project, '') AS project,
          r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, r.est_cost_usd, r.ts
   FROM raw_base r
   LEFT JOIN session_projects sp ON r.project IS NULL AND sp.provider = r.provider AND sp.session_key = r.session_key
+  LEFT JOIN archive_projects ap ON r.project IS NULL AND ap.provider = r.provider AND ap.session_key = r.session_key
+  LEFT JOIN window_projects wp ON r.project IS NULL AND r.session_key IS NULL AND wp.provider = r.provider AND wp.identity = r.identity AND wp.bucket = date_trunc('hour', r.ts)
 ), top AS (
   SELECT day, provider, identity, project FROM (
     SELECT day, provider, identity, project, row_number() OVER (PARTITION BY day, provider, identity ORDER BY count(*) DESC, project) AS rn
@@ -133,6 +142,68 @@ SELECT $1::text, b.day, b.provider, b.identity, b.client, COALESCE(t.project, ''
 FROM base b LEFT JOIN top t ON t.day = b.day AND t.provider = b.provider AND t.identity = b.identity AND t.project = b.project
 GROUP BY b.day, b.provider, b.identity, b.client, COALESCE(t.project, '')`;
 
+interface ArchiveRow { provider: string; session_key: string; project_key: string }
+interface WindowRow { provider: string; identity: string; bucket: Date | string; keys: string[] }
+
+/**
+ * The archive labels of one chunk, read before the insert (inside the same transaction): one per (provider, session id) and one per
+ * (provider, account, hour) for requests with no session id. The decoding is in TypeScript (`transcript-project.ts`), so it is tested without a database.
+ */
+async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: string): Promise<{ bySession: unknown[]; byHour: unknown[] }> {
+  const tools = [...ARCHIVE_PROJECT_TOOLS];
+  // Labels already reported: the rows the rollup holds (kept across a rewind), the header labels of this chunk, and the session records
+  // (project, or the cwd layouts of `projectLabelFromSession`), so the pod and the memory store agree.
+  const knownRows = (await tx`
+    SELECT project FROM gateway_usage_projects_daily WHERE zone = ${zone} AND project <> '' GROUP BY project
+    UNION
+    SELECT lower(project) FROM gateway_usage
+     WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+       AND status = 'ok' AND COALESCE(project, '') <> '' GROUP BY lower(project)
+    UNION
+    SELECT lower(trim(project)) FROM ais_session_file WHERE COALESCE(trim(project), '') <> '' GROUP BY lower(trim(project))
+    UNION
+    SELECT lower(regexp_replace(cwd, '^.*/\\.worktrees/([^/]+)/[^/]+/([^/]+)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/\\.worktrees/[^/]+/[^/]+/[^/]+' GROUP BY 1
+    UNION
+    SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/([^/]+)(/.*)?$', '\\1/\\2')) FROM ais_session_file
+     WHERE cwd ~ '/repositories/[^./][^/]*/[^/]+' GROUP BY 1`) as Array<{ project: string }>;
+  const known = knownRows.map((r) => Object.values(r)[0] as string);
+  const bySessionRows = (await tx`
+    WITH k AS (
+      SELECT DISTINCT provider, session_key FROM gateway_usage
+      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') <> '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
+    )
+    SELECT k.provider, k.session_key, f.project_key
+    FROM k JOIN LATERAL (
+      SELECT project_key FROM ais_transcript_file f
+      WHERE f.tool = k.provider AND f.session_id = k.session_key AND f.project_key <> '_'
+      ORDER BY f.generation DESC LIMIT 1
+    ) f ON true`) as ArchiveRow[];
+  const bySession: unknown[] = [];
+  for (const r of bySessionRows) {
+    const project = decodeClaudeProjectKey(r.project_key, known);
+    if (project) bySession.push({ provider: r.provider, session_key: r.session_key, project });
+  }
+  const byHourRows = (await tx`
+    WITH b AS (
+      SELECT DISTINCT provider, identity, date_trunc('hour', ts) AS bucket FROM gateway_usage
+      WHERE ts >= (${fromDay}::date)::timestamp AT TIME ZONE ${zone}::text AND ts < (${toDay}::date)::timestamp AT TIME ZONE ${zone}::text
+        AND status = 'ok' AND COALESCE(project, '') = '' AND COALESCE(session_key, '') = '' AND provider IN (SELECT jsonb_array_elements_text(${JSON.stringify(tools)}::text::jsonb))
+    )
+    SELECT b.provider, b.identity, b.bucket, array_agg(DISTINCT f.project_key) AS keys
+    FROM b JOIN ais_transcript_file f
+      ON f.tool = b.provider AND f.identity = b.identity AND f.project_key <> '_'
+     AND f.first_event_at < b.bucket + interval '1 hour' AND f.last_event_at >= b.bucket
+    GROUP BY b.provider, b.identity, b.bucket`) as WindowRow[];
+  const byHour: unknown[] = [];
+  for (const r of byHourRows) {
+    const project = uniqueProject(r.keys, known);
+    if (project) byHour.push({ provider: r.provider, identity: r.identity, bucket: r.bucket instanceof Date ? r.bucket.toISOString() : r.bucket, project });
+  }
+  return { bySession, byHour };
+}
+
 /** Writes the rows of [fromDay, toDay) for one zone and moves its position, in one transaction. False when another replica holds the lock. */
 async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string, statementMs: number, lockMs: number, maxProjects: number): Promise<boolean> {
   return await sql.begin(async (tx) => {
@@ -141,8 +212,9 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return false;
     await tx`SELECT zone FROM gateway_usage_projects_state WHERE zone = ${zone} FOR UPDATE`;
+    const archive = await archiveProjects(tx, zone, fromDay, toDay);
     await tx`DELETE FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date`;
-    await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, maxProjects]);
+    await tx.unsafe(PROJECTS_ROLLUP_INSERT_SQL, [zone, fromDay, toDay, maxProjects, JSON.stringify(archive.bySession), JSON.stringify(archive.byHour)]);
     // The first day with a reported project comes from the rollup rows just written, not from a second scan of the ledger.
     const first = (await tx`SELECT to_char(min(day), 'YYYY-MM-DD') AS day FROM gateway_usage_projects_daily WHERE zone = ${zone} AND day >= ${fromDay}::date AND day < ${toDay}::date AND project <> ''`)[0] as { day: string | null } | undefined;
     const projectDay = first?.day ?? null;
