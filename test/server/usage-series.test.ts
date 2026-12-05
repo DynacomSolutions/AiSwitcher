@@ -521,3 +521,56 @@ test("the host history merge widens the span of a model that appears in several 
   const merged = combineHostRows([e("2026-02-01", "2026-03-01"), e("2026-01-01", "2026-02-15")] as never) as { report: { entries: Array<{ firstDay?: string; lastDay?: string; input: number }> } };
   expect(merged.report.entries[0]).toMatchObject({ firstDay: "2026-01-01", lastDay: "2026-03-01", input: 2 });
 });
+
+test("spans never invent usage: the day and identity totals stay equal to the host totals", () => {
+  const days: Record<string, number[]> = { "2026-01-01": [60, 0, 0, 0, 1, 0], "2026-01-02": [240, 0, 0, 0, 1, 0], "2026-01-03": [80, 0, 0, 0, 1, 0] };
+  const cube = cubeOf([hostResult("anthropic", "h1", [
+    { model: "m0", input: 90, output: 0, cost: 0, firstDay: "2026-01-01", lastDay: "2026-01-03" },
+    { model: "m1", input: 120, output: 0, cost: 0, firstDay: "2026-01-01", lastDay: "2026-01-02" },
+    { model: "m2", input: 170, output: 0, cost: 0, firstDay: "2026-01-02", lastDay: "2026-01-02" },
+  ], days)]);
+  const rows = hostRowsOf(cube, "h1");
+  expect(totalsOf(rows).input).toBe(380);
+  for (const [d, v] of Object.entries(days)) expect(totalsOf(rows.filter((r) => r.day === d)).input).toBe(v[0]!);
+  for (const [m, v] of [["m0", 90], ["m1", 120], ["m2", 170]] as const) expect(totalsOf(rows.filter((r) => r.model === m)).input).toBe(v);
+});
+
+test("seeded fuzz: feasible span splits keep day and identity totals exact and model totals within one unit", () => {
+  let seed = 4242;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+  let checked = 0;
+  for (let c = 0; c < 300; c++) {
+    const nd = 3 + Math.floor(rnd() * 6);
+    const nm = 2 + Math.floor(rnd() * 4);
+    const dl = Array.from({ length: nd }, (_, i) => dayOf(i));
+    // Build a feasible truth: each model gets whole units on days inside its span.
+    const spans = Array.from({ length: nm }, () => { const a = Math.floor(rnd() * nd); const b = a + Math.floor(rnd() * (nd - a)); return [a, b] as const; });
+    const dayTot = new Array<number>(nd).fill(0);
+    const modTot = new Array<number>(nm).fill(0);
+    for (let j = 0; j < nm; j++) for (let d = spans[j]![0]; d <= spans[j]![1]; d++) { const x = Math.floor(rnd() * 300); dayTot[d] += x; modTot[j] += x; }
+    if (dayTot.some((x) => x === 0) || modTot.some((x) => x === 0)) continue;
+    const days: Record<string, number[]> = {};
+    dl.forEach((d, i) => { days[d] = [dayTot[i]!, 0, 0, 0, 1, 0]; });
+    const entries: Entry[] = modTot.map((t, j) => ({ model: `f${j}`, input: t, output: 0, cost: 0, firstDay: dl[spans[j]![0]]!, lastDay: dl[spans[j]![1]]! }));
+    const rows = hostRowsOf(cubeOf([hostResult("anthropic", `fz${c}`, entries, days)]), `fz${c}`);
+    checked += 1;
+    expect(rows.every((r) => Number.isFinite(r.input) && r.input >= 0)).toBe(true);
+    expect(totalsOf(rows).input).toBe(dayTot.reduce((a, b) => a + b, 0));
+    dl.forEach((d, i) => expect(totalsOf(rows.filter((r) => r.day === d)).input).toBe(dayTot[i]!));
+    modTot.forEach((t, j) => expect(Math.abs(totalsOf(rows.filter((r) => r.model === `f${j}`)).input - t)).toBeLessThanOrEqual(1));
+  }
+  expect(checked).toBeGreaterThan(100);
+});
+
+test("the split time does not grow with the token size", () => {
+  const results = [];
+  for (let i = 0; i < 7; i++) {
+    const days: Record<string, number[]> = {};
+    for (let d = 0; d < 284; d++) days[dayOf(d)] = [3_500_000_00 + d, 100_000_000, 0, 0, 5, 3];
+    const entries: Entry[] = Array.from({ length: 11 }, (_, m) => ({ model: `p${m}`, input: 9e9 + m * 7919, output: 1e9, cost: 100 + m }));
+    results.push(hostResult("anthropic", `pf${i}`, entries, days));
+  }
+  const t0 = performance.now();
+  cubeOf(results);
+  expect(performance.now() - t0).toBeLessThan(200);
+});

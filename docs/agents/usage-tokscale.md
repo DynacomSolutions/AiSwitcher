@@ -510,7 +510,11 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
     Method (`splitHostRows`): one pass over the host rows per field, in whole units (cost in millionths of a dollar).
     Each model target is its weight scaled to the sum of the rows. Each row is shared by the pace a model still needs,
     inside the bounds that keep an exact split reachable, and rounded by largest remainder, so a small model gets its
-    units later and every model with a target of one unit or more appears. Models count only inside their span. If the
+    units later and every model with a target of one unit or more appears. The shares of a row always add up to its
+    value, so day, identity and provider totals are exact even when no exact model split exists (no usage is invented).
+    A repair step then moves units along rows from models over their target to models under it, inside the spans. The
+    leftover units are given in one step, so the run time does not grow with the token size. The cube of
+    `GET /api/usage/series` is cached by a digest of its inputs (`loadUsageSeriesCube`), so an unchanged refresh costs nothing. Models count only inside their span. If the
     rows pass `MAX_SERIES_ROWS`, the fold to week grain starts at the oldest week start that makes the count fit (never
     newer than 180 days back), so day grain stays as long as the cap allows, and totals and models stay exact.
   - **No double count.** The cube is built from the merged `/api/usage` payload (`mergeGatewayUsageWithHistory` or the host
