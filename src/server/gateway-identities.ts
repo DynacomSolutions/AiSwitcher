@@ -7,7 +7,7 @@ import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isBedrockIdentity } from "../identities/aws-profile.ts";
 import type { Identity } from "../identities/types.ts";
 import { defaultIdentityFolder, editGatewayRegistry, GATEWAY_EDITABLE_TOOLS, isGatewayEditableTool, storeFailure, type GatewayEditableTool, type GatewayRegistryDeps, type GatewayRegistryTool } from "./gateway-registry.ts";
-import { migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
+import { geminiStoreLoginNames, migrateGeminiRegistry } from "./gemini-registry-migrate.ts";
 import { HttpError } from "./types.ts";
 
 /**
@@ -171,15 +171,20 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
   if (input.name === GEMINI_POOL_NAME) throw new HttpError(400, `"${GEMINI_POOL_NAME}" is the name of the Gemini pool; an account cannot use it`);
   // Accounts that already hold a login join the registry first, so the new row never hides a current pool member.
   // A failed migration refuses the add: the new row must never replace or drop an existing member.
-  try {
-    await migrateGeminiRegistry(deps);
-  } catch (e) {
-    throw storeFailure(e);
+  if (!deps.storeSettings) {
+    try {
+      await migrateGeminiRegistry(deps);
+    } catch (e) {
+      throw storeFailure(e);
+    }
   }
   const edit = await editGatewayRegistry(
     "gemini",
     deps,
-    (file) => {
+    (file, read) => {
+      if (deps.storeSettings && read.version === null && geminiStoreLoginNames(read.storeFiles).length > 0) {
+        throw new HttpError(503, "the Gemini registry migration must finish before adding accounts", "registry_migration_pending");
+      }
       const identities = file.identities as Identity[];
       if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a Gemini account name or alias`);
       const entry: Identity = {

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Context, Next } from "hono";
 import { readFileSync } from "node:fs";
 import { HttpError } from "./types.ts";
@@ -110,6 +111,8 @@ export function linuxPeerUid(
 
 export interface GuardDeps {
   token: string;
+  /** Accept the previous token during rotation. */
+  previousToken?: string;
   port: number;
   /** Extra vhosts (lowercase, no port) treated as trusted as the loopback
    * peers are. Empty by default; serve.ts populates it from
@@ -126,7 +129,7 @@ export interface GuardDeps {
   peerUid?: (address: string, peerPort: number, serverPort: number, serverAddress?: string) => number | undefined;
   /** Address the server is bound to (undefined or wildcard: any loopback). */
   serverAddress?: string;
-  /** Test override; live images always require a bearer token. */
+  /** Require a bearer even from an allowed virtual host or a local peer. */
   requireBearerToken?: boolean;
 }
 
@@ -144,6 +147,15 @@ function sameUserLoopback(deps: GuardDeps, address: string | undefined, peerPort
   }
 }
 
+export function matchesConsoleBearer(auth: string | undefined, token: string, previousToken?: string): boolean {
+  if (auth === undefined) return false;
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  const actual = digest(auth);
+  const currentMatches = timingSafeEqual(actual, digest(`Bearer ${token}`));
+  const previousMatches = previousToken !== undefined && timingSafeEqual(actual, digest(`Bearer ${previousToken}`));
+  return currentMatches || previousMatches;
+}
+
 export async function consoleGuard(deps: GuardDeps, c: Context, next: Next): Promise<Response | void> {
   const hostOk = allowedHost(c.req.header("Host"), deps.port, deps.allowedHosts);
   const vhostOk = hostOk && vhostAllowed(c.req.header("Host"), deps.allowedHosts);
@@ -151,14 +163,14 @@ export async function consoleGuard(deps: GuardDeps, c: Context, next: Next): Pro
     throw new HttpError(403, "rejected: Host header is not loopback");
   }
   const auth = c.req.header("Authorization");
-  const bearerOk = auth === `Bearer ${deps.token}`;
+  const bearerOk = matchesConsoleBearer(auth, deps.token, deps.previousToken);
   // serve.ts stamps the Bun peer address onto the raw request before handing
   // it to Hono. When bound to 127.0.0.1 this always matches, which is the
   // intended default trust model, now narrowed to peers running as our own
   // uid; other local accounts need the token. Live images always need it.
   const raw = c.req.raw as unknown as { __remoteAddress?: string; __remotePort?: number };
   const remoteAddress = deps.peerAddress ?? raw.__remoteAddress;
-  const requireBearerToken = isAisLive() || deps.requireBearerToken === true;
+  const requireBearerToken = deps.requireBearerToken === true || isAisLive();
   const localOk =
     bearerOk ||
     (!requireBearerToken &&

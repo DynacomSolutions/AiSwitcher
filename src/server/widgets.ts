@@ -810,7 +810,7 @@ export function parseWidgetsLinkBase(raw: string | undefined): { base?: string; 
 /** Request handler of the separate read-only widgets listener. It serves
  * `GET`/`HEAD` on the widget routes and the health route only. No auth and no
  * CORS headers: see docs/agents/console-web.md. */
-export async function widgetsListenerFetch(service: WidgetService, req: Request, allowedHosts: ReadonlySet<string> = new Set()): Promise<Response> {
+export async function widgetsListenerFetch(service: WidgetService, req: Request, allowedHosts: ReadonlySet<string> = new Set(), portable = false): Promise<Response> {
   if (!widgetsHostAllowed(req.headers.get("host"), allowedHosts)) return Response.json({ error: "host not allowed" }, { status: 403 });
   const pathname = new URL(req.url).pathname;
   const isWidgetRoute = pathname === "/api/widgets" || pathname === "/api/widgets-health" || /^\/api\/widgets\/[^/]+$/.test(pathname);
@@ -821,6 +821,7 @@ export async function widgetsListenerFetch(service: WidgetService, req: Request,
   let response: Response;
   if (pathname === "/api/widgets-health") response = Response.json({ ok: true });
   else if (pathname === "/api/widgets") response = Response.json(service.list());
+  else if (portable) response = Response.json({ error: "this panel is unavailable on the portable console" }, { status: 503 });
   else {
     let id = pathname.slice("/api/widgets/".length);
     try {

@@ -30,6 +30,9 @@ At 03:47 ICT on 6 December 2026 (20:47 GMT on 5 December), the system resolver a
 | Primary edge | The DaemonSet runs one edge pod on each of the six Linux nodes. The edge Service sets `externalTrafficPolicy: Local`. Traffic addressed to a node reaches its local edge pod and preserves the client source address. |
 | Console backend | The edge routes to the backend Service by Host and HTTPRoute. A ClusterIP Service with default routing can reach any ready endpoint across the pod network. An ingress node can serve console requests even when it has no console pod. Keep the console Service settings at their defaults. Forbid `internalTrafficPolicy: Local` and `trafficDistribution: PreferClose`. |
 
+On 6 December 2026, the orchestrator verified the live console Service.
+Its type was `ClusterIP`, its `internalTrafficPolicy` was `Cluster`, and `trafficDistribution` was unset.
+
 Round-robin DNS gives no health check, so a client that selects a failed node needs to retry a safe read at another address.
 A second edge runs on four of the six Linux nodes.
 
@@ -136,7 +139,13 @@ Count each HTTP method and route template once. Query strings, provider examples
 
 ## Host filesystem access
 
-The paths below use the effective local home. `AIS_HOST_HOME` also translates stored host paths in `identities/match.ts`. A registry path or DTO field can describe a remote file without opening it. Keep this distinction in HA mode.
+The paths below use the effective local home. `AIS_HOST_HOME` also translates stored host paths in `identities/match.ts`.
+A registry path or DTO field can describe a remote file without opening it.
+
+Set `AIS_HOST_HOME` to the old home prefix when the registry contains absolute paths from that home.
+`credentialRowPath` uses the prefix to form store row paths without a host mount.
+For an unmapped path, the Z.ai key route returns HTTP 500.
+Retirement reports warnings if it cannot locate a Pi copy or form the retirement marker path.
 
 | Mounted tree | Host operations tied to the mount |
 | --- | --- |
@@ -157,7 +166,7 @@ The paths below use the effective local home. `AIS_HOST_HOME` also translates st
 | `serve.ts` → `spend-guard.ts` | Reads `~/.ais/config/spend-guard.json`, provider mappings and cached account state through `src/spend/`. Updates `~/.ais/cache/spend-guard.json`. `processes.ts` reads local procfs for the breach action. The console agent count uses a different path. |
 | `serve.ts` → `identities/pool/scheduler.ts` and adapters | Reads local pool registries, member limits and credentials. Swaps the active credential copy and writes registry active state and per-tool swap ledgers under `~/.ais/state/`. `claude-swap-auto.ts` exposes scheduler status. CLI and launch-time swaps also exist. |
 | `serve.ts` → `gateway-ensure.ts` | Runs at start, every ten minutes and after relevant writes. `defaultCandidates` reads local wrapped registries and member grants and revocation markers. Gemini reads its local registry views and member files. `cli/gateway/apps.ts` and `kube-secret.ts` handle provisioning and delivery. Delivery can write legacy secrets and Codex homes. The SubQ gateway branch reads DB rows. |
-| `serve.ts` → `gemini-registry-migrate.ts` | Checks Gemini logins and mutates the gateway registry through version-checked store writes. Run as a migration job during rollout. |
+| `serve.ts` → `gemini-registry-migrate.ts` | Checks Gemini logins and writes the gateway registry with a version check. See the startup gate for `registry_migration_pending` and the operator step. |
 | `serve.ts` → `workers.ts` → `cli/usage/` | `warmUsageCaches` queues stale breakdown markers even in external collector mode. Internal mode also schedules snapshot, breakdown and rollup workers. A separate collector polls transcript databases and creates `~/.ais/cache/usage/collector.external`. |
 | `serve.ts` → `identities/model-price-source.ts` | Hydrates and replaces `~/.ais/cache/model-prices.json` or the explicit cache path. Refreshes on an interval. Publish one validated snapshot for portable readers. |
 | `serve.ts` → `reset-expiry-push.ts`, `web-push.ts`, `push-state.ts` | Expiry ticks call the host limits scan when subscriptions exist. The pool tick uses gateway review. Local mode uses `push-vapid.json`, `push-subscriptions.json`, `reset-expiry-push.json` and `pool-threshold-push.json` under the push or web state directory. Gateway mode uses encrypted store rows. Explicit file paths force local mode. |
@@ -199,6 +208,17 @@ Make console mode explicit. In HA mode use a pod-local home, packaged static ass
 
 ### Console authentication
 
+`AIS_CONSOLE_HA=1` enables portable mode. The default is the local console.
+Set `AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` explicitly.
+Set `AIS_CONSOLE_TOKEN` to the token that ingress injects.
+During rotation, set `AIS_CONSOLE_PREVIOUS_TOKEN` to accept the preceding version.
+Use at least 32 characters for each token.
+The portable readiness probe renders the authenticated status response and checks a read from the gateway store.
+During development of the portable API, a route is available only after its shared data sources are connected.
+Keep HA disabled in production until the portable API and canary checks are complete.
+The pricing snapshot change in PR 1332 must add `GET /api/pricing` to the `consoleHaRoute` allowlist.
+Part 2 of the console code changes must add its hostless readers to the same allowlist.
+
 The API guard first checks the Host header. It then accepts a valid bearer, a same-UID loopback peer or an allowed virtual host (`vhostOk`).
 A reverse proxy with a Host in `AIS_WEB_ALLOWED_HOSTS` can use that last check for access.
 A shared secret changes no access checks unless HA mode sets `requireBearerToken` and the trusted ingress injects the bearer.
@@ -206,10 +226,18 @@ A shared secret changes no access checks unless HA mode sets `requireBearerToken
 Use one versioned console bearer secret from Cloudwarden. Inject it read-only into the replicas and trusted ingress. Keep the existing ingress authentication. Strip caller-supplied internal credentials before injecting the bearer.
 Keep the Host check and require `X-AIS-Console: 1` on API writes.
 Keep console, internal service, gateway admin and store credentials separate.
+Require at least 32 characters in `AIS_CONSOLE_TOKEN` at HA startup.
 Accept the current and previous console token during rotation. Deploy both versions to all verifiers before issuers switch. Remove the previous version after client migration.
 
-`/browser/authorize`, `/auth/callback`, `/api/ready` and `/metrics` bypass the API guard.
-Preserve browser authorisation and CSRF checks, and the callback Host and OAuth state checks.
+These routes run outside the normal API guard in HA mode.
+
+- `/api/health` reports process liveness. Live images apply the console guard.
+- `/metrics` serves process metrics and skips the host favourites snapshot.
+- `/api/ready` checks the shared store through the portable status route. During drain it returns HTTP 503 with `draining: true` while accepted requests finish.
+- `/auth/callback` checks Host and the OAuth state parameter. The portable process has no local flow owner to complete sign-in.
+- `/browser/authorize` returns HTTP 503 until the portable browser authorisation reader is ready. Keep the CSRF checks when this route is enabled.
+- The SPA wildcard serves configured image assets and the shell for browser routes outside the API.
+
 Restrict probes and metrics to their required network paths. Preserve the separate widgets listener policy.
 
 Today, `serve.ts` generates a token at each boot and uses `state.ts` to write it to `server.json` in managed mode.
@@ -221,11 +249,16 @@ Test the browser, TUI and widgets on the canary before switching. Keep the old c
 
 ### Login and host requests
 
-Use one allowlisted dispatch table with method and path, plus widget panel ID where necessary. Validate the console request before dispatch. Access `ais-host` through a private ClusterIP with an ingress NetworkPolicy. Enforce service authentication and the mutation guard on the host service. Forward only required headers. For host service connection failure, return HTTP 503 with code `host_unavailable` and message `This action needs the host service. The host service is unavailable.`
+Use one allowlisted dispatch table with method and path, plus widget panel ID where necessary. Validate the console request before dispatch. Access `ais-host` through a private ClusterIP with an ingress NetworkPolicy. Enforce service authentication and the mutation guard on the host service. Forward only required headers. Pass through the host response body when the host returns HTTP 503.
+For a read that loses its connection or times out, return HTTP 503 with code `host_unavailable`.
+For a dispatched write that loses its connection or times out, return HTTP 504 with code `outcome_unknown`.
 
 Verify uncertain host results before retrying. Keep portable readiness green during a host outage.
 
 PR 1 implements host dispatch and leaves it disabled by default.
+Set `AIS_CONSOLE_HOST_DISPATCH=1` and `AIS_CONSOLE_HOST_URL` on the canary to enable it.
+Set `AIS_CONSOLE_HOST_URL` and `AIS_CONSOLE_HOST_TOKEN` on the host service as well.
+The host accepts this bearer only on the five interim routes and checks the mutation header on writes.
 PR 2 enables it on the canary after staging the private host service.
 This includes the two provisioning writes and the three status or check requests marked in the portable inventory.
 The pool member and SubQ key writes currently call `deps.gatewayEnsure?.trigger`. Without an ensurer, that call does nothing.
@@ -269,6 +302,11 @@ The existing opt-outs describe current behaviour. The HA mode gate applies even 
 | `warmUsageCaches` | `AIS_USAGE_COLLECTOR_MODE=external` stops the sampler. Boot still queues stale breakdown markers. | Keep the collector under its existing supervisor. Disable sampler and marker writes on portable replicas. |
 | `gatewayEnsure.start` | No dedicated opt-out | Keep one host ensurer in PR 1. Move to a single worker with a durable delivery record after Plan M. |
 
+In HA mode, a Gemini add returns 503 `registry_migration_pending` if the store has a Gemini login but no Gemini registry row.
+The store records each Gemini pool member as a login. If there are no Gemini logins, the first add creates the registry row.
+To clear `registry_migration_pending`, start `ais web` on the registry host with `AIS_CONSOLE_HA=0` and the same gateway store settings.
+Startup runs the migration. Retry the HA add after the migration creates the row.
+
 Three ensurers each scan and attempt provisioning at boot and every ten minutes. Their queues and delivery state are process-local.
 Three current limits warm-ups each run the host limits scan and gateway merge. Replace them with bounded, portable readiness checks.
 With SSE clients on all three replicas, `ConsoleEvents` polls once per replica and can triple upstream reads.
@@ -300,13 +338,14 @@ The cluster uses Kustomize under `ais/k8s/`. Make the following changes in the c
 2. In PR 2, stage `console-host-service.yaml` against the existing pod after it can verify internal requests. Keep the host mounts there. When you replace this backend, stop the previous host writer before starting its replacement.
 3. Add `console-ha-deployment.yaml` and `console-ha-service.yaml` with unique selectors. Pin the image in `kustomization.yaml` through the existing release process. Keep the canary image pin independent of the old deployment.
 4. Use required node affinity to select Linux nodes and exclude the Mac virtual-kubelet node. Set `topologySpreadConstraints` with `topologyKey: kubernetes.io/hostname`, `maxSkew: 1` and `whenUnsatisfiable: DoNotSchedule`. Spread three replicas across the eligible Linux nodes. Verify capacity for a surge pod. Set `RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1` and `minReadySeconds`.
-5. Remove the node pin and all ten hostPath volumes from HA. Remove the host home mapping, host Bun cache and host scan settings. Set portable mode, an image asset path and explicit shared configuration. Keep gateway admin, store and archive access, including object and encryption credentials. Inject the versioned console secret. Keep the widgets port and links. Add a private `emptyDir` only if scratch requires it.
+5. Remove the node pin and all ten hostPath volumes from HA. Remove the host Bun cache and host scan settings. Keep the `AIS_HOST_HOME` prefix if stored registry paths need it. Set portable mode, an image asset path and explicit shared configuration. Keep gateway admin, store and archive access, including object and encryption credentials. Inject the versioned console secret. Keep the widgets port and links. Add a private `emptyDir` only if scratch requires it.
 6. Update `rbac.yaml`, `headlamp-rbac.yaml` and NetworkPolicy. Give HA only the agent metadata list permission. Check existing service account bindings outside the AIS Kustomization. Keep delivery privileges with the host owner. Allow only the HA identity and required monitoring to access the host service. Move widgets proxy access with the widgets endpoint.
 7. Add a PodDisruptionBudget for the HA selector with `minAvailable: 2`. Confirm that a node drain leaves two ready endpoints. Include the new manifests in `kustomization.yaml`.
 8. Set startup, readiness and liveness probes. Use `/api/ready` for readiness and validate portable bootstrap there. Keep liveness independent of database and host availability. Stage a private canary in `httproutes.yaml`. Enable host dispatch on the canary after the private host service is ready. Test the SPA, an authenticated portable API call and widgets through their client paths.
 9. Verify that the gate skips all eight starters on all three replicas. Check interim owner dispatch and three Ready endpoints on distinct Linux nodes. Pass these checks before switching any console or dashboard route. Keep gateway routes on their existing backend.
 10. Keep the old console service as the rollback backend until acceptance. Restore its route weights or backend references on rollback. Keep images and schemas compatible across deployments. Retain one host owner for files and logins.
 11. Scrape HA by pod or endpoint. Keep host metrics on the host scrape. Update readiness and outage alerts before removing the old scrape target. Verify continuous collection in VictoriaMetrics.
+12. In the cluster rollout PR, disable router retries for writes. Verify one dispatch per write during a drain response or connection failure.
 
 On SIGTERM, fail readiness, stop new work and close SSE streams. Let accepted requests and response bodies finish.
 Use the lifecycle tracking in `serve.ts` and `lifecycle.ts`.
@@ -335,7 +374,7 @@ A node failure can break an open connection. Keep the service available so clien
 - In the chart PR, check the current and rendered console Service policies. Verify that the HA Service keeps the default cross-node routing policy.
 - Send a live canary request to ingress on a healthy node without a console pod. Record an HTTP 200 from a console pod on another node before cutover.
 - Reproduce the single-node outage in the canary under read load. Show three distinct nodes before the fault and two ready endpoints during it. Confirm console, widgets and gateway traffic, and check alerts.
-- Stop the host service in the test. Verify scoped 503 errors and continued portable traffic. Restore the service and verify writes, backup recovery and a complete login.
+- Stop the host service in the test. Verify scoped 503 and 504 errors and continued portable traffic. Restore the service and verify writes, backup recovery and a complete login.
 - Kill a leased worker at each claim, side-effect and commit boundary. Verify bounded takeover, stale-owner rejection and the provider reconciliation rules.
 - Save rendered manifests, pod placement, EndpointSlice changes, request and reconnect results, and metrics covering the cutover. Compare the pre-cutover and post-cutover error rates.
 
