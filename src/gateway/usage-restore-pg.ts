@@ -1,22 +1,27 @@
 import type { SQL } from "bun";
 import { estimateCostWarn, type UsageCounts } from "./usage.ts";
 import { matchKimiStep, MAX_KIMI_STEP_MS, type KimiStep } from "./transcripts/kimi-usage.ts";
+import { ObjectStoreError } from "./transcripts/object-store.ts";
+import { SealError } from "./transcripts/seal.ts";
 
 const START = Date.parse("2026-12-02T00:00:00+07:00");
-const SUBQ_END = Date.parse("2026-12-06T00:00:00+07:00");
 const END = Date.parse("2026-12-07T00:00:00+07:00");
 const DAY = 86_400_000;
 const SLICE = 900_000;
 const ROW_LIMIT = 4_096;
 const LEASE = 7_410_156;
-const PROVIDERS = ["kimi", "subq"] as const;
-type Provider = typeof PROVIDERS[number];
+const MAX_FAILURES = 5;
+const FIRST_RETRY_MS = 2_000;
+const MAX_RETRY_MS = 300_000;
+
+export function usageRestoreMode(value: string | undefined): "apply" | "dry-run" | undefined {
+  return value === "apply" || value === "dry-run" ? value : undefined;
+}
 
 interface Row {
   candidate: boolean;
   ts: string;
   app: string;
-  provider: Provider;
   session_key: string | null;
   client: string | null;
   model: string | null;
@@ -38,11 +43,38 @@ function add(target: Counters, counts: Counters): void {
 }
 
 interface Summary { matched: number; unmatched: number; before: Counters; after: Counters }
-type Totals = Record<Provider, Summary>;
+type Totals = { kimi: Summary };
 const emptySummary = (): Summary => ({ matched: 0, unmatched: 0, before: zero(), after: zero() });
-const empty = (): Totals => ({ kimi: emptySummary(), subq: emptySummary() });
+const empty = (): Totals => ({ kimi: emptySummary() });
 interface State { cursor: number; totals: Totals }
-interface Change { ts: string; app: string; provider: Provider; session_key: string; counts: UsageCounts; cost: number | null }
+interface Change { ts: string; app: string; provider: "kimi"; session_key: string; counts: UsageCounts; cost: number | null }
+interface Window { from: number; until: number }
+interface Failure { errorClass: string; message: string }
+interface Retry { window?: Window; failures: number; at: number; failure: Failure }
+
+class DuplicateLedgerKey extends Error {}
+class RowLimitExceeded extends Error {}
+class LedgerRowsChanged extends Error {}
+class CheckpointUnavailable extends Error {}
+
+function describeFailure(error: unknown, stage: string): Failure {
+  // Driver messages can include row values, object names or connection details.
+  if (error instanceof DuplicateLedgerKey) return { errorClass: "DuplicateLedgerKey", message: "More than one ledger row has the candidate key." };
+  if (error instanceof RowLimitExceeded) return { errorClass: "RowLimitExceeded", message: "The minimum window exceeds the ledger row limit." };
+  if (error instanceof LedgerRowsChanged) return { errorClass: "LedgerRowsChanged", message: "Ledger rows changed during the match." };
+  if (error instanceof CheckpointUnavailable) return { errorClass: "CheckpointUnavailable", message: "The restore could not claim the checkpoint." };
+  if (error instanceof ObjectStoreError) return { errorClass: "ObjectStoreError", message: "The archive object read failed." };
+  if (error instanceof SealError) return { errorClass: "SealError", message: "The archive part could not be decrypted." };
+  const dbError = error as { code?: unknown; errno?: unknown } | null | undefined;
+  const sqlState = dbError?.errno ?? dbError?.code;
+  if (sqlState === "23505") return { errorClass: "UniqueViolation", message: "A restore key violates a uniqueness constraint." };
+  if (sqlState === "57014") return { errorClass: "QueryCancelled", message: "PostgreSQL cancelled the restore statement." };
+  if (sqlState === "55P03") return { errorClass: "LockUnavailable", message: "The restore statement could not acquire a lock." };
+  if (sqlState === "57P01" || sqlState === "ERR_POSTGRES_CONNECTION_CLOSED") {
+    return { errorClass: "DatabaseConnectionClosed", message: "The restore database connection closed." };
+  }
+  return { errorClass: "RestoreError", message: `The restore ${stage} failed.` };
+}
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 const at = (row: Row): number => Date.parse(row.ts);
@@ -50,7 +82,9 @@ const request = (row: Row) => ({ end: at(row), latency: row.latency_ms });
 
 export class UsageRestore {
   private preview: State = { cursor: START, totals: empty() };
-  private reportedPartial = false;
+  private reportedThrough = START;
+  private retry?: Retry;
+  private checkpointRetry?: Retry;
   private readonly cache = new Map<string, { steps: KimiStep[] | undefined; expiresAt: number }>();
 
   constructor(
@@ -58,6 +92,7 @@ export class UsageRestore {
     private readonly archive: { steps(session: string): Promise<KimiStep[] | undefined> },
     private readonly dryRun: boolean,
     private readonly log: (line: string) => void,
+    private readonly clock = performance.now.bind(performance),
   ) {}
 
   private async steps(session: string): Promise<KimiStep[] | undefined> {
@@ -72,39 +107,95 @@ export class UsageRestore {
 
   /** Process at most one short window. The caller runs this on the gateway leader, away from the request path. */
   async tick(now: Date, canWrite = () => true): Promise<boolean> {
-    const state = this.dryRun ? this.preview : await this.readState();
+    if (this.clock() < Math.max(this.retry?.at ?? 0, this.checkpointRetry?.at ?? 0)) return true;
+    let state: State;
+    try {
+      state = this.dryRun ? this.preview : await this.readState();
+      this.checkpointRetry = undefined;
+    } catch (error) {
+      this.checkpointRetry = this.recordFailure(this.checkpointRetry, error, "checkpoint read");
+      return true;
+    }
     const { cursor } = state;
     if (cursor >= END) return false;
     const dayStart = START + Math.floor((cursor - START) / DAY) * DAY;
-    let until = Math.min(cursor + SLICE, dayStart + DAY);
+    if (this.retry?.window?.from !== cursor) this.retry = undefined;
+    const window = { from: cursor, until: this.retry?.window?.until ?? Math.min(cursor + SLICE, dayStart + DAY) };
     // Leave time for the gateway buffer and the transcript shipper to commit their last records.
-    if (until > now.getTime() - 900_000) {
-      if (!this.reportedPartial && cursor > dayStart) {
+    if (window.until > now.getTime() - SLICE) {
+      if (cursor > Math.max(dayStart, this.reportedThrough)) {
         this.logDay(dayStart, state.totals, true);
-        this.reportedPartial = true;
+        this.reportedThrough = cursor;
       }
       return true;
     }
-    let rows = await this.rows(cursor, until);
-    while (rows.length > ROW_LIMIT) {
-      if (until - cursor <= 1_000) throw new Error("restore query exceeded its row limit");
-      until = cursor + Math.floor((until - cursor) / 2);
-      rows = await this.rows(cursor, until);
+    if (this.retry && this.retry.failures >= MAX_FAILURES) return this.quarantine(state, dayStart, window, canWrite);
+    try {
+      const pending = await this.restoreWindow(state, dayStart, window, canWrite);
+      if (pending === undefined) return true;
+      this.retry = undefined;
+      return pending;
+    } catch (error) {
+      const previous = this.retry?.window?.until === window.until ? this.retry : undefined;
+      this.retry = this.recordFailure(previous, error, "window", window);
+      if (this.retry.failures >= MAX_FAILURES) return this.quarantine(state, dayStart, window, canWrite);
+      return true;
     }
+  }
+
+  private recordFailure(previous: Retry | undefined, error: unknown, stage: string, window?: Window, preserveFailure = false): Retry {
+    const failures = (previous?.failures ?? 0) + 1;
+    const delay = Math.min(MAX_RETRY_MS, FIRST_RETRY_MS * 2 ** (failures - 1));
+    const failure = describeFailure(error, stage);
+    this.log(JSON.stringify({ event: "usage_restore_20261206_retry", ...this.logWindow(window), failures, retryInMs: delay, ...failure }));
+    return { window, failures, at: this.clock() + delay, failure: preserveFailure && previous ? previous.failure : failure };
+  }
+
+  private logWindow(window?: Window): object {
+    return window ? { from: iso(window.from), until: iso(window.until) } : {};
+  }
+
+  private async quarantine(state: State, dayStart: number, window: Window, canWrite: () => boolean): Promise<boolean> {
+    const retry = this.retry!;
+    const { from, until } = window;
+    const dayEnds = (until - START) % DAY === 0;
+    const next = { cursor: until, totals: dayEnds ? empty() : state.totals };
+    if (!canWrite()) return true;
+    try {
+      if (this.dryRun) this.preview = next;
+      else if (!await this.write(from, next, [], retry.failure)) throw new CheckpointUnavailable();
+    } catch (error) {
+      this.retry = this.recordFailure(retry, error, "quarantine write", window, true);
+      return true;
+    }
+    this.log(JSON.stringify({ event: "usage_restore_20261206_quarantined", dryRun: this.dryRun, ...this.logWindow(window), ...retry.failure }));
+    this.retry = undefined;
+    if (dayEnds) this.logDay(dayStart, state.totals, false);
+    return until < END;
+  }
+
+  private async restoreWindow(state: State, dayStart: number, window: Window, canWrite: () => boolean): Promise<boolean | undefined> {
+    let rows = await this.rows(window.from, window.until);
+    while (rows.length > ROW_LIMIT) {
+      if (window.until - window.from <= 1_000) throw new RowLimitExceeded();
+      window.until = window.from + Math.floor((window.until - window.from) / 2);
+      rows = await this.rows(window.from, window.until);
+    }
+    const { from, until } = window;
     const totals = structuredClone(state.totals);
     const sessions = new Map<string, Row[]>();
     for (const row of rows) {
-      if (row.provider !== "kimi" || !row.session_key) continue;
+      if (!row.session_key) continue;
       const list = sessions.get(row.session_key) ?? [];
       list.push(row);
       sessions.set(row.session_key, list);
     }
     const changes: Change[] = [];
     for (const row of rows) {
-      if (!canWrite()) return true;
+      if (!canWrite()) return undefined;
       if (!row.candidate) continue;
       const before = fromRow(row);
-      const summary = totals[row.provider];
+      const summary = totals.kimi;
       add(summary.before, before);
       const counts = await this.match(row, sessions);
       if (!counts || !row.session_key) {
@@ -114,33 +205,28 @@ export class UsageRestore {
       }
       summary.matched += 1;
       add(summary.after, { ...counts, reasoningTokens: counts.reasoningTokens ?? 0 });
-      const cost = this.dryRun ? null : estimateCostWarn(row.provider, { ...counts, ...(row.model ? { model: row.model } : {}) }, this.log) ?? null;
-      changes.push({ ts: row.ts, app: row.app, provider: row.provider, session_key: row.session_key, counts, cost });
+      const cost = this.dryRun ? null : estimateCostWarn("kimi", { ...counts, ...(row.model ? { model: row.model } : {}) }, this.log) ?? null;
+      changes.push({ ts: row.ts, app: row.app, provider: "kimi", session_key: row.session_key, counts, cost });
     }
     const dayEnds = (until - START) % DAY === 0;
     const next = { cursor: until, totals: dayEnds ? empty() : totals };
     if (this.dryRun) this.preview = next;
-    else if (!canWrite() || !await this.write(cursor, next, changes)) return true;
-    if (dayEnds) {
-      this.logDay(dayStart, totals, false);
-      this.reportedPartial = false;
-    }
+    else if (!canWrite() || !await this.write(from, next, changes)) return undefined;
+    if (dayEnds) this.logDay(dayStart, totals, false);
     return until < END;
   }
 
   private logDay(start: number, totals: Totals, partial: boolean): void {
     const day = iso(start + 25_200_000).slice(0, 10);
-    for (const provider of PROVIDERS) {
-      if (provider === "subq" && start >= SUBQ_END) continue;
-      this.log(JSON.stringify({ event: "usage_restore_20261206", provider, day, dryRun: this.dryRun, partial, ...totals[provider] }));
-    }
+    this.log(JSON.stringify({ event: "usage_restore_20261206", provider: "kimi", day, dryRun: this.dryRun, partial, ...totals.kimi }));
   }
 
   private async match(row: Row, sessions: Map<string, Row[]>): Promise<UsageCounts | undefined> {
-    // SubQ's OpenCode session database is outside the transcript archive. File uploads and failed calls have no proved step.
-    if (row.provider !== "kimi" || (row.client !== "openai" && row.client !== "kimi-code-cli") || row.status !== "ok" || row.route_kind !== "model" || !row.model || !row.session_key) return undefined;
+    if (!row.session_key) return undefined;
     const peers = sessions.get(row.session_key)!;
-    if (peers.filter((peer) => peer.ts === row.ts && peer.app === row.app).length !== 1) return undefined;
+    if (peers.filter((peer) => peer.ts === row.ts && peer.app === row.app).length !== 1) throw new DuplicateLedgerKey();
+    // File uploads and failed calls have no proved step.
+    if ((row.client !== "openai" && row.client !== "kimi-code-cli") || row.status !== "ok" || row.route_kind !== "model" || !row.model) return undefined;
     const steps = await this.steps(row.session_key);
     if (!steps) return undefined;
     return matchKimiStep(request(row), steps, peers.filter((peer) => peer.route_kind === "model" || peer.route_kind === null).map(request));
@@ -154,16 +240,14 @@ export class UsageRestore {
   private async rows(from: number, until: number): Promise<Row[]> {
     const margin = MAX_KIMI_STEP_MS + 1_000;
     return await this.sql.begin(async (tx) => {
+      await tx`SET TRANSACTION READ ONLY`;
       await tx`SET LOCAL statement_timeout = '2s'`;
       return tx<Row[]>`
         WITH batch AS MATERIALIZED (
           SELECT *, true AS candidate FROM gateway_usage
           WHERE ts >= ${iso(from)}::timestamptz AND ts < ${iso(until)}::timestamptz
-            AND route_kind = 'model' AND input_tokens = 0
-            AND (
-              (provider = 'subq' AND ts < ${iso(SUBQ_END)}::timestamptz)
-              OR (provider = 'kimi' AND output_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0)
-            )
+            AND provider = 'kimi' AND route_kind = 'model' AND input_tokens = 0
+            AND output_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND coalesce(reasoning_tokens, 0) = 0
           LIMIT ${ROW_LIMIT + 1}
         ), peers AS (
           SELECT g.*, false AS candidate FROM gateway_usage g
@@ -172,17 +256,17 @@ export class UsageRestore {
             AND (g.ts >= ${iso(from)}::timestamptz AND g.ts < ${iso(until)}::timestamptz AND g.route_kind = 'model'
                  AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
                  AND coalesce(g.reasoning_tokens, 0) = 0) IS NOT TRUE
-            AND g.session_key IN (SELECT session_key FROM batch WHERE provider = 'kimi')
+            AND g.session_key IN (SELECT session_key FROM batch)
           LIMIT ${ROW_LIMIT + 1}
         )
-        SELECT candidate, ts::text, app, provider, session_key, client, model, status, route_kind, latency_ms,
+        SELECT candidate, ts::text, app, session_key, client, model, status, route_kind, latency_ms,
           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens
         FROM (SELECT * FROM batch UNION ALL SELECT * FROM peers) AS rows
         LIMIT ${ROW_LIMIT + 1}`;
     });
   }
 
-  private async write(expected: number, next: State, changes: Change[]): Promise<boolean> {
+  private async write(expected: number, next: State, changes: Change[], quarantine?: Failure): Promise<boolean> {
     return await this.sql.begin(async (tx) => {
       await tx`SET LOCAL statement_timeout = '2s'`;
       await tx`SET LOCAL lock_timeout = '250ms'`;
@@ -190,6 +274,10 @@ export class UsageRestore {
       if (!lease?.got) return false;
       const [state] = await tx`SELECT cursor_at FROM gateway_usage_restore_state_20261206`;
       if ((state ? new Date(state.cursor_at).getTime() : START) !== expected) return false;
+      if (quarantine) {
+        await tx`INSERT INTO gateway_usage_restore_quarantine_20261206 (from_at, until_at, error_class)
+          VALUES (${iso(expected)}::timestamptz, ${iso(next.cursor)}::timestamptz, ${quarantine.errorClass})`;
+      }
       if (changes.length > 0) {
         const values = changes.map(({ counts, ...change }) => ({ ...change, ...counts }));
         const changed = await tx`
@@ -218,7 +306,7 @@ export class UsageRestore {
             AND g.input_tokens = 0 AND g.output_tokens = 0 AND g.cache_read_tokens = 0 AND g.cache_write_tokens = 0
             AND coalesce(g.reasoning_tokens, 0) = 0
           RETURNING 1`;
-        if (changed.length !== changes.length) throw new Error("restore ledger rows changed during the match");
+        if (changed.length !== changes.length) throw new LedgerRowsChanged();
         const oldest = iso(Math.min(...changes.map((row) => Date.parse(row.ts))));
         await tx`UPDATE gateway_usage_projects_state SET rolled_through = LEAST(rolled_through, (${oldest}::timestamptz AT TIME ZONE zone)::date - 1), complete = false`;
         await tx`UPDATE gateway_usage_tools_state SET rolled_through = LEAST(rolled_through, (${oldest}::timestamptz AT TIME ZONE zone)::date - 1), complete = false`;

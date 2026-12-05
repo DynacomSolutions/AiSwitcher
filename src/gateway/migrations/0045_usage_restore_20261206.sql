@@ -18,3 +18,10 @@ CREATE TABLE IF NOT EXISTS gateway_usage_restore_state_20261206 (
   cursor_at timestamptz NOT NULL,
   totals jsonb NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gateway_usage_restore_quarantine_20261206 (
+  from_at timestamptz NOT NULL,
+  until_at timestamptz NOT NULL CHECK (until_at > from_at),
+  error_class text NOT NULL,
+  PRIMARY KEY (from_at, until_at)
+);

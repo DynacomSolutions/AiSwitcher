@@ -80,7 +80,7 @@ import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
-import { UsageRestore } from "./usage-restore-pg.ts";
+import { UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
@@ -2175,22 +2175,23 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
 
   // The one-off restore reads the archive index in the gateway database, as the project rollup does.
   let usageRestoreTimer: ReturnType<typeof setInterval> | undefined;
-  if (!hooks.openStore && process.env.AIS_GATEWAY_USAGE_RESTORE_20261206 !== "0") {
+  const restoreMode = usageRestoreMode(process.env.AIS_GATEWAY_USAGE_RESTORE_20261206);
+  if (!hooks.openStore && restoreMode) {
     const archiveEnv = { ...process.env, AIS_GATEWAY_DATABASE_URL: opts.databaseUrl };
     const archive = readerConfigFromEnv(archiveEnv);
     if (!archive) {
       console.warn(JSON.stringify({ event: "usage_restore_20261206_unavailable", missing: missingReaderSettings(archiveEnv) }));
     } else {
       const read = new KimiUsageArchive(sharedSql, new S3ObjectStore(archive.store), archive.ageIdentity);
-      const restore = new UsageRestore(sharedSql, read, process.env.AIS_GATEWAY_USAGE_RESTORE_20261206_DRY_RUN === "1", console.warn);
+      const restore = new UsageRestore(sharedSql, read, restoreMode === "dry-run", console.warn);
       const canRestore = (): boolean => warmed && !draining && (!leader || leader.isLeader());
       usageRestoreTimer = setInterval(() => {
         if (usageRestoreRun || toolsRollupRunning || !canRestore() || ledger.depth > 100) return;
         usageRestoreRun = restore.tick(now(), canRestore).then((pending) => {
           if (!pending) clearInterval(usageRestoreTimer);
         }).catch(() => {
-          // Database and archive errors can carry identifiers. Retry the same window and log no error payload.
-          console.warn(JSON.stringify({ event: "usage_restore_20261206_retry" }));
+          console.warn(JSON.stringify({ event: "usage_restore_20261206_failed", errorClass: "RestoreError", message: "The restore tick failed." }));
+          clearInterval(usageRestoreTimer);
         }).finally(() => { usageRestoreRun = undefined; });
       }, 2_000);
       usageRestoreTimer.unref?.();

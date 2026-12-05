@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import { gzipSync } from "node:zlib";
+import { readFileSync } from "node:fs";
 import { kimiSteps, matchKimiStep } from "../../src/gateway/transcripts/kimi-usage.ts";
 import { KimiUsageArchive } from "../../src/gateway/transcripts/kimi-usage-pg.ts";
 import { sha256Hex } from "../../src/gateway/transcripts/seal.ts";
-import { UsageRestore } from "../../src/gateway/usage-restore-pg.ts";
+import { UsageRestore, usageRestoreMode } from "../../src/gateway/usage-restore-pg.ts";
 import init from "../../src/gateway/migrations/0001_init.sql" with { type: "text" };
 import usageSession from "../../src/gateway/migrations/0011_usage_session.sql" with { type: "text" };
 import transcripts from "../../src/gateway/migrations/0025_transcripts.sql" with { type: "text" };
@@ -14,7 +15,7 @@ import usageReasoning from "../../src/gateway/migrations/0044_usage_reasoning_to
 import restoreSchema from "../../src/gateway/migrations/0045_usage_restore_20261206.sql" with { type: "text" };
 
 const START = Date.parse("2026-12-02T00:00:00+07:00");
-const DECEMBER_6 = Date.parse("2026-12-06T00:00:00+07:00");
+const SLICE = 15 * 60_000;
 const session = "SYNTHETIC_FIXTURE_session_a";
 const anotherSession = "SYNTHETIC_FIXTURE_session_b";
 const request = { end: START + 10_000, latency: 2_000 };
@@ -30,6 +31,12 @@ function lines(usage: unknown = oldCounts): string[] {
 }
 
 describe("Kimi usage restore matching", () => {
+  test("starts only for an explicit mode", () => {
+    expect(usageRestoreMode("apply")).toBe("apply");
+    expect(usageRestoreMode("dry-run")).toBe("dry-run");
+    for (const value of [undefined, "", "0", "1", "APPLY"]) expect(usageRestoreMode(value)).toBeUndefined();
+  });
+
   test("reads the archive's per-step counters, with uncached input kept separate", () => {
     const steps = kimiSteps(lines())!;
     expect(matchKimiStep(request, steps, [request])).toEqual(recovered);
@@ -51,71 +58,205 @@ describe("Kimi usage restore matching", () => {
 });
 
 const database = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
-test.skipIf(!database)("dry run never writes, restore backs up only the matched row, and resuming changes nothing", async () => {
+const now = new Date(START + 46 * 60_000);
+const timestamp = (ms: number): string => new Date(ms).toISOString();
+
+async function withDatabase(name: string, run: (sql: SQL) => Promise<void>): Promise<void> {
   if (!new URL(database!).pathname.includes("test")) throw new Error("the database name must contain test");
-  const schema = "usage_restore_synthetic_fixture";
-  const sql = new SQL(database!, { connection: { search_path: schema } });
+  const schema = `usage_restore_synthetic_fixture_${name}`;
+  const sql = new SQL(database!, { max: 1, connection: { search_path: schema } });
+  try {
+    await sql`CREATE SCHEMA ${sql(schema)}`;
+    try {
+      for (const migration of [init, usageSession, transcripts, encryption, usageRoute, usageReasoning, restoreSchema]) {
+        await sql.unsafe(migration).simple();
+      }
+      await sql`CREATE TABLE gateway_usage_projects_state (zone text, rolled_through date, complete boolean)`;
+      await sql`CREATE TABLE gateway_usage_tools_state (zone text, rolled_through date, complete boolean)`;
+      await sql`INSERT INTO gateway_usage_projects_state VALUES ('Asia/Bangkok', '2026-12-07', true)`;
+      await sql`INSERT INTO gateway_usage_tools_state VALUES ('Asia/Bangkok', '2026-12-07', true)`;
+      await run(sql);
+    } finally {
+      await sql`DROP SCHEMA ${sql(schema)} CASCADE`;
+    }
+  } finally {
+    await sql.close();
+  }
+}
+
+async function insertUsage(
+  sql: SQL,
+  { app, key = session, provider = "kimi", input = 0, route = "model", end = request.end }: {
+    app: string; key?: string; provider?: string; input?: number; route?: string; end?: number;
+  },
+): Promise<void> {
+  await sql`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens,
+    cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, session_key, client, route_kind)
+    VALUES (${timestamp(end)}::timestamptz, ${app}, ${provider}, 'SYNTHETIC_FIXTURE_identity',
+    'SYNTHETIC_FIXTURE_unpriced', ${input}, 0, 0, 0, 0, 'ok', 200, ${request.latency}, true, ${key}, 'openai', ${route})`;
+}
+
+interface LedgerRow {
+  app: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number | null;
+  est_cost_usd: number | null;
+}
+
+const readLedger = (sql: SQL) => sql<LedgerRow[]>`SELECT app, input_tokens::int, output_tokens::int, cache_read_tokens::int, cache_write_tokens::int,
+  reasoning_tokens::int, est_cost_usd FROM gateway_usage ORDER BY app`;
+const fixtureArchive = { steps: async () => kimiSteps(lines()) };
+
+test.skipIf(!database)("dry run reports without writes, resume does not double-apply, and the documented revert restores the ledger", () => withDatabase("revert", async (sql) => {
   const log: string[] = [];
   const objectKey = "SYNTHETIC_FIXTURE_object";
   const plain = Buffer.from(`${lines().join("\n")}\n`);
   const stored = gzipSync(plain);
   const archive = new KimiUsageArchive(sql, { get: async (key) => key === objectKey ? stored : undefined }, "");
-  const now = new Date(START + 31 * 60_000);
-  try {
-    await sql`CREATE SCHEMA IF NOT EXISTS usage_restore_synthetic_fixture`;
-    for (const migration of [init, usageSession, transcripts, encryption, usageRoute, usageReasoning, restoreSchema]) await sql.unsafe(migration).simple();
-    const [file] = await sql`INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes)
-      VALUES ('SYNTHETIC_FIXTURE_node', 'kimi', 'SYNTHETIC_FIXTURE_identity', '_', ${`SYNTHETIC_FIXTURE_work~${session}`}, 'SYNTHETIC_FIXTURE_wire', ${plain.length})
-      RETURNING id`;
-    await sql`INSERT INTO ais_transcript_part
-      (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len, object_key, encrypted)
-      VALUES (${file!.id}::bigint, 0, ${plain.length}, ${plain.length}, ${stored.length}, 2, ${sha256Hex(plain)}, ${sha256Hex(plain)}, ${plain.length}, ${objectKey}, false)`;
-    await sql`CREATE TABLE gateway_usage_projects_state (zone text, rolled_through date, complete boolean)`;
-    await sql`CREATE TABLE gateway_usage_tools_state (zone text, rolled_through date, complete boolean)`;
-    await sql`INSERT INTO gateway_usage_projects_state VALUES ('Asia/Bangkok', '2026-12-07', true)`;
-    await sql`INSERT INTO gateway_usage_tools_state VALUES ('Asia/Bangkok', '2026-12-07', true)`;
-    for (const [app, key, provider, before, route, end] of [
-      ["SYNTHETIC_FIXTURE_kimi_match", session, "kimi", 0, "model", request.end],
-      ["SYNTHETIC_FIXTURE_other_session", anotherSession, "kimi", 0, "model", request.end],
-      ["SYNTHETIC_FIXTURE_kimi_metadata", session, "kimi", 0, "side", request.end],
-      ["SYNTHETIC_FIXTURE_subq_missing_input", session, "subq", 0, "model", request.end],
-      ["SYNTHETIC_FIXTURE_subq_input_only", session, "subq", 55, "model", request.end],
-      ["SYNTHETIC_FIXTURE_subq_metadata", session, "subq", 0, "side", request.end],
-      ["SYNTHETIC_FIXTURE_subq_december_6", session, "subq", 0, "model", DECEMBER_6 + 10_000],
-    ] as const) {
-      await sql`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens,
-        cache_write_tokens, est_cost_usd, status, http_status, latency_ms, streamed, session_key, client, route_kind)
-        VALUES (${new Date(end).toISOString()}::timestamptz, ${app}, ${provider}, 'SYNTHETIC_FIXTURE_identity',
-        'SYNTHETIC_FIXTURE_unpriced', ${before}, 0, 0, 0, 0, 'ok', 200, ${request.latency}, true, ${key}, 'openai', ${route})`;
-    }
-    const report = (line: string): void => { log.push(line); };
-    const dry = new UsageRestore(sql, archive, true, report);
-    await dry.tick(now);
-    await dry.tick(now);
-    expect(await sql`SELECT * FROM gateway_usage_restore_state_20261206`).toHaveLength(0);
-    expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
-    expect(await sql`SELECT * FROM gateway_usage WHERE output_tokens <> 0`).toHaveLength(0);
-    expect(log.map((line) => JSON.parse(line))).toEqual([
-      expect.objectContaining({ provider: "kimi", matched: 1, unmatched: 1, after: { ...recovered, reasoningTokens: 0 } }),
-      expect.objectContaining({ provider: "subq", matched: 0, unmatched: 1, after: expect.objectContaining({ inputTokens: 0 }) }),
-    ]);
-    const restore = new UsageRestore(sql, archive, false, report);
+  const [file] = await sql`INSERT INTO ais_transcript_file (node, tool, identity, project_key, session_id, rel_path, shipped_bytes)
+    VALUES ('SYNTHETIC_FIXTURE_node', 'kimi', 'SYNTHETIC_FIXTURE_identity', '_', ${`SYNTHETIC_FIXTURE_work~${session}`}, 'SYNTHETIC_FIXTURE_wire', ${plain.length})
+    RETURNING id`;
+  await sql`INSERT INTO ais_transcript_part
+    (file_id, start_offset, end_offset, plain_bytes, object_bytes, lines, sha256, tail_sha256, tail_len, object_key, encrypted)
+    VALUES (${file!.id}::bigint, 0, ${plain.length}, ${plain.length}, ${stored.length}, 2, ${sha256Hex(plain)}, ${sha256Hex(plain)}, ${plain.length}, ${objectKey}, false)`;
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_kimi_match" });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_other_session", key: anotherSession });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_kimi_metadata", route: "side" });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_kimi_nonzero", input: 55, end: request.end + 10_000 });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_subq_missing_input", provider: "subq" });
+  const original = await readLedger(sql);
+  const report = (line: string): void => { log.push(line); };
+  const dry = new UsageRestore(sql, archive, true, report);
+  await dry.tick(now);
+  await dry.tick(now);
+  await dry.tick(now);
+  expect(await sql`SELECT * FROM gateway_usage_restore_state_20261206`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  expect(log.map((line) => JSON.parse(line))).toEqual([
+    expect.objectContaining({ provider: "kimi", matched: 1, unmatched: 1,
+      before: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
+      after: { ...recovered, reasoningTokens: 0 } }),
+  ]);
+  const restore = new UsageRestore(sql, archive, false, report);
+  await restore.tick(now);
+  const [state] = await sql`SELECT totals FROM gateway_usage_restore_state_20261206`;
+  expect(state?.totals.kimi).toMatchObject({ matched: 1, unmatched: 1 });
+  await new UsageRestore(sql, archive, false, report).tick(now);
+  const backup = await sql`SELECT app, output_tokens::int, est_cost_usd FROM gateway_usage_restore_backup_20261206`;
+  expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_kimi_match", output_tokens: 0, est_cost_usd: 0 }]);
+  const after = await readLedger(sql);
+  expect([...after]).toEqual(original.map((row) => row.app === "SYNTHETIC_FIXTURE_kimi_match"
+    ? { ...row, input_tokens: 40, output_tokens: 6, cache_read_tokens: 15, cache_write_tokens: 4, est_cost_usd: null }
+    : row));
+  expect((await sql`SELECT complete, rolled_through::text FROM gateway_usage_projects_state`)[0]).toEqual({ complete: false, rolled_through: "2026-12-01" });
+  expect((await sql`SELECT complete, rolled_through::text FROM gateway_usage_tools_state`)[0]).toEqual({ complete: false, rolled_through: "2026-12-01" });
+  const docs = readFileSync(new URL("../../docs/agents/gateway.md", import.meta.url), "utf8");
+  const revert = docs.split("### Kimi usage restore")[1]?.match(/```sql\n([\s\S]*?)\n```/)?.[1];
+  expect(revert).toBeDefined();
+  await sql.unsafe(revert!.replaceAll(":'from'", `'${timestamp(START)}'`).replaceAll(":'until'", `'${timestamp(START + SLICE)}'`)).simple();
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(1);
+}));
+
+test.skipIf(!database)("a populated peer in the same step window blocks an ambiguous restore", () => withDatabase("tie", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_candidate" });
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_peer", input: 55, end: request.end + 10 });
+  const original = await readLedger(sql);
+  await new UsageRestore(sql, fixtureArchive, false, () => {}).tick(now);
+  const [state] = await sql`SELECT totals FROM gateway_usage_restore_state_20261206`;
+  expect(state?.totals.kimi).toMatchObject({ matched: 0, unmatched: 1 });
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+}));
+
+test.skipIf(!database)("five duplicate-key failures quarantine the window and allow the next window to restore", () => withDatabase("duplicate", async (sql) => {
+  const duplicate = { app: "SYNTHETIC_FIXTURE_duplicate" };
+  await insertUsage(sql, duplicate);
+  await insertUsage(sql, duplicate);
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_next", end: request.end + SLICE });
+  const archive = { steps: async () => kimiSteps(lines())!.map((step) => ({
+    ...step, start: step.start + SLICE, end: step.end + SLICE,
+  })) };
+  let clock = 0;
+  const logs: Array<Record<string, unknown>> = [];
+  const restore = new UsageRestore(sql, archive, false, (line) => logs.push(JSON.parse(line)), () => clock);
+  for (const [i, delay] of [2_000, 4_000, 8_000, 16_000].entries()) {
     await restore.tick(now);
-    const [state] = await sql`SELECT totals FROM gateway_usage_restore_state_20261206`;
-    expect(state?.totals.kimi).toMatchObject({ matched: 1, unmatched: 1 });
-    await new UsageRestore(sql, archive, false, report).tick(now);
-    const backup = await sql`SELECT app, output_tokens::int, est_cost_usd FROM gateway_usage_restore_backup_20261206`;
-    expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_kimi_match", output_tokens: 0, est_cost_usd: 0 }]);
-    const after = await sql`SELECT app, input_tokens::int, output_tokens::int, est_cost_usd FROM gateway_usage WHERE output_tokens <> 0`;
-    expect([...after]).toEqual([{ app: "SYNTHETIC_FIXTURE_kimi_match", input_tokens: 40, output_tokens: 6, est_cost_usd: null }]);
-    expect((await sql`SELECT complete, rolled_through::text FROM gateway_usage_projects_state`)[0]).toEqual({ complete: false, rolled_through: "2026-12-01" });
-    expect((await sql`SELECT complete, rolled_through::text FROM gateway_usage_tools_state`)[0]).toEqual({ complete: false, rolled_through: "2026-12-01" });
-    await sql`UPDATE gateway_usage_restore_state_20261206 SET cursor_at = ${new Date(DECEMBER_6).toISOString()}::timestamptz`;
-    await restore.tick(new Date(DECEMBER_6 + 31 * 60_000));
-    const [december6] = await sql`SELECT totals FROM gateway_usage_restore_state_20261206`;
-    expect(december6?.totals.subq).toEqual(state?.totals.subq);
-  } finally {
-    await sql`DROP SCHEMA IF EXISTS usage_restore_synthetic_fixture CASCADE`;
-    await sql.close();
+    expect(logs).toHaveLength(i + 1);
+    expect(logs[i]).toMatchObject({
+      event: "usage_restore_20261206_retry", from: timestamp(START), until: timestamp(START + SLICE),
+      failures: i + 1, retryInMs: delay, errorClass: "DuplicateLedgerKey", message: expect.any(String),
+    });
+    expect(JSON.stringify(logs[i])).not.toContain(duplicate.app);
+    clock += delay - 1;
+    await restore.tick(now);
+    expect(logs).toHaveLength(i + 1);
+    clock += 1;
   }
-});
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+  await restore.tick(now);
+  expect(logs[5]).toMatchObject({ event: "usage_restore_20261206_quarantined", errorClass: "DuplicateLedgerKey" });
+  const saved = await sql`SELECT from_at, until_at, error_class FROM gateway_usage_restore_quarantine_20261206`;
+  expect([...saved]).toEqual([{ from_at: new Date(START), until_at: new Date(START + SLICE), error_class: "DuplicateLedgerKey" }]);
+  await new UsageRestore(sql, archive, false, () => {}).tick(now);
+  const [checkpoint] = await sql`SELECT cursor_at FROM gateway_usage_restore_state_20261206`;
+  expect(checkpoint?.cursor_at).toEqual(new Date(START + 2 * SLICE));
+  const backup = await sql`SELECT app FROM gateway_usage_restore_backup_20261206`;
+  expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_next" }]);
+}));
+
+test.skipIf(!database)("a database connection loss at the checkpoint rolls back the backup and update before resume", () => withDatabase("rollback", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_candidate" });
+  const original = await readLedger(sql);
+  await sql`CREATE FUNCTION reject_restore_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NOT EXISTS (SELECT FROM gateway_usage_restore_backup_20261206)
+        OR NOT EXISTS (SELECT FROM gateway_usage WHERE output_tokens = 6) THEN
+        RAISE EXCEPTION 'SYNTHETIC_FIXTURE_backup_or_update_missing';
+      END IF;
+      PERFORM pg_terminate_backend(pg_backend_pid());
+      RETURN NEW;
+    END; $$`;
+  await sql`CREATE TRIGGER reject_restore_checkpoint BEFORE INSERT ON gateway_usage_restore_state_20261206
+    FOR EACH ROW EXECUTE FUNCTION reject_restore_checkpoint()`;
+  const log: string[] = [];
+  await new UsageRestore(sql, fixtureArchive, false, (line) => log.push(line)).tick(now);
+  expect(log.at(-1)).not.toContain("SYNTHETIC_FIXTURE");
+  expect(JSON.parse(log.at(-1)!)).toMatchObject({ event: "usage_restore_20261206_retry", errorClass: "DatabaseConnectionClosed" });
+  expect(await sql`SELECT * FROM gateway_usage_restore_state_20261206`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  await sql`DROP TRIGGER reject_restore_checkpoint ON gateway_usage_restore_state_20261206`;
+  await new UsageRestore(sql, fixtureArchive, false, () => {}).tick(now);
+  const restored = await readLedger(sql);
+  expect(restored[0]).toMatchObject({ input_tokens: 40, output_tokens: 6 });
+  await new UsageRestore(sql, fixtureArchive, false, () => {}).tick(now);
+  expect([...await readLedger(sql)]).toEqual([...restored]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(1);
+}));
+
+test.skipIf(!database)("4,097 rows trigger a bisect and a window with exactly 4,096 rows completes", () => withDatabase("bisect", async (sql) => {
+  await sql`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens,
+    cache_write_tokens, status, http_status, latency_ms, streamed, route_kind)
+    SELECT ${timestamp(request.end)}::timestamptz, 'SYNTHETIC_FIXTURE_batch_' || n, 'kimi', 'SYNTHETIC_FIXTURE_identity',
+      'SYNTHETIC_FIXTURE_model', 0, 0, 0, 0, 'ok', 200, 10, true, 'model'
+    FROM generate_series(1, 4096) AS n`;
+  const last = request.end + SLICE / 2;
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_overflow", end: last });
+  const archive = { steps: async () => kimiSteps(lines())!.map((step) => ({
+    ...step, start: step.start + SLICE / 2, end: step.end + SLICE / 2,
+  })) };
+  const restore = new UsageRestore(sql, archive, false, () => {});
+  await restore.tick(now);
+  const [first] = await sql`SELECT cursor_at, totals FROM gateway_usage_restore_state_20261206`;
+  expect(first?.cursor_at).toEqual(new Date(START + SLICE / 2));
+  expect(first?.totals.kimi).toMatchObject({ matched: 0, unmatched: 4096 });
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+  await restore.tick(now);
+  const backup = await sql`SELECT app FROM gateway_usage_restore_backup_20261206`;
+  expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_overflow" }]);
+}));
