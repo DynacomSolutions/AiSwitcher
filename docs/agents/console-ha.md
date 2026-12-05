@@ -21,6 +21,18 @@ On 6 December 2026, the single node was down from 03:12 to 03:28 ICT (20:12 to 2
 The console stayed Pending, and the gateway DaemonSet continued to serve agent traffic.
 Use this outage as the acceptance case for losing one node.
 
+### DNS and ingress
+
+At 03:47 ICT on 6 December 2026 (20:47 GMT on 5 December), the system resolver and a public DNS-over-HTTPS query agreed.
+| Dependency | Current behaviour and HA requirement |
+| --- | --- |
+| DNS | The console and gateway names each have six A records, one per Linux node. The console TTL is 60 seconds. The gateway TTL is 300 seconds. If the pinned node fails, DNS still offers reachable nodes. The pod pin leaves the console with no ready backend. |
+| Primary edge | The DaemonSet runs one edge pod on each of the six Linux nodes. The edge Service sets `externalTrafficPolicy: Local`. Traffic addressed to a node reaches its local edge pod and preserves the client source address. |
+| Console backend | The edge routes to the backend Service by Host and HTTPRoute. A ClusterIP Service with default routing can reach any ready endpoint across the pod network. An ingress node can serve console requests even when it has no console pod. Keep the console Service settings at their defaults. Forbid `internalTrafficPolicy: Local` and `trafficDistribution: PreferClose`. |
+
+Round-robin DNS gives no health check, so a client that selects a failed node needs to retry a safe read at another address.
+A second edge runs on four of the six Linux nodes.
+
 ## Source and route count
 
 This inventory uses AiSwitcher main at `478b8879875fd6816d6bdda71a71704541e1f64d`. It uses the console manifests in the cluster repository under `ais/k8s/`. See the [API contract](../API.md), [console design](console-web.md) and [gateway design](gateway.md).
@@ -320,6 +332,8 @@ A node failure can break an open connection. Keep the service available so clien
 - Open SSE on each replica. Mutate through another. Verify that PR 1 detects the change on the next successful poll. Verify revision propagation in PR 3.
 - Delete an SSE client's replica. Verify that the client reconnects to another replica and gets a current snapshot.
 - Send a slow authenticated read through the client route. Drain its pod with SIGTERM and verify that the accepted response finishes. Force a pod loss and verify read retry. Verify that the router sends each write once when it receives a drain 503 or loses the connection.
+- In the chart PR, check the current and rendered console Service policies. Verify that the HA Service keeps the default cross-node routing policy.
+- Send a live canary request to ingress on a healthy node without a console pod. Record an HTTP 200 from a console pod on another node before cutover.
 - Reproduce the single-node outage in the canary under read load. Show three distinct nodes before the fault and two ready endpoints during it. Confirm console, widgets and gateway traffic, and check alerts.
 - Stop the host service in the test. Verify scoped 503 errors and continued portable traffic. Restore the service and verify writes, backup recovery and a complete login.
 - Kill a leased worker at each claim, side-effect and commit boundary. Verify bounded takeover, stale-owner rejection and the provider reconciliation rules.
