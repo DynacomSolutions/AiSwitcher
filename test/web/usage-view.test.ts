@@ -181,6 +181,7 @@ test("the sources table follows the provider, identity and model filters", () =>
   expect(filterSources(rows, state({ provider: ["openai"] }), TREE)).toHaveLength(1);
   expect(filterSources(rows, state({ pool: [identityToken("claude", "agent-pool")] }), TREE)).toHaveLength(2);
   expect(filterSources(rows, state({ model: ["opus-x"] }), TREE).map((r) => r.identity.name)).toEqual(["m2"]);
+  expect(filterSources(rows, state({ since: 7, model: ["opus-x"] }), TREE)).toEqual([rows[1]]);
 });
 
 test("the URL schema round trips every filter, and defaults leave the URL", () => {
