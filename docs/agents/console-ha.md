@@ -68,7 +68,7 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `POST /api/identities/:tool/:name/unretire` | Direct in gateway mode. Registry transition. |
 | `POST /api/gateway/identities/:tool` | Direct. Gateway store. Gemini and SubQ are instances of this route. |
 | `PUT /api/gateway/pools/:tool/:pool/members/:member` | Change. Versioned gateway registry edit. Dispatch to the host service for app provisioning until the single worker owns that job. |
-| `GET /api/events` | Change. The limits, pool and usage loaders still access host state. Use portable loaders in PR 1 and shared invalidation in PR 3. |
+| `GET /api/events` | Change. Use portable loaders in part 2 and shared invalidation when available. |
 | `GET /api/limits` | Change. Runs the host scan even with gateway admin. The merge and account enrichment also use host state. Preserve filters, raw and refresh semantics. |
 | `GET /api/pools/usage` | Change. Gateway ledger and local pool, Gemini and account readers. Replace local enrichment with shared sources. |
 | `GET /api/limits/auto-reset` | Direct. Gateway admin settings. |
@@ -111,9 +111,68 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `GET /api/widgets-health` | Direct on the separate widgets listener. Keep its narrow route and network policy. |
 | `GET /metrics` | Change. Process metrics are portable. Move the local T3 favourites snapshot reader to the host scrape. |
 
+### Portable route allowlist
+
+These GET routes pass the console bearer guard. HEAD uses the same handlers.
+A shared source failure gives HTTP 503. The console uses no host filesystem fallback.
+
+| Route | Shared source | HA behaviour |
+| --- | --- | --- |
+| `GET /api/status` | Gateway store probe | Report replica mode, archive source and uptime. |
+| `GET /api/processes` | Gateway session and request ledgers, registry rows and Kubernetes metadata | Count active agents and resolve their pools. |
+| `GET /api/browsers` | Gateway browser bindings | List redacted binding state. |
+| `GET /api/identities` | Gateway registry rows and Gemini login metadata | List identities, retirement and pool membership. |
+| `GET /api/events` | Gateway store and portable topic loaders | Check the store before streaming. Poll shared data on the existing intervals. |
+| `GET /api/limits` | Gateway limits, registry and redacted account metadata | Keep tool and account filters and raw Claude bodies. With a tool filter, `GET /api/limits?refresh=1` makes the gateway do a fresh upstream read. The console sends a GET request. |
+| `GET /api/pools/usage` | Gateway identity ledger, registry and redacted account metadata | Report current pools and both usage periods in the configured zone. |
+| `GET /api/limits/auto-reset` | Gateway settings | List settings for all providers. |
+| `GET /api/limits/:provider/auto-reset` | Gateway settings | List settings for one provider. |
+| `GET /api/limits/pools/:tool/:pool` | Gateway pool review | Read reset eligibility for one pool. |
+| `GET /api/logs/resets` | Gateway reset log | Preserve filters and cursor paging. |
+| `GET /api/gateway/usage` | Gateway application ledger | Report priced gateway usage by app. |
+| `GET /api/models` | Gateway model check | List catalogue reports. |
+| `GET /api/models/:id` | Gateway model check | Read one catalogue report. |
+| `GET /api/pricing` | Shared price snapshot, gateway catalogue and usage | Report shared prices and observed models across replicas. |
+| `GET /api/usage` | Gateway usage ledger, imported history and registry rows | Use gateway costs and registry labels. |
+| `GET /api/usage/series` | Gateway daily ledger, imported history, registries and shared prices | Build the cube with pool attribution and a content-derived ETag. Price counter evidence from the shared snapshot. |
+| `GET /api/usage/breakdown/series` | Gateway tool rollup and registry rows | Resolve pool and identity filters. Include registry inputs in the ETag. |
+| `GET /api/usage/projects` | Gateway project rollup | Report ledger costs. Return HTTP 200 with a pending state before the first rollup runs. Return HTTP 503 on a source outage. |
+| `GET /api/sessions/gateway` | Gateway session ledger | Apply the existing time and account filters. |
+| `GET /api/sessions/tree` | Transcript archive index | Use the archive on every replica. |
+| `GET /api/sessions/transcript` | Transcript archive index and object store | Keep tool normalisation and return 404 for a missing session. |
+| `GET /api/transcripts/status` | Transcript archive index | Report shipper status. |
+| `GET /api/transcripts/sessions` | Transcript archive index | List archived sessions. |
+| `GET /api/transcripts/transcript` | Transcript archive index and object store | Read the requested generation and tail. |
+| `GET /api/auth` | Gateway registry, renewal and redacted account metadata | Report stored login state. Mark host login state unavailable. |
+| `GET /api/auth/refresh` | Gateway renewal and pool registry | Report gateway renewers and mark host scheduler status unavailable. |
+| `GET /api/widgets` | Static panel catalogue | List panel names and links. |
+| `GET /api/widgets/:id` | Portable panel loaders or private host dispatch | Dispatch only Claude swap and spend guard. |
+
+The following routes use their own entry point or interim host dispatch.
+
+| Route | Source | HA behaviour |
+| --- | --- | --- |
+| `GET /api/health` | Process | Report liveness. |
+| `GET /api/ready` | Process and gateway store | Recheck the status route and refuse new work during drain. |
+| `GET /api/widgets-health` | Process | Report liveness on the widgets listener. |
+| `GET /metrics` | Process | Omit the host favourites snapshot. |
+| `GET /browser/authorize` | Gateway registry and pool rows | Check the console bearer and issue the form CSRF cookie. |
+| `POST /browser/authorize` | Gateway registry and pairing APIs | Check the bearer and form token. Validate the target again before approval. |
+| `GET /api/gateway/apps` | Host ensurer and gateway admin | Dispatch to the host owner. |
+| `GET /api/push` | Host notifier and shared push rows | Dispatch to the host owner. |
+| `PUT /api/gateway/pools/:tool/:pool/members/:member` | Host ensurer and gateway store | Dispatch to the host owner. |
+| `POST /api/auth/subq-key` | Host ensurer and gateway store | Dispatch to the host owner. |
+| `POST /api/push/reset-expiry/check` | Host notifier | Dispatch to the host owner. |
+
+Set `AIS_CONSOLE_USAGE_ZONE` to an IANA timezone on every replica. The default is `UTC`.
+Set `AIS_GATEWAY_PROXY_URL` for browser pairing. The trusted ingress supplies the console bearer on GET and POST.
+The browser carries the CSRF cookie and its form value between replicas.
+The gateway prices usage rows before the console reads them. The pricing page uses the shared snapshot.
+Before the first snapshot, usage series shows the counter observations without a cost estimate.
+
 ### Host-bound and process-bound API
 
-**19 routes.** Enable dispatch of these requests to `ais-host` during the PR 2 canary. Switch production routes after canary acceptance. A legacy host read, child process or stateful manager remains necessary for the full result.
+**19 routes.** The portable API rejects these requests. A legacy host read, child process or stateful manager remains necessary for the full result. Route host operations through the host owner in the canary, then switch production after acceptance.
 
 | Method and route | Current dependency |
 | --- | --- |
@@ -235,7 +294,7 @@ These routes run outside the normal API guard in HA mode.
 - `/metrics` serves process metrics and skips the host favourites snapshot.
 - `/api/ready` checks the shared store through the portable status route. During drain it returns HTTP 503 with `draining: true` while accepted requests finish.
 - `/auth/callback` checks Host and the OAuth state parameter. The portable process has no local flow owner to complete sign-in.
-- `/browser/authorize` returns HTTP 503 until the portable browser authorisation reader is ready. Keep the CSRF checks when this route is enabled.
+- `/browser/authorize` uses the console bearer guard and the pairing form CSRF check.
 - The SPA wildcard serves configured image assets and the shell for browser routes outside the API.
 
 Restrict probes and metrics to their required network paths. Preserve the separate widgets listener policy.
@@ -258,7 +317,7 @@ Verify uncertain host results before retrying. Keep portable readiness green dur
 PR 1 implements host dispatch and leaves it disabled by default.
 Set `AIS_CONSOLE_HOST_DISPATCH=1` and `AIS_CONSOLE_HOST_URL` on the canary to enable it.
 Set `AIS_CONSOLE_HOST_URL` and `AIS_CONSOLE_HOST_TOKEN` on the host service as well.
-The host accepts this bearer only on the five interim routes and checks the mutation header on writes.
+The host accepts this bearer on the five interim routes and two widget panels. It checks the mutation header on writes.
 PR 2 enables it on the canary after staging the private host service.
 This includes the two provisioning writes and the three status or check requests marked in the portable inventory.
 The pool member and SubQ key writes currently call `deps.gatewayEnsure?.trigger`. Without an ensurer, that call does nothing.
@@ -289,8 +348,7 @@ The stale age measures time since the catalogue report.
 A replica treats a corrupt row as missing and uses its store version to claim a refresh.
 Set the same `AIS_CONSOLE_USAGE_ZONE` on all replicas. The default is UTC.
 Set `AIS_CONSOLE_HA` before process start. It applies to the whole process and must stay fixed for its lifetime.
-HA skips the price-cache probe at import. Other pricing paths, such as usage cost, can still read that file on first use.
-Part 2 must remove those host-file reads from portable routes.
+HA skips the price-cache probe at import. Usage uses ledger prices and the shared snapshot. The local console uses its price cache.
 
 `ConsoleEvents.invalidate()` clears caches and notifies listeners in its own process.
 When a mutation on replica A changes shared data, clients on replica B see it at B's next successful poll.

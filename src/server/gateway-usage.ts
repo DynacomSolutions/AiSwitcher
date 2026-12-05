@@ -353,7 +353,7 @@ function hasDailyCostSplit(row: UsageResult): boolean {
 }
 
 /** The first instant of a "YYYY-MM-DD" day in an IANA zone (DST edge cases within the hour are ignored). */
-function zoneDayStartMs(day: string, zone: string): number {
+export function zoneDayStartMs(day: string, zone: string): number {
   const guess = Date.parse(`${day}T00:00:00Z`);
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(guess)).map((p) => [p.type, p.value]));
   const localAsUtc = Date.parse(`${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}Z`);
@@ -443,12 +443,15 @@ export function spliceHostRowsWithGateway(rows: UsageResult[], gateway: UsageRes
  * rows with no host row are added with their registry entry when one exists. An unconfigured gateway leaves the
  * payload unchanged. The tool and identity filters apply to the gateway rows as well.
  */
+type UsageRegistry = Pick<LoadedFile, "file"> & { cfg: { toolName: string } };
+
 export async function mergeGatewayUsage(
   payload: unknown,
   view: GatewayModelUsageView,
   filters: { tool?: string; identity?: string } = {},
-  loadRegistries: () => Promise<LoadedFile[]> = () => loadAll(),
+  loadRegistries: () => Promise<UsageRegistry[]> = () => loadAll(),
   loadManaged: () => Promise<ManagedUsageAccount[]> = listManagedUsageAccounts,
+  zone?: string,
 ): Promise<unknown> {
   if (!view.configured) return payload;
   const results = (payload as { results?: unknown } | null | undefined)?.results;
@@ -494,7 +497,7 @@ export async function mergeGatewayUsage(
     const gateway = gatewayByKey.get(key);
     if (gateway?.report) {
       used.add(key);
-      const spliced = spliceHostRowsWithGateway(groups.get(key)!, gateway);
+      const spliced = spliceHostRowsWithGateway(groups.get(key)!, gateway, zone);
       return [{
         ...stripNumbers(row),
         provider,
@@ -614,9 +617,10 @@ export async function mergeGatewayUsageWithHistory(
   view: GatewayModelUsageView,
   history: GatewayUsageHistoryView,
   filters: { tool?: string; identity?: string } = {},
-  loadRegistries?: () => Promise<LoadedFile[]>,
+  loadRegistries?: () => Promise<UsageRegistry[]>,
+  zone?: string,
 ): Promise<{ results: unknown[]; generatedAt: string; stale: boolean; pending: boolean }> {
   const base = { results: historyHostRows(history, filters), generatedAt: new Date().toISOString(), stale: false, pending: false };
-  const merged = (await mergeGatewayUsage(base, view, filters, loadRegistries, async () => [])) as typeof base;
+  const merged = (await mergeGatewayUsage(base, view, filters, loadRegistries, async () => [], zone)) as typeof base;
   return merged;
 }

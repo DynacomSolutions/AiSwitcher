@@ -56,11 +56,12 @@ const SUBQ_COUNTER_SOURCE = {
   sourceLabel: "daily metric counters",
   observedOn: "2026-12-06",
 } as const;
+export const SUBQ_COUNTER_ESTIMATE_MODEL = "subq-savant-1.4";
 // These fixed observations overlap ledger usage. They stay outside the cube rows.
 const SUBQ_COUNTER_EVIDENCE: readonly CounterEvidence[] = [
   { ...SUBQ_COUNTER_SOURCE, day: "2026-12-02", state: "no-series", observedUncachedInput: null },
-  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-03", state: "observed", observedModel: "subq-savant-1.4", observedUncachedInput: 677_937 },
-  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-04", state: "observed", observedModel: "subq-savant-1.4", observedUncachedInput: 161_321 },
+  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-03", state: "observed", observedModel: SUBQ_COUNTER_ESTIMATE_MODEL, observedUncachedInput: 677_937 },
+  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-04", state: "observed", observedModel: SUBQ_COUNTER_ESTIMATE_MODEL, observedUncachedInput: 161_321 },
   {
     ...SUBQ_COUNTER_SOURCE, day: "2026-12-05", state: "no-usable-input",
     observedModel: "subq-snap-1.2", observedUncachedInput: null,
@@ -171,6 +172,8 @@ export interface UsageSeriesCube {
   rows: Row[];
   errors: UsageSeriesError[];
   segments: UsageSeriesSegment[];
+  /** null means the shared snapshot has no rate. Omit for the local price source. */
+  counterInputRate?: number | null;
 }
 
 export interface BuildUsageSeriesInput {
@@ -788,7 +791,10 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     .filter((record) => inRange(record.day, "day", rangeFrom, rangeTo))
     .map((record) => {
       if (record.state !== "observed") return record;
-      const estimate = estimateChatModelTokenCost(record.observedModel, record.observedUncachedInput, 0, 0, 0);
+      const rate = cube.counterInputRate;
+      const estimate = rate === undefined
+        ? estimateChatModelTokenCost(record.observedModel, record.observedUncachedInput, 0, 0, 0)
+        : rate === null ? undefined : (record.observedUncachedInput * rate) / 1_000_000;
       return estimate === undefined ? record : { ...record, observedInputEstimateUsd: estimate };
     });
   return {

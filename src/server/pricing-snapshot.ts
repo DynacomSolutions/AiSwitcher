@@ -2,6 +2,7 @@ import { HttpHomeStore } from "../gateway/home-store-http.ts";
 import { parseStoreKey } from "../gateway/home-store.ts";
 import { loadGatewayModelUsage } from "../gateway/usage-view.ts";
 import { MODEL_PRICES_URL, parseLitellmPrices, REFRESH_INTERVAL_MS, RETRY_INTERVAL_MS } from "../identities/model-price-source.ts";
+import { HttpError } from "./types.ts";
 import { createGatewayModelsReader, type GatewayModelsDeps } from "./gateway-models.ts";
 import { GATEWAY_USAGE_WINDOW_DAYS, gatewayUsageAnswered } from "./gateway-usage.ts";
 import {
@@ -82,6 +83,17 @@ function readRow(content: Buffer | undefined): SnapshotRow {
     }
   }
   return { refreshAfter: 0 };
+}
+
+/** Read rates for usage evidence without acquiring the pricing refresh lease. */
+export async function readSharedInputRate(store: Pick<HttpHomeStore, "get">, provider: string, model: string): Promise<number | undefined> {
+  const [stored] = await store.get([PATH], AbortSignal.timeout(5_000));
+  if (!stored) return undefined;
+  const row = readRow(stored.content);
+  if (row.refreshAfter === 0 && !row.snapshot) throw new HttpError(503, "the shared pricing snapshot is unreadable");
+  if (!row.snapshot) return undefined;
+  return buildPricingResponse(row.snapshot.prices, [{ provider, model }]).models
+    .find((entry) => entry.provider === provider && entry.model === model)?.inputPer1M ?? undefined;
 }
 
 async function readPrices(doFetch: typeof fetch, now: () => number): Promise<PricingSnapshot["prices"]> {

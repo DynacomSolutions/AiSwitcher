@@ -22,6 +22,7 @@ export interface GatewayToolsView {
 }
 
 export interface LoadGatewayToolsDeps {
+  admin?: { url: string; token: string };
   fetch?: typeof fetch;
   secretsPath?: string;
   timeoutMs?: number;
@@ -66,8 +67,8 @@ export function mapGatewayToolsDaily(json: unknown): ToolsDailyView | undefined 
 }
 
 export async function adminGet(path: string, deps: LoadGatewayToolsDeps): Promise<{ configured: false } | { configured: true; res?: Response; error?: string; outdated?: true; notRun?: true }> {
-  const url = (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
-  const token = (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!url || !token) return { configured: false };
   try {
     const res = await (deps.fetch ?? fetch)(`${url.replace(/\/+$/, "")}${path}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(deps.timeoutMs ?? 30_000) });

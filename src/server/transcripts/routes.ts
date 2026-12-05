@@ -15,6 +15,7 @@ import { ArchiveReadError, PgArchiveReadStore, TranscriptArchive } from "./archi
 export interface TranscriptRoutesDeps {
   /** Test seam: a ready archive (null means none). */
   archive?: TranscriptArchive | null;
+  strict?: boolean;
   env?: Record<string, string | undefined>;
   /** Test seam: the read deadline in ms for every route (default 6 s for lists, 12 s for a transcript). */
   deadlineMs?: number;
@@ -125,6 +126,7 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
 
   app.get("/api/transcripts/status", async (c) => {
     const a = get();
+    if (!a && deps.strict) need();
     if (!a) return c.json({ enabled: false, missing: missingReaderSettings(env()), nodes: [], generatedAt: new Date().toISOString() }, 200, noStore);
     const nodes = await wrap(() => a.status());
     return c.json({ enabled: true, nodes, generatedAt: new Date().toISOString() }, 200, noStore);

@@ -706,7 +706,7 @@ export const PANELS: readonly PanelDefinition[] = [
   panel("spend-guard", "Spend guard", "Cloud budget use per account", "", 300, (s) => spendGuardPanel(s)),
 ];
 
-export type WidgetResult = { status: 200; body: unknown } | { status: 404 | 502; body: { error: string } };
+export type WidgetResult = { status: 200; body: unknown } | { status: 404 | 502 | 503; body: { error: string } };
 
 /** Builds, caches and serves the panels. One instance serves every listener. */
 export class WidgetService {
@@ -719,7 +719,10 @@ export class WidgetService {
     private readonly sources: WidgetSources,
     private readonly now: () => Date = () => new Date(),
     private readonly linkBase?: string,
+    private readonly portable?: { hostPanel: (id: string) => Promise<WidgetResult> },
   ) {}
+
+  isPortable(): boolean { return this.portable !== undefined; }
 
   private linkFor(path: string): string {
     return this.linkBase && path ? `${this.linkBase}${path}` : "";
@@ -734,6 +737,7 @@ export class WidgetService {
    * A failed build is remembered for min(refreshSeconds, 60) seconds. While it is, the last good model
    * is served (stale). Without a good model the answer is 502. */
   async get(id: string): Promise<WidgetResult> {
+    if (this.portable && (id === "claude-swap" || id === "spend-guard")) return this.portable.hostPanel(id);
     const def = PANELS.find((p) => p.id === id);
     if (!def) return { status: 404, body: { error: "unknown panel" } };
     const failure = this.failures.get(def.id);
@@ -748,7 +752,7 @@ export class WidgetService {
     } catch (error) {
       // Only the texts this module writes (PanelError) leave the server. Other messages stay in the log.
       const message = error instanceof PanelError ? maskDeep(error.message).slice(0, 200) : `${def.id} backend unavailable`;
-      if (!(error instanceof PanelError)) console.error(`[ais] widget panel ${def.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (!this.portable && !(error instanceof PanelError)) console.error(`[ais] widget panel ${def.id} failed: ${error instanceof Error ? error.message : String(error)}`);
       this.failures.set(def.id, { at: Date.now(), message });
       return this.fallback(def.id, message);
     }
@@ -760,6 +764,7 @@ export class WidgetService {
   }
 
   private fallback(id: string, message: string): WidgetResult {
+    if (this.portable) return { status: 503, body: { error: message } };
     const good = this.lastGood.get(id);
     return good ? { status: 200, body: good } : { status: 502, body: { error: message } };
   }
@@ -821,7 +826,7 @@ export async function widgetsListenerFetch(service: WidgetService, req: Request,
   let response: Response;
   if (pathname === "/api/widgets-health") response = Response.json({ ok: true });
   else if (pathname === "/api/widgets") response = Response.json(service.list());
-  else if (portable) response = Response.json({ error: "this panel is unavailable on the portable console" }, { status: 503 });
+  else if (portable && !service.isPortable()) response = Response.json({ error: "this panel is unavailable on the portable console" }, { status: 503 });
   else {
     let id = pathname.slice("/api/widgets/".length);
     try {

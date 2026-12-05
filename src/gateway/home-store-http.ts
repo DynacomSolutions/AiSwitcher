@@ -25,6 +25,7 @@ export interface HttpStoreOptions {
   /** Pause after a failed change poll (default 2 s). */
   retryMs?: number;
   warn?: (message: string) => void;
+  strictReads?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -92,7 +93,7 @@ export class HttpHomeStore {
   /** Highest row version seen in a list, the cursor of the change poll. */
   private cursor = 0;
 
-  constructor(opts: HttpStoreOptions) {
+  constructor(private readonly opts: HttpStoreOptions) {
     this.api = new StoreApi(opts);
     this.key = opts.key;
     this.warn = opts.warn ?? ((m) => console.warn(`gateway store: ${m}`));
@@ -108,6 +109,7 @@ export class HttpHomeStore {
   /** Metadata of every row, or only those changed after `sinceVersion`. */
   async list(sinceVersion = 0): Promise<HomeFileMeta[]> {
     const { json } = await this.api.ok("GET", `/store/files?since=${Math.trunc(sinceVersion)}`);
+    if (this.opts.strictReads && !Array.isArray(json.files)) throw new Error("invalid gateway store listing");
     const metas = (Array.isArray(json.files) ? json.files : []).map(toMeta);
     for (const m of metas) if (m.version > this.cursor) this.cursor = m.version;
     return metas;
@@ -127,6 +129,7 @@ export class HttpHomeStore {
 
   private async read(body: object, signal?: AbortSignal): Promise<HomeFileRow[]> {
     const { json } = await this.api.ok("POST", "/store/files/read", body, undefined, signal);
+    if (this.opts.strictReads && !Array.isArray(json.files)) throw new Error("invalid gateway store read");
     const out: HomeFileRow[] = [];
     // biome-ignore lint/suspicious/noExplicitAny: wire rows are checked field by field
     for (const r of (Array.isArray(json.files) ? json.files : []) as any[]) {
@@ -135,6 +138,7 @@ export class HttpHomeStore {
         out.push({ ...meta, content: decryptFile(this.key, meta.path, Buffer.from(String(r.cipher), "base64")) });
       } catch {
         // One row that does not decrypt is skipped (path only), so it cannot block the others.
+        if (this.opts.strictReads) throw new Error("gateway store row cannot be decrypted");
         this.warn(`skipping row ${meta.path}: it does not decrypt with ${STORE_KEY_ENV}`);
       }
     }

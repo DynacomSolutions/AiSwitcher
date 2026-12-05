@@ -284,7 +284,8 @@ test("HA requires a bearer on APIs and retains Host and mutation checks", async 
   expect((await app.request("/api/status", { headers: bearerHeader })).status).toBe(200);
   expect((await app.request("/api/limits", { headers: bearerHeader })).status).toBe(503);
   expect((await app.request("/api/files/file", { method: "PUT", headers: mutationHeaders })).status).toBe(503);
-  expect((await app.request("/browser/authorize")).status).toBe(503);
+  expect((await app.request("/browser/authorize", { headers: hostHeader })).status).toBe(401);
+  expect((await app.request("/browser/authorize", { headers: bearerHeader })).status).toBe(503);
 });
 
 test("replicas use the live shared store for readiness and fail closed when settings disappear", async () => {
@@ -455,7 +456,7 @@ test("a new boot call outside the local jobs gate requires a review", async () =
     .toEqual(["AbortController", "ServerLifecycle", "Error", "URL", "Date"]);
   const callees = [...startup.matchAll(/\b([\w]+(?:\?\.|\.)?[\w.]*)\(/g)].map((match) => match[1]);
   expect(callees.join(" ")).toBe(
-    "startConsoleServer assertConsoleUserAllowed consoleHaConfig consoleHostReceiver ensureUsableCwd Number.parseInt startLocalConsoleJobs browserAuthFromEnv newConsoleToken isIP Date.now parseAllowedHosts parseWidgetsLinkBase console.error createWidgetService createApp Date.now " +
+    "startConsoleServer assertConsoleUserAllowed consoleHaConfig consoleHostReceiver ensureUsableCwd Number.parseInt startLocalConsoleJobs browserAuthFromEnv ha?.storeSettings newConsoleToken isIP Date.now parseAllowedHosts parseWidgetsLinkBase console.error createWidgetService createApp Date.now " +
     "app.fetch createConsoleWarmRequest Error validateWarmHtml warmResponse.text warmResponse.headers.get warmResponse.arrayBuffer import then m.announceSessionsSource catch app.fetch createConsoleWarmRequest response.arrayBuffer lifecycle.markReady " +
     "Bun.serve Math.min fetch Date.now lifecycle.beginRequest Response.json bunServer.requestIP URL trackResponseBody Response.json checkReady then trackResponseBody Response.json finishRequest Promise.resolve then app.fetch then trackResponseBody finishRequest " +
     "startWidgetsListener checkReady catch warmLimitsThenReady catch console.error String lifecycle.markReady local.startManaged writeServerState Date toISOString process.on lifecycle.waitForDrain stopScanWorkers clearServerState lifecycle.beginDrain consoleEvents.abort " +

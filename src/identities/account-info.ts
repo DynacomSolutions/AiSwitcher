@@ -84,14 +84,20 @@ function trimmed(info: Omit<AccountInfo, "source">, source: AccountInfo["source"
 }
 
 async function readClaudeDir(dir: string, source: AccountInfo["source"]): Promise<AccountInfo | undefined> {
-  const json = await readJson(join(dir, ".claude.json"));
+  return accountInfoFromClaude(await readJson(join(dir, ".claude.json")), source);
+}
+
+export function accountInfoFromClaude(json: Json | undefined, source: AccountInfo["source"]): AccountInfo | undefined {
   const acct = json?.oauthAccount as Json | undefined;
   if (!acct) return undefined;
   return trimmed({ email: text(acct.emailAddress), accountId: text(acct.accountUuid), organization: text(acct.organizationName) }, source);
 }
 
 async function readCodexDir(dir: string, source: AccountInfo["source"]): Promise<AccountInfo | undefined> {
-  const json = await readJson(join(dir, "auth.json"));
+  return accountInfoFromCodex(await readJson(join(dir, "auth.json")), source);
+}
+
+export function accountInfoFromCodex(json: Json | undefined, source: AccountInfo["source"]): AccountInfo | undefined {
   const tokens = json?.tokens as Json | undefined;
   if (!tokens) return undefined;
   const idClaims = decodeJwtPayload(tokens.id_token);

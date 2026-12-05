@@ -63,11 +63,11 @@ export class ConsoleEvents {
     }, { once: true });
   }
 
-  async read(topic: ConsoleTopic): Promise<unknown> {
+  async read(topic: ConsoleTopic, maxAgeMs?: number): Promise<unknown> {
     const entry = this.reads.get(topic)!;
     for (;;) {
       const generation = entry.generation;
-      const { value: result, cached } = await entry.cache.get(topic, () => this.load(topic, entry, generation), entry.intervalMs);
+      const { value: result, cached } = await entry.cache.get(topic, () => this.load(topic, entry, generation), maxAgeMs ?? entry.intervalMs);
       if (generation !== entry.generation) continue;
       if (!result.ok) throw result.error;
       return topic === "limits" && cached ? { ...(result.value as object), cached: true } : result.value;

@@ -72,6 +72,7 @@ export const isGatewayRegistryTool = (tool: string): tool is GatewayRegistryTool
 export const isGatewayEditableTool = (tool: string): tool is GatewayEditableTool => (GATEWAY_EDITABLE_TOOLS as readonly string[]).includes(tool);
 
 export interface GatewayRegistryDeps extends Pick<GatewayAppsDeps, "admin" | "secretsPath" | "fetch"> {
+  strictReads?: boolean;
   /** HA settings are explicit and checked every time a store opens. */
   storeSettings?: () => StoreConfig;
   /** Tests: a store client instead of the one made from the admin address and the store key. An injected store means gateway mode. */
@@ -114,7 +115,7 @@ async function openStore(deps: GatewayRegistryDeps): Promise<{ store: Store; own
   if (deps.store) return { store: deps.store, own: false };
   const cfg = await storeConfig(deps);
   if (!cfg) throw new HttpError(503, "the gateway store is not configured on this console (admin address, admin token and store key), so nothing can be saved");
-  return { store: new HttpHomeStore({ url: cfg.url, token: cfg.token, key: cfg.key, ...(deps.fetch ? { fetch: deps.fetch } : {}), warn: () => {} }), own: true };
+  return { store: new HttpHomeStore({ url: cfg.url, token: cfg.token, key: cfg.key, ...(deps.fetch ? { fetch: deps.fetch } : {}), warn: () => {}, strictReads: deps.strictReads }), own: true };
 }
 
 /** Runs `fn` with an open store and closes the store it opened itself. */
@@ -526,6 +527,28 @@ export async function gatewayMutateAlias(toolRaw: string, name: string, alias: s
 }
 
 /* --------------------------------- reading -------------------------------- */
+
+/** Read every registry from one store listing and one batch. */
+export async function readGatewayRegistries(deps: GatewayRegistryDeps) {
+  return withGatewayStore(deps, async (store) => {
+    const files = await store.list(0);
+    const wanted = GATEWAY_EDITABLE_TOOLS.map((tool) => {
+      const pattern = registryRowPattern(tool);
+      const matches = files.filter((row) => row.kind === registryKind(tool) && pattern.test(row.path));
+      if (matches.length > 1) throw new Error("ambiguous registry");
+      return { tool, path: matches[0]?.path };
+    });
+    const rows = new Map((await store.get(wanted.flatMap(({ path }) => path ? [path] : []))).map((row) => [row.path, row]));
+    const registries = wanted.map(({ tool, path }) => {
+      const row = path ? rows.get(path) : undefined;
+      if (path && !row) throw new Error("registry row was not read");
+      const file = row ? parseIdentitiesFile(JSON.parse(row.content.toString("utf8"))) : { version: 1 as const, identities: [] };
+      return { tool, path, file };
+    });
+    return { files, registries };
+  });
+}
+
 
 /**
  * Gateway-only providers whose account registries are `derived` rows in the PostgreSQL store (never on a pod's local disk).
