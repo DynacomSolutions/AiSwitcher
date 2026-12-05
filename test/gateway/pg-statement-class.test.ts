@@ -72,6 +72,17 @@ describe("classifyStatement", () => {
     for (const q of ["SELECT set_config('x', $1, true)", "SELECT set_config('x', '1', TRUE)", "SELECT set_config('x', $1, 'on')", "SELECT set_config('x', $1, 't')"]) expect(classifyStatement(q)).toBe("other");
   });
 
+  test("set_config calls in statements, views and function bodies retain their class", () => {
+    expect(classifyStatement(`SELECT pg_catalog."set_config"('x', '1', false)`)).toBe("set");
+    expect(classifyStatement("CREATE VIEW v AS SELECT set_config('x', '1', false) AS value")).toBe("set");
+    expect(classifyStatement("CREATE FUNCTION f() RETURNS text LANGUAGE sql RETURN set_config('x', '1', false)")).toBe("set");
+    expect(classifyStatement("CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT set_config('x', '1', false) $$")).toBe("set");
+    expect(classifyStatement("CREATE FUNCTION f() RETURNS text AS 'SELECT set_config(''x'', ''1'', true)' LANGUAGE sql")).toBe("other");
+    expect(classifyStatement("SELECT set_config('x', concat(')', ';'), false), set_config('y', '1', true)")).toBe("set");
+    expect(classifyStatement("SELECT set_config('x', concat(')', ';'), true)")).toBe("other");
+    expect(classifyStatement("SELECT 'set_config(''x'', ''1'', false)', $$set_config('x', '1', false)$$")).toBe("other");
+  });
+
   test("a table that is called temp is not a temp table, a real SELECT INTO TEMP still is", () => {
     for (const q of ["INSERT INTO temp (a) VALUES ($1)", "INSERT INTO temp AS t (a) VALUES ($1)", "INSERT INTO temp SELECT 1", "INSERT INTO temporary DEFAULT VALUES", "WITH x AS (SELECT 1) INSERT INTO temp SELECT * FROM x", "SELECT 1 INTO temp FROM t", "SELECT * INTO temp", "MERGE INTO temp USING s ON true WHEN MATCHED THEN DO NOTHING"]) expect(classifyStatement(q)).toBe("other");
     for (const q of ["SELECT 1 INTO TEMP t", "SELECT 1 INTO TEMPORARY t FROM x", "SELECT a INTO TEMP TABLE t FROM x", "select a into temporary table t from x"]) expect(classifyStatement(q)).toBe("temp_table");
