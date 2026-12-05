@@ -106,6 +106,18 @@ describe("the vendor price rules", () => {
     expect(per("kimi", "k3.1-pro", "cacheWriteTokens")).toBe(2);
   });
 
+  test("Kimi Code prices synthetic mixed usage at Moonshot's list rates", () => {
+    // The synthetic tally has 100,000 input, 20,000 output, 500,000 cache-read and 10,000 cache-write tokens.
+    // (100,000 × 2 + 20,000 × 10 + 500,000 × 0.2 + 10,000 × 2) / 1,000,000 = $0.52.
+    expect(estimateCost("kimi", {
+      model: "k3.1-pro",
+      inputTokens: 100_000,
+      outputTokens: 20_000,
+      cacheReadTokens: 500_000,
+      cacheWriteTokens: 10_000,
+    })).toBeCloseTo(0.52, 10);
+  });
+
   test.each([
     "kimi-k3",
     "kimi-k2.6",
