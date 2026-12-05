@@ -562,6 +562,19 @@ back; meeting it is the app's job.
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
   not one of them.
+  The ledger uses the OpenCode Go allowance rates for the following models.
+  These estimates also price historical requests with a missing cost.
+
+  | Model | Input | Output | Cache read |
+  | --- | ---: | ---: | ---: |
+  | `glm-5.2` | $1.40 | $4.40 | $0.26 |
+  | `glm-5.3` | $1.40 | $4.40 | $0.26 |
+  | `glm-5.3-flash` | $0.15 | $0.50 | $0.03 |
+
+  Rates are USD per million tokens. The estimate uses the input rate for cache writes.
+  OpenCode Go lists both 5.3 rates in its model API. [Go model API, checked 6 Dec 2026 ICT](https://opencode.ai/inference/go/v1/models)
+  The current catalogue omits GLM-5.2. The archived pricing table supplies its rate for historical usage.
+  [OpenCode Go pricing, 8 Oct 2026](https://github.com/anomalyco/opencode/blob/03146dab56b2c0cec7b6fafd1d8fad2750627256/packages/web/src/content/docs/go.mdx#L167)
 
 - **subq** (openai style only): SubQ, a static API key (3 Dec 2026). See "SubQ (API key)" below.
 - **gemini** (gemini style only): the Google One AI Ultra subscription through the Antigravity route. See "Gemini

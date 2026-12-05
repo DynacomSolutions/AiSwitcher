@@ -44,6 +44,8 @@ export const OPENCODE_GO_MODEL_PRICES: Record<string, ModelTokenPrice> = {
   "grok-4.6": { cost_per_1m_in: 2, cost_per_1m_out: 6, cost_per_1m_in_cached: 0.5, cost_per_1m_out_cached: 0 },
   "grok-4.5": { cost_per_1m_in: 2, cost_per_1m_out: 6, cost_per_1m_in_cached: 0.3, cost_per_1m_out_cached: 0 },
   "gpt-5.6-luna": { cost_per_1m_in: 0.2, cost_per_1m_out: 1.2, cost_per_1m_in_cached: 0.02, cost_per_1m_out_cached: 0.25 },
+  // OpenCode Go publishes both 5.3 rates at https://opencode.ai/inference/go/v1/models (checked 6 December 2026 ICT).
+  // Its archived Go pricing table lists the 5.2 rate (see docs/agents/gateway.md).
   "glm-5.3-flash": { cost_per_1m_in: 0.15, cost_per_1m_out: 0.5, cost_per_1m_in_cached: 0.03, cost_per_1m_out_cached: 0 },
   "glm-5.3": { cost_per_1m_in: 1.4, cost_per_1m_out: 4.4, cost_per_1m_in_cached: 0.26, cost_per_1m_out_cached: 0 },
   "glm-5.2": { cost_per_1m_in: 1.4, cost_per_1m_out: 4.4, cost_per_1m_in_cached: 0.26, cost_per_1m_out_cached: 0 },

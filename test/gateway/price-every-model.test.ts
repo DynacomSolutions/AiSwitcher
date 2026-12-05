@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { estimateCost } from "../../src/gateway/usage.ts";
+import { estimateCost, estimateCostWarn, priceNullCostGroup } from "../../src/gateway/usage.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 import { buildPricingResponse, type ObservedModel } from "../../src/server/pricing.ts";
 import { MODEL_PRICE_SOURCES, ROUTE_MODEL_ALIASES } from "../../src/identities/model-pricing.ts";
@@ -12,6 +12,9 @@ const SEEN: ReadonlyArray<readonly [GatewayProvider, string]> = [
   ["zai", "claude-haiku-5-5"],
   ["opencode", "qwen4-max"],
   ["opencode", "kimi-k3.1-pro"],
+  ["opencode", "glm-5.2"],
+  ["opencode", "glm-5.3"],
+  ["opencode", "glm-5.3-flash"],
   ["opencode", "grok-4.7"],
   ["opencode", "deepseek-v4.1-flash"],
   ["grok", "grok-4.7-build"],
@@ -59,7 +62,7 @@ describe("every model that usage reports has a price", () => {
 });
 
 describe("the vendor price rules", () => {
-  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens") =>
+  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens") =>
     estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: 1_000_000 });
 
   test("glm-5.4 uses the Z.ai list price", () => {
@@ -78,6 +81,24 @@ describe("the vendor price rules", () => {
   test("a Kimi model served by OpenCode Go uses the Moonshot price", () => {
     expect(per("opencode", "kimi-k3.1-pro", "inputTokens")).toBeCloseTo(2, 6);
     expect(per("opencode", "kimi-k3.1-pro", "outputTokens")).toBeCloseTo(10, 6);
+  });
+
+  test.each([
+    ["glm-5.2", 1.4, 4.4, 0.26],
+    ["glm-5.3", 1.4, 4.4, 0.26],
+    ["opencode-go/glm-5.3-flash", 0.15, 0.5, 0.03],
+  ] as const)("OpenCode Go uses its published rates for %s", (model, input, output, cacheRead) => {
+    expect(per("opencode", model, "inputTokens")).toBeCloseTo(input, 6);
+    expect(per("opencode", model, "outputTokens")).toBeCloseTo(output, 6);
+    expect(per("opencode", model, "cacheReadTokens")).toBeCloseTo(cacheRead, 6);
+    expect(per("opencode", model, "cacheWriteTokens")).toBeCloseTo(input, 6);
+
+    const warnings: string[] = [];
+    const counts = { model, ...ONE_MILLION };
+    expect(estimateCostWarn("opencode", counts, (line) => warnings.push(line))).toBeCloseTo(input, 6);
+    expect(warnings).toEqual([]);
+    expect(priceNullCostGroup({ ...counts, provider: "opencode", identity: "test", app: "test", requests: 1 }))
+      .toEqual({ cost: input, unpriced: 0 });
   });
 
   test("Qwen uses the Alibaba price and Grok uses the xAI price on any route", () => {
