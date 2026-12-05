@@ -272,3 +272,27 @@ read (a failed read is an `unavailable` row with its reason; a summary that is n
 Purchased GOOGLE_ONE_AI credits are the reset analogue: drawn only when the owner setting file (`enabledCreditTypes`; host:
 `~/.ais/config/gateway-gemini.json`, cluster pod: a ConfigMap file named by `AIS_GATEWAY_GEMINI_SETTINGS`) allows it, off by default; the balance from `remainingCredits` shows as extra usage. The auto-reset machinery
 (spend a credit, read again) does not fit, because Google has no spend call. Details: gateway.md, "Gemini".
+
+### Price every model by its vendor (owner rule, 5 December 2026)
+
+Every request is priced at the API per-token list price of the VENDOR that owns the model, whatever plan or route served it (OpenCode Go,
+Kimi for Coding, the Z.ai coding plan, a subscription). Cost columns are ESTIMATES at API list price. REAL spend (`realCost`) stays in its own
+column and never mixes with them. The rules:
+
+- Vendor of a model, not of the route: `kimi-*` is Moonshot, `grok-*` is xAI, `glm-*` is Z.ai, `qwen*` is Alibaba, `deepseek-*` is
+  DeepSeek. `kimi-k3.1-pro` served by OpenCode Go uses the Moonshot price.
+- The vendor table is `VENDOR_PRICE_ROWS` in `src/identities/model-pricing.ts`. Each row has vendor, source (URL or the vendor-prefixed
+  LiteLLM key; the generic LiteLLM fetch skips vendor-prefixed keys) and the date it was read. `MODEL_PRICE_ALIASES` holds the names that
+  the vendor does not list. Each alias has a reason, and the owner confirms it. An alias is a last resort. Z.ai-only rates stay in
+  `ZAI_MODEL_PRICES`. Check a row against its source page before you change a number.
+- A Claude name sent to the Z.ai or Kimi route is what the client sent, not what ran (`ROUTE_MODEL_ALIASES`, `routeUpstreamModel`). The
+  gateway forwards the body unchanged, so the route maps the name. Z.ai maps it to a GLM model (default GLM-5.3-Flash on
+  docs.z.ai/devpack/tool/claude; the same page sample uses glm-5.4 for sonnet and opus). The Kimi coding endpoint serves `kimi-for-coding`.
+  These names never price as Anthropic. The real model of one past request is not in our logs, so the default is an estimate.
+- `estimateCost` (`src/gateway/usage.ts`) is the one cost function. A stored row with tokens and no cost is priced from tokens at read time
+  (`priceNullCostGroup`) and, for the project rollup, by `backfillNullCosts` (`src/gateway/cost-backfill-pg.ts`). It writes
+  `est_cost_usd` for NULL rows only, then rewinds the rollup so the old days are rolled up again. It runs once per leader process.
+- The Pricing page and `GET /api/pricing` give every row a `vendor` and a `note`. The "have no price" note of the Usage ledger names the
+  models. It shows only when a request has no price.
+- `test/gateway/price-every-model.test.ts` lists the (provider, model) pairs seen in usage. It fails when one has no price. Add a new
+  pair to its list when a gateway or host reports a new model.

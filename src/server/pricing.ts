@@ -9,6 +9,10 @@ import {
   ZAI_MODEL_PRICES,
   normaliseChatModelId,
   normaliseOpencodeGoModelId,
+  routeUpstreamModel,
+  MODEL_PRICE_ALIASES,
+  MODEL_PRICE_SOURCES,
+  ROUTE_MODEL_ALIASES,
   type ListModelPrice,
 } from "../identities/model-pricing.ts";
 import { MODEL_PRICES_URL, modelPriceSource, type ModelPriceSource } from "../identities/model-price-source.ts";
@@ -27,6 +31,10 @@ export interface PricingModelRow {
   cacheWritePer1M: number | null;
   source: PricingSource;
   resolvedTo?: string;
+  /** Vendor that owns the model and set the price (owner rule: priced by vendor at API list price, whatever route served it). */
+  vendor?: string;
+  /** Where the price was read and when, or why an alias uses its target. Set on rows of the vendor table, the aliases and the route aliases. */
+  note?: string;
   /** True when this provider and model pair is in recent live usage. */
   used: boolean;
 }
@@ -361,6 +369,29 @@ export function buildPricingResponse(
     const key = `${provider}\0${model.toLowerCase()}`;
     if (rows.has(key)) continue;
 
+    // A Claude name sent to a Z.ai or Kimi route is what the client sent, not what ran: show the price of the model the route serves.
+    const upstream = routeUpstreamModel(provider, model);
+    if (upstream !== model) {
+      const zaiPrice = provider === "zai" ? ZAI_MODEL_PRICES[upstream] : undefined;
+      const chat = zaiPrice ? undefined : lookupChatPrice(resolveChatModelTarget(upstream, snapshot.prices), snapshot.prices);
+      const price = zaiPrice
+        ? { in: zaiPrice.cost_per_1m_in, out: zaiPrice.cost_per_1m_out, cr: zaiPrice.cost_per_1m_in_cached, cw: zaiPrice.cost_per_1m_in }
+        : chat
+          ? { in: chat.price.usdPer1mInput, out: chat.price.usdPer1mOutput, cr: chat.price.usdPer1mCacheRead, cw: chat.price.usdPer1mCacheWrite }
+          : undefined;
+      setRow({
+        model,
+        provider,
+        inputPer1M: price?.in ?? null,
+        outputPer1M: price?.out ?? null,
+        cacheReadPer1M: price?.cr ?? null,
+        cacheWritePer1M: price?.cw ?? null,
+        source: price ? "alias" : "unpriced",
+        resolvedTo: upstream,
+      });
+      continue;
+    }
+
     if (provider === "zai") {
       const norm = stripModelPrefix(model);
       const zaiPrice = ZAI_MODEL_PRICES[norm];
@@ -379,16 +410,7 @@ export function buildPricingResponse(
         }
         continue;
       }
-      setRow({
-        model,
-        provider,
-        inputPer1M: null,
-        outputPer1M: null,
-        cacheReadPer1M: null,
-        cacheWritePer1M: null,
-        source: "unpriced",
-      });
-      continue;
+      // A Z.ai model that the Z.ai table lacks falls to the vendor chat list below, as the gateway cost does.
     }
 
     if (provider === "opencode") {
@@ -435,6 +457,24 @@ export function buildPricingResponse(
         cacheWritePer1M: null,
         source: "unpriced",
       });
+    }
+  }
+
+  // Vendor and source notes for the rows that the vendor table, the model aliases and the route aliases price.
+  const sourceOf = new Map(MODEL_PRICE_SOURCES.map((r) => [r.model, r]));
+  const aliasOf = new Map(MODEL_PRICE_ALIASES.map((a) => [a.alias, a]));
+  for (const row of rows.values()) {
+    const id = row.model.toLowerCase();
+    const alias = aliasOf.get(id);
+    const src = sourceOf.get(id);
+    if (alias) {
+      row.vendor = alias.vendor;
+      row.note = `Alias of ${alias.target}. ${alias.reason} Read ${alias.checked}.`;
+    } else if (src && row.source === "fallback") {
+      row.vendor = src.vendor;
+      row.note = `${src.source}, read ${src.checked}.`;
+    } else if (row.resolvedTo && ROUTE_MODEL_ALIASES[row.provider] && id.startsWith("claude-")) {
+      row.note = `Name sent by the client. The ${row.provider} route serves ${row.resolvedTo}, so it prices as that model.`;
     }
   }
 

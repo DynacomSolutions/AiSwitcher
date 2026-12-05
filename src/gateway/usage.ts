@@ -1,5 +1,5 @@
 import "../identities/model-price-source.ts";
-import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost } from "../identities/model-pricing.ts";
+import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, routeUpstreamModel } from "../identities/model-pricing.ts";
 import type { UsageStyle } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 import { redactText, summariseErrorJson, type UpstreamErrorSummary } from "./upstream-error.ts";
@@ -611,15 +611,21 @@ export class UsageTap {
  */
 export function estimateCost(provider: GatewayProvider, c: UsageCounts): number | undefined {
   if (!c.model) return undefined;
+  // A Claude name sent to Z.ai or Kimi is what the client sent, not what ran: price the model the route serves (routeUpstreamModel).
+  const model = routeUpstreamModel(provider, c.model);
   if (provider === "zai") {
-    return estimateDetailedModelTokenCost("zai", c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+    // The Z.ai table first; a Z.ai model that it lacks falls to the vendor chat list instead of staying unpriced.
+    return (
+      estimateDetailedModelTokenCost("zai", model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens) ??
+      estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens)
+    );
   }
   if (provider === "bedrock") {
     // Bedrock on-demand rates (the full id first, so a regional profile keeps its own rate); a model that the table lacks falls back to the chat list.
     const priced = estimateBedrockTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
     if (priced !== undefined) return priced;
   }
-  return estimateChatModelTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+  return estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
 }
 
 const warnedModels = new Set<string>();

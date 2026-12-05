@@ -6,6 +6,7 @@ import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
+import { backfillNullCosts } from "./cost-backfill-pg.ts";
 import { readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectsDailyFilter, ProjectsDailyView } from "./types.ts";
 import { readToolsDaily, readToolsRevision, rollupToolsDaily, type RollupToolsArgs, type RollupToolsResult } from "./tools-rollup-pg.ts";
@@ -969,7 +970,22 @@ export class PgGatewayStore implements GatewayStore {
     return readToolsRevision(this.sql, zone);
   }
 
-  rollupProjectsDaily(zone: string, opts: RollupProjectsArgs = {}): Promise<RollupProjectsResult> {
+  /** True once this process priced the stored rows that had tokens and no cost (cost-backfill-pg.ts). New rows are priced when they are written. */
+  private costBackfilled = false;
+
+  async rollupProjectsDaily(zone: string, opts: RollupProjectsArgs = {}): Promise<RollupProjectsResult> {
+    if (!this.costBackfilled) {
+      // The rollup stores the day cost, so stored rows get their price first. A failure here retries on the next pass and never blocks the rollup.
+      try {
+        const done = await backfillNullCosts(this.sql);
+        this.costBackfilled = true;
+        if (done.updated > 0 || done.stillUnpriced.length > 0) {
+          console.warn(JSON.stringify({ event: "cost_backfill", updated: done.updated, oldest: done.oldest, stillUnpriced: done.stillUnpriced }));
+        }
+      } catch (err) {
+        console.warn(`gateway: cost backfill failed, the next rollup retries (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
     return rollupProjectsDaily(this.sql, { zone, ...opts });
   }
 

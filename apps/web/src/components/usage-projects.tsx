@@ -6,7 +6,7 @@ import { EmptyState, ErrorBanner } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { useUsageProjectsQuery } from "@/hooks/queries";
+import { usePricingQuery, useUsageProjectsQuery } from "@/hooks/queries";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/format";
@@ -161,6 +161,12 @@ export function UsageProjects({
   const [shape] = useState(readShape);
   const ledger = query.data ? query.data.source === "gateway-ledger" : shape.ledger;
   const unpriced = filtered.reduce((sum, row) => sum + (row.unpriced ?? 0), 0);
+  // The note names the models with no price (used models of the price table), so the owner sees what to fix.
+  const pricing = usePricingQuery();
+  const unpricedModels = useMemo(
+    () => (pricing.data?.models ?? []).filter((m) => m.used && m.source === "unpriced").map((m) => `${m.provider}/${m.model}`),
+    [pricing.data],
+  );
   const coversText = (figures: { projectsCost: number; usageCost: number }, rest: string) =>
     `Covers ${formatMoney(figures.projectsCost)} of ${formatMoney(figures.usageCost)} estimated for this period${rest}`;
   const coversRest = coverage.remainder >= 0.005
@@ -177,7 +183,7 @@ export function UsageProjects({
   // reader looks at, so no reserved height can be too small.
   const footer = query.data ? (
     <div className="space-y-1 px-6 pt-3 text-sm text-muted-foreground" data-testid="projects-footer">
-      {ledger ? <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced).join(" ")}</p> : null}
+      {ledger ? <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced, unpricedModels).join(" ")}</p> : null}
       {usageCost !== undefined ? <p className="tabular-nums" data-testid="projects-covers">{coversText(coverage, coversRest)}</p> : null}
     </div>
   ) : null;
