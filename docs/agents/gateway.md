@@ -454,6 +454,7 @@ back; meeting it is the app's job.
   The gateway reads Chat Completions usage on `/v1/chat/completions` and `/chat/completions` for either app style.
   The app style still selects the upstream base. The tap reads both JSON responses and SSE streams without requiring request injection.
   [Kimi Code's model list](https://www.kimi.com/code/docs/en/kimi-code/models.html) identifies `k3.1-pro` as K3.1 Pro.
+  Kimi Code bills by subscription, so the ledger reports API list-price estimates for its usage.
   The estimate uses Moonshot's API list rates for `kimi-k3.1-pro` in USD per million tokens.
   Input costs $2, output costs $10, and cache reads cost $0.20. Cache writes cost $2 for 5 minutes or $4 for 1 hour.
   The ledger stores one cache-write count, so the estimate uses the default 5-minute rate.
@@ -567,6 +568,21 @@ back; meeting it is the app's job.
   header (any stable id per conversation); without it the endpoint answers 400
   `MissingSessionID`. `GET /models` lists the models the plan serves; `glm-5` is
   not one of them.
+  The ledger uses these rates to estimate usage against the OpenCode Go subscription allowance.
+  Pay-as-you-go prices are separate.
+  These estimates also price historical requests with a missing cost.
+
+  | Model | Input | Output | Cache read |
+  | --- | ---: | ---: | ---: |
+  | `glm-5.2` | $1.40 | $4.40 | $0.26 |
+  | `glm-5.3` | $1.40 | $4.40 | $0.26 |
+  | `glm-5.3-flash` | $0.15 | $0.50 | $0.03 |
+
+  Rates are USD per million tokens. OpenCode Go lists no cache-write rate.
+  The project assumes cache writes use the input rate.
+  OpenCode Go lists both 5.3 rates in its model API. [Go model API, checked 6 Dec 2026 ICT](https://opencode.ai/inference/go/v1/models)
+  OpenCode Go deprecated `glm-5.2` on 19 November 2026. Its archived pricing page supplies the rate for historical usage.
+  [OpenCode Go pricing, 8 Oct 2026](https://github.com/anomalyco/opencode/blob/03146dab56b2c0cec7b6fafd1d8fad2750627256/packages/web/src/content/docs/go.mdx#L167)
 
 - **subq** (openai style only): SubQ, a static API key (3 Dec 2026). See "SubQ (API key)" below.
 - **gemini** (gemini style only): the Google One AI Ultra subscription through the Antigravity route. See "Gemini

@@ -371,7 +371,7 @@ Keep new codex releases working against the AIS gateway placeholder login.
 | 295 | Sessions in the AIS database (HoardDB) | blocked | claude | | 20.310, 20.311, 20.312 | | Owner decision: session index in Postgres, transcripts in HoardDB object storage.<br>Blocked on Epic 20 (20.310 hq0 backfill, 20.311, 20.312). |
 
 ## 14. Gateway survives any node loss
-ETA: 2026-11-28 18:00 ICT
+ETA: 2026-12-06 13:00 ICT
 AIS auth keeps working while any cluster node is up: logins in PostgreSQL, N gateway replicas.
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
@@ -385,6 +385,7 @@ AIS auth keeps working while any cluster node is up: logins in PostgreSQL, N gat
 | 335 | Live proof: evict one gateway pod during a test turn, the turn continues | done | claude | | 14.333, 14.334 | | 26 Nov 01:15 ICT: evicted one gateway pod 20 s into an 8-step test turn.<br>Turn finished at 01:19 ICT with no error. No 5xx on any pod, no alert, all uptime probes up. |
 | 342 | Pod-local TLS health check for the CONNECT listener, loopback tunnel tests | done | | | 14.334 | | Cluster probes tunnel CONNECT to 127.0.0.1:47130 and skip the inner TLS server.<br>Add a gateway-owned health name (for example ais-gateway-health.invalid) so probes test TLS without leaving the pod.<br>Add tests: loopback CONNECT tunnels, a tunnel that closes after the 200 answer.<br>Merged https://github.com/DynacomSolutions/AiSwitcher/pull/1255. |
 | 531 | Store gateway-mode identity and pool registries in the database | done |  |  |  |  | Merged into main. https://github.com/DynacomSolutions/AiSwitcher/pull/1188 |
+| 545 | Console runs on 3 nodes with no hostPath; host-bound routes split to ais-host | in_progress | AIS coordinator | | 14.531 | 2026-12-06 13:00 ICT | Worker Codex. `ais` has 1 replica, a node selector and 10 hostPaths.<br>Use 3 stateless replicas, topology spread, a PDB, PostgreSQL and a Secret. Lease singleton loops in PostgreSQL.<br>Optional `ais-host` serves files, WebUI logins and profile sync. Return 503 if it is down. The gateway DaemonSet serves `/gateway/`.<br>Design PR in progress (`docs/agents/console-ha.md`). Plan M (21.544). |
 
 ## 15. Gateway logins never revoked by AIS
 ETA: 2026-11-27 18:00 ICT

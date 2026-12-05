@@ -281,6 +281,7 @@ column and never mixes with them. The rules:
 
 - Vendor of a model, not of the route: `kimi-*` is Moonshot, `grok-*` is xAI, `glm-*` is Z.ai, `qwen*` is Alibaba, `deepseek-*` is
   DeepSeek. `kimi-k3.1-pro` served by OpenCode Go uses the Moonshot price.
+  OpenCode Go allowance rates for `glm-5.2`, `glm-5.3` and `glm-5.3-flash` equal the Z.ai rates. [OpenCode Go in the gateway guide](gateway.md#per-provider-notes)
 - The vendor table is `VENDOR_PRICE_ROWS` in `src/identities/model-pricing.ts`. Each row has vendor, source (URL or the vendor-prefixed
   LiteLLM key; the generic LiteLLM fetch skips vendor-prefixed keys) and the date it was read. `MODEL_PRICE_ALIASES` holds the names that
   the vendor does not list. Each alias has a reason, and the owner confirms it. An alias is a last resort. Z.ai-only rates stay in
