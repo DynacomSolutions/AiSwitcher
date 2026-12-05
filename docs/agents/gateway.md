@@ -3092,6 +3092,7 @@ The session store uses `ais_session_*` tables. Both stores use age encryption fo
 Migration `0045` creates the backup, progress and quarantine tables.
 Set `AIS_GATEWAY_USAGE_RESTORE_20261206=apply` to write the restore on the gateway leader after readiness.
 Set `AIS_GATEWAY_USAGE_RESTORE_20261206=dry-run` to scan and report without database writes.
+Dry run always starts at midnight Bangkok time on 2 December, regardless of the apply checkpoint.
 An unset or unrecognised value keeps the job off.
 The gateway needs the transcript bucket's read settings and age identity listed under the console reader below.
 It reads the archive index in the gateway database, as migration `0042` does.
@@ -3100,7 +3101,9 @@ The gateway DaemonSet needs access to the same read-only transcript bucket as th
 The scan covers Bangkok calendar days and leaves a 15-minute buffer for ingestion. Apply mode checkpoints each window after a successful write.
 Each query reads at most 4,096 rows plus one overflow indicator. An overflow halves the window.
 Failures retry the same window with exponential backoff from two seconds, capped at five minutes.
-On the fifth failure, apply mode records the window and error class in `gateway_usage_restore_quarantine_20261206` and advances the checkpoint in one transaction.
+Object store, database, lock and timeout failures keep retrying at the cap until they recover.
+Five consecutive failures of the same deterministic class quarantine the window. Other classes require at least five consecutive failures spanning ten minutes.
+Apply mode records the window and error class in `gateway_usage_restore_quarantine_20261206` and advances the checkpoint in one transaction.
 Dry run skips the failed window in memory. Both modes log `usage_restore_20261206_quarantined`.
 Retry counts are local to the running leader. Committed quarantine records survive leader changes.
 The scan selects only ledger rows marked as model calls. It excludes metadata calls such as model lists.
@@ -3148,6 +3151,32 @@ UPDATE gateway_usage_projects_state
 SET rolled_through = LEAST(rolled_through, (:'from'::timestamptz AT TIME ZONE zone)::date - 1), complete = false;
 UPDATE gateway_usage_tools_state
 SET rolled_through = LEAST(rolled_through, (:'from'::timestamptz AT TIME ZONE zone)::date - 1), complete = false;
+COMMIT;
+```
+
+To rerun a quarantined window, correct the cause and disable the job on all replicas. Wait for any active restore transaction to finish.
+Take a database backup of the restore state, quarantine and backup tables before you rewind.
+Use the exact `from_at` and `until_at` from the target quarantine row as the psql variables `from` and `until`.
+The transaction clears that quarantine and all later quarantines, rewinds the cursor to `from`, and resets the current day's totals.
+Later windows are scanned again. The zero-token guard leaves previously restored rows in place. Daily totals after the rewind cover the replay only.
+Keep the ledger backup rows. Set the job to `apply` after the rewind commits.
+
+```sql
+BEGIN;
+WITH target AS (
+  SELECT q.from_at
+  FROM gateway_usage_restore_quarantine_20261206 q
+  JOIN gateway_usage_restore_state_20261206 s ON s.singleton AND s.cursor_at >= q.until_at
+  WHERE q.from_at = :'from'::timestamptz AND q.until_at = :'until'::timestamptz
+), removed AS (
+  DELETE FROM gateway_usage_restore_quarantine_20261206 q USING target
+  WHERE q.from_at >= target.from_at
+  RETURNING q.from_at
+)
+UPDATE gateway_usage_restore_state_20261206
+SET cursor_at = :'from'::timestamptz,
+    totals = '{"kimi":{"matched":0,"unmatched":0,"before":{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0},"after":{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0}}}'::jsonb
+WHERE singleton AND EXISTS (SELECT FROM removed);
 COMMIT;
 ```
 

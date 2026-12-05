@@ -5,7 +5,8 @@ import { readFileSync } from "node:fs";
 import { kimiSteps, matchKimiStep } from "../../src/gateway/transcripts/kimi-usage.ts";
 import { KimiUsageArchive } from "../../src/gateway/transcripts/kimi-usage-pg.ts";
 import { sha256Hex } from "../../src/gateway/transcripts/seal.ts";
-import { UsageRestore, usageRestoreMode } from "../../src/gateway/usage-restore-pg.ts";
+import { runUsageRestoreTick, UsageRestore, usageRestoreMode } from "../../src/gateway/usage-restore-pg.ts";
+import { ObjectStoreError } from "../../src/gateway/transcripts/object-store.ts";
 import init from "../../src/gateway/migrations/0001_init.sql" with { type: "text" };
 import usageSession from "../../src/gateway/migrations/0011_usage_session.sql" with { type: "text" };
 import transcripts from "../../src/gateway/migrations/0025_transcripts.sql" with { type: "text" };
@@ -35,6 +36,21 @@ describe("Kimi usage restore matching", () => {
     expect(usageRestoreMode("apply")).toBe("apply");
     expect(usageRestoreMode("dry-run")).toBe("dry-run");
     for (const value of [undefined, "", "0", "1", "APPLY"]) expect(usageRestoreMode(value)).toBeUndefined();
+  });
+
+  test("an unexpected tick error logs a safe class and keeps the scheduler running", async () => {
+    let runs = 0;
+    const log: string[] = [];
+    async function tick(): Promise<boolean> {
+      if (++runs === 1) throw new TypeError("SYNTHETIC_FIXTURE_private_error");
+      return false;
+    }
+    const report = (line: string): void => { log.push(line); };
+    expect(await runUsageRestoreTick(tick, report)).toBe(true);
+    expect(await runUsageRestoreTick(tick, report)).toBe(false);
+    expect(log.map((line) => JSON.parse(line))).toEqual([{
+      event: "usage_restore_20261206_failed", errorClass: "TypeError", message: "The restore tick failed.",
+    }]);
   });
 
   test("reads the archive's per-step counters, with uncached input kept separate", () => {
@@ -110,6 +126,13 @@ const readLedger = (sql: SQL) => sql<LedgerRow[]>`SELECT app, input_tokens::int,
   reasoning_tokens::int, est_cost_usd FROM gateway_usage ORDER BY app`;
 const fixtureArchive = { steps: async () => kimiSteps(lines()) };
 
+async function runDocumentedSql(sql: SQL, anchor: string, from: number, until: number): Promise<void> {
+  const docs = readFileSync(new URL("../../docs/agents/gateway.md", import.meta.url), "utf8");
+  const statement = docs.split(anchor)[1]?.match(/```sql\n([\s\S]*?)\n```/)?.[1];
+  expect(statement).toBeDefined();
+  await sql.unsafe(statement!.replaceAll(":'from'", `'${timestamp(from)}'`).replaceAll(":'until'", `'${timestamp(until)}'`)).simple();
+}
+
 test.skipIf(!database)("dry run reports without writes, resume does not double-apply, and the documented revert restores the ledger", () => withDatabase("revert", async (sql) => {
   const log: string[] = [];
   const objectKey = "SYNTHETIC_FIXTURE_object";
@@ -154,10 +177,7 @@ test.skipIf(!database)("dry run reports without writes, resume does not double-a
     : row));
   expect((await sql`SELECT complete, rolled_through::text FROM gateway_usage_projects_state`)[0]).toEqual({ complete: false, rolled_through: "2026-12-01" });
   expect((await sql`SELECT complete, rolled_through::text FROM gateway_usage_tools_state`)[0]).toEqual({ complete: false, rolled_through: "2026-12-01" });
-  const docs = readFileSync(new URL("../../docs/agents/gateway.md", import.meta.url), "utf8");
-  const revert = docs.split("### Kimi usage restore")[1]?.match(/```sql\n([\s\S]*?)\n```/)?.[1];
-  expect(revert).toBeDefined();
-  await sql.unsafe(revert!.replaceAll(":'from'", `'${timestamp(START)}'`).replaceAll(":'until'", `'${timestamp(START + SLICE)}'`)).simple();
+  await runDocumentedSql(sql, "For a revert, disable the job", START, START + SLICE);
   expect([...await readLedger(sql)]).toEqual([...original]);
   expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(1);
 }));
@@ -207,6 +227,139 @@ test.skipIf(!database)("five duplicate-key failures quarantine the window and al
   expect(checkpoint?.cursor_at).toEqual(new Date(START + 2 * SLICE));
   const backup = await sql`SELECT app FROM gateway_usage_restore_backup_20261206`;
   expect([...backup]).toEqual([{ app: "SYNTHETIC_FIXTURE_next" }]);
+
+  await sql`DELETE FROM gateway_usage WHERE ctid = (SELECT ctid FROM gateway_usage WHERE app = ${duplicate.app} LIMIT 1)`;
+  await runDocumentedSql(sql, "To rerun a quarantined window", START, START + SLICE);
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+  const [rewound] = await sql`SELECT cursor_at, totals FROM gateway_usage_restore_state_20261206`;
+  expect(rewound?.cursor_at).toEqual(new Date(START));
+  expect(rewound?.totals.kimi).toMatchObject({ matched: 0, unmatched: 0 });
+  const replay = new UsageRestore(sql, fixtureArchive, false, () => {});
+  await replay.tick(now);
+  await replay.tick(now);
+  expect([...await sql`SELECT app FROM gateway_usage_restore_backup_20261206 ORDER BY app`]).toEqual([
+    { app: duplicate.app }, { app: "SYNTHETIC_FIXTURE_next" },
+  ]);
+}));
+
+test.skipIf(!database)("transient archive errors reach the cap without quarantine and resume after recovery", () => withDatabase("transient", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_transient" });
+  let clock = 0;
+  let available = false;
+  const log: Array<Record<string, unknown>> = [];
+  const archive = {
+    async steps() {
+      if (!available) throw new ObjectStoreError("get", "SYNTHETIC_FIXTURE_unavailable");
+      return fixtureArchive.steps();
+    },
+  };
+  const restore = new UsageRestore(sql, archive, false, (line) => log.push(JSON.parse(line)), () => clock);
+  const delays = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000];
+  for (const [index, delay] of delays.entries()) {
+    await restore.tick(now);
+    expect(log[index]).toMatchObject({ event: "usage_restore_20261206_retry", errorClass: "ObjectStoreError", retryInMs: delay });
+    clock += delay - 1;
+    await restore.tick(now);
+    expect(log).toHaveLength(index + 1);
+    clock += 1;
+    if (index === 4) expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+  }
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_state_20261206`).toHaveLength(0);
+  available = true;
+  await restore.tick(now);
+  expect((await readLedger(sql))[0]?.output_tokens).toBe(6);
+}));
+
+test.skipIf(!database)("unknown errors require both five failures and ten elapsed minutes", () => withDatabase("unknown", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_unknown" });
+  let clock = 0;
+  const log: Array<Record<string, unknown>> = [];
+  const archive = { steps: async () => { throw new Error("SYNTHETIC_FIXTURE_unknown_error"); } };
+  const restore = new UsageRestore(sql, archive, false, (line) => log.push(JSON.parse(line)), () => clock);
+  for (const time of [0, 100_000, 200_000, 300_000, 599_999]) {
+    clock = time;
+    await restore.tick(now);
+  }
+  expect(log).toHaveLength(5);
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+  clock += 32_000;
+  await restore.tick(now);
+  expect(log.at(-1)).toMatchObject({ event: "usage_restore_20261206_quarantined", errorClass: "RestoreError" });
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(1);
+}));
+
+test.skipIf(!database)("dry-run quarantine only advances the in-memory cursor from the start date", () => withDatabase("dry_quarantine", async (sql) => {
+  const duplicate = { app: "SYNTHETIC_FIXTURE_duplicate" };
+  await insertUsage(sql, duplicate);
+  await insertUsage(sql, duplicate);
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_later", end: request.end + SLICE });
+  await sql`INSERT INTO gateway_usage_restore_state_20261206 (cursor_at, totals)
+    VALUES (${timestamp(START + 3 * SLICE)}::timestamptz, '{}'::jsonb)`;
+  const original = await readLedger(sql);
+  const originalState = await sql`SELECT * FROM gateway_usage_restore_state_20261206`;
+  let clock = 0;
+  const log: Array<Record<string, unknown>> = [];
+  const dry = new UsageRestore(sql, fixtureArchive, true, (line) => log.push(JSON.parse(line)), () => clock);
+  for (const time of [0, 2_000, 6_000, 14_000, 30_000]) {
+    clock = time;
+    await dry.tick(now);
+  }
+  expect(log.at(-1)).toMatchObject({ event: "usage_restore_20261206_quarantined", from: timestamp(START), dryRun: true });
+  await dry.tick(now);
+  await dry.tick(now);
+  expect(log.at(-1)).toMatchObject({ event: "usage_restore_20261206", dryRun: true, unmatched: 1 });
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+  expect([...await sql`SELECT * FROM gateway_usage_restore_state_20261206`]).toEqual([...originalState]);
+  expect([...await readLedger(sql)]).toEqual([...original]);
+}));
+
+test.skipIf(!database)("loss of write permission before commit leaves the ledger and checkpoint untouched", () => withDatabase("leadership", async (sql) => {
+  await insertUsage(sql, { app: "SYNTHETIC_FIXTURE_candidate" });
+  const original = await readLedger(sql);
+  let canWrite = false;
+  let attempted = false;
+  const archive = {
+    async steps() {
+      attempted = true;
+      canWrite = false;
+      return fixtureArchive.steps();
+    },
+  };
+  const restore = new UsageRestore(sql, archive, false, () => {});
+  await restore.tick(now, () => canWrite);
+  expect(attempted).toBe(false);
+  canWrite = true;
+  await restore.tick(now, () => canWrite);
+  expect(attempted).toBe(true);
+  expect([...await readLedger(sql)]).toEqual([...original]);
+  expect(await sql`SELECT * FROM gateway_usage_restore_backup_20261206`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_state_20261206`).toHaveLength(0);
+  expect(await sql`SELECT * FROM gateway_usage_restore_quarantine_20261206`).toHaveLength(0);
+}));
+
+test.skipIf(!database)("a later bisect preserves the failure count and quarantines only the narrowed window", () => withDatabase("bisect_retry", async (sql) => {
+  const duplicate = { app: "SYNTHETIC_FIXTURE_duplicate" };
+  await insertUsage(sql, duplicate);
+  await insertUsage(sql, duplicate);
+  let clock = 0;
+  const log: Array<Record<string, unknown>> = [];
+  const restore = new UsageRestore(sql, fixtureArchive, false, (line) => log.push(JSON.parse(line)), () => clock);
+  await restore.tick(now);
+  await sql`INSERT INTO gateway_usage (ts, app, provider, identity, model, input_tokens, output_tokens, cache_read_tokens,
+    cache_write_tokens, status, http_status, latency_ms, streamed, route_kind)
+    SELECT ${timestamp(request.end + SLICE / 2)}::timestamptz, 'SYNTHETIC_FIXTURE_batch_' || n, 'kimi', 'SYNTHETIC_FIXTURE_identity',
+      'SYNTHETIC_FIXTURE_model', 0, 0, 0, 0, 'ok', 200, 10, true, 'model'
+    FROM generate_series(1, 4095) AS n`;
+  for (const time of [2_000, 6_000, 14_000, 30_000]) {
+    clock = time;
+    await restore.tick(now);
+  }
+  expect(log[1]).toMatchObject({ failures: 2, until: timestamp(START + SLICE / 2) });
+  expect(log.at(-1)).toMatchObject({ event: "usage_restore_20261206_quarantined", until: timestamp(START + SLICE / 2) });
+  const [state] = await sql`SELECT cursor_at FROM gateway_usage_restore_state_20261206`;
+  expect(state?.cursor_at).toEqual(new Date(START + SLICE / 2));
 }));
 
 test.skipIf(!database)("a database connection loss at the checkpoint rolls back the backup and update before resume", () => withDatabase("rollback", async (sql) => {

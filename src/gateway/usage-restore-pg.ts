@@ -13,6 +13,7 @@ const LEASE = 7_410_156;
 const MAX_FAILURES = 5;
 const FIRST_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 300_000;
+const UNKNOWN_FAILURE_SPAN_MS = 600_000;
 
 export function usageRestoreMode(value: string | undefined): "apply" | "dry-run" | undefined {
   return value === "apply" || value === "dry-run" ? value : undefined;
@@ -50,30 +51,59 @@ interface State { cursor: number; totals: Totals }
 interface Change { ts: string; app: string; provider: "kimi"; session_key: string; counts: UsageCounts; cost: number | null }
 interface Window { from: number; until: number }
 interface Failure { errorClass: string; message: string }
-interface Retry { window?: Window; failures: number; at: number; failure: Failure }
+interface ClassifiedFailure extends Failure { policy: "deterministic" | "transient" | "unknown" }
+interface Backoff { failures: number; at: number }
+interface Retry {
+  bounds: Window;
+  until: number;
+  backoff: Backoff;
+  streak: { errorClass: string; failures: number; firstAt: number };
+  quarantine?: Failure;
+}
 
 class DuplicateLedgerKey extends Error {}
 class RowLimitExceeded extends Error {}
 class LedgerRowsChanged extends Error {}
 class CheckpointUnavailable extends Error {}
 
-function describeFailure(error: unknown, stage: string): Failure {
+function describeFailure(error: unknown, stage: string): ClassifiedFailure {
   // Driver messages can include row values, object names or connection details.
-  if (error instanceof DuplicateLedgerKey) return { errorClass: "DuplicateLedgerKey", message: "More than one ledger row has the candidate key." };
-  if (error instanceof RowLimitExceeded) return { errorClass: "RowLimitExceeded", message: "The minimum window exceeds the ledger row limit." };
-  if (error instanceof LedgerRowsChanged) return { errorClass: "LedgerRowsChanged", message: "Ledger rows changed during the match." };
-  if (error instanceof CheckpointUnavailable) return { errorClass: "CheckpointUnavailable", message: "The restore could not claim the checkpoint." };
-  if (error instanceof ObjectStoreError) return { errorClass: "ObjectStoreError", message: "The archive object read failed." };
-  if (error instanceof SealError) return { errorClass: "SealError", message: "The archive part could not be decrypted." };
+  if (error instanceof DuplicateLedgerKey) return { policy: "deterministic", errorClass: "DuplicateLedgerKey", message: "More than one ledger row has the candidate key." };
+  if (error instanceof RowLimitExceeded) return { policy: "deterministic", errorClass: "RowLimitExceeded", message: "The minimum window exceeds the ledger row limit." };
+  if (error instanceof LedgerRowsChanged) return { policy: "deterministic", errorClass: "LedgerRowsChanged", message: "Ledger rows changed during the match." };
+  if (error instanceof CheckpointUnavailable) return { policy: "transient", errorClass: "CheckpointUnavailable", message: "The restore could not claim the checkpoint." };
+  if (error instanceof ObjectStoreError) return { policy: "transient", errorClass: "ObjectStoreError", message: "The archive object read failed." };
+  if (error instanceof SealError) return { policy: "transient", errorClass: "SealError", message: "The archive part could not be decrypted." };
+  if (error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")) {
+    return { policy: "transient", errorClass: error.name, message: "The restore operation timed out or was cancelled." };
+  }
   const dbError = error as { code?: unknown; errno?: unknown } | null | undefined;
   const sqlState = dbError?.errno ?? dbError?.code;
-  if (sqlState === "23505") return { errorClass: "UniqueViolation", message: "A restore key violates a uniqueness constraint." };
-  if (sqlState === "57014") return { errorClass: "QueryCancelled", message: "PostgreSQL cancelled the restore statement." };
-  if (sqlState === "55P03") return { errorClass: "LockUnavailable", message: "The restore statement could not acquire a lock." };
+  if (sqlState === "23505") return { policy: "transient", errorClass: "UniqueViolation", message: "A restore key violates a uniqueness constraint." };
+  if (sqlState === "57014") return { policy: "transient", errorClass: "QueryCancelled", message: "PostgreSQL cancelled the restore statement." };
+  if (sqlState === "55P03") return { policy: "transient", errorClass: "LockUnavailable", message: "The restore statement could not acquire a lock." };
   if (sqlState === "57P01" || sqlState === "ERR_POSTGRES_CONNECTION_CLOSED") {
-    return { errorClass: "DatabaseConnectionClosed", message: "The restore database connection closed." };
+    return { policy: "transient", errorClass: "DatabaseConnectionClosed", message: "The restore database connection closed." };
   }
-  return { errorClass: "RestoreError", message: `The restore ${stage} failed.` };
+  if (typeof sqlState === "string" && /^(?:[0-9A-Z]{5}$|ERR_POSTGRES_)/.test(sqlState)) {
+    return { policy: "transient", errorClass: "DatabaseError", message: `The database rejected the restore ${stage}.` };
+  }
+  if (sqlState === "ETIMEDOUT" || sqlState === "ECONNRESET" || sqlState === "ECONNREFUSED") {
+    return { policy: "transient", errorClass: "ConnectionError", message: "The restore network operation failed." };
+  }
+  const errorClass = error instanceof TypeError ? "TypeError" : error instanceof RangeError ? "RangeError" : "RestoreError";
+  return { policy: "unknown", errorClass, message: `The restore ${stage} failed.` };
+}
+
+/** Keep the gateway interval alive if a tick throws outside its window and checkpoint handlers. */
+export async function runUsageRestoreTick(tick: () => Promise<boolean>, log: (line: string) => void): Promise<boolean> {
+  try {
+    return await tick();
+  } catch (error) {
+    const { errorClass, message } = describeFailure(error, "tick");
+    log(JSON.stringify({ event: "usage_restore_20261206_failed", errorClass, message }));
+    return true;
+  }
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -84,7 +114,7 @@ export class UsageRestore {
   private preview: State = { cursor: START, totals: empty() };
   private reportedThrough = START;
   private retry?: Retry;
-  private checkpointRetry?: Retry;
+  private checkpointRetry?: Backoff;
   private readonly cache = new Map<string, { steps: KimiStep[] | undefined; expiresAt: number }>();
 
   constructor(
@@ -107,20 +137,21 @@ export class UsageRestore {
 
   /** Process at most one short window. The caller runs this on the gateway leader, away from the request path. */
   async tick(now: Date, canWrite = () => true): Promise<boolean> {
-    if (this.clock() < Math.max(this.retry?.at ?? 0, this.checkpointRetry?.at ?? 0)) return true;
+    if (!canWrite() || this.clock() < Math.max(this.retry?.backoff.at ?? 0, this.checkpointRetry?.at ?? 0)) return true;
     let state: State;
     try {
       state = this.dryRun ? this.preview : await this.readState();
       this.checkpointRetry = undefined;
     } catch (error) {
-      this.checkpointRetry = this.recordFailure(this.checkpointRetry, error, "checkpoint read");
+      this.checkpointRetry = this.recordFailure(this.checkpointRetry, describeFailure(error, "checkpoint read"));
       return true;
     }
     const { cursor } = state;
     if (cursor >= END) return false;
     const dayStart = START + Math.floor((cursor - START) / DAY) * DAY;
-    if (this.retry?.window?.from !== cursor) this.retry = undefined;
-    const window = { from: cursor, until: this.retry?.window?.until ?? Math.min(cursor + SLICE, dayStart + DAY) };
+    const bounds = { from: cursor, until: Math.min(cursor + SLICE, dayStart + DAY) };
+    if (this.retry?.bounds.from !== bounds.from || this.retry.bounds.until !== bounds.until) this.retry = undefined;
+    const window = { from: bounds.from, until: this.retry?.until ?? bounds.until };
     // Leave time for the gateway buffer and the transcript shipper to commit their last records.
     if (window.until > now.getTime() - SLICE) {
       if (cursor > Math.max(dayStart, this.reportedThrough)) {
@@ -129,33 +160,43 @@ export class UsageRestore {
       }
       return true;
     }
-    if (this.retry && this.retry.failures >= MAX_FAILURES) return this.quarantine(state, dayStart, window, canWrite);
+    if (this.retry?.quarantine) return this.quarantine(state, dayStart, window, this.retry.quarantine, canWrite);
     try {
       const pending = await this.restoreWindow(state, dayStart, window, canWrite);
       if (pending === undefined) return true;
       this.retry = undefined;
       return pending;
     } catch (error) {
-      const previous = this.retry?.window?.until === window.until ? this.retry : undefined;
-      this.retry = this.recordFailure(previous, error, "window", window);
-      if (this.retry.failures >= MAX_FAILURES) return this.quarantine(state, dayStart, window, canWrite);
+      const { policy, ...failure } = describeFailure(error, "window");
+      const backoff = this.recordFailure(this.retry?.backoff, failure, window);
+      const previous = this.retry?.streak;
+      const failedAt = this.clock();
+      const streak = previous?.errorClass === failure.errorClass
+        ? { ...previous, failures: previous.failures + 1 }
+        : { errorClass: failure.errorClass, failures: 1, firstAt: failedAt };
+      this.retry = { bounds, until: window.until, backoff, streak };
+      const canQuarantine = policy === "deterministic" || (policy === "unknown" && failedAt - streak.firstAt >= UNKNOWN_FAILURE_SPAN_MS);
+      if (streak.failures >= MAX_FAILURES && canQuarantine) {
+        this.retry.quarantine = failure;
+        return this.quarantine(state, dayStart, window, failure, canWrite);
+      }
       return true;
     }
   }
 
-  private recordFailure(previous: Retry | undefined, error: unknown, stage: string, window?: Window, preserveFailure = false): Retry {
+  private recordFailure(previous: Backoff | undefined, failure: Failure, window?: Window): Backoff {
     const failures = (previous?.failures ?? 0) + 1;
     const delay = Math.min(MAX_RETRY_MS, FIRST_RETRY_MS * 2 ** (failures - 1));
-    const failure = describeFailure(error, stage);
-    this.log(JSON.stringify({ event: "usage_restore_20261206_retry", ...this.logWindow(window), failures, retryInMs: delay, ...failure }));
-    return { window, failures, at: this.clock() + delay, failure: preserveFailure && previous ? previous.failure : failure };
+    const { errorClass, message } = failure;
+    this.log(JSON.stringify({ event: "usage_restore_20261206_retry", ...this.logWindow(window), failures, retryInMs: delay, errorClass, message }));
+    return { failures, at: this.clock() + delay };
   }
 
   private logWindow(window?: Window): object {
     return window ? { from: iso(window.from), until: iso(window.until) } : {};
   }
 
-  private async quarantine(state: State, dayStart: number, window: Window, canWrite: () => boolean): Promise<boolean> {
+  private async quarantine(state: State, dayStart: number, window: Window, failure: Failure, canWrite: () => boolean): Promise<boolean> {
     const retry = this.retry!;
     const { from, until } = window;
     const dayEnds = (until - START) % DAY === 0;
@@ -163,12 +204,12 @@ export class UsageRestore {
     if (!canWrite()) return true;
     try {
       if (this.dryRun) this.preview = next;
-      else if (!await this.write(from, next, [], retry.failure)) throw new CheckpointUnavailable();
+      else if (!await this.write(from, next, [], failure)) throw new CheckpointUnavailable();
     } catch (error) {
-      this.retry = this.recordFailure(retry, error, "quarantine write", window, true);
+      retry.backoff = this.recordFailure(retry.backoff, describeFailure(error, "quarantine write"), window);
       return true;
     }
-    this.log(JSON.stringify({ event: "usage_restore_20261206_quarantined", dryRun: this.dryRun, ...this.logWindow(window), ...retry.failure }));
+    this.log(JSON.stringify({ event: "usage_restore_20261206_quarantined", dryRun: this.dryRun, ...this.logWindow(window), ...failure }));
     this.retry = undefined;
     if (dayEnds) this.logDay(dayStart, state.totals, false);
     return until < END;
@@ -210,8 +251,9 @@ export class UsageRestore {
     }
     const dayEnds = (until - START) % DAY === 0;
     const next = { cursor: until, totals: dayEnds ? empty() : totals };
+    if (!canWrite()) return undefined;
     if (this.dryRun) this.preview = next;
-    else if (!canWrite() || !await this.write(from, next, changes)) return undefined;
+    else if (!await this.write(from, next, changes)) return undefined;
     if (dayEnds) this.logDay(dayStart, totals, false);
     return until < END;
   }

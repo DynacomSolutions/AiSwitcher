@@ -80,7 +80,7 @@ import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
-import { UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
+import { runUsageRestoreTick, UsageRestore, usageRestoreMode } from "./usage-restore-pg.ts";
 import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
 import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
 import { S3ObjectStore } from "./transcripts/object-store.ts";
@@ -2187,11 +2187,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       const canRestore = (): boolean => warmed && !draining && (!leader || leader.isLeader());
       usageRestoreTimer = setInterval(() => {
         if (usageRestoreRun || toolsRollupRunning || !canRestore() || ledger.depth > 100) return;
-        usageRestoreRun = restore.tick(now(), canRestore).then((pending) => {
+        usageRestoreRun = runUsageRestoreTick(() => restore.tick(now(), canRestore), console.warn).then((pending) => {
           if (!pending) clearInterval(usageRestoreTimer);
-        }).catch(() => {
-          console.warn(JSON.stringify({ event: "usage_restore_20261206_failed", errorClass: "RestoreError", message: "The restore tick failed." }));
-          clearInterval(usageRestoreTimer);
         }).finally(() => { usageRestoreRun = undefined; });
       }, 2_000);
       usageRestoreTimer.unref?.();
