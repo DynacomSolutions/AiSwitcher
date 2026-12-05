@@ -80,6 +80,10 @@ import { createOtelExporterFromEnv, type OtelExporter } from "./otel.ts";
 import { RunawayTracker, runawayFromEnv } from "./runaway.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "./metrics.ts";
 import { migrate, PgGatewayStore } from "./pg-store.ts";
+import { UsageRestore } from "./usage-restore-pg.ts";
+import { missingReaderSettings, readerConfigFromEnv } from "./transcripts/config.ts";
+import { KimiUsageArchive } from "./transcripts/kimi-usage-pg.ts";
+import { S3ObjectStore } from "./transcripts/object-store.ts";
 import type { GatewayStore } from "./store.ts";
 import { MemoryHoldShare, PgHoldShare, type HoldShare } from "./hold-share.ts";
 import { MemoryUsageReadings, PgUsageReadings, type UsageReadings } from "./usage-readings.ts";
@@ -2126,10 +2130,11 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   // While it is catching up (first backfill, downtime) it runs again after 30 s, 2 chunks of 7 days a call.
   // Every call is idempotent and takes a database lock, so a second replica or a leader change never doubles a row.
   let toolsRollupRunning = false;
+  let usageRestoreRun: Promise<void> | undefined;
   let toolsRollupTicks = 0;
   let toolsRollupCatchUp: ReturnType<typeof setTimeout> | undefined;
   const toolsRollupTick = async (): Promise<void> => {
-    if (toolsRollupRunning || draining || !warmed || (leader && !leader.isLeader())) return;
+    if (toolsRollupRunning || usageRestoreRun || draining || !warmed || (leader && !leader.isLeader())) return;
     toolsRollupRunning = true;
     let behind = false;
     const wide = toolsRollupTicks % 12 === 0;
@@ -2167,6 +2172,30 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const toolsRollupTimer = setInterval(() => void toolsRollupTick(), hooks.toolsRollupMs ?? 300_000);
   toolsRollupTimer.unref?.();
   setTimeout(() => void toolsRollupTick(), hooks.toolsRollupFirstMs ?? 20_000).unref?.();
+
+  // The one-off restore reads the archive index in the gateway database, as the project rollup does.
+  let usageRestoreTimer: ReturnType<typeof setInterval> | undefined;
+  if (!hooks.openStore && process.env.AIS_GATEWAY_USAGE_RESTORE_20261206 !== "0") {
+    const archiveEnv = { ...process.env, AIS_GATEWAY_DATABASE_URL: opts.databaseUrl };
+    const archive = readerConfigFromEnv(archiveEnv);
+    if (!archive) {
+      console.warn(JSON.stringify({ event: "usage_restore_20261206_unavailable", missing: missingReaderSettings(archiveEnv) }));
+    } else {
+      const read = new KimiUsageArchive(sharedSql, new S3ObjectStore(archive.store), archive.ageIdentity);
+      const restore = new UsageRestore(sharedSql, read, process.env.AIS_GATEWAY_USAGE_RESTORE_20261206_DRY_RUN === "1", console.warn);
+      const canRestore = (): boolean => warmed && !draining && (!leader || leader.isLeader());
+      usageRestoreTimer = setInterval(() => {
+        if (usageRestoreRun || toolsRollupRunning || !canRestore() || ledger.depth > 100) return;
+        usageRestoreRun = restore.tick(now(), canRestore).then((pending) => {
+          if (!pending) clearInterval(usageRestoreTimer);
+        }).catch(() => {
+          // Database and archive errors can carry identifiers. Retry the same window and log no error payload.
+          console.warn(JSON.stringify({ event: "usage_restore_20261206_retry" }));
+        }).finally(() => { usageRestoreRun = undefined; });
+      }, 2_000);
+      usageRestoreTimer.unref?.();
+    }
+  }
 
   const pruneTimer = setInterval(() => {
     if (!warmed || draining) return;
@@ -2207,6 +2236,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       clearInterval(gaugeTimer);
       clearInterval(pruneTimer);
       clearInterval(toolsRollupTimer);
+      clearInterval(usageRestoreTimer);
       if (toolsRollupCatchUp) clearTimeout(toolsRollupCatchUp);
       clearInterval(pingTimer);
       clearTimeout(connectTimer);
@@ -2246,6 +2276,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
       await bounded(resetLogger.drain(), 5_000, "reset log writes").catch(() => undefined);
       await relay?.stop().catch(() => undefined);
       await sessionsEnrich?.enricher.stop().catch(() => undefined);
+      await usageRestoreRun;
       await leader?.stop().catch(() => undefined);
       await heartbeat?.stop().catch(() => undefined);
       // The chat drain needs only the shared SQL pool, the listener and the chat store, which stay open until the end.

@@ -3087,6 +3087,60 @@ Agent pods write transcripts under the identities root on their node. The transc
 The console reads the archive from the object store and the `ais_transcript_*` index tables (migrations `0025_transcripts`, `0026_transcript_encryption`).
 The session store uses `ais_session_*` tables. Both stores use age encryption for their parts. HoardDB keeps all transcript data and ledger rows.
 
+### Kimi and SubQ usage restore, 2 to 6 December 2026
+
+Migration `0045` creates the backup and progress tables. The gateway leader starts the job after readiness.
+Set `AIS_GATEWAY_USAGE_RESTORE_20261206=0` to stop the job.
+Set `AIS_GATEWAY_USAGE_RESTORE_20261206_DRY_RUN=1` to report matches and token sums without writing ledger, backup or progress rows.
+The gateway needs the transcript bucket's read settings and age identity listed under the console reader below.
+It reads the archive index in the gateway database, as migration `0042` does.
+The gateway DaemonSet needs access to the same read-only transcript bucket as the console for this job.
+
+The scan covers Bangkok calendar days and leaves a 15-minute buffer for ingestion. It checkpoints each short time window after a successful write.
+It reports matched and unmatched candidate counts and before and after sums for each provider and day. A partial report covers the processed part of today.
+Kimi's journal holds dated step starts and ends. The step end can hold uncached input, output, cache reads and cache writes.
+Kimi's normalised step usage has no separate reasoning count. Unknown reasoning stays NULL.
+The match requires the exact native session ID and one gateway request within one archive step window, with a 500 ms clock allowance.
+Incomplete steps, competing requests, duplicate ledger keys, missing sessions and incomplete archive reads leave candidates unmatched.
+SubQ's OpenCode sessions use SQLite, which the shipper excludes. SubQ candidates include requests with input but zero output. They remain unmatched.
+
+The backup and ledger changes commit together. The ledger has no row ID. The job uses the unique combination of timestamp, provider, app and session.
+It recomputes estimated cost with the current price table. A missing price leaves NULL for the regular cost backfill.
+TimescaleDB invalidates changed buckets in the usage cube. Its 5-minute policy refreshes those buckets. The real-time tail and counts view read the ledger directly.
+The same transaction rewinds the Tools and Projects rollups. The next rollup scans replace the changed days.
+
+For a revert, disable the job on all replicas. Run the following SQL in bounded timestamp windows.
+The uniqueness check rejects a timestamp, provider, app and session key that appears more than once in the ledger.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '250ms';
+SET LOCAL statement_timeout = '5s';
+
+WITH saved AS (
+  SELECT * FROM gateway_usage_restore_backup_20261206
+  WHERE ts >= :from::timestamptz AND ts < :until::timestamptz
+), unique_keys AS (
+  SELECT g.ts, g.provider, g.app, g.session_key
+  FROM gateway_usage g JOIN saved s USING (ts, provider, app, session_key)
+  WHERE g.ts >= :from::timestamptz AND g.ts < :until::timestamptz
+  GROUP BY g.ts, g.provider, g.app, g.session_key HAVING count(*) = 1
+)
+UPDATE gateway_usage g
+SET input_tokens = s.input_tokens, output_tokens = s.output_tokens,
+    cache_read_tokens = s.cache_read_tokens, cache_write_tokens = s.cache_write_tokens,
+    reasoning_tokens = s.reasoning_tokens, est_cost_usd = s.est_cost_usd
+FROM saved s JOIN unique_keys k USING (ts, provider, app, session_key)
+WHERE g.ts = s.ts AND g.provider = s.provider AND g.app = s.app AND g.session_key = s.session_key
+  AND g.ts >= :from::timestamptz AND g.ts < :until::timestamptz;
+
+UPDATE gateway_usage_projects_state
+SET rolled_through = LEAST(rolled_through, (:from::timestamptz AT TIME ZONE zone)::date - 1), complete = false;
+UPDATE gateway_usage_tools_state
+SET rolled_through = LEAST(rolled_through, (:from::timestamptz AT TIME ZONE zone)::date - 1), complete = false;
+COMMIT;
+```
+
 ### Interim: identities root outside the shared tree (plan M)
 
 The cluster moves the node identities root outside the repositories tree. Each agent pod mounts only the subpaths for its own identity.
