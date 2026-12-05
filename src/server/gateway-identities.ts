@@ -181,7 +181,10 @@ async function addGeminiAccount(input: GatewayIdentityInput, deps: GatewayIdenti
   const edit = await editGatewayRegistry(
     "gemini",
     deps,
-    (file) => {
+    (file, read) => {
+      if (deps.storeSettings && read.version === null) {
+        throw new HttpError(503, "the Gemini registry migration must finish before adding accounts", "registry_migration_pending");
+      }
       const identities = file.identities as Identity[];
       if (findIdentityByNameOrAlias(identities, input.name)) throw new HttpError(409, `"${input.name}" is already a Gemini account name or alias`);
       const entry: Identity = {

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { createApp } from "../../src/server/app.ts";
 import { consoleHaConfig, consoleHostReceiver } from "../../src/server/console-ha.ts";
@@ -7,12 +7,20 @@ import { decryptFile, encryptFile } from "../../src/gateway/home-store.ts";
 import { registryStorePath } from "../../src/server/gateway-registry.ts";
 import { WidgetService, widgetsListenerFetch } from "../../src/server/widgets.ts";
 
-const consoleToken = "SYNTHETIC_FIXTURE-console-token";
+import { AuthRefreshScheduler } from "../../src/server/auth-refresh.ts";
+import { SpendGuardScheduler } from "../../src/server/spend-guard.ts";
+import { PoolSwapScheduler } from "../../src/identities/pool/scheduler.ts";
+import { ResetExpiryNotifier } from "../../src/server/reset-expiry-push.ts";
+import * as geminiMigration from "../../src/server/gemini-registry-migrate.ts";
+import * as priceSource from "../../src/identities/model-price-source.ts";
+import * as workers from "../../src/server/workers.ts";
+import { GatewayAppsEnsurer } from "../../src/server/gateway-ensure.ts";
+
+const consoleToken = "SYNTHETIC_FIXTURE-console-token".padEnd(32, "_");
 const previousToken = "SYNTHETIC_FIXTURE-previous-token";
-const adminToken = "SYNTHETIC_FIXTURE-admin-token";
+const adminToken = "SYNTHETIC_FIXTURE-admin-token".padEnd(32, "_");
 const hostToken = "SYNTHETIC_FIXTURE-host-token";
 const storeKey = Buffer.from("SYNTHETIC_FIXTURE".padEnd(32, "_"));
-const registryPath = registryStorePath("claude");
 const loopback = "127.0.0.1";
 const allowedHost = "console.example.test";
 const hostHeader = { host: allowedHost };
@@ -42,7 +50,24 @@ function appWith(env: NodeJS.ProcessEnv, extras: Partial<Parameters<typeof creat
   });
 }
 
-function fakeGateway() {
+function applyEnv(env: NodeJS.ProcessEnv): () => void {
+  const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  return () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+function fakeGateway(tool: "claude" | "gemini" = "claude") {
+  const registryPath = registryStorePath(tool);
+  let rowExists = true;
+  let beforeRead: (() => Promise<void>) | undefined;
   let responseStatus = 200;
   let badCipher = false;
   let writes = 0;
@@ -55,18 +80,20 @@ function fakeGateway() {
       if (req.headers.get("authorization") !== `Bearer ${adminToken}`) return new Response(null, { status: 401 });
       if (responseStatus !== 200) return new Response(null, { status: responseStatus });
       const path = new URL(req.url).pathname;
-      const meta = { path: registryPath, kind: "registry", account: null, version };
-      if (path === "/store/files" && req.method === "GET") return Response.json({ files: [meta] });
+      const meta = { path: registryPath, kind: tool === "gemini" ? "derived" : "registry", account: null, version };
+      if (path === "/store/files" && req.method === "GET") return Response.json({ files: rowExists ? [meta] : [] });
       if (path === "/store/files/read") {
         const { paths } = await req.json() as { paths: string[] };
+        await beforeRead?.();
         const cipher = badCipher ? "SYNTHETIC_FIXTURE-invalid-cipher" : encryptFile(storeKey, registryPath, content).toString("base64");
-        return Response.json({ files: paths.includes(registryPath) ? [{ ...meta, cipher }] : [] });
+        return Response.json({ files: rowExists && paths.includes(registryPath) ? [{ ...meta, cipher }] : [] });
       }
       if (path === "/store/files" && req.method === "PUT") {
         const row = await req.json() as { path: string; cipher: string; expectedVersion: number };
-        if (row.path !== registryPath || row.expectedVersion !== version) return Response.json({ current: meta }, { status: 409 });
+        if (row.path !== registryPath || row.expectedVersion !== (rowExists ? version : null)) return Response.json({ current: meta }, { status: 409 });
         content = decryptFile(storeKey, row.path, Buffer.from(row.cipher, "base64"));
         writes += 1;
+        rowExists = true;
         return Response.json({ version: ++version });
       }
       return new Response(null, { status: 404 });
@@ -77,6 +104,8 @@ function fakeGateway() {
     get writes() { return writes; },
     set responseStatus(status: number) { responseStatus = status; },
     set badCipher(value: boolean) { badCipher = value; },
+    set rowExists(value: boolean) { rowExists = value; },
+    set beforeRead(value: (() => Promise<void>) | undefined) { beforeRead = value; },
   };
 }
 
@@ -100,11 +129,132 @@ test("HA is off by default and requires explicit store settings before boot", as
   }
 });
 
+test("HA rejects a short token at startup without exposing it", async () => {
+  const fake = fakeGateway();
+  using gateway = fake.gateway;
+  const shortToken = "SYNTHETIC_FIXTURE";
+  const restore = applyEnv({ ...settings(gateway.url.href), AIS_CONSOLE_TOKEN: shortToken, AIS_WIDGETS_PORT: undefined, AIS_WEB_DIST: undefined });
+  try {
+    await expect(startConsoleServer({ port: 0, managed: false })).rejects.toThrow(/^AIS_CONSOLE_TOKEN must have at least 32 characters$/);
+    expect(consoleToken).toHaveLength(32);
+    process.env.AIS_CONSOLE_TOKEN = consoleToken;
+    const console = await startConsoleServer({ port: 0, host: loopback, managed: false });
+    try {
+      expect(console.token).toBe(consoleToken);
+    } finally {
+      console.stop();
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("HA Gemini add waits for the migrated registry row", async () => {
+  const fake = fakeGateway("gemini");
+  using gateway = fake.gateway;
+  const app = appWith(settings(gateway.url.href));
+  const add = () => app.request("/api/gateway/identities/gemini", {
+    method: "POST",
+    headers: mutationHeaders,
+    body: JSON.stringify({ name: "fixture-member", label: "Fixture" }),
+  });
+  fake.rowExists = false;
+  const pending = await add();
+  expect(pending.status).toBe(503);
+  expect(await pending.json()).toMatchObject({ code: "registry_migration_pending" });
+  expect(fake.writes).toBe(0);
+  fake.rowExists = true;
+  const added = await add();
+  expect(added.status).toBe(201);
+  expect(await added.json()).toMatchObject({ tool: "gemini", identity: { name: "fixture-member" } });
+  expect(fake.writes).toBe(1);
+});
+
+test("managed HA starts no local jobs and drains accepted requests on SIGTERM", async () => {
+  const fake = fakeGateway();
+  using gateway = fake.gateway;
+  const restore = applyEnv({
+    ...settings(gateway.url.href),
+    AIS_WIDGETS_PORT: undefined,
+    AIS_WEB_DIST: undefined,
+    AIS_WEB_ALLOWED_HOSTS: allowedHost,
+    AIS_SPEND_GUARD: "1",
+    AIS_CLAUDE_SWAP: "1",
+    AIS_RESET_PUSH: "1",
+  });
+  const starters = [
+    spyOn(AuthRefreshScheduler.prototype, "start"),
+    spyOn(SpendGuardScheduler.prototype, "start"),
+    spyOn(PoolSwapScheduler.prototype, "start"),
+    spyOn(ResetExpiryNotifier.prototype, "start"),
+    spyOn(geminiMigration, "migrateGeminiRegistry"),
+    spyOn(priceSource, "startModelPriceRefresh"),
+    spyOn(workers, "warmUsageCaches"),
+    spyOn(GatewayAppsEnsurer.prototype, "start"),
+  ];
+  const signals = new Map<string, () => void>();
+  const on = process.on.bind(process);
+  const onSpy = spyOn(process, "on").mockImplementation((event: string | symbol, listener: () => void) => {
+    if (event === "SIGHUP" || event === "SIGTERM" || event === "SIGINT") {
+      signals.set(event, listener);
+      return process;
+    }
+    return on(event, listener);
+  });
+  const oldExitCode = process.exitCode;
+  const accepted = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let replica: Awaited<ReturnType<typeof startConsoleServer>> | undefined;
+  let inFlight: Promise<Response> | undefined;
+  try {
+    process.exitCode = undefined;
+    replica = await startConsoleServer({ port: 0, host: loopback, managed: true });
+    const base = `http://${loopback}:${replica.port}`;
+    const ready = await fetch(`${base}/api/ready`);
+    expect(ready.status).toBe(200);
+    await ready.arrayBuffer();
+    for (const starter of starters) expect(starter).not.toHaveBeenCalled();
+
+    fake.beforeRead = () => {
+      accepted.resolve();
+      return resume.promise;
+    };
+    inFlight = fetch(`${base}/api/status`, { headers: bearerHeader, signal: AbortSignal.timeout(2_000) });
+    await Promise.race([accepted.promise, inFlight.then(() => { throw new Error("request did not wait for the store"); })]);
+    const terminate = signals.get("SIGTERM");
+    expect(terminate).toBeDefined();
+    terminate!();
+
+    const draining = await fetch(`${base}/api/ready`, { signal: AbortSignal.timeout(2_000) });
+    expect(draining.status).toBe(503);
+    expect(await draining.json()).toEqual({ ok: false, draining: true });
+    resume.resolve();
+    const response = await inFlight;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true });
+    const deadline = Date.now() + 1_000;
+    while (process.exitCode === undefined && Date.now() < deadline) await Bun.sleep(5);
+    expect(Number(process.exitCode)).toBe(0);
+  } finally {
+    resume.resolve();
+    replica?.stop();
+    await inFlight?.catch(() => undefined);
+    process.exitCode = oldExitCode;
+    onSpy.mockRestore();
+    for (const starter of starters) starter.mockRestore();
+    restore();
+  }
+});
+
 test("HA requires a bearer on APIs and retains Host and mutation checks", async () => {
   const fake = fakeGateway();
   using gateway = fake.gateway;
   const app = appWith(settings(gateway.url.href), { peerAddress: loopback, peerPort: 50001, peerUid: () => process.getuid?.() });
   expect((await app.request("/api/status", { headers: hostHeader })).status).toBe(401);
+  for (const wrong of [`${consoleToken.slice(0, -1)}x`, "SYNTHETIC_FIXTURE-wrong"]) {
+    const response = await app.request("/api/status", { headers: { ...hostHeader, authorization: `Bearer ${wrong}` } });
+    expect(response.status).toBe(401);
+  }
   expect((await app.request("/api/status", { headers: { ...bearerHeader, host: "wrong.example.test" } })).status).toBe(403);
   expect((await app.request("/api/status", { headers: { ...hostHeader, authorization: `Bearer ${previousToken}` } })).status).toBe(200);
   expect((await app.request("/api/identities/claude", { method: "POST", headers: bearerHeader })).status).toBe(403);
@@ -162,12 +312,14 @@ test("replicas use the live shared store for readiness and fail closed when sett
 test("interim dispatch defaults off and forwards only the five authorised routes", async () => {
   const calls: { method: string; path: string; body: string; headers: Headers }[] = [];
   let drain = false;
+  let disconnect = false;
   using host = Bun.serve({
     hostname: loopback,
     port: 0,
-    async fetch(req) {
+    async fetch(req, server) {
       const path = new URL(req.url).pathname;
       calls.push({ method: req.method, path, body: await req.text(), headers: req.headers });
+      if (disconnect) void server.stop(true);
       return Response.json(drain ? { ok: false, draining: true } : { path }, {
         status: drain ? 503 : 200,
         headers: { "set-cookie": "SYNTHETIC_FIXTURE=host-cookie" },
@@ -213,10 +365,17 @@ test("interim dispatch defaults off and forwards only the five authorised routes
   expect(calls).toHaveLength(5);
 
   drain = true;
-  expect((await send(on, "POST", "/api/auth/subq-key")).status).toBe(503);
+  const draining = await send(on, "POST", "/api/auth/subq-key");
+  expect(draining.status).toBe(503);
+  expect(await draining.json()).toEqual({ ok: false, draining: true });
   expect(calls).toHaveLength(6);
-  await host.stop(true);
-  const unavailable = await send(on, "POST", "/api/auth/subq-key");
+
+  disconnect = true;
+  const unknown = await send(on, "POST", "/api/auth/subq-key");
+  expect(unknown.status).toBe(504);
+  expect(await unknown.json()).toMatchObject({ code: "outcome_unknown" });
+  expect(calls).toHaveLength(7);
+  const unavailable = await send(on, "GET", "/api/gateway/apps");
   expect(unavailable.status).toBe(503);
   expect(await unavailable.json()).toMatchObject({ code: "host_unavailable" });
 });
@@ -278,6 +437,6 @@ test("a new boot call outside the local jobs gate requires a review", async () =
     "app.fetch createConsoleWarmRequest Error validateWarmHtml warmResponse.text warmResponse.headers.get warmResponse.arrayBuffer import then m.announceSessionsSource catch app.fetch createConsoleWarmRequest response.arrayBuffer lifecycle.markReady " +
     "Bun.serve Math.min fetch Date.now lifecycle.beginRequest Response.json bunServer.requestIP URL trackResponseBody Response.json checkReady then trackResponseBody Response.json finishRequest Promise.resolve then app.fetch then trackResponseBody finishRequest " +
     "startWidgetsListener checkReady catch warmLimitsThenReady catch console.error String lifecycle.markReady local.startManaged writeServerState Date toISOString process.on lifecycle.waitForDrain stopScanWorkers clearServerState lifecycle.beginDrain consoleEvents.abort " +
-    "local?.stop widgetsServer?.stop stopServerAfterDrain then process.on process.on setInterval isIdleTooLong Date.now clearInterval shutdown idleCheckIntervalMs unref?. consoleEvents.abort local?.stop widgetsServer?.stop server.stop",
+    "local?.stop widgetsServer?.stop lifecycle.waitForDrain then server.stop stopServerAfterDrain stopped.then process.on process.on setInterval isIdleTooLong Date.now clearInterval shutdown idleCheckIntervalMs unref?. consoleEvents.abort local?.stop widgetsServer?.stop server.stop",
   );
 });

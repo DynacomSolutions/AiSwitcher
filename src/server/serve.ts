@@ -267,7 +267,9 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       consoleEvents.abort();
       local?.stop(true);
       void widgetsServer?.stop(false);
-      void stopServerAfterDrain(server, lifecycle).then(finishShutdownWhenDrained);
+      // Keep HA readiness reachable while accepted requests finish.
+      const stopped = ha ? lifecycle.waitForDrain().then(() => server.stop(false)) : stopServerAfterDrain(server, lifecycle);
+      void stopped.then(finishShutdownWhenDrained);
     };
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);

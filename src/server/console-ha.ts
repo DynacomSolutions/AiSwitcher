@@ -72,6 +72,7 @@ export function consoleHaConfig(env: NodeJS.ProcessEnv = process.env): ConsoleHa
   const storeSettings = () => consoleStoreSettings(env);
   const admin = storeSettings();
   const token = bearer(required(env, "AIS_CONSOLE_TOKEN"), "AIS_CONSOLE_TOKEN");
+  if (token.length < 32) throw new HttpError(503, "AIS_CONSOLE_TOKEN must have at least 32 characters");
   const previous = env.AIS_CONSOLE_PREVIOUS_TOKEN?.trim();
   const previousToken = previous ? bearer(previous, "AIS_CONSOLE_PREVIOUS_TOKEN") : undefined;
   const host = env.AIS_CONSOLE_HOST_DISPATCH === "1" ? {
@@ -123,7 +124,8 @@ export async function dispatchConsoleHost(request: Request, host: HostDispatch):
   const headers = new Headers({ authorization: `Bearer ${host.token}` });
   const contentType = request.headers.get("content-type");
   if (contentType) headers.set("content-type", contentType);
-  if (mutationMethod(request.method)) headers.set("x-ais-console", "1");
+  const write = mutationMethod(request.method);
+  if (write) headers.set("x-ais-console", "1");
   try {
     // One dispatch per request. A connection failure can leave a write in progress at the host.
     const response = await fetch(`${host.url}${url.pathname}${url.search}`, {
@@ -134,16 +136,17 @@ export async function dispatchConsoleHost(request: Request, host: HostDispatch):
       keepalive: false,
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]),
     });
-    if (response.status === 503) {
-      await response.body?.cancel().catch(() => undefined);
-      return consoleHostUnavailable();
-    }
     const responseHeaders = new Headers({ "cache-control": "no-store" });
     const type = response.headers.get("content-type");
     if (type) responseHeaders.set("content-type", type);
-    return new Response(response.body, { status: response.status, headers: responseHeaders });
+    // Read the write result before sending headers so a lost response has a clear outcome.
+    const body = write && response.body ? await response.arrayBuffer() : response.body;
+    return new Response(body, { status: response.status, headers: responseHeaders });
   } catch {
-    return consoleHostUnavailable();
+    return write ? Response.json({
+      error: "The host write result is unknown. Check the result before you try again.",
+      code: "outcome_unknown",
+    }, { status: 504, headers: { "cache-control": "no-store" } }) : consoleHostUnavailable();
   }
 }
 

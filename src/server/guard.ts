@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Context, Next } from "hono";
 import { readFileSync } from "node:fs";
 import { HttpError } from "./types.ts";
@@ -146,6 +147,15 @@ function sameUserLoopback(deps: GuardDeps, address: string | undefined, peerPort
   }
 }
 
+export function matchesConsoleBearer(auth: string | undefined, token: string, previousToken?: string): boolean {
+  if (auth === undefined) return false;
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  const actual = digest(auth);
+  const currentMatches = timingSafeEqual(actual, digest(`Bearer ${token}`));
+  const previousMatches = previousToken !== undefined && timingSafeEqual(actual, digest(`Bearer ${previousToken}`));
+  return currentMatches || previousMatches;
+}
+
 export async function consoleGuard(deps: GuardDeps, c: Context, next: Next): Promise<Response | void> {
   const hostOk = allowedHost(c.req.header("Host"), deps.port, deps.allowedHosts);
   const vhostOk = hostOk && vhostAllowed(c.req.header("Host"), deps.allowedHosts);
@@ -153,7 +163,7 @@ export async function consoleGuard(deps: GuardDeps, c: Context, next: Next): Pro
     throw new HttpError(403, "rejected: Host header is not loopback");
   }
   const auth = c.req.header("Authorization");
-  const bearerOk = auth === `Bearer ${deps.token}` || (deps.previousToken !== undefined && auth === `Bearer ${deps.previousToken}`);
+  const bearerOk = matchesConsoleBearer(auth, deps.token, deps.previousToken);
   // serve.ts stamps the Bun peer address onto the raw request before handing
   // it to Hono. When bound to 127.0.0.1 this always matches, which is the
   // intended default trust model, now narrowed to peers running as our own

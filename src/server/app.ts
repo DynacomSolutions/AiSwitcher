@@ -10,7 +10,7 @@ import { aisHome } from "../shared/ais-home.ts";
 import { isOnline } from "../shared/connectivity.ts";
 import { discoverLocalModels, resolveLlamaRunner } from "../shared/local-models.ts";
 import type { ToolConfig } from "../identities/types.ts";
-import { consoleGuard, type GuardDeps } from "./guard.ts";
+import { consoleGuard, matchesConsoleBearer, type GuardDeps } from "./guard.ts";
 import { ConsoleEvents } from "./console-events.ts";
 import { isAisLive } from "../shared/live-mode.ts";
 import { type AuthRefreshScheduler, type RefreshStatusDto } from "./auth-refresh.ts";
@@ -370,6 +370,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   const app = new Hono();
   const ha = deps.ha;
   const checkHaStore = ha && consoleHaStoreProbe(ha);
+  const guard = ha ? { ...deps, token: ha.token, previousToken: ha.previousToken, requireBearerToken: true } : deps;
   // Gateway mode: PostgreSQL is the only store for identities, pools and credentials (see gateway-registry.ts). Decided per request,
   // so the settings are read where they live and a console started before them still switches on.
   const gw: GatewayRegistryDeps = ha ? { ...deps.gatewayRegistry, storeSettings: ha.storeSettings } : deps.gatewayRegistry ?? {};
@@ -378,7 +379,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/metrics", (c) => c.text(renderScanMetrics() + sessionsReaderMetrics.render().join("\n") + "\n" + renderReadinessMetrics() + (ha ? "" : renderSnapshots(readSnapshots(favouritesStateDir()))) + databaseMetrics.renderPgPools().join("\n") + "\n", 200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" }));
 
   app.onError((err, c) => {
-    if (err instanceof HttpError) return c.json({ error: err.message }, err.status as 400);
+    if (err instanceof HttpError) return c.json({ error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status as 400);
     console.error("console: unhandled error:", err);
     return c.json({ error: err instanceof Error ? err.message : "internal error" }, 500);
   });
@@ -387,7 +388,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   // checks. Live images require the same bearer token as every other API path.
   app.get(
     "/api/health",
-    (c, next) => isAisLive() ? consoleGuard(deps, c, next) : next(),
+    (c, next) => isAisLive() ? consoleGuard(guard, c, next) : next(),
     (c) => c.json({ ok: true as const, version: pkg.version }),
   );
 
@@ -409,11 +410,11 @@ export function createApp(deps: ConsoleAppDeps): Hono {
           await next();
         });
       }
-      if (c.req.header("authorization") === `Bearer ${receiver.token}`) {
+      if (matchesConsoleBearer(c.req.header("authorization"), receiver.token)) {
         throw new HttpError(403, "host dispatch requires the private service address");
       }
     }
-    return consoleGuard(ha ? { ...deps, token: ha.token, previousToken: ha.previousToken, requireBearerToken: true } : deps, c, async () => {
+    return consoleGuard(guard, c, async () => {
       if (!ha) return next();
       if (mutationMethod(method)) ha.storeSettings();
       if (hostRoute) {
