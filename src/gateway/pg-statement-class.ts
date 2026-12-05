@@ -85,7 +85,7 @@ export function scanSql(text: string): { plain: string; blank: string } {
 
 // Each verb pattern is anchored to the start of the text or to a `;` so a verb inside an identifier is not matched.
 const LISTEN = /(?:^|;)\s*(?:listen|unlisten)\b/i;
-const SET = /(?:^|;)\s*(?:set\s+(?!local\b|transaction\b)|set\s*$|reset\s+)/i;
+const SET = /(?:^|;)\s*(?:set(?!\s+(?:local|transaction)\b)(?:\s|$)|reset\s+)/i;
 /** `set_config(name, value, is_local)`: session-wide unless the last argument is a literal true. A parameter or `false` counts as session. */
 const SET_CONFIG = /\bset_config\s*\(/i;
 const SET_CONFIG_LOCAL = /\bset_config\s*\([^;]*,\s*(?:true|'(?:t|true|on|yes|1)')\s*\)/i;

@@ -29,6 +29,13 @@ describe("classifyStatement", () => {
     expect(classifyStatement("INSERT INTO t (a) VALUES ($1) ON CONFLICT (id) DO UPDATE SET a = excluded.a")).toBe("other");
   });
 
+  test("SET LOCAL and SET TRANSACTION accept runs of whitespace", () => {
+    expect(classifyStatement("SET  LOCAL statement_timeout = 5000")).toBe("other");
+    expect(classifyStatement("SET\t\nTRANSACTION ISOLATION LEVEL SERIALIZABLE")).toBe("other");
+    expect(classifyStatement("SET /* note */ LOCAL lock_timeout = '1s'")).toBe("other");
+    expect(classifyStatement("SET  SESSION statement_timeout = 5000")).toBe("set");
+  });
+
   test("temp tables are session-only", () => {
     for (const q of ["CREATE TEMP TABLE t (a int)", "create temporary table t as select 1", "CREATE GLOBAL TEMPORARY TABLE t (a int)", "SELECT 1 INTO TEMP t"]) expect(classifyStatement(q)).toBe("temp_table");
     expect(classifyStatement("CREATE TABLE IF NOT EXISTS t (a int)")).toBe("other");
