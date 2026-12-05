@@ -114,9 +114,10 @@ export function formatCount(value: number): string {
 }
 
 /** Local YYYY-MM-DD from an epoch-milliseconds value. */
-export function formatDateMs(ms: number): string {
+export function formatDateMs(ms: unknown, fallback = "-"): string {
+  if (typeof ms !== "number") return fallback;
   const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return String(ms);
+  if (Number.isNaN(d.getTime())) return fallback;
   const month = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${d.getFullYear()}-${month}-${day}`;

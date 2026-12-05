@@ -95,8 +95,8 @@ export function periodRange(since: UsagePeriod, today: string): { from?: string;
   return since === 0 ? {} : { from: addDay(today, -(since - 1)), to: today };
 }
 
-/** The cube filter of the page state. A pool token expands to its members through the tree. */
-export function cubeFilter(state: UsageState, tree: AccountTree, today: string): CubeFilter {
+/** Build the shared selection filters. A pool token expands to its members through the tree. */
+function selectionFilter(state: UsageState, tree: AccountTree): CubeFilter {
   const identities = [...expandSelection(tree, { identity: state.identity, pool: state.pool })].map(cubeToken);
   // A selection that names nothing the tree knows must match nothing, not everything.
   if (identities.length === 0 && state.identity.length + state.pool.length > 0) identities.push(NO_MATCH);
@@ -105,8 +105,12 @@ export function cubeFilter(state: UsageState, tree: AccountTree, today: string):
     identities: new Set(identities),
     models: new Set(state.model.filter(isReportableModel)),
     apps: new Set(state.app),
-    ...periodRange(state.since, today),
   };
+}
+
+/** The cube applies the selected period to its daily rows. */
+export function cubeFilter(state: UsageState, tree: AccountTree, today: string): CubeFilter {
+  return { ...selectionFilter(state, tree), ...periodRange(state.since, today) };
 }
 
 export interface UsageOptions {
@@ -302,7 +306,7 @@ export interface SourceLike {
  * a source row has no app. Same rules as the cube, so the sources table and the cards name the same series.
  */
 export function filterSources<T extends SourceLike>(results: readonly T[], state: UsageState, tree: AccountTree): T[] {
-  const filter = cubeFilter(state, tree, "");
+  const filter = selectionFilter(state, tree);
   return results.filter((r) => {
     if (filter.providers && filter.providers.size > 0 && !filter.providers.has(r.provider)) return false;
     if (filter.identities && filter.identities.size > 0 && !filter.identities.has(identityKey(r.provider, r.identity.name))) return false;
