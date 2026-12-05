@@ -16,6 +16,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { Cdp, type Session } from "../../chrome-extension/test/e2e/cdp.ts";
+import { buildUsageSeries, sliceUsageSeries } from "../../../src/server/usage-series.ts";
 import type { BreakdownSeriesIdentity, BreakdownSeriesResponse, UsageProjectRow, UsageResponse, UsageResult, UsageSeriesResponse } from "../src/types/api.ts";
 
 const repoRoot = join(import.meta.dir, "../../..");
@@ -157,6 +158,7 @@ let page: Session;
 let base = "";
 let statusDelay = 0;
 let seriesUnavailable = false;
+let showCounterEvidence = false;
 
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -175,7 +177,9 @@ function body(path: string): unknown {
       }
       return doc;
     }
-    case "/api/usage/series": return cube();
+    case "/api/usage/series": return showCounterEvidence
+      ? { ...cube(), counterEvidence: sliceUsageSeries(buildUsageSeries({ payload: {}, zone: "UTC" })).counterEvidence }
+      : cube();
     case "/api/usage/projects": return projectsDoc();
     case "/api/usage/breakdown/series": return breakdownDoc();
     case "/api/identities": return { registries: REGISTRIES };
@@ -306,6 +310,32 @@ const ROUTES: { path: string; needs: string[] }[] = [
 ];
 
 describe("Usage comparisons", () => {
+  test("Overview renders the SubQ counter note in light and dark", async () => {
+    showCounterEvidence = true;
+    try {
+      await setViewport(1440, 1400, false);
+      await page.send("Page.navigate", { url: `${base}/usage` });
+      const selector = 'table[aria-label="SubQ daily counter evidence"]';
+      const rows = await waitFor("the four evidence rows", 10_000, async () => page.eval<string>(
+        `document.querySelector(${JSON.stringify(selector)})?.innerText || false`,
+      ));
+      for (const value of ["Asia/Bangkok", "No counter data", "No usable input data", "677,937", "161,321", "0.0677937", "0.0161321"]) {
+        expect(rows).toContain(value);
+      }
+      const card = `document.querySelector(${JSON.stringify(selector)}).closest('[data-slot=card]')`;
+      expect(await page.eval<string>(`${card}.innerText`)).toContain("745 outcomes with missing usage");
+      for (const theme of ["dark", "light"]) {
+        await page.eval(`document.documentElement.classList.toggle('dark', ${theme === "dark"})`);
+        await waitFor(`the ${theme} table colours`, 2_000, () => page.eval<boolean>(
+          `(() => { const card = ${card}; return getComputedStyle(card.querySelector("td")).color === getComputedStyle(card).color; })()`,
+        ));
+        await shot(`subq-counter-evidence-${theme}.png`);
+      }
+    } finally {
+      showCounterEvidence = false;
+    }
+  }, 15_000);
+
   test("the project totals identify the extra Overview filters", async () => {
     await setViewport(1440, 900, false);
     await page.send("Page.navigate", { url: `${base}/usage/projects?model=${MODELS[0]}&app=${APPS[0]}` });

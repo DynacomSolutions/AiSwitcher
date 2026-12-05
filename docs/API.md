@@ -937,6 +937,15 @@ that follows the data, not the clock (`generatedAt` is not part of it). A
 matching `If-None-Match` gets a 304 with no body. A client that sends
 `Accept-Encoding: gzip` gets gzip. `Cache-Control` is `private, no-cache`.
 
+The optional `counterEvidence` array contains fixed SubQ daily counter observations.
+Each record has `zone` (Asia/Bangkok), `day`, `provider`, `source` (victoriametrics),
+`state`, optional `observedModel` and nullable `observedUncachedInput`.
+The states are `observed`, `no-series` and `no-usable-input`.
+Only `observed` records carry an input count and can carry `observedInputEstimateUsd`.
+This estimate uses the model's vendor list price for uncached input.
+The date bounds apply to the Bangkok day keys. Matching records take part in the ETag.
+The records sit outside the cube columns and all usage totals.
+
 ```jsonc
 {
   "generatedAt": "...", "zone": "Asia/Bangkok", "dayRule": "...",

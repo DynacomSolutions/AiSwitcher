@@ -30,13 +30,13 @@ import { formatCount, formatDateMs, formatMoney, formatTokens } from "@/lib/form
 import { applyPeriod, periodLabel, periodRange, type UsageDayRange } from "@/lib/usage-period";
 import { decodeUsageSeries } from "@/lib/usage-cube";
 import {
-  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
+  activeFilterCount, buildUsageView, chartColour, cubeToken, dayInZone, filterCounterEvidence, filterSources, tokenSegments, usageOptions, USAGE_SCHEMA,
   type UsageMetric, type UsageState, type UsageView,
 } from "@/lib/usage-view";
 import { classifyUsageError, usageErrorLabel } from "@/lib/usage-summary";
 import { exclusionBadge } from "@/lib/exclusion";
 import type { BucketGranularity } from "@/lib/usage-cube";
-import type { GatewayUsageResponse, RealCostInfo, UsageResult } from "@/types/api";
+import type { GatewayUsageResponse, RealCostInfo, UsageCounterEvidence, UsageResult } from "@/types/api";
 
 const GRANULARITIES: { value: BucketGranularity; label: string }[] = [
   { value: "day", label: "Daily" },
@@ -249,6 +249,56 @@ function noteText(view: UsageView, errorCount: number): string {
 }
 
 /** The cards row: the Total tokens card with its stacked bar, then the other figures. */
+const COUNTER_STATUS = {
+  observed: "Recorded traffic observed",
+  "no-series": "No counter data",
+  "no-usable-input": "No usable input data",
+};
+
+function CounterEvidenceNote({ records }: { records: UsageCounterEvidence[] }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">SubQ daily counter evidence</CardTitle>
+        <CardDescription>Estimated from daily counters, no per-request rows.</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <Table aria-label="SubQ daily counter evidence">
+          <TableHeader>
+            <TableRow>
+              <TableHead scope="col">Day ({records[0]?.zone})</TableHead>
+              <TableHead scope="col">Evidence status</TableHead>
+              <TableHead scope="col">Model</TableHead>
+              <TableHead scope="col" className="text-right">Observed uncached input</TableHead>
+              <TableHead scope="col" className="text-right">Observed input estimate (USD)</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {records.map((record) => (
+              <TableRow key={record.day}>
+                <TableCell>{record.day}</TableCell>
+                <TableCell>{COUNTER_STATUS[record.state]}</TableCell>
+                <TableCell>{record.observedModel ?? "-"}</TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {record.state === "observed" ? formatCount(record.observedUncachedInput) : "-"}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {record.state === "observed" ? record.observedInputEstimateUsd?.toFixed(7) ?? "-" : "-"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {records.some((record) => record.state === "no-usable-input") ? (
+          <p className="mt-3 text-meta text-muted-foreground">
+            On 5 December, the Snap input counter showed zero increase. The usage tap recorded 745 outcomes with missing usage.
+          </p>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
 function SummaryCards({ view, period }: { view: UsageView; period: string }) {
   const { totals } = view;
   const segments = tokenSegments(totals).map((s) => ({ ...s, colour: SEGMENT_COLOURS[s.key], display: formatTokens(s.value) }));
@@ -559,6 +609,8 @@ export function UsagePage() {
     [cube, needsTree, state, tree, today],
   );
   const options = useMemo(() => (cube ? usageOptions(cube.rows) : undefined), [cube]);
+  const counterEvidence = filterCounterEvidence(series.data?.counterEvidence, state, Date.now());
+  const providers = [...new Set([...(options?.providers ?? []), ...(series.data?.counterEvidence ?? []).map((record) => record.provider)])].sort();
   const errorCount = series.data?.errors.length ?? 0;
 
   if (invalid) return <PageTabRedirect to={`${USAGE_BASE}${search}`} />;
@@ -587,7 +639,7 @@ export function UsagePage() {
         activeCount={activeFilterCount(state)}
         onClear={() => update({ provider: [], identity: [], pool: [], model: [], app: [], since: 0, from: "", to: "" })}
       >
-        <MultiSelect label="Provider" options={(options?.providers ?? []).map((p) => ({ value: p, label: p }))} selected={state.provider} onChange={(provider) => change({ provider })} />
+        <MultiSelect label="Provider" options={providers.map((p) => ({ value: p, label: p }))} selected={state.provider} onChange={(provider) => change({ provider })} />
         <IdentityTreeSelect tree={tree} selection={{ identity: state.identity, pool: state.pool }} onChange={(s) => change({ identity: s.identity, pool: s.pool })} />
         <MultiSelect label="Model" options={(options?.models ?? []).map((m) => ({ value: m, label: m }))} selected={state.model} onChange={(model) => change({ model })} />
         <MultiSelect label="App" options={(options?.apps ?? []).map((a) => ({ value: a, label: a }))} selected={state.app} onChange={(app) => change({ app })} />
@@ -620,6 +672,7 @@ export function UsagePage() {
               onGranularity={(g) => change({ g })}
               onRange={onRange}
             />
+            {counterEvidence.length > 0 ? <CounterEvidenceNote records={counterEvidence} /> : null}
           </>
         ) : null}
 
@@ -640,7 +693,16 @@ export function UsagePage() {
               identity={scope.identity}
               usageTotals={view?.totals}
               usageSettled={view !== undefined || series.isError}
-              after={<UsageDataStatus response={usage.data} refreshFailed={usage.isError} />}
+              after={(
+                <>
+                  <UsageDataStatus response={usage.data} refreshFailed={usage.isError} />
+                  {counterEvidence.length > 0 ? (
+                    <Link className="self-start text-meta text-muted-foreground underline" to={`${USAGE_BASE}${search}`}>
+                      See SubQ daily counter evidence in Overview
+                    </Link>
+                  ) : null}
+                </>
+              )}
             />
           </>
         ) : null}
