@@ -71,6 +71,10 @@ class UsageTabBoundary extends Component<{ children: React.ReactNode }, { failed
     return { failed: true };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error("Usage tab failed to render", error, info.componentStack);
+  }
+
   render() {
     return this.state.failed
       ? <ErrorBanner message="This Usage tab could not be displayed. Select another tab or reload the page." />

@@ -68,6 +68,7 @@ const BAD_SOURCE_DATES = [
   ["malformed", "bad-date"], ["out-of-range", 1e20],
 ] as const;
 let useBadSourceDates = false;
+let useThrowingSource = false;
 
 function usageWithBadSourceDates() {
   const report = { entries: [], totalInput: 123, totalOutput: 10, totalCacheRead: 0, totalCacheWrite: 0, totalMessages: 3, totalCost: 1 };
@@ -157,7 +158,17 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 function body(path: string): unknown {
   switch (path) {
-    case "/api/usage": return useBadSourceDates ? usageWithBadSourceDates() : usageDoc();
+    case "/api/usage": {
+      if (useBadSourceDates) return usageWithBadSourceDates();
+      const doc = usageDoc();
+      if (useThrowingSource) {
+        return {
+          ...doc,
+          results: [{ ...doc.results[0], extraCost: { label: { malformed: true }, active: false } }],
+        };
+      }
+      return doc;
+    }
     case "/api/usage/series": return cube();
     case "/api/usage/projects": return projectsDoc();
     case "/api/usage/breakdown/series": return breakdownDoc();
@@ -286,6 +297,35 @@ const ROUTES: { path: string; needs: string[] }[] = [
   { path: "/usage/orgs", needs: ["/api/usage", "/api/usage/series", "/api/usage/projects"] },
   { path: "/breakdown", needs: ["/api/usage/breakdown/series"] },
 ];
+
+test("a throwing Sources child shows the tab error banner and logs the exception", async () => {
+  const { identifier } = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const original = console.error;
+      console.error = (...args) => {
+        if (args[0] === "Usage tab failed to render") {
+          window.__usageError = { caught: args[1] instanceof Error, stack: args[2] };
+        }
+        original.apply(console, args);
+      };
+    })();`,
+  });
+  useThrowingSource = true;
+  try {
+    await page.send("Page.navigate", { url: `${base}/usage/sources` });
+    await waitFor("the Usage tab error banner", 5_000, () => page.eval<boolean>(
+      `document.querySelector("main")?.innerText.includes("This Usage tab could not be displayed.")`,
+    ));
+    const log = await waitFor("the Usage tab error log", 5_000, () =>
+      page.eval<{ caught: boolean; stack: string } | undefined>("window.__usageError"),
+    );
+    expect(log.caught).toBe(true);
+    expect(log.stack).toMatch(/\bat\s+\S/);
+  } finally {
+    useThrowingSource = false;
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  }
+}, 25_000);
 
 test("Sources retains rows with unavailable dates on direct load and tab navigation", async () => {
   useBadSourceDates = true;
