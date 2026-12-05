@@ -1,16 +1,35 @@
 # Highly available AIS console
 
-Run the console UI and portable API on three nodes. Keep host operations on one private `ais-host` service until each operation has a portable source. Losing that service must affect only host operations. The existing gateway DaemonSet continues to serve agent traffic. The current `dev/ais` deployment has one replica and ten hostPath volumes.
+Run the console UI and portable API on three nodes. Keep host operations on one private `ais-host` service until each operation has a portable source. Losing that service must affect only host operations. The existing gateway DaemonSet continues to serve agent traffic.
+
+Task 14.531 tracks the move to three stateless console replicas and a separate service for operations that require the host.
+
+## Current deployment and failure case
+
+At 03:48 ICT on 6 December 2026 (20:48 GMT on 5 December), `dev/ais` had one replica.
+It uses `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`.
+Its `nodeSelector` selects the single node by hostname.
+The deployment has no affinity, one disk-pressure toleration and no persistent volume claim.
+It mounts exactly ten hostPath volumes.
+The mounts are `~/.ais` (AIS home), `~/.claude`, `~/.codex`, `~/.grok`, `~/.kimi-code`, `~/.zai`, `~/.pi`, `~/.opencode`, `~/.bun` (cache) and `~/.ais/web-state`.
+
+Six Linux nodes were Ready, plus one Mac virtual-kubelet node.
+The nodes have no zone or region labels.
+Exclude the Mac node from console placement.
+
+On 6 December 2026, the single node was down from 03:12 to 03:28 ICT (20:12 to 20:28 GMT on 5 December).
+The console stayed Pending, and the gateway DaemonSet continued to serve agent traffic.
+Use this outage as the acceptance case for losing one node.
 
 ## Source and route count
 
 This inventory uses AiSwitcher main at `478b8879875fd6816d6bdda71a71704541e1f64d`. It uses the console manifests in the cluster repository under `ais/k8s/`. See the [API contract](../API.md), [console design](console-web.md) and [gateway design](gateway.md).
 
-Count each HTTP method and route template once. Query strings, provider examples, the implicit HEAD method and alternate listeners do not add another route. The widgets listener has its own explicit health route. The list includes live console routes missing from the contract. The two removed routes, `GET /api/sessions` and `GET /api/usage/breakdown`, remain 404 and are outside the count. The upstream OAuth and reset endpoints, Kubernetes proxy URLs, gateway admin endpoints and SPA wildcard are also outside the count.
+Count each HTTP method and route template once. Query strings, provider examples, the implicit HEAD method and alternate listeners do not add another route. The widgets listener has its own explicit health route. The inventory includes 81 routes. The API contract omits some live routes. The two removed routes, `GET /api/sessions` and `GET /api/usage/breakdown`, remain 404 and are outside the count. The upstream OAuth and reset endpoints, Kubernetes proxy URLs, gateway admin endpoints and SPA wildcard are also outside the count.
 
 ### Read plane and portable API
 
-**62 routes.** The API contract documents 54 of these. This plane includes gateway-backed writes. **Direct** means the handler has a full result with the configured shared sources and no host home. **Change** means it currently loses data, uses host state or cannot serve the full contract without a change. All rows assume the bootstrap changes below. Even direct handlers can attempt an optional local configuration read today.
+**62 routes.** This plane includes gateway-backed writes. **Direct** means the handler has a full result with the configured shared sources and no host home. **Change** means it currently loses data, uses host state or cannot serve the full contract without a change. All rows assume the bootstrap changes below. Even direct handlers can attempt an optional local configuration read today.
 
 | Method and route | Current source and change |
 | --- | --- |
@@ -33,8 +52,8 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `POST /api/identities/:tool/:name/retire` | Direct in gateway mode. Registry transition and credential tombstones. Test partial failure and concurrent login. |
 | `POST /api/identities/:tool/:name/unretire` | Direct in gateway mode. Registry transition. |
 | `POST /api/gateway/identities/:tool` | Direct. Gateway store. Gemini and SubQ are instances of this route. |
-| `PUT /api/gateway/pools/:tool/:pool/members/:member` | Direct. Versioned gateway registry edit. Send app provisioning to a single worker. |
-| `GET /api/events` | Change. The limits, pool and usage loaders still access host state. Use portable loaders and shared invalidation. |
+| `PUT /api/gateway/pools/:tool/:pool/members/:member` | Change. Versioned gateway registry edit. Dispatch to the host service for app provisioning until the single worker owns that job. |
+| `GET /api/events` | Change. The limits, pool and usage loaders still access host state. Use portable loaders in PR 1 and shared invalidation in PR 3. |
 | `GET /api/limits` | Change. Runs the host scan even with gateway admin. The merge and account enrichment also use host state. Preserve filters, raw and refresh semantics. |
 | `GET /api/pools/usage` | Change. Gateway ledger and local pool, Gemini and account readers. Replace local enrichment with shared sources. |
 | `GET /api/limits/auto-reset` | Direct. Gateway admin settings. |
@@ -46,12 +65,12 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `POST /api/limits/codex/:identity/resets/use` | Direct. Gateway reset with request ID. |
 | `GET /api/logs/resets` | Direct. Gateway admin reset log. |
 | `GET /api/gateway/usage` | Direct. Gateway admin per-app ledger. |
-| `GET /api/gateway/apps` | Change. Gateway admin, local pool names and process-local app provisioning status. |
+| `GET /api/gateway/apps` | Change. Gateway admin, local pool names and process-local app provisioning status. Dispatch to the host service until the single worker supplies status. |
 | `PUT /api/gateway/apps/:name` | Direct. Gateway admin app edit. |
 | `POST /api/gateway/apps/:name/revoke` | Direct. Gateway admin app revocation. |
-| `GET /api/models` | Direct. Gateway admin model check. Feeds the recent catalogue observations in the local price cache. |
+| `GET /api/models` | Direct. Gateway admin model check. The current handler fills `latestCatalogueModels` in the local `createApp` closure. |
 | `GET /api/models/:id` | Direct. Same catalogue and usage source. |
-| `GET /api/pricing` | Change. Gateway observations and price data. Replace the host price cache with memory or private ephemeral storage. Use one configured usage zone. |
+| `GET /api/pricing` | Change. Pricing reads `latestCatalogueModels`, so responses depend on which replica served `/api/models`. Read shared catalogue, price and usage revisions so replicas return the same `models` and `unpricedCount`. Use one configured usage zone. |
 | `GET /api/usage` | Change. The gateway ledger and imported history supply the figures. Registry labels and the usage zone still use local files. |
 | `GET /api/usage/series` | Change. Same figures, local pool membership and local zone. Keep content-derived ETags. |
 | `GET /api/usage/breakdown/series` | Change. Gateway tool rollup and revision are portable. Grouping and selector metadata need shared registries. Keep the local rollup branch for local installations. |
@@ -65,13 +84,13 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `GET /api/auth` | Change. Wrapped tools load local registries, credentials and account metadata. Use store metadata and gateway renewal state. Mark host-only logins unavailable separately. |
 | `GET /api/auth/refresh` | Change. Gateway renewal plus local scheduler reconciliation and pool lookup. Separate gateway results from any reported host status. |
 | `POST /api/auth/zai-key` | Direct in gateway mode. Writes the gateway key row. Local console writes the Crush config. |
-| `POST /api/auth/subq-key` | Direct in gateway mode. Encrypted gateway key row. Queue app provisioning. |
+| `POST /api/auth/subq-key` | Change. Encrypted gateway key row. Dispatch to the host service for app provisioning until the single worker owns that job. |
 | `POST /api/auth/bedrock-key` | Direct in gateway mode. Encrypted key and region row. |
-| `GET /api/push` | Change. Shared VAPID and subscription state already exist. Read job status from the shared job record. |
+| `GET /api/push` | Change. Shared VAPID and subscription state already exist. Dispatch to the host service for notifier status until the single worker supplies it. |
 | `POST /api/push/subscribe` | Direct in gateway push mode. Compare-and-swap on shared subscriptions. |
 | `POST /api/push/unsubscribe` | Direct in gateway push mode. Compare-and-swap on shared subscriptions. |
 | `POST /api/push/test` | Direct in gateway push mode. Send once per explicit request. Do not retry at the router. |
-| `POST /api/push/reset-expiry/check` | Change. Uses the host limits scan and local scheduler. Queue the same leased job as the scheduled check. |
+| `POST /api/push/reset-expiry/check` | Change. Dispatch to the host notifier for the manual check. After worker cutover, queue the same job as the scheduled check. |
 | `GET /api/widgets` | Direct. Static panel catalogue. |
 | `GET /api/widgets/:id` | Change. Gateway usage is portable. Agents, limits, identities and pools need portable loaders. Proxy only Claude swap and spend guard panels. |
 | `GET /api/widgets-health` | Direct on the separate widgets listener. Keep its narrow route and network policy. |
@@ -79,7 +98,7 @@ Count each HTTP method and route template once. Query strings, provider examples
 
 ### Host-bound and process-bound API
 
-**19 routes.** The API contract documents 18 of these. Route these requests to `ais-host` in the first release. A legacy host read, child process or stateful manager remains necessary for the full result.
+**19 routes.** Route these requests to `ais-host` in the first release. A legacy host read, child process or stateful manager remains necessary for the full result.
 
 | Method and route | Current dependency |
 | --- | --- |
@@ -130,7 +149,7 @@ The paths below use the effective local home. `AIS_HOST_HOME` also translates st
 | `serve.ts` → `workers.ts` → `cli/usage/` | `warmUsageCaches` queues stale breakdown markers even in external collector mode. Internal mode also schedules snapshot, breakdown and rollup workers. A separate collector polls transcript databases and creates `~/.ais/cache/usage/collector.external`. |
 | `serve.ts` → `identities/model-price-source.ts` | Hydrates and replaces `~/.ais/cache/model-prices.json` or the explicit cache path. Refreshes on an interval. Keep the validated snapshot in replica memory with jitter and bounded refresh, or publish a shared revision. |
 | `serve.ts` → `reset-expiry-push.ts`, `web-push.ts`, `push-state.ts` | Expiry ticks call the host limits scan when subscriptions exist. The pool tick uses gateway review. Local mode uses `push-vapid.json`, `push-subscriptions.json`, `reset-expiry-push.json` and `pool-threshold-push.json` under the push or web state directory. Gateway mode uses encrypted store rows. Explicit file paths force local mode. |
-| `serve.ts` → `browser-authorize.ts`, `sessions-db/source.ts` | Browser start-up configuration can read the legacy secrets file before injected values. Session source announcement reads configuration and may probe the database. Cluster session routes use the transcript archive path in `sessions-store.ts`. |
+| `serve.ts` → `browser-authorize.ts`, `sessions-db/source.ts` | Browser start-up configuration can read the legacy secrets file before injected values. For local consoles, session source announcement probes the database in auto mode when the reader settings are complete. Cluster session routes use the transcript archive path in `sessions-store.ts`. |
 
 ### Request paths and files
 
@@ -156,79 +175,146 @@ Make console mode explicit. In HA mode use a pod-local home, packaged static ass
 
 ### Registries and shared state
 
-- Use task 14.531 to supply one typed registry reader backed by gateway store rows. Keep aliases, tombstones, retirement and pool membership rules.
+- Use one typed registry reader backed by gateway store rows. Keep aliases, tombstones, retirement and pool membership rules.
 - Use this reader in status, limits, usage, app labels, agents, widgets, authentication and browser target selection.
 - Read Gemini membership and renewal state from the store. Read account display fields through a redacted metadata contract. Keep raw credentials out of responses.
 - Treat missing rows and failed reads separately. Return a scoped unavailable status if an authoritative read fails. Never fall back to a host mirror in HA mode.
 - Set one usage timezone in deployment configuration or use the rollup revision's zone. Remove the Tokscale config read in HA mode.
 - Keep the existing registry compare-and-swap. For retirement and login, use a generation check and an idempotent transition with credential cleanup on retry.
-- Use the existing encrypted push rows for VAPID, subscriptions, stages and episodes. Require store configuration so a temporary failure cannot cause local fallback.
+- Use the existing encrypted push rows for VAPID, subscriptions, stages and episodes.
+- Today, `gatewayModeActive` returns false when store settings are missing. Identity mutations then edit the local registry, and `POST /api/auth/zai-key` writes the local Crush config.
+- Refuse to start HA mode without explicit gateway store settings. Return 503 on writes if the settings become unavailable at runtime. Disable local fallbacks on every HA write path.
 
 ### Console authentication
 
-Use one versioned console bearer secret from Cloudwarden, injected read-only into all replicas and the trusted ingress component that supplies it. Keep it separate from admin and store keys. This replaces per-boot token generation in cluster mode. Keep `server.json` solely for local CLI lifecycle discovery. Replicas never write shared PID or bearer files. Accept current and previous versions during rotation. Deploy both versions to all verifiers before issuers switch. Remove the previous version after client migration. Use the existing authenticated ingress boundary and explicit allowed Hosts. Retain the current exposure and access policy on each client route. Preserve `X-AIS-Console: 1` for API writes. Disable the same-UID shortcut in HA mode and strip caller-supplied internal credentials at ingress.
+The API guard first checks the Host header. It then accepts a valid bearer, a same-UID loopback peer or an allowed virtual host (`vhostOk`).
+A reverse proxy with a Host in `AIS_WEB_ALLOWED_HOSTS` can use that last check for access.
+A shared secret changes no access checks unless HA mode sets `requireBearerToken` and the trusted ingress injects the bearer.
 
-First verify how the current ingress and remote clients get console access, including whether any consumer reads `server.json`. Test the browser, TUI and widgets on the canary before switching. Keep the old credential path available on the old backend during rollback. The HA tier and host service use a separate service credential. Never send gateway admin credentials or OAuth codes to logs.
+Use one versioned console bearer secret from Cloudwarden. Inject it read-only into the replicas and trusted ingress. Keep the existing ingress authentication. Strip caller-supplied internal credentials before injecting the bearer.
+Keep the Host check and require `X-AIS-Console: 1` on API writes.
+Keep console, internal service, gateway admin and store credentials separate.
+Accept the current and previous console token during rotation. Deploy both versions to all verifiers before issuers switch. Remove the previous version after client migration.
+
+`/browser/authorize`, `/auth/callback`, `/api/ready` and `/metrics` bypass the API guard.
+Preserve browser authorisation and CSRF checks, and the callback Host and OAuth state checks.
+Restrict probes and metrics to their required network paths. Preserve the separate widgets listener policy.
+
+Today, `serve.ts` generates a token at each boot and uses `state.ts` to write it to `server.json` in managed mode.
+Keep `server.json` and the per-boot token for local console discovery. HA replicas use the shared token and write no shared PID or bearer files.
+The readers in `cli/web.ts`, `cli/tui.ts`, `cli/herdr.ts` and `apps/tui` need a documented way to reach HA with the shared bearer.
+The Rust TUI already accepts `AIS_CONSOLE_TOKEN` and `AIS_CONSOLE_URL` for a direct connection.
+Keep the local console and its discovery file as the fallback for clients without an HA connection.
+Test the browser, TUI and widgets on the canary before switching. Keep the old credential path on the rollback backend.
 
 ### Login and host requests
 
 Use one allowlisted dispatch table with method and path, plus widget panel ID where necessary. Validate the console request before dispatch. Access `ais-host` through a private ClusterIP with an ingress NetworkPolicy. Enforce service authentication and the mutation guard on the host service. Forward only required headers. For host service connection failure, return HTTP 503 with code `host_unavailable` and message `This action needs the host service. The host service is unavailable.` A host operation with an uncertain result needs reconciliation before another attempt. The host outage must leave portable readiness green.
 
+In PR 1, dispatch the two provisioning writes and the three status or check requests marked for interim host dispatch in the portable inventory.
+The pool member and SubQ key writes currently call `deps.gatewayEnsure?.trigger`. Without an ensurer, that call does nothing.
+The push status and manual check need the reset notifier. The app list needs the ensurer status.
+Keep these requests with their host owner until the single worker takes over.
+Return 503 if the host owner is unavailable before dispatch. The host must accept the provisioning trigger before it returns success for either write.
+
 Initially send login start, callback, flow list, status, submit and cancel to the same host manager. Preserve the external callback URL. The Codex loopback callback replay must reach the process that owns the flow. Start new flows on one owner during cutover. Let old flows finish or offer an explicit restart before the old owner stops. A process loss interrupts a CLI PTY flow. Give the user a restart action and an explicit terminal status.
 
 Later use a fenced login worker and shared flow metadata with expiry, owner, phase and result. Store Gemini state and verifier encrypted with a short TTL. Claim each callback or code exchange once. Keep CLI stdin, PTY and vendor files on the owner worker. Use a private job directory and a pinned real CLI. Revoke the claim on cancellation and check the generation before grant promotion. A worker lease lets another worker mark a lost PTY flow failed. It cannot transfer a live PTY.
 
-Keep file backups with the host file owner. Serialize edits per canonical path. Compare the client revision before taking the backup. Keep the backup and replacement in the same owner's control. Preserve the Git backup lock and verify a recovery from the pre-edit copy.
+Keep file backups with the host file owner. Serialise edits per canonical path. Compare the client revision before taking the backup. Keep the backup and replacement in the same owner's control. Preserve the Git backup lock and verify a recovery from the pre-edit copy.
 
 ### Caches, events and singleton work
 
 Keep bounded read caches per replica. These include widgets, usage series, model and pricing data, archive parts and event responses. Cache keys must contain the relevant query, registry or rollup revision and configured zone. Apply per-key single-flight and bounded upstream concurrency. Size the PostgreSQL pools for three replicas plus surge. Avoid multiplying provider refresh calls by the number of views or replicas.
 
-Publish a shared revision after each committed mutation. Poll revisions with jitter. PostgreSQL notifications can reduce latency if the listener uses the session connection. Polling still detects missed notifications. Current process-local invalidation alone leaves other replicas stale. Each SSE connection has one owner. On reconnect to any ready replica, send a fresh snapshot or invalidate all topics. Use persisted event IDs only if the contract promises replay. Cap output queues and close streams on drain so clients can reconnect. Do not require sticky sessions.
+`ConsoleEvents.invalidate()` clears caches and notifies listeners in its own process.
+When a mutation on replica A changes shared data, clients on replica B see it at B's next successful poll.
+Normal limits and usage poll intervals range from 45 to 120 seconds. The auto-reset topic polls every 10 seconds.
+PR 1 accepts this delay. PR 3 publishes a shared revision after each committed mutation and polls those revisions with jitter.
+If PR 3 uses PostgreSQL notifications to reduce latency, use the session route for the listener and keep polling to detect missed notifications.
 
-| Job | Owner and failure handling |
-| --- | --- |
-| Auth refresh, `AIS_AUTH_REFRESH_INTERVAL_MS` | Gateway renews gateway-owned grants. Keep one host owner for remaining direct grants. HA processes must never run local OAuth refresh. If a redundant worker takes over a direct grant later, fence on credential generation and fail closed when ownership is unknown. |
-| Spend guard and pool swap | Keep host actions on their owning host. Do not enable host PID access for HA. Report host status as unavailable if the service fails. Before any failover worker can replace a grant, prove write fencing against CLI and launch-time actors. |
-| Herdr | No bridge runs in the current console. The local Herdr launcher can start a local daemon. There is no cluster Herdr job to elect. |
-| Reset expiry and pool alerts | One PostgreSQL lease per job. Use the gateway limits source. Manual checks enter the same job. Claim delivery by subscription, grant and stage before send, then record the result. A crash after provider acceptance can duplicate delivery. Use stable notification tags and bound retries. |
-| App ensure and delivery | Keep one host writer initially. Move to a leased worker with a durable delivery record and revision checks after Plan M. Preserve atomic app creation and distinguish creation from delivery success. |
-| Gemini registry migration | Run once in a versioned migration job. Retain its compare-and-swap and prove safe reruns. |
-| Usage collector and price refresh | Leave the host collector under its existing supervisor. Disable sampler and marker writes in HA. Price refresh can run per replica with jitter since it reads shared data and writes only private cache. |
+Each SSE connection has one owner. On reconnect to any ready replica, send a fresh snapshot or invalidate all topics.
+Use persisted event IDs only if the contract promises replay. Cap output queues and close streams on drain so clients can reconnect.
 
-Use the shared PostgreSQL engine. For an HA job, acquire a named lease with an atomic conditional update using database time. Renew before expiry. Assign a monotonically increasing fencing value to each new owner. Validate that value at durable state changes. On renewal failure, stop new work and cancel work that can still stop. For a provider action that cannot check the fence, use provider idempotency or reconcile the outcome before another attempt. A PostgreSQL session advisory lock is an option only on the session route. Use `AIS_GATEWAY_SESSION_DATABASE_URL` for session operations. Use the transaction route for short lease-row updates.
+#### Required startup gate
+
+Before moving any route, deploy an HA mode gate that skips all eight boot-time starters below on portable replicas.
+Skip their initialisation, state hydration, migration and timers. Keep each host job with its designated owner.
+The existing opt-outs describe current behaviour. The HA mode gate applies even if the operator omits them.
+
+| Starter in `serve.ts` | Current opt-out | Owner in HA |
+| --- | --- | --- |
+| `AuthRefreshScheduler` | `AIS_AUTH_REFRESH_INTERVAL_MS=0` stops scheduling. Boot still calls `hydrate()`. | The gateway renews gateway-owned grants. Keep one host owner for direct grants. Fence any future failover on credential generation. |
+| `SpendGuardScheduler` | `AIS_SPEND_GUARD=0` | The owning host keeps its scheduler and process access. |
+| `PoolSwapScheduler` | `AIS_CLAUDE_SWAP=0` for Claude, `AIS_POOL_SWAP_<TOOL>=0` for other tools | Keep host swaps on the owning host. Fence any later failover against CLI and launch-time swaps. |
+| `ResetExpiryNotifier` | `AIS_RESET_PUSH=0` | Keep the host notifier in PR 1. PR 3 moves checks and delivery to one worker. Use gateway limits and a durable delivery record. |
+| `migrateGeminiRegistry` | No dedicated opt-out | Run in a versioned migration job. Preserve compare-and-swap and prove safe reruns. |
+| `startModelPriceRefresh` | `AIS_MODEL_PRICES=off` disables the current price source. | Publish one validated price snapshot for portable readers. |
+| `warmUsageCaches` | `AIS_USAGE_COLLECTOR_MODE=external` stops the sampler. Boot still queues stale breakdown markers. | Keep the collector under its existing supervisor. Disable sampler and marker writes on portable replicas. |
+| `gatewayEnsure.start` | No dedicated opt-out | Keep one host ensurer in PR 1. Move to a single worker with a durable delivery record after Plan M. |
+
+Three ensurers each scan and attempt provisioning at boot and every ten minutes. Their queues and delivery state are process-local.
+Three current limits warm-ups each run the host limits scan and gateway merge. Replace them with bounded, portable readiness checks.
+With SSE clients on all three replicas, `ConsoleEvents` polls once per replica and can triple upstream reads.
+Use portable loaders and bound their concurrency. Remove the old host scans before enabling these polls on the portable tier.
+
+#### Worker ownership
+
+Reuse the session advisory lock in `src/gateway/pg-leader.ts` with a distinct lock key per console job.
+The existing lock elects one active owner and releases ownership when its session ends. Parameterise the lock key for console jobs.
+`src/gateway/pg-refresh-backend.ts` also uses `pg_try_advisory_lock` to guard refresh work.
+`src/gateway/projects-rollup-pg.ts` uses `pg_try_advisory_xact_lock` for work that fits in one transaction.
+Use `AIS_GATEWAY_SESSION_DATABASE_URL` for worker election and the transaction route for short state updates.
+
+On connection loss, stop new work and cancel work that can still stop.
+Use version checks on durable changes so a stale worker cannot commit them.
+Claim each notification by subscription, grant and stage before sending. Record the outcome after sending.
+A crash after provider acceptance can duplicate delivery. Use stable notification tags, bound retries and reconcile uncertain provider outcomes.
+Keep app creation atomic and record delivery success separately.
 
 ### Plan M
 
-Plan M makes the gateway DB the target for gateway app tokens and Cloudwarden the target for `mcpOAuth`. The current node files are interim copies. Producer and consumer cutover must precede removal of those copies. Use the credential store for gateway-owned vendor grants and the ledger or archive for history. Retire Codex home and legacy secrets delivery after consumer verification. This removes the host dependency from app ensure and rotation once delivery uses only shared services. It also lets a worker run supported logins with private scratch. Plan M does not move arbitrary file editing, Git backups, process control, local model discovery or host permissions into the database. Keep those operations on the host service or retire them with owner approval.
+Plan M (task 21.544) moves gateway app tokens to the gateway database and `mcpOAuth` to Cloudwarden. The current node files are interim copies. Producer and consumer cutover must precede removal of those copies. Use the credential store for gateway-owned vendor grants and the ledger or archive for history. Retire Codex home and legacy secrets delivery after consumer verification. This removes the host dependency from app ensure and rotation once delivery uses only shared services. It also lets a worker run supported logins with private scratch. Plan M does not move arbitrary file editing, Git backups, process control, local model discovery or host permissions into the database. Keep those operations on the host service or retire them with owner approval.
 
 ## Rollout and cluster manifest changes
 
 The cluster uses Kustomize under `ais/k8s/`. Make the following changes in the cluster repository in one rollout PR after the required console image is available.
 
-1. Add `console-ha-deployment.yaml` and `console-ha-service.yaml` with unique selectors. Leave the existing `ais` deployment and service in place during validation.
-2. Install three replicas with required host anti-affinity or hard topology spread across hostname domains. Use `maxSkew: 1`, `DoNotSchedule` and three eligible domains. Check room for a surge pod or use hard spread that permits a surge on an occupied domain. Use `RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1` and `minReadySeconds`.
-3. Remove the node pin and all ten hostPath volumes from HA. Remove the host home mapping, host Bun cache and host scan env. Set portable mode, an image asset path and explicit shared config. Keep gateway admin, store and archive access, including object read and encryption credentials. Keep the widgets port and links. Use a projected secret or environment for the versioned console secret. Add only a private `emptyDir` if scratch requires it.
-4. Stage `console-host-service.yaml` against the existing single pod after it can verify internal requests. Keep existing host mounts on this backend during validation. Later rename or replace that backend with `ais-host` using exclusive writer handover. Never start overlapping host schedulers or file writers.
-5. Update `rbac.yaml`, `headlamp-rbac.yaml` and NetworkPolicy. Give HA the agent metadata list permission only. Check for the bindings to the existing service account outside the AIS Kustomization before switching. Keep host delivery privileges on the host worker during transition. Keep the host service private. Allow only the HA identity and required monitoring. Move widgets service proxy access with the widgets endpoint.
-6. Add a `policy/v1` PodDisruptionBudget for the HA selector with `minAvailable: 2`. Confirm that node drain leaves two ready endpoints. Include all added manifests in `kustomization.yaml`. Pin the image in `kustomization.yaml` through the existing release process. Isolate the canary pin from the old deployment during validation.
-7. Set startup, readiness and liveness probes on the HA listener. Use `/api/ready` for readiness. Check the real SPA and an authenticated portable API call through the canary client route before switching. Verify widgets readiness on its client path. Readiness must validate the portable bootstrap. Liveness must remain independent of DB or host availability.
-8. Update `httproutes.yaml` for the console routes and their backend policies. Stage a private canary path or route. Check the existing mappings before switching. Keep gateway routes and services on their present backend. Switch all console routes and dashboards only after three Ready replicas serve from three distinct nodes.
-9. Keep the old console service as the rollback backend until acceptance. Restore the old route weights or backend references on rollback. Keep image and schema changes compatible with both deployments. Retain the old host service during rollback so file and login requests have one owner.
-10. Scrape HA instances by pod or endpoint. Keep host metrics on the host scrape. Update readiness and outage alerts before removing the old scrape target. Verify continuous collection in VictoriaMetrics.
+1. Release PR 1 with the HA startup gate and host dispatch. Keep all production routes on the existing service.
+2. Stage `console-host-service.yaml` against the existing single pod after it can verify internal requests. Keep the host mounts there. When you replace this backend, stop the previous host writer before starting its replacement.
+3. Add `console-ha-deployment.yaml` and `console-ha-service.yaml` with unique selectors. Pin the image in `kustomization.yaml` through the existing release process. Keep the canary image pin independent of the old deployment.
+4. Use required node affinity to select Linux nodes and exclude the Mac virtual-kubelet node. Set `topologySpreadConstraints` with `topologyKey: kubernetes.io/hostname`, `maxSkew: 1` and `whenUnsatisfiable: DoNotSchedule`. Spread three replicas across the eligible Linux nodes. Verify capacity for a surge pod. Set `RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1` and `minReadySeconds`.
+5. Remove the node pin and all ten hostPath volumes from HA. Remove the host home mapping, host Bun cache and host scan settings. Set portable mode, an image asset path and explicit shared configuration. Keep gateway admin, store and archive access, including object and encryption credentials. Inject the versioned console secret. Keep the widgets port and links. Add a private `emptyDir` only if scratch requires it.
+6. Update `rbac.yaml`, `headlamp-rbac.yaml` and NetworkPolicy. Give HA only the agent metadata list permission. Check existing service account bindings outside the AIS Kustomization. Keep delivery privileges with the host owner. Allow only the HA identity and required monitoring to access the host service. Move widgets proxy access with the widgets endpoint.
+7. Add a PodDisruptionBudget for the HA selector with `minAvailable: 2`. Confirm that a node drain leaves two ready endpoints. Include the new manifests in `kustomization.yaml`.
+8. Set startup, readiness and liveness probes. Use `/api/ready` for readiness and validate portable bootstrap there. Keep liveness independent of database and host availability. Stage a private canary in `httproutes.yaml`. Check the SPA, an authenticated portable API call and widgets through their client paths.
+9. Verify that the gate skips all eight starters on all three replicas. Check interim owner dispatch and three Ready endpoints on distinct Linux nodes. Pass these checks before switching any console or dashboard route. Keep gateway routes on their existing backend.
+10. Keep the old console service as the rollback backend until acceptance. Restore its route weights or backend references on rollback. Keep images and schemas compatible across deployments. Retain one host owner for files and logins.
+11. Scrape HA by pod or endpoint. Keep host metrics on the host scrape. Update readiness and outage alerts before removing the old scrape target. Verify continuous collection in VictoriaMetrics.
 
-On SIGTERM, make readiness fail immediately, stop new work, close SSE streams, then drain accepted requests and response bodies. Use the existing lifecycle tracking in `serve.ts` and `lifecycle.ts`. Give the pod a termination grace longer than the longest allowed request plus endpoint removal time. Remove ingress endpoints as soon as the pod drains. Use router retries for safe reads before response headers when an endpoint vanishes or reports drain. An idempotency contract must cover any retried mutation. A node failure can break an open connection. Zero downtime means the service stays available and clients reconnect. It cannot guarantee that a killed replica completes the request it held.
+On SIGTERM, fail readiness, stop new work and close SSE streams. Let accepted requests and response bodies finish.
+Use the lifecycle tracking in `serve.ts` and `lifecycle.ts`.
+Set termination grace longer than the longest allowed request plus endpoint removal time. Remove ingress endpoints when the pod starts to drain.
+
+The listener returns HTTP 503 with `{ok: false, draining: true}` before it dispatches a new request during drain.
+Retry safe reads at the router if an endpoint vanishes or reports drain before sending response headers.
+Disable router retries for all writes, including drain 503 responses and connection failures.
+If a connection breaks after dispatch, verify the outcome before attempting the write again.
+A node failure can break an open connection. Keep the service available so clients can reconnect.
 
 ## Acceptance evidence
 
-- Run the image with an empty private home, no hostPath and no local CLI. Deny writes outside scratch. Check all portable routes against contract fixtures.
-- Trace filesystem opens and child processes during boot, representative requests and SIGTERM. Verify no host paths, state files, scanner children or collector markers.
+- Run the image with an empty private home and without hostPath mounts or a local CLI. Deny writes outside scratch. Check all portable routes against contract fixtures.
+- Trace filesystem opens and child processes during boot, representative requests and SIGTERM. Verify that all eight starters stay off. Verify that boot and requests use no host paths, state files, scanner children or collector markers.
 - Compare gateway rows, labels, limits, history, pools, archive and widget output before switching. Exercise no data, dependency errors and stale metadata.
 - Route one bearer to every replica. Exercise rotation, rejected Hosts, missing mutation headers and the separate widgets allowlist.
 - Send concurrent registry writes to different replicas. Verify compare-and-swap and a single retirement or login promotion.
-- Open SSE on each replica. Mutate through another. Verify revision propagation, reconnect and a current snapshot after pod deletion.
-- Send a slow authenticated read through the real client route. Delete its pod with SIGTERM and verify the accepted response finishes. Repeat with forced loss and record retry and recovery.
-- Remove one node from the canary test path under read load. Show one replica per node before the fault and two ready endpoints during the fault. Confirm traffic, widgets and alerts.
+- Start HA without store settings and verify that startup fails. Remove the host owner and verify that provisioning writes return 503 without editing the store.
+- Compare pricing on all replicas before and after serving `/api/models` on one replica. Verify identical `models` and `unpricedCount` for the same revisions.
+- Open SSE on each replica. Mutate through another. Verify that PR 1 detects the change on the next successful poll. Verify revision propagation in PR 3.
+- Delete an SSE client's replica. Verify that the client reconnects to another replica and gets a current snapshot.
+- Send a slow authenticated read through the client route. Drain its pod with SIGTERM and verify that the accepted response finishes. Force a pod loss and verify read retry. Verify that the router sends each write once when it receives a drain 503 or loses the connection.
+- Reproduce the single-node outage in the canary under read load. Show three distinct nodes before the fault and two ready endpoints during it. Confirm console, widgets and gateway traffic, and check alerts.
 - Stop the host service in the test. Verify scoped 503 errors and continued portable traffic. Restore the service and verify writes, backup recovery and a complete login.
 - Kill a leased worker at each claim, side-effect and commit boundary. Verify bounded takeover, stale-owner rejection and the provider reconciliation rules.
 - Save rendered manifests, pod placement, EndpointSlice changes, request and reconnect results, and metrics covering the cutover. Compare the pre-cutover and post-cutover error rates.
@@ -239,8 +325,8 @@ Each row is one PR. Sizes are engineering estimates, excluding review and releas
 
 | PR | Size | Scope and acceptance |
 | --- | --- | --- |
-| **1. Hostless console read plane** | L, 3 to 5 days | Biggest availability gain. Add explicit HA mode, shared bearer, portable readiness and host dispatch. Use task 14.531's registry contract for labels and pool metadata. Wire the gateway limits, usage and auth read sources. Prove an empty-home boot and three replicas in integration tests. |
-| 2. First HA rollout | M, 1 to 2 days | Add cluster manifests, probes, private host service, safeguards and metrics. Run the canary and failure proofs. Switch routes after three Ready endpoints. |
-| 3. Shared console jobs and revisions | M, 2 to 3 days | Publish mutation revisions and lease the notification jobs. Prove distinct replicas see the same update and that worker failover preserves job state. Use polling and disable duplicate schedulers in PR 1 until this lands. |
+| **1. Hostless console read plane** | L, 3 to 5 days | Add the HA startup gate, required shared bearer, portable readiness and interim host dispatch. Use the shared registry for labels and pool metadata. Connect gateway limits, usage and auth sources. Verify empty-home startup and three replicas in integration tests. |
+| 2. First HA rollout | M, 1 to 2 days | Add cluster manifests, probes, private host service, safeguards and metrics. Verify the gate and owner dispatch on three Ready nodes. Run the canary and failure tests before switching routes. |
+| 3. Shared console jobs and revisions | M, 2 to 3 days | Publish mutation revisions and lease the notification jobs. Verify that replicas see the same update and worker failover preserves job state. Keep polling as the recovery path for missed updates. |
 | 4. Store-backed app delivery | L, 3 to 5 days | After Plan M consumer migration, move ensure and rotation delivery to the shared stores. Prove retryable delivery and remove the host token-copy paths. |
 | 5. Portable login worker | L, 3 to 5 days | Move supported login flows to a scoped worker. Test callback ownership, cancellation, loss and restart. Keep remaining host-specific flows on the host service. |
