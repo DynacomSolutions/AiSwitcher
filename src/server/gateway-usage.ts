@@ -560,6 +560,8 @@ export function historyHostRows(view: GatewayUsageHistoryView, filters: { tool?:
         g.entries.set(model, e);
       }
       e.input += r.inputTokens; e.output += r.outputTokens; e.cacheRead += r.cacheReadTokens; e.cacheWrite += r.cacheWriteTokens; e.messageCount += r.messages; e.cost += r.estCostUsd;
+      if (r.firstDay && (e.firstDay === undefined || r.firstDay < e.firstDay)) e.firstDay = r.firstDay;
+      if (r.lastDay && (e.lastDay === undefined || r.lastDay > e.lastDay)) e.lastDay = r.lastDay;
       if (r.firstDay && (g.first === undefined || r.firstDay < g.first)) g.first = r.firstDay;
       if (r.lastDay && (g.last === undefined || r.lastDay > g.last)) g.last = r.lastDay;
     } else if (r.source === "host-snapshot-daily" && r.day) {

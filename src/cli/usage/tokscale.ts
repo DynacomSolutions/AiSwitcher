@@ -589,6 +589,9 @@ export interface TokscaleEntry {
   reasoning: number;
   messageCount: number;
   cost: number;
+  /** First and last day the host history saw this model (imported history only). */
+  firstDay?: string;
+  lastDay?: string;
 }
 
 /** tokscale's `--json` output shape, confirmed by direct invocation against

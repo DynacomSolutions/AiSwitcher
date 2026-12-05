@@ -913,7 +913,7 @@ minutes), so clients should allow at least 11 minutes for that cold request.
 
 `GET /api/usage/series?from=&to=`
 
-The day cube for exact client-side filters. One row is one day of one provider,
+The day cube for client-side filters. Gateway rows are exact. The per-day model split of host rows is an estimate (see the rules below). One row is one day of one provider,
 identity, pool, app, consumer, model and source. A page filters and buckets the
 rows itself, so a filter change needs no request. Only `from` and `to`
 (`YYYY-MM-DD`, inclusive, both optional) are query keys. A bad day or `from`
@@ -959,9 +959,15 @@ matching `If-None-Match` gets a 304 with no body. A client that sends
   identity only. The host has per-model totals but no per-day model split, so
   each host row (dated or undated) is shared across the models of the report
   in proportion to their host totals (the report total of a model minus what the
-  ledger holds for it). The total of a model and of a provider is exact. The day
-  split of a model is an estimate. Host rows keep `app` and `consumer` null.
-  `model` is null only where the report names no model.
+  ledger holds for it). A model counts on a day only inside the first and last
+  day that the history names for it (a day with no such model falls back to all
+  models). Shares are fitted so each model gets close to its report total. Parts
+  below one token, one message and a millionth of a dollar make no row. The
+  total of an identity and of a provider is exact. The total of a model is exact
+  only when the host day totals equal the sum of the model totals (example:
+  report a 60, b 40 and a day total of 150 give a 90, b 60). The day split of a
+  model is an estimate. Host rows keep `app` and `consumer` null. `model` is
+  null only where the report names no model.
 - No usage counts twice. For one provider and identity, a day that has gateway
   rows takes its rows from the gateway only. Every other day of the `/api/usage`
   answer is a host row. This is the same cut as the splice that `/api/usage`

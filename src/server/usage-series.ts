@@ -19,7 +19,7 @@ import { GATEWAY_NO_ACCOUNT_NAME, NO_ACCOUNT_LEDGER_IDENTITY, PROVIDER_BY_TOOL, 
  *    answers a `by=app` read (an older admin sends rows with apps summed, and `app` is then null);
  *  - host transcripts and imported host history: day x provider x identity only (`dailyTotals`). The host has per-model
  *    totals but no per-day model split, so each host row is shared across the models of the report in proportion to
- *    their host totals (an estimate; the totals per model and per provider stay exact). Model null stays only where
+ *    their host totals and span (an estimate; only the total of an identity stays exact). Model null stays only where
  *    the report names no model.
  *
  * No usage counts twice. The payload of `/api/usage` is already spliced by `spliceHostRowsWithGateway`: for one
@@ -176,6 +176,8 @@ interface ReportEntryLike {
   reasoning?: number;
   messageCount?: number;
   cost?: number;
+  firstDay?: string;
+  lastDay?: string;
 }
 
 interface ReportLike {
@@ -210,12 +212,20 @@ const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v)
 
 type ModelTotals = { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; messages: number; cost: number };
 const FIELDS = ["input", "output", "cacheRead", "cacheWrite", "reasoning", "messages", "cost"] as const;
+/** A weight below this share of its report total is float noise, not usage. */
+const WEIGHT_EPS = 1e-9;
+/** Cost parts are kept to a millionth of a dollar, so a share too small to matter makes no row. */
+const COST_UNIT = 1e6;
+const FIT_ROUNDS = 40;
 
 /**
  * Shares the host rows without a model (`rows[from..]`, source host, model -1) across the models of the report entries.
- * The weight of a model is its report total minus what the gateway ledger already holds for it, per field. Each row is
- * split with cumulative rounding and the last model takes the rest, so a row and the sum of its parts are equal. A
- * field with no weight stays on the row under no model. Returns null when nothing changes.
+ * The weight of a model is its report total minus what the gateway ledger already holds for it, per field. A model
+ * counts on a day only inside the first and last day its entry names (an entry with no span counts on every day; a day
+ * where no model counts falls back to all models). Shares are fitted by iterative proportional scaling, so each row
+ * keeps its value and each model gets close to its weight over all rows. Parts are rounded cumulatively with the rest
+ * on the last active model, never below zero. A part that rounds to nothing in every field makes no row.
+ * Returns null when nothing changes.
  */
 function splitHostRows(
   rows: Row[],
@@ -225,55 +235,116 @@ function splitHostRows(
   gwByModel: ReadonlyMap<string, Partial<ModelTotals>>,
   modelId: (name: string) => number,
 ): Row[] | null {
-  const host = new Map<string, ModelTotals>();
+  const host = new Map<string, ModelTotals & { first?: string; last?: string }>();
   for (const e of entries) {
     const model = reportableModelOrLabel(typeof e.model === "string" ? e.model : null);
     const have = host.get(model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
     have.input += num(e.input); have.output += num(e.output); have.cacheRead += num(e.cacheRead); have.cacheWrite += num(e.cacheWrite);
     have.reasoning += num(e.reasoning); have.messages += num(e.messageCount); have.cost += num(e.cost);
+    if (typeof e.firstDay === "string" && (have.first === undefined || e.firstDay < have.first)) have.first = e.firstDay;
+    if (typeof e.lastDay === "string" && (have.last === undefined || e.lastDay > have.last)) have.last = e.lastDay;
     host.set(model, have);
   }
   const names = [...host.keys()].sort();
-  const weights = new Map<string, ModelTotals>();
+  const weight = new Map<string, ModelTotals>();
   const sums: ModelTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
   for (const name of names) {
     const h = host.get(name)!;
     const g = gwByModel.get(name);
-    const w = { ...h };
-    for (const f of FIELDS) { w[f] = Math.max(0, h[f] - (g?.[f] ?? 0)); sums[f] += w[f]; }
-    weights.set(name, w);
-  }
-  if (names.length === 0 || FIELDS.every((f) => sums[f] <= RESIDUAL_EPS)) return null;
-
-  const result: Row[] = [];
-  let changed = false;
-  for (let i = from; i < rows.length; i++) {
-    const r = rows[i]!;
-    if (r.source !== hostId || r.model !== -1) { result.push(r); continue; }
-    changed = true;
-    const left: Row = { ...r };
-    const parts = new Map<string, Row>();
+    const w = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
     for (const f of FIELDS) {
-      if (sums[f] <= RESIDUAL_EPS) continue;
-      const value = r[f];
+      const diff = h[f] - (g?.[f] ?? 0);
+      w[f] = diff > WEIGHT_EPS * Math.max(h[f], g?.[f] ?? 0, 1) ? diff : 0;
+      sums[f] += w[f];
+    }
+    weight.set(name, w);
+  }
+  const target: number[] = [];
+  for (let i = from; i < rows.length; i++) if (rows[i]!.source === hostId && rows[i]!.model === -1) target.push(i);
+  if (target.length === 0 || names.length === 0 || FIELDS.every((f) => sums[f] <= RESIDUAL_EPS)) return null;
+
+  const n = names.length;
+  // parts[row][model] is a Row built on first use.
+  const parts: Array<Map<number, Row>> = target.map(() => new Map());
+  const left: Row[] = target.map((i) => ({ ...rows[i]! }));
+  for (const f of FIELDS) {
+    if (sums[f] <= RESIDUAL_EPS) continue;
+    const w = names.map((name) => weight.get(name)![f]);
+    const live = w.map((x) => x > 0);
+    const values = target.map((i) => rows[i]![f]);
+    const total = values.reduce((a, b) => a + b, 0);
+    if (total <= 0) continue;
+    // The share matrix: a model counts on a dated row only inside its span.
+    const x: Float64Array[] = target.map((i, k) => {
+      const day = rows[i]!.day;
+      const row = new Float64Array(n);
+      let any = false;
+      if (day !== null && values[k]! > 0) {
+        names.forEach((name, j) => {
+          const m = host.get(name)!;
+          if (live[j] && (m.first === undefined || day >= m.first) && (m.last === undefined || day <= m.last)) { row[j] = w[j]!; any = true; }
+        });
+      }
+      if (!any) names.forEach((_, j) => { if (live[j]) row[j] = w[j]!; });
+      return row;
+    });
+    const want = w.map((v) => (v / sums[f]) * total);
+    const scaleRows = () => {
+      for (let k = 0; k < x.length; k++) {
+        let s = 0;
+        for (let j = 0; j < n; j++) s += x[k]![j]!;
+        const r = s > 0 ? values[k]! / s : 0;
+        for (let j = 0; j < n; j++) x[k]![j]! *= r;
+      }
+    };
+    scaleRows();
+    for (let round = 0; round < FIT_ROUNDS; round++) {
+      for (let j = 0; j < n; j++) {
+        let c = 0;
+        for (let k = 0; k < x.length; k++) c += x[k]![j]!;
+        if (c <= 0 || want[j]! <= 0) continue;
+        const r = want[j]! / c;
+        for (let k = 0; k < x.length; k++) x[k]![j]! *= r;
+      }
+      scaleRows();
+    }
+    // Round each row cumulatively over its active models. The last one takes the rest.
+    target.forEach((i, k) => {
+      const src = rows[i]!;
+      const value = values[k]!;
+      if (value <= 0) return;
+      let last = -1;
+      for (let j = n - 1; j >= 0; j--) if (x[k]![j]! > 0) { last = j; break; }
+      if (last < 0) return;
       let prev = 0;
       let cum = 0;
-      names.forEach((name, idx) => {
-        cum += weights.get(name)![f] / sums[f];
-        const upto = idx === names.length - 1 ? value : f === "cost" ? value * Math.min(1, cum) : Math.round(value * Math.min(1, cum));
-        const part = upto - prev;
-        prev = upto;
-        if (part === 0) return;
-        const row = parts.get(name) ?? { ...r, model: modelId(name), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
+      for (let j = 0; j <= last; j++) {
+        cum += x[k]![j]! / value;
+        const raw = j === last ? value : value * Math.min(1, cum);
+        const upto = j === last ? value : Math.min(value, f === "cost" ? Math.round(raw * COST_UNIT) / COST_UNIT : Math.round(raw));
+        const part = Math.max(0, upto - prev);
+        prev = Math.max(prev, upto);
+        if (part === 0) continue;
+        const row = parts[k]!.get(j) ?? { ...src, model: modelId(names[j]!), input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0, cost: 0 };
         row[f] = part;
-        parts.set(name, row);
-      });
-      left[f] = 0;
-    }
-    result.push(...parts.values(), left);
+        parts[k]!.set(j, row);
+      }
+      left[k]![f] = 0;
+    });
   }
-  return changed ? result : null;
+  const at = new Map<number, number>();
+  target.forEach((i, k) => at.set(i, k));
+  const result: Row[] = [];
+  for (let i = from; i < rows.length; i++) {
+    const k = at.get(i);
+    if (k === undefined) { result.push(rows[i]!); continue; }
+    for (const row of parts[k]!.values()) if (!isEmptyRow(row)) result.push(row);
+    if (!isEmptyRow(left[k]!)) result.push(left[k]!);
+  }
+  return result;
 }
+
+const isEmptyRow = (r: Row): boolean => r.input + r.output + r.cacheRead + r.cacheWrite + r.reasoning + r.messages + r.cost === 0;
 
 /** The Monday of the week that holds a "YYYY-MM-DD" day. */
 export function weekStart(day: string): string {
@@ -478,7 +549,10 @@ export function buildUsageSeries(input: BuildUsageSeriesInput): UsageSeriesCube 
     // Host rows with no model (dated days and the undated rest) take the per-model split of the report. The host has
     // per-model totals but no per-day model split, so each row is shared in proportion to the host share of each model.
     const split = splitHostRows(out, hostFrom, hostId, reportEntries, gwByModel, (m) => models.id(m));
-    if (split) out.splice(hostFrom, out.length - hostFrom, ...split);
+    if (split) {
+      out.length = hostFrom;
+      for (const r of split) out.push(r);
+    }
   }
 
   // Zero rows carry nothing: drop them (the gateway writes rows for refusals and probes with no usage).
@@ -560,7 +634,7 @@ export function sliceUsageSeries(cube: UsageSeriesCube, range: { from?: string; 
     from: first,
     to: last,
     noModelLabel: NO_MODEL_LABEL,
-    modelRule: "Host transcripts have per-model totals but no per-day model split. Each host row is shared across the models of its report in proportion to their host totals, so the total of a model is exact and its day split is an estimate. A row with model null is host usage whose report names no model. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
+    modelRule: "Host transcripts have per-model totals but no per-day model split. Each host row is shared across the models of its report, in proportion to their host totals and only on days inside the span of the model, so the day split of a model is an estimate and only the total of an identity is exact. A row with model null is host usage whose report names no model. The noModelLabel row is usage whose source named no real model. Clients keep it out of model filters.",
     appRule: "A row with app null has no app: host rows, and gateway rows when the admin does not answer a per-app day read (gatewayAppGrain is false).",
     costRule: "cost is an ESTIMATE (costKind estimate). Provider-reported real spend never enters this cube; read realCost from /api/usage.",
     gatewayAppGrain: cube.gatewayAppGrain,

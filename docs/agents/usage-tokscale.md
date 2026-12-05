@@ -501,9 +501,12 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 76
     `gatewayAppGrain: false`). Host transcripts and imported host history: day x provider x identity only
     (`dailyTotals`). The host has per-model TOTALS but no per-day model split, so each host row (dated or undated) is shared across the report models in proportion to their host totals
     (`splitHostRows`, 5 Dec 2026; before it the host rows kept `model` null and the Models tab showed 46 percent of tokens as
-    "(no model reported)"). Per-model and per-provider totals stay exact; only the day split of a model is an estimate. The old
-    splice (`spliceHostWithGateway`) scales pre-coverage model entries by a day ratio; the cube never does that, because
-    a filter must be exact, not proportional.
+    "(no model reported)"). The identity and provider totals stay exact; the day split of a model is an estimate. The old
+    splice (`spliceHostWithGateway`) scales pre-coverage model entries by a day ratio. The cube first refused to do that
+    (a filter must be exact), but the owner requires a model on every row (5 Dec 2026), so the cube now splits host rows
+    in proportion to the model weights, limited to the span of each model, with parts below one token dropped. Exact:
+    the total of an identity and a provider, and every gateway row. Estimate: the day split of a host model; the total of
+    a model is exact only when the host day totals equal the sum of the model totals.
   - **No double count.** The cube is built from the merged `/api/usage` payload (`mergeGatewayUsageWithHistory` or the host
     scan) and the same gateway view behind it. The merge already cuts each provider and identity at its first gateway day.
     The cube follows that cut: a day with gateway rows takes them from the gateway, any other day is a host row. So the
