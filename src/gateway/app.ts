@@ -693,9 +693,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
-      // A model-route request that the upstream answered must carry a tap result. "absent" says it never reached the tap, so a silent drop shows in the log and the metric.
-      const tapExpected = routeKind === "model" && httpStatus < 400;
-      const loggedTap = tap ?? (tapExpected ? "absent" : undefined);
+      // A served model-route request must carry a tap result. "absent" says it never reached the tap, so a silent drop shows in the log and the metric.
+      // A client abort or a stream error inside a 200 answer is no tap miss: the answer was cut, so it logs and counts "aborted". A Gemini countTokens call runs no model and has no usage.
+      const tapExpected = routeKind === "model" && httpStatus < 400 && geminiCall.method !== "countTokens";
+      const cut = status === "client_aborted" || status === "stream_error";
+      const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
       if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent" });
       const loggedUpstream = upstream && (app.provider === "gemini" ? { code: String(httpStatus) } : upstream);
       log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, ...(app.provider === "gemini" ? geminiLogFields() : {}), status, http: httpStatus, ...(httpStatus >= 400 ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname } : {}), ...(loggedTap ? { tap: loggedTap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));

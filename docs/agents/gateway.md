@@ -1905,13 +1905,14 @@ can read it):
   `kubectl -n <ns> logs deploy/ais-gateway | grep '"event":"stream_error"'`.
 - Served and requested model (5 Dec 2026). The gateway never maps or rewrites a model name on a Z.ai or Kimi route: the body goes upstream
   unchanged. A ledger row's `model` is the model the upstream reports in its answer (the requested name only when the answer names none).
-  The name the client asked for is kept apart in `requested_model` (migration `0040_usage_requested_model`). A `claude-*` request on a Z.ai
+  The model name that the gateway read from the request is kept apart in `requested_model` (migration `0040_usage_requested_model`). For a Gemini public call this is the levelled id (the client name with the thinking level applied), not the original client name. A `claude-*` request on a Z.ai
   or Kimi app is NOT refused: a client may pin a Claude name on the Anthropic-compatible route and the provider maps it itself
   (`test/gateway/usage-tap-kimi-zai.test.ts`). If the upstream echoes the requested `claude-*` name in its answer, the row shows that name.
 - Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result}` counts every model-route request that
-  the upstream answered (HTTP below 400). `result` is `ok`, `none` (an answer with no usage), `unparseable`, `overflow` or `absent`
-  (the request never reached the tap). The `request` log line carries the same value in `tap`. A rise of anything but `ok` for one
-  app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
+  the upstream answered (HTTP below 400), except a Gemini `countTokens` call (it runs no model). `result` is `ok`, `none` (an answer
+  with no usage), `unparseable`, `overflow`, `aborted` or `absent` (the request never reached the tap). `aborted` marks a client abort or a
+  `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
+  `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
   `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.

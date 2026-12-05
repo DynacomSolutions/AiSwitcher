@@ -238,7 +238,7 @@ export interface UsageRow {
   toolErrors?: number;
   /** Route classification: "model" for generation routes, "account" for account/served routes, "side" for lists, probes and other routes. */
   routeKind?: RouteKind;
-  /** The model name the client asked for. `model` is the one the upstream reported in its answer (the requested name only when the answer names none). Absent when the request named no model. */
+  /** The model name the gateway read from the request. For a Gemini public call it is the levelled id (the client name with the thinking level applied), not the original client name. `model` is the one the upstream reported in its answer (the requested name only when the answer names none). Absent when the request named no model. */
   requestedModel?: string;
 }
 

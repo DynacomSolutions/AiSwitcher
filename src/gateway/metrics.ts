@@ -253,7 +253,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly unreadable = new Counter("ais_gateway_credential_unreadable_total", "Credential reads that failed at warm-up, per app identity.");
   private readonly streamErrors = new Counter("ais_gateway_stream_errors_total", "Error events inside a response that began with HTTP 200, by app, provider, event and error type.");
   private readonly streamErrorTypes = new Set<string>();
-  private readonly usageTaps = new Counter("ais_gateway_usage_tap_total", "Usage tap outcome of model-route requests that the upstream answered, by app, provider and result (ok, none, unparseable, overflow, absent). A rise of anything but ok means tokens are not recorded.");
+  private readonly usageTaps = new Counter("ais_gateway_usage_tap_total", "Usage tap outcome of model-route requests that the upstream answered, by app, provider and result (ok, none, unparseable, overflow, aborted, absent). A rise of none, unparseable, overflow or absent on a served request means tokens are not recorded. aborted is a cut answer, not a miss.");
   private readonly browserCalls = new Counter("ais_gateway_browser_calls_total", "Browser tool calls by tool and outcome.");
   private readonly browserMcpRequests = new Counter("ais_gateway_browser_mcp_requests_total", "Browser MCP endpoint requests by JSON-RPC method and outcome.");
   private readonly devicePairs = new Counter("ais_gateway_device_pair_total", "Device pairing events by event (start, approval, claim, lan_push, revocation, app_token) and outcome.");
@@ -592,7 +592,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   }
 
   usageTap(e: { app: string; provider: string; result: string }): void {
-    const result = ["ok", "none", "unparseable", "overflow", "absent"].includes(e.result) ? e.result : "absent";
+    const result = ["ok", "none", "unparseable", "overflow", "aborted", "absent"].includes(e.result) ? e.result : "absent";
     this.usageTaps.inc({ app: e.app, provider: e.provider, result });
   }
 

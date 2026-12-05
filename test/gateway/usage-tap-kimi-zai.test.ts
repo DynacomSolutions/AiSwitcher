@@ -10,7 +10,7 @@ import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/
 const NOW = new Date("2026-12-05T08:00:00.000Z");
 const sse = (...events: unknown[]): string => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
 
-async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200, requestModel = "m-synthetic") {
+async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200, requestModel = "m-synthetic", opts: { stream?: ReadableStream<Uint8Array>; cancelAfterFirstChunk?: boolean; reqBody?: string } = {}) {
   const store = new MemoryGatewayStore();
   const written: UsageRow[] = [];
   const append = store.appendUsage.bind(store);
@@ -30,7 +30,7 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
     store,
     ledger,
     creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }), loggedOut: async () => false } as unknown as GatewayDeps["creds"],
-    fetch: (async () => new Response(answer, { status, headers: { "content-type": contentType } })) as unknown as typeof fetch,
+    fetch: (async () => new Response(opts.stream ?? answer, { status, headers: { "content-type": contentType } })) as unknown as typeof fetch,
     now: () => NOW,
     metrics,
     log: (line: string) => {
@@ -47,7 +47,12 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
     headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
     body: JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }),
   });
-  await res.arrayBuffer();
+  if (opts.cancelAfterFirstChunk) {
+    const reader = res.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise((r) => setTimeout(r, 20));
+  } else await res.arrayBuffer();
   await ledger.flush();
   return { rows: written, taps, status: res.status, log: logs.find((l) => l.event === "request") };
 }
@@ -88,15 +93,47 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
   });
 });
 
+describe("usage tap, cut answers and side calls", () => {
+  const enc = new TextEncoder();
+  test("a Kimi chat stream that the client cancels after one chunk is no tap miss", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode(sse({ model: "kimi-for-coding", choices: [{ index: 0, delta: { content: "x" } }] }).split("\n\n")[0] + "\n\n"));
+      },
+      pull: () => new Promise(() => undefined),
+    });
+    const { taps, log } = await run("kimi", "openai", "/chat/completions", "", "text/event-stream", 200, "m-synthetic", { stream, cancelAfterFirstChunk: true });
+    expect(taps.some((t) => t.result === "none")).toBe(false);
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "aborted" }]);
+    expect(log).toMatchObject({ tap: "aborted" });
+  });
+
+  test("a stream_error inside a 200 answer is no tap miss", async () => {
+    const answer = `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })}\n\n`;
+    const { taps, rows } = await run("zai", "anthropic", "/v1/messages", answer, "text/event-stream");
+    expect(rows[0]).toMatchObject({ status: "stream_error" });
+    expect(taps.some((t) => t.result === "none")).toBe(false);
+    expect(taps).toEqual([{ app: "tap-app", provider: "zai", result: "aborted" }]);
+  });
+
+  test("a top-level cached_tokens survives an empty prompt_tokens_details", async () => {
+    const answer = sse({ model: "kimi-for-coding", choices: [], usage: { prompt_tokens: 100, completion_tokens: 1, cached_tokens: 80, prompt_tokens_details: {} } });
+    const { rows } = await run("kimi", "openai", "/chat/completions", answer, "text/event-stream");
+    expect(rows[0]).toMatchObject({ cacheReadTokens: 80, inputTokens: 20 });
+  });
+});
+
 describe("usage tap counter", () => {
   test("renders by app, provider and result; an unknown result counts as absent", async () => {
     const { PrometheusMetrics } = await import("../../src/gateway/metrics.ts");
     const m = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
     m.usageTap({ app: "a", provider: "kimi", result: "none" });
     m.usageTap({ app: "a", provider: "kimi", result: "weird" });
+    m.usageTap({ app: "a", provider: "kimi", result: "aborted" });
     const text = m.render();
     expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="none"} 1');
     expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="absent"} 1');
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="aborted"} 1');
   });
 });
 

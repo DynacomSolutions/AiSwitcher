@@ -528,7 +528,7 @@ export class UsageTap {
     const prompt = num(u.prompt_tokens);
     if (prompt === undefined) return;
     // Moonshot reports the cached prompt tokens as `cached_tokens` on the usage object itself.
-    const cached = isObj(u.prompt_tokens_details) ? num(u.prompt_tokens_details.cached_tokens) : num(u.cached_tokens);
+    const cached = (isObj(u.prompt_tokens_details) ? num(u.prompt_tokens_details.cached_tokens) : undefined) ?? num(u.cached_tokens);
     this.setOpenAi(prompt, num(u.completion_tokens), cached);
   }
 
