@@ -37,9 +37,8 @@ export const ZAI_MODEL_PRICES: Record<string, ModelTokenPrice> = {
  * the models.dev opencode-go catalog; checked 3 September 2026). These
  * value usage AGAINST the plan's dollar-denominated windows ($12/5h,
  * $30/week, $60/month) — the plan bills in dollars, so this estimate is how
- * much of those windows the tokens consumed. Cache writes are new input at
- * the ordinary input rate; absent write prices mean the model doesn't
- * bill writes separately. */
+ * much of those windows the tokens consumed. The project uses the input
+ * rate for cache writes when OpenCode Go lists no cache-write rate. */
 export const OPENCODE_GO_MODEL_PRICES: Record<string, ModelTokenPrice> = {
   "grok-4.6": { cost_per_1m_in: 2, cost_per_1m_out: 6, cost_per_1m_in_cached: 0.5, cost_per_1m_out_cached: 0 },
   "grok-4.5": { cost_per_1m_in: 2, cost_per_1m_out: 6, cost_per_1m_in_cached: 0.3, cost_per_1m_out_cached: 0 },
@@ -100,10 +99,14 @@ export function normaliseOpencodeGoModelId(model: string): string {
   return OPENCODE_GO_MODEL_ALIASES[base] ?? base;
 }
 
-const PROVIDER_PRICES: Partial<Record<"zai" | "opencode-go", Record<string, ModelTokenPrice>>> = {
+const PROVIDER_PRICES = {
   zai: ZAI_MODEL_PRICES,
+  opencode: OPENCODE_GO_MODEL_PRICES,
   "opencode-go": OPENCODE_GO_MODEL_PRICES,
 };
+
+// Preserve the gateway's existing suffix and stealth alias matches.
+const GATEWAY_GO_VARIANT_TARGETS = new Set(["glm-5.2", "glm-5.3", "glm-5.3-flash"]);
 
 function normaliseModelId(model: string): string {
   const slash = model.indexOf("/");
@@ -405,12 +408,11 @@ export function estimateChatModelTokenCost(
   ) / 1_000_000;
 }
 
-/** Pi records uncached input, cache reads, and cache writes separately. Use
- * that real split when valuing plan-included Pi activity; cache writes are
- * new input at the ordinary input rate, while reads receive the provider's
- * cached-input rate. */
+/** Estimate usage with separate input, output, cache read and cache write
+ * counts. Use the input rate for cache writes and the cached-input rate for
+ * cache reads. */
 export function estimateDetailedModelTokenCost(
-  provider: "zai" | "opencode-go",
+  provider: keyof typeof PROVIDER_PRICES,
   model: string,
   inputTokens: number,
   outputTokens: number,
@@ -419,7 +421,11 @@ export function estimateDetailedModelTokenCost(
 ): number | undefined {
   const prices = PROVIDER_PRICES[provider];
   const modelId = provider === "opencode-go" ? normaliseOpencodeGoModelId(model) : normaliseModelId(model);
-  const price = prices?.[modelId];
+  let price = Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
+  if (!price && provider === "opencode") {
+    const target = normaliseOpencodeGoModelId(model);
+    if (GATEWAY_GO_VARIANT_TARGETS.has(target)) price = prices[target];
+  }
   if (!price) return undefined;
   return (
     (inputTokens + cacheWriteTokens) * price.cost_per_1m_in +

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { estimateCost, estimateCostWarn, priceNullCostGroup } from "../../src/gateway/usage.ts";
 import type { GatewayProvider } from "../../src/gateway/types.ts";
 import { buildPricingResponse, type ObservedModel } from "../../src/server/pricing.ts";
-import { MODEL_PRICE_SOURCES, ROUTE_MODEL_ALIASES } from "../../src/identities/model-pricing.ts";
+import { estimateChatModelTokenCost, MODEL_PRICE_SOURCES, ROUTE_MODEL_ALIASES } from "../../src/identities/model-pricing.ts";
 
 /** Synthetic list of (gateway provider, model) pairs that real usage reported. Every pair must have a price. */
 const SEEN: ReadonlyArray<readonly [GatewayProvider, string]> = [
@@ -71,6 +71,21 @@ describe("the vendor price rules", () => {
     expect(per("zai", "glm-5.4", "cacheReadTokens")).toBeCloseTo(0.26, 6);
   });
 
+  test.each(["glm-5.2", "glm-5.3"])("%s retains the Z.ai list price", (model) => {
+    expect(per("zai", model, "inputTokens")).toBeCloseTo(1.4, 6);
+    expect(per("zai", model, "outputTokens")).toBeCloseTo(4.4, 6);
+    expect(per("zai", model, "cacheReadTokens")).toBeCloseTo(0.26, 6);
+    expect(per("zai", model, "cacheWriteTokens")).toBeCloseTo(1.4, 6);
+  });
+
+  test.each(["glm-5.1", "glm-5"])("%s uses the same rates on Go and Z.ai", (model) => {
+    for (const field of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
+      const vendorRate = per("zai", model, field);
+      expect(vendorRate).toBeGreaterThan(0);
+      expect(per("opencode", model, field)).toBe(vendorRate);
+    }
+  });
+
   test("a Claude name sent to Z.ai is priced as the GLM model the route serves, never as Anthropic", () => {
     const target = ROUTE_MODEL_ALIASES.zai?.claude;
     expect(target).toBe("glm-5.3-flash");
@@ -86,7 +101,10 @@ describe("the vendor price rules", () => {
   test.each([
     ["glm-5.2", 1.4, 4.4, 0.26],
     ["glm-5.3", 1.4, 4.4, 0.26],
+    ["opencode-go/glm-5.2", 1.4, 4.4, 0.26],
+    ["opencode-go/glm-5.3", 1.4, 4.4, 0.26],
     ["opencode-go/glm-5.3-flash", 0.15, 0.5, 0.03],
+    ["opencode-go/longcat-2.0", 0.3, 1.2, 0.006],
   ] as const)("OpenCode Go uses its published rates for %s", (model, input, output, cacheRead) => {
     expect(per("opencode", model, "inputTokens")).toBeCloseTo(input, 6);
     expect(per("opencode", model, "outputTokens")).toBeCloseTo(output, 6);
@@ -99,6 +117,13 @@ describe("the vendor price rules", () => {
     expect(warnings).toEqual([]);
     expect(priceNullCostGroup({ ...counts, provider: "opencode", identity: "test", app: "test", requests: 1 }))
       .toEqual({ cost: input, unpriced: 0 });
+  });
+
+  test("free variants and stealth names retain their gateway prices", () => {
+    expect(per("opencode", "opencode-go/glm-5.3-free", "inputTokens")).toBeCloseTo(1.4, 6);
+    expect(per("opencode", "opencode-go/ox-alpha-free", "inputTokens")).toBeCloseTo(0.15, 6);
+    const model = "opencode-go/longcat-2.0-free";
+    expect(per("opencode", model, "inputTokens")).toBe(estimateChatModelTokenCost(model, 1_000_000, 0, 0, 0));
   });
 
   test("Qwen uses the Alibaba price and Grok uses the xAI price on any route", () => {

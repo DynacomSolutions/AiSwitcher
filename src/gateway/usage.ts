@@ -1,5 +1,5 @@
 import "../identities/model-price-source.ts";
-import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, normaliseOpencodeGoModelId, routeUpstreamModel } from "../identities/model-pricing.ts";
+import { estimateBedrockTokenCost, estimateChatModelTokenCost, estimateDetailedModelTokenCost, routeUpstreamModel } from "../identities/model-pricing.ts";
 import type { UsageStyle } from "./providers/index.ts";
 import type { GatewayProvider } from "./types.ts";
 import { redactText, summariseErrorJson, type UpstreamErrorSummary } from "./upstream-error.ts";
@@ -691,8 +691,9 @@ export function estimateCost(provider: GatewayProvider, c: UsageCounts): number 
       estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens)
     );
   }
-  if (provider === "opencode" && /^(glm-5\.[23]|glm-5\.3-flash)$/.test(normaliseOpencodeGoModelId(model))) {
-    return estimateDetailedModelTokenCost("opencode-go", model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+  if (provider === "opencode") {
+    const priced = estimateDetailedModelTokenCost("opencode", model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+    if (priced !== undefined) return priced;
   }
   if (provider === "bedrock") {
     // Bedrock on-demand rates (the full id first, so a regional profile keeps its own rate); a model that the table lacks falls back to the chat list.

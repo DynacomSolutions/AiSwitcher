@@ -275,12 +275,13 @@ Purchased GOOGLE_ONE_AI credits are the reset analogue: drawn only when the owne
 
 ### Price every model by its vendor (owner rule, 5 December 2026)
 
-The ledger estimates cost from published per-token rates. The model vendor's API list price is the default.
-Real spend (`realCost`) stays in its own column.
+Every request is priced at the API per-token list price of the VENDOR that owns the model, whatever plan or route served it (OpenCode Go,
+Kimi for Coding, the Z.ai coding plan, a subscription). Cost columns are ESTIMATES at API list price. REAL spend (`realCost`) stays in its own
+column and never mixes with them. The rules:
 
-- By default, use the model vendor's rates. `kimi-*` is Moonshot, `grok-*` is xAI, `glm-*` is Z.ai, `qwen*` is Alibaba, and `deepseek-*` is
+- Vendor of a model, not of the route: `kimi-*` is Moonshot, `grok-*` is xAI, `glm-*` is Z.ai, `qwen*` is Alibaba, `deepseek-*` is
   DeepSeek. `kimi-k3.1-pro` served by OpenCode Go uses the Moonshot price.
-  For GLM-5.2, GLM-5.3 and GLM-5.3-Flash on OpenCode Go, use OpenCode's published allowance rates. See [OpenCode Go in the gateway guide](gateway.md#per-provider-notes).
+  OpenCode Go allowance rates for `glm-5.2`, `glm-5.3` and `glm-5.3-flash` equal the Z.ai rates. [OpenCode Go in the gateway guide](gateway.md#per-provider-notes)
 - The vendor table is `VENDOR_PRICE_ROWS` in `src/identities/model-pricing.ts`. Each row has vendor, source (URL or the vendor-prefixed
   LiteLLM key; the generic LiteLLM fetch skips vendor-prefixed keys) and the date it was read. `MODEL_PRICE_ALIASES` holds the names that
   the vendor does not list. Each alias has a reason, and the owner confirms it. An alias is a last resort. Z.ai-only rates stay in
