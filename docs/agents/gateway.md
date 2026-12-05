@@ -511,8 +511,8 @@ back; meeting it is the app's job.
     row (`gateway_usage`), a runaway observation and a Console session count.
   - `meta`: everything else. Model lists (`GET <app>/models`, log reason `opencode:forward` and the like), usage and limit reads,
     served pool answers (`/wham/usage`, `/api/oauth/usage`, profile), account forwards (billing, `usages`), `api-key`, `tokenize-text`,
-    list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form), Code Assist probes
-    without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), every unknown GET or HEAD path, and refused paths.
+    list, search and speech side calls, Kimi file uploads, `count_tokens` and Gemini `countTokens` (Code Assist and public form),
+    Code Assist probes without a model (`loadCodeAssist`, `fetchAvailableModels`, quota reads), unknown GET or HEAD paths, and refused paths.
     An unknown POST path stays `inference` (it may be a model call). Meta calls also skip pool affinity (lookup and record). Meta requests create no session and no ledger row, even when the client sends a FIXED session header on every call
     (the T3 OpenCode home sets `x-opencode-session: <app name>`). The `instance-token` route is an admin route: it never reaches `record()`.
   - The one exception is spend: a meta call that the provider billed in tokens (a side call whose answer holds a usage block, such as `tokenize-text`) still writes its row, with no
