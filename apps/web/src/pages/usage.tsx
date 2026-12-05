@@ -20,7 +20,7 @@ import { UsageDataStatus } from "@/components/usage-data-status";
 import { EmptyState, ErrorBanner, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useGatewayUsageQuery, useUsageQuery, useUsageSeriesQuery } from "@/hooks/queries";
@@ -248,37 +248,39 @@ function noteText(view: UsageView, errorCount: number): string {
   return parts.join(" ");
 }
 
-/** The cards row: the Total tokens card with its stacked bar, then the other figures. */
 const COUNTER_STATUS = {
   observed: "Recorded traffic observed",
   "no-series": "No counter data",
   "no-usable-input": "No usable input data",
 };
+const COUNTER_DATE = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
 
 function CounterEvidenceNote({ records }: { records: UsageCounterEvidence[] }) {
+  const [first] = records;
+  if (!first) return null;
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-base">SubQ daily counter evidence</CardTitle>
         <CardDescription>Estimated from daily counters, no per-request rows.</CardDescription>
       </CardHeader>
-      <CardContent>
-        <Table aria-label="SubQ daily counter evidence">
+      <CardContent className="min-w-0 px-3 sm:px-5">
+        <Table aria-label="SubQ daily counter evidence" className="min-w-96">
           <TableHeader>
             <TableRow>
-              <TableHead scope="col">Day ({records[0]?.zone})</TableHead>
-              <TableHead scope="col">Evidence status</TableHead>
+              <TableHead scope="col" className="whitespace-normal">Day ({first.zone})</TableHead>
+              <TableHead scope="col" className="whitespace-normal">Evidence status</TableHead>
               <TableHead scope="col">Model</TableHead>
-              <TableHead scope="col" className="text-right">Observed uncached input</TableHead>
-              <TableHead scope="col" className="text-right">Observed input estimate (USD)</TableHead>
+              <TableHead scope="col" className="whitespace-normal text-right">Observed uncached input</TableHead>
+              <TableHead scope="col" className="whitespace-normal text-right">Observed input estimate (USD)</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {records.map((record) => (
               <TableRow key={record.day}>
                 <TableCell>{record.day}</TableCell>
-                <TableCell>{COUNTER_STATUS[record.state]}</TableCell>
-                <TableCell>{record.observedModel ?? "-"}</TableCell>
+                <TableCell className="whitespace-normal">{COUNTER_STATUS[record.state]}</TableCell>
+                <TableCell className="whitespace-normal">{record.observedModel ?? "-"}</TableCell>
                 <TableCell className="text-right tabular-nums">
                   {record.state === "observed" ? formatCount(record.observedUncachedInput) : "-"}
                 </TableCell>
@@ -289,16 +291,16 @@ function CounterEvidenceNote({ records }: { records: UsageCounterEvidence[] }) {
             ))}
           </TableBody>
         </Table>
-        {records.some((record) => record.state === "no-usable-input") ? (
-          <p className="mt-3 text-meta text-muted-foreground">
-            On 5 December, the Snap input counter showed zero increase. The usage tap recorded 745 outcomes with missing usage.
-          </p>
-        ) : null}
       </CardContent>
+      <CardFooter className="flex-col items-start gap-2 text-meta text-muted-foreground">
+        {records.map((record) => record.state === "no-usable-input" ? <p key={record.day}>{record.note}</p> : null)}
+        <p>Source: {first.sourceLabel}, read on {COUNTER_DATE.format(new Date(first.observedOn))}</p>
+      </CardFooter>
     </Card>
   );
 }
 
+/** The cards row: the Total tokens card with its stacked bar, then the other figures. */
 function SummaryCards({ view, period }: { view: UsageView; period: string }) {
   const { totals } = view;
   const segments = tokenSegments(totals).map((s) => ({ ...s, colour: SEGMENT_COLOURS[s.key], display: formatTokens(s.value) }));
@@ -672,7 +674,7 @@ export function UsagePage() {
               onGranularity={(g) => change({ g })}
               onRange={onRange}
             />
-            {counterEvidence.length > 0 ? <CounterEvidenceNote records={counterEvidence} /> : null}
+            <CounterEvidenceNote records={counterEvidence} />
           </>
         ) : null}
 

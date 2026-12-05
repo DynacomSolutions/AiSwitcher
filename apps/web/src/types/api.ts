@@ -1415,9 +1415,12 @@ export type UsageCounterEvidence = {
   day: string;
   provider: string;
   source: string;
+  sourceLabel: string;
+  observedOn: string;
 } & (
   | { state: "observed"; observedModel: string; observedUncachedInput: number; observedInputEstimateUsd?: number }
-  | { state: "no-series" | "no-usable-input"; observedModel?: string; observedUncachedInput: null }
+  | { state: "no-series"; observedModel?: never; observedUncachedInput: null }
+  | { state: "no-usable-input"; observedModel: string; observedUncachedInput: null; note: string }
 );
 
 export interface UsageSeriesResponse {

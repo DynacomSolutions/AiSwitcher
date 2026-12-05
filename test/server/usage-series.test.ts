@@ -359,6 +359,10 @@ test("SubQ counter evidence is dated metadata and leaves overlapping ledger tota
   expect(evidence.map((r) => "observedInputEstimateUsd" in r)).toEqual([false, true, true, false]);
   expect(evidence[1]).toMatchObject({ zone: "Asia/Bangkok", provider: "subq", observedModel: "subq-savant-1.4", observedInputEstimateUsd: 0.0677937 });
   expect(evidence[2]).toMatchObject({ observedInputEstimateUsd: 0.0161321 });
+  for (const record of evidence) {
+    expect(record).toMatchObject({ source: "victoriametrics", sourceLabel: "daily metric counters", observedOn: "2026-12-06" });
+  }
+  expect(evidence[3]).toMatchObject({ note: expect.stringContaining("745 outcomes with missing usage") });
 
   const single = await read("?from=2026-12-05&to=2026-12-05");
   const outside = await read("?from=2026-12-06");

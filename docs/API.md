@@ -937,12 +937,15 @@ that follows the data, not the clock (`generatedAt` is not part of it). A
 matching `If-None-Match` gets a 304 with no body. A client that sends
 `Accept-Encoding: gzip` gets gzip. `Cache-Control` is `private, no-cache`.
 
-The optional `counterEvidence` array contains fixed SubQ daily counter observations.
-Each record has `zone` (Asia/Bangkok), `day`, `provider`, `source` (victoriametrics),
-`state`, optional `observedModel` and nullable `observedUncachedInput`.
+The optional `counterEvidence` array contains fixed SubQ evidence for 2 to 5 December 2026 only.
+Each record has `zone` (Asia/Bangkok), `day`, `provider` and `state`.
+The `source` is `victoriametrics`, and the display value `sourceLabel` is `daily metric counters`.
+The `observedOn` field gives the read date as `YYYY-MM-DD` (2026-12-06).
+Records have nullable `observedUncachedInput` and can name an `observedModel`.
 The states are `observed`, `no-series` and `no-usable-input`.
 Only `observed` records carry an input count and can carry `observedInputEstimateUsd`.
 This estimate uses the model's vendor list price for uncached input.
+The `no-usable-input` record has a `note` that explains the missing input data.
 The date bounds apply to the Bangkok day keys. Matching records take part in the ETag.
 The records sit outside the cube columns and all usage totals.
 

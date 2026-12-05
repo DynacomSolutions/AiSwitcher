@@ -41,18 +41,31 @@ type CounterEvidence = {
   day: string;
   provider: "subq";
   source: "victoriametrics";
+  sourceLabel: string;
+  observedOn: string;
 } & (
   | { state: "observed"; observedModel: string; observedUncachedInput: number; observedInputEstimateUsd?: number }
-  | { state: "no-series" | "no-usable-input"; observedModel?: string; observedUncachedInput: null }
+  | { state: "no-series"; observedModel?: never; observedUncachedInput: null }
+  | { state: "no-usable-input"; observedModel: string; observedUncachedInput: null; note: string }
 );
 
-const SUBQ_COUNTER_SOURCE = { zone: "Asia/Bangkok", provider: "subq", source: "victoriametrics" } as const;
+const SUBQ_COUNTER_SOURCE = {
+  zone: "Asia/Bangkok",
+  provider: "subq",
+  source: "victoriametrics",
+  sourceLabel: "daily metric counters",
+  observedOn: "2026-12-06",
+} as const;
 // These fixed observations overlap ledger usage. They stay outside the cube rows.
 const SUBQ_COUNTER_EVIDENCE: readonly CounterEvidence[] = [
   { ...SUBQ_COUNTER_SOURCE, day: "2026-12-02", state: "no-series", observedUncachedInput: null },
   { ...SUBQ_COUNTER_SOURCE, day: "2026-12-03", state: "observed", observedModel: "subq-savant-1.4", observedUncachedInput: 677_937 },
   { ...SUBQ_COUNTER_SOURCE, day: "2026-12-04", state: "observed", observedModel: "subq-savant-1.4", observedUncachedInput: 161_321 },
-  { ...SUBQ_COUNTER_SOURCE, day: "2026-12-05", state: "no-usable-input", observedModel: "subq-snap-1.2", observedUncachedInput: null },
+  {
+    ...SUBQ_COUNTER_SOURCE, day: "2026-12-05", state: "no-usable-input",
+    observedModel: "subq-snap-1.2", observedUncachedInput: null,
+    note: "On 5 December, the Snap input counter showed zero increase. The usage tap recorded 745 outcomes with missing usage.",
+  },
 ];
 
 export interface UsageSeriesError {
