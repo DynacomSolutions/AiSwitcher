@@ -1401,6 +1401,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const nowMs = now.getTime();
     const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
     let first: GeminiBlocker | undefined;
+    /** The earliest reset Google itself gave in a 429, for members whose end is otherwise unknown. Used only when no member has a known end. */
+    let providerReset: GeminiBlocker | undefined;
     let credential: Hold | undefined;
     let quotaBlocked = false;
     let nextProviderRetry = Infinity;
@@ -1435,6 +1437,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const available = geminiMemberAvailability(blockers, creditsCoverFullWindow(app, usage) ? undefined : usage, reserve, nowMs);
       if (available?.kind === "quota") {
         quotaBlocked = true;
+        if (available.at === undefined) {
+          for (const b of blockers) {
+            if (b.kind === "quota" && b.at !== undefined && (providerReset?.at === undefined || b.at < providerReset.at)) providerReset = b;
+          }
+        }
         if (!cred && available.at === undefined && providerRetry !== undefined) {
           nextProviderRetry = Math.min(nextProviderRetry, providerRetry);
         }
@@ -1443,6 +1450,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (!available) credential ??= cred;
       } else if (available?.at !== undefined && (first?.at === undefined || available.at < first.at)) first = available;
     }
+    // A reading with no reset time must not hide the reset Google gave in its own 429. Never invent a time: this one is the provider's.
+    if (!first && providerReset) first = providerReset;
     if (!first && !quotaBlocked && credential) {
       record(identityForRow, "credential_error", 502, undefined, false, undefined, model, reason);
       return providerError(style, 502, credential.message ?? "upstream credential unavailable", "credential_unavailable");
