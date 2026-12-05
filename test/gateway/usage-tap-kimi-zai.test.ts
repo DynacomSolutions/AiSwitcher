@@ -1,0 +1,101 @@
+import { describe, expect, test } from "bun:test";
+import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
+import { noopMetrics, type GatewayMetrics } from "../../src/gateway/metrics.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { generateToken } from "../../src/gateway/tokens.ts";
+import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/gateway/types.ts";
+
+/** Synthetic end-to-end proof: the usage tap records tokens for Kimi and Z.ai answers, and a request with no tap result is visible. */
+const NOW = new Date("2026-12-05T08:00:00.000Z");
+const sse = (...events: unknown[]): string => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
+
+async function run(provider: GatewayProvider, style: ApiStyle, path: string, answer: string, contentType: string, status = 200) {
+  const store = new MemoryGatewayStore();
+  const written: UsageRow[] = [];
+  const append = store.appendUsage.bind(store);
+  store.appendUsage = async (rows: UsageRow[]) => {
+    written.push(...rows);
+    await append(rows);
+  };
+  const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+  const t = generateToken();
+  const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "ns", provider, style, target: { kind: "pin", identity: "alice" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
+  await store.putApp(app);
+  await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
+  const taps: Array<{ app: string; provider: string; result: string }> = [];
+  const metrics = { ...noopMetrics, usageTap: (e: { app: string; provider: string; result: string }) => void taps.push(e) } as unknown as GatewayMetrics;
+  const logs: Array<Record<string, unknown>> = [];
+  const deps = {
+    store,
+    ledger,
+    creds: { get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }), loggedOut: async () => false } as unknown as GatewayDeps["creds"],
+    fetch: (async () => new Response(answer, { status, headers: { "content-type": contentType } })) as unknown as typeof fetch,
+    now: () => NOW,
+    metrics,
+    log: (line: string) => {
+      try {
+        logs.push(JSON.parse(line) as Record<string, unknown>);
+      } catch {
+        // not JSON
+      }
+    },
+    sleep: async () => {},
+  } as unknown as GatewayDeps;
+  const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "m-synthetic", messages: [], max_tokens: 1, stream: true }),
+  });
+  await res.arrayBuffer();
+  await ledger.flush();
+  return { rows: written, taps, log: logs.find((l) => l.event === "request") };
+}
+
+describe("usage tap through the gateway app, Kimi and Z.ai", () => {
+  test("Kimi chat stream with the usage in the last choice records its tokens", async () => {
+    const answer = sse({ model: "kimi-for-coding", choices: [{ index: 0, delta: { content: "x" } }] }, { model: "kimi-for-coding", choices: [{ index: 0, delta: {}, finish_reason: "stop", usage: { prompt_tokens: 50, completion_tokens: 6, cached_tokens: 10 } }] });
+    const { rows, taps, log } = await run("kimi", "openai", "/chat/completions", answer, "text/event-stream");
+    expect(rows[0]).toMatchObject({ provider: "kimi", inputTokens: 40, outputTokens: 6, cacheReadTokens: 10, status: "ok" });
+    expect(log).toMatchObject({ tap: "ok" });
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
+  });
+
+  test("Z.ai chat stream with top-level usage records its tokens", async () => {
+    const answer = sse({ model: "glm-5.4", choices: [{ index: 0, delta: { content: "x" } }] }, { model: "glm-5.4", choices: [], usage: { prompt_tokens: 30, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 5 } } });
+    const { rows, taps } = await run("zai", "openai", "/chat/completions", answer, "text/event-stream");
+    expect(rows[0]).toMatchObject({ provider: "zai", inputTokens: 25, outputTokens: 4, cacheReadTokens: 5 });
+    expect(taps[0]).toMatchObject({ result: "ok" });
+  });
+
+  test("Z.ai and Kimi Anthropic streams record their tokens", async () => {
+    const answer = `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { model: "glm-5.4", usage: { input_tokens: 12, output_tokens: 1 } } })}\n\nevent: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 9 } })}\n\n`;
+    for (const provider of ["zai", "kimi"] as const) {
+      const { rows } = await run(provider, "anthropic", "/v1/messages", answer, "text/event-stream");
+      expect(rows[0]).toMatchObject({ inputTokens: 12, outputTokens: 9 });
+    }
+  });
+
+  test("an answer without usage is counted as none, never silent", async () => {
+    const { taps, log } = await run("kimi", "openai", "/chat/completions", sse({ model: "kimi-for-coding", choices: [{ index: 0, delta: { content: "x" } }] }), "text/event-stream");
+    expect(log).toMatchObject({ tap: "none" });
+    expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "none" }]);
+  });
+
+  test("an upstream error is not counted as a tap miss", async () => {
+    const { taps } = await run("kimi", "openai", "/chat/completions", '{"error":{"message":"x"}}', "application/json", 500);
+    expect(taps).toEqual([]);
+  });
+});
+
+describe("usage tap counter", () => {
+  test("renders by app, provider and result; an unknown result counts as absent", async () => {
+    const { PrometheusMetrics } = await import("../../src/gateway/metrics.ts");
+    const m = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
+    m.usageTap({ app: "a", provider: "kimi", result: "none" });
+    m.usageTap({ app: "a", provider: "kimi", result: "weird" });
+    const text = m.render();
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="none"} 1');
+    expect(text).toContain('ais_gateway_usage_tap_total{app="a",provider="kimi",result="absent"} 1');
+  });
+});

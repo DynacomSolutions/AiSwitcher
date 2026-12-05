@@ -1903,6 +1903,11 @@ can read it):
   half way). The counter `ais_gateway_stream_errors_total{app,provider,event,error_type}` counts each one; the Watchdog rule
   `ais-gateway-stream-errors` alerts on more than 5 in 15 minutes for one app.
   `kubectl -n <ns> logs deploy/ais-gateway | grep '"event":"stream_error"'`.
+- Usage tap outcome (5 Dec 2026). The counter `ais_gateway_usage_tap_total{app,provider,result}` counts every model-route request that
+  the upstream answered (HTTP below 400). `result` is `ok`, `none` (an answer with no usage), `unparseable`, `overflow` or `absent`
+  (the request never reached the tap). The `request` log line carries the same value in `tap`. A rise of anything but `ok` for one
+  app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
+  `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
 - Revoking an app needs the database. While the database is down, revoke
   returns 503 and the app stays active; retry once the database is back.
 - The usage table becomes a TimescaleDB hypertable only on the first migration.
