@@ -27,7 +27,7 @@ const COPY: Record<ProjectGrouping, { title: string; noun: string; head: string 
 
 /** Column widths in px. The table is fixed layout, so the header cells keep their width and place from the first frame to the loaded table. */
 const COLUMNS = [256, 80, 96, 96, 96, 104, 176, 160] as const;
-const HEADS = ["", "Turns", "Input", "Output", "Cache", "Est. cost", "Share", "Last used"] as const;
+const HEADS = ["", "Turns", "Input", "Output", "Cache", "Estimated cost", "Share", "Last used"] as const;
 const SKELETON_ROWS_DEFAULT = 1;
 
 // What the last answer looked like, so the next visit reserves the same frame: the source (the host file has no ledger note) and
@@ -171,7 +171,7 @@ export function UsageProjects({
   // The words above the table are fixed text. Only the source can change them, and the Slot holds the taller of the two.
   const filters = " The project tabs use provider, identity and period filters.";
   const intro = (isLedger: boolean) => (isLedger
-    ? `Successful gateway requests, including zero-token requests, ${period}. Overview includes recorded usage from failed requests and local history where available. It omits gateway groups without usage.${filters}`
+    ? `This tab counts every successful gateway request, including zero-token requests. Overview includes usage from failed requests and omits gateway groups without usage. The difference in totals is partly unexplained.${filters}`
     : `Estimated cost per ${copy.noun}, ${period}, from local session records.${filters}`);
   const description = <Slot visible={intro(ledger)} reserved={[intro(true), intro(false)]} />;
   // Text that the answer fills in has no length known in advance (the notes list grows with the rollup state, the amounts carry
@@ -179,7 +179,12 @@ export function UsageProjects({
   // reader looks at, so no reserved height can be too small.
   const footer = query.data && range ? (
     <div className="space-y-1 px-6 pt-3 text-sm text-muted-foreground" data-testid="projects-footer">
-      {ledger ? <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced, unpricedModels).join(" ")}</p> : null}
+      {ledger ? (
+        <>
+          <p data-testid="projects-ledger-note">{ledgerNotes(query.data, unpriced, unpricedModels).join(" ")}</p>
+          <p>Gateway-only estimated spend with no project rows appears only in Overview in this comparison.</p>
+        </>
+      ) : null}
     </div>
   ) : null;
 
@@ -270,12 +275,12 @@ export function UsageProjects({
           <CardDescription>{description}</CardDescription>
           <div className="space-y-1 text-sm tabular-nums" data-testid="projects-totals">
             <Slot
-              visible={query.data && range && !query.data.pending ? `Project tabs · ${formatCount(totals.tokens)} tokens · ${formatCount(totals.count)} ${ledger ? "requests" : "turns"} · ${formatMoney(totals.cost)} est.` : null}
-              reserved={["Project tabs · 000,000,000,000 tokens · 0,000,000 requests · $000,000.00 est."]}
+              visible={query.data && range && !query.data.pending ? `Project tabs · ${formatCount(totals.tokens)} tokens · ${formatCount(totals.count)} ${ledger ? "requests" : "turns"} · ${formatMoney(totals.cost)} estimated` : null}
+              reserved={["Project tabs · 000,000,000,000 tokens · 0,000,000 requests · $000,000.00 estimated"]}
             />
             <Slot
-              visible={usageTotals ? `Overview · ${formatCount(usageTotals.tokens)} tokens · ${formatCount(usageTotals.messages)} requests / messages · ${formatMoney(usageTotals.costEstimate)} est.` : null}
-              reserved={["Overview · 000,000,000,000 tokens · 0,000,000 requests / messages · $000,000.00 est."]}
+              visible={usageTotals ? `Overview (also uses model and app filters) · ${formatCount(usageTotals.tokens)} tokens · ${formatCount(usageTotals.messages)} requests / messages · ${formatMoney(usageTotals.costEstimate)} estimated` : null}
+              reserved={["Overview (also uses model and app filters) · 000,000,000,000 tokens · 0,000,000 requests / messages · $000,000.00 estimated"]}
             />
           </div>
         </CardHeader>
