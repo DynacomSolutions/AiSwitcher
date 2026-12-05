@@ -28,6 +28,11 @@ function bearer(value: string, name: string): string {
   return value;
 }
 
+function consoleBearer(value: string, name: string): string {
+  if (value.length < 32) throw new HttpError(503, `${name} must have at least 32 characters`);
+  return bearer(value, name);
+}
+
 export function consoleStoreSettings(env: NodeJS.ProcessEnv) {
   const url = httpBase(required(env, "AIS_GATEWAY_ADMIN_URL"), "AIS_GATEWAY_ADMIN_URL");
   const token = bearer(required(env, "AIS_GATEWAY_ADMIN_TOKEN"), "AIS_GATEWAY_ADMIN_TOKEN");
@@ -71,10 +76,9 @@ export function consoleHaConfig(env: NodeJS.ProcessEnv = process.env): ConsoleHa
   if (!consoleHaEnabled(env)) return undefined;
   const storeSettings = () => consoleStoreSettings(env);
   const admin = storeSettings();
-  const token = bearer(required(env, "AIS_CONSOLE_TOKEN"), "AIS_CONSOLE_TOKEN");
-  if (token.length < 32) throw new HttpError(503, "AIS_CONSOLE_TOKEN must have at least 32 characters");
+  const token = consoleBearer(required(env, "AIS_CONSOLE_TOKEN"), "AIS_CONSOLE_TOKEN");
   const previous = env.AIS_CONSOLE_PREVIOUS_TOKEN?.trim();
-  const previousToken = previous ? bearer(previous, "AIS_CONSOLE_PREVIOUS_TOKEN") : undefined;
+  const previousToken = previous ? consoleBearer(previous, "AIS_CONSOLE_PREVIOUS_TOKEN") : undefined;
   const host = env.AIS_CONSOLE_HOST_DISPATCH === "1" ? {
     url: httpBase(required(env, "AIS_CONSOLE_HOST_URL"), "AIS_CONSOLE_HOST_URL"),
     token: bearer(required(env, "AIS_CONSOLE_HOST_TOKEN"), "AIS_CONSOLE_HOST_TOKEN"),

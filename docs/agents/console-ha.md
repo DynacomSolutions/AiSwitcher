@@ -212,6 +212,7 @@ Make console mode explicit. In HA mode use a pod-local home, packaged static ass
 Set `AIS_GATEWAY_ADMIN_URL`, `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` explicitly.
 Set `AIS_CONSOLE_TOKEN` to the token that ingress injects.
 During rotation, set `AIS_CONSOLE_PREVIOUS_TOKEN` to accept the preceding version.
+Use at least 32 characters for each token.
 The portable readiness probe renders the authenticated status response and checks a read from the gateway store.
 During development of the portable API, a route is available only after its shared data sources are connected.
 Keep HA disabled in production until the portable API and canary checks are complete.

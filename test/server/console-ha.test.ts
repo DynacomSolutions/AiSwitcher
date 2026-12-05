@@ -128,6 +128,8 @@ test("HA is off by default and requires explicit store settings before boot", as
   expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_STORE_KEY: "" })).toThrow("AIS_GATEWAY_STORE_KEY");
   expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_STORE_KEY: "SYNTHETIC_FIXTURE-invalid-key" })).toThrow("32 bytes");
   expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_TOKEN: "" })).toThrow("AIS_CONSOLE_TOKEN");
+  expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_PREVIOUS_TOKEN: "SYNTHETIC_FIXTURE" }))
+    .toThrow(/^AIS_CONSOLE_PREVIOUS_TOKEN must have at least 32 characters$/);
   expect(() => consoleHaConfig({ ...settings(), AIS_GATEWAY_ADMIN_URL: "SYNTHETIC_FIXTURE-invalid-url" })).toThrow("HTTP base URL");
   expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_TOKEN: adminToken })).toThrow("must be distinct");
   expect(() => consoleHaConfig({ ...settings(), AIS_CONSOLE_HOST_DISPATCH: "1" })).toThrow("AIS_CONSOLE_HOST_URL");
@@ -271,7 +273,7 @@ test("HA requires a bearer on APIs and retains Host and mutation checks", async 
   using gateway = fake.gateway;
   const app = appWith(settings(gateway.url.href), { peerAddress: loopback, peerPort: 50001, peerUid: () => process.getuid?.() });
   expect((await app.request("/api/status", { headers: hostHeader })).status).toBe(401);
-  for (const wrong of [`${consoleToken.slice(0, -1)}x`, "SYNTHETIC_FIXTURE-wrong"]) {
+  for (const wrong of [`${consoleToken.slice(0, -1)}x`, `${previousToken.slice(0, -1)}x`, "SYNTHETIC_FIXTURE-wrong", ""]) {
     const response = await app.request("/api/status", { headers: { ...hostHeader, authorization: `Bearer ${wrong}` } });
     expect(response.status).toBe(401);
   }
