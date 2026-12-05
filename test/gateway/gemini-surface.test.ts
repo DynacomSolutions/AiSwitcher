@@ -269,8 +269,8 @@ describe("gemini surface: the public v1beta routes", () => {
     const sent = JSON.parse(upstreamCalls(r)[0]!.body) as unknown;
     expect(sent).toEqual({ request: { model: `models/${MAIN}`, contents: publicBody.contents } });
     expect(r.calls.filter((c) => c.url.endsWith(":fetchAvailableModels"))).toHaveLength(0);
-    const [row] = await r.rows();
-    expect(row).toMatchObject({ inputTokens: 0, outputTokens: 0 });
+    // countTokens is meta (owner rule, 5 Dec 2026): no ledger row.
+    expect(await r.rows()).toHaveLength(0);
   });
 
   test("countTokens is no usage tap miss", async () => {

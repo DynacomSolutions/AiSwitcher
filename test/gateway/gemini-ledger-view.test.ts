@@ -42,6 +42,21 @@ describe("migration 0039 gemini_request_ledger_v (SQL text)", () => {
   });
 });
 
+describe("migration 0041 gemini_request_ledger_v shows agent turns only (SQL text)", () => {
+  const text = readFileSync(new URL("../../src/gateway/migrations/0041_gemini_request_ledger_view_agent_turns.sql", import.meta.url), "utf8");
+  const code = text.split("\n").filter((l) => !l.startsWith("--")).join("\n");
+  const select = code.slice(code.indexOf("SELECT") + 6, code.indexOf("FROM public.gateway_usage"));
+
+  test("keeps the 0039 columns and leaves meta rows out", () => {
+    const cols = select.split(",").map((c) => c.trim().replace(/^.* AS /, ""));
+    expect(cols.map((c) => c.replace(/^md5\(session_key\)$/, "session_hash"))).toEqual(COLUMNS);
+    expect(select).not.toMatch(/route_kind/);
+    expect(code).toContain("route_kind IS NULL OR route_kind = 'model'");
+    expect(code).toContain("provider = 'gemini'");
+    expect(code).not.toMatch(/\bGRANT\b|\bCREATE\s+(ROLE|USER)\b/i);
+  });
+});
+
 const url = process.env.AIS_GATEWAY_TEST_DATABASE_URL;
 if (!url) {
   test.skip("gemini ledger view database tests need AIS_GATEWAY_TEST_DATABASE_URL", () => {});

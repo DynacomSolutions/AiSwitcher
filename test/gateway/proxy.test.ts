@@ -1537,7 +1537,7 @@ describe("fix round 1", () => {
       expect(((await res.json()) as { type: string }).type).toBe("error");
     }
     expect(seen.length).toBe(0);
-    expect((await rows()).length).toBe(3);
+    expect((await rows()).length).toBe(0); // a refused path is meta: a log line and a meta count, no ledger row
   });
 
   test("a bare % in the query does not cause a false 401", async () => {
@@ -3466,7 +3466,7 @@ describe("ledger metadata: TTFB, stop reason and tool calls", () => {
     handler = () => new Response('{"input_tokens":5}', { headers: { "content-type": "application/json" } });
     const request = JSON.stringify({ model: "claude-sonnet-4-5", messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_0", is_error: true, content: "x" }] }] });
     await call("/pin/v1/messages/count_tokens", t, { method: "POST", body: request });
-    expect((await rows())[0]!.toolErrors).toBeUndefined();
+    expect((await rows()).length).toBe(0); // count_tokens is meta: no ledger row, so no tool errors counted
   });
 
   test("a rejected request records no response metadata", async () => {

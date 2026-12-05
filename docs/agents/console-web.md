@@ -108,6 +108,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   attribution code (`agent-identity.ts`, `agent-session.ts`) were removed on 5 Dec 2026 (owner decision). The console pod ran with `hostPID` on
   hq0, so the table showed the agent pods of one node, all already counted through the gateway, and it confused the owner. `/api/processes`
   now answers `{ gateway }` only. `processes.ts` stays because the spend guard needs it. An unreadable ledger gives an error (`total: null`), never 0.
+  Meta requests (model lists, usage and limit reads, token reads) never make a session or a group here (owner rule, 5 Dec 2026): the gateway writes
+  no ledger row for them and `usageBySession` skips old `side` and `account` rows (`docs/agents/gateway.md`, "Inference and meta requests").
   Cause of the 30 Nov miss (19 shown, all `agents-claude`): the session ledger holds only requests with a session id, and the gateway
   reads an id only from Claude Code, Codex and OpenCode requests (`src/gateway/session-key.ts`). Codex, grok, kimi and zai apps showed
   requests but no session row, so the gateway read no id from them (the tool sends none, or a proxy drops it). The count now also reads the request ledger (admin `GET /usage/models`)
