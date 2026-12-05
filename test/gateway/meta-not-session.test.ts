@@ -14,6 +14,9 @@ const FIXED = "SYNTHETIC_FIXTURE-app-session";
 const NOW = new Date("2026-12-05T08:00:00.000Z");
 const live = (u: number) => ({ status: "live" as const, maxUtilization: u, capturedAt: NOW.toISOString() });
 
+/** Usage tap results seen by the last `send` (a meta call must add none). */
+const taps: string[] = [];
+
 class CapturingStore extends MemoryGatewayStore {
   readonly written: UsageRow[] = [];
   override async appendUsage(rows: UsageRow[]): Promise<void> {
@@ -54,6 +57,7 @@ const INFERENCE: Case[] = [
 ];
 
 async function send(c: Case, kinds: string[] = [], extra: Partial<GatewayDeps> = {}): Promise<{ rows: UsageRow[]; logs: Array<Record<string, unknown>>; status: number }> {
+  taps.length = 0;
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const t = generateToken();
@@ -61,7 +65,7 @@ async function send(c: Case, kinds: string[] = [], extra: Partial<GatewayDeps> =
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
   const logs: Array<Record<string, unknown>> = [];
-  const metrics: GatewayMetrics = { ...noopMetrics, metaRequest: (a, p, k) => void kinds.push(`${a}|${p}|${k}`) };
+  const metrics: GatewayMetrics = { ...noopMetrics, usageTap: (e) => void taps.push(e.result), metaRequest: (a, p, k) => void kinds.push(`${a}|${p}|${k}`) };
   const deps = {
     store,
     ledger,
@@ -136,6 +140,7 @@ describe("meta requests are not agent sessions", () => {
     expect(gem.logs.find((l) => l.event === "request")).toMatchObject({ kind: "meta" });
     expect(kinds).toHaveLength(2);
     expect(calls).toEqual([]);
+    expect(taps).toEqual([]); // a count call is not a tap miss ("absent")
   });
 
   test("a meta call that the provider billed in tokens keeps its ledger row, with no session key", async () => {
