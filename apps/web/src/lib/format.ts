@@ -114,7 +114,7 @@ export function formatCount(value: number): string {
 }
 
 /** Local YYYY-MM-DD from an epoch-milliseconds value. */
-export function formatDateMs(ms: unknown, fallback = "-"): string {
+export function formatDateMs(ms: number | undefined, fallback = "-"): string {
   if (typeof ms !== "number") return fallback;
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return fallback;

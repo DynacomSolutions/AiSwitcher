@@ -74,13 +74,17 @@ function usageWithBadSourceDates() {
   const report = { entries: [], totalInput: 123, totalOutput: 10, totalCacheRead: 0, totalCacheWrite: 0, totalMessages: 3, totalCost: 1 };
   return {
     generatedAt: iso(0),
-    results: BAD_SOURCE_DATES.map(([name, date]) => ({
-      provider: "anthropic",
-      identity: identityDto(`synthetic-${name}`),
-      report,
-      dateSpan: { firstMs: date, lastMs: date },
-      dailyTotals: { [dayKey(0)]: [123, 10, 0, 0, 3, 1] },
-    })),
+    results: [
+      ...BAD_SOURCE_DATES.map(([name, date]) => ({
+        provider: "anthropic",
+        identity: identityDto(`synthetic-${name}`),
+        report,
+        dateSpan: { firstMs: date, lastMs: date },
+        dailyTotals: { [dayKey(0)]: [123, 10, 0, 0, 3, 1] },
+      })),
+      { provider: "anthropic", identity: identityDto("synthetic-pending"), pending: true },
+      { provider: "anthropic", identity: identityDto("synthetic-error"), error: "synthetic failure" },
+    ],
   };
 }
 
@@ -333,14 +337,16 @@ test("Sources retains rows with unavailable dates on direct load and tab navigat
     await setViewport(1440, 900, false);
     await page.send("Page.navigate", { url: `${base}/usage/sources?since=7` });
     const checkRows = async () => {
-      const rows = await waitFor("the six source rows", 5_000, async () => {
+      const rows = await waitFor("source rows with invalid or absent spans", 5_000, async () => {
         const cells = await page.eval<string[][]>(`[...document.querySelectorAll("main tbody tr")]
           .slice(0, -1).map(row => [...row.cells].map(cell => cell.textContent.trim()))`);
-        return cells.length === BAD_SOURCE_DATES.length && cells;
+        return cells.length === BAD_SOURCE_DATES.length + 2 && cells;
       });
-      expect(rows.map((cells) => cells.slice(1, 4))).toEqual(
-        BAD_SOURCE_DATES.map(([name]) => [`synthetic-${name}`, "Unavailable", "123"]),
-      );
+      expect(rows.map((cells) => cells.slice(1, 4))).toEqual([
+        ...BAD_SOURCE_DATES.map(([name]) => [`synthetic-${name}`, "Unavailable", "123"]),
+        ["synthetic-pending", "-", "-"],
+        ["synthetic-error", "-", "-"],
+      ]);
     };
 
     await checkRows();

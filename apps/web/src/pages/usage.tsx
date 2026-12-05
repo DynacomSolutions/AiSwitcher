@@ -59,8 +59,10 @@ const SEGMENT_COLOURS = { input: "var(--chart-1)", cacheWrite: "var(--chart-4)",
 const MODEL_SKELETON_ROWS = 6;
 
 function spanText(result: UsageResult): string {
-  const first = formatDateMs(result.dateSpan?.firstMs || undefined, "Unavailable");
-  const last = formatDateMs(result.dateSpan?.lastMs || undefined, "Unavailable");
+  if (!result.dateSpan) return "-";
+  const { firstMs, lastMs } = result.dateSpan;
+  const first = formatDateMs(firstMs || undefined, "Unavailable");
+  const last = formatDateMs(lastMs || undefined, "Unavailable");
   return first === last ? first : `${first} to ${last}`;
 }
 
