@@ -1855,7 +1855,13 @@ still rejected; `~name` is treated as a literal file name. Paths without
 
 `GET /api/pricing`
 
-Returns the resolved token pricing reference table for every known provider and model. This route is read-only and never blocks on upstream provider calls.
+Returns the resolved token pricing reference table for every known provider and model.
+
+The local console uses the last catalogue it read through `/api/models` or `/api/models/:id`.
+In HA mode, all replicas use one versioned snapshot in the gateway store.
+The replica that refreshes it fetches the full admin catalogue and reads usage in the configured zone.
+A refresh can wait for the catalogue. Other replicas can serve the last published snapshot during the refresh.
+The route returns HTTP 503 if it cannot read or initialise the shared snapshot.
 
 It combines:
 - the live LiteLLM price cache (`src/identities/model-price-source.ts`, `source: "litellm"`),

@@ -62,12 +62,9 @@ export function indexRow(e: ModelsCheckEntry): ModelsIndexRow {
   };
 }
 
-/**
- * GET /api/models and GET /api/models/:id: the model list check of the gateway (src/gateway/models-check.ts).
- * Read-only. The console asks the gateway admin API (`GET /models-check`); without a gateway admin it answers `configured: false`.
- */
-export function registerGatewayModels(app: Hono, deps: GatewayModelsDeps = {}): void {
-  const ask = async (query: URLSearchParams): Promise<ModelsCheckReport | undefined> => {
+/** Read the gateway admin catalogue. Omit the query to fetch all entries. */
+export function createGatewayModelsReader(deps: GatewayModelsDeps = {}) {
+  return async (query = new URLSearchParams()): Promise<ModelsCheckReport | undefined> => {
     const admin = await (deps.adminConfig ?? gatewayAdminConfig)({});
     if (!admin) return undefined;
     let response: Response;
@@ -95,6 +92,11 @@ export function registerGatewayModels(app: Hono, deps: GatewayModelsDeps = {}): 
     deps.onReport?.(report);
     return report;
   };
+}
+
+/** Read-only console routes. Without gateway admin they return `configured: false`. */
+export function registerGatewayModels(app: Hono, deps: GatewayModelsDeps = {}): void {
+  const ask = createGatewayModelsReader(deps);
   const headers = { "cache-control": "no-store" };
 
   app.get("/api/models", async (c) => {

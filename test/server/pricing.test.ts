@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
+import type { HomeFileRow } from "../../src/gateway/home-store.ts";
+import type { GatewayModelsDeps } from "../../src/server/gateway-models.ts";
 import {
   buildPricingResponse,
   extractUsageObservedModels,
@@ -18,6 +20,41 @@ const base = {
 };
 const headers = { Host: "127.0.0.1:47129" };
 const appWith = (extra: Partial<ConsoleAppDeps> = {}) => createApp({ ...base, ...extra });
+
+const catalogueModel = "SYNTHETIC_FIXTURE-catalogue-model";
+const filteredModel = "SYNTHETIC_FIXTURE-filtered-model";
+const usageModel = "SYNTHETIC_FIXTURE-usage-model";
+const catalogue = (model: string) => ({
+  generatedAt: "2026-12-06T00:00:00.000Z",
+  entries: [{
+    id: ["grok", "synthetic-fixture"].join("."),
+    provider: "grok",
+    kind: "identity",
+    name: "synthetic-fixture",
+    upstream: { ok: true, models: [model], stages: [] },
+    apps: [],
+    mismatches: 0,
+  }],
+});
+
+function pricingApp(ha: boolean, deps: Partial<ConsoleAppDeps>) {
+  const previous = process.env.AIS_CONSOLE_HA;
+  process.env.AIS_CONSOLE_HA = ha ? "1" : "0";
+  try {
+    return appWith(deps);
+  } finally {
+    if (previous === undefined) delete process.env.AIS_CONSOLE_HA;
+    else process.env.AIS_CONSOLE_HA = previous;
+  }
+}
+
+const pricing = async (app: ReturnType<typeof createApp>): Promise<PricingResponse> => {
+  const response = await app.request("/api/pricing", { headers });
+  expect(response.status).toBe(200);
+  return response.json() as Promise<PricingResponse>;
+};
+
+const gatewayAdmin: GatewayModelsDeps["adminConfig"] = async () => ({ url: `http://${headers.Host}`, token: "SYNTHETIC_FIXTURE_ADMIN" });
 
 describe("pricing helpers", () => {
   test("infers canonical providers from model identifiers", () => {
@@ -43,6 +80,101 @@ describe("pricing helpers", () => {
 });
 
 describe("GET /api/pricing", () => {
+  test("HA replicas use one shared snapshot with the full catalogue", async () => {
+    let revision: HomeFileRow | undefined;
+    const store: NonNullable<NonNullable<ConsoleAppDeps["gatewayRegistry"]>["store"]> = {
+      list: async () => [],
+      close: async () => {},
+      get: async (paths) => revision && paths.includes(revision.path) ? [revision] : [],
+      put: async (path, content, { account, kind, expectedVersion }) => {
+        if (expectedVersion !== (revision?.version ?? null)) return { ok: false };
+        const version = (revision?.version ?? 0) + 1;
+        revision = { path, content, account, kind, version, sha256: "" };
+        return { ok: true, version };
+      },
+    };
+    const requests: string[] = [];
+    let catalogueUnavailable = false;
+    const gatewayFetch = (async (input, init) => {
+      const url = new URL(String(input));
+      requests.push(url.pathname + url.search);
+      if (url.pathname === "/models-check") {
+        if (catalogueUnavailable) return new Response(null, { status: 503 });
+        return Response.json(catalogue(url.search ? filteredModel : catalogueModel));
+      }
+      if (url.pathname === "/usage/models") {
+        expect(url.searchParams.get("until")).toBeTruthy();
+        return Response.json({ models: [{ provider: "grok", identity: "synthetic-fixture", model: usageModel, inputTokens: 10 }] });
+      }
+      if (url.pathname === "/usage/models/daily") {
+        expect(url.searchParams.get("tz")).toBe("Asia/Bangkok");
+        return Response.json({ days: [] });
+      }
+      expect(init?.headers).toBeUndefined();
+      expect(url.pathname).toEndWith("model_prices_and_context_window.json");
+      return Response.json({ "grok-SYNTHETIC_FIXTURE-priced": { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 } });
+    }) as typeof fetch;
+    const deps = {
+      gatewayModels: { adminConfig: gatewayAdmin, fetch: gatewayFetch },
+      gatewayRegistry: { store },
+      usageZone: () => "Asia/Bangkok",
+      pricing: { priceSource: { snapshot: () => { throw new Error("Local source read"); } } },
+    };
+    const first = pricingApp(true, deps);
+    const second = pricingApp(true, deps);
+    expect((await first.request("/api/models?provider=grok", { headers })).status).toBe(200);
+    const [a, b] = await Promise.all([pricing(first), pricing(second)]);
+    expect(a.models).toEqual(b.models);
+    expect(a.unpricedCount).toBe(2);
+    expect(a.unpricedCount).toBe(b.unpricedCount);
+    expect(a.models.find((m) => m.model.toLowerCase() === catalogueModel.toLowerCase())?.used).toBe(false);
+    expect(a.models.find((m) => m.model.toLowerCase() === usageModel.toLowerCase())?.used).toBe(true);
+    expect(a.models.some((m) => m.model.toLowerCase() === filteredModel.toLowerCase())).toBe(false);
+    expect(requests.filter((path) => path === "/models-check")).toHaveLength(1);
+    expect(requests.filter((path) => path.endsWith("model_prices_and_context_window.json"))).toHaveLength(1);
+    expect(revision?.version).toBe(2);
+
+    if (!revision) throw new Error("No snapshot published");
+    const row = JSON.parse(revision.content.toString());
+    expect(row.snapshot.catalogue.revision).toBe(catalogue(catalogueModel).generatedAt);
+    expect(row.snapshot.usage.revision).toBeTruthy();
+    expect(row.snapshot.prices.fetchedAt).toBeGreaterThan(0);
+
+    row.refreshAfter = 0;
+    revision = { ...revision, content: Buffer.from(JSON.stringify(row)) };
+    catalogueUnavailable = true;
+    expect(await pricing(second)).toEqual(a);
+    expect(await pricing(first)).toEqual(a);
+    expect(revision.version).toBe(4);
+  });
+
+  test("local pricing still uses the last catalogue observed by that app", async () => {
+    let catalogueReads = 0;
+    let usageReads = 0;
+    const app = pricingApp(false, {
+      gatewayModels: {
+        adminConfig: gatewayAdmin,
+        fetch: (async (_input: Parameters<typeof fetch>[0]) => {
+          catalogueReads++;
+          return Response.json(catalogue(catalogueModel));
+        }) as typeof fetch,
+      },
+      pricing: {
+        priceSource: { snapshot: () => ({ fetchedAt: 0, prices: {} }) },
+        liveUsageModels: async () => {
+          usageReads++;
+          return [{ provider: "grok", model: usageModel }];
+        },
+      },
+    });
+    expect((await pricing(app)).unpricedCount).toBe(1);
+    expect(catalogueReads).toBe(0);
+    expect((await app.request("/api/models", { headers })).status).toBe(200);
+    expect((await pricing(app)).unpricedCount).toBe(2);
+    expect(catalogueReads).toBe(1);
+    expect(usageReads).toBe(1);
+  });
+
   test("requires the console guard", async () => {
     const app = appWith({ peerAddress: "203.0.113.9" });
     expect((await app.request("/api/pricing", { headers })).status).toBe(401);

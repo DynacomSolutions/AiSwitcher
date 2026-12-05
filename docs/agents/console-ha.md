@@ -243,6 +243,13 @@ Keep file backups with the host file owner. Serialise edits per canonical path. 
 
 Keep bounded read caches per replica. These include widgets, usage series, model and pricing data, archive parts and event responses. Cache keys must contain the relevant query, registry or rollup revision and configured zone. Apply per-key single-flight and bounded upstream concurrency. Size the PostgreSQL pools for three replicas plus surge. Avoid multiplying provider refresh calls by the number of views or replicas.
 
+Pricing stores one snapshot in the gateway store at `console/pricing/snapshot-v1.json`.
+Each snapshot records the catalogue report time, the price fetch time, and the usage cut-off and zone.
+After 60 seconds, the next request can claim the refresh with a compare-and-swap.
+The gateway store version prevents a replica with an expired lease from replacing a newer snapshot.
+The catalogue and usage refresh together. The price table refreshes daily and keeps its last valid rates on failure.
+Set the same `AIS_CONSOLE_USAGE_ZONE` on all replicas. The default is UTC.
+
 `ConsoleEvents.invalidate()` clears caches and notifies listeners in its own process.
 When a mutation on replica A changes shared data, clients on replica B see it at B's next successful poll.
 Normal limits and usage poll intervals range from 45 to 120 seconds. The auto-reset topic polls every 10 seconds.

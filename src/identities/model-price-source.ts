@@ -175,7 +175,7 @@ export const modelPriceSource: ModelPriceSource | undefined =
 
 if (modelPriceSource) {
   setFetchedChatPriceLookup((id) => modelPriceSource.lookup(id));
-  modelPriceSource.preload();
+  if (process.env.AIS_CONSOLE_HA !== "1") modelPriceSource.preload();
 }
 
 /** Enables the once-a-day background refresh (gateway, usage collector). */
