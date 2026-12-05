@@ -3025,7 +3025,8 @@ Both views use `security_barrier = true`. The migration grants no privileges and
   Its columns are `day_ict` (date), `provider`, `status`, `route_kind` (text), `zero_tokens`, `has_session` (boolean),
   `requests`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` (bigint), and
   `est_cost_usd` (double precision), in that order.
-  The first six columns define each group. The view uses Bangkok dates and includes the last 35 days.
+  The first six columns define each group. The view groups rows by Bangkok date.
+  The view uses a rolling 35-day window, measured from the current transaction time.
   A missing route kind stays NULL. A missing cost contributes zero.
   The view excludes request IDs, session keys, identities, apps, projects, models, tool names, and request content.
 
