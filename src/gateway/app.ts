@@ -488,6 +488,8 @@ function upstreamRequestId(h: Headers): string | undefined {
 
 /** Set on every response the gateway app itself produces. A 5xx without it came from an edge in front (for example "no healthy upstream" during a restart). */
 export const GATEWAY_MARK_HEADER = "x-ais-gateway";
+const ZERO_USAGE_DIAGNOSTIC_WINDOW_MS = 10 * 60_000;
+const ZERO_USAGE_DIAGNOSTIC_MAX_KEYS = 256;
 
 /** Marks `res` as gateway-made; returns a copy when the headers are immutable. */
 export function markGatewayResponse(res: Response): Response {
@@ -508,6 +510,20 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     c.res = markGatewayResponse(c.res);
   });
   const log = deps.log ?? defaultLog;
+  const zeroUsageDiagnosticUntil = new Map<string, number>();
+  const allowZeroUsageDiagnostic = (app: GatewayApp): boolean => {
+    const key = `${app.provider}:${app.name}`;
+    const now = deps.now().getTime();
+    if ((zeroUsageDiagnosticUntil.get(key) ?? -Infinity) > now) return false;
+    if (zeroUsageDiagnosticUntil.size === ZERO_USAGE_DIAGNOSTIC_MAX_KEYS) {
+      for (const [name, until] of zeroUsageDiagnosticUntil) {
+        if (until <= now) zeroUsageDiagnosticUntil.delete(name);
+      }
+      if (zeroUsageDiagnosticUntil.size === ZERO_USAGE_DIAGNOSTIC_MAX_KEYS) return false;
+    }
+    zeroUsageDiagnosticUntil.set(key, now + ZERO_USAGE_DIAGNOSTIC_WINDOW_MS);
+    return true;
+  };
   const budget = new BodyBudget(deps.bodyBudgetBytes ?? bodyBudgetFromEnv(), (n) => deps.metrics.bodyBudgetWaiting?.(n));
   const exhausted = new Map<string, number>();
   /** Provider-confirmed subscription exhaustion, keyed by member and (when needed) requested model scope. */
@@ -555,7 +571,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     onError: (op) => deps.metrics.holdShareError?.(op),
   });
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, geminiQuotaChecks, geminiHoldSync)
+    proxy(req, deps, log, budget, exhausted, provenQuota, holds, probes, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, geminiQuotaChecks, allowZeroUsageDiagnostic, geminiHoldSync)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -575,7 +591,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, holdSync?: HoldSync): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, exhausted: Map<string, number>, provenQuota: Map<string, number>, holds: Map<string, Hold>, probes: Map<string, number>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, geminiQuotaChecks: Map<string, Promise<void>>, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, holdSync?: HoldSync): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -2886,7 +2902,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // Code Assist probes and file uploads do not report token usage.
     const tapStatus = plainCall || fileUpload ? undefined : tap.status();
     const zeroUsage = !metaCall && tapStatus === "ok" && counts !== undefined && !hasUsageTokens(counts);
-    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody && (zeroUsage || tapStatus === "none" || tapStatus === "unparseable")) {
+    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody &&
+      (tapStatus === "none" || tapStatus === "unparseable" || (zeroUsage && allowZeroUsageDiagnostic(app)))) {
       rawShapeTap?.status();
       tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap).shape() };
     }

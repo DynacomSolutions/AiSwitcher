@@ -1954,7 +1954,10 @@ can read it):
   `stream_error` inside a 200 answer: the answer was cut, so it is not a miss. The `request` log line carries the same value in `tap`. A rise of
   `none`, `unparseable`, `overflow` or `absent` for one app means that tokens are not recorded. The tap reads Chat Completions usage at the top level and, when that is missing, in
   `choices[].usage` (Moonshot and Kimi put it there, with the cached count in `usage.cached_tokens`).
-- The request log includes the HTTP method and masked path for 2xx tap misses and for inference replies with all counters at zero.
+- The request log includes the HTTP method and masked path for 2xx tap misses.
+  For all usage styles, if `tap=ok` and every inference counter is zero, the log includes the same diagnostic.
+  Each replica includes the zero-counter diagnostic at most once per app and provider every 10 minutes.
+  A full map skips new pairs until a window expires. Each request still has a log entry and a tap result.
   An Anthropic usage object needs a recognised numeric counter for `tap=ok`. A counter of zero meets this condition.
   It includes the client's `stream` flag, `includeUsageSet` and the upstream media type. Null flags mean the gateway could not read them.
   `responseShape` holds up to 1 KiB of sorted JSON key paths and types to depth four.

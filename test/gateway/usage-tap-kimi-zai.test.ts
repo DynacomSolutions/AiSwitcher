@@ -121,6 +121,62 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
     expect(taps).toEqual([{ app: "tap-app", provider: "kimi", result: "ok" }]);
   });
 
+  test("zero-usage diagnostics repeat only after the window for each app and provider", async () => {
+    let now = NOW.getTime();
+    const store = new MemoryGatewayStore();
+    const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+    const logs: Array<Record<string, unknown>> = [];
+    const taps: string[] = [];
+    const gateway = createGatewayApp({
+      store,
+      ledger,
+      creds: {
+        get: async () => ({ identity: "alice", accessToken: "SYNTHETIC_FIXTURE-tap-key" }),
+        refreshAfter401: async () => { throw new Error("unexpected credential refresh"); },
+      },
+      usageFor: async () => undefined,
+      poolMembers: async () => ["alice"],
+      fetch: (async () => Response.json({ usage: { input_tokens: 0, output_tokens: 0 } })) as unknown as typeof fetch,
+      now: () => new Date(now),
+      metrics: { ...noopMetrics, usageTap: (result) => void taps.push(result.result) },
+      log: (line) => logs.push(JSON.parse(line)),
+    });
+    const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "ns", provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "alice" }, state: "active", createdAt: NOW.toISOString() };
+    const addApp = async (name: string) => {
+      await store.putApp({ ...app, name });
+      const token = generateToken();
+      await store.addToken({ app: name, prefix: token.prefix, hash: token.hash, createdAt: NOW.toISOString() });
+      return async () => {
+        const res = await gateway.request(`http://gw.test/${name}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" }, body: "{}" });
+        expect(res.status).toBe(200);
+        await res.arrayBuffer();
+      };
+    };
+    const first = await addApp(app.name);
+    const second = await addApp("other-app");
+    const diagnostics = () => logs.filter((line) => line.event === "request" && line.responseShape).map((line) => [line.app, line.provider]);
+    try {
+      for (let i = 0; i < 12; i++) await first();
+      expect(diagnostics()).toEqual([[app.name, "kimi"]]);
+      await second();
+      await store.putApp({ ...app, provider: "zai" });
+      await first();
+      const firstWindow = [[app.name, "kimi"], ["other-app", "kimi"], [app.name, "zai"]];
+      expect(diagnostics()).toEqual(firstWindow);
+      await store.putApp(app);
+      now += 10 * 60_000 - 1;
+      await first();
+      expect(diagnostics()).toEqual(firstWindow);
+      now += 1;
+      await first();
+      expect(diagnostics()).toEqual([...firstWindow, [app.name, "kimi"]]);
+      expect(taps).toEqual(Array(16).fill("ok"));
+      expect(logs.filter((line) => line.event === "request")).toHaveLength(16);
+    } finally {
+      await ledger.close();
+    }
+  });
+
   test("an answer without usage is counted as none, never silent", async () => {
     const secret = "sk-SYNTHETIC_FIXTURE-private-content";
     const answer = `event: response.created\ndata: {"response":{"id":"${secret}"}}\n\nevent: ${secret}\ndata: {"choices":[{"delta":{"content":"${secret}"},"index":1}]}\n\ndata: [DONE]\n\n`;
