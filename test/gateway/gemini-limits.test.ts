@@ -2534,6 +2534,24 @@ describe("gemini limits: review follow-ups (family holds, credits pick, replica,
       expect(message).toEndWith(`Resets at ${stamp}.`);
     });
 
+    test("Google's reset survives a usage window over the reserve that has no reset time (5 Dec 2026)", async () => {
+      const synthetic = new Date(T0 + 101 * 3_600_000).toISOString();
+      const refusal = () => limitBody(429, "RESOURCE_EXHAUSTED", [INFO("QUOTA_EXHAUSTED", { model: "gemini-lite-synthetic", quotaResetTimeStamp: synthetic, quotaResetDelay: "101h31m47s" })]);
+      const noReset: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 100, model: "Gemini" }] };
+      const r = await rig(refusal, { members: ["a", "b"] });
+      expect((await r.call("gemini-lite-synthetic")).status).toBe(429);
+      await Bun.sleep(20);
+      // The next reading of each member is over the reserve and names no reset time.
+      r.readings.set("a", noReset);
+      r.readings.set("b", { status: "live", capturedAt: new Date(T0).toISOString(), maxUtilization: 100 });
+      const res = await r.call("gemini-lite-synthetic");
+      expect(res.status).toBe(429);
+      const message = ((await res.json()) as { error: { message: string } }).error.message;
+      expect(message).toStartWith("You've hit your ");
+      expect(message).toEndWith(`Resets at ${synthetic}.`);
+      expect(message).not.toContain("unknown");
+    });
+
     test("a member truly over its window reserve gives the window reset", async () => {
       const windowReset = new Date(T0 + 7_200_000).toISOString();
       const over: PoolUsage = { status: "live", capturedAt: new Date(T0).toISOString(), windows: [{ label: "five-hour", utilization: 100, resetsAt: windowReset, model: "Gemini" }] };
